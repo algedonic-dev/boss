@@ -4,6 +4,11 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rule_lineage::{
+    OperatingRule, OperatingRuleLineage, RuntimeRule, RuntimeRuleError, RuntimeRuleIdentity,
+    RuntimeRuleReadError,
+};
+
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres;
 
@@ -14,6 +19,24 @@ const MAX_PATTERN_BYTES: usize = 1024;
 const MAX_REGEX_BYTES: usize = 256 * 1024;
 const MAX_EXAMPLE_BYTES: usize = 1024;
 const MAX_EXAMPLES_PER_PATTERN: usize = 16;
+
+// Every authored pattern faces the same negative controls, including rows
+// published before this check. These diagnostics signal unrelated failures.
+const ORDINARY_FAILURE_EXAMPLES: &[&str] = &[
+    "ERROR: no rollout found",
+    "Error: thread/resume failed",
+    "ERROR: TLS handshake failed",
+    "API Error: Authentication failed",
+    "No conversation found",
+    "Not logged in",
+];
+
+const SEAT_LIMIT_WORDINGS: RuntimeRuleIdentity = RuntimeRuleIdentity {
+    name: "seat-limit-wordings",
+    reader: "factory-loop",
+    kind: "seat-limit-wordings",
+    owner_station: "operations",
+};
 
 /// A direct registry write. Held kinds cannot use this port.
 #[derive(Debug)]
@@ -52,7 +75,7 @@ struct AuthoredRule {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SeatLimitWordings {
+struct AuthoredSeatLimitWordings {
     codex: ProviderWordings,
     claude: ProviderWordings,
 }
@@ -79,9 +102,178 @@ struct ResetExample {
     expected: String,
 }
 
+/// Provider patterns compiled by the same checks that accept a published rule.
+#[derive(Debug)]
+pub struct SeatLimitWordings {
+    pub codex: ProviderLimitPattern,
+    pub claude: ProviderLimitPattern,
+}
+
+#[derive(Debug)]
+pub struct ProviderLimitPattern {
+    limit: Regex,
+    reset: Option<Regex>,
+}
+
+impl ProviderLimitPattern {
+    pub fn is_limit(&self, message: &str) -> bool {
+        self.limit.is_match(message)
+    }
+
+    /// Return a reset hint only for a message recognized as a provider limit.
+    pub fn reset_hint<'a>(&self, message: &'a str) -> Option<&'a str> {
+        if !self.is_limit(message) {
+            return None;
+        }
+        self.reset
+            .as_ref()?
+            .captures(message)?
+            .name("reset")
+            .map(|matched| matched.as_str())
+    }
+}
+
+/// The prefixes that begin a provider CLI's OWN error line, which a clean
+/// turn's work never starts with: codex prints `ERROR: ` or `Error: `.
+/// Only such a line is limit evidence on a turn that exited 0, so these
+/// stay fixed apart from the configurable rule below. The factory loop
+/// spells the same prefixes as `err_re` for when the reader gives no
+/// decision; boss-testing's the_factory_loop_reads_limits_with_the_compiled_words
+/// holds the two equal (backlog dc14d9a8; CLAUDE.md §9a).
+pub const CLI_ERROR_PREFIXES: &[&str] = &["ERROR: ", "Error: "];
+
+/// What Claude Code -p adds to [`CLI_ERROR_PREFIXES`]: `API Error: ` for a
+/// refused model call and, measured on 2.1.326, the bare `No conversation
+/// found with session ID:` and `Not logged in` lines.
+pub const CLAUDE_CLI_ERROR_PREFIXES: &[&str] =
+    &["API Error: ", "No conversation found", "Not logged in"];
+
+/// The versioned fallback is pinned to the authored baseline in reader
+/// tests, and to the factory loop's own copies of these words (`limit_re`
+/// and `reported_limit_reset`) by boss-testing's
+/// the_factory_loop_reads_limits_with_the_compiled_words (backlog dc14d9a8).
+pub fn compiled_seat_limit_wordings() -> OperatingRule {
+    const LIMIT_PATTERN: &str = r"rate[ _-]?limit|usage[ _-]?limit|capacity[ _-]?(limit|unavailable)|at capacity|model capacity|overloaded|too many requests|quota exceeded|currently experiencing high load|\b(weekly|daily|session)[ _-]limit\b|\bhit your ([[:alpha:]]+[[:blank:]]+){0,4}limit\b";
+    // Capture the whole clause to keep each prefix tied to its own format.
+    // v2 adds the dated clause, "resets Dec 7, 6am (UTC)", which Claude's
+    // CLI printed from 2026-12-04 and v1 captured nothing from, so the loop
+    // recorded no reset (backlog 2d79f0f3, review 869da83a B1). The loop's
+    // shell, not this pattern, judges whether the date is real.
+    const RESET_PATTERN: &str = r"(?P<reset>(?:try again at|resets at)[[:blank:]]+[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z|resets[[:blank:]]+[0-9]{1,2}(?::[0-9]{2})?[ap]m[[:blank:]]+\(UTC\)[[:blank:]]*$|resets[[:blank:]]+[a-z]{3,9}\.?[[:blank:]]+[0-9]{1,2},?[[:blank:]]+[0-9]{1,2}(?::[0-9]{2})?[ap]m[[:blank:]]+\(UTC\)[[:blank:]]*$)(?:[[:blank:].]|$)";
+
+    OperatingRule {
+        name: SEAT_LIMIT_WORDINGS.name.into(),
+        version: 2,
+        reader: SEAT_LIMIT_WORDINGS.reader.into(),
+        kind: SEAT_LIMIT_WORDINGS.kind.into(),
+        owner_station: SEAT_LIMIT_WORDINGS.owner_station.into(),
+        why: "Preserve the provider limit wording and UTC reset clauses recognized by the factory loop. v2 captures the dated clause Claude's CLI printed from 2026-12-04, resets Dec 7, 6am (UTC), which v1 handed the loop as no reset (backlog 2d79f0f3).".into(),
+        value: serde_json::json!({
+            "codex": {
+                "limit_pattern": LIMIT_PATTERN,
+                "limit_examples": [
+                    "ERROR: stream error: rate limit exceeded; flex capacity unavailable",
+                    "ERROR: Your daily limit was reached.",
+                    "ERROR: Session limit reached.",
+                    "ERROR: Quota exceeded.",
+                    "Codex is currently experiencing high load."
+                ],
+                "reset": {
+                    "pattern": RESET_PATTERN,
+                    "examples": [
+                        {
+                            "message": "ERROR: Your daily limit was reached. Try again at 2026-11-30T08:15:00Z.",
+                            "expected": "Try again at 2026-11-30T08:15:00Z"
+                        },
+                        {
+                            "message": "ERROR: Usage limit reached · resets 6:20am (UTC)",
+                            "expected": "resets 6:20am (UTC)"
+                        }
+                    ]
+                }
+            },
+            "claude": {
+                "limit_pattern": format!("{LIMIT_PATTERN}|limit reached"),
+                "limit_examples": [
+                    "Claude AI usage limit reached",
+                    "You've hit your weekly limit",
+                    "API Error: Overloaded",
+                    "Limit reached"
+                ],
+                "reset": {
+                    "pattern": RESET_PATTERN,
+                    "examples": [
+                        {
+                            "message": "You've hit your weekly limit · resets 6am (UTC)",
+                            "expected": "resets 6am (UTC)"
+                        },
+                        {
+                            "message": "You've hit your weekly limit · resets Dec 7, 6am (UTC)",
+                            "expected": "resets Dec 7, 6am (UTC)"
+                        },
+                        {
+                            "message": "Weekly limit reached. Resets at 2026-11-30T08:15:00Z.",
+                            "expected": "Resets at 2026-11-30T08:15:00Z"
+                        }
+                    ]
+                }
+            }
+        }),
+    }
+}
+
+/// Interpret the factory loop's operating rule as typed provider patterns.
+/// The caller reads the authorized lineage and supplies its existing fallback.
+pub fn resolve_seat_limit_wordings<'a>(
+    lineage: Result<&'a OperatingRuleLineage, RuntimeRuleReadError>,
+    cached: Option<&'a OperatingRule>,
+    compiled_default: &'a OperatingRule,
+) -> Result<RuntimeRule<'a, SeatLimitWordings>, RuntimeRuleError> {
+    SEAT_LIMIT_WORDINGS.resolve(lineage, cached, compiled_default, |value| {
+        compile_seat_limit_wordings(value).ok()
+    })
+}
+
+fn parse_authored<'de>(row: impl serde::Deserializer<'de>) -> Result<AuthoredRule, String> {
+    serde_path_to_error::deserialize(row).map_err(|error| error.to_string())
+}
+
 pub(crate) fn validate(row: Value) -> Result<(), String> {
-    let row: AuthoredRule = serde_json::from_value(row).map_err(|error| error.to_string())?;
+    let row = parse_authored(row)?;
     check(&row)
+}
+
+fn require_unheld(key: &str) -> Result<(), WriteError> {
+    if matches!(
+        key,
+        "seat-standby-roster" | "company-outcomes" | "native-auth-client"
+    ) {
+        return Err(WriteError::Held(
+            "this operating rule requires David's exact-byte passkey approval; the signed publication path is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_for_write(row: &AuthoredRule) -> Result<(), WriteError> {
+    require_unheld(&row.kind)?;
+    check(row).map_err(WriteError::Invalid)?;
+    if serde_json::to_vec(row)
+        .map_err(|error| WriteError::Invalid(error.to_string()))?
+        .len()
+        > MAX_BODY_BYTES
+    {
+        return Err(WriteError::Invalid(
+            "the rule exceeds the authored row size limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_baseline(row: &Value) -> Result<(), WriteError> {
+    let row = parse_authored(row).map_err(WriteError::Invalid)?;
+    require_unheld(&row.name)?;
+    check_for_write(&row)
 }
 
 fn check(row: &AuthoredRule) -> Result<(), String> {
@@ -99,17 +291,31 @@ fn check(row: &AuthoredRule) -> Result<(), String> {
         ));
     }
     match row.kind.as_str() {
-        "seat-limit-wordings" => {
-            if row.reader != "factory-loop" || row.owner_station != "operations" {
+        kind if kind == SEAT_LIMIT_WORDINGS.kind => {
+            if row.reader != SEAT_LIMIT_WORDINGS.reader
+                || row.owner_station != SEAT_LIMIT_WORDINGS.owner_station
+            {
                 return Err("seat-limit-wordings belongs to the operations factory-loop".into());
             }
-            let value =
-                SeatLimitWordings::deserialize(&row.value).map_err(|error| error.to_string())?;
-            validate_provider("codex", &value.codex)?;
-            validate_provider("claude", &value.claude)
+            compile_seat_limit_wordings(&row.value).map(|_| ())
         }
         kind => Err(format!("unregistered rule kind: {kind}")),
     }
+}
+
+fn compile_seat_limit_wordings(value: &Value) -> Result<SeatLimitWordings, String> {
+    let value: AuthoredSeatLimitWordings =
+        serde_path_to_error::deserialize(value).map_err(|error| {
+            if error.path().iter().len() == 0 {
+                format!("value: {}", error.inner())
+            } else {
+                format!("value.{}: {}", error.path(), error.inner())
+            }
+        })?;
+    Ok(SeatLimitWordings {
+        codex: validate_provider("codex", &value.codex)?,
+        claude: validate_provider("claude", &value.claude)?,
+    })
 }
 
 fn bounded_text(text: &str, limit: usize) -> bool {
@@ -133,7 +339,10 @@ fn compile(path: &str, pattern: &str) -> Result<Regex, String> {
     Ok(regex)
 }
 
-fn validate_provider(provider: &str, value: &ProviderWordings) -> Result<(), String> {
+fn validate_provider(
+    provider: &str,
+    value: &ProviderWordings,
+) -> Result<ProviderLimitPattern, String> {
     let pattern = compile(&format!("{provider}.limit_pattern"), &value.limit_pattern)?;
     if !(1..=MAX_EXAMPLES_PER_PATTERN).contains(&value.limit_examples.len()) {
         return Err(format!(
@@ -152,17 +361,29 @@ fn validate_provider(provider: &str, value: &ProviderWordings) -> Result<(), Str
             ));
         }
     }
-    if let Some(reset) = &value.reset {
-        validate_reset(provider, reset, &pattern)?;
+    for example in ORDINARY_FAILURE_EXAMPLES {
+        if pattern.is_match(example) {
+            return Err(format!(
+                "{provider}.limit_pattern matches ordinary failure example {example:?}"
+            ));
+        }
     }
-    Ok(())
+    let reset = value
+        .reset
+        .as_ref()
+        .map(|reset| validate_reset(provider, reset, &pattern))
+        .transpose()?;
+    Ok(ProviderLimitPattern {
+        limit: pattern,
+        reset,
+    })
 }
 
 fn validate_reset(
     provider: &str,
     reset: &ResetWordings,
     limit_pattern: &Regex,
-) -> Result<(), String> {
+) -> Result<Regex, String> {
     let pattern = compile(&format!("{provider}.reset.pattern"), &reset.pattern)?;
     if !pattern.capture_names().any(|name| name == Some("reset")) {
         return Err(format!(
@@ -197,5 +418,243 @@ fn validate_reset(
             ));
         }
     }
-    Ok(())
+    Ok(pattern)
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::rule_lineage::{RuntimeRuleFallback, RuntimeRuleSource};
+
+    #[test]
+    fn authored_rule_shape_errors_name_the_field_path() {
+        let draft = serde_json::to_value(compiled_seat_limit_wordings()).unwrap();
+
+        let mut malformed = draft.clone();
+        malformed["version"] = json!("v2");
+        for error in [
+            validate(malformed.clone()).unwrap_err(),
+            validate_baseline(&malformed).unwrap_err().to_string(),
+        ] {
+            assert!(error.starts_with("version: "), "{error}");
+        }
+
+        let mut malformed = draft.clone();
+        malformed["value"]["claude"]["reset"]["examples"][0]["expected"] = json!(false);
+        let error = validate(malformed).unwrap_err();
+        assert!(
+            error.starts_with("value.claude.reset.examples[0].expected: "),
+            "{error}"
+        );
+
+        for provider in ["codex", "claude"] {
+            let mut malformed = draft.clone();
+            malformed["value"][provider]
+                .as_object_mut()
+                .unwrap()
+                .remove("limit_examples");
+            let error = validate(malformed).unwrap_err();
+            assert_eq!(
+                error,
+                format!("value.{provider}: missing field `limit_examples`")
+            );
+        }
+    }
+
+    #[test]
+    fn authored_limit_patterns_reject_ordinary_provider_failures() {
+        let draft = serde_json::to_value(compiled_seat_limit_wordings()).unwrap();
+        for provider in ["codex", "claude"] {
+            let mut broad = draft.clone();
+            broad["value"][provider]["limit_pattern"] = json!(".");
+            let problem = format!("{provider}.limit_pattern matches ordinary failure");
+
+            for error in [
+                validate(broad.clone()).unwrap_err(),
+                validate_baseline(&broad).unwrap_err().to_string(),
+            ] {
+                assert!(error.starts_with(&problem), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn seat_limit_default_matches_the_authored_baseline() {
+        let baseline =
+            boss_testing::repo_root().join("infra/platform/rules/seat-limit-wordings.toml");
+        let text = std::fs::read_to_string(baseline).unwrap();
+        let authored: toml::Table = toml::from_str(&text).unwrap();
+        let authored = serde_json::to_value(authored).unwrap();
+        validate(authored.clone()).unwrap();
+
+        let default = compiled_seat_limit_wordings();
+        assert_eq!(serde_json::to_value(&default).unwrap(), authored);
+        assert_eq!(default.version, 2);
+    }
+
+    #[test]
+    fn seat_limit_default_preserves_provider_wordings_and_reset_clauses() {
+        let default = compiled_seat_limit_wordings();
+        let rule =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &default)
+                .unwrap();
+        assert_eq!(
+            rule.source,
+            RuntimeRuleSource::CompiledDefault(RuntimeRuleFallback::Unavailable)
+        );
+        for provider in [&rule.value.codex, &rule.value.claude] {
+            for wording in [
+                "RATE_LIMIT exceeded",
+                "flex capacity unavailable",
+                "at capacity",
+                "model capacity",
+                "server overloaded",
+                "too many requests",
+                "quota exceeded",
+                "currently experiencing high load",
+                "session-limit reached",
+                "You've hit your weekly limit",
+            ] {
+                assert!(provider.is_limit(wording), "{wording}");
+            }
+            assert_eq!(
+                provider.reset_hint("Daily limit. Try again at 2026-11-30T08:15:00Z."),
+                Some("Try again at 2026-11-30T08:15:00Z")
+            );
+            assert_eq!(
+                provider.reset_hint("You've hit your weekly limit · resets 6:20am (UTC)"),
+                Some("resets 6:20am (UTC)")
+            );
+            for wording in [
+                "resets 6am (UTC)",
+                "Daily limit. Try again at 6am (UTC)",
+                "Daily limit. Resets 6am (PST)",
+                "Daily limit. Resets at 2026-11-30T08:15:00Zextra",
+            ] {
+                assert_eq!(provider.reset_hint(wording), None, "{wording}");
+            }
+        }
+        assert!(rule.value.claude.is_limit("Limit reached"));
+        assert!(!rule.value.codex.is_limit("Limit reached"));
+        assert!(!rule.value.claude.is_limit("The seat resumed successfully"));
+    }
+
+    /// Backlog 2d79f0f3, review 869da83a B1 (2026-12-04): Claude B's CLI
+    /// printed "You've hit your weekly limit · resets Dec 7, 6am (UTC)" on
+    /// every turn from 08:35Z, and v1's reset pattern captured nothing from
+    /// it. The loop reads a reset only out of the hints this pattern hands
+    /// it, so no note, beat or alarm carried one. v2 captures the dated
+    /// clause whole; the loop's shell judges the date itself.
+    #[test]
+    fn seat_limit_v2_captures_the_dated_reset_clause() {
+        let default = compiled_seat_limit_wordings();
+        assert_eq!(default.version, 2);
+        let rule =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &default)
+                .unwrap();
+        for provider in [&rule.value.codex, &rule.value.claude] {
+            assert_eq!(
+                provider.reset_hint("You've hit your weekly limit · resets Dec 7, 6am (UTC)"),
+                Some("resets Dec 7, 6am (UTC)")
+            );
+            assert_eq!(
+                provider.reset_hint("Weekly limit reached · resets September 30, 11:45pm (UTC)"),
+                Some("resets September 30, 11:45pm (UTC)")
+            );
+            for wording in [
+                "Weekly limit reached · resets Dec 7, 6am (PST)",
+                "Weekly limit reached · resets Dec 7 (UTC)",
+                "Weekly limit reached · resets at Dec 7, 6am (UTC)",
+                "Weekly limit reached · resets Dec 7, 6am (UTC) for now",
+            ] {
+                assert_eq!(provider.reset_hint(wording), None, "{wording}");
+            }
+        }
+    }
+
+    fn row(version: i32) -> OperatingRule {
+        OperatingRule {
+            name: "seat-limit-wordings".into(),
+            version,
+            reader: "factory-loop".into(),
+            kind: "seat-limit-wordings".into(),
+            owner_station: "operations".into(),
+            value: json!({
+                "codex": {
+                    "limit_pattern": "rate limit",
+                    "limit_examples": ["Rate limit reached"]
+                },
+                "claude": {
+                    "limit_pattern": "weekly limit",
+                    "limit_examples": ["Weekly limit reached"],
+                    "reset": {
+                        "pattern": "resets (?<reset>[0-9]{2}:[0-9]{2} UTC)",
+                        "examples": [{
+                            "message": "Weekly limit reached, resets 06:00 UTC",
+                            "expected": "06:00 UTC"
+                        }]
+                    }
+                }
+            }),
+            why: "test fixture".into(),
+        }
+    }
+
+    #[test]
+    fn seat_limit_reader_uses_validated_provider_patterns_from_the_live_row() {
+        let default = row(1);
+        let lineage = OperatingRuleLineage {
+            active: Some(row(2)),
+            versions: Vec::new(),
+            next_before: None,
+        };
+        let rule = resolve_seat_limit_wordings(Ok(&lineage), None, &default).unwrap();
+        assert_eq!(rule.source, RuntimeRuleSource::Live);
+        assert_eq!(rule.row.version, 2);
+        assert!(rule.value.codex.is_limit("RATE LIMIT reached"));
+        assert!(!rule.value.codex.is_limit("Weekly limit reached"));
+        assert_eq!(
+            rule.value
+                .claude
+                .reset_hint("Weekly limit reached, resets 06:00 UTC"),
+            Some("06:00 UTC")
+        );
+        assert_eq!(rule.value.claude.reset_hint("resets 06:00 UTC"), None);
+    }
+
+    #[test]
+    fn seat_limit_reader_uses_shared_validation_and_distinguishes_refusal() {
+        let default = row(1);
+        let cached = row(2);
+        let mut bad = row(3);
+        bad.value["claude"]["reset"]["pattern"] = json!("resets [0-9]{2}:[0-9]{2} UTC");
+        assert!(validate(serde_json::to_value(&bad).unwrap()).is_err());
+        let lineage = OperatingRuleLineage {
+            active: Some(bad),
+            versions: Vec::new(),
+            next_before: None,
+        };
+        let rule = resolve_seat_limit_wordings(Ok(&lineage), Some(&cached), &default).unwrap();
+        assert_eq!(
+            rule.source,
+            RuntimeRuleSource::Cached(RuntimeRuleFallback::InvalidActiveVersion)
+        );
+        let rule =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &default)
+                .unwrap();
+        assert_eq!(
+            rule.source,
+            RuntimeRuleSource::CompiledDefault(RuntimeRuleFallback::Unavailable)
+        );
+        assert!(matches!(
+            resolve_seat_limit_wordings(
+                Err(RuntimeRuleReadError::Refused),
+                Some(&cached),
+                &default
+            ),
+            Err(RuntimeRuleError::ReadRefused)
+        ));
+    }
 }

@@ -1,9 +1,14 @@
 //! Conditional metadata writes and their immutable, actor-bound receipts.
 //! The row, receipt and events commit together (design 2bd4a54e).
-use boss_core::job::{Job, JobId, JobStatus};
+use boss_core::{
+    event::Event,
+    job::{Job, JobId, JobStatus},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::{packet_budget, port::JobsError};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +16,16 @@ pub struct Expected {
     pub present: bool,
     #[serde(default)]
     pub value: Value,
+}
+
+/// A read of one step on the packet whose metadata is being changed.
+/// The adapter compares it under its write lock as part of the command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepExpectation {
+    pub id: boss_core::job::StepId,
+    pub status: boss_core::job::StepStatus,
+    pub metadata: std::collections::BTreeMap<String, Expected>,
 }
 
 /// One presence/value contract for conditional writes and translation
@@ -51,6 +66,8 @@ pub struct Command {
     pub immutable_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guarded_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_step: Option<StepExpectation>,
 }
 
 impl Command {
@@ -62,6 +79,17 @@ impl Command {
         }
         if self.expected.is_empty() || self.patch.is_empty() {
             return Err("conditional metadata requires nonempty expected and patch objects");
+        }
+        if let Some(step) = &self.expected_step {
+            if self.contract_version != 2
+                || step.id.inner().as_uuid().is_nil()
+                || step.metadata.is_empty()
+            {
+                return Err(
+                    "a conditional step read requires version 2, a step id, and metadata expectations",
+                );
+            }
+            validate_expectations(&step.metadata)?;
         }
         if (self.contract_version == 1 && !self.guarded_keys.is_empty())
             || self
@@ -149,6 +177,16 @@ pub const RECEIPT_LINK: &str = "_conditional_receipt_event_id";
 
 #[cfg(feature = "postgres")]
 pub(crate) mod replay;
+
+/// Judge the state against the current row and the receipt against the
+/// hard event bound. Only the state can grow the packet.
+pub(crate) fn admit_events(
+    [state, marker]: &[Event; 2],
+    current_metadata: &Value,
+) -> Result<(), JobsError> {
+    packet_budget::admit_against(state, current_metadata).map_err(JobsError::OverBudget)?;
+    packet_budget::admit(marker, false).map_err(JobsError::OverBudget)
+}
 
 /// The existing state fact and original receipt form one transaction record.
 /// Version1 keeps its historical serialized receipt shape.

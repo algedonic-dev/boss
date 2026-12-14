@@ -95,7 +95,7 @@ disks = [{ model = "KINGSTON SNV3S1000G", size_bytes = 1000204886016 }]
 }
 
 #[test]
-fn the_trees_estate_names_the_disks_of_every_talos_node() {
+fn the_trees_estate_names_disks_where_a_host_read_can_list_them() {
     let file = boss_testing::repo_root().join("infra/estate/estate.toml");
     let rows = boss_jobs::estate_seed::load_estate_toml(&file).expect("the tree's estate parses");
     let talos: Vec<_> = rows
@@ -103,15 +103,21 @@ fn the_trees_estate_names_the_disks_of_every_talos_node() {
         .filter(|r| r.role.starts_with("talos-"))
         .collect();
     assert!(talos.len() >= 5, "the cluster's nodes: {}", talos.len());
-    for n in talos {
+    let forge = rows
+        .iter()
+        .find(|r| r.role == "forge")
+        .expect("the estate declares the forge");
+    let reads = talos
+        .into_iter()
+        .map(|node| (node, format!("boss ops forge talos-get {} disks", node.id)))
+        .chain([(forge, "boss ops forge list-block-devices".into())]);
+    for (n, read) in reads {
         let disks = n.disks.as_deref().unwrap_or_default();
         assert!(
             !disks.is_empty(),
-            "{} is a Talos node and declares no disks in {} — read them with \
-             `boss ops forge talos-get {} disks` and declare each physical drive",
+            "{} declares no disks in {} — read them with `{read}` and declare each physical drive",
             n.id,
-            file.display(),
-            n.id
+            file.display()
         );
     }
 }

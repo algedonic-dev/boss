@@ -112,15 +112,24 @@ pub fn is_step_race(body: &Value) -> bool {
 /// could reopen the step to those records after a release (re-review
 /// 211cbae4 B1), and one that could add it could close them on a step
 /// nobody claimed.
+///
+/// `held_for_parent_route` links a route wait to the pop that observed
+/// it. Its writer is the return transaction (aae79d4d).
+///
+/// The step's agent block is the protocol's as well, and its keys are
+/// [`crate::agent_spec::KEYS`], read from there by
+/// [`protocol_keys_changed`] rather than copied here.
 pub const PROTOCOL_KEYS: &[&str] = &[
     crate::qualified_slice::CONTRACT_KEY,
     crate::qualified_slice::RECORD_KEY,
     "outcome_kind",
     "audience",
+    crate::eligibility::WORKFLOW_KEY,
     crate::written_by::KEY,
     crate::credential_executor::KEY,
     crate::records_before_claim::KEY,
     crate::records_before_claim::CLAIMED_KEY,
+    crate::station_returns::HELD_FOR_PARENT_ROUTE,
 ];
 
 /// The hint a refused protocol key carries, on both doors.
@@ -128,12 +137,22 @@ pub const PROTOCOL_KEYS_HINT: &str = "these metadata keys belong to the pinned p
      its reserved source writer, and ordinary writers may not set, change or delete them. Send the stored value back \
      unchanged, or leave the key out of a merge.";
 
-/// PURE: the [`PROTOCOL_KEYS`] whose value in `after` (the row as the
-/// write would leave it) differs from `stored` — added, changed or
-/// removed. Empty for an unchanged re-send.
+/// PURE: the [`PROTOCOL_KEYS`] and agent block keys whose value in
+/// `after` (the row as the write would leave it) differs from `stored` —
+/// added, changed or removed. Empty for an unchanged re-send.
+///
+/// WHY THE AGENT BLOCK (backlog da0ee45e). `agent_profile` reading
+/// `reviewer` is what bars a car's latest editor from its review on a
+/// row that declares no `eligibility` ([`crate::eligibility::is_review`]).
+/// Measured through the router on Postgres, 2026-12-14: that editor's
+/// claim answered 403, its PATCH `{"agent_profile":"builder"}` answered
+/// 204, and the same claim then answered 200. The whole block is frozen,
+/// because [`crate::agent_spec::projected`] reads its keys together and
+/// only the registry's materialisation writes them.
 pub fn protocol_keys_changed(stored: &Value, after: &Value) -> Vec<&'static str> {
     PROTOCOL_KEYS
         .iter()
+        .chain(&crate::agent_spec::KEYS)
         .copied()
         .filter(|k| stored.get(k) != after.get(k))
         .collect()
@@ -326,6 +345,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parent_route_wait_evidence_is_owned_by_the_return_transaction() {
+        let stored = json!({"held_for_parent_route": {"station": "parent", "outcome": "done"}});
+        let unrelated_note = json!({"note": "reviewed"});
+        assert!(protocol_keys_changed(&json!({}), &unrelated_note).is_empty());
+        assert!(protocol_keys_changed(&stored, &stored).is_empty());
+        assert_eq!(
+            protocol_keys_changed(&json!({}), &stored),
+            ["held_for_parent_route"]
+        );
+        assert_eq!(
+            protocol_keys_changed(&stored, &unrelated_note),
+            ["held_for_parent_route"]
+        );
+    }
+
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
     }
@@ -472,6 +507,22 @@ mod tests {
             protocol_keys_changed(&json!({}), &json!({"audience": {"individual": "emp-tech"}})),
             vec!["audience"]
         );
+    }
+
+    /// The step's agent block is the protocol's (backlog da0ee45e): each
+    /// of its keys is named when written in, rewritten or removed.
+    #[test]
+    fn every_agent_block_key_is_a_protocol_key() {
+        for key in crate::agent_spec::KEYS {
+            let stored = json!({key: "as projected"});
+            assert!(protocol_keys_changed(&stored, &stored).is_empty());
+            assert_eq!(
+                protocol_keys_changed(&stored, &json!({key: "rewritten"})),
+                vec![key]
+            );
+            assert_eq!(protocol_keys_changed(&stored, &json!({})), vec![key]);
+            assert_eq!(protocol_keys_changed(&json!({}), &stored), vec![key]);
+        }
     }
 
     #[test]

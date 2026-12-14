@@ -17,7 +17,7 @@
 //! reference it is about to hand out.
 
 use async_trait::async_trait;
-use boss_core::evidence::{EvidenceStore, JSON_MIME, PutRefusal, Stored};
+use boss_core::evidence::{EvidenceStore, GetRefusal, JSON_MIME, PutRefusal, Stored};
 use std::io::Write;
 use uuid::Uuid;
 
@@ -100,8 +100,10 @@ impl EvidenceStore for FileStore<'_> {
         })
     }
 
-    async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, String> {
-        let signer = identity::apply(self.signature.clone()).map_err(|e| format!("{e:#}"))?;
+    async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, GetRefusal> {
+        let unreadable = GetRefusal::Unreadable;
+        let signer =
+            identity::apply(self.signature.clone()).map_err(|e| unreadable(format!("{e:#}")))?;
         let url = format!("{}/api/files/{file_id}", self.content_base);
         let mut response = self
             .http
@@ -109,10 +111,21 @@ impl EvidenceStore for FileStore<'_> {
             .header("x-boss-user", identity::header(&signer))
             .send()
             .await
-            .map_err(|e| format!("GET {url}: {e:#}"))?;
+            .map_err(|e| unreadable(format!("GET {url}: {e:#}")))?;
         let status = response.status();
+        // The store's own two answers for bytes it does not hold: 404
+        // for an id it never stored, 410 for one detached or whose bytes
+        // were collected (boss-content files/http.rs `download`). Every
+        // other failure says nothing about the reference (backlog
+        // 065b9d3c), so a reader counts it unknown, never refuted.
+        if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        ) {
+            return Err(GetRefusal::Absent(format!("GET {url} -> {status}")));
+        }
         if !status.is_success() {
-            return Err(format!("GET {url} -> {status}"));
+            return Err(unreadable(format!("GET {url} -> {status}")));
         }
         // Bounded by what the store can hold: a reference's own count is
         // checked by the caller, and no answer may exhaust memory first.
@@ -120,13 +133,13 @@ impl EvidenceStore for FileStore<'_> {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| format!("GET {url}: reading the body: {e:#}"))?
+            .map_err(|e| unreadable(format!("GET {url}: reading the body: {e:#}")))?
         {
             if bytes.len() as u64 + chunk.len() as u64 > crate::attach::largest_file() {
-                return Err(format!(
+                return Err(unreadable(format!(
                     "GET {url} served more than the {} bytes the store can hold",
                     crate::attach::largest_file()
-                ));
+                )));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -340,7 +353,11 @@ mod tests {
             panic!("an unnamed writer is a refusal, not a value held elsewhere");
         };
         assert!(err.contains("name yourself first"), "{err}");
-        let err = store.get(Uuid::nil()).await.unwrap_err();
+        // Unread, not absent: an unnamed caller learns nothing about the
+        // file (backlog 065b9d3c).
+        let GetRefusal::Unreadable(err) = store.get(Uuid::nil()).await.unwrap_err() else {
+            panic!("an unnamed reader could not ask, so it found nothing absent");
+        };
         assert!(err.contains("name yourself first"), "{err}");
     }
 

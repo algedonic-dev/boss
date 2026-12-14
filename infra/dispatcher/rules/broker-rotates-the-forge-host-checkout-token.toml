@@ -14,18 +14,23 @@
 # this Secret through the forge's admin kubeconfig (Q1, David: yes),
 # installs the value into ~david/.config/boss/forge-checkout.token
 # behind a git credential helper, proves it by effect, and completes
-# the rotation packet's `delivered` step with the last eight it
+# the rotation packet's `delivered` step with the fingerprint it
 # installed. `delivery = "off-host"` tells the handler to stop after
 # verify on THIS firing; the revoke runs on the second rule,
 # `broker-revokes-the-forge-host-checkout-token-on-delivery`, which
 # hands the handler this same declaration (pinned equal by
 # crates/core/boss-dispatcher/tests/forge_host_checkout_token_rules.rs).
 #
-# THE OLD TOKEN (D3). Nobody holds its name. The deposit records the
-# last eight of the value the host holds on the forge-converge packet
-# (`checkout_token_last_eight`); the scoper puts those eight characters
-# in the scope step's `old_token_last_eight`, and the handler resolves
-# them against the issuer's ledger, refusing zero matches, several, its
+# THE OLD TOKEN (D3). The scoper names it in the scope step's
+# `old_token` by its forge NAME, which the forge shows its admin beside
+# the token (design c55a1862 D4); a token the broker minted is named
+# the Secret's name plus the first eight of its rotation's packet id
+# (rotation_token_name). The deposit records only a sha256 fingerprint
+# of the value the host holds on the forge-converge packet
+# (`checkout_token_fingerprint`): until backlog 0d9a9b86 car 2 it
+# recorded the last eight, for the scope's `old_token_last_eight`, and
+# so published them on every packet. The handler resolves the name
+# against the issuer's ledger, refusing zero matches, several, its
 # own replacement, and anything `spare` names — the tokens another
 # consumer is DECLARED to hold (Q2, David: a leaked token no declared
 # holder matches is revoked; one declared elsewhere gets its own
@@ -57,7 +62,8 @@ fired it and spawns nothing. Design 1c90d183 (2026-09-26).
 # v3 (design db018094, backlog ca356c79, 2026-10-10): `spare` learns
 # `boss-gcp-root-tree-token-*`, the read-only token root on boss-gcp
 # fetches its tree with — another token of the same forge user.
-version = 3
+version = 4
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "forge-host-checkout-token"'
 [[rule.do]]

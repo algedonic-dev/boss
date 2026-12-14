@@ -47,7 +47,8 @@ routing inside either protocol: the flatten's own row owns survey ->
 fold -> curate -> verify -> review. Redelivery-safe: a flatten already
 open for the same release suppresses a twin.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "jobs.job.closed"
 when = 'kind = "cut-a-release" AND outcome = "released" AND NOT open_job_exists("doc-flatten", id)'
 [[rule.do]]

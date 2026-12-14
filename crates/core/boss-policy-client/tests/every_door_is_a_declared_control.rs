@@ -79,8 +79,9 @@ const RAW_ASKS: &[RawAsk] = &[
     RawAsk {
         file: "crates/core/boss-views/src/query.rs",
         mentions: 1,
-        digest: "3c00822ae37dab92",
-        why: "a View names its own source resource — data, unmeasured",
+        digest: "47919facd203f6da",
+        why: "the row-scoping helper takes a Resource; the closed ViewSource mapping \
+              counts only declared read controls, pinned in boss-views",
     },
     RawAsk {
         file: "crates/core/boss-policy-client/src/engine.rs",

@@ -132,6 +132,78 @@ mod evidence_tests {
         assert_ne!(held[0], held[1], "never borrow another packet's attachment");
         server.abort();
     }
+
+    /// A FORGE THAT NEVER ANSWERS (backlog df63e98c). The pass reads each
+    /// request's branch with `git ls-remote` while it holds gate-line.lock,
+    /// and that read had no deadline, so a forge that took the connection
+    /// and said nothing held every launch until the conductor restarted.
+    /// The read is bounded, and its timeout is a refusal that names what
+    /// timed out — never an answer: not the branch absent (which settles
+    /// the request), not an empty list. A plain error retains the request,
+    /// so the next pass reads the forge again. Time is paused, so the
+    /// deadline is reached at once; the listener completes git's connection
+    /// and never reads or writes, the silent forge's own shape.
+    #[tokio::test(start_paused = true)]
+    async fn a_forge_that_never_answers_is_a_named_refusal_not_an_answer() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let forge = format!("http://{}/boss.git", silent.local_addr().unwrap());
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--initial-branch=main"][..],
+            &["remote", "add", "origin", forge.as_str()][..],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(checkout.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        // Nothing may be retained from a read that never answered, so
+        // these doors lead nowhere.
+        let doors = Doors {
+            http: &client,
+            jobs_base: "http://127.0.0.1:9".into(),
+            content_base: "http://127.0.0.1:9".into(),
+            caller: Some(identity::Caller {
+                id: identity::CONDUCTOR.into(),
+                source: identity::Source::Env,
+            }),
+            native_args: Vec::new(),
+            create_program: None,
+        };
+        let head = "a".repeat(40);
+        let mut report = Report::default();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            exact_branch(
+                &doors,
+                checkout.path(),
+                "fixture-packet",
+                "fixture",
+                &head,
+                &mut report,
+            ),
+        )
+        .await
+        .expect("a forge that never answers must not hold the pass for ten minutes");
+        let error = read.expect_err("a read that never answered is no answer");
+        assert!(
+            error.downcast_ref::<NeverLaunches>().is_none(),
+            "a timeout proves nothing about the branch, so the request is retained: {error:#}"
+        );
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("timed out after 10s")
+                && reason.contains("git ls-remote origin HEAD refs/heads/fixture"),
+            "the refusal names what timed out: {reason}"
+        );
+        assert!(report.reads.is_empty(), "{:?}", report.reads);
+        drop(silent);
+    }
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -150,7 +222,9 @@ pub(super) struct Report {
     /// any that failed, with the error (backlog 9f510bcf).
     pub annotated: Vec<Value>,
     /// Requests this pass kept waiting ONLY for a bay, in the bay line's
-    /// order: `{packet, position, reason}` (backlog 64d960e7).
+    /// order: `{packet, position, reason}` (backlog 64d960e7), and what its
+    /// waiter is told beside them (80f63289): `running`, `capacity`, and
+    /// `oldest_accepted_at`, the oldest request waiting only for a bay.
     pub waiting: Vec<Value>,
     /// The `gate_queue_place` writes this pass made — `{packet, place}`,
     /// a null place for a deletion — and any that failed, with the error.
@@ -217,8 +291,9 @@ fn retained_writes(
 }
 
 /// PURE: the metadata writes that make each waiting request say where it
-/// stands in the bay line and why (backlog 64d960e7): `{position,
-/// reason}` under `gate_queue_place`, written when it changes, deleted
+/// stands in the bay line and why (backlog 64d960e7): its waiting entry,
+/// `{position, reason, running, capacity, oldest_accepted_at}`, under
+/// `gate_queue_place`, written when it changes, deleted
 /// once the packet no longer waits for a bay (it launched, was settled,
 /// or is retained with a reason of its own). An unchanged place is not
 /// rewritten, so the audit log records each move, not each pass. Another
@@ -245,7 +320,12 @@ fn place_writes(gates: &[Value], report: &Report) -> Vec<(String, Value)> {
                 .waiting
                 .iter()
                 .find(|w| w.get("packet").and_then(Value::as_str) == Some(packet))
-                .map(|w| json!({"position": w["position"], "reason": w["reason"]}));
+                .and_then(Value::as_object)
+                .map(|w| {
+                    let mut place = w.clone();
+                    place.remove("packet");
+                    Value::Object(place)
+                });
             let body = match (place, carried) {
                 (Some(place), Some(carried)) if &place == carried => return None,
                 (Some(place), _) => place,
@@ -303,9 +383,9 @@ async fn annotate(
     }
 }
 
-/// The drain rank (`top_board::priority_rank`) of each item the waiting
-/// requests answer, read once per item for the bay line's order (backlog
-/// 64d960e7). NEVER FATAL, as the dock walk's own `item_ranks` is not:
+/// The priority (`top_board::priority_of`, the number) of each item the
+/// waiting requests answer, read once per item for the bay line's order
+/// (backlog 64d960e7). NEVER FATAL, as the dock walk's own `item_ranks` is not:
 /// ordering decides who goes first, not who goes, so an item that cannot
 /// be read is recorded on the report and its request ranks standard.
 async fn item_ranks_on(
@@ -313,7 +393,7 @@ async fn item_ranks_on(
     rows: &[&Value],
     cars: &[Value],
     report: &mut Report,
-) -> std::collections::HashMap<String, u8> {
+) -> std::collections::HashMap<String, boss_core::job::Priority> {
     let mut ranks = std::collections::HashMap::new();
     for row in rows {
         let car = super::line_order::car_of(row, cars);
@@ -325,7 +405,7 @@ async fn item_ranks_on(
         }
         match api(http, reqwest::Method::GET, &format!("/api/jobs/{item}"), None).await {
             Ok(Some(packet)) => {
-                ranks.insert(item.to_owned(), crate::top_board::priority_rank(&packet));
+                ranks.insert(item.to_owned(), crate::top_board::priority_of(&packet));
             }
             Ok(None) => report.reads.push(
                 json!({"operation":"bay-order-item","item":item,"error":"no document; ranked standard"}),
@@ -412,6 +492,11 @@ fn firing_digest(operation: &str, reply: Option<&Value>) -> Value {
     }
 }
 
+/// How long the pass waits for the forge to answer one branch read: room
+/// for a slow forge, and a bound on what a silent one costs the line,
+/// which holds gate-line.lock for the read (backlog df63e98c).
+const EXACT_BRANCH_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn exact_branch(
     http: &Doors<'_>,
     checkout: &Path,
@@ -431,10 +516,22 @@ async fn exact_branch(
     command
         .current_dir(checkout)
         .args(["ls-remote", "origin", "HEAD", reference.as_str()]);
-    let output = tokio::process::Command::from(command)
+    // Bounded (backlog df63e98c): the pass holds gate-line.lock while it
+    // reads, so an unbounded read of a forge that never answers held every
+    // launch until the conductor restarted. A timeout is a refusal naming
+    // the read, never an answer — the request is retained and the next
+    // pass reads again; dropping the read kills git (`kill_on_drop`).
+    let read = tokio::process::Command::from(command)
         .kill_on_drop(true)
-        .output()
-        .await?;
+        .output();
+    let Ok(output) = tokio::time::timeout(EXACT_BRANCH_READ_LIMIT, read).await else {
+        bail!(
+            "exact source branch read timed out after {}s: git ls-remote origin HEAD {reference} \
+             never answered; the request is retained and the next pass reads the forge again",
+            EXACT_BRANCH_READ_LIMIT.as_secs()
+        );
+    };
+    let output = output?;
     // The content store's digest is global, but attachment reuse is deliberately
     // target-scoped. Retain the packet provenance, not an unbound identical read
     // that a previous gate already owns (74778aad, measured c9 HTTP409).
@@ -468,9 +565,10 @@ async fn exact_branch(
 }
 
 /// A refusal the pass PROVED permanent, with the read that proved it
-/// (backlog 5db91d0e). Three build one: a positive forge answer, a
-/// source head that disagrees with the immutable request, and a car
-/// already green at the request's exact head (backlog 48b1b7b4). Every
+/// (backlog 5db91d0e). Among them: a positive forge answer, a source
+/// head that disagrees with the immutable request, a car already green
+/// at the request's exact head (backlog 48b1b7b4), and a train judged or
+/// closed while its gate waited (bb8354b1). Every
 /// other refusal stays a plain error and its request is retained.
 #[derive(Debug)]
 struct NeverLaunches {
@@ -483,6 +581,29 @@ impl std::fmt::Display for NeverLaunches {
     }
 }
 impl std::error::Error for NeverLaunches {}
+
+/// A send refused because the request is bound to a node that is no
+/// longer a gate host (review f5092a61 F3) is a fourth proof: the binding
+/// is in the immutable request, so it never launches and is settled with
+/// its node. Any other send error is returned as it came.
+fn never_if_unhosted(error: anyhow::Error, packet: &str) -> anyhow::Error {
+    let Some(node) = error
+        .chain()
+        .find_map(|c| c.downcast_ref::<super::bay::NotAGateHost>())
+        .map(|refused| refused.node.clone())
+    else {
+        return error;
+    };
+    NeverLaunches {
+        because: format!(
+            "the request is bound to node {node}, which is no longer a gate host; its bytes \
+             are immutable, so it can never launch and needs a new submission"
+        ),
+        evidence: json!({"operation":"gate-host-binding","packet":packet,"node":node,
+            "refusal":format!("{error:#}")}),
+    }
+    .into()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum BranchAnswer {
@@ -702,7 +823,16 @@ pub(super) async fn observation_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Value {
     let mut report = Report::default();
-    let result = pass_inner(http, checkout, namespace, max, now, &mut report).await;
+    let result = pass_inner(
+        http,
+        checkout,
+        namespace,
+        max,
+        now,
+        &boss_clock_client::wall_now,
+        &mut report,
+    )
+    .await;
     json!({"contract_version":1,"state":if result.is_ok(){"completed"}else{"unknown"},
         "observed_at":now,"source_build":crate::built_from::built_from(),"report":report,
         "error":result.err().map(|error|format!("{error:#}"))})
@@ -716,8 +846,23 @@ pub(super) async fn pass_on(
     max: usize,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Report> {
+    pass_on_sending_at(http, checkout, namespace, max, now, &move || now).await
+}
+
+/// A pass whose clock at send is `send_clock`, not the pass's `now`: a
+/// pass that starts before 14:00Z and reaches the send after it (review
+/// 4c66f724).
+#[cfg(test)]
+pub(super) async fn pass_on_sending_at(
+    http: &Doors<'_>,
+    checkout: &Path,
+    namespace: &str,
+    max: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    send_clock: SendClock<'_>,
+) -> Result<Report> {
     let mut report = Report::default();
-    let result = pass_inner(http, checkout, namespace, max, now, &mut report).await;
+    let result = pass_inner(http, checkout, namespace, max, now, send_clock, &mut report).await;
     if let Err(error) = result {
         bail!(
             "resident gate supervision UNKNOWN: {error:#}; complete observation {}",
@@ -726,6 +871,11 @@ pub(super) async fn pass_on(
     }
     Ok(report)
 }
+
+/// The wall clock read at the moment of a send, not when the pass began:
+/// a pass waits on the line lock and reads before it sends (review
+/// 4c66f724). The resident's is `boss_clock_client::wall_now`.
+pub(super) type SendClock<'a> = &'a (dyn Fn() -> chrono::DateTime<chrono::Utc> + Sync);
 
 /// One pass: the line, then each packet's retained reason written onto
 /// it — only when the line was decided, since an UNKNOWN pass has not
@@ -736,13 +886,17 @@ async fn pass_inner(
     namespace: &str,
     max: usize,
     now: chrono::DateTime<chrono::Utc>,
+    send_clock: SendClock<'_>,
     report: &mut Report,
 ) -> Result<()> {
     if max == 0 {
         bail!("gate capacity is zero");
     }
     let gates = pages(http, "kind=gate-run&status=open", report).await?;
-    pass_line(http, checkout, namespace, max, now, report, &gates).await?;
+    pass_line(
+        http, checkout, namespace, max, now, send_clock, report, &gates,
+    )
+    .await?;
     annotate(http, &gates, report, now).await;
     Ok(())
 }
@@ -753,6 +907,7 @@ async fn pass_line(
     namespace: &str,
     max: usize,
     now: chrono::DateTime<chrono::Utc>,
+    send_clock: SendClock<'_>,
     report: &mut Report,
     gates: &[Value],
 ) -> Result<()> {
@@ -925,6 +1080,8 @@ async fn pass_line(
     };
     // A possibly sent invocation still owns one admission even when a
     // current list cannot prove whether its delayed create will arrive.
+    // If it is a trial arm, it also holds the trial's one arm.
+    let mut retained_arm: Option<String> = None;
     for row in gates {
         let Some(md) = row.get("metadata") else {
             bail!("gate capacity row lacks metadata");
@@ -959,6 +1116,12 @@ async fn pass_line(
         .await;
         if let Err(error) = no_child {
             occupied += 1;
+            if md
+                .get(crate::gate::trial_arm::KEY)
+                .is_some_and(|held| !held.is_null())
+            {
+                retained_arm = row.get("id").and_then(Value::as_str).map(str::to_string);
+            }
             report.retained.push(json!({"packet":row["id"],"reason":format!("possible native occupancy retained: {error:#}")}));
         }
     }
@@ -977,6 +1140,37 @@ async fn pass_line(
             .iter()
             .find(|g| g.get("id").and_then(Value::as_str) == Some(packet))
     };
+    // THE TRIAL'S ONE ARM, as the sender sees it (review d8454f22 finding
+    // 1): a live gate Job handed an arm (BOSS_TRIAL_ARM in its env), a
+    // live Job whose packet records one, or a possibly sent arm retained
+    // above. The pass adds any arm it sends below, so two arms accepted
+    // on different heads never both take capacity.
+    let mut arm_live: Option<String> = native
+        .iter()
+        .filter(|job| super::bay::job_live(job))
+        .find_map(|job| {
+            let packet = job
+                .pointer("/metadata/labels/boss.dev~1packet")
+                .and_then(Value::as_str)?;
+            let handed = job
+                .pointer("/spec/template/spec/containers")
+                .and_then(Value::as_array)
+                .is_some_and(|containers| {
+                    containers.iter().any(|c| {
+                        c.get("env").and_then(Value::as_array).is_some_and(|env| {
+                            env.iter().any(|e| {
+                                e.get("name").and_then(Value::as_str) == Some("BOSS_TRIAL_ARM")
+                            })
+                        })
+                    })
+                });
+            let recorded = row_of(packet).is_some_and(|row| {
+                row.pointer(&format!("/metadata/{}", crate::gate::trial_arm::KEY))
+                    .is_some_and(|held| !held.is_null())
+            });
+            (handed || recorded).then(|| packet.to_string())
+        })
+        .or(retained_arm);
     let ranked_rows: Vec<&Value> = accepted
         .iter()
         .map(|(_, packet, _)| packet.as_str())
@@ -995,13 +1189,24 @@ async fn pass_line(
         .map(|(at, packet, submission)| (standing_of(&packet, at), at, packet, submission))
         .collect();
     line.sort_by(|a, b| (a.0.tier, a.1, &a.2).cmp(&(b.0.tier, b.1, &b.2)));
+    let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
     for (standing, accepted_at, packet, submission) in line {
         // A request that has waited past the bound counts no dock claim
         // ahead of itself; a waiting train still does (backlog 7c2ad89b).
         // The same bound put it in the front tier above, so the requests
         // that pass the dock are exactly the ones at the head of the line.
-        let dock_ahead = super::line_order::dock_ahead_of(dock, accepted_at, now, bound_mins);
-        let ahead = train_claims.len() + usize::from(main_ahead) + dock_ahead;
+        let is_train = standing.tier == super::line_order::Tier::Train;
+        let (requester, trains_ahead, reserve_main, dock_ahead) = if is_train {
+            (Requester::Train, 0, false, 0)
+        } else {
+            (
+                Requester::Car,
+                train_claims.len(),
+                main_ahead,
+                super::line_order::dock_ahead_of(dock, accepted_at, now, bound_mins),
+            )
+        };
+        let ahead = trains_ahead + usize::from(reserve_main) + dock_ahead;
         let mut launch_recorded = false;
         let attempt: Result<bool> = async {
             let current = read_on(http, &packet).await?;
@@ -1028,6 +1233,11 @@ async fn pass_line(
             let source =
                 model::source_metadata(current.get("metadata").context("gate lost metadata")?)
                     .map_err(anyhow::Error::msg)?;
+            if source["gate_queue_selection"].as_str() == Some(super::line_order::TRAIN_FULL_BAY)
+                && !is_train
+            {
+                bail!("train queue submission for {packet} has mismatched identity");
+            }
             let branch = source
                 .get("branch")
                 .and_then(Value::as_str)
@@ -1038,6 +1248,32 @@ async fn pass_line(
                     .reads
                     .push(json!({"operation":"observed-native","packet":packet,"name":name}));
                 return Ok(false);
+            }
+            if is_train {
+                let train_id = super::line_order::queued_train(&current)
+                    .context("the queued train's immutable submission no longer agrees")?;
+                let train = read_on(http, train_id).await?;
+                // The train was judged or closed while its gate waited
+                // (forge CI red first, a cancel, the stall rule), and
+                // neither is undone: settled like a moved branch, not
+                // retained on every pass (review 3e407a24 F1).
+                if let Some(ended) = super::line_order::queued_train_ended(&current, &train) {
+                    let ci = crate::train::find_step(&train, "ci", "CI verdict");
+                    return Err(NeverLaunches {
+                        because: format!(
+                            "{ended}, so it owes no train gate and never will; this request \
+                             can never launch"
+                        ),
+                        evidence: json!({"operation":"queued-train-read","packet":packet,
+                            "train":train_id,"status":train["status"],
+                            "ci_step":ci.map(|step| json!({"id":step["id"],
+                                "status":step["status"],"result":step["metadata"]["result"]}))}),
+                    }
+                    .into());
+                }
+                if !super::line_order::queued_train_matches(&current, &train) {
+                    bail!("queued gate {packet} no longer matches an eligible CI step on train {train_id}");
+                }
             }
             source_claim::verify(http, source, &submission.submitted_by, &mut report.reads)
                 .await
@@ -1086,27 +1322,88 @@ async fn pass_line(
                     .into());
                 }
             }
-            if !admits(occupied, ahead, max, Requester::Car) {
+            // A TRIAL ARM IS JUDGED AGAIN AT SEND (review d8454f22
+            // findings 1 and 2): the CLI read the clock and the open arms
+            // once, at submission; this is the moment it would go.
+            let held_arm = current
+                .pointer(&format!("/metadata/{}", crate::gate::trial_arm::KEY))
+                .filter(|held| !held.is_null())
+                .cloned();
+            if let Some(held) = &held_arm {
+                match crate::gate::trial_arm::at_launch(held, now, arm_live.as_deref()) {
+                    crate::gate::trial_arm::AtLaunch::Go => {}
+                    crate::gate::trial_arm::AtLaunch::Wait(reason) => {
+                        let before = report.waiting.len();
+                        report.waiting.push(json!({"packet": packet,
+                            "position": ahead + before + 1, "reason": reason,
+                            "running": occupied, "capacity": max}));
+                        oldest = Some(oldest.map_or(accepted_at, |at| at.min(accepted_at)));
+                        return Ok(false);
+                    }
+                    crate::gate::trial_arm::AtLaunch::Never(because) => {
+                        return Err(NeverLaunches {
+                            because,
+                            evidence: json!({"operation":"trial-arm-window","packet":packet,
+                                "trial_arm":held,"at":now}),
+                        }
+                        .into());
+                    }
+                }
+            }
+            if !admits(occupied, ahead, max, requester) {
                 // Waiting only for a bay: its place and why, for its packet.
                 let before = report.waiting.len();
                 let position = ahead + before + 1;
                 let mut reason = super::line_order::place_text(
                     position,
-                    train_claims.len(),
+                    trains_ahead,
                     dock_ahead,
                     before,
                     &standing.why,
                 );
-                if main_ahead {
+                if reserve_main {
                     reason.push_str("; ");
                     reason.push_str(boss_jobs::full_gate_on_main::OVERDUE_PLACE);
                 }
-                report
-                    .waiting
-                    .push(json!({"packet": packet, "position": position, "reason": reason}));
+                report.waiting.push(
+                    json!({"packet": packet, "position": position, "reason": reason,
+                        "running": occupied, "capacity": max}),
+                );
+                oldest = Some(oldest.map_or(accepted_at, |at| at.min(accepted_at)));
                 return Ok(false);
             }
-            submission::launch_on(http, &packet, now).await?;
+            match &held_arm {
+                // THE WINDOW AGAIN, BY THE CLOCK AT THE SEND (review
+                // 4c66f724): the pass's `now` was read before the line
+                // lock and every read since, so a pass begun at 13:59Z
+                // could otherwise send at 14:00Z or later.
+                Some(held) => {
+                    let at_send = || {
+                        let at = send_clock();
+                        match crate::gate::trial_arm::at_launch(held, at, None) {
+                            crate::gate::trial_arm::AtLaunch::Never(because) => {
+                                Err(NeverLaunches {
+                                    because,
+                                    evidence: json!({"operation":"trial-arm-window",
+                                        "packet":packet,"trial_arm":held,"at":now,
+                                        "judged_at":at}),
+                                }
+                                .into())
+                            }
+                            _ => Ok(()),
+                        }
+                    };
+                    submission::launch_judged_on(http, &packet, now, &at_send)
+                        .await
+                        .map_err(|e| never_if_unhosted(e, &packet))?;
+                    arm_live = Some(packet.clone());
+                }
+                None => {
+                    submission::launch_on(http, &packet, now)
+                        .await
+                        .map_err(|e| never_if_unhosted(e, &packet))?;
+                }
+            }
             Ok(true)
         }
         .await;
@@ -1147,12 +1444,35 @@ async fn pass_line(
             },
         }
     }
+    for waiting in &mut report.waiting {
+        waiting["oldest_accepted_at"] = json!(oldest);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A REQUEST BOUND TO A NODE THE GATES NO LONGER HOST NEVER LAUNCHES
+    /// (review f5092a61 F3): its bytes are immutable, so the send's
+    /// `NotAGateHost` is settled with its node and evidence, not retained
+    /// and retried on every pass. Any other send error is returned as it
+    /// came, so it stays retained.
+    #[test]
+    fn a_send_refused_for_a_node_no_longer_a_gate_host_never_launches() {
+        let refused = anyhow::Error::from(super::super::bay::NotAGateHost { node: "w-4".into() })
+            .context("sending");
+        let settled = never_if_unhosted(refused, "packet-a");
+        let never = settled
+            .downcast_ref::<NeverLaunches>()
+            .expect("settled as never launching");
+        assert!(never.because.contains("w-4"), "{}", never.because);
+        assert_eq!(never.evidence["node"], "w-4");
+        assert_eq!(never.evidence["packet"], "packet-a");
+        let other = never_if_unhosted(anyhow::anyhow!("the door timed out"), "packet-a");
+        assert!(other.downcast_ref::<NeverLaunches>().is_none(), "{other:#}");
+    }
 
     /// THE RESIDENT LINE UNDER A GATES HOLD (backlog 95401d82): every
     /// accepted request stays in line with the hold's line as its reason,
@@ -1291,6 +1611,11 @@ mod tests {
         let urgent = "position 2: behind 1 train gate; urgent: answers urgent item 47601829";
         let first =
             "position 3: behind 1 train gate and 1 gate ahead in line; a first gate, by age";
+        // What a waiter is told beside its place (backlog 80f63289).
+        let counted = json!({"position": 5, "reason": first, "running": 2, "capacity": 3,
+            "oldest_accepted_at": "2026-12-01T20:00:00Z"});
+        let mut entry = counted.clone();
+        entry["packet"] = json!("counted");
         let gates = vec![
             json!({"id": "new", "metadata": {}}),
             json!({"id": "same", "metadata": carrying(place(2, urgent))}),
@@ -1298,6 +1623,7 @@ mod tests {
             json!({"id": "launched", "metadata": carrying(place(2, first))}),
             json!({"id": "retained", "metadata": carrying(place(3, first))}),
             json!({"id": "elsewhere", "metadata": carrying(place(1, first))}),
+            json!({"id": "counted", "metadata": {}}),
         ];
         let report = Report {
             waiting: vec![
@@ -1305,6 +1631,7 @@ mod tests {
                 json!({"packet": "moved", "position": 3, "reason": first}),
                 json!({"packet": "new", "position": 4,
                     "reason": "position 4: behind 1 train gate and 2 gates ahead in line; a first gate, by age"}),
+                entry,
             ],
             launched: vec!["launched".into()],
             retained: vec![
@@ -1326,6 +1653,7 @@ mod tests {
                 ("moved".to_string(), carrying(place(3, first))),
                 ("launched".to_string(), json!({ key: null })),
                 ("retained".to_string(), json!({ key: null })),
+                ("counted".to_string(), carrying(counted)),
             ]
         );
     }

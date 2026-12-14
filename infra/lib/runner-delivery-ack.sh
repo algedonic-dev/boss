@@ -7,9 +7,19 @@
 runner_delivery_ack() {
     local CRED="$1" HOST="$2" NEXT_FOR="$3" CUR="$4" DEST="$5"
     local DELIVERY_CONTEXT="$6" PKT_STEP="$7"
-    local body l8 identity expected receipt attempt completed_receipt
+    local body fp identity expected receipt attempt completed_receipt
     DELIVERY_RECEIPT=""
-    l8="$(last8 "$CUR")"
+    # The evidence names the value by its fingerprint and by no part of it
+    # (backlog 0d9a9b86 car 2, design c55a1862). It carried the last eight
+    # characters as well until the rotate-a-credential row that requires
+    # the fingerprint in their place was published (v10, 2026-12-11). Not
+    # computed, nothing is recorded: the promotion handler refuses a
+    # delivery without one, and a completed step cannot be recorded again.
+    if ! fp="$(fingerprint "$CUR")" || [ -z "$fp" ]; then
+        DELIVERY_STATE="not recorded: the installed value's fingerprint could not be computed"
+        rc=1
+        return 0
+    fi
     if ! body="$(jq -nec --arg c "$CRED" --arg job "$NEXT_FOR" \
         --argjson context "$DELIVERY_CONTEXT" '$context
         | select(.credential_id == $c and .job_id == $job
@@ -72,9 +82,10 @@ runner_delivery_ack() {
         return 0
     fi
     if ! body="$(jq -nc --arg operation "$attempt" --argjson expected "$expected" \
-        --argjson receipt "$receipt" --arg l8 "$l8" --arg to "$HOST:$DEST" \
+        --argjson receipt "$receipt" --arg fp "$fp" --arg to "$HOST:$DEST" \
         '{operation_id: $operation, expected: $expected,
-          evidence: {delivered_last_eight: $l8, delivered_to: $to, delivered_receipt: $receipt}}')"; then
+          evidence: {delivered_fingerprint: $fp, delivered_to: $to,
+            delivered_receipt: $receipt}}')"; then
         DELIVERY_STATE="not recorded: completion body did not serialize; original delivery receipt retained"
         rc=1
         return 0
@@ -88,6 +99,8 @@ runner_delivery_ack() {
         rc=1
         return 0
     fi
-    DELIVERY_STATE="recorded on ${NEXT_FOR:0:8}: delivered …$l8 (the jobs API resolves it to $SEEN)"
+    # The summary names the value by fingerprint (backlog 0d9a9b86 car 2);
+    # each caller sources infra/lib/credential-fingerprint.sh.
+    DELIVERY_STATE="recorded on ${NEXT_FOR:0:8}: delivered $(fingerprint "$CUR") (the jobs API resolves it to $SEEN)"
     DELIVERY_RECEIPT="$receipt"
 }

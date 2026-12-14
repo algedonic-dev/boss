@@ -77,6 +77,15 @@ pub async fn list_periods(pool: &PgPool) -> Result<Vec<Period>, LedgerError> {
 /// write a deterministic checksum over every entry + line in the period.
 /// Returns the checksum. Idempotent-ish: re-locking an already-locked
 /// period returns the existing checksum without rewriting.
+///
+/// Months only. A year locks through its reviewed close
+/// (`POST /api/ledger/periods/{id}/close`, design c2820008 D5), which
+/// posts its closing entry and locks it in one transaction. This lock
+/// read no kind until review B1 of car 84767b8b (run 68d8a978): one
+/// Close-grant call left a year locked with nothing rolled to retained
+/// earnings, the close door then answered "already closed" to anyone,
+/// and every month of that year refused its reviewed reopening — the
+/// closed-year state, reached with no review and no door back out.
 pub async fn lock_period(
     pool: &PgPool,
     period_id: Uuid,
@@ -89,13 +98,14 @@ pub async fn lock_period(
         .await
         .map_err(|e| LedgerError::Storage(e.to_string()))?;
 
-    let existing: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, locked_checksum FROM gl_periods WHERE id = $1 FOR UPDATE")
-            .bind(period_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| LedgerError::Storage(e.to_string()))?;
-    let (status, existing_checksum) = match existing {
+    let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, status, locked_checksum FROM gl_periods WHERE id = $1 FOR UPDATE",
+    )
+    .bind(period_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    let (kind, status, existing_checksum) = match existing {
         Some(row) => row,
         None => {
             return Err(LedgerError::Storage(format!(
@@ -103,6 +113,16 @@ pub async fn lock_period(
             )));
         }
     };
+    if kind != "month" {
+        return Err(LedgerError::InvalidPayload {
+            kind: "ledger-period-lock".into(),
+            reason: format!(
+                "lock only applies to monthly periods: this period is a {kind}, which closes \
+                 through POST /api/ledger/periods/{{id}}/close on its reviewed packet \
+                 (design c2820008 D5)"
+            ),
+        });
+    }
     if status == "locked"
         && let Some(cs) = existing_checksum
     {
@@ -194,6 +214,32 @@ pub async fn unlock_period(
             reason:
                 "only the exact approved locked month may reopen; year reopening remains refused"
                     .into(),
+        });
+    }
+    // A month inside a closed fiscal year stays locked (backlog 4371f91e,
+    // review F6 of ab273923). A year close does not lock its months and
+    // posting checks only the month, so reopening one let new entries land
+    // in a year whose closing entries were already posted — the year
+    // reopening design c2820008 Q1 keeps refused, by another door. Every
+    // year holding the month is read FOR SHARE, closed or not, so a close
+    // running now waits for this reopening to commit (its own FOR UPDATE)
+    // or this read waits for the close and sees the year locked.
+    let years: Vec<(String,)> = sqlx::query_as(
+        "SELECT y.status FROM gl_periods y \
+         JOIN gl_periods m ON m.id = $1 \
+         WHERE y.kind = 'year' AND y.starts_on <= m.starts_on AND m.ends_on <= y.ends_on \
+         FOR SHARE OF y",
+    )
+    .bind(period_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    if years.iter().any(|(status,)| status == "locked") {
+        return Err(LedgerError::InvalidPayload {
+            kind: "ledger-period-reopen".into(),
+            reason: "this month lies inside a closed fiscal year, and year reopening remains \
+                     refused (design c2820008 Q1)"
+                .into(),
         });
     }
     let result = sqlx::query(

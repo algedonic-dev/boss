@@ -90,7 +90,52 @@
 #                 required with an action, refused without one
 #   inventory_join  an inventory-only controller reader; these rows require
 #                 unmeasured readers and refuse completion/action/budget/store
+#
+# DECLARED NON-WRITERS (version 2; design 45ba4201, backlog f715ff7d).
+# The reclaim sidecar drops every capability, so it cannot list the fd
+# table of a process another uid owns, and ONE such process made every
+# file liveness-unknown. The design refuses CAP_SYS_PTRACE (ptrace across
+# uids, far more than the act needs). Instead a `[[non_writer]]` row
+# declares an unreadable process, and liveness reads AROUND it for every
+# family whose root its declared writes do not reach — never past it:
+#   name    kebab-case, unique; named in the report beside each pid it matched
+#   uid     the uid its /proc status states (real, effective, saved and fs
+#           must all agree, or it matches nothing)
+#   comm    its /proc comm, exactly
+#   exe     optional; when the row names it and the link CAN be read, a
+#           different binary matches nothing
+#   writes  every volume it can write, by its absolute mount path in its
+#           own container ([] says none; a container's private image layer
+#           is no family's). A write equal to, above or inside a family's
+#           root (under the work mount) leaves that family unknown.
+#   why     what the process is and why it cannot write a family's files
+# A process matching no row still leaves every family unknown, and the
+# act pass and release check still refuse on any unreadable process: a
+# declaration moves the dry run's judgement and grants nothing.
 version = 2
+
+# The two process families of the dev pod's OTHER containers, measured
+# 2026-12-08 from the dev container (shareProcessNamespace, no
+# CAP_SYS_PTRACE): pid 1 `pause` at uid 65535 and six `postgres` at uid
+# 999, each with real/effective/saved/fs uids equal, and neither exe link
+# readable — so no exe is declared. Run 2fd32712's 09:41Z dry run counted
+# 39 unreadable from the sidecar; the other 32 are the dev container's
+# own processes (sshd, tmux, bash, agents), which ARE writers and are
+# deliberately left undeclared, so the work mount stays unknown while
+# they run.
+[[non_writer]]
+name = "pod-pause"
+uid = 65535
+comm = "pause"
+writes = []
+why = "the pod's infrastructure container: it holds the shared namespaces and mounts no volume (boss-dev.yaml declares no container for it), so it writes no file of any family"
+
+[[non_writer]]
+name = "dev-postgres"
+uid = 999
+comm = "postgres"
+writes = ["/pgdata", "/dev/shm"]
+why = "the dev pod's postgres container (boss-dev.yaml container postgres) mounts only its pgdata emptyDir at /pgdata and pg-shm at /dev/shm; the rest it writes is its own image layer, and it mounts no /work, so none of its writes can reach a family's root under the work mount"
 
 # The coordinator's and builders' working files. The one reader
 # measured: a historical coordinator snapshot archived and restored on

@@ -499,27 +499,24 @@ REDELIVERED=$(journalctl -u boss-dispatcher --since "$RUN_STARTED" --no-pager 2>
     | grep -cE "NAK for redelivery" || true)
 echo "    clean — no dead-letters (${REDELIVERED:-0} transient failure(s) self-healed via redelivery)"
 
-# -- Step 7b: fiscal-year close --------------------------------
-# Roll revenue + expense balances into retained earnings so the
-# balance sheet ties out. Without this the 4xxx/5xxx/6xxx
-# accounts accumulate against $0 in 3000 Retained Earnings and
-# the playground BS perpetually shows "net income hasn't been
-# closed yet". One yearly period per calendar year the sim
-# covered; close only the years that are strictly in the past
-# (the in-flight year stays open so December activity isn't
-# truncated). The close endpoint is idempotent — re-running
+# -- Step 7b: fiscal-year periods ------------------------------
+# One yearly period per calendar year the sim covered, created and
+# left OPEN. This step used to close every past year here, rolling
+# revenue and expense into 3000 Retained Earnings by automation. Since
+# backlog d1ba720a (design c2820008 D5) a year closes only on the
+# founder's signed review of its preview, a close-a-fiscal-year packet,
+# so a regenerated ledger keeps its past years' income open until that
+# packet closes them. The create endpoint is idempotent, so re-running
 # the regen script over a fresh DB still works.
-echo "==> [7b/10] creating + closing fiscal-year periods"
+echo "==> [7b/10] creating fiscal-year periods"
 # Signed, as the deploy superuser's regen automation (backlog 34f0a954):
 # every /api/ledger/* call asks the ledger read grant, creating a year
-# asks Create and closing one Close on `ledger-period`, and an unsigned
-# write is refused. These calls sent an `X-Boss-Actor` header nothing
-# reads, so the ledger's read gate refused them as a caller with no
-# grant. The closer is the signer: the body names none.
+# asks Create on `ledger-period`, and an unsigned write is refused.
+# These calls sent an `X-Boss-Actor` header nothing reads, so the
+# ledger's read gate refused them as a caller with no grant.
 LEDGER_REGEN_USER='{"id":"automation:ledger-regen","role":"platform-admin","access_tier":"operator","territory_account_ids":[],"direct_report_ids":[],"department":"platform"}'
 START_YEAR=$(date -u -d "$START" +%Y)
 END_YEAR=$(date -u -d "$START + $DAYS days" +%Y)
-CURRENT_YEAR=$(date -u +%Y)
 for YEAR in $(seq "$START_YEAR" "$END_YEAR"); do
     # Create the yearly period.
     CREATE_RESP=$(curl -sS -w '\n%{http_code}' -X POST \
@@ -548,25 +545,10 @@ for YEAR in $(seq "$START_YEAR" "$END_YEAR"); do
         echo "ERROR: couldn't resolve FY${YEAR} period id" >&2
         exit 1
     fi
-    # Close only past years; the in-flight year stays open so
-    # current-quarter activity isn't sealed off.
-    if (( YEAR < CURRENT_YEAR )); then
-        echo "    closing FY${YEAR} (period ${PERIOD_ID:0:8})"
-        CLOSE_RESP=$(curl -sS -w '\n%{http_code}' -X POST \
-            -H "Content-Type: application/json" \
-            -H "x-boss-user: ${LEDGER_REGEN_USER}" \
-            -d '{"retained_earnings_account":"3000"}' \
-            "http://127.0.0.1:7080/api/ledger/periods/${PERIOD_ID}/close" || echo $'\n000')
-        CLOSE_CODE=$(echo "$CLOSE_RESP" | tail -n1)
-        CLOSE_BODY=$(echo "$CLOSE_RESP" | sed '$d')
-        if [[ "$CLOSE_CODE" != "200" && "$CLOSE_CODE" != "201" ]]; then
-            echo "ERROR: failed to close FY${YEAR} (HTTP $CLOSE_CODE): $CLOSE_BODY" >&2
-            exit 1
-        fi
-        echo "      $CLOSE_BODY"
-    else
-        echo "    leaving FY${YEAR} open (in-flight or future year)"
-    fi
+    # No year is closed here: closing one posts only on the founder's
+    # signed review of its preview (design c2820008 D5, backlog
+    # d1ba720a), and an automation is not that review.
+    echo "    FY${YEAR} open (period ${PERIOD_ID:0:8}); it closes through its reviewed packet once its close-a-fiscal-year protocol is published"
 done
 
 # -- Step 8: rebuild verification ------------------------------

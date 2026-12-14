@@ -342,10 +342,18 @@ async fn a_granted_caller_cannot_reopen_without_a_reviewed_request() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "create: {body}");
-    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // The lock is a month's: `/lock` refuses a year, which closes only
+    // through its reviewed packet (review B1 of car 84767b8b). The HTTP
+    // door creates years, so March is a row.
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) \
+         VALUES ($1::uuid, 'month', '2091-03-01', '2091-03-31', 'open')",
+    )
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let status_of = || async {
         sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT status, locked_by FROM gl_periods WHERE id = $1::uuid",

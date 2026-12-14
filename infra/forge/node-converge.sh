@@ -67,6 +67,25 @@
 #     diff Talos attaches, backlog 164d6ffe); and the dry
 #     run's own summary must read exactly "Applied configuration without
 #     a reboot" or the plan is refused.
+#   * STAGED, NEVER A REBOOT (backlog 61934727; David, approval 26da759c
+#     option A, 2026-12-10). Talos v1.13.8 will not CREATE a machine.files
+#     entry in immediate mode: w-4's narrowed patch (its gate marker file
+#     and the /var/local/gate bind) was refused so (ops-request 52d0e9f9).
+#     So when Talos refuses a NARROWED patch's no-reboot dry run in its own
+#     immediate-mode words, the plan renders that same patch STAGED
+#     (`--mode=staged`: Talos stores it as the config the node boots next,
+#     and the running node does not change), under every bound above, its
+#     own two dry runs reading "Staged configuration to be applied after
+#     the next reboot", and its diff ADDITIONS ONLY. The signed bytes say
+#     it is staged, that it takes effect at the next reboot, Talos's
+#     refusal of it live, and that the live read-back waits for the
+#     reboot — which is reboot-node's own plan and passkey, never this
+#     verb. talosctl patches the RUNNING config, so a stored config that
+#     already differs from it is refused: either this patch is already
+#     staged (the reboot is next) or another change is pending, which a
+#     staged apply would silently drop. A whole declaration (a fresh node)
+#     is never staged: only a patch whose every entry reads ABSENT live,
+#     narrowed past every live one, is.
 #   * NO SECOND COPY. Talos's strategic merge APPENDS a list entry it
 #     cannot key (README.md beside the patches: that is how w-1's seed
 #     file entry came to be doubled). So if any declared entry is already
@@ -103,6 +122,17 @@
 #     INSTALL_SELECTOR_KEYS and INSTALL_MODEL, backlog 25d682bd): the
 #     install disk named by what it is, never the kernel name, wipe or
 #     image, and no glob, so it matches one disk or none.
+#   * ONLY THE DISK TALOS IS INSTALLED ON (backlog 665d807b). A selector
+#     naming the node's other drive passed every check above, and the next
+#     install or upgrade would have wiped that drive. So whenever the
+#     declaration names an install model, and before any dry run, Talos's
+#     systemdisk and whole disks inventory are read and
+#     install-disk-observation.py must find that model on the system disk
+#     and on no other; another disk's model, a model two disks share, and
+#     an observation unread or malformed are each refused. It is judged
+#     even when the selector is already live and narrowed out of the patch:
+#     a wrong selector that reads MATCH is the one the next upgrade obeys.
+#     The disk and model are in the signed bytes, so an apply re-reads them.
 #   * SOMETHING TO DO. A dry run that changes nothing is refused — so an
 #     applied plan re-renders to a refusal: at most once.
 #
@@ -158,7 +188,8 @@
 # be5ba8f7, finding 2).
 #
 # Exit 78 is a refusal (the request was wrong or no longer true); exit 1
-# a step that failed, including a read that could not look.
+# a step that failed, including a read that could not look — but an
+# install disk nobody could read is a refusal, like a wrong one.
 set -uo pipefail
 
 ME=node-converge
@@ -376,13 +407,15 @@ patch_documents() {
         END { flush(); print out (hadmach ? "" : " (no machine fragment)") }' "$1"
 }
 
-# Every declared entry must be one the read-back can read.
-check_declared --only-read-classes "$NODE" > "$WORK/classes.out" 2> "$WORK/classes.err"
+# Every declared entry must be one the read-back can read. The same checks
+# print the install model the declaration names, if it names one.
+check_declared --install-model "$NODE" > "$WORK/classes.out" 2> "$WORK/classes.err"
 case $? in
     0) ;;
     3 | 2) node_refuse "$REL at $SHA declares what check-declared.sh cannot read back, so its effect could not be proven and nothing is applied: $(cat "$WORK/classes.out" "$WORK/classes.err" | tr '\n' ' ')" ;;
     *) node_fail "check-declared.sh could not judge the declaration: $(cat "$WORK/classes.out" "$WORK/classes.err" | tr '\n' ' ')" ;;
 esac
+INSTALL_MODEL="$(cat "$WORK/classes.out")"
 
 # --- the doors, and the cluster's agreement ----------------------------------
 node_door
@@ -402,14 +435,45 @@ read_back() {
     CHECK_RC="${st[1]}"
 }
 
-# dry <n> — a dry run with the patch applied <n> times, in no-reboot mode;
+# observe_install_disk — the model the declaration names must be the one
+# disk Talos is installed on (backlog 665d807b): read the system disk's
+# identity and the whole disk inventory, and let install-disk-observation.py
+# judge them. Sets INSTALL_DISK, its bounded {"disk_id", "model"} line, or
+# empty when the declaration names no install disk. Refuses, before any dry
+# run, on a model that is another disk's or more than one disk's and on an
+# observation nobody could read: the next install or upgrade WIPES the disk
+# the selector names.
+observe_install_disk() {
+    local what
+    INSTALL_DISK=""
+    [ -n "$INSTALL_MODEL" ] || return 0
+    # shellcheck disable=SC2086 # T is one line the door prints to be word-split
+    { what=systemdisk && $T -n "$NODE_ADDRESS" get systemdisk -o json < /dev/null > "$WORK/systemdisk.json" 2> "$WORK/disk-read.err"; } \
+        && { what=disks && $T -n "$NODE_ADDRESS" get disks -o json < /dev/null > "$WORK/disks.json" 2> "$WORK/disk-read.err"; } \
+        || node_refuse "could not read $what on $NODE ($NODE_ADDRESS) to compare its installed disk with the declared install model '$INSTALL_MODEL' ($(mask < "$WORK/disk-read.err" | tr '\n' ' ')) — nothing was applied"
+    INSTALL_DISK="$(python3 "$HERE/install-disk-observation.py" "$NODE_ADDRESS" "$INSTALL_MODEL" "$WORK/systemdisk.json" "$WORK/disks.json" 2> "$WORK/disk-observation.err")" \
+        && [ -n "$INSTALL_DISK" ] \
+        || node_refuse "the install disk $REL declares for $NODE ('$INSTALL_MODEL') is not proven to be the one Talos is installed on: $(mask < "$WORK/disk-observation.err" | tr '\n' ' ')— nothing was applied"
+}
+
+# MODE — the one apply mode this run's dry runs and apply take: no-reboot,
+# or staged once stage() has judged a narrowed patch Talos refuses live
+# (backlog 61934727). Each is spelled as a literal where it is passed, so
+# the bounded-verbs lint reads every mode this script can hand talosctl.
+MODE=no-reboot
+STAGED=0
+mode_flag() {
+    if [ "$MODE" = staged ]; then echo --mode=staged; else echo --mode=no-reboot; fi
+}
+
+# dry <n> — a dry run with the patch applied <n> times, in MODE;
 # talosctl's words in $WORK/dry<n>.all (stdout, then stderr, where
 # talosctl prints the mode details and the diff), its status in DRY_RC.
 dry() {
     local args=() i
     for ((i = 0; i < $1; i++)); do args+=("--patch=$PATCH"); done
     # shellcheck disable=SC2086
-    $T -n "$NODE_ADDRESS" patch machineconfig --mode=no-reboot --dry-run "${args[@]}" \
+    $T -n "$NODE_ADDRESS" patch machineconfig "$(mode_flag)" --dry-run "${args[@]}" \
         < /dev/null > "$WORK/dry$1.out" 2> "$WORK/dry$1.err"
     DRY_RC=$?
     cat "$WORK/dry$1.out" "$WORK/dry$1.err" > "$WORK/dry$1.all"
@@ -540,6 +604,15 @@ judge_dry() {
     [ $? -eq 0 ] || node_fail "Talos's dry run did not read as a summary and a config diff, so whether $NODE would reboot is unknown — no evidence is not a pass, and nothing was applied (it printed $(wc -l < "$WORK/dry$1.all" | tr -d ' ') line(s), not rendered)"
     local summary
     summary="$(cat "$WORK/dry$1.summary")"
+    if [ "$MODE" = staged ]; then
+        # Talos v1.13.8's own words for --mode=staged
+        # (v1alpha1_server.go, ApplyConfiguration).
+        case "$summary" in
+            "Staged configuration to be applied after the next reboot (skipped in dry-run)." | "Staged configuration to be applied after the next reboot (skipped in dry-run)") ;;
+            *) node_refuse "Talos's staged dry run for $NODE says '$summary', not 'Staged configuration to be applied after the next reboot' — nothing was applied" ;;
+        esac
+        return
+    fi
     case "$summary" in
         "Applied configuration without a reboot (skipped in dry-run)." | "Applied configuration without a reboot (skipped in dry-run)") ;;
         *) node_refuse "Talos's dry run for $NODE says '$summary', not 'Applied configuration without a reboot' — only a change Talos applies live is this verb. Nothing was applied" ;;
@@ -640,6 +713,80 @@ has_summary() {
 # entries <n> — "<n> entry" or "<n> entries".
 entries() { [ "$1" -eq 1 ] && echo "1 entry" || echo "$1 entries"; }
 
+# --- the staged patch (backlog 61934727) ---------------------------------------
+# read_stored <tag> [dir] — read_back's twin for the config Talos STORES
+# for the next boot (the MachineConfig resource `persistent`, which a
+# staged apply writes and the running `v1alpha1` does not follow until a
+# reboot): piped straight into the check, never written down.
+read_stored() {
+    # shellcheck disable=SC2086 # T is one line the door prints to be word-split
+    $T -n "$NODE_ADDRESS" get machineconfig persistent -o yaml < /dev/null 2> "$WORK/$1.get" \
+        | check_declared_in "${2:-decl}" "$NODE" > "$WORK/$1.out" 2> "$WORK/$1.err"
+    local st=("${PIPESTATUS[@]}")
+    GET_RC="${st[0]}"
+    CHECK_RC="${st[1]}"
+}
+
+# spec_sum <id> — sha256 of the MachineConfig resource <id>'s spec (the
+# config itself, below its metadata, which carries the resource's own id
+# and version), piped straight from talosctl: the config is never written
+# down and only its hash leaves the pipe. Sets SPEC_SUM; fails the run
+# (here, never inside a command substitution, whose exit is its own) when
+# it cannot read.
+#
+# spec_sum <id> <sum if absent> — the same, except that Talos's own
+# NotFound for resource <id> sets SPEC_SUM to <sum if absent>. Only for
+# `persistent` (backlog e956d303, ops-request 200c89b8: w-4 has none).
+# Measured in Talos v1.13.8 source: machined creates the MachineConfig
+# `persistent` only when it stores a config for the next boot
+# (v1alpha2_state.go:305-311) — an apply in --mode=no-reboot, staged or
+# reboot (v1alpha1_server.go:308-325), or a boot whose config did not
+# come from STATE alone (acquire.go:220-229) — and keeps it in memory.
+# So its NotFound means nothing was stored since this boot: the next boot
+# loads the config this one runs, and nothing is staged. Every other
+# failure (another code, another resource, another status) is unreadable
+# and fails as before: never read as nothing staged.
+spec_sum() {
+    local out st
+    # shellcheck disable=SC2086 # T is one line the door prints to be word-split
+    out="$($T -n "$NODE_ADDRESS" get machineconfig "$1" -o yaml < /dev/null 2> "$WORK/spec-$1.get" \
+        | awk 'f; /^spec:/ { f = 1 } END { if (!f) exit 5 }' | sha256sum | cut -d' ' -f1; echo "${PIPESTATUS[*]}")"
+    SPEC_SUM="${out%%$'\n'*}"
+    st="${out##*$'\n'}"
+    [ "$st" = "0 0 0 0" ] && return 0
+    if [ -n "${2:-}" ] && [ "$st" = "1 5 0 0" ] \
+        && grep -qF "rpc error: code = NotFound desc = resource MachineConfigs.config.talos.dev(config/$1@" "$WORK/spec-$1.get"; then
+        SPEC_SUM="$2"
+        return 0
+    fi
+    node_fail "could not read $NODE's machine config $1 to compare it with the config stored for its next boot (statuses $st: $(mask < "$WORK/spec-$1.get" | tr '\n' ' ')) — nothing was applied"
+}
+
+# stage — Talos refused the narrowed patch's no-reboot dry run in its own
+# immediate-mode words ($WORK/dry1.all). Keep its words and the entries it
+# would not apply live for the plan, refuse when the stored config already
+# differs from the running one, and take the first dry run again STAGED.
+# Sets MODE=staged, STAGED=1, STAGE_WORDS and STAGE_ENTRIES.
+stage() {
+    STAGE_WORDS="$(talos_words "$WORK/dry1.all")"
+    STAGE_ENTRIES="$(reboot_entries "$WORK/dry1.all")"
+    local running said
+    spec_sum v1alpha1
+    running="$SPEC_SUM"
+    spec_sum persistent "$running"
+    if [ "$running" != "$SPEC_SUM" ]; then
+        # Prove the same scoped effect as the post-apply read-back. A
+        # stored patch can match while entries it did not carry drift.
+        if ! said="$(check_staged_patch)"; then
+            node_refuse "the config stored for $NODE's next boot differs from the running one, and the narrowed patch is not proven staged: $said. Nothing was applied"
+        fi
+        node_refuse "the narrowed patch for $NODE is already staged: every patched entry is stored as MATCH, every other declared entry is stored as it runs, and the running config still reads as before. Nothing was applied. Live read-back remains deferred until after a separately approved reboot-node $NODE"
+    fi
+    MODE=staged
+    STAGED=1
+    dry 1
+}
+
 # --- the narrowed patch (backlog 9cf1673d, built for 67e98635) ------------------
 # Part of the declaration is live, and Talos's merge appends list entries
 # it cannot key, so the whole of it is neither dry-run nor applied (backlog
@@ -691,10 +838,18 @@ narrow() {
     NARROW_WHY="narrowed: these declared entries are already live: ${present%;} — and Talos's merge appends list entries it cannot key, so the whole declaration is neither dry-run nor applied; the patch applied is the declaration narrowed to the $(entries "$n") ABSENT live, and every live entry is kept as found"
 
     dry 1
+    if [ "$DRY_RC" -ne 0 ] && no_reboot_refusal "$WORK/dry1.all"; then
+        stage
+    fi
     judge_dry 1
     render_diff
     [ $((PLUS + MINUS)) -gt 0 ] \
         || node_refuse "Talos's dry run of the narrowed patch changes nothing on $NODE, so there is nothing to converge"
+    # A staged change is read back live only after a reboot, so what is
+    # signed must be exactly what is added: no line of the running config
+    # removed or rewritten.
+    [ "$STAGED" -eq 0 ] || [ "$MINUS" -eq 0 ] \
+        || node_refuse "Talos's staged dry run of the narrowed patch for $NODE removes or rewrites $MINUS line(s) of its config — a staged patch is additions only, because nothing reads it live until the node reboots. Nothing was applied"
     dry 2
     judge_dry 2
     if cmp -s "$WORK/dry1.summary" "$WORK/dry2.summary" && cmp -s "$WORK/dry1.diff" "$WORK/dry2.diff"; then
@@ -709,19 +864,72 @@ narrow() {
 # $WORK/after.out: their keys, masked, one line. The lines compared are
 # the check's own (DRIFT and UNDECLARED carry live values) and stay here;
 # only the keys are said.
+# moved_entries [tag] — the same against $WORK/<tag>.out (default after;
+# the staged read-back names the stored config's read).
 moved_entries() {
-    local f
-    for f in before after; do
+    local f to="${1:-after}"
+    for f in before "$to"; do
         awk 'NR == FNR { skip[$0] = 1; next }
              /^(MATCH|DRIFT|ABSENT|DOUBLED|UNDECLARED) / && !($2 in skip)' \
-            "$WORK/applied.keys" "$WORK/$f.out" | LC_ALL=C sort > "$WORK/$f.kept"
+            "$WORK/applied.keys" "$WORK/$f.out" | LC_ALL=C sort > "$WORK/$f.kept" || return 1
     done
-    LC_ALL=C comm -3 "$WORK/before.kept" "$WORK/after.kept" | awk '{ print $2 }' | LC_ALL=C sort -u | mask | tr '\n' ' '
+    LC_ALL=C comm -3 "$WORK/before.kept" "$WORK/$to.kept" | awk '{ print $2 }' | LC_ALL=C sort -u | mask | tr '\n' ' '
+}
+
+# verdicts <tag> — every verdict and key of $WORK/<tag>.out, sorted: the
+# staged read-back holds the running config's to the read before the apply.
+verdicts() {
+    grep -E '^(MATCH|DRIFT|ABSENT|DOUBLED|UNDECLARED) ' "$WORK/$1.out" | awk '{ print $1 " " $2 }' | LC_ALL=C sort
+}
+
+# check_staged_patch — prove the scoped stored and running read-back, or
+# print a bounded reason and fail. Both the idempotence check and the
+# write's effect use this predicate (review 20f06b4c, F1).
+check_staged_patch() {
+    local moved
+    read_stored stored-narrow narrow
+    if [ "$GET_RC" -ne 0 ] || [ "$CHECK_RC" -gt 1 ] || ! has_summary "$WORK/stored-narrow.out"; then
+        echo "could not verify the stored config against the narrowed patch (get exit $GET_RC, check-declared.sh exit $CHECK_RC)"
+        return 1
+    fi
+    if [ "$CHECK_RC" -ne 0 ]; then
+        echo "the config stored for the next boot does not carry the narrowed patch: $(findings "$WORK/stored-narrow.out" | tr '\n' ';' | cut -c1-600)"
+        return 1
+    fi
+
+    read_stored stored-decl
+    if [ "$GET_RC" -ne 0 ] || [ "$CHECK_RC" -gt 1 ] || ! has_summary "$WORK/stored-decl.out"; then
+        echo "could not verify the stored config against the declaration (get exit $GET_RC, check-declared.sh exit $CHECK_RC)"
+        return 1
+    fi
+    if ! moved="$(moved_entries stored-decl)"; then
+        echo "could not compare the stored and running entries outside the narrowed patch"
+        return 1
+    fi
+    if [ -n "$moved" ]; then
+        echo "the config stored for the next boot carries the patch, and declared entries it did not carry are stored differently than they ran before the apply: ${moved% }"
+        return 1
+    fi
+
+    read_back after
+    if [ "$GET_RC" -ne 0 ] || [ "$CHECK_RC" -gt 1 ] || ! has_summary "$WORK/after.out"; then
+        echo "could not verify the running config (get exit $GET_RC, check-declared.sh exit $CHECK_RC)"
+        return 1
+    fi
+    if ! verdicts before > "$WORK/before.verdicts" || ! verdicts after > "$WORK/after.verdicts"; then
+        echo "could not compare the running config's declared entries"
+        return 1
+    fi
+    if ! cmp -s "$WORK/after.verdicts" "$WORK/before.verdicts"; then
+        echo "the running config moved: it reads $(LC_ALL=C comm -13 "$WORK/before.verdicts" "$WORK/after.verdicts" | mask | tr '\n' ';') where it read $(LC_ALL=C comm -23 "$WORK/before.verdicts" "$WORK/after.verdicts" | mask | tr '\n' ';') before the apply — a staged apply changes nothing running"
+        return 1
+    fi
 }
 
 # --- the plan -----------------------------------------------------------------
 render() {
     local uid present
+    observe_install_disk
     read_back before
     # Kept: a narrowed plan reads the node again, and the plan states the
     # verdict of THIS read.
@@ -783,7 +991,11 @@ render() {
     echo "estate role: $NODE_ROLE"
     echo "kubernetes node uid: $uid"
     echo "declaration: $REL at commit $SHA (blob $BLOB, the blob this checkout's HEAD carries)"
-    if [ "$NARROWED" -eq 1 ]; then
+    [ -z "$INSTALL_DISK" ] || echo "install disk observation: $INSTALL_DISK"
+    if [ "$STAGED" -eq 1 ]; then
+        echo "command: talosctl -n $NODE_ADDRESS patch machineconfig --mode=staged --patch=<the narrowed patch below> — STAGED: Talos refused this patch in --mode=no-reboot (its words below), so it is stored as the config $NODE boots next and takes effect at $NODE's NEXT REBOOT; the running node does not change. This verb never reboots: the reboot is reboot-node $NODE, its own plan and passkey. Upgrade, reset and etcd membership are never this verb."
+        echo "read-back: talosctl -n $NODE_ADDRESS get machineconfig persistent (the config stored for the next boot) through infra/cluster/talos/check-declared.sh $NODE against the narrowed patch until every entry it carries reads MATCH, and against the declaration with every other entry as the running config reads it now; and the running config (get machineconfig) reading every declared entry exactly as now. The live read-back is DEFERRED to after the reboot: plan-a-node-reboot $NODE, reboot-node $NODE, then plan-a-node-converge $NODE $SHA reads every declared entry live."
+    elif [ "$NARROWED" -eq 1 ]; then
         echo "command: talosctl -n $NODE_ADDRESS patch machineconfig --mode=no-reboot --patch=<the narrowed patch below> — Talos applies it live and refuses it if it would need a reboot. Reboot, upgrade, reset and etcd membership are never this verb."
         echo "read-back: talosctl -n $NODE_ADDRESS get machineconfig, through infra/cluster/talos/check-declared.sh $NODE against the narrowed patch until every entry it carries reads MATCH, and against the declaration until every other entry reads as it does now."
     else
@@ -803,8 +1015,14 @@ render() {
         echo "narrowed patch documents: $(patch_documents "$WORK/narrow/$NODE.yaml")"
         echo "$NARROW_WHY"
     fi
+    if [ "$STAGED" -eq 1 ]; then
+        echo
+        echo "== Talos refused the narrowed patch in --mode=no-reboot, so it is STAGED for $NODE's next reboot =="
+        echo "talos: $STAGE_WORDS"
+        echo "the change it would not apply live: ${STAGE_ENTRIES:-(Talos attached no diff)}"
+    fi
     echo
-    echo "== Talos's dry run (--mode=no-reboot) =="
+    echo "== Talos's dry run ($(mode_flag)) =="
     cat "$WORK/dry1.summary"
     echo "$IDEM"
     echo "changed lines: +$PLUS -$MINUS"
@@ -829,7 +1047,9 @@ if [ "$HASH" != "$APPROVED" ]; then
 fi
 cat "$WORK/plan"
 echo
-if [ "$NARROWED" -eq 1 ]; then
+if [ "$STAGED" -eq 1 ]; then
+    echo "node-converge: plan $APPROVED still holds — STAGING $REL at $SHA, narrowed to its $(entries "$(wc -l < "$WORK/applied.keys" | tr -d ' ')") ABSENT live, on $NODE ($NODE_ADDRESS) for its next reboot (--mode=staged: the running node does not change, and nothing reboots it)"
+elif [ "$NARROWED" -eq 1 ]; then
     echo "node-converge: plan $APPROVED still holds — applying $REL at $SHA, narrowed to its $(entries "$(wc -l < "$WORK/applied.keys" | tr -d ' ')") ABSENT live, to $NODE ($NODE_ADDRESS)"
 else
     echo "node-converge: plan $APPROVED still holds — applying $REL at $SHA to $NODE ($NODE_ADDRESS)"
@@ -839,7 +1059,7 @@ fi
 # every talosctl call (ops_talosctl); a dry run is given the door's default.
 TA="$(BOSS_TALOS_TIMEOUT_S="${BOSS_NODE_CONVERGE_APPLY_TIMEOUT_S:-60}" ops_talosctl)"
 # shellcheck disable=SC2086 # TA is one line the door prints to be word-split
-if ! $TA -n "$NODE_ADDRESS" patch machineconfig --mode=no-reboot "--patch=$PATCH" < /dev/null > "$WORK/apply.out" 2> "$WORK/apply.err"; then
+if ! $TA -n "$NODE_ADDRESS" patch machineconfig "$(mode_flag)" "--patch=$PATCH" < /dev/null > "$WORK/apply.out" 2> "$WORK/apply.err"; then
     # A refusal is quoted as the dry run's is — talosctl's words, then the
     # changed lines reboot_entries withholds by shape — and never printed
     # whole: its diff would reach the record through mask alone, whose
@@ -854,6 +1074,32 @@ fi
 applied_at="$(date -u +%s)"
 mask < "$WORK/apply.out" | sed 's/^/    /'
 mask < "$WORK/apply.err" | sed 's/^/    /'
+
+# --- the staged read-back (backlog 61934727) --------------------------------
+# Nothing restarts and nothing is live until the reboot, so the effect is
+# the config STORED for the next boot — every entry the patch carries
+# MATCH, every other declared entry stored as it read running before the
+# apply — and the RUNNING config reading every declared entry exactly as
+# before (a staged apply that moved the running node is not the act the
+# passkey signed). Talos stores it before it answers; the read is polled
+# up to WAIT_S only to ride out a read that could not look.
+if [ "$STAGED" -eq 1 ]; then
+    echo "node-converge: Talos accepted the staged patch on $NODE — reading back the config stored for its next boot and the running config (up to ${WAIT_S}s)"
+    start="$(date -u +%s)"
+    while :; do
+        elapsed=$(($(date -u +%s) - start))
+        if said="$(check_staged_patch)"; then
+            findings "$WORK/stored-narrow.out"
+            echo "node-converge: $NODE has staged the $(entries "$(wc -l < "$WORK/applied.keys" | tr -d ' ')") it applied of its declaration at $SHA for its next reboot — check-declared.sh $NODE exits 0 against the patch applied in the config stored for the next boot, each entry MATCH, every other declared entry stored as it runs, and the running config reads every declared entry as it did before the apply; the live read-back is deferred to after reboot-node $NODE"
+            exit 0
+        fi
+        if [ "$elapsed" -ge "$WAIT_S" ]; then
+            node_fail "Talos accepted the staged patch on $NODE, and after ${elapsed}s it is NOT proven staged: $said. Nothing rebooted $NODE — read it again with plan-a-node-converge $NODE $SHA"
+        fi
+        sleep "$POLL_S"
+    done
+fi
+
 echo "node-converge: Talos accepted the patch on $NODE — reading it back (up to ${WAIT_S}s: the live machine config through check-declared.sh, then the Node Ready with its kubelet lease renewed at least ${SETTLE_S}s after the apply)"
 
 # node_live — the Node as the cluster states it after the apply: READY

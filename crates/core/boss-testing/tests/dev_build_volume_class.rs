@@ -326,6 +326,92 @@ fn the_durable_class_places_three_replicas_on_durable_disks_only() {
     );
 }
 
+/// TWO COPIES ON THE DATA NODE'S TWO DRIVES (David's plan A, 2026-12-04,
+/// `decision_20261204` on backlog e24e0dfb: every durable volume,
+/// boss-backups among them, keeps two copies on w-3's two Micron 7400
+/// drives, "each volume with diskSelector [durable] and same-node copies
+/// allowed for that volume alone"). `longhorn-durable` above cannot make
+/// such a volume: it makes three copies and says nothing of the node, so
+/// on one node with two durable disks two of them would never place.
+const PAIR_CLASS: &str = "longhorn-durable-pair";
+const PAIR_FILE: &str = "infra/cluster/manifests/longhorn-durable-pair.yaml";
+
+#[test]
+fn the_pair_class_places_two_copies_on_the_data_nodes_two_durable_drives() {
+    let class = class_named(PAIR_CLASS, PAIR_FILE);
+    assert_eq!(class["provisioner"], "driver.longhorn.io", "{class}");
+    // Placed as soon as the claim exists, so the copies can be read
+    // before anything mounts it.
+    assert_eq!(class["volumeBindingMode"], "Immediate", "{class}");
+    // Never the cluster's default: a claim that names no class must not
+    // silently land on one node.
+    assert!(
+        class["metadata"]["annotations"]
+            .get("storageclass.kubernetes.io/is-default-class")
+            .is_none(),
+        "{class}"
+    );
+    let p = &class["parameters"];
+    assert_eq!(p["numberOfReplicas"], "2", "{class}");
+    assert_eq!(disk_tags(&class), vec!["durable".to_string()], "{class}");
+    // The same-node permission is the volume's own, so no global Longhorn
+    // setting changes for it.
+    assert_eq!(p["replicaSoftAntiAffinity"], "enabled", "{class}");
+    // And it must not become a same-DISK permission: Longhorn's setting
+    // for that defaults to true, and two copies on one drive is one copy.
+    assert_eq!(p["replicaDiskSoftAntiAffinity"], "disabled", "{class}");
+    assert!(
+        p.get("nodeSelector").is_none(),
+        "placed by disk, as {PAIR_CLASS}'s three-copy sibling is: {class}"
+    );
+
+    // A copy per drive needs a drive per copy: the data node declares one
+    // user volume for each of its two Microns.
+    let data_nodes: Vec<String> = talos_nodes()
+        .into_iter()
+        .filter(|(_, _, purpose)| purpose.as_deref() == Some(DATA_PURPOSE))
+        .map(|(node, _, _)| node)
+        .collect();
+    assert_eq!(data_nodes, vec!["w-3".to_string()]);
+    let drives = documents("infra/cluster/talos/patches/w-3.yaml")
+        .iter()
+        .filter(|d| d["kind"] == "UserVolumeConfig")
+        .count();
+    assert_eq!(
+        p["numberOfReplicas"],
+        drives.to_string(),
+        "one copy per declared drive of the data node: {class}"
+    );
+}
+
+/// The claim that replaces boss-backups (backlog aa52a676; designs
+/// 4cafc140 Q2 and 9ec9f701 Q1), declared one car before the backup
+/// mounts it. The old claim stays declared beside it until three verified
+/// dumps stand on this one.
+#[test]
+fn the_fresh_backup_claim_is_cut_from_the_pair_class_at_the_old_claims_size() {
+    let claim_in = |file: &str, name: &str| -> Value {
+        documents(file)
+            .into_iter()
+            .find(|d| d["kind"] == "PersistentVolumeClaim" && d["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("{file} declares PersistentVolumeClaim {name}"))
+    };
+    let fresh = claim_in(PAIR_FILE, "boss-backups-2");
+    assert_eq!(fresh["metadata"]["namespace"], "boss", "{fresh}");
+    assert_eq!(fresh["spec"]["storageClassName"], PAIR_CLASS, "{fresh}");
+    assert_eq!(
+        fresh["spec"]["accessModes"],
+        serde_json::json!(["ReadWriteOnce"]),
+        "{fresh}"
+    );
+    let old = claim_in("infra/cluster/manifests/boss-backup.yaml", "boss-backups");
+    assert_eq!(
+        fresh["spec"]["resources"]["requests"]["storage"],
+        old["spec"]["resources"]["requests"]["storage"],
+        "a smaller claim would not hold what the old one holds: {fresh}"
+    );
+}
+
 #[test]
 fn the_old_class_is_left_as_it_was_for_the_volumes_that_hold_it() {
     // The dev pod's /work and the gate's disk still name the old class,

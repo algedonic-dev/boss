@@ -249,6 +249,22 @@ pub enum BundleSeedError<E> {
         row: String,
         error: E,
     },
+    /// Rows that publish one transaction each, and the search for an
+    /// order of them that keeps every snapshot a reader can see between
+    /// two of them whole found none (the station seed's books, backlog
+    /// 713cf842, reviews 315c3aba B1 and a6433bff B2). `rows` are the
+    /// rows left where the search got furthest, the one that broke first
+    /// first, and `why` is what writing it would have broken.
+    /// `stopped_after` is `None` when every order was tried, and the
+    /// number of writes judged when the search stopped at its bound
+    /// without proving that none exists. Nothing was written.
+    Unordered {
+        seed: &'static str,
+        bundle: &'static str,
+        rows: Vec<String>,
+        why: String,
+        stopped_after: Option<usize>,
+    },
 }
 
 impl<E: std::error::Error> std::error::Error for BundleSeedError<E> {}
@@ -258,6 +274,33 @@ impl<E: std::fmt::Display> std::fmt::Display for BundleSeedError<E> {
         match self {
             Self::Refused { seed, bundle, rows } => f.write_str(&refusal_text(seed, bundle, rows)),
             Self::Registry { seed, row, error } => write!(f, "{seed}: {row}: {error}"),
+            Self::Unordered {
+                seed,
+                bundle,
+                rows,
+                why,
+                stopped_after,
+            } => {
+                let searched = match stopped_after {
+                    None => "every order of the rows it writes was tried, and none keeps \
+                             the tree whole between two of them"
+                        .to_string(),
+                    Some(judged) => format!(
+                        "the search for an order of the rows it writes that keeps the \
+                         tree whole between two of them stopped after judging {judged} \
+                         writes without finding one — it did not prove that none exists"
+                    ),
+                };
+                write!(
+                    f,
+                    "{seed} REFUSED — each row publishes alone, and {searched}. Where it \
+                     got furthest, {} were left, and writing {} next would leave {why}. \
+                     Split the edit into two bundle versions in {bundle}, the one that \
+                     lets go first. Nothing was written.",
+                    rows.join(", "),
+                    rows.first().map(String::as_str).unwrap_or("any of them"),
+                )
+            }
         }
     }
 }

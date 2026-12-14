@@ -659,13 +659,13 @@ mod tests {
                 size_bytes: bytes.len() as u64,
             })
         }
-        async fn get(&self, id: uuid::Uuid) -> std::result::Result<Vec<u8>, String> {
-            self.files
-                .lock()
-                .unwrap()
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| "fixture missing part".into())
+        async fn get(
+            &self,
+            id: uuid::Uuid,
+        ) -> std::result::Result<Vec<u8>, boss_core::evidence::GetRefusal> {
+            self.files.lock().unwrap().get(&id).cloned().ok_or_else(|| {
+                boss_core::evidence::GetRefusal::Absent("fixture missing part".into())
+            })
         }
     }
     #[tokio::test]
@@ -852,8 +852,10 @@ mod tests {
             .await
             .unwrap_err();
         let error = format!("{error:#}");
+        // A detached file answers 410: absent, not merely unread
+        // (backlog 065b9d3c).
         assert!(
-            error.contains(id) && error.contains("unreadable"),
+            error.contains(id) && error.contains("is absent from the file store"),
             "{error}"
         );
     }
@@ -984,9 +986,14 @@ mod tests {
                 "read-only fixture".into(),
             ))
         }
-        async fn get(&self, _: uuid::Uuid) -> std::result::Result<Vec<u8>, String> {
+        async fn get(
+            &self,
+            _: uuid::Uuid,
+        ) -> std::result::Result<Vec<u8>, boss_core::evidence::GetRefusal> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("fixture part GET reached".into())
+            Err(boss_core::evidence::GetRefusal::Unreadable(
+                "fixture part GET reached".into(),
+            ))
         }
     }
     #[tokio::test]

@@ -470,7 +470,9 @@ kind = "outcome"
 # A refusal ran nothing, so it records no exit; one that does closes on
 # `indeterminate` above instead (b7bb1625).
 ready_when = "(steps.execute.done AND steps.execute.metadata.disposition = \"refused\" AND (steps.execute.metadata.exit_code = null OR NOT (steps.execute.metadata.exit_code > \"\"))) OR (steps.approve.done AND NOT (steps.approve.metadata.decision = \"approved\"))"
-title_template = "Refused — outside the allowlist"
+# 50a1578f: this fork also admits an expired or denied approval. The
+# execute record owns the reason; the terminal states only what it knows.
+title_template = "Refused — the request was not executed"
 # `aborted`, matching backlog-item's `declined`: the request was turned
 # down, not taken back by its filer.
 metadata_defaults = { outcome_kind = "aborted" }

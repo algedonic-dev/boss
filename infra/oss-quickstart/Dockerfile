@@ -76,6 +76,11 @@ COPY infra/gate-runner/gate-runner.yaml ./infra/gate-runner/gate-runner.yaml
 # The generator and lifecycle reader share this owning Job spec.
 COPY infra/consist-worker/job.json ./infra/consist-worker/job.json
 COPY infra/consist-worker/private-tmp.sh ./infra/consist-worker/private-tmp.sh
+# `boss check` compiles in its Job and its two scripts, so a check runs
+# main's, never the candidate's (item 0ce148fc).
+COPY infra/check-lane/check-lane.yaml ./infra/check-lane/check-lane.yaml
+COPY infra/check-lane/fetch.sh ./infra/check-lane/fetch.sh
+COPY infra/check-lane/run.sh ./infra/check-lane/run.sh
 COPY examples ./examples
 # EVERY PATH THE CRATES READ AT BUILD TIME MUST BE HERE — through a
 # build.rs, which RUNS in this stage, or an `include_str!`, which is
@@ -114,6 +119,9 @@ COPY infra/forge/probe-bin/boss-gateway-read ./infra/forge/probe-bin/boss-gatewa
 # train #473 could not build its image for want of this one line while
 # the lint counted the runtime COPY as coverage (2026-09-19).
 COPY infra/platform/tiers.toml ./infra/platform/tiers.toml
+# ... and boss-core's build.rs compiles the priority band registry in,
+# the DIRECTORY of band files (backlog 9ca42fe5, design 67f17da0 D2).
+COPY infra/platform/priority-bands ./infra/platform/priority-bands
 # `boss ops` compiles the ops allowlist in — the DIRECTORY of verb files
 # the host runner enforces (one per verb, 5086842d), listed by boss-cli's
 # build.rs; the terminal applies the same rules first.
@@ -152,6 +160,17 @@ COPY infra/platform/yard/handoffs.toml ./infra/platform/yard/handoffs.toml
 # boss-jobs `include_str!`s the superseded areas admission refuses new
 # backlog items about (backlog f4b0ad41 rule 1).
 COPY infra/platform/superseded-areas.toml ./infra/platform/superseded-areas.toml
+# boss-jobs `include_str!`s the one trust-area list, which the admission
+# tag registry serves as its trust-area values (backlog 6986138a, design
+# a1ccfebb D1).
+COPY infra/platform/trust-areas.toml ./infra/platform/trust-areas.toml
+# boss-jobs `include_str!`s the admission tag-kind registry and the value
+# registries of its area and size kinds; boss-jobs and boss-cli both
+# `include_str!` the company outcomes (backlog e5c3ed96, design 187ab077 D3).
+COPY infra/platform/admission-areas.toml ./infra/platform/admission-areas.toml
+COPY infra/platform/admission-sizes.toml ./infra/platform/admission-sizes.toml
+COPY infra/platform/admission-tag-kinds.toml ./infra/platform/admission-tag-kinds.toml
+COPY infra/platform/company-outcomes.toml ./infra/platform/company-outcomes.toml
 # boss-jobs `include_str!`s the department wire's precedence row — the
 # order a department's region states roll to its factory tile's one
 # wire (conductor_decision_20261104_2022Z on backlog 809872c9).
@@ -330,6 +349,51 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     && chmod u-s /usr/lib/openssh/ssh-keysign \
     && rm -rf /var/lib/apt/lists/*
+
+# age, PINNED (backlog c8dd1293, design c950d7ca Q1). The nightly
+# backup's `auth` leg (infra/cluster/manifests/boss-backup.yaml) runs this
+# image and encrypts the boss-auth archive with age to the ONE public
+# recipient the tree commits, infra/cluster/backup-recipient.txt: a
+# post-quantum hybrid recipient (age1pq1…, ML-KEM-768 + X25519) that
+# David generated with `age-keygen -pq` on 2026-12-14, which needs age
+# 1.3.0 or later. bookworm's apt carries 1.1.1, so the upstream release
+# binary is fetched by VERSION and checked against its SHA-256: the
+# linux-amd64 tarball digest GitHub's release API reports for v1.3.2
+# (published 2026-08-29), read 2026-12-14. A tarball that differs
+# refuses the build. Both values change only by a reviewed line here.
+ARG AGE_VERSION=v1.3.2
+ARG AGE_LINUX_AMD64_SHA256=cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
+RUN curl -fsSL --retry 3 -o /tmp/age.tar.gz \
+      "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz" \
+    && echo "${AGE_LINUX_AMD64_SHA256}  /tmp/age.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/age.tar.gz -C /tmp \
+    && install -m 0755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/ \
+    && rm -rf /tmp/age /tmp/age.tar.gz
+# The recipient, where the auth leg reads it. The image carries the
+# tree's file, so the key the backup encrypts to changes only with the
+# tree.
+COPY infra/cluster/backup-recipient.txt /opt/boss/infra/cluster/backup-recipient.txt
+# THE PROOF, AT BUILD (the gate's CI image has no age, and no private
+# key exists anywhere a check can reach): this age is the pinned
+# version; it makes a post-quantum identity, a THROWAWAY created and
+# deleted inside this one RUN so no layer keeps it, and round-trips a
+# message through it; and it encrypts to the committed recipient file
+# and writes an age file. Any of these failing refuses the image.
+RUN set -eu; \
+    got="$(age --version)"; \
+    case "$got" in *"${AGE_VERSION#v}") ;; *) echo "boss image: age reports '$got', not ${AGE_VERSION}" >&2; exit 1 ;; esac; \
+    d="$(mktemp -d)"; \
+    age-keygen -pq -o "$d/throwaway" 2>/dev/null; \
+    r="$(age-keygen -y "$d/throwaway")"; \
+    case "$r" in age1pq1*) ;; *) echo 'boss image: age-keygen -pq made no post-quantum recipient' >&2; exit 1 ;; esac; \
+    printf 'boss image age self-check\n' > "$d/plain"; \
+    age -r "$r" -o "$d/plain.age" "$d/plain"; \
+    age -d -i "$d/throwaway" -o "$d/back" "$d/plain.age"; \
+    cmp "$d/plain" "$d/back"; \
+    age -R /opt/boss/infra/cluster/backup-recipient.txt -o "$d/committed.age" "$d/plain"; \
+    [ "$(head -n 1 "$d/committed.age")" = 'age-encryption.org/v1' ]; \
+    rm -rf "$d"; \
+    echo "boss image: age $got encrypts to infra/cluster/backup-recipient.txt"
 
 # BOSS runs as a non-root user. UID 1500 matches the systemd-deploy
 # convention so volume mounts behave the same in compose + bare-metal.

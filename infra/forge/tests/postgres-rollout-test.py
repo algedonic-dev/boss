@@ -6,11 +6,13 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import argparse
 import base64
 import copy
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import importlib.util
 import http.server
 import shutil
@@ -166,7 +168,321 @@ class MemoryRecovery(MODULE.Recovery):
         return template.get('version') or template['spec']['containers'][0]['image']
 
 
+class DrainRecovery(MemoryRecovery):
+    """Only the kube port is simulated, with independent database and client state."""
+    def __init__(self, directory):
+        super().__init__(directory, failure=False)
+        self.actions = []
+        self.interrupt_drain = False
+        self.pod_stays = False
+        self.refuse_restore = False
+        # Pods the selector matches whatever the replica count (review
+        # e17740a6 F2): an Evicted pod, one stuck Terminating, one on a
+        # node that is not Ready.
+        self.extra_pods = []
+        # The database stops being ready while the clients drain (review
+        # e17740a6 F1); a test that wants it down before the forward sets
+        # readyReplicas 0 on self.object, and a completed rollout restores it.
+        self.postgres_falls_during_drain = False
+        # A spawn failure in the drain's wait loop (review e17740a6 F4).
+        self.poll_error = None
+        # Reads the drain asked to keep as a digest, not a body (F5).
+        self.digest_reads = []
+        self.client = {'kind': 'Deployment',
+                       'metadata': {'name': 'service', 'namespace': 'boss', 'uid': 'deployment-uid',
+                                    'resourceVersion': '1', 'generation': 1},
+                       'spec': {'replicas': 2, 'selector': {'matchLabels': {'app': 'service'}},
+                                'template': {'spec': {'containers': [
+                           {'name': 'service', 'env': [{'name': 'DATABASE_URL'}]}]}}},
+                       'status': {'observedGeneration': 1}}
+
+    def rendered_clients(self):
+        return [{'kind': 'Deployment', 'name': 'service', 'replicas': 2, 'grace': 30}]
+
+    def kubectl(self, argv, body=None, check=True, timeout=480, digest_only=False):
+        if digest_only:
+            self.digest_reads.append(argv[1])
+        if argv[0] == 'apply':
+            self.actions.append('apply')
+        if argv[0] == 'rollout':
+            result = super().kubectl(argv, body, check, timeout)
+            self.object['status']['readyReplicas'] = self.object['spec'].get('replicas', 1)
+            return result
+        if argv[:2] == ['get', 'deployment/service']:
+            return {'stdout': json.dumps(self.client), 'exit_code': 0}
+        if argv[:2] == ['get', 'pods']:
+            assert argv[argv.index('-l') + 1] == 'app=service'
+            if self.poll_error is not None and self.client['spec']['replicas'] == 0:
+                raise self.poll_error
+            items = copy.deepcopy(self.extra_pods)
+            if self.pod_stays:
+                items.append({'metadata': {'uid': 'pod-uid', 'name': 'service-old', 'namespace': 'boss'},
+                              'spec': {'terminationGracePeriodSeconds': 30}})
+            elif self.client['spec']['replicas'] == 0:
+                self.actions.append('pods-gone')
+            return {'stdout': json.dumps({'kind': 'PodList', 'items': items}), 'exit_code': 0}
+        if argv[:2] == ['patch', 'deployment/service']:
+            operations = json.loads(argv[argv.index('-p') + 1])
+            if operations[-1]['value'] != 0 and self.refuse_restore:
+                raise ValueError('fixture restore refused')
+            assert operations[:2] == [
+                {'op': 'test', 'path': '/metadata/uid', 'value': 'deployment-uid'},
+                {'op': 'test', 'path': '/metadata/resourceVersion',
+                 'value': self.client['metadata']['resourceVersion']},
+            ]
+            for operation in operations[2:]:
+                keys = [x.replace('~1', '/').replace('~0', '~')
+                        for x in operation['path'].lstrip('/').split('/')]
+                parent = self.client
+                for key in keys[:-1]:
+                    parent = parent[key]
+                if operation['op'] == 'remove':
+                    del parent[keys[-1]]
+                else:
+                    parent[keys[-1]] = operation['value']
+            metadata = self.client['metadata']
+            metadata['generation'] += 1
+            metadata['resourceVersion'] = str(metadata['generation'])
+            self.client['status']['observedGeneration'] = metadata['generation']
+            if self.client['spec']['replicas'] == 0:
+                self.actions.append('drain')
+                if self.postgres_falls_during_drain:
+                    self.object['status']['readyReplicas'] = 0
+                if self.interrupt_drain:
+                    raise KeyboardInterrupt
+            else:
+                self.actions.append('restore')
+            return {'stdout': '{}', 'exit_code': 0}
+        if argv[:2] == ['patch', 'sts/postgres'] and '--type=json' in argv:
+            self.actions.append('postgres')
+        return super().kubectl(argv, body, check, timeout)
+
+
 class RecoveryContracts(unittest.TestCase):
+    def test_planned_roll_waits_for_owned_clients_and_restores_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'pods-gone', 'postgres', 'restore'])
+            self.assertEqual(run.client['spec']['replicas'], 2)
+            self.assertFalse(run.active_path.exists())
+
+    def test_unchanged_postgres_leaves_clients_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.desired['spec'] = copy.deepcopy(run.old)
+            run.execute()
+            self.assertEqual(run.actions, ['apply'])
+
+    def test_interrupted_drain_recovers_before_any_new_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = DrainRecovery(Path(tmp))
+            previous.interrupt_drain = True
+            with self.assertRaises(KeyboardInterrupt):
+                previous.execute()
+            self.assertEqual(previous.actions, ['apply', 'drain'])
+            self.assertTrue(previous.active_path.exists())
+
+            resumed = DrainRecovery(Path(tmp))
+            resumed.client = previous.client
+            with self.assertRaisesRegex(ValueError, 'interrupted'):
+                resumed.execute()
+            self.assertEqual(resumed.actions, ['restore'])
+            self.assertFalse(resumed.active_path.exists())
+
+    def test_drain_timeout_restores_without_touching_postgres(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.pod_stays = True
+            with mock.patch.object(MODULE.time, 'monotonic', side_effect=[10, 101]):
+                with self.assertRaisesRegex(ValueError, 'timed out waiting for: service-old'):
+                    run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'restore'])
+            self.assertEqual(run.record['outcome'], 'drain-deferred')
+            self.assertIs(run.record['postgres_failure'], False)
+            self.assertEqual(run.object['spec'], run.old)
+
+    def test_failed_forward_restores_the_drained_clients_after_postgres_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.failure = True
+            with self.assertRaisesRegex(ValueError, 'readiness'):
+                run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'pods-gone', 'postgres', 'postgres', 'restore'])
+            self.assertEqual(run.object['spec'], run.old)
+            self.assertEqual(run.record['rollback'], 'ready')
+
+    def test_restore_failure_keeps_forward_ready_for_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = DrainRecovery(Path(tmp))
+            first.refuse_restore = True
+            with self.assertRaisesRegex(ValueError, 'client restore refused: deployment/service'):
+                first.execute()
+            self.assertEqual(first.actions, ['apply', 'drain', 'pods-gone', 'postgres'])
+            self.assertTrue(first.active_path.exists())
+            self.assertEqual(first.object['spec'], first.desired['spec'])
+
+            resumed = DrainRecovery(Path(tmp))
+            resumed.object, resumed.client = first.object, first.client
+            with self.assertRaisesRegex(ValueError, 'prior forward verified healthy'):
+                resumed.execute()
+            self.assertEqual(resumed.actions, ['restore'])
+            self.assertFalse(resumed.active_path.exists())
+
+    # Review e17740a6 F1: a database that is down because its pin fits no
+    # node or its image will not pull is repaired by a train that changes
+    # its template. Its clients can commit nothing, so the forward goes
+    # ahead without a drain, as it did before the drain existed.
+    def test_not_ready_postgres_still_receives_its_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.object['status']['readyReplicas'] = 0
+            run.execute()
+            self.assertEqual(run.actions, ['apply', 'postgres'])
+            self.assertEqual(run.object['spec'], run.desired['spec'])
+            self.assertEqual(run.client['spec']['replicas'], 2)
+            self.assertEqual(run.record['outcome'], 'ready')
+            self.assertIn('not ready', run.record['client_drain'])
+            self.assertFalse(run.active_path.exists())
+
+    def test_postgres_falling_during_the_drain_still_receives_its_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.postgres_falls_during_drain = True
+            run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'pods-gone', 'postgres', 'restore'])
+            self.assertEqual(run.object['spec'], run.desired['spec'])
+            self.assertEqual(run.client['spec']['replicas'], 2)
+
+    # Review e17740a6 F2: a pod no scale-down removes must not time the
+    # drain out, and one that never leaves is refused before any write.
+    def test_terminal_client_pods_do_not_hold_the_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.extra_pods = [{'metadata': {'uid': 'evicted-uid', 'name': 'service-evicted', 'namespace': 'boss'},
+                               'spec': {'nodeName': 'w-3'},
+                               'status': {'phase': 'Failed', 'reason': 'Evicted'}}]
+            with mock.patch.object(MODULE.time, 'monotonic', side_effect=[10, 101]):
+                run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'pods-gone', 'postgres', 'restore'])
+            self.assertEqual(run.client['spec']['replicas'], 2)
+
+    def assert_refused_before_any_write(self, run, pattern):
+        with mock.patch.object(MODULE.time, 'monotonic', side_effect=[10, 101]):
+            with self.assertRaisesRegex(ValueError, pattern):
+                run.execute()
+        self.assertEqual(run.actions, ['apply'])
+        self.assertEqual(run.client['spec']['replicas'], 2)
+        self.assertEqual(run.client['metadata']['resourceVersion'], '1')
+        self.assertEqual(run.object['spec'], run.old)
+        self.assertFalse(run.active_path.exists())
+        self.assertFalse(run.quarantine.exists())
+        self.assertIs(run.record['postgres_failure'], False)
+        self.assertEqual(run.record['outcome'], 'drain-refused')
+
+    def test_a_pod_terminating_past_its_grace_refuses_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            past = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            run.extra_pods = [{'metadata': {'uid': 'stuck-uid', 'name': 'service-stuck', 'namespace': 'boss',
+                                            'deletionTimestamp': past, 'deletionGracePeriodSeconds': 30},
+                               'spec': {'nodeName': 'w-3'}, 'status': {'phase': 'Running'}}]
+            self.assert_refused_before_any_write(run, 'service-stuck: terminating past its grace')
+
+    def test_a_pod_on_a_not_ready_node_refuses_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.nodes = [node('cp-2', {'node-role.kubernetes.io/control-plane': ''}, ready=False),
+                         node('w-3', {'boss.dev/purpose': 'database'})]
+            run.extra_pods = [{'metadata': {'uid': 'lost-uid', 'name': 'service-lost', 'namespace': 'boss'},
+                               'spec': {'nodeName': 'cp-2'}, 'status': {'phase': 'Running'}}]
+            self.assert_refused_before_any_write(run, 'service-lost: on node cp-2, which is not Ready')
+
+    def test_a_second_deferred_drain_quarantines_the_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = None
+            for attempt in ('drain-deferred', 'drain-quarantined'):
+                run = DrainRecovery(Path(tmp))
+                run.pod_stays = True
+                if client is not None:
+                    run.client = client
+                with mock.patch.object(MODULE.time, 'monotonic', side_effect=[10, 101]):
+                    with self.assertRaisesRegex(ValueError, 'timed out waiting for: service-old'):
+                        run.execute()
+                self.assertEqual(run.actions, ['apply', 'drain', 'restore'])
+                self.assertEqual(run.record['outcome'], attempt)
+                self.assertEqual(json.loads(run.quarantine.read_text())['state'], attempt)
+                client = run.client
+
+            held = DrainRecovery(Path(tmp))
+            held.client = client
+            with self.assertRaisesRegex(ValueError, 'deferred its client drain twice'):
+                held.execute()
+            self.assertEqual(held.actions, [])
+            self.assertEqual(held.client['spec']['replicas'], 2)
+            self.assertEqual(held.object['spec'], held.old)
+            self.assertIs(held.record['postgres_failure'], False)
+            self.assertEqual(held.record['outcome'], 'drain-quarantined')
+
+    # Review e17740a6 F4: any failure inside the drain restores the
+    # clients in the same run, not only a ValueError.
+    def test_a_spawn_failure_mid_drain_restores_the_clients_in_the_same_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.poll_error = OSError('fixture: kubectl could not be spawned')
+            with self.assertRaisesRegex(OSError, 'could not be spawned'):
+                run.execute()
+            self.assertEqual(run.actions, ['apply', 'drain', 'restore'])
+            self.assertEqual(run.client['spec']['replicas'], 2)
+            self.assertEqual(run.record['outcome'], 'drain-deferred')
+            self.assertIs(run.record['postgres_failure'], False)
+            self.assertFalse(run.active_path.exists())
+
+    # Review e17740a6 F5: the drain polls every 3 s for up to grace+60 s,
+    # and the receipt rides the converge step, whose metadata is dropped
+    # whole above 2 MiB. A poll keeps its size and digest, not its body.
+    def test_drain_polls_are_recorded_as_digests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = DrainRecovery(Path(tmp))
+            run.execute()
+            self.assertEqual(sorted(set(run.digest_reads)), ['deployment/service', 'pods'])
+
+            args = argparse.Namespace(namespace='boss', head='1' * 40, read='unused', write='unused',
+                                      receipt=str(Path(tmp) / 'receipt.json'))
+            recovery = MODULE.Recovery(args)
+            body = json.dumps({'kind': 'PodList', 'items': [{'metadata': {'name': 'x' * 4096}}]})
+            event = recovery.run(['printf', '%s', body], digest_only=True)
+            self.assertEqual(event['stdout'], body)
+            stored = json.loads(Path(args.receipt).read_text())['commands'][-1]
+            self.assertEqual(stored['stdout'], '')
+            self.assertEqual(stored['stdout_original_bytes'], len(body.encode()))
+            self.assertEqual(stored['stdout_original_sha256'], hashlib.sha256(body.encode()).hexdigest())
+
+    def test_rendered_inventory_drains_only_long_running_database_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(directory=tmp, namespace='boss', head='1' * 40,
+                                      read='unused', write='unused')
+            run = MODULE.Recovery(args)
+            templates = {'boss': ('Deployment', 'DATABASE_URL'), 'foreign': ('Deployment', 'OTHER'),
+                         'replica': ('StatefulSet', 'BOSS_POSTGRES_URL'), 'postgres': ('StatefulSet', 'DATABASE_URL'),
+                         'maintenance': ('CronJob', 'DATABASE_URL')}
+            objects = {}
+            for name, (kind, env) in templates.items():
+                objects[name] = {'kind': kind, 'metadata': {'name': name, 'namespace': 'boss'},
+                                 'spec': {'replicas': 3, 'template': {'spec': {'containers': [
+                                     {'env': [{'name': env}]}]}}}}
+                (Path(tmp) / (name + '.yaml')).write_text(f'kind: {kind}\nmetadata:\n  name: {name}\n')
+
+            def read(_argv, body):
+                name = body.splitlines()[-1].removeprefix('  name: ')
+                return {'stdout': json.dumps(objects[name])}
+
+            with mock.patch.object(run, 'kubectl', side_effect=read):
+                self.assertEqual(run.rendered_clients(), [
+                    {'kind': 'Deployment', 'name': 'boss', 'replicas': 3, 'grace': 30},
+                    {'kind': 'StatefulSet', 'name': 'replica', 'replicas': 3, 'grace': 30},
+                ])
+
     def test_real_merged_spec_argv_reaches_only_owned_loopback_patch(self):
         kubectl = shutil.which('kubectl')
         self.assertIsNotNone(kubectl, 'real kubectl is required for the invocation contract')
@@ -1297,6 +1613,118 @@ print('{}')
             result, calls = self.exercise(Path(directory), 'boss-playground')
             self.assertNotEqual(result.returncode, 0, (result.stdout, result.stderr, calls))
             self.assertTrue(any(a[:3] == ['rollout', 'status', 'sts/postgres'] for a in calls), calls)
+
+
+# Anything in a container that says it reaches the namespace's PostgreSQL:
+# the two env names rendered_clients reads, or a connection URL whose host
+# is the `postgres` Service, however the variable carrying it is named. A
+# URL to another host is not a client of the rolled database: boss-dev's
+# BOSS_TEST_POSTGRES_ADMIN_URL is its own loopback test server.
+DATABASE_MENTION = re.compile(r'DATABASE_URL|BOSS_POSTGRES_URL'
+                              r'|postgres(?:ql)?://[^/@"\s]*@postgres(?:[.:/"]|$)')
+
+
+class DrainDerivationPin(unittest.TestCase):
+    """Design b5cd5638's derivation pin (backlog b0939b12).
+
+    Car 96319b12 drains the clients rendered_clients derives, and pinned
+    that derivation on five synthetic objects. Nothing read it over what
+    the converge really applies, so a boss Deployment that took its
+    database URL some other way (an envFrom, an arg, a renamed variable)
+    would drain nothing, roll PostgreSQL under every service again, and
+    break the machine-gate watch exactly as on 2026-10-26 (train #1407)
+    with every test still green. This renders every instance as the
+    converge does and reads each namespace through rendered_clients with
+    the real kubectl, against a loopback that serves discovery only.
+    """
+
+    def test_every_rendered_namespace_drains_exactly_its_long_running_database_clients(self):
+        kubectl = shutil.which('kubectl')
+        self.assertIsNotNone(kubectl, 'real kubectl is required: rendered_clients reads through it')
+
+        class Discovery(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                answers = {
+                    '/api': {'kind': 'APIVersions', 'versions': ['v1']},
+                    '/api/v1': {'kind': 'APIResourceList', 'groupVersion': 'v1', 'resources': []},
+                    '/apis': {'kind': 'APIGroupList', 'groups': [{'name': 'apps', 'versions': [
+                        {'groupVersion': 'apps/v1', 'version': 'v1'}],
+                        'preferredVersion': {'groupVersion': 'apps/v1', 'version': 'v1'}}]},
+                    '/apis/apps/v1': {'kind': 'APIResourceList', 'groupVersion': 'apps/v1', 'resources': [
+                        {'name': 'deployments', 'singularName': 'deployment', 'namespaced': True,
+                         'kind': 'Deployment', 'verbs': ['create']},
+                        {'name': 'statefulsets', 'singularName': 'statefulset', 'namespaced': True,
+                         'kind': 'StatefulSet', 'verbs': ['create']}]},
+                }
+                if path not in answers:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps(answers[path]).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                http.server.HTTPServer(('127.0.0.1', 0), Discovery) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                tmp = Path(temporary)
+                rendered = tmp / 'rendered'
+                subprocess.run(['bash', str(ROOT / 'infra/cluster/render-instance.sh'), '--all', str(rendered)],
+                               check=True, capture_output=True, text=True)
+                config = tmp / 'kubeconfig'
+                config.write_text(json.dumps({
+                    'apiVersion': 'v1', 'kind': 'Config',
+                    'clusters': [{'name': 'owned', 'cluster': {'server': 'http://127.0.0.1:%d' % server.server_port}}],
+                    'contexts': [{'name': 'owned', 'context': {'cluster': 'owned', 'user': 'none'}}],
+                    'current-context': 'owned', 'users': [{'name': 'none', 'user': {}}]}))
+                # The loopback serves no OpenAPI, so schema validation is
+                # off: this pins which objects drain, not whether the
+                # cluster would admit them, which the converge's apply does.
+                port = ' '.join([kubectl, '--kubeconfig', str(config), '--cache-dir', str(tmp / 'cache'),
+                                 '--validate=false'])
+                namespaces = sorted(p for p in rendered.iterdir() if p.is_dir())
+                self.assertTrue(namespaces, 'the renderer wrote no namespace')
+                rolled = 0
+                for directory in namespaces:
+                    with self.subTest(namespace=directory.name):
+                        args = argparse.Namespace(directory=str(directory), namespace=directory.name,
+                                                  head='1' * 40, read=port, write=port,
+                                                  receipt=str(tmp / (directory.name + '-receipt.json')))
+                        run = MODULE.Recovery(args)
+                        derived = {(c['kind'], c['name']) for c in run.rendered_clients()}
+                        # The oracle reads the same rendered objects its own
+                        # way: every long-running workload but the database
+                        # whose containers mention a way to reach it.
+                        expected, postgres = set(), False
+                        for row in MODULE.document_reader().documents(directory):
+                            if row['kinds'] not in (['kind: Deployment'], ['kind: StatefulSet']):
+                                continue
+                            obj = json.loads(run.kubectl(['create', '--dry-run=client', '-f', '-', '-o', 'json'],
+                                                         row['body'])['stdout'])
+                            if obj['kind'] == 'StatefulSet' and obj['metadata']['name'] == 'postgres':
+                                postgres = True
+                                continue
+                            containers = json.dumps(obj['spec']['template']['spec'].get('containers', []))
+                            if DATABASE_MENTION.search(containers):
+                                expected.add((obj['kind'], obj['metadata']['name']))
+                        self.assertEqual(derived, expected,
+                                         'drained set differs from the workloads that reach PostgreSQL; '
+                                         'missing %s, extra %s' % (sorted(expected - derived), sorted(derived - expected)))
+                        if postgres:
+                            # The control: a namespace that rolls PostgreSQL
+                            # drains its services, or the pin proves nothing.
+                            rolled += 1
+                            self.assertIn(('Deployment', 'boss'), derived)
+                self.assertGreater(rolled, 0, 'no rendered namespace carries sts/postgres')
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
 
 class ConvergeExitContract(unittest.TestCase):

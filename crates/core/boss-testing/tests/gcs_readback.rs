@@ -153,7 +153,25 @@ class Readback(unittest.TestCase):
         receipt = self.main_failure('http')
         self.assertEqual(receipt['http_status'], 403)
 
-    def main_result(self, read, archive_open=None):
+    def main_result(self, read, archive_open=None, auth=b'age-encryption.org/v1\n-> stanza\n', auth_name=None):
+        # check-gcs-backup also reads back the encrypted boss-auth archive
+        # stamped beside the dump (c8dd1293): every main() here answers its
+        # listing and its header read, unless a test says otherwise.
+        dump_read, auth_reads = read, []
+        def read(request, timeout):
+            query = parse_qs(urlparse(request.full_url).query)
+            if query.get('prefix') == ['boss-auth-']:
+                items = []
+                if auth is not None:
+                    items = [obj(auth_name or 'boss-auth-20261002-091000.tar.gz.age', '2026-10-02T09:11:00Z', generation='45', size=len(auth))]
+                return io.BytesIO(json.dumps(dict(kind='storage#objects', items=items)).encode())
+            if '/o/boss-auth-' in request.full_url:
+                auth_reads.append((request.full_url, request.get_header('Range')))
+                self.assertEqual(query['generation'], ['45'])
+                self.assertEqual(query['ifGenerationMatch'], ['45'])
+                return io.BytesIO(auth)
+            return dump_read(request, timeout)
+        self.auth_reads = auth_reads
         original_open, original_run, original_temp = open, subprocess_run, tempfile.TemporaryDirectory
         def read_file(path, *args, **kwargs):
             if path == '/gcs/bucket': return io.StringIO('test-bucket')
@@ -311,6 +329,37 @@ class Readback(unittest.TestCase):
             self.assertEqual(receipt['generation'], '44')
             self.assertNotIn('completion_trailer', receipt)
 
+    # The encrypted boss-auth archive beside the dump (backlog c8dd1293,
+    # design c950d7ca): read back by its exact name and generation, its
+    # header line only, never decrypted.
+    def test_the_auth_archive_beside_the_dump_is_read_back_as_an_age_file(self):
+        result, receipt = self.blob_result(gzip.compress(b'-- PostgreSQL database dump complete\n'))
+        self.assertEqual(result, 0, receipt)
+        self.assertEqual(receipt['stage'], 'verified')
+        self.assertEqual(receipt['auth_object'], 'boss-auth-20261002-091000.tar.gz.age')
+        self.assertEqual(receipt['auth_generation'], '45')
+        self.assertTrue(receipt['auth_age_header'])
+        self.assertEqual(len(self.auth_reads), 1)
+        self.assertEqual(self.auth_reads[0][1], 'bytes=0-21')
+    def test_a_dump_without_its_auth_archive_fails(self):
+        for auth, name, stage in [
+            (None, None, 'auth-list'),
+            (b'age-encryption.org/v1\n', 'boss-auth-20261001-091000.tar.gz.age', 'auth-list'),
+            (b'not an age file at all\n', None, 'auth-header'),
+            (b'\x1f\x8b\x08\x00plaintext-gzip-bytes', None, 'auth-header'),
+        ]:
+            with self.subTest(stage=stage, name=name):
+                newest = obj('boss-20261002-091000.sql.gz', '2026-10-02T09:10:00Z')
+                blob = gzip.compress(b'-- PostgreSQL database dump complete\n')
+                newest['size'] = str(len(blob))
+                def read(request, timeout):
+                    if 'alt=media' in request.full_url: return io.BytesIO(blob)
+                    return io.BytesIO(json.dumps(dict(kind='storage#objects', items=[newest])).encode())
+                result, receipt = self.main_result(read, auth=auth, auth_name=name)
+                self.assertEqual(result, 1, receipt)
+                self.assertEqual(receipt['result'], 'failed')
+                self.assertEqual(receipt['stage'], stage)
+
 subprocess_run = m.subprocess.run
 
 unittest.main()
@@ -361,6 +410,79 @@ fn the_recorded_door_is_bounded_to_one_secret_and_no_packet_arguments() {
     assert!(watch.contains("remote archive integrity verified"));
 }
 
+/// Review of car c00a39a8, F2 (blocking): three readers hold the verb's
+/// final line exactly, and a reworded line made every healthy readback
+/// `effect_unproven`. Each is read from its own file, never retyped:
+/// the verb's declared `effect` and the weekly watch's `verdict_pattern`
+/// (both regexes the runner and ops.judge test line by line), and the
+/// archive-integrity proof observer's string equality. A healthy run's
+/// output must hold ONE line all three accept, and the auth readback
+/// line must be a line of its own that none of them takes for it.
+fn the_three_readers_see_the_effect(stdout: &str) {
+    let root = repo_root();
+    let verb: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("infra/ops/verbs/check-gcs-backup.json")).unwrap(),
+    )
+    .unwrap();
+    let effect = regex::Regex::new(
+        verb["effect"]
+            .as_str()
+            .expect("the verb declares an effect"),
+    )
+    .unwrap();
+    let watch: toml::Table = toml::from_str(
+        &std::fs::read_to_string(root.join("infra/dispatcher/rules/watch-check-gcs-backup.toml"))
+            .unwrap(),
+    )
+    .unwrap();
+    // `verdict_pattern = '"<regex>"'`: a JSON string inside the TOML one.
+    let verdict_src = find_key(&toml::Value::Table(watch), "verdict_pattern")
+        .expect("the watch declares a verdict_pattern");
+    let verdict: String = serde_json::from_str(&verdict_src).unwrap();
+    let verdict = regex::Regex::new(&verdict).unwrap();
+    let observer =
+        std::fs::read_to_string(root.join("infra/forge/proof-observers/archive-integrity.py"))
+            .unwrap();
+    let literal = regex::Regex::new(r#"metadata\.get\("effect"\) != "([^"]+)""#)
+        .unwrap()
+        .captures(&observer)
+        .map(|c| c[1].to_string())
+        .expect("the observer compares the effect line to a literal");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let taken: Vec<&&str> = lines
+        .iter()
+        .filter(|l| effect.is_match(l) && verdict.is_match(l) && **l == literal)
+        .collect();
+    assert_eq!(
+        taken.len(),
+        1,
+        "one line every reader accepts (effect {effect}, verdict {verdict}, observer {literal:?}):\n{stdout}"
+    );
+    assert_eq!(
+        lines.last(),
+        taken.first().copied(),
+        "the effect line stays the final line:\n{stdout}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("auth archive") && l.contains("age file") && !effect.is_match(l)),
+        "the auth readback is reported on a line of its own:\n{stdout}"
+    );
+}
+
+/// The first `key` anywhere under a TOML value.
+fn find_key(v: &toml::Value, key: &str) -> Option<String> {
+    match v {
+        toml::Value::Table(t) => t
+            .get(key)
+            .and_then(|x| x.as_str().map(String::from))
+            .or_else(|| t.values().find_map(|x| find_key(x, key))),
+        toml::Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
 #[test]
 fn launcher_reads_only_the_named_secret_hides_values_and_cleans_its_container() {
     let dir = scratch_dir("gcs-launcher");
@@ -384,9 +506,11 @@ case "$*" in
   *'docker run --rm --name boss-gcs-readback-'*)
     [ "${STUB_FAIL:-}" != download ] || exit 1
     [ "${STUB_FAIL:-}" != silent ] || exit 0
-    receipt='{"result":"ok","stage":"verified","claim":"remote-archive-integrity","generation":"44","object":"boss-20261002-091000.sql.gz","object_bytes":10,"downloaded_bytes":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","gzip_test":true,"gzip_test_exit_code":0,"completion_trailer":true,"verification_mode":"bounded-stream","listed_pages":2,"matching_dumps":2,"checked_at":"2026-10-02T02:00:00Z"}'
+    receipt='{"result":"ok","stage":"verified","claim":"remote-archive-integrity","generation":"44","object":"boss-20261002-091000.sql.gz","object_bytes":10,"downloaded_bytes":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","gzip_test":true,"gzip_test_exit_code":0,"completion_trailer":true,"verification_mode":"bounded-stream","listed_pages":2,"matching_dumps":2,"checked_at":"2026-10-02T02:00:00Z","auth_object":"boss-auth-20261002-091000.tar.gz.age","auth_generation":"45","auth_age_header":true}'
     case "${STUB_FAIL:-}" in
       legacy) receipt=$(jq -c 'del(.verification_mode)' <<< "$receipt") ;;
+      no-auth) receipt=$(jq -c 'del(.auth_object, .auth_generation, .auth_age_header)' <<< "$receipt") ;;
+      auth-other-night) receipt=$(jq -c '.auth_object = "boss-auth-20261001-091000.tar.gz.age"' <<< "$receipt") ;;
       gzip-exit) receipt=$(jq -c '.gzip_test_exit_code = 23' <<< "$receipt") ;;
     esac
     printf 'receipt: %s\n' "$receipt" ;;
@@ -405,6 +529,8 @@ esac
         "silent",
         "legacy",
         "gzip-exit",
+        "no-auth",
+        "auth-other-night",
     ] {
         write_file(&log, "");
         let output = Command::new("bash")
@@ -434,6 +560,9 @@ esac
             !words.contains("credential-marker"),
             "Secret or provider error body was printed"
         );
+        if mode.is_empty() {
+            the_three_readers_see_the_effect(&String::from_utf8_lossy(&output.stdout));
+        }
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             calls.matches("get secret boss-gcs-offsite -n boss").count(),

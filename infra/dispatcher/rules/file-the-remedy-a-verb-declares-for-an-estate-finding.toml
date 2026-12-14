@@ -70,6 +70,8 @@ deduped on the request's own subject within a week, because a remedy
 that ran need not clear its finding.
 """
 on_event = "jobs.estate.compared"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "ops.file_remedies"
 args = { refile_after_hours = "168" }

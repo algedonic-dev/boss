@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
+use boss_jobs::protocol_scope::{AUTHORED_PLATFORM_DIFF, MAX_OBSERVATION_BYTES};
 use boss_jobs::seed_loader::{
     AuthoredWorkflowChange, AuthoredWorkflowScopeError, AuthoredWorkflowVersion,
     platform_workflow_scope,
@@ -15,9 +16,10 @@ use serde_json::{Value, json};
 const DIR: &str = "infra/platform/workflows";
 const MAX_CHANGES: usize = 64;
 const MAX_BLOB_BYTES: usize = 1024 * 1024;
-const MAX_OBSERVATION_BYTES: usize = 8 * 1024;
 
-pub(super) const OBSERVATION_KEY: &str = "authored_workflow_observation";
+/// One spelling, shared with the auto-park handler that locates it from
+/// the car (`boss_jobs::protocol_scope`, backlog b141b8e4).
+pub(super) const OBSERVATION_KEY: &str = boss_jobs::protocol_scope::OBSERVATION;
 
 #[derive(Debug)]
 pub(super) enum ReadFailure {
@@ -74,7 +76,7 @@ pub(super) fn record_observation(
 ) -> Value {
     let envelope = json!({
         "version": 1,
-        "basis": "authored-platform-workflow-diff",
+        "basis": AUTHORED_PLATFORM_DIFF,
         "base": is_object_id(base).then_some(base),
         "head": is_object_id(head).then_some(head),
     });

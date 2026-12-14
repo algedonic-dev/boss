@@ -90,15 +90,23 @@ pub(crate) struct Stub {
     sent: Arc<Mutex<Vec<(String, Value)>>>,
     reads: Arc<Mutex<Vec<String>>>,
     refused: Arc<Mutex<Vec<String>>>,
+    refused_reads: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Stub {
     /// Answer every later `"METHOD /path"` write 503, recorded in
     /// [`Stub::writes`] with ` (503)` and never in [`Stub::sent`] — the
     /// dark service a handler must finish its other work beside
-    /// (backlog 7805b035).
+    /// (backlog 7805b035). A `"GET /path"` (the path alone, no query)
+    /// answers that read 503 the same way, never recorded as a write —
+    /// a read that fails, not one that finds nothing (74515a2c car 3).
     pub(crate) fn refuse(&self, write: &str) {
         self.refused.lock().unwrap().push(write.to_string());
+    }
+
+    /// Answer a GET with a 503 carrying the supplied diagnostic.
+    pub(crate) fn refuse_read_with_body(&self, path: &str, body: String) {
+        self.refused_reads.lock().unwrap().push((path.into(), body));
     }
 
     pub(crate) fn read_count(&self, path: &str) -> usize {
@@ -207,7 +215,9 @@ pub(crate) async fn serve_sequence(
     let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let reads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let refused: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let refused_reads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let refusals = refused.clone();
+    let read_failures = refused_reads.clone();
     let read_log = reads.clone();
     let sequences = Arc::new(Mutex::new(sequences));
     let log = writes.clone();
@@ -219,6 +229,7 @@ pub(crate) async fn serve_sequence(
         let bodies = bodies.clone();
         let reads = read_log.clone();
         let refusals = refusals.clone();
+        let read_failures = read_failures.clone();
         let sequences = sequences.clone();
         async move {
             if method != Method::GET {
@@ -272,6 +283,21 @@ pub(crate) async fn serve_sequence(
             }
             let path = uri.path_and_query().unwrap().as_str().to_string();
             reads.lock().unwrap().push(path.clone());
+            if let Some((_, body)) = read_failures
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(route, _)| route == uri.path())
+            {
+                return (StatusCode::SERVICE_UNAVAILABLE, body.clone()).into_response();
+            }
+            if refusals
+                .lock()
+                .unwrap()
+                .contains(&format!("GET {}", uri.path()))
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             if let Some((_, replies)) = sequences
                 .lock()
                 .unwrap()
@@ -298,6 +324,7 @@ pub(crate) async fn serve_sequence(
         sent,
         reads,
         refused,
+        refused_reads,
     }
 }
 

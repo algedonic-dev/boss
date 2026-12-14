@@ -100,6 +100,8 @@ boss_testing::adapters_agree! {
         a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch,
         a_run_whose_profile_binds_no_worker_draws_no_host_vcpu,
         a_claim_the_door_writes_is_version_three_which_the_reader_before_it_refuses,
+        a_runs_lease_is_renewed_by_its_progress_and_lapses_at_the_died_bound,
+        a_link_patched_onto_a_gate_after_its_birth_renews_nothing,
         conservation_holds_at_every_station_for_any_claim_sequence,
     }
 }
@@ -326,6 +328,17 @@ fn current_room_stations() -> Vec<boss_jobs::stations::StationSpec> {
             "host:w-1".into(),
             serde_json::from_value(json!("13")).unwrap(),
         );
+    let operations = rows.iter_mut().find(|s| s.name == "operations").unwrap();
+    operations.allocation.insert(
+        "host:w-1".into(),
+        serde_json::from_value(json!("9")).unwrap(),
+    );
+    let mut estate = operations.clone();
+    estate.name = "estate".into();
+    estate.id = Some("8d0f3c3e-0000-4000-8000-00000000000b".into());
+    estate.parent = Some(OPERATIONS.into());
+    estate.allocation.retain(|pool, _| pool == "host:w-1");
+    rows.push(estate);
     rows
 }
 
@@ -381,6 +394,43 @@ async fn allocation_room_exposes_the_same_host_refusal_despite_one_unreserved_so
             .unwrap();
     }
     let app = router_with_stations(f, Some(stations));
+    let source_spec: WorkflowSpec = serde_json::from_value(json!({
+        "kind":"ops-source","label":"Operations source","category":"test","version":1,
+        "status":"active","subject_kinds":["custom"],"owning_team":"platform",
+        "created_at":stamp.timestamp,"metadata":{"owner":OPERATIONS},
+        "steps":[
+            {"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"review","kind":"task","duration_hours":1,
+                "ready_when":"steps.start.done","metadata_defaults":{"at":OPERATIONS}},
+            {"title":"done","kind":"outcome","ready_when":"steps.review.done",
+                "terminal":{"outcome":"done"}}
+        ]
+    }))
+    .unwrap();
+    f.workflows
+        .publish_authored(source_spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    let source = nominated(f, &stamp, "ops-source", "review", json!({}), None).await;
+    let room = || async {
+        let response = TestRequest::get(format!(
+            "/api/claims/room?holder=agent-codex&model=gpt-6.1-sol&profile=tenant-reviewer&step={}",
+            source.id
+        ))
+        .as_user("agent-codex", "platform-admin")
+        .send(&app)
+        .await;
+        response.assert_status(StatusCode::OK);
+        response.assert_json::<serde_json::Value>()
+    };
+    let operations = f.jobs.resource_occupancy(Some(OPERATIONS)).await.unwrap();
+    let host = operations
+        .pools
+        .iter()
+        .find(|p| p.pool_key == "host:w-1")
+        .unwrap();
+    assert_eq!(host.line_room.as_ref().unwrap().to_string(), "0");
+    let available = room().await;
     let mut held = Vec::new();
     for actor in ["agent-codex", "agent-codex", "agent-codex", "agent-claude"] {
         let step = nominated(
@@ -397,6 +447,10 @@ async fn allocation_room_exposes_the_same_host_refusal_despite_one_unreserved_so
             .assert_status(StatusCode::OK);
         held.push(step);
     }
+    assert_eq!(
+        available["room"], true,
+        "the building claim was admitted even though operations had no room: {available}"
+    );
     let response = TestRequest::get(format!("/api/claims/capacity?station={BUILD}"))
         .as_user("emp-reader", "platform-admin")
         .send(&app)
@@ -445,6 +499,10 @@ async fn allocation_room_exposes_the_same_host_refusal_despite_one_unreserved_so
     refused.assert_status(StatusCode::CONFLICT);
     let reason: serde_json::Value = refused.assert_json();
     assert_eq!(reason["waiting_on"]["pool"], "host:w-1");
+    let exhausted = room().await;
+    assert_eq!(exhausted["room"], false, "{exhausted}");
+    assert_eq!(exhausted["pool"], reason["waiting_on"]["pool"]);
+    assert_eq!(exhausted["why"], reason["waiting_on"]["reason"]);
     assert_eq!(
         reason["why"],
         "host:w-1 exhausted: 23 allocated to engineering, 13 to gates, 10 floating; 10 held by running claims, this claim asks 2.5"
@@ -4428,21 +4486,13 @@ async fn a_run_draws_its_vcpu_from_its_owners_floating_host_share<J: JobsReposit
         .assert_status(StatusCode::OK);
 }
 
-// A DECLARED FEED LIMIT REFUSES NO CLAIM YET (backlog 277df300, design
-// 09bf454d R1): the limit is data on the rows, and this pin is what says so.
-// The fixture is `run_stations` with a limit of 1 on the gates and build
-// feeding them; three builder runs at build, each past that limit, are
-// claimed through the claim door on both adapters and bill exactly what
-// they bill without one. The car that judges the limit at the claim door
-// (22d20e93) is the one that changes this test.
-//
-// AND GET /api/stations/load COUNTS WHAT THE DOOR RECORDED (f8ae2894): off
-// the claims themselves, so the served count and the claim cannot drift.
+// The declared gate limit governs the claim on both adapters (22d20e93).
+// GET /api/stations/load observes the same gate and the admitted run.
 fn limited_stations() -> Vec<boss_jobs::stations::StationSpec> {
     let mut rows = run_stations();
     for row in &mut rows {
         match row.name.as_str() {
-            "gates" => row.feed_limit = Some(1),
+            "gates" => row.feed_limit = Some(2),
             "build" => row.feeds = vec!["gates".into()],
             _ => {}
         }
@@ -4472,10 +4522,194 @@ boss_testing::adapters_agree! {
             (Fixture{jobs:Arc::new(PgJobs::for_fixture(db.pool.clone())),pools:Arc::new(PgPools::new(db.pool.clone())),workflows:Arc::new(PgWorkflows::for_fixture(db.pool.clone())),log:Some(db.pool.clone())},db)
         },
     }
-    cases { a_declared_feed_limit_refuses_no_claim_yet, }
+    cases {
+        a_feed_admits_one_builder_for_its_last_place,
+        a_full_feed_passes_one_urgent_build_until_its_verdict,
+    }
 }
 
-async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>(
+// 09bf454d Q3 (David, 2026-12-01): one urgent build at a time passes a
+// full feed, recorded, "because without one, the fix for a broken gate
+// would wait behind the line that the broken gate cannot drain". Review
+// a60f68f4 F1 reproduced the door refusing it on PostgreSQL. The pass is
+// read from the run's SOURCE packet (the run is filed standard), is
+// written on the claimed building step, and is held through the verdict.
+async fn a_full_feed_passes_one_urgent_build_until_its_verdict<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    adapter: &str,
+) {
+    use boss_jobs::stations::{InMemoryStations, PgStations, StationRegistry};
+    let stations: Arc<dyn StationRegistry> = match &f.log {
+        Some(pool) => Arc::new(PgStations::new(pool.clone())),
+        None => {
+            let stations = InMemoryStations::new();
+            for row in limited_stations() {
+                stations.seed(row).unwrap();
+            }
+            Arc::new(stations)
+        }
+    };
+    let app = router_with_stations(f, Some(stations));
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    let spec: WorkflowSpec = serde_json::from_value(json!({"kind":"agent-run","label":"agent-run","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "metadata":{"owner":ENGINEERING},
+        "steps":[{"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"building","kind":"task","duration_hours":2,"ready_when":"steps.start.done","resources":{"model":"from-run"},"metadata_defaults":{"at":BUILD}},
+            {"title":"verdict","kind":"task","ready_when":"steps.building.done"},
+            {"title":"done","kind":"outcome","ready_when":"steps.verdict.done","terminal":{"outcome":"done"}}]})).unwrap();
+    let mut plain = spec.clone();
+    plain.steps[1].resources = None;
+    let mut gate_run = plain.clone();
+    gate_run.kind = "gate-run".into();
+    let mut backlog_item = plain;
+    backlog_item.kind = "backlog-item".into();
+    for spec in [spec, gate_run, backlog_item] {
+        f.workflows
+            .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+            .await
+            .unwrap();
+    }
+    f.pools
+        .publish_declared(
+            serde_json::from_value(json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp})).unwrap(),
+            stamp.actor(),
+            stamp.timestamp,
+        )
+        .await
+        .unwrap();
+    let open = async |kind: &str, title: &str, priority: Priority, tags: Vec<String>| {
+        let mut job = Job::new(
+            kind,
+            Subject::new("custom", kind),
+            title,
+            "emp-owner",
+            priority,
+            stamp.timestamp.date_naive(),
+        );
+        job.status = boss_core::job::JobStatus::Open;
+        job.tags = tags;
+        f.jobs
+            .create_job_at(
+                &job,
+                stamp.timestamp,
+                &[stamp.event(boss_jobs::events::JOB_CREATED, json!(job))],
+            )
+            .await
+            .unwrap();
+        job
+    };
+    // The gates' feed is full: two car gate-runs against the limit of 2.
+    for branch in ["fix/one", "fix/two"] {
+        open(
+            "gate-run",
+            &format!("Gate: {branch}"),
+            Priority::Standard,
+            vec!["station:gates".into()],
+        )
+        .await;
+    }
+    let urgent = open("backlog-item", "urgent fix", Priority::Urgent, vec![]).await;
+    let second = open("backlog-item", "urgent too", Priority::Urgent, vec![]).await;
+    let standard = open("backlog-item", "ordinary", Priority::Standard, vec![]).await;
+    let builder = |packet: &Job| json!({"model": "opus-5-5", "profile": "builder", "packet": packet.id.to_string()});
+    let refusal = async |step: &Step| {
+        let refused = claim_as(&app, step, "emp-runner").await;
+        refused.assert_status(StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(&refused.body_bytes).unwrap();
+        assert_eq!(body["feed"]["reason"], "full", "{adapter}: {body}");
+        let still = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(still.status, StepStatus::Ready, "{adapter}");
+        assert!(still.metadata.get("feed_pass").is_none(), "{adapter}");
+        body
+    };
+
+    // A standard build and a repair of the urgent item are refused.
+    let ordinary = nominated(f, &stamp, "agent-run", "building", builder(&standard), None).await;
+    refusal(&ordinary).await;
+    let mut repair_of = builder(&urgent);
+    repair_of["repair"] = json!({"car": "c1", "branch": "fix/urgent"});
+    let repair = nominated(f, &stamp, "agent-run", "building", repair_of, None).await;
+    refusal(&repair).await;
+
+    // The urgent build passes, and its building claim records the pass.
+    let first = nominated(f, &stamp, "agent-run", "building", builder(&urgent), None).await;
+    claim_as(&app, &first, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let held = f.jobs.get_step(&first.id).await.unwrap().unwrap();
+    assert_eq!(held.status, StepStatus::Active, "{adapter}");
+    assert_eq!(
+        held.metadata["feed_pass"]["feeds"],
+        json!([{"feed": "gates", "count": 2, "limit": 2}]),
+        "{adapter}: {}",
+        held.metadata
+    );
+    assert_eq!(
+        held.metadata["feed_pass"]["packet"],
+        json!(urgent.id.to_string()),
+        "{adapter}"
+    );
+
+    // A second urgent build is refused while the first holds the pass,
+    // building or handed to its gate with the verdict open.
+    let next = nominated(f, &stamp, "agent-run", "building", builder(&second), None).await;
+    let body = refusal(&next).await;
+    assert_eq!(body["feed"]["count"], 3, "{adapter}: {body}");
+    assert!(
+        body["why"]
+            .as_str()
+            .is_some_and(|why| why.contains(&first.job_id.to_string())),
+        "{adapter}: the refusal names the run holding the pass: {body}"
+    );
+    // Handed to its gate: building completes through the door, exiting
+    // its claim, and the verdict opens.
+    let mut verdict = Step::new(first.job_id, "task", "verdict", 3);
+    verdict.spec_slug = Some("verdict".into());
+    verdict.status = StepStatus::Pending;
+    f.jobs.add_step(&verdict).await.unwrap();
+    TestRequest::put(format!("/api/jobs/{}/steps/{}", held.job_id, held.id))
+        .as_user("emp-runner", "platform-admin")
+        .json(&json!({"status": "completed",
+            "resource_claim_id": held.metadata["resource_claim"]["id"]}))
+        .send(&app)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let handed = f.jobs.get_step(&held.id).await.unwrap().unwrap();
+    assert_eq!(handed.status, StepStatus::Completed, "{adapter}");
+    assert!(handed.metadata.get("feed_pass").is_some(), "{adapter}");
+    let run = f.jobs.get_job(&first.job_id).await.unwrap().unwrap();
+    assert_eq!(
+        run.status,
+        boss_core::job::JobStatus::Open,
+        "{adapter}: the run waits on its verdict"
+    );
+    let mut verdict = f.jobs.get_step(&verdict.id).await.unwrap().unwrap();
+    if verdict.status != StepStatus::Ready {
+        verdict.status = StepStatus::Ready;
+        f.jobs.update_step(&verdict).await.unwrap();
+    }
+    let body = refusal(&next).await;
+    assert_eq!(
+        body["feed"]["count"], 2,
+        "{adapter}: handed, no longer building"
+    );
+
+    // The verdict ends the pass: the next urgent build may take it.
+    verdict.status = StepStatus::Completed;
+    f.jobs.update_step(&verdict).await.unwrap();
+    claim_as(&app, &next, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let passed = f.jobs.get_step(&next.id).await.unwrap().unwrap();
+    assert_eq!(
+        passed.metadata["feed_pass"]["packet"],
+        json!(second.id.to_string()),
+        "{adapter}"
+    );
+    refusal(&ordinary).await;
+}
+
+async fn a_feed_admits_one_builder_for_its_last_place<J: JobsRepository + 'static>(
     f: &Fixture<J>,
     adapter: &str,
 ) {
@@ -4494,8 +4728,8 @@ async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>
     let build = stations.get_active("build").await.unwrap();
     assert_eq!(
         (gates.feed_limit, build.feeds.as_slice()),
-        (Some(1), ["gates".to_string()].as_slice()),
-        "{adapter}: the limit this claims past is on the rows the door reads"
+        (Some(2), ["gates".to_string()].as_slice()),
+        "{adapter}: the limit comes from the station rows"
     );
     let app = router_with_stations(f, Some(stations));
     let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
@@ -4513,14 +4747,16 @@ async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>
             .await
             .unwrap();
     }
-    f.pools
-        .publish_declared(
-            serde_json::from_value(json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp})).unwrap(),
-            stamp.actor(),
-            stamp.timestamp,
-        )
-        .await
-        .unwrap();
+    for (pool, model) in [("robots:opus", "opus-5-5"), ("robots:sol", "gpt-6.1-sol")] {
+        f.pools
+            .publish_declared(
+                serde_json::from_value(json!({"name":pool,"version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":[model],"created_at":stamp.timestamp})).unwrap(),
+                stamp.actor(),
+                stamp.timestamp,
+            )
+            .await
+            .unwrap();
+    }
     let load = async |who: &str, role: &str| {
         let read = TestRequest::get("/api/stations/load")
             .as_user(who, role)
@@ -4542,7 +4778,7 @@ async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>
     let mut gated = Job::new(
         "gate-run",
         Subject::new("custom", "gate-run"),
-        "Gate: main",
+        "Gate: fix/feed-fixture",
         "emp-owner",
         Priority::Standard,
         stamp.timestamp.date_naive(),
@@ -4557,6 +4793,25 @@ async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>
         )
         .await
         .unwrap();
+    let mut train = Job::new(
+        "gate-run",
+        Subject::new("custom", "gate-run"),
+        "Gate: train/feed-fixture",
+        "emp-owner",
+        Priority::Standard,
+        stamp.timestamp.date_naive(),
+    );
+    train.status = boss_core::job::JobStatus::Open;
+    train.tags = vec!["station:gates".into()];
+    train.metadata = json!({"train_gate": true});
+    f.jobs
+        .create_job_at(
+            &train,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(train))],
+        )
+        .await
+        .unwrap();
     let run_of = |profile: &str| json!({"model": "opus-5-5", "profile": profile});
     let reviewer = nominated(f, &stamp, "agent-run", "building", run_of("reviewer"), None).await;
     claim_as(&app, &reviewer, "emp-runner")
@@ -4565,63 +4820,127 @@ async fn a_declared_feed_limit_refuses_no_claim_yet<J: JobsRepository + 'static>
     let empty = load("emp-runner", "platform-admin").await;
     assert_eq!(empty["feed"]["count"], 1, "{adapter}: the depth alone");
     assert_eq!(empty["feed"]["runs"], json!([]), "{adapter}: {empty}");
-    let mut counted = Vec::new();
-    for n in 1..=3 {
-        let run = nominated(f, &stamp, "agent-run", "building", run_of("builder"), None).await;
-        let ready = load("emp-runner", "platform-admin").await;
-        assert_eq!(
-            ready["feed"]["count"], n,
-            "{adapter}: run {n} is not claimed"
-        );
-        claim_as(&app, &run, "emp-runner")
-            .await
-            .assert_status(StatusCode::OK);
-        let held = f.jobs.get_step(&run.id).await.unwrap().unwrap();
-        assert_eq!(held.status, StepStatus::Active, "{adapter}: run {n}");
-        assert_eq!(
-            held.metadata["resource_claim"]["allocations"],
-            json!([{"pool":"robots:opus","version":1,"amount":"1","reserved":"0","borrowed":"1"}]),
-            "{adapter}: run {n}"
-        );
-        assert!(
-            held.metadata.get("waiting_on").is_none(),
-            "{adapter}: run {n}"
-        );
-        counted.push(json!({"run": run.job_id, "station": "build"}));
-        let gates = load("emp-runner", "platform-admin").await;
-        let feed = &gates["feed"];
-        let mut runs = feed["runs"].as_array().unwrap().clone();
-        let by_run = |r: &serde_json::Value| r["run"].as_str().unwrap().to_string();
-        runs.sort_by_key(by_run);
-        counted.sort_by_key(by_run);
-        assert_eq!(runs, counted, "{adapter}: run {n}");
-        assert_eq!(feed["depth"], gates["depth"], "{adapter}: the row's own");
-        assert_eq!(
-            (
-                &feed["limit"],
-                &feed["count"],
-                &feed["room"],
-                &feed["may_start"]
-            ),
-            (&json!(1), &json!(n + 1), &json!(0), &json!(false)),
-            "{adapter}: {feed}"
-        );
-        assert_eq!(feed["fed_by"], json!(["build"]), "{adapter}");
-        assert_eq!(feed["unread"], json!([]), "{adapter}");
-    }
+    let first = nominated(f, &stamp, "agent-run", "building", run_of("builder"), None).await;
+    let second = nominated(
+        f,
+        &stamp,
+        "agent-run",
+        "building",
+        json!({"model":"gpt-6.1-sol","profile":"builder"}),
+        None,
+    )
+    .await;
+    let (left, right) = tokio::join!(
+        claim_as(&app, &first, "emp-runner"),
+        claim_as(&app, &second, "emp-runner"),
+    );
+    let first = f.jobs.get_step(&first.id).await.unwrap().unwrap();
+    let second = f.jobs.get_step(&second.id).await.unwrap().unwrap();
+    let (held, refused) = match (first.status, second.status) {
+        (StepStatus::Active, StepStatus::Ready) => {
+            left.assert_status(StatusCode::OK);
+            right.assert_status(StatusCode::CONFLICT);
+            (first, second)
+        }
+        (StepStatus::Ready, StepStatus::Active) => {
+            left.assert_status(StatusCode::CONFLICT);
+            right.assert_status(StatusCode::OK);
+            (second, first)
+        }
+        statuses => panic!("{adapter}: one builder must get the last place, got {statuses:?}"),
+    };
+    assert!(
+        refused.metadata.get("resource_claim").is_none(),
+        "{adapter}"
+    );
+    let gates = load("emp-runner", "platform-admin").await;
+    let feed = &gates["feed"];
+    assert_eq!(
+        feed["runs"],
+        json!([{"run": held.job_id, "station": "build"}])
+    );
+    assert_eq!(gates["depth"], 2, "{adapter}: both gates use bays");
+    assert_eq!(
+        feed["depth"], 1,
+        "{adapter}: only the car occupies the feed"
+    );
+    assert_eq!(feed["trains_and_main"], 1, "{adapter}: {feed}");
+    assert_eq!(feed["count"], 2, "{adapter}: {feed}");
+    assert_eq!(feed["room"], 0, "{adapter}: {feed}");
+    assert_eq!(feed["may_start"], false, "{adapter}: {feed}");
+    assert_eq!(feed["unread"], json!([]), "{adapter}: {feed}");
+    let full = claim_as(&app, &refused, "emp-runner").await;
+    full.assert_status(StatusCode::CONFLICT);
+    // JSON beside the pool's refusal (review 181512c5 F1): a plain-text
+    // 409 was not read as a refusal by `boss dispatch`.
+    let body: serde_json::Value = serde_json::from_slice(&full.body_bytes).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "error": "builder feed refused",
+            "feed": {"name": "gates", "reason": "full", "count": 2, "limit": 2},
+            "why": "builder feed `gates` is full: 2 of 2",
+        }),
+        "{adapter}"
+    );
+    claim_as(&app, &held, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let reviewer = nominated(f, &stamp, "agent-run", "building", run_of("reviewer"), None).await;
+    claim_as(&app, &reviewer, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
     // A caller who reads some packets is told the feed was not read: the
     // depth that row serves is the caller's own, and a feed made of it
     // would be short.
     let narrow = load("emp-owner", "owner").await;
     assert_eq!(
-        narrow["depth"], 1,
-        "{adapter}: the caller owns the gate-run"
+        narrow["depth"], 2,
+        "{adapter}: the caller owns both gate-runs"
     );
     let feed = &narrow["feed"];
-    for key in ["count", "room", "may_start", "runs", "depth"] {
+    for key in [
+        "count",
+        "room",
+        "may_start",
+        "runs",
+        "depth",
+        "owed_repairs",
+    ] {
         assert!(feed[key].is_null(), "{adapter} {key}: {feed}");
     }
-    assert_eq!(feed["unread"].as_array().map(Vec::len), Some(2), "{feed}");
+    assert_eq!(feed["unread"].as_array().map(Vec::len), Some(3), "{feed}");
+
+    // Both adapters must preserve ambiguous building evidence. Keeping
+    // one match would let the feed ignore an active builder.
+    let mut duplicate = Step::new(held.job_id, "task", "Other building step", -1);
+    duplicate.spec_slug = Some("building".into());
+    duplicate.status = StepStatus::Ready;
+    f.jobs.add_step(&duplicate).await.unwrap();
+    let unread = load("emp-runner", "platform-admin").await;
+    assert!(unread["feed"]["count"].is_null(), "{adapter}: {unread}");
+    assert!(
+        unread["feed"]["unread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|reason| reason.contains("multiple `building` steps")),
+        "{adapter}: {unread}"
+    );
+    let blocked = claim_as(&app, &refused, "emp-runner").await;
+    blocked.assert_status(StatusCode::CONFLICT);
+    let body: serde_json::Value = serde_json::from_slice(&blocked.body_bytes).unwrap();
+    assert_eq!(body["error"], "builder feed refused", "{adapter}: {body}");
+    assert_eq!(body["feed"]["name"], "gates", "{adapter}: {body}");
+    assert_eq!(body["feed"]["reason"], "unread", "{adapter}: {body}");
+    assert!(body["feed"]["count"].is_null(), "{adapter}: {body}");
+    assert!(
+        body["why"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("builder feed `gates` is unread")),
+        "{adapter}: {body}"
+    );
 }
 
 // A BILLED CLAIM WHOSE STATION WAS NOT RESOLVED IS REFUSED, NEVER JUDGED AT
@@ -4744,12 +5063,14 @@ async fn a_billed_claim_whose_station_was_not_resolved_is_refused_not_judged_at_
 // held while one robot was building, and a dispatch refused 'exhausted'.
 // Through the claim door and the step doors, on the agent-run row the tree
 // ships — whose bill is a robots:<class> slot AND 2.5 vCPU of a host
-// (backlog 5608c1a2) — six runs fill BOTH pools at once: six opus slots,
-// and 15 of engineering's 16 floating on host:w-1. Run B is refused. Then
-// run A takes the one write `boss gate` sends at the accepted submission,
-// a conditional completion carrying `result = handed`, and B is admitted
-// on what A gave up — which it can be only if A's exit freed its host
-// vCPU WITH its slot, since 15 held + B's 2.5 is past the 16 floating.
+// (backlog 5608c1a2) — five runs fill BOTH pools at once: five opus slots,
+// and 12.5 of engineering's 16 floating on host:w-1, the last 2.5 being
+// the slot the row keeps for a reviewer (backlog e88ca65c; these runs name
+// no profile, so they leave it). Run B is refused. Then run A takes the
+// one write `boss gate` sends at the accepted submission, a conditional
+// completion carrying `result = handed`, and B is admitted on what A gave
+// up — which it can be only if A's exit freed its host vCPU WITH its
+// slot, since 12.5 held + B's 2.5 would leave the line no kept slot.
 async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
     J: JobsRepository + 'static,
 >(
@@ -4777,7 +5098,7 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
         .await
         .unwrap();
     for pool in [
-        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"6"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
+        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"5"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
         json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
     ] {
         f.pools
@@ -4817,8 +5138,9 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
         "A's one claim holds the slot and the host vCPU: {}",
         claimed.metadata
     );
-    // Five more fill both pools: 6 of 6 slots, 15 of the 16 floating.
-    for _ in 0..5 {
+    // Four more fill both pools: 5 of 5 slots, and 12.5 of the 16
+    // floating, which leaves w-1 only the slot kept for a reviewer.
+    for _ in 0..4 {
         let other = nominated(f, &stamp, "agent-run", "building", run.clone(), None).await;
         claim_as(&app, &other, "emp-runner")
             .await
@@ -4863,17 +5185,406 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
     assert_eq!(admitted.metadata["resource_claim"]["allocations"], both);
 }
 
+/// An agent-run's `building` claimed through the station door, holding a
+/// robots slot and host vCPU on its fixed lease (claim + 2 x 2 h). The
+/// run's packet records `opened_at`, the instant the died rule falls back
+/// to when nothing on the run has completed.
+async fn a_claimed_run<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+) -> (
+    boss_core::publisher::EventStamp,
+    Step,
+    boss_jobs::flow_resources::Claim,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    let mut protocol = boss_jobs::seed_loader::load_workflows(
+        boss_testing::repo_root().join("infra/platform/workflows/agent-run.toml"),
+    )
+    .unwrap()
+    .remove(0);
+    protocol.version = 1;
+    f.workflows
+        .publish_authored(protocol, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    // The two gate-run steps the progress predicate reads, unbilled.
+    let gate: WorkflowSpec = serde_json::from_value(json!({"kind":"gate-run","label":"Gate","category":"test","version":1,"status":"active","subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "steps":[{"title":"launched","kind":"task","ready_when":"true"},{"title":"record-verdict","kind":"task","ready_when":"steps.launched.done"},{"title":"green","kind":"outcome","ready_when":"steps.record-verdict.done","terminal":{"outcome":"done"}}]})).unwrap();
+    f.workflows
+        .publish_authored(gate, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    for pool in [
+        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"5"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
+        json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
+    ] {
+        f.pools
+            .publish_declared(
+                serde_json::from_value(pool).unwrap(),
+                stamp.actor(),
+                stamp.timestamp,
+            )
+            .await
+            .unwrap();
+    }
+    let app = station_claim_router(f).await;
+    let run = json!({"packet": "5b1d2c3e-0000-4000-8000-0000000000aa", "step": "build",
+        "agent": "emp-runner", "model": "opus-5-5", "budget_usd": 5.0, "effort": "high",
+        "opened_at": stamp.timestamp});
+    let building = nominated(f, &stamp, "agent-run", "building", run, None).await;
+    claim_as(&app, &building, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let claimed = f.jobs.get_step(&building.id).await.unwrap().unwrap();
+    let claim: boss_jobs::flow_resources::Claim =
+        serde_json::from_value(claimed.metadata["resource_claim"].clone()).unwrap();
+    assert_eq!(claim.resolved_duration_ms, Some(7_200_000));
+    (stamp, claimed, claim)
+}
+
+/// A gate-run packet for `run`, its `launched` completed at `launched`
+/// by the server's stamp and its verdict given (a red gate: the launch is
+/// movement at its stamp, and nothing of it is still in flight). `born`
+/// says whether its create body carried the run, or the link was written
+/// onto it afterwards.
+async fn a_gate_for<J: JobsRepository>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+    run: &JobId,
+    launched: chrono::DateTime<Utc>,
+    born: bool,
+) {
+    let mut job = Job::new(
+        "gate-run",
+        Subject::new("custom", "gate-run"),
+        "Gate",
+        "emp-owner",
+        Priority::Standard,
+        stamp.timestamp.date_naive(),
+    );
+    job.status = boss_core::job::JobStatus::Open;
+    let linked = json!({"agent_run": run, "branch": "fix/x", "sha": "a".repeat(40),
+        "launched_at": launched});
+    job.metadata = if born { linked.clone() } else { json!({}) };
+    f.jobs
+        .create_job_at(
+            &job,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(job))],
+        )
+        .await
+        .unwrap();
+    if !born {
+        job.metadata = linked;
+        f.jobs
+            .update_job_at(
+                &job,
+                job.status,
+                stamp.timestamp,
+                &[stamp.event(boss_jobs::events::JOB_UPDATED, json!(job))],
+            )
+            .await
+            .unwrap();
+    }
+    for (order, slug) in ["launched", "record-verdict"].into_iter().enumerate() {
+        let mut step = Step::new(job.id, "task", slug, order as i32);
+        step.spec_slug = Some(slug.into());
+        step.status = StepStatus::Completed;
+        step.completed_at = Some(launched);
+        f.jobs
+            .add_step_at(
+                &step,
+                stamp.timestamp,
+                &[stamp.event(boss_jobs::events::STEP_CREATED, json!(step))],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// THE LEASE IS RENEWED BY THE RUN'S OWN PROGRESS (design 4b7a304d D1,
+/// item 740b25b2). Until it, an agent-run's lease was fixed at claim +
+/// 2 x duration and nothing renewed it, so a run still working at 4 h lost
+/// its units while it lived. The sweep now reads the died rule's progress
+/// predicate under the step's row lock: a run whose born-linked gate
+/// launched at +3 h is renewed to +7 h, not expired at +4 h, and the
+/// renewal is one `jobs.step.resource_lease_renewed` fact on the server's
+/// clock. At +7 h, the instant the died rule judges it silent, the lease
+/// lapses and the sweep retires its units — and does nothing else
+/// (D2): the step stays Active under its holder, because returning it to
+/// its nominee is the run-close rule's act, after the died rule closes it.
+async fn a_runs_lease_is_renewed_by_its_progress_and_lapses_at_the_died_bound<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let (mut stamp, building, claim) = a_claimed_run(f).await;
+    // Whole seconds just after the claim, so every instant below is one
+    // both stores keep exactly (Postgres keeps microseconds).
+    let claimed_at = chrono::SubsecRound::trunc_subsecs(claim.claimed_at.unwrap(), 0)
+        + chrono::Duration::seconds(1);
+    let hours = |h: i64| claimed_at + chrono::Duration::hours(h);
+    a_gate_for(f, &stamp, &building.job_id, hours(3), true).await;
+    committed_log(f).await;
+    stamp.timestamp = hours(4);
+    assert_eq!(
+        f.jobs
+            .sweep_resource_leases_at(&stamp, 1)
+            .await
+            .unwrap()
+            .expired,
+        0,
+        "a run whose gate launched at +3h is not silent at +4h: renewed, not expired"
+    );
+    committed_log(f).await;
+    let renewed: Vec<_> = f
+        .jobs
+        .events_for_job(&building.job_id, 200)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "jobs.step.resource_lease_renewed")
+        .collect();
+    assert_eq!(renewed.len(), 1, "one renewal fact");
+    assert_eq!(renewed[0].payload["step_id"], json!(building.id));
+    assert_eq!(renewed[0].payload["progress_at"], json!(hours(3)));
+    assert_eq!(renewed[0].payload["lease_until"], json!(hours(7)));
+    assert_eq!(renewed[0].payload["observed_at"], json!(hours(4)));
+    stamp.timestamp = hours(7) - chrono::Duration::seconds(1);
+    assert_eq!(
+        f.jobs
+            .sweep_resource_leases_at(&stamp, 1)
+            .await
+            .unwrap()
+            .expired,
+        0,
+        "the renewed lease holds until progress + 2 x duration"
+    );
+    stamp.timestamp = hours(7);
+    assert_eq!(
+        f.jobs
+            .sweep_resource_leases_at(&stamp, 1)
+            .await
+            .unwrap()
+            .expired,
+        1,
+        "silent for the died rule's bound: the lease lapses"
+    );
+    let after = f.jobs.get_step(&building.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        StepStatus::Active,
+        "the sweep only retires units"
+    );
+    assert_eq!(after.assignee_id.as_deref(), Some("emp-runner"));
+}
+
+/// A LINK WRITTEN LATER RENEWS NOTHING (aaf5cafa, the died rule's own
+/// guard): a gate whose create body named no run, bound to it afterwards,
+/// keeps the run alive for neither reader, so the lease lapses on time.
+async fn a_link_patched_onto_a_gate_after_its_birth_renews_nothing<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let (mut stamp, building, claim) = a_claimed_run(f).await;
+    let claimed_at = claim.claimed_at.unwrap();
+    a_gate_for(
+        f,
+        &stamp,
+        &building.job_id,
+        claimed_at + chrono::Duration::hours(3),
+        false,
+    )
+    .await;
+    committed_log(f).await;
+    stamp.timestamp = claimed_at + chrono::Duration::hours(4);
+    assert_eq!(
+        f.jobs
+            .sweep_resource_leases_at(&stamp, 1)
+            .await
+            .unwrap()
+            .expired,
+        1
+    );
+}
+
+/// The PostgreSQL arm of the fixture above, for the two cases below that
+/// judge what only that adapter keeps: the claims projection's SQL cut and
+/// the Tier 1 ledger's replay.
+async fn pg_run_fixture() -> (TestDb, Fixture<PgJobs>) {
+    let db = TestDb::new().await;
+    for (id, class) in CLAIMANTS {
+        sqlx::query("INSERT INTO agents (id, display_name, default_model, model_class) VALUES ($1, $1, 'opus-5', $2) ON CONFLICT (id) DO UPDATE SET model_class = EXCLUDED.model_class").bind(id).bind(class).execute(&db.pool).await.unwrap();
+    }
+    for row in run_stations() {
+        boss_jobs::stations::StationRegistry::publish_declared(
+            &boss_jobs::stations::PgStations::new(db.pool.clone()),
+            row,
+            &ActorId::automation("flow-contract"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    let f = Fixture {
+        log: Some(db.pool.clone()),
+        jobs: Arc::new(PgJobs::for_fixture(db.pool.clone())),
+        pools: Arc::new(PgPools::new(db.pool.clone())),
+        workflows: Arc::new(PgWorkflows::for_fixture(db.pool.clone())),
+    };
+    (db, f)
+}
+
+/// The Tier 1 ledger's rows, compared whole across a rebuild.
+async fn ledger_snapshot(db: &TestDb) -> serde_json::Value {
+    sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT jsonb_build_object('claims',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY step_id),'[]') FROM step_resource_claims c),'obligations',(SELECT coalesce(jsonb_agg(to_jsonb(o) ORDER BY acquisition,pool),'[]') FROM resource_stock_obligations o),'allocations',(SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY step_id,pool),'[]') FROM step_resource_allocations a))",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// A RENEWAL REACHES GET /api/claims (review 7d105f3f F1). The claims
+/// projection keeps only the payload keys `source::PAYLOAD_KEYS` names and
+/// cuts every other in SQL, so a renewal fact whose `progress_at` and
+/// `lease_until` were cut folded as nulls, refused the batch, and stopped
+/// the console on its first renewal for good (the fact is immutable and the
+/// cursor cannot pass it). Here a real sweep's renewal is carried through
+/// the native source into both histories, and the console serves the
+/// renewed deadline (claim + 7 h), not the frozen one (claim + 4 h).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_lease_folds_into_the_claims_console_and_serves_its_live_deadline() {
+    let (db, f) = pg_run_fixture().await;
+    let (mut stamp, building, claim) = a_claimed_run(&f).await;
+    let memory = boss_jobs::claims_console::InMemoryClaimsHistory::default();
+    let pg = fixture_history(&db);
+    lease_history_reading(&db, &memory, &pg).await;
+    let claimed_at = claim.claimed_at.unwrap();
+    a_gate_for(
+        &f,
+        &stamp,
+        &building.job_id,
+        claimed_at + chrono::Duration::hours(3),
+        true,
+    )
+    .await;
+    stamp.timestamp = claimed_at + chrono::Duration::hours(4);
+    assert_eq!(
+        f.jobs
+            .sweep_resource_leases_at(&stamp, 1)
+            .await
+            .unwrap()
+            .expired,
+        0,
+        "renewed, not expired"
+    );
+    let reading = lease_history_reading(&db, &memory, &pg).await;
+    let row = reading
+        .claims
+        .iter()
+        .find(|c| c.step_id == building.id.to_string())
+        .expect("the renewed claim stays on the console");
+    assert!(!row.lease_expired);
+    assert!(
+        row.lease_remaining
+            .is_some_and(|left| left > 5 * 3600 && left <= 7 * 3600),
+        "the console serves the renewed deadline, not the frozen one: {:?}",
+        row.lease_remaining
+    );
+    assert!(reading.projection.unknown_kinds.is_empty());
+}
+
+/// A LAPSE OR AN EXIT AFTER A RENEWAL REBUILDS EXACTLY (review 7d105f3f
+/// F2). The live expiry and exit set only `active=false`, so the row keeps
+/// the renewed deadline; a replay that bound the claim's frozen deadline
+/// for every reservation, release and expiry rebuilt a different row, and
+/// this is the Tier 1 ledger, whose replay must equal live. Both cases:
+/// a renewal at +4 h then the lapse at +7 h, and a renewal at +4 h then
+/// the step's own exit at +5 h, inside the renewed lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_that_lapses_or_exits_after_a_renewal_rebuilds_exactly() {
+    for exit in [false, true] {
+        let (db, f) = pg_run_fixture().await;
+        let (mut stamp, building, claim) = a_claimed_run(&f).await;
+        let claimed_at = claim.claimed_at.unwrap();
+        a_gate_for(
+            &f,
+            &stamp,
+            &building.job_id,
+            claimed_at + chrono::Duration::hours(3),
+            true,
+        )
+        .await;
+        stamp.timestamp = claimed_at + chrono::Duration::hours(4);
+        assert_eq!(
+            f.jobs
+                .sweep_resource_leases_at(&stamp, 1)
+                .await
+                .unwrap()
+                .expired,
+            0
+        );
+        if exit {
+            stamp.timestamp = claimed_at + chrono::Duration::hours(5);
+            let mut done = f.jobs.get_step(&building.id).await.unwrap().unwrap();
+            done.status = StepStatus::Completed;
+            f.jobs
+                .update_step_at(
+                    &done,
+                    stamp.timestamp,
+                    &[stamp.event(boss_jobs::events::STEP_UPDATED, json!(done))],
+                )
+                .await
+                .unwrap();
+            let releases = released(&f, &building.job_id).await;
+            assert_eq!(releases.len(), 1);
+            assert_eq!(
+                releases[0]
+                    .payload
+                    .get(boss_jobs::flow_resources::LEASE_EXPIRED_KEY),
+                None,
+                "an exit inside the renewed lease is not a lapsed one"
+            );
+        } else {
+            stamp.timestamp = claimed_at + chrono::Duration::hours(7);
+            assert_eq!(
+                f.jobs
+                    .sweep_resource_leases_at(&stamp, 1)
+                    .await
+                    .unwrap()
+                    .expired,
+                1
+            );
+        }
+        committed_log(&f).await;
+        let before = ledger_snapshot(&db).await;
+        assert_eq!(before["claims"][0]["active"], json!(false));
+        sqlx::raw_sql("DELETE FROM resource_stock_obligations; DELETE FROM resource_identity_bindings; DELETE FROM step_resource_allocations; DELETE FROM step_resource_claims;").execute(&db.pool).await.unwrap();
+        boss_jobs::rebuild_jobs_and_steps(&db.pool).await.unwrap();
+        assert_eq!(
+            ledger_snapshot(&db).await,
+            before,
+            "the {} after a renewal replays exactly",
+            if exit { "exit" } else { "lapse" }
+        );
+    }
+}
+
 // AN ANALYST RUN BINDS NO WORKER, SO IT DRAWS NO HOST vCPU (backlog
 // db88f6a9). Measured 2026-11-12 15:08Z on GET /api/claims: host:w-1 was
 // the binding pool, six claims holding 2.5 each = 15 of engineering's 16
 // floating, and two of the six were triage analyst runs — runs that bind
 // no dev-build worker and run no cargo — while the build run of 39d806c0
 // was refused 'pool host:w-1 is exhausted'. On the agent-run row the tree
-// ships: six builder runs fill the floating share and a seventh builder
-// is refused on host:w-1, yet an analyst run is admitted holding its
-// model slot ALONE, and its claim names no host. A reviewer still draws:
-// a source review binds a worker for its candidate checks
-// (reviewer-rules.md), so only a profile that never binds one is waived.
+// ships: five builder runs fill the floating share but the slot kept for a
+// reviewer (backlog e88ca65c) and a sixth builder is refused on host:w-1;
+// a reviewer takes the kept slot and a second reviewer is refused there,
+// yet an analyst run is admitted holding its model slot ALONE, and its
+// claim names no host. A reviewer still draws: a source review binds a
+// worker for its candidate checks (reviewer-rules.md), so only a profile
+// that never binds one is waived.
 async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepository + 'static>(
     f: &Fixture<J>,
     _: &str,
@@ -4915,25 +5626,64 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
             None,
         )
     };
-    // Six builders: 15 of the 16 floating on w-1.
-    for _ in 0..6 {
+    // Five builders: 12.5 of the 16 floating on w-1. A sixth would leave
+    // the line no room for the slot the row keeps for a reviewer (backlog
+    // e88ca65c), so it is refused on w-1.
+    for _ in 0..5 {
         let builder = run("builder").await;
         claim_as(&app, &builder, "emp-runner")
             .await
             .assert_status(StatusCode::OK);
     }
+    let sixth = run("builder").await;
+    let refused = claim_as(&app, &sixth, "emp-runner").await;
+    refused.assert_status(StatusCode::CONFLICT);
+    let body: serde_json::Value = refused.assert_json();
+    assert_eq!(body["waiting_on"]["pool"], "host:w-1", "{body}");
+    // w-1 still has 3.5 free, so the door says the slot is kept, never
+    // that the host is exhausted, and names the room (review e779cdb9
+    // F1); the need it answers is what the run's work step records.
+    assert_eq!(body["waiting_on"]["reason"], "slot-kept", "{body}");
+    assert_eq!(
+        body["why"],
+        "host:w-1 keeps one slot of 2.5 for reviewer or tenant-reviewer runs: 3.5 free, this \
+         claim asks 2.5 and would leave 1, and no host of its line has another slot to spare",
+        "{body}"
+    );
+    assert!(body.get("queued").is_none(), "no line holds it: {body}");
+    assert_eq!(
+        body["held_for_resources"],
+        json!({"pool": "host:w-1", "needs": "2.5 beside one kept slot of 2.5"}),
+        "{body}"
+    );
+    // A reviewer may bind a worker, so it draws on the host: the first
+    // takes the kept slot (15 of the 16), and the next is refused there.
+    let reviewer = run("reviewer").await;
+    claim_as(&app, &reviewer, "emp-runner")
+        .await
+        .assert_status(StatusCode::OK);
+    let held = f.jobs.get_step(&reviewer.id).await.unwrap().unwrap();
+    assert_eq!(
+        held.metadata["resource_claim"]["bill"]["host"]["node"], "w-1",
+        "a reviewer's claim places its vCPU on the host: {}",
+        held.metadata
+    );
+    let second = run("reviewer").await;
+    let refused = claim_as(&app, &second, "emp-runner").await;
+    refused.assert_status(StatusCode::CONFLICT);
+    let body: serde_json::Value = refused.assert_json();
+    assert_eq!(body["waiting_on"]["pool"], "host:w-1", "{body}");
+    // Only 1 is free now: that IS exhaustion, and reads so.
+    assert_eq!(body["waiting_on"]["reason"], "capacity-exhausted", "{body}");
+    // And a builder there reads the same: 1 free holds no claim of 2.5, so
+    // no slot is being kept from it (reviews 8f590dfb and be972a00, F1).
     let seventh = run("builder").await;
     let refused = claim_as(&app, &seventh, "emp-runner").await;
     refused.assert_status(StatusCode::CONFLICT);
     let body: serde_json::Value = refused.assert_json();
     assert_eq!(body["waiting_on"]["pool"], "host:w-1", "{body}");
-    // A reviewer may bind a worker, so it is refused on the host too.
-    let reviewer = run("reviewer").await;
-    let refused = claim_as(&app, &reviewer, "emp-runner").await;
-    refused.assert_status(StatusCode::CONFLICT);
-    let body: serde_json::Value = refused.assert_json();
-    assert_eq!(body["waiting_on"]["pool"], "host:w-1", "{body}");
-    // The analyst is admitted on its model slot alone.
+    assert_eq!(body["waiting_on"]["reason"], "capacity-exhausted", "{body}");
+    // With w-1 full, the analyst is admitted on its model slot alone.
     let analyst = run("analyst").await;
     claim_as(&app, &analyst, "emp-runner")
         .await

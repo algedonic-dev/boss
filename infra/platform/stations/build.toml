@@ -20,7 +20,7 @@
 # workspaces where robots build"). What its parent allocates to it:
 #
 #   - every robot pool, whole: robots:opus and robots:sol, read off their
-#     rows (infra/platform/pools/robots:*.toml). Engineering's robots
+#     rows (infra/platform/pools/robots+*.toml). Engineering's robots
 #     build (station-tree.md section 3), and today every robot claim is a
 #     builder's. The slot counts are the pool rows' tunables; the tree's
 #     allocation rule (validate_station_tree) refuses this row if a pool
@@ -37,7 +37,7 @@
 #     share moves here in the car that makes the claim at this station
 #     (ask part 2 of b5c815e4), when the claim door reads build's share.
 #
-# SEATS ARE THE ROBOT SLOTS IT HOLDS (6 + 4), held equal by
+# SEATS ARE THE ROBOT SLOTS IT HOLDS (6 + 8), held equal by
 # the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds.
 #
 # Version 3 (backlog 5b103bfa; bumped from the LIVE newest, v2):
@@ -81,22 +81,53 @@
 # building is work already in the gates' feed (gates.toml v10, its
 # `feed_limit`). Nothing counts it yet (f8ae2894) and no claim is refused
 # by it (22d20e93). Nothing else changed.
+#
+# Version 7 (David 2026-12-08 22:40Z, cockpit proposal
+# robot-limits-by-account-usage item 1; bumped from the LIVE newest, v6):
+# robots:sol 4 -> 8 (robots+sol.toml v4), so capacity 10 -> 14, the seats
+# still the robot slots it can borrow (6 + 8), held equal by
+# the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds.
+# Nothing else changed.
+#
+# Version 8 (backlog b6c74d34, design d3870570 E2; bumped from the LIVE
+# newest, v7, read 2026-12-09 on GET /api/stations): build stands in
+# Development (development.toml), Engineering's station where code
+# changes in a workspace, whose capacity is these seats. One `parent`
+# edit, and `placement` on Development's floor, since its old box on
+# Engineering's lies on a floor it no longer stands on. Its name and `id`
+# stay, so every step addressed to it and every reader of its name still
+# find it. Nothing else changed.
+#
+# Version 9 (item 2ae53ee2, design ecc45bb1 Q1; bumped from the LIVE
+# newest, v8, read 2026-12-14 13:28Z on GET /api/stations/build/versions):
+# `empty_recheck_minutes`, how long a pull that finds this station empty
+# waits before its puller asks again. The claim door stores that pull's
+# Empty receipt under its request with `check_at` this far ahead, and the
+# pool runner settles on it and holds until then, so the number is this
+# row's and never the runner's (rule 33fbff95). Measured 2026-12-14 (run
+# 043e4fcb, then run 349b30bd): nothing on main served one, and no build
+# pool row declares a cadence of its own. 5 is a CHOICE OPEN TO REVIEW:
+# the line's own re-read cadence, train-dock-refresh's every_minutes = 5
+# (infra/platform/cadence/), so an empty build station is asked again as
+# often as the dock that its cars enter is refreshed. Changing it is one
+# publish of this row. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "build"
-version = 6
+version = 9
 status = "active"
 title = "Build — changes waiting for a builder or being built"
 kind = "group"
 discipline = ["priority", "age"]
 id = "0409a62b-1022-4b1a-8507-a1522171d71b"
-parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+parent = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
 mode = "standing"
-placement = { x = 300, y = 270, w = 230, h = 300 }
-capacity = 10
+placement = { x = 120, y = 120, w = 600, h = 660 }
+capacity = 14
 allocation = { "robots:opus" = 0, "robots:sol" = 0 }
 feeds = ["gates"]
+empty_recheck_minutes = 5
 
 [station.predicate]
 kind = "backlog-item"

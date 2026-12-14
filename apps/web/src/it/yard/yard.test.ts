@@ -353,6 +353,21 @@ describe('fetchYard against the station endpoint', () => {
     }) as typeof fetch;
   }
 
+  test.each([
+    ['HTTP failure', () => json({ error: 'unavailable' }, 503), true],
+    ['network failure', () => Promise.reject(new Error('connection lost')), true],
+    ['invalid response', () => json({ data: {} }), true],
+    ['empty window', () => json({ data: [] }), false],
+  ] as const)('the gate signal window retains its availability after %s', async (_name, gates, unavailable) => {
+    stub(() => json(envelope()));
+    const fetchOther = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) =>
+      String(input).includes('kind=gate-run') ? gates() : fetchOther(input)) as typeof fetch;
+    const y = await fetchYard();
+    expect(y?.packets).toMatchObject({ gateRuns: [], gateRunsUnavailable: unavailable });
+    expect(y?.cars.map(c => c.id)).toEqual(['c1']);
+  });
+
   // THE PUBLISH LANE READ A STATION NOBODY DECLARED (backlog 31c371b3,
   // 2026-09-22). From a031da14 (2026-08-31) the lane fetched
   // `/api/stations/publish-dock/queue`, and no stations row by that name

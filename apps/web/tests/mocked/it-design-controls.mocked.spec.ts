@@ -335,7 +335,12 @@ test.describe('/engineering/design — the route and the words it says', () => {
   test('native priorities remain verbatim and missing or malformed evidence never becomes standard', async ({ page }) => {
     // boss-core::job::Priority serializes these native variants in kebab case.
     // The lens displays the received value, never maintains its own rank table.
-    const priorities: unknown[] = ['emergency', 'urgent', 'standard', 'scheduled', undefined, null, '', 42];
+    // A number is a priority now (design 67f17da0 car 2b-2b-1, backlog
+    // 9ca42fe5): one in 0..1000 prints as its band's label and the number
+    // through the web's one reader, so 42 is "Standard 42". What stays
+    // malformed is a number outside the range or not an integer (gate
+    // 48b06ac1 went red on 42 still being expected as Unknown, 2026-12-08).
+    const priorities: unknown[] = ['emergency', 'urgent', 'standard', 'scheduled', undefined, null, '', 1001, 42.5, 42];
     const body = { ...queue(), total: priorities.length, steps: {}, data: priorities.map((priority, i) =>
       packet(`priority-${i}`, `Priority witness ${i}`, { priority, opened_on: ago(i + 1) })) };
     await install(page, { queue: (r) => json(r, body) });
@@ -343,7 +348,7 @@ test.describe('/engineering/design — the route and the words it says', () => {
     const rows = queueTable(page).locator('tbody tr');
     await expect(rows.locator('td:nth-child(1)')).toHaveText(priorities.map((_, i) => `Priority witness ${i}`));
     await expect(rows.locator('td:nth-child(2)')).toHaveText([
-      'emergency', 'urgent', 'standard', 'scheduled', 'Unknown', 'Unknown', 'Unknown', 'Unknown',
+      'emergency', 'urgent', 'standard', 'scheduled', 'Unknown', 'Unknown', 'Unknown', 'Unknown', 'Unknown', 'Standard 42',
     ]);
     await expect(rows.locator('td.design-when')).toHaveText(priorities.map((_, i) => `${i + 1}d ago`));
   });

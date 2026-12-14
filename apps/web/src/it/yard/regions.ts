@@ -16,6 +16,7 @@
 // Nothing is deleted; every panel is one click deeper.
 
 import type { Remote } from '../../data/remote';
+import { priorityText } from '../../jobs/priority';
 import { fetchMapReading } from './map-reading';
 import { parseRecordedWaits, type RecordedWait } from './waits';
 import { ROUTE_CATALOG } from '../../shell/nav-catalog';
@@ -529,7 +530,7 @@ function parseOutrank(raw: unknown): Outrank {
     id: o.id,
     kind: String(o.kind ?? ''),
     title: o.title,
-    priority: String(o.priority ?? ''),
+    priority: priorityText(o.priority) ?? '',
     opened_at: String(o.opened_at ?? ''),
     age_minutes: numberOrNull(o.age_minutes),
     at:

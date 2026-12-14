@@ -50,6 +50,7 @@ title_template = "Run to completion"
 # The automation's step, as every maintenance run's is (backlog
 # 4f909642): born assigned to the actor boss-step.sh signs as.
 audience = { individual = "automation:boss-step" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 fields = [{ name = "result", field_type = "string", required = true }]
 
 [[workflow.step]]

@@ -1,0 +1,16 @@
+[[rule]]
+name = "a-high-dispatch-refusal-rate-is-alarmed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+why = """
+Flow watchdog invariant 3 (4338f39d). The 2026-11-30 backlog that led to
+the design recorded 75 capacity refusals on host:w-1 over nine hours.
+The root watches this resource at an initial budget of five refusals per
+hour over that window. The alarm names the resource and recorded reason,
+deduplicates by station, and closes after a quiet recovery window. An
+unread, stale or partial claims projection cannot file or clear it.
+"""
+schedule = { cadence = "every-5-minutes", anchor_date = "2026-12-08" }
+[[rule.do]]
+handler = "jobs.dispatch_refusal_rate"
+args = { station = '"algedonic"', pool = '"host:w-1"', reason = '"capacity-exhausted"', window_hours = "9", limit = "45", hold_days = "1", max_read_age_minutes = "10" }

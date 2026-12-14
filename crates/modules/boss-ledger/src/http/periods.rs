@@ -72,6 +72,11 @@ pub(super) async fn lock_handler(
         Ok(checksum) => {
             Json(serde_json::json!({"status": "locked", "checksum": checksum})).into_response()
         }
+        // A year sent to the month door: the caller's error, as /close
+        // answers a month sent to it (review B1 of car 84767b8b).
+        Err(crate::LedgerError::InvalidPayload { reason, .. }) => {
+            (StatusCode::BAD_REQUEST, reason).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -262,24 +267,11 @@ pub(super) async fn create_period_handler(
 
 // --- yearly period close --------------------------------------------------
 
-/// `POST /api/ledger/periods/{id}/close` — the year-end close.
-///
-/// Computes per-account revenue + expense balances as of the period's
-/// `ends_on`, plus the residual WIP balance (`wip_account`, default
-/// `1310`) that writes off to retained earnings so WIP starts the new
-/// year at zero. Emits a `finance.period.closed` fact with those
-/// balances, posts the resulting closing journal entry into the
-/// yearly period (bypassing the monthly auto-assignment so the
-/// closing entries don't conflate with December's real activity),
-/// then locks the yearly period with a checksum. Idempotent — a
-/// second close on an already-locked yearly period returns the
-/// existing checksum without re-posting.
-#[derive(Deserialize)]
-pub(super) struct CloseBody {
-    /// Read only to refuse a claim: the closer, written to the year's
-    /// `locked_by`, is the signed caller (backlog 975c228f).
-    #[serde(default)]
-    closed_by: Option<String>,
+/// The accounts a close rolls into. Both the preview and the close take
+/// them, and they are part of what the preview digests, so a close onto
+/// accounts its reviewer did not see is refused.
+#[derive(Deserialize, Default)]
+pub(super) struct CloseAccounts {
     /// Retained-earnings account the net income rolls into. Defaults
     /// to `3000` (matches the starter chart). Override if an
     /// operator renamed/repointed the account.
@@ -292,6 +284,53 @@ pub(super) struct CloseBody {
     /// `retained_earnings_account`.
     #[serde(default)]
     wip_account: Option<String>,
+}
+
+impl CloseAccounts {
+    fn resolve(self) -> (String, String) {
+        (
+            self.retained_earnings_account
+                .unwrap_or_else(|| "3000".to_string()),
+            self.wip_account.unwrap_or_else(|| "1310".to_string()),
+        )
+    }
+}
+
+/// `POST /api/ledger/periods/{id}/close` — the year-end close.
+///
+/// Computes per-account revenue + expense balances as of the period's
+/// `ends_on`, plus the residual WIP balance (`wip_account`, default
+/// `1310`) that writes off to retained earnings so WIP starts the new
+/// year at zero. Emits a `finance.period.closed` fact with those
+/// balances, posts the resulting closing journal entry into the
+/// yearly period (bypassing the monthly auto-assignment so the
+/// closing entries don't conflate with December's real activity),
+/// then locks the yearly period with a checksum. Idempotent — a
+/// second close on an already-locked yearly period returns the
+/// existing checksum without re-posting.
+///
+/// It posts only on a reviewed packet (design c2820008 D5, backlog
+/// d1ba720a): `approval_job` and `approval_step` name the founder's
+/// signed decision on ONE preview of this close
+/// ([`close_preview_handler`]), and the door recomputes that preview
+/// under the year's row lock and refuses unless its digest is the one
+/// signed ([`crate::year_close::reviewed`]).
+#[derive(Deserialize)]
+pub(super) struct CloseBody {
+    /// Read only to refuse a claim: the closer, written to the year's
+    /// `locked_by`, is the signed caller (backlog 975c228f).
+    #[serde(default)]
+    closed_by: Option<String>,
+    #[serde(default)]
+    retained_earnings_account: Option<String>,
+    #[serde(default)]
+    wip_account: Option<String>,
+    /// The close packet and its sign-off step. Named, never trusted: the
+    /// door reads both through the approval port.
+    #[serde(default)]
+    approval_job: Option<Uuid>,
+    #[serde(default)]
+    approval_step: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -308,58 +347,249 @@ struct ClosePeriodResponse {
     /// Residual WIP balance the close wrote off to retained
     /// earnings (0 = WIP was already clean).
     wip_variance_cents: i64,
+    /// The preview the founder signed, which is what was posted.
+    preview_digest: String,
+}
+
+/// What a close of one year would post, computed and not written.
+struct YearCloseFigures {
+    /// The `finance.period.closed` fact's payload, before the approval
+    /// is added to it: exactly what [`crate::year_close::preview_digest`]
+    /// digests.
+    payload: serde_json::Value,
+    revenue_total: i64,
+    expense_total: i64,
+    wip_variance: i64,
+}
+
+impl YearCloseFigures {
+    fn digest(&self) -> String {
+        crate::year_close::preview_digest(&self.payload)
+    }
+
+    /// The preview a close packet carries for its reviewer.
+    fn preview(&self) -> serde_json::Value {
+        let mut shown = self.payload.clone();
+        shown["revenue_closed_cents"] = self.revenue_total.into();
+        shown["expense_closed_cents"] = self.expense_total.into();
+        shown["net_income_cents"] = (self.revenue_total - self.expense_total).into();
+        shown["preview_digest"] = self.digest().into();
+        shown
+    }
+}
+
+/// The year's closing figures as the books stand on `conn`. `None` when
+/// the year has no revenue or expense activity, so nothing to close.
+/// One function for the preview and the close, so what is reviewed and
+/// what is posted cannot be computed two ways.
+async fn year_close_figures(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    starts_on: NaiveDate,
+    ends_on: NaiveDate,
+    retained_earnings: &str,
+    wip_account: &str,
+) -> Result<Option<YearCloseFigures>, sqlx::Error> {
+    // Compute per-account revenue + expense balances within the FY,
+    // filtered on entries whose posted_on falls in the range.
+    type BalRow = (String, String, i64);
+    let revenue_rows: Vec<BalRow> = sqlx::query_as(
+        "SELECT a.code, a.kind, \
+                COALESCE(SUM(l.credit_cents - l.debit_cents), 0)::bigint AS balance \
+         FROM gl_accounts a \
+         LEFT JOIN gl_journal_lines l ON l.account_id = a.id \
+         LEFT JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
+         WHERE a.kind = 'revenue' \
+           AND e.posted_on BETWEEN $1 AND $2 \
+         GROUP BY a.code, a.kind \
+         HAVING COALESCE(SUM(l.credit_cents - l.debit_cents), 0) != 0 \
+         ORDER BY a.code",
+    )
+    .bind(starts_on)
+    .bind(ends_on)
+    .fetch_all(&mut *conn)
+    .await?;
+    let expense_rows: Vec<BalRow> = sqlx::query_as(
+        "SELECT a.code, a.kind, \
+                COALESCE(SUM(l.debit_cents - l.credit_cents), 0)::bigint AS balance \
+         FROM gl_accounts a \
+         LEFT JOIN gl_journal_lines l ON l.account_id = a.id \
+         LEFT JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
+         WHERE a.kind = 'expense' \
+           AND e.posted_on BETWEEN $1 AND $2 \
+         GROUP BY a.code, a.kind \
+         HAVING COALESCE(SUM(l.debit_cents - l.credit_cents), 0) != 0 \
+         ORDER BY a.code",
+    )
+    .bind(starts_on)
+    .bind(ends_on)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    if revenue_rows.is_empty() && expense_rows.is_empty() {
+        return Ok(None);
+    }
+
+    // Residual WIP balance as of the close. Cumulative through
+    // ends_on — an asset account's balance, not a period flow like
+    // the revenue/expense windows above (those zero at every close;
+    // WIP carries whatever prior closes + the year's activity left
+    // on it). A tenant whose chart has no such account sums zero
+    // rows → 0 → the close-out is a no-op.
+    let (wip_variance,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(l.debit_cents - l.credit_cents), 0)::bigint \
+         FROM gl_accounts a \
+         JOIN gl_journal_lines l ON l.account_id = a.id \
+         JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
+         WHERE a.code = $1 \
+           AND e.posted_on <= $2",
+    )
+    .bind(wip_account)
+    .bind(ends_on)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let lines = |rows: &[BalRow]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .map(|(code, _, bal)| serde_json::json!({ "account_code": code, "balance_cents": bal }))
+            .collect()
+    };
+    // wip fields are stamped even at zero variance (the rule no-ops
+    // on 0): the fact then records that the close *checked* WIP, not
+    // that the field didn't exist yet.
+    let payload = serde_json::json!({
+        "period_id": id,
+        "period_end": ends_on,
+        "retained_earnings_account": retained_earnings,
+        "revenue_lines": lines(&revenue_rows),
+        "expense_lines": lines(&expense_rows),
+        "wip_variance_cents": wip_variance,
+        "wip_account": wip_account,
+    });
+    Ok(Some(YearCloseFigures {
+        payload,
+        revenue_total: revenue_rows.iter().map(|r| r.2).sum(),
+        expense_total: expense_rows.iter().map(|r| r.2).sum(),
+        wip_variance,
+    }))
+}
+
+type PeriodRow = (String, NaiveDate, NaiveDate, String);
+
+/// The year a close or its preview is about, or the answer that ends the
+/// request: 404 for no such period, 400 for a month.
+async fn load_year(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    for_update: bool,
+) -> Result<PeriodRow, Response> {
+    let sql = if for_update {
+        "SELECT kind, starts_on, ends_on, status FROM gl_periods WHERE id = $1 FOR UPDATE"
+    } else {
+        "SELECT kind, starts_on, ends_on, status FROM gl_periods WHERE id = $1"
+    };
+    let row: Option<PeriodRow> = sqlx::query_as(sql)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(storage_err)?;
+    let Some(row) = row else {
+        return Err((StatusCode::NOT_FOUND, "period not found").into_response());
+    };
+    if row.0 != "year" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "close only applies to yearly periods — monthly periods are closed via /lock",
+        )
+            .into_response());
+    }
+    Ok(row)
+}
+
+fn nothing_to_close() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        "no revenue or expense activity in this period — nothing to close",
+    )
+        .into_response()
+}
+
+/// `GET /api/ledger/periods/{id}/close-preview` — what closing this year
+/// would post, written nowhere: the fact payload the close would record
+/// (its revenue and expense lines, the WIP residual, the two accounts),
+/// the totals, and `preview_digest`, the value a close packet's sign-off
+/// names (design c2820008 D5: the retained-earnings and WIP entries are
+/// previewed on the packet before they post). A read, behind the
+/// router-wide `ledger` read gate: the figures are the income statement's.
+pub(super) async fn close_preview_handler(
+    State(state): State<Arc<LedgerApiState>>,
+    Path(id): Path<Uuid>,
+    axum::extract::Query(accounts): axum::extract::Query<CloseAccounts>,
+) -> Response {
+    let (retained_earnings, wip_account) = accounts.resolve();
+    let mut conn = match state.pool.acquire().await {
+        Ok(c) => c,
+        Err(e) => return storage_err(e),
+    };
+    let (_, starts_on, ends_on, status) = match load_year(&mut conn, id, false).await {
+        Ok(row) => row,
+        Err(answer) => return answer,
+    };
+    if status == "locked" {
+        return (
+            StatusCode::CONFLICT,
+            "this year is closed: its closing entry is posted and year reopening stays refused",
+        )
+            .into_response();
+    }
+    match year_close_figures(
+        &mut conn,
+        id,
+        starts_on,
+        ends_on,
+        &retained_earnings,
+        &wip_account,
+    )
+    .await
+    {
+        Ok(Some(figures)) => Json(figures.preview()).into_response(),
+        Ok(None) => nothing_to_close(),
+        Err(e) => storage_err(e),
+    }
 }
 
 /// The year-end close locks a year, so it asks what locking a month asks:
 /// Close on `ledger-period` ([`authorize_period_write`]). It checked
 /// `reject_if_auditor` alone until the review of car 25a4f7f9, which
 /// left any ledger reader able to post a year's closing entries and
-/// lock it while locking one month needed the grant.
+/// lock it while locking one month needed the grant. The grant says who
+/// may write; the reviewed packet is the approval (backlog d1ba720a).
 pub(super) async fn close_period_handler(
     State(state): State<Arc<LedgerApiState>>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<Uuid>,
-    body: Option<Json<CloseBody>>,
+    axum::Extension(approvals): axum::Extension<Arc<dyn crate::reopening::ReopenApprovals>>,
+    body: Result<Json<CloseBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(refused) = authorize_period_write(&state, &user, controls::CLOSE_LEDGER_PERIOD).await
     {
         return refused;
     }
-    let body = body.map(|b| b.0).unwrap_or(CloseBody {
-        closed_by: None,
-        retained_earnings_account: None,
-        wip_account: None,
-    });
-    let closed_by = match super::author::author(&user, "closed_by", body.closed_by.as_deref()) {
-        Ok(a) => a,
-        Err(refused) => return refused.into_response(),
-    };
-    let retained_earnings = body
-        .retained_earnings_account
-        .unwrap_or_else(|| "3000".to_string());
-    let wip_account = body.wip_account.unwrap_or_else(|| "1310".to_string());
 
-    // Load the period.
-    let period: Result<Option<(String, NaiveDate, NaiveDate, String)>, _> =
-        sqlx::query_as("SELECT kind, starts_on, ends_on, status FROM gl_periods WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await;
-    let (kind, starts_on, ends_on, status) = match period {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, "period not found").into_response(),
+    let mut conn = match state.pool.acquire().await {
+        Ok(c) => c,
         Err(e) => return storage_err(e),
     };
-
-    if kind != "year" {
-        return (
-            StatusCode::BAD_REQUEST,
-            "close only applies to yearly periods — monthly periods are closed via /lock",
-        )
-            .into_response();
-    }
+    let (_, _, _, status) = match load_year(&mut conn, id, false).await {
+        Ok(row) => row,
+        Err(answer) => return answer,
+    };
+    drop(conn);
 
     // Idempotent: re-closing a locked year returns the existing checksum.
+    // It writes nothing, so it reads no approval and needs no body: the
+    // body is demanded below, after this answer (review N2 of car
+    // 84767b8b — demanded first, a body-less retry got 400).
     if status == "locked" {
         let existing: Result<Option<(Option<String>,)>, _> =
             sqlx::query_as("SELECT locked_checksum FROM gl_periods WHERE id = $1")
@@ -383,114 +613,92 @@ pub(super) async fn close_period_handler(
         }
     }
 
-    // Compute per-account revenue + expense balances within the FY,
-    // filtered on entries whose posted_on falls in the range.
-    type BalRow = (String, String, i64);
-    let revenue_rows: Result<Vec<BalRow>, _> = sqlx::query_as(
-        "SELECT a.code, a.kind, \
-                COALESCE(SUM(l.credit_cents - l.debit_cents), 0)::bigint AS balance \
-         FROM gl_accounts a \
-         LEFT JOIN gl_journal_lines l ON l.account_id = a.id \
-         LEFT JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
-         WHERE a.kind = 'revenue' \
-           AND e.posted_on BETWEEN $1 AND $2 \
-         GROUP BY a.code, a.kind \
-         HAVING COALESCE(SUM(l.credit_cents - l.debit_cents), 0) != 0 \
-         ORDER BY a.code",
-    )
-    .bind(starts_on)
-    .bind(ends_on)
-    .fetch_all(&state.pool)
-    .await;
-    let expense_rows: Result<Vec<BalRow>, _> = sqlx::query_as(
-        "SELECT a.code, a.kind, \
-                COALESCE(SUM(l.debit_cents - l.credit_cents), 0)::bigint AS balance \
-         FROM gl_accounts a \
-         LEFT JOIN gl_journal_lines l ON l.account_id = a.id \
-         LEFT JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
-         WHERE a.kind = 'expense' \
-           AND e.posted_on BETWEEN $1 AND $2 \
-         GROUP BY a.code, a.kind \
-         HAVING COALESCE(SUM(l.debit_cents - l.credit_cents), 0) != 0 \
-         ORDER BY a.code",
-    )
-    .bind(starts_on)
-    .bind(ends_on)
-    .fetch_all(&state.pool)
-    .await;
-
-    let revenue_rows = match revenue_rows {
-        Ok(r) => r,
-        Err(e) => return storage_err(e),
-    };
-    let expense_rows = match expense_rows {
-        Ok(r) => r,
-        Err(e) => return storage_err(e),
-    };
-
-    if revenue_rows.is_empty() && expense_rows.is_empty() {
+    let Ok(Json(body)) = body else {
         return (
             StatusCode::BAD_REQUEST,
-            "no revenue or expense activity in this period — nothing to close",
+            "closing a fiscal year requires a JSON body naming its reviewed close packet: \
+             approval_job and approval_step",
         )
             .into_response();
-    }
-
-    let revenue_total: i64 = revenue_rows.iter().map(|r| r.2).sum();
-    let expense_total: i64 = expense_rows.iter().map(|r| r.2).sum();
-    let net_income = revenue_total - expense_total;
-
-    // Residual WIP balance as of the close. Cumulative through
-    // ends_on — an asset account's balance, not a period flow like
-    // the revenue/expense windows above (those zero at every close;
-    // WIP carries whatever prior closes + the year's activity left
-    // on it). A tenant whose chart has no such account sums zero
-    // rows → 0 → the close-out is a no-op.
-    let wip_variance: Result<(i64,), _> = sqlx::query_as(
-        "SELECT COALESCE(SUM(l.debit_cents - l.credit_cents), 0)::bigint \
-         FROM gl_accounts a \
-         JOIN gl_journal_lines l ON l.account_id = a.id \
-         JOIN gl_journal_entries e ON e.id = l.journal_entry_id \
-         WHERE a.code = $1 \
-           AND e.posted_on <= $2",
-    )
-    .bind(&wip_account)
-    .bind(ends_on)
-    .fetch_one(&state.pool)
-    .await;
-    let wip_variance = match wip_variance {
-        Ok((v,)) => v,
-        Err(e) => return storage_err(e),
     };
+    let closed_by = match super::author::author(&user, "closed_by", body.closed_by.as_deref()) {
+        Ok(a) => a,
+        Err(refused) => return refused.into_response(),
+    };
+    let (retained_earnings, wip_account) = CloseAccounts {
+        retained_earnings_account: body.retained_earnings_account,
+        wip_account: body.wip_account,
+    }
+    .resolve();
 
-    let revenue_lines: Vec<serde_json::Value> = revenue_rows
-        .iter()
-        .map(|(code, _, bal)| serde_json::json!({ "account_code": code, "balance_cents": bal }))
-        .collect();
-    let expense_lines: Vec<serde_json::Value> = expense_rows
-        .iter()
-        .map(|(code, _, bal)| serde_json::json!({ "account_code": code, "balance_cents": bal }))
-        .collect();
+    let (Some(approval_job), Some(approval_step)) = (body.approval_job, body.approval_step) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "closing a fiscal year requires its reviewed close packet: name approval_job and \
+             approval_step, the founder's sign-off on GET /api/ledger/periods/{id}/close-preview \
+             (design c2820008 D5)",
+        )
+            .into_response();
+    };
+    // Read before the row lock: the port is a network read, and the year
+    // stays unlocked while it runs.
+    let evidence = match approvals.read(approval_job, approval_step).await {
+        Ok(evidence) => evidence,
+        Err(error) => return approval_error(error),
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
 
-    // wip fields are stamped even at zero variance (the rule no-ops
-    // on 0): the fact then records that the close *checked* WIP, not
-    // that the field didn't exist yet.
-    let payload = serde_json::json!({
-        "period_id": id,
-        "period_end": ends_on,
-        "retained_earnings_account": retained_earnings,
-        "revenue_lines": revenue_lines,
-        "expense_lines": expense_lines,
-        "wip_variance_cents": wip_variance,
-        "wip_account": wip_account,
-    });
-
-    // Transactional section: insert fact + post entry into the yearly
-    // period (not the monthly), then lock the yearly period.
+    // Transactional section: lock the year's row, recompute the preview
+    // under that lock, judge it against the signed one, then insert the
+    // fact, post the entry into the yearly period (not the monthly) and
+    // lock the year. The row lock also orders this close against a
+    // concurrent close and against a month reopening inside the year
+    // (`periods::unlock_period` reads the year FOR SHARE, 4371f91e).
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(e) => return storage_err(e),
     };
+    let (_, starts_on, ends_on, status) = match load_year(&mut tx, id, true).await {
+        Ok(row) => row,
+        Err(answer) => return answer,
+    };
+    if status == "locked" {
+        return (
+            StatusCode::CONFLICT,
+            "this year was closed while the close was being judged",
+        )
+            .into_response();
+    }
+    let figures = match year_close_figures(
+        &mut tx,
+        id,
+        starts_on,
+        ends_on,
+        &retained_earnings,
+        &wip_account,
+    )
+    .await
+    {
+        Ok(Some(figures)) => figures,
+        Ok(None) => return nothing_to_close(),
+        Err(e) => return storage_err(e),
+    };
+    let reviewed = match crate::year_close::reviewed(
+        approval_job,
+        approval_step,
+        id,
+        &figures.digest(),
+        &evidence,
+        now,
+    ) {
+        Ok(reviewed) => reviewed,
+        Err(error) => return approval_error(error),
+    };
+    // The fact and its event name the packet that approved them. The
+    // posting rule reads only the closing lines, and the event's payload
+    // is the fact's, so a rebuild reproduces this fact byte for byte.
+    let mut payload = figures.payload.clone();
+    payload["approval"] = reviewed.record();
 
     let period_source_id = id.to_string();
     let fact_id = match crate::events::record_fact_in_tx(
@@ -586,10 +794,11 @@ pub(super) async fn close_period_handler(
         status: "locked",
         checksum,
         fact_id,
-        revenue_closed_cents: revenue_total,
-        expense_closed_cents: expense_total,
-        net_income_cents: net_income,
-        wip_variance_cents: wip_variance,
+        revenue_closed_cents: figures.revenue_total,
+        expense_closed_cents: figures.expense_total,
+        net_income_cents: figures.revenue_total - figures.expense_total,
+        wip_variance_cents: figures.wip_variance,
+        preview_digest: reviewed.preview_digest,
     })
     .into_response()
 }

@@ -1,6 +1,13 @@
 // HR content types — port of apps/web/src/content/types.ts.
 
-export type BulletinPriority = 'normal' | 'pinned' | 'urgent';
+/// A bulletin's own priority, not a packet's: `boss-content`'s
+/// `BulletinPriority`, whose Rust twin car 2b-1 of design 67f17da0 read
+/// back through one list. The type derives from this list for the same
+/// reason here (car 2b-2a, 2026-12-07): a union of quoted words is the
+/// shape `priority-is-read-through-its-reader` refuses as a rank table,
+/// and a bulletin's `urgent` ranks no packet.
+const BULLETIN_PRIORITIES = ['normal', 'pinned', 'urgent'] as const;
+export type BulletinPriority = (typeof BULLETIN_PRIORITIES)[number];
 
 export type Audience = {
   all?: boolean;

@@ -1,0 +1,21 @@
+# host:w-4 — the second build node's vCPUs (the Dell Precision 3660, an
+# i7-12700 with 20 threads), a root pool of the station tree. One host
+# pool per estate node, capacity its `cpu` in infra/estate/estate.toml;
+# see host+w-1.toml. Declared 2026-12-04 with the node (backlog a4f981e4,
+# join-a-node 780e99f4). No station reserves any of it yet, so no
+# building claim can book w-4: Engineering's builder float is the later
+# reservation car (infra/cluster/talos/README.md, w-4's scratch sequence,
+# step 6), once no durable replica is left on w-4 and its default disk
+# reads tagged scratch. The gates hold none of it until w-4 has a gate
+# volume. `keeper` names the station that keeps the box,
+# operations, which owns none of its capacity (station-tree.md section 3).
+[[pool]]
+name = "host:w-4"
+version = 1
+status = "active"
+unit = "vCPU"
+kind = "flow"
+shape = "capacity"
+capacity = { state = "configured", amount = 20 }
+capacity_from = 'infra/estate/estate.toml: the `cpu` of estate node w-4, the box this pool is; the estate registry serves the node beside the pool (GET /api/stations?under=), and the pin every_estate_node_has_its_host_pool_and_no_other holds the two equal.'
+keeper = "operations"

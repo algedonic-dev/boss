@@ -36,7 +36,8 @@ nomination_requested record, and writes no automatic_assignment key
 (the_dispatcher_nominates_nobody, e1eaf72b). A car no row may review
 files one telemetry alarm, held while it stays open.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.ready.*"
 when = 'workflow_kind = "ship-a-change" AND metadata.agent_profile = "reviewer"'
 [[rule.do]]

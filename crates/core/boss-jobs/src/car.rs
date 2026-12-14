@@ -36,7 +36,7 @@ pub fn select_receipt(job: &serde_json::Value) -> Option<serde_json::Value> {
 /// the same pair the boarding logic accepts (train.rs). Returns the
 /// receipt object, or None if the value is neither an object nor a string
 /// that parses to one.
-fn parse_receipt(v: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn parse_receipt(v: &serde_json::Value) -> Option<serde_json::Value> {
     match v {
         serde_json::Value::String(s) => serde_json::from_str(s).ok(),
         obj @ serde_json::Value::Object(_) => Some(obj.clone()),
@@ -162,11 +162,19 @@ pub fn car_body(
 /// opening claim rather than the branch name — `fix/a-dropped-lookup`
 /// says less than "A dropped lookup does not red a train".
 fn summary_title(summary: &str) -> String {
-    let first = summary
-        .split_terminator(['.', '\n'])
-        .next()
-        .unwrap_or(summary)
-        .trim();
+    // A period inside a handler name, filename or version is part of the title.
+    let end = summary
+        .char_indices()
+        .find(|&(index, ch)| {
+            ch == '\n'
+                || (ch == '.'
+                    && summary[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace))
+        })
+        .map_or(summary.len(), |(index, _)| index);
+    let first = summary[..end].trim();
     let t = if first.is_empty() {
         summary.trim()
     } else {
@@ -1807,6 +1815,7 @@ pub fn ending_rest(car: &Value) -> Result<Vec<EndingWrite>, String> {
 /// handler and the prove verb, so the writer and the readers cannot
 /// drift (CLAUDE.md 9a).
 pub const PROOF_PROBE: &str = "proof_probe";
+pub const PROOF_PROBE_UNPRODUCED: &str = "proof_probe_unproduced";
 /// The string the recorded probe must print — never optional: a probe
 /// with no expectation is `echo hi`, which exits 0 too.
 pub const PROOF_EXPECT: &str = "proof_expect";
@@ -1830,6 +1839,12 @@ pub const PROOF_EVENT: &str = "proof_event";
 /// reader splits the records by `exit` / `not_yet` before calling any a
 /// failure. One spelling for the writers and that count (CLAUDE.md §9a).
 pub const PROOF_ATTEMPT: &str = "proof_attempt";
+/// Bounded key diagnostics for the probe text carried by this attempt.
+pub const PROOF_ATTEMPT_UNPRODUCED: &str = "unproduced";
+/// Bounded host file classes for the probe text carried by this attempt.
+pub const PROOF_ATTEMPT_PATHS_READ: &str = "paths_read";
+/// Latest environment refusal, kept beside the last judged attempt.
+pub const PROOF_ENVIRONMENT_REFUSAL: &str = "proof_environment_refusal";
 
 /// The proof intent a car carries in its metadata: the probe + expect
 /// pair, or the event that stands in for one. Absent keys are omitted
@@ -1854,8 +1869,8 @@ pub fn proof_intent(
 
 /// The proof intent a gate-run's park keys state (`park_probe`,
 /// `park_expect`, `park_proof_event`), as the car carries it — empty
-/// for a bare re-gate. ONE reading for both doors that refresh a car
-/// from a green: the auto-park handler and `boss rerail --finish`.
+/// for a bare re-gate. Manual park, auto-park and rerail copy it from
+/// the same gate as the receipt.
 /// Until 2026-09-28 only the handler read it, so `--finish` kept the
 /// first gate's probe whatever the re-gate carried; car bfb219b4 was
 /// then proven FAILING on correct code, because the review's fold had
@@ -1864,24 +1879,125 @@ pub fn proof_intent_of_park(
     gate_run_md: &serde_json::Map<String, Value>,
 ) -> serde_json::Map<String, Value> {
     let s = |k: &str| gate_run_md.get(k).and_then(Value::as_str);
-    proof_intent(s(PARK_PROBE), s(PARK_EXPECT), s(PARK_PROOF_EVENT))
+    let mut proof = proof_intent(s(PARK_PROBE), s(PARK_EXPECT), s(PARK_PROOF_EVENT));
+    if proof.contains_key(PROOF_PROBE) || proof.contains_key(PROOF_EVENT) {
+        // A sample belongs to the explicit probe on this gate. Clear the
+        // old sample when a replacement brings none (04cc6bab, review
+        // 2bd19c15). A bare green leaves both the old probe and its sample.
+        let sample = proof
+            .contains_key(PROOF_PROBE)
+            .then(|| gate_run_md.get(PARK_PROBE_UNPRODUCED))
+            .flatten()
+            .and_then(crate::probe::key_sample_stamp)
+            .unwrap_or(Value::Null);
+        proof.insert(PROOF_PROBE_UNPRODUCED.to_string(), sample);
+    }
+    proof
 }
 
 /// What every park door says when a car would stand at the dock owing a
 /// proof nothing can settle. ONE text for `boss gate`, `boss park`,
 /// `boss rerail --finish` and the auto-park handler (CLAUDE.md §9a), so
-/// the remedy a builder is told to type cannot differ between doors.
+/// the remedy a builder is told to type cannot differ between doors. It
+/// names only the park-flagged gate, because that is the one door every
+/// case accepts; [`ProofDoor`] adds the line that differs by case.
 pub const UNPROVEN_PARK: &str = "a car parks carrying neither a probe nor a proof event, so \
      once it lands nothing can prove it: the shed reads it owed for good and proven-in-prod \
      means nothing for it. Measured 2026-11-08 (backlog 031a3ca9): 65 of 81 landed cars owed a \
      proof carried neither, because no park door refused them.\n\n\
-     These are boss gate's flags (boss park and boss rerail take none): re-gate the branch \
-     with the probe the forge runs, boss gate <branch> --park-probe '<shell>' with \
-     --park-expect '<the string it prints>' (park-file keys `probe` and `expect`), or, when \
-     only something that has to happen can prove the car, --park-proof-event '<the event, and \
-     how to prove it when it fires>' (park-file key `proof_event`). A car that already \
-     carries a probe or an event keeps it, so a re-gate of it need not restate either \
-     (backlog 92a51856).";
+     Every park door accepts a gate that states the proof: boss gate <branch> --park-probe \
+     '<shell>' with --park-expect '<the string it prints>' (park-file keys `probe` and \
+     `expect`), or, when only something that has to happen can prove the car, \
+     --park-proof-event '<the event, and how to prove it when it fires>' (park-file key \
+     `proof_event`). A car that already carries a probe or an event keeps it, so a re-gate of \
+     it need not restate either (backlog 92a51856).";
+
+/// The line [`ProofDoor::FilePark`] adds to [`UNPROVEN_PARK`]: the
+/// second door, open only to an unheld green with no parked car. A file
+/// park reaches the shape refusals `boss gate` makes (`require_complete`)
+/// but not the warnings it prints at launch, so the line says so.
+pub const UNPROVEN_FILE_PARK: &str = "This green is not held and no car is parked for its \
+     branch, so boss park <branch> --park-file <path> also accepts the proof in the file, with \
+     no new gate. A file park does not print the probe and expect warnings boss gate prints at \
+     launch, so rehearse the probe before you park it (backlog 6aba2abd).";
+
+/// The line [`ProofDoor::Regate`] adds to [`UNPROVEN_PARK`]: the file
+/// park is closed to this case, and the reader is told so rather than
+/// sent there to be refused.
+pub const UNPROVEN_REGATE: &str = "boss park --park-file cannot add the proof here: it \
+     refuses a held green and a car already parked. Re-gate the branch with its park flags \
+     and the proof; that green parks or refreshes the car, and boss rerail <car> --finish \
+     also takes the proof from it (backlog 6aba2abd).";
+
+/// The line [`ProofDoor::Rerailed`] adds to [`UNPROVEN_PARK`]: the green
+/// is on a branch its car is not filed under, so no park of that branch
+/// reaches the car at all (review b89f3d9d F1). The reason is that one,
+/// not the held-or-parked reason, and the remedy proves the car where it
+/// is filed: a park-flagged gate of the car's own branch refreshes or
+/// adopts it in place, and the finish then keeps that probe.
+pub const UNPROVEN_RERAILED: &str = "No park of this branch reaches this car: the car is \
+     still filed under the branch it is leaving, and boss park --park-file and a park-flagged \
+     gate both look a car up by its branch, find none on this one, and would file a second \
+     car beside it. Give the car its proof where it is filed: a park-flagged gate of the \
+     car's own branch with the proof refreshes or adopts it in place, and boss rerail <car> \
+     --finish then keeps that probe (backlog 6aba2abd).";
+
+/// WHICH DOOR TAKES THE PROOF A REFUSED PARK IS MISSING (backlog
+/// 6aba2abd). Until 2026-12-05 [`UNPROVEN_PARK`] told every reader that
+/// `boss park --park-file` adds it, and that verb refuses a held green
+/// and a car already parked (`proof_for_park` in boss-cli's park.rs) —
+/// so `boss rerail --finish`, which always has a car, sent its reader
+/// to a refusal first (three reviews of car 1d27486b). Each door now
+/// says which case its reader is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofDoor {
+    /// The reader is launching the gate: its own flags are the remedy,
+    /// and [`UNPROVEN_PARK`] is the whole text.
+    ThisGate,
+    /// An unheld green with no parked car: `boss park --park-file` takes
+    /// the proof too ([`UNPROVEN_FILE_PARK`]).
+    FilePark,
+    /// A held green, or a car already parked: only a re-gate
+    /// ([`UNPROVEN_REGATE`]).
+    Regate,
+    /// A green on a branch its car is not filed under — a re-railed
+    /// branch before `boss rerail --finish` repoints the car: no park of
+    /// that branch reaches the car ([`UNPROVEN_RERAILED`]).
+    Rerailed,
+}
+
+impl ProofDoor {
+    /// The door for a GREEN a park would copy, judged the way `boss
+    /// park` judges a file proof: refused when the gate is held or the
+    /// car it lands on is already parked, accepted otherwise — a green
+    /// with no car, or one a builder opened and is still building.
+    ///
+    /// `branch` is the GREEN's branch. A car filed under another one is
+    /// asked first (review b89f3d9d F1): `boss park` and the auto-park
+    /// handler only ever hand in a car found BY that branch, but `boss
+    /// rerail --finish` hands in its car whatever branch the green is on,
+    /// and on a re-railed branch no park of that branch reaches the car.
+    pub fn for_green(car: Option<&Value>, branch: &str, held: bool) -> Self {
+        let filed_elsewhere = car
+            .is_some_and(|c| c.pointer("/metadata/branch").and_then(Value::as_str) != Some(branch));
+        if filed_elsewhere {
+            Self::Rerailed
+        } else if held || car.is_some_and(is_parked) {
+            Self::Regate
+        } else {
+            Self::FilePark
+        }
+    }
+
+    fn line(self) -> Option<&'static str> {
+        match self {
+            Self::ThisGate => None,
+            Self::FilePark => Some(UNPROVEN_FILE_PARK),
+            Self::Regate => Some(UNPROVEN_REGATE),
+            Self::Rerailed => Some(UNPROVEN_RERAILED),
+        }
+    }
+}
 
 /// THE CAR AT THE DOCK CARRIES ITS PROOF (backlog 031a3ca9). `Some` with
 /// [`UNPROVEN_PARK`] when a park would leave the car with neither a
@@ -1891,13 +2007,15 @@ pub const UNPROVEN_PARK: &str = "a car parks carrying neither a probe nor a proo
 /// that states nothing is fine on a car that already carries its probe
 /// — the dock's own re-gate stamps only a summary, by design — and is
 /// refused on one that does not, because refreshing it would vouch for
-/// a car nothing can prove.
+/// a car nothing can prove. `door` adds the remedy only the reader's
+/// case accepts (backlog 6aba2abd).
 ///
 /// An expect without a probe is not a proof: `boss gate` refuses that
 /// pair, and the arrival rule cannot run a string.
 pub fn unproven_park(
     car: Option<&Value>,
     proof: &serde_json::Map<String, Value>,
+    door: ProofDoor,
 ) -> Option<String> {
     let proves = |m: &serde_json::Map<String, Value>| {
         [PROOF_PROBE, PROOF_EVENT].iter().any(|k| {
@@ -1910,7 +2028,10 @@ pub fn unproven_park(
         .and_then(|c| c.get("metadata"))
         .and_then(Value::as_object)
         .is_some_and(proves);
-    (!proves(proof) && !car_proves).then(|| UNPROVEN_PARK.to_string())
+    (!proves(proof) && !car_proves).then(|| match door.line() {
+        None => UNPROVEN_PARK.to_string(),
+        Some(line) => format!("{UNPROVEN_PARK}\n\n{line}"),
+    })
 }
 
 /// THE NOT-YET STREAK (backlog adef5ddf). A car's `proof_attempt` is
@@ -2572,6 +2693,26 @@ pub const PARTIAL_ITEM: &str = "partial_item";
 /// c842f18b named only 3ec04168). Backlog a994f533.
 pub const ALSO_ANSWERS: &str = "also_answers";
 
+/// Additional closing item edges declared on this car.
+pub fn additional_answers(car: &Value) -> impl Iterator<Item = &str> {
+    car["metadata"][ALSO_ANSWERS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+/// PURE: whether `car` carries `packet` — as its item, a partial item,
+/// the packet its build intent names ([`build_packet`]), or one of its
+/// [`ALSO_ANSWERS`]. Whether the car is open is the caller's to judge.
+///
+/// ONE READING, TWO READERS (item 740b25b2): the run-close release
+/// keeps a claim on a packet an open car carries, and `GET /api/claims`
+/// names that car as what holds it, so both ask this one question.
+pub fn carries(car: &Value, packet: &str) -> bool {
+    build_packet(car) == Some(packet) || additional_answers(car).any(|id| id == packet)
+}
+
 /// THE MOST ITEMS ONE CAR CARRIES: its own item plus every id in
 /// [`ALSO_ANSWERS`] (backlog c6e4d75e, David 2026-11-26: "a bundle
 /// carries at most a declared number of items (start 6)"). A bundle is
@@ -2653,6 +2794,7 @@ pub const PARK_TEST: &str = "park_test";
 pub const PARK_VERIFIED: &str = "park_verified";
 pub const PARK_BACKLOG_ITEM: &str = "park_backlog_item";
 pub const PARK_PROBE: &str = "park_probe";
+pub const PARK_PROBE_UNPRODUCED: &str = "park_probe_unproduced";
 pub const PARK_EXPECT: &str = "park_expect";
 pub const PARK_PROOF_EVENT: &str = "park_proof_event";
 pub const PARK_NO_ITEM: &str = "park_no_item";
@@ -3189,6 +3331,7 @@ pub fn regate_owed_payment(
         .collect(),
         patch: patch.as_object().cloned().unwrap_or_default(),
         immutable_keys: Vec::new(),
+        expected_step: None,
         guarded_keys: Vec::new(),
     })
 }
@@ -3584,8 +3727,9 @@ fn in_flight_at(pred: &Value) -> String {
 }
 
 /// How a spent predecessor ended, read off the packet rather than
-/// guessed, so the refusal says what the record says.
-fn spent_as(pred: &Value) -> String {
+/// guessed, so the refusal says what the record says. A folded car's
+/// spent carrier is named in the same words (`car_fold::carrier_spent`).
+pub(crate) fn spent_as(pred: &Value) -> String {
     let status = pred
         .get("status")
         .and_then(Value::as_str)
@@ -3674,6 +3818,42 @@ pub fn boards_after_outcome(declared: &str, pred: &Predecessor) -> EdgeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_title_keeps_dots_inside_the_first_sentence() {
+        let summary =
+            "jobs.complete_step_matching reads v2.1 from config.toml. Keep the rest as evidence.";
+        let car = car_body("fix/example", summary, None, None, "owner");
+        assert_eq!(
+            car["title"],
+            "jobs.complete_step_matching reads v2.1 from config.toml"
+        );
+        assert_eq!(car["metadata"]["summary"], summary);
+    }
+
+    #[test]
+    fn regate_title_keeps_dots_and_stops_at_the_next_line() {
+        let metadata = json!({
+            "regate_summary": "  jobs.complete_step_matching still works\nMore detail follows.",
+            "regate_receipt": {"verdict": "green"}
+        });
+        assert_eq!(
+            regate_title(&metadata).as_deref(),
+            Some("jobs.complete_step_matching still works")
+        );
+    }
+
+    #[test]
+    fn summary_title_still_trims_bounds_and_drops_sentence_periods() {
+        assert_eq!(summary_title("  Opening sentence.  "), "Opening sentence");
+        assert_eq!(summary_title("Opening sentence."), "Opening sentence");
+        assert_eq!(
+            summary_title("Opening sentence.\tDetails"),
+            "Opening sentence"
+        );
+        assert_eq!(summary_title("  \n  "), "");
+        assert_eq!(summary_title(&"é".repeat(121)), "é".repeat(120));
+    }
 
     #[test]
     fn repair_head_uses_only_a_review_binding_and_release_requires_no_hold() {
@@ -4049,13 +4229,44 @@ mod tests {
             PARK_SUMMARY: "not proof",
         });
         let p = proof_intent_of_park(md.as_object().unwrap());
-        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(p[PROOF_PROBE], "git show HEAD:x | grep -c 'y'");
         assert_eq!(p[PROOF_EXPECT], "1");
         let obj = |v: Value| v.as_object().cloned().unwrap();
         let e = proof_intent_of_park(&obj(json!({ PARK_PROOF_EVENT: "event-bound" })));
         assert_eq!(e[PROOF_EVENT], "event-bound");
         assert!(proof_intent_of_park(&obj(json!({ "branch": "fix/x" }))).is_empty());
+    }
+
+    #[test]
+    fn park_proof_intent_moves_or_clears_the_probe_sample() {
+        let finding = json!([{ "kind": "maintenance-run", "key": "result", "sampled": 40 }]);
+        let mut gate = json!({
+            PARK_PROBE: "echo next",
+            PARK_EXPECT: "next",
+            PARK_PROBE_UNPRODUCED: finding,
+        });
+        let carried = |gate: &Value| proof_intent_of_park(gate.as_object().unwrap());
+        assert_eq!(carried(&gate).get(PROOF_PROBE_UNPRODUCED), Some(&finding));
+
+        for no_sample in [json!([]), json!([{ "sampled": 900 }]), Value::Null] {
+            gate[PARK_PROBE_UNPRODUCED] = no_sample;
+            assert_eq!(
+                carried(&gate).get(PROOF_PROBE_UNPRODUCED),
+                Some(&Value::Null)
+            );
+        }
+        gate.as_object_mut().unwrap().remove(PARK_PROBE_UNPRODUCED);
+        assert_eq!(
+            carried(&gate).get(PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
+        assert!(carried(&json!({ PARK_PROBE_UNPRODUCED: finding })).is_empty());
+        assert_eq!(
+            carried(&json!({ PARK_PROOF_EVENT: "a measured dispatch" }))
+                .get(PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
     }
 
     /// A PARK THAT LEAVES THE CAR UNPROVABLE IS REFUSED (backlog
@@ -4067,7 +4278,8 @@ mod tests {
     fn a_park_that_leaves_the_car_with_no_proof_is_refused() {
         let obj = |v: Value| v.as_object().cloned().unwrap();
         let none = serde_json::Map::new();
-        let why = unproven_park(None, &none).expect("a bare park files an unprovable car");
+        let why = unproven_park(None, &none, ProofDoor::ThisGate)
+            .expect("a bare park files an unprovable car");
         for named in [
             "--park-probe",
             "--park-expect",
@@ -4080,12 +4292,12 @@ mod tests {
             assert!(why.contains(named), "the refusal names {named}: {why}");
         }
         let probed = proof_intent(Some("git show HEAD:x | grep -c 'y'"), Some("1"), None);
-        assert_eq!(unproven_park(None, &probed), None);
+        assert_eq!(unproven_park(None, &probed, ProofDoor::ThisGate), None);
         let event = proof_intent(None, None, Some("event-bound — the next red train"));
-        assert_eq!(unproven_park(None, &event), None);
+        assert_eq!(unproven_park(None, &event, ProofDoor::ThisGate), None);
         let expect_only = obj(json!({ PROOF_EXPECT: "1" }));
         assert!(
-            unproven_park(None, &expect_only).is_some(),
+            unproven_park(None, &expect_only, ProofDoor::ThisGate).is_some(),
             "a string with no command is not a proof"
         );
 
@@ -4093,35 +4305,112 @@ mod tests {
         let car_event = json!({"metadata": { PROOF_EVENT: "a stalled train" }});
         let car_bare = json!({"metadata": { "branch": "fix/x" }});
         let car_blank = json!({"metadata": { PROOF_PROBE: "  " }});
-        assert_eq!(unproven_park(Some(&car_probed), &none), None);
-        assert_eq!(unproven_park(Some(&car_event), &none), None);
-        assert!(unproven_park(Some(&car_bare), &none).is_some());
+        assert_eq!(
+            unproven_park(Some(&car_probed), &none, ProofDoor::ThisGate),
+            None
+        );
+        assert_eq!(
+            unproven_park(Some(&car_event), &none, ProofDoor::ThisGate),
+            None
+        );
+        assert!(unproven_park(Some(&car_bare), &none, ProofDoor::ThisGate).is_some());
         assert!(
-            unproven_park(Some(&car_blank), &none).is_some(),
+            unproven_park(Some(&car_blank), &none, ProofDoor::ThisGate).is_some(),
             "a blank probe is no probe"
         );
-        assert_eq!(unproven_park(Some(&car_bare), &probed), None);
+        assert_eq!(
+            unproven_park(Some(&car_bare), &probed, ProofDoor::ThisGate),
+            None
+        );
     }
 
     /// THE REFUSAL NAMES THE VERB ITS FLAGS BELONG TO (backlog 92a51856).
-    /// One text serves four doors, and only `boss gate` takes a probe:
-    /// printed by `boss park`, a bare `--park-probe` read as if that verb
-    /// had the flag. And it says a car already carrying a probe keeps it,
-    /// because the documented repair is a park-flagged re-gate.
+    /// One text serves four doors, so it names the one door all of them
+    /// accept — the inline options of a new gate — and that a car already
+    /// carrying proof keeps it. It names no `boss park`: that door refuses
+    /// a held green and a parked car (backlog 6aba2abd).
     #[test]
     fn the_unproven_refusal_names_the_verb_its_flags_belong_to() {
         assert!(
             UNPROVEN_PARK.contains("boss gate <branch> --park-probe"),
             "{UNPROVEN_PARK}"
         );
-        assert!(
-            UNPROVEN_PARK.contains("boss park and boss rerail take none"),
-            "{UNPROVEN_PARK}"
-        );
+        assert!(!UNPROVEN_PARK.contains("boss park"), "{UNPROVEN_PARK}");
         assert!(
             UNPROVEN_PARK.contains("keeps it"),
             "a probed car needs no restatement: {UNPROVEN_PARK}"
         );
+    }
+
+    /// EACH CASE IS TOLD THE DOOR THAT ACCEPTS IT (backlog 6aba2abd).
+    /// The file park opens only to an unheld green whose car, if any, is
+    /// not parked — no car, or one a builder opened and is still
+    /// building; a held green or a parked car is sent to the re-gate and
+    /// told why the file park is closed. A gate launch adds nothing: the
+    /// shared text already names that gate's flags.
+    ///
+    /// AND A CAR FILED UNDER ANOTHER BRANCH IS NOT THIS GREEN'S CAR
+    /// (review b89f3d9d F1). `boss rerail --finish` hands in its car
+    /// whatever branch the green is on; on a re-railed branch the car
+    /// still names the branch it is leaving, so neither the file park nor
+    /// a park-flagged gate of the green's branch reaches it — each looks
+    /// a car up by `metadata.branch` and would file a second one.
+    #[test]
+    fn each_unproven_case_is_told_the_door_that_accepts_it() {
+        let none = serde_json::Map::new();
+        let parked = json!({"metadata": {"branch": "fix/x"}, "steps": [
+            {"spec_slug": REVIEW_SLUG, "title": REVIEW, "status": "ready"}
+        ]});
+        let building = json!({"status": "open", "metadata": {"branch": "fix/x"}, "steps": [
+            {"spec_slug": GATE_SLUG, "title": GATE, "status": "active"},
+            {"spec_slug": REVIEW_SLUG, "title": REVIEW, "status": "pending"}
+        ]});
+        let door = ProofDoor::for_green;
+        assert_eq!(door(None, "fix/x", false), ProofDoor::FilePark);
+        assert_eq!(door(Some(&building), "fix/x", false), ProofDoor::FilePark);
+        assert_eq!(door(None, "fix/x", true), ProofDoor::Regate);
+        assert_eq!(door(Some(&parked), "fix/x", false), ProofDoor::Regate);
+        assert_eq!(door(Some(&parked), "fix/x", true), ProofDoor::Regate);
+        for car in [&building, &parked] {
+            for held in [false, true] {
+                assert_eq!(
+                    door(Some(car), "fix/x-rerail", held),
+                    ProofDoor::Rerailed,
+                    "a car filed under fix/x is not reached from fix/x-rerail: {car}"
+                );
+            }
+        }
+
+        let said = |door| unproven_park(None, &none, door).expect("refused");
+        assert_eq!(said(ProofDoor::ThisGate), UNPROVEN_PARK);
+        let file = said(ProofDoor::FilePark);
+        assert!(file.starts_with(UNPROVEN_PARK), "{file}");
+        assert!(
+            file.contains("boss park <branch> --park-file <path>"),
+            "{file}"
+        );
+        assert!(file.contains("warnings"), "a file park skips them: {file}");
+        let regate = said(ProofDoor::Regate);
+        assert!(regate.starts_with(UNPROVEN_PARK), "{regate}");
+        assert!(regate.ends_with(UNPROVEN_REGATE), "{regate}");
+        assert!(
+            !regate.contains("boss park <branch> --park-file"),
+            "a refusing door is not offered as the remedy: {regate}"
+        );
+        assert!(regate.contains("Re-gate the branch"), "{regate}");
+        let rerailed = said(ProofDoor::Rerailed);
+        assert!(rerailed.starts_with(UNPROVEN_PARK), "{rerailed}");
+        assert!(rerailed.ends_with(UNPROVEN_RERAILED), "{rerailed}");
+        assert!(
+            !rerailed.contains("boss park <branch> --park-file"),
+            "a door that would file a twin is not offered as the remedy: {rerailed}"
+        );
+        assert!(
+            !rerailed.contains("refuses a held green"),
+            "the re-railed reason is not the parked-car reason: {rerailed}"
+        );
+        assert!(rerailed.contains("second car"), "{rerailed}");
+        assert!(rerailed.contains("the car's own branch"), "{rerailed}");
     }
 
     /// THE CAR A PARK LANDS ON (backlog 92a51856): the one the auto-park

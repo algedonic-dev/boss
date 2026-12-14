@@ -70,7 +70,8 @@ the gates read it as, the registry row, the drain window. It adds no
 routing: it advances the very packet that fired it and spawns nothing.
 Self-issued, by the machine token's handler (design b35c22b4).
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "boss-probe-reader"'
 [[rule.do]]

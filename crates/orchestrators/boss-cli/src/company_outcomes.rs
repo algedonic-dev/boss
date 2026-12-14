@@ -1,7 +1,8 @@
+use boss_jobs::OutcomeStatus;
 use serde::Deserialize;
 use std::num::NonZeroU16;
 
-const REGISTRY: &str = include_str!("../data/company-outcomes.toml");
+const REGISTRY: &str = include_str!("../../../../infra/platform/company-outcomes.toml");
 const NO_PROTOCOL_EVIDENCE: &str = "      Qualifying protocol mapping unavailable";
 
 #[derive(Deserialize)]
@@ -17,6 +18,10 @@ struct Outcome {
     title: String,
     rank: u32,
     owners: Vec<String>,
+    /// Absent is active; a paused row keeps its slug for its tags but
+    /// takes no outcome share (backlog 4cefcaad).
+    #[serde(default)]
+    status: OutcomeStatus,
     protocol_evidence: Option<ProtocolEvidence>,
 }
 
@@ -66,6 +71,18 @@ pub(crate) fn validate_slug(slug: &str) -> anyhow::Result<()> {
     )
 }
 
+/// Whether a tag counts as outcome work: a registered, ACTIVE outcome. A
+/// paused outcome's tag stays valid (`validate_slug`) but takes no
+/// outcome share (backlog 4cefcaad).
+pub(crate) fn takes_outcome_share(slug: &str) -> bool {
+    toml::from_str::<Registry>(REGISTRY).is_ok_and(|registry| {
+        registry
+            .outcome
+            .iter()
+            .any(|row| row.slug == slug && row.status == OutcomeStatus::Active)
+    })
+}
+
 pub(crate) fn section() -> Vec<String> {
     let registry = match toml::from_str(REGISTRY) {
         Ok(registry) => registry,
@@ -76,8 +93,12 @@ pub(crate) fn section() -> Vec<String> {
 
 fn render_section(mut registry: Registry) -> Vec<String> {
     registry.outcome.sort_by_key(|row| row.rank);
+    let (active, paused): (Vec<_>, Vec<_>) = registry
+        .outcome
+        .into_iter()
+        .partition(|row| row.status == OutcomeStatus::Active);
     let mut lines = vec!["  COMPANY OUTCOMES".to_string()];
-    for row in registry.outcome {
+    for row in active {
         lines.push(format!(
             "    {}. {} [{}] ({})",
             row.rank,
@@ -99,6 +120,19 @@ fn render_section(mut registry: Registry) -> Vec<String> {
             ),
             None => NO_PROTOCOL_EVIDENCE.to_string(),
         });
+    }
+    // Named after every active one, without a rank number, so a reader
+    // cannot take a paused outcome for one that steers the share.
+    if !paused.is_empty() {
+        lines.push("  PAUSED OUTCOMES — tags kept, no outcome share".to_string());
+        for row in paused {
+            lines.push(format!(
+                "    {} [{}] ({})",
+                row.title,
+                row.slug,
+                row.owners.join(", ")
+            ));
+        }
     }
     lines
 }
@@ -175,6 +209,38 @@ observation_days = 7
                 "      Qualifying protocol mapping unavailable",
             ],
         );
+    }
+
+    /// Backlog 4cefcaad: active outcomes are listed by rank, and a paused
+    /// one is named as paused after them, its slug kept for its tags.
+    #[test]
+    fn a_paused_outcome_is_listed_after_the_active_ones_and_says_so() {
+        let (active, _) = WITH_PROTOCOL_EVIDENCE
+            .split_once("[outcome.protocol_evidence]")
+            .unwrap();
+        let both = format!(
+            "{active}\n[[outcome]]\nslug = \"older-outcome\"\ntitle = \"Older outcome\"\nrank = 0\nowners = [\"product\"]\nstatus = \"paused\"\n"
+        );
+        let registry = toml::from_str(&both).unwrap();
+        assert_eq!(
+            render_section(registry).as_slice(),
+            [
+                "  COMPANY OUTCOMES",
+                "    1. Sample outcome [sample-outcome] (engineering)",
+                "      Qualifying protocol mapping unavailable",
+                "  PAUSED OUTCOMES — tags kept, no outcome share",
+                "    Older outcome [older-outcome] (product)",
+            ],
+        );
+    }
+
+    #[test]
+    fn only_an_active_registered_outcome_takes_the_outcome_share() {
+        assert!(takes_outcome_share("development-station"));
+        assert!(!takes_outcome_share("public-front-door"));
+        assert!(validate_slug("public-front-door").is_ok());
+        assert!(!takes_outcome_share(boss_jobs::COMPANY_OUTCOME_UPKEEP));
+        assert!(!takes_outcome_share("unregistered"));
     }
 
     #[test]

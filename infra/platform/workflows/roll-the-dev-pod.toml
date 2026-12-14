@@ -129,6 +129,7 @@ category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
 description = "A dev pod roll worked as a packet, and the agent sessions brought back up by BOSS itself afterwards. A planned roll quiesces first: the conductor asks every agent session in the pod to stop taking new work, each session confirms its builders are at a gate or reported and writes its handoff, and only then does the conductor release the carrying car or run the converge. An emergency roll (the pod already gone) skips all of that and starts at rolled. Both paths then record the new pod, each session's first write and its resumption from its handoff, and a review that measures roll-to-conductor-up, roll-to-factory-up and roll-to-resumed in minutes, names what broke, and files each fix as its own packet. No step is a person's: a step a person had to do is a finding."
+# department stays until boss_jobs::department reads the station owner.
 metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin" }
 
 [[workflow.step]]
@@ -160,6 +161,7 @@ fields = [
   { name = "asked_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Ask every agent session running in the pod to stop taking new work: no new dispatch, no new claim, nothing new pushed to a gate. Running gates are left alone — they run in-cluster and survive the roll.
@@ -182,6 +184,7 @@ fields = [
   { name = "read_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Every builder this session launched dies with the pod unless it is at a gate or has reported. Read your open runs (`boss-api GET '/api/jobs?kind=agent-run&status=open&limit=500'`, rows compared to `.total`, kept to the runs you dispatched) and bring each to one of two places: its gate launched (the gate-run id) or its report recorded. `open_runs` lists each run with where it stands, or `none` with the read that showed none.
@@ -201,6 +204,7 @@ fields = [
   { name = "read_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 procedure = '''
 The factory's own confirmation, written by the factory and by no one else. Finish or park the turn you are in: every open run you hold brought to its gate (the gate-run id) or its report, and nothing new claimed. Read your open runs (`boss-api GET '/api/jobs?kind=agent-run&status=open&limit=500'`, rows compared to `.total`, kept to your actor) and list each with where it stands in `open_runs`, or `none` with the read that showed none.
 
@@ -220,6 +224,7 @@ fields = [
   { name = "acted_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Both sessions are quiet. Roll the pod by the door that already exists: `release` when a car carries the roll (`boss release <car>` for a held car; for a car that boards on its own, the train it boards), `converge` when the roll is a converge (the ops-request id). `act_ref` is that car, train or request id, copied from the verb's own output; `acted_at` is the `date -u` reading taken as the verb returns.
@@ -241,6 +246,7 @@ fields = [
   { name = "old_pod", field_type = "string" },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Observe the new pod; do not infer it. From inside the new pod, `hostname` is its name and `ps -o lstart= -p 1` is when its container started (record it in UTC, `date -u -d "<that>" +%FT%TZ`). `/work/ssh/postStart.log` is truncated on every pod start and holds the boot's `dev session:` lines: quote the one that says what the conductor's first prompt was.
@@ -262,6 +268,7 @@ fields = [
   { name = "session", field_type = "non-empty-string", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Read the conductor's first write after `rolled.started_at` from the audit log, not from this session's memory: `boss-api GET '/api/events/tail?actor=agent-claude&since=<rolled.started_at>&simulated=real&limit=500'` is newest first, so the first write is the LAST row; if the page is full, narrow with `until=` and read again. `first_write_at` is its timestamp and `first_write_ref` its event id and kind.
@@ -282,6 +289,7 @@ fields = [
   { name = "session", field_type = "non-empty-string", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 procedure = '''
 The factory's own record of coming back. Read your first write after `rolled.started_at` from the audit log: `boss-api GET '/api/events/tail?actor=agent-codex&since=<rolled.started_at>&simulated=real&limit=500'` is newest first, so the first write is the LAST row; if the page is full, narrow with `until=` and read again. `first_write_at` is its timestamp and `first_write_ref` its event id and kind.
 
@@ -301,6 +309,7 @@ fields = [
   { name = "first_work_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Coming up is not resuming. `resumed_from` is the handoff the session read, `<work-session packet>:handoff@<at>` — on the planned path the one `quiet-conductor` recorded, on the emergency path the last one written before the pod died. `first_work` is the first act it took from that handoff after `rolled.started_at`: a dispatch (the agent-run id) or a note on a packet the handoff names (the packet and key). `first_work_at` is that act's time from the record.
@@ -318,6 +327,7 @@ fields = [
   { name = "first_work_at", field_type = "date-time", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 procedure = '''
 Coming up is not resuming. `resumed_from` is the handoff you read, `<work-session packet>:handoff@<at>` — on the planned path the one `quiet-factory` recorded, on the emergency path your last one before the pod died. `first_work` is the first act you took from it after `rolled.started_at`: a dispatch or a gate (its id), or a note on a packet the handoff names (the packet and key). `first_work_at` is that act's time from the record.
 '''
@@ -339,6 +349,7 @@ fields = [
   { name = "fix_packets", field_type = "array", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Measure, from the fields this packet already holds — never from recollection. `measured_from` names the zero and its value: `roll.acted_at` on the planned path, `rolled.started_at` on the emergency path (the pod died before anyone could say when, so the new pod's start is the first time the record holds). Then, in minutes from that zero: `roll_to_conductor_up_minutes` to `conductor-up.first_write_at`, `roll_to_factory_up_minutes` to `factory-up.first_write_at`, and `roll_to_resumed_minutes` to the LATER of the two `resumed-*.first_work_at`.

@@ -34,7 +34,8 @@ people:platform-admin read unknown capacity forever. It adds no routing:
 the people service's roster-capacity door publishes the observed count as
 the pool's next version through the pool owner, and only when it changed.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-11-08" }
 [[rule.do]]
 handler = "pools.observe-rosters"

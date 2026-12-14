@@ -89,7 +89,8 @@ b7a74610 (2026-11-19): a GitHub-only red could not name its failing
 test, because the mirror's job log answers 403 to the anonymous reader;
 this mints the read-only token the reader reads it with.
 """
-version = 2
+version = 3
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.created"
 when = 'kind = "ops-request" AND (metadata.verb = "read-publish-checks" OR metadata.verb = "read-github-job-log") AND metadata.args.0 != "--check"'
 [[rule.do]]

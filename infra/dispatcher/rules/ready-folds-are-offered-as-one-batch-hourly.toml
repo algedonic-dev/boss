@@ -39,7 +39,8 @@ the declared batch counting what that seat already holds, with the
 nomination_requested record boss step nominate writes, and it writes no
 automatic_assignment key (the_dispatcher_nominates_nobody, e1eaf72b).
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-28" }
 [[rule.do]]
 handler = "jobs.offer_ready_batch"

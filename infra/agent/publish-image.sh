@@ -8,7 +8,7 @@ SOURCE=$(cd "$HERE/../.." && pwd -P)
 . "$HERE/../forge/forge-defaults.sh"
 STORE="${BOSS_AGENT_IMAGE_STORE:-$CONVERGE_STATE/agent-images}"
 MODE=${1:-}; SHA=${2:-}
-[[ "$MODE" = publish || "$MODE" = status ]] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$#" = 2 ] || { echo 'agent-image: expected publish|status <full source sha>' >&2; exit 78; }
+[[ "$MODE" = publish || "$MODE" = status || "$MODE" = publish-managed-issuer || "$MODE" = status-managed-issuer ]] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$#" = 2 ] || { echo 'agent-image: expected publish|status|publish-managed-issuer|status-managed-issuer <full source sha>' >&2; exit 78; }
 # The existing forge publisher is root on the forge, before any Docker effect.
 . "$HERE/../lib/host-check.sh"
 host_seam BOSS_AGENT_IMAGE_STORE "$CONVERGE_STATE/agent-images"
@@ -16,6 +16,10 @@ host_check forge agent-image
 [ "$(id -u)" = 0 ] || { echo 'agent-image: root-owned publisher required' >&2; exit 78; }
 /usr/bin/python3 -I "$HERE/image-witness.py" trusted-path "$SOURCE"
 TARGET="$STORE/$SHA"
+if [[ "$MODE" = *-managed-issuer ]]; then TARGET="$STORE/managed-issuer/$SHA"; fi
+if [ "$MODE" = status-managed-issuer ]; then
+    exec /usr/bin/python3 -I "$HERE/managed-issuer-witness.py" status "$TARGET" --source "$SOURCE"
+fi
 if [ "$MODE" = status ]; then
     exec /usr/bin/python3 -I "$HERE/image-witness.py" status "$TARGET" --attempt-store "$CONVERGE_STATE"
 fi
@@ -29,6 +33,7 @@ GIT=(/usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev
 . "$HERE/../estate/registry-manifest.sh"
 forge_need REGISTRY_BASE
 IMAGE_REPO="$REGISTRY_BASE/boss-agent-codex-exec"
+if [ "$MODE" = publish-managed-issuer ]; then IMAGE_REPO="$REGISTRY_BASE/boss-managed-issuer"; fi
 # kernel_path e|m <path> — where the KERNEL reaches <path>, one component
 # at a time: each name is asked of the kernel (`[ -L ]` is lstat(2)) on a
 # prefix already resolved physically, a symlink's target from readlink is
@@ -86,6 +91,9 @@ install -d -m 0700 -- "$STORE"
 exec 9>>"$STORE/.lock"
 flock -x -w 30 9 || { echo 'agent-image: publication is still in use' >&2; exit 75; }
 if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+    if [ "$MODE" = publish-managed-issuer ]; then
+        exec /usr/bin/python3 -I "$HERE/managed-issuer-witness.py" status "$TARGET" --source "$SOURCE"
+    fi
     exec /usr/bin/python3 -I "$HERE/image-witness.py" status "$TARGET"
 fi
 /usr/bin/python3 -I "$HERE/image-witness.py" capacity "$STORE"
@@ -150,6 +158,10 @@ native() {
     /usr/bin/python3 -I "$HERE/image-witness.py" command "$raw" --phase "$phase" --exit-code "$rc" -- "$@"
     [ "$rc" = 0 ] || { cat "$raw/$phase.stdout" "$raw/$phase.stderr" >&2; refuse "native $phase failed exit $rc" "$stage"; }
 }
+if [ "$MODE" = publish-managed-issuer ]; then
+    . "$HERE/publish-managed-issuer.sh"
+    exit 0
+fi
 /usr/bin/python3 -I "$HERE/image-witness.py" image-inputs "$SOURCE" --toolchain "$TOOLCHAIN_PIN" > "$stage/image-inputs.json"
 /usr/bin/python3 -I "$HERE/image-witness.py" find-reuse "$STORE" --inputs-file "$stage/image-inputs.json" > "$stage/reuse.json"
 if [ "$(cat "$stage/reuse.json")" = null ]; then

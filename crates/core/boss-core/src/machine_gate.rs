@@ -79,6 +79,14 @@
 //!   it is refused 400 in every mode, because that credential's scope is
 //!   applied only when it is presented alone.
 //!
+//! DEDICATED CREDENTIALS (review f8d0b4f7 F1, backlog 7bfa8db1). A service
+//! may hand its gate [`CredentialDoor`]s: an identity that must not hold
+//! the estate token (every agent door holds it) presents a credential of
+//! its own, and the gate admits it on that door's declared (method, exact
+//! path) pairs only, when the door authenticates it and no estate token
+//! value is presented at all. It confers nothing; the service's own door
+//! still resolves the identity behind the gate. No door, no change.
+//!
 //! EXEMPT: OPTIONS (CORS preflight never carries the header), and the
 //! exact health paths a binary declares at mount — GET only, never a
 //! prefix — because a probe answered 401 restarts pods and a watchdog
@@ -105,7 +113,9 @@
 //! mode — a caller's address is a record, and `report` admits everyone
 //! else.
 
-use crate::gate_evidence::{Evidence, EvidenceHealth, Fact, Gate as EvidenceGate, RESAY_EVERY};
+use crate::gate_evidence::{
+    Evidence, EvidenceHealth, Fact, Gate as EvidenceGate, RESAY_EVERY, Said,
+};
 use crate::machine_token;
 use crate::port::EventRecorder;
 use axum::Json;
@@ -118,7 +128,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -203,9 +213,13 @@ fn percent_decode(path: &str) -> String {
 /// of its own: as many asked keys again, and none of these (backlog
 /// d653e090). An ask is a clean row, so while it shared this room a
 /// tally could be filled with rows that dirty nothing, and every miss
-/// after that named no caller. One process therefore holds at most
-/// twice this many rows.
+/// after that named no caller. Estate previous presentations also
+/// have their own room, bounded by [`MAX_PREVIOUS_KEYS`].
 pub const MAX_TALLY_KEYS: usize = 1024;
+
+/// Reserved keys for estate previous presentations, independent of
+/// the ask and ordinary miss rooms (design adadb528, D2).
+pub const MAX_PREVIOUS_KEYS: usize = MAX_TALLY_KEYS / 4;
 
 /// How many of those keys one SOURCE may hold (see [`source_of`]). Past
 /// it, a new key from that source is counted in the tally's
@@ -228,13 +242,13 @@ pub const MAX_KEYS_PER_SOURCE: usize = MAX_TALLY_KEYS / 16;
 /// — the one it starts with and one mode move it does not restart on,
 /// `report` raised to `enforce` or lowered to `off`; every other move
 /// restarts it (review 42836ede of car 10ea15f6, N3; backlog aba44bac);
-/// one per key in both rooms; one spill per full share and presentation
-/// — at most sixteen full shares in each room, five presentations held
+/// one per key in all three rooms; one spill per full share and presentation
+/// — at most sixteen full shares in the ask and miss rooms, five presentations held
 /// to a miss share (`none`, `mismatch`, the three `reader.*`) and one to
 /// an ask share; and one overflow per presentation, of seven.
 pub const FACTS_ONE_TALLY_CAN_STATE: usize = {
     let shares = MAX_TALLY_KEYS / MAX_KEYS_PER_SOURCE;
-    2 + 2 * MAX_TALLY_KEYS + shares * 5 + shares + 7
+    2 + 2 * MAX_TALLY_KEYS + MAX_PREVIOUS_KEYS + shares * 5 + shares + 7
 };
 
 // A whole tally and a further room of the next one fit the recorder's
@@ -333,10 +347,8 @@ impl Mode {
     }
 
     /// A reading that moves from `enforce` to anything else: a refusal
-    /// switched off. It is the rollback road of every refusing switch
-    /// (design b08725c2), so it is said at WARN, never folded into an
-    /// INFO line beside a slot rotation — an arm lowered is a fact the
-    /// next reader of the log is owed.
+    /// switched off. The rollback road (design b08725c2) is said at
+    /// WARN, and losing the mode file is said at ERROR (design 42907098).
     pub fn leaves_enforce(self, next: Mode) -> bool {
         self == Mode::Enforce && next != Mode::Enforce
     }
@@ -532,6 +544,10 @@ impl MountedFiles {
     /// so the first request is judged by the configured mode and not by
     /// a default.
     pub fn read_blocking(&self) -> Reading {
+        self.read_with_presence_blocking().0
+    }
+
+    fn read_with_presence_blocking(&self) -> (Reading, bool) {
         // Each slot through the one bounded reader every caller uses
         // (machine_token::read_slot, car 2), so the gate and its callers
         // cannot disagree about what a slot file holds. The reader's
@@ -540,26 +556,34 @@ impl MountedFiles {
             let slot = |name: &str| machine_token::read_slot(dir, name);
             Slots::new(slot("current"), slot("next"), slot("previous"))
         };
-        let (mode, mode_error) = judge_mode_text(read_mode_file(&self.mode_file), GATE);
-        Reading {
-            mode,
-            slots: slots(&self.token_dir),
-            reader: self.reader_dir.as_deref().map(slots).unwrap_or_default(),
-            mode_error,
-        }
+        let snapshot = read_mode_snapshot(&self.mode_file, GATE);
+        let (mode, mode_error) = snapshot.reading;
+        (
+            Reading {
+                mode,
+                slots: slots(&self.token_dir),
+                reader: self.reader_dir.as_deref().map(slots).unwrap_or_default(),
+                mode_error,
+            },
+            snapshot.absent,
+        )
     }
 
     /// Read once, without blocking the runtime.
     pub async fn read(&self) -> Reading {
+        self.read_with_presence().await.0
+    }
+
+    async fn read_with_presence(&self) -> (Reading, bool) {
         let files = self.clone();
-        match tokio::task::spawn_blocking(move || files.read_blocking()).await {
+        match tokio::task::spawn_blocking(move || files.read_with_presence_blocking()).await {
             Ok(reading) => reading,
             // Never a default: a default reading is `off`, and a gate
             // that fell to `off` because a read task died is the quiet
             // this gate exists to end. Read again, here.
             Err(e) => {
                 tracing::error!("machine gate: the file read task failed ({e}); reading inline");
-                self.read_blocking()
+                self.read_with_presence_blocking()
             }
         }
     }
@@ -603,11 +627,7 @@ fn read_mode_file(path: &std::path::Path) -> Result<Option<String>, String> {
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    let file = std::fs::File::open(path).map_err(|e| mode_file_open_error(path, e))?;
     let mut raw = String::new();
     file.take(MAX_MODE_BYTES + 1)
         .read_to_string(&mut raw)
@@ -619,6 +639,14 @@ fn read_mode_file(path: &std::path::Path) -> Result<Option<String>, String> {
         ));
     }
     Ok(Some(raw))
+}
+
+fn mode_file_open_error(path: &std::path::Path, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!("{}: present at the check, missing at open", path.display())
+    } else {
+        format!("{}: {error}", path.display())
+    }
 }
 
 /// A mode file's text judged as a mode: parsed when it was read,
@@ -640,7 +668,24 @@ fn judge_mode_text(text: Result<Option<String>, String>, what: &str) -> (Mode, O
 /// Read one mode file the way the machine gate reads its own: bounded,
 /// ABSENT is `off`, unreadable or unknown is `report` with the reason.
 pub fn read_mode(path: &std::path::Path, what: &str) -> (Mode, Option<String>) {
-    judge_mode_text(read_mode_file(path), what)
+    read_mode_snapshot(path, what).reading
+}
+
+struct ModeFileSnapshot {
+    reading: (Mode, Option<String>),
+    absent: bool,
+}
+
+fn read_mode_snapshot(path: &std::path::Path, what: &str) -> ModeFileSnapshot {
+    classify_mode_file(read_mode_file(path), what)
+}
+
+fn classify_mode_file(text: Result<Option<String>, String>, what: &str) -> ModeFileSnapshot {
+    let absent = matches!(&text, Ok(None));
+    ModeFileSnapshot {
+        reading: judge_mode_text(text, what),
+        absent,
+    }
 }
 
 /// One more refusal switched by a mode word in a mounted file — the
@@ -655,7 +700,7 @@ pub fn read_mode(path: &std::path::Path, what: &str) -> (Mode, Option<String>) {
 /// a mounted word, not a deploy. A second reader written beside this one
 /// would drift from it (CLAUDE.md §9a); this is the same `read_mode`,
 /// the same bound, the same re-read cadence, and one more thing the
-/// machine gate also now does: leaving `enforce` is said at WARN.
+/// machine gate also does: announcing departures from `enforce`.
 pub struct ModeSwitch {
     what: String,
     path: PathBuf,
@@ -744,8 +789,20 @@ impl ModeSwitch {
 
     /// Take a fresh reading and say so when it differs from the last:
     /// ERROR for a file that is not a mode, WARN on leaving `enforce`,
-    /// INFO otherwise. Answers whether the reading changed.
+    /// INFO otherwise. The mounted watcher also knows when the file
+    /// was absent. Answers whether the reading changed.
     pub fn observe(&self, next: (Mode, Option<String>)) -> bool {
+        self.observe_file(ModeFileSnapshot {
+            reading: next,
+            absent: false,
+        })
+    }
+
+    fn observe_file(&self, snapshot: ModeFileSnapshot) -> bool {
+        let ModeFileSnapshot {
+            reading: next,
+            absent,
+        } = snapshot;
         let mut cur = self.reading.write().unwrap_or_else(PoisonError::into_inner);
         if cur.reading == next {
             return false;
@@ -754,19 +811,24 @@ impl ModeSwitch {
         if from != next.0 {
             cur.since = Utc::now();
         }
-        cur.reading = next;
+        cur.reading = next.clone();
         drop(cur);
-        self.announce_from(Some(from), "mode changed");
+        self.announce_reading(Some(from), "mode changed", next, absent);
         true
     }
 
     /// One line naming the switch, its file and its mode.
     pub fn announce(&self, what: &str) {
-        self.announce_from(None, what);
+        self.announce_reading(None, what, self.reading(), false);
     }
 
-    fn announce_from(&self, from: Option<Mode>, what: &str) {
-        let (mode, error) = self.reading();
+    fn announce_reading(
+        &self,
+        from: Option<Mode>,
+        what: &str,
+        (mode, error): (Mode, Option<String>),
+        absent: bool,
+    ) {
         let file = self.path.display().to_string();
         let switch = self.what.as_str();
         let was = from.map_or("-", Mode::name);
@@ -777,6 +839,15 @@ impl ModeSwitch {
                 from = was,
                 mode = mode.name(),
                 "{switch} {what}: {e}"
+            );
+        } else if from == Some(Mode::Enforce) && absent {
+            tracing::error!(
+                switch,
+                file,
+                from = was,
+                mode = mode.name(),
+                "{switch} {what}: LEFT enforce — mode file is absent. Off admits requests this \
+                 switch would refuse and records nothing for it. Restore the mode file with `report`."
             );
         } else if from.is_some_and(|f| f.leaves_enforce(mode)) {
             tracing::warn!(
@@ -811,21 +882,21 @@ impl ModeSwitch {
                 loop {
                     tokio::time::sleep(REREAD).await;
                     let files = Arc::clone(&watched);
-                    let next =
-                        match tokio::task::spawn_blocking(move || files.read_blocking()).await {
-                            Ok(next) => next,
-                            // Never a default, as the gate's own read: a
-                            // switch that fell to `off` because a read task
-                            // died is the quiet this reader exists to end.
-                            Err(e) => {
-                                tracing::error!(
-                                    switch = watched.what(),
-                                    "the mode file read task failed ({e}); reading inline"
-                                );
-                                watched.read_blocking()
-                            }
-                        };
-                    watched.observe(next);
+                    let read = move || read_mode_snapshot(files.path(), files.what());
+                    let next = match tokio::task::spawn_blocking(read).await {
+                        Ok(next) => next,
+                        // Never a default, as the gate's own read: a
+                        // switch that fell to `off` because a read task
+                        // died is the quiet this reader exists to end.
+                        Err(e) => {
+                            tracing::error!(
+                                switch = watched.what(),
+                                "the mode file read task failed ({e}); reading inline"
+                            );
+                            read_mode_snapshot(watched.path(), watched.what())
+                        }
+                    };
+                    watched.observe_file(next);
                 }
             });
         } else {
@@ -961,12 +1032,21 @@ pub struct MissRow {
     pub last_seen: DateTime<Utc>,
 }
 
+/// A count of unkeyed requests that reached the tally's global bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TallyOverflow {
+    pub presented: Presented,
+    pub count: u64,
+}
+
 struct Tally {
     rows: HashMap<MissKey, (u64, DateTime<Utc>, DateTime<Utc>)>,
     /// How many of `rows` are asks, which hold [`MAX_TALLY_KEYS`] of
     /// their own and none of the keys a miss is named in (backlog
     /// d653e090).
     asked: usize,
+    /// How many rows use the reserved estate previous room.
+    previous: usize,
     /// How many of `rows` each source holds under a share (a `previous`
     /// or a loopback key counts against none) — its asks (`true`) and
     /// everything else it sent (`false`) each against a share of their
@@ -979,10 +1059,9 @@ struct Tally {
     /// sources for the asks and as many for the rest, times the
     /// presentations each share applies to.
     source_overflow: HashMap<(String, Presented), (u64, DateTime<Utc>, DateTime<Utc>)>,
-    overflow: u64,
-    /// The presentations whose overflow the log has been told of: each
-    /// one's first, so at most one fact per presentation.
-    overflow_stated: HashSet<Presented>,
+    /// Counts by presentation. The first count in each bucket also
+    /// states a fact, independently of the tally's other buckets.
+    overflow: BTreeMap<Presented, u64>,
     /// When this tally began: the gate's mount, or the last time it
     /// left `off` or was lowered from `enforce` ([`MachineGate::observe`]).
     since: DateTime<Utc>,
@@ -993,10 +1072,10 @@ impl Tally {
         Tally {
             rows: HashMap::new(),
             asked: 0,
+            previous: 0,
             per_source: HashMap::new(),
             source_overflow: HashMap::new(),
-            overflow: 0,
-            overflow_stated: HashSet::new(),
+            overflow: BTreeMap::new(),
             since,
         }
     }
@@ -1010,16 +1089,18 @@ pub struct Misses {
     pub service: String,
     pub mode: Mode,
     pub rows: Vec<MissRow>,
-    /// Requests whose key arrived after [`MAX_TALLY_KEYS`] were held that
-    /// no one source's share took: what this counts cannot be attributed
-    /// to one caller, and may include a `previous`. Asks are held apart
-    /// (backlog d653e090): an ask is counted here only once that many
-    /// ASKED keys are held, and takes no key from anything else.
+    /// Requests past their room's key bound that no source share took.
+    /// They are unnamed by caller, but a modern tally counts each
+    /// presentation in `overflow_by_presented`.
     pub overflow: u64,
+    /// Absent on older producers, so a nonzero legacy total remains
+    /// unattributed. There is at most one bucket per presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_by_presented: Option<Vec<TallyOverflow>>,
     /// Requests whose key arrived after their own source already held
     /// [`MAX_KEYS_PER_SOURCE`] keys, by source and by what they presented
-    /// (`none`, `mismatch`, `asked`, or a `reader.*`: only the estate
-    /// `previous` is always keyed, review 177b4976), with when
+    /// (`none`, `mismatch`, `asked`, or a `reader.*`: the estate
+    /// `previous` is exempt from source shares, review 177b4976), with when
     /// (backlog 93bcf490; review ebc7b1cc). Absent from a gate built
     /// before it, which counted all of these in `overflow` instead.
     #[serde(default)]
@@ -1052,6 +1133,26 @@ pub struct Misses {
 }
 
 impl Misses {
+    /// Count overflow for one presentation, or return unknown if this
+    /// producer cannot account for its entire tally overflow.
+    pub fn overflow_for(&self, presented: Presented) -> Option<u64> {
+        let Some(buckets) = &self.overflow_by_presented else {
+            return (self.overflow == 0).then_some(0);
+        };
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        let total = buckets.iter().try_fold(0_u64, |total, bucket| {
+            if bucket.count == 0 || !seen.insert(bucket.presented) {
+                return None;
+            }
+            if bucket.presented == presented {
+                count = bucket.count;
+            }
+            total.checked_add(bucket.count)
+        })?;
+        (total == self.overflow).then_some(count)
+    }
+
     pub(crate) fn judge(&mut self) {
         let mut why = Vec::new();
         if self.mode == Mode::Off {
@@ -1070,8 +1171,15 @@ impl Misses {
             ));
         }
         if self.overflow > 0 {
+            // Readers verify this reason against the complete snapshot.
+            // Preserve the old producer's wording for an old snapshot.
+            let bound = if self.overflow_by_presented.is_some() {
+                "their room's key bound".into()
+            } else {
+                format!("the tally's {MAX_TALLY_KEYS} keys")
+            };
             why.push(format!(
-                "overflow {}: requests past the tally's {MAX_TALLY_KEYS} keys, which name no \
+                "overflow {}: requests past {bound}, which name no \
                  caller — a full tally is never clean",
                 self.overflow
             ));
@@ -1179,40 +1287,6 @@ pub struct Accepts {
     pub degraded: bool,
 }
 
-/// A line that would otherwise repeat on every request: said at its
-/// first occurrence, then at most once per [`RESAY_EVERY`] — the interval
-/// an outage is re-said at ([`crate::gate_evidence`]) — naming how many
-/// occurrences it did not say in between. Once and silent would read as
-/// recovered (backlog 06ae925a); every time buries the line under its own
-/// copies.
-#[derive(Debug, Default)]
-struct Throttled {
-    last: Option<std::time::Instant>,
-    /// Occurrences since the line was last said that it did not say.
-    unsaid: u64,
-    /// How many times it has been said.
-    times: u64,
-}
-
-impl Throttled {
-    /// Count one occurrence at `now`. `Some(n)` when the line is due —
-    /// `n` being the occurrences it did not say since it last was —
-    /// and `None` when it is not.
-    fn due(&mut self, now: std::time::Instant) -> Option<u64> {
-        let due = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= RESAY_EVERY);
-        if !due {
-            self.unsaid += 1;
-            return None;
-        }
-        let unsaid = std::mem::take(&mut self.unsaid);
-        self.last = Some(now);
-        self.times += 1;
-        Some(unsaid)
-    }
-}
-
 /// One service's gate: its name, its exact health exemptions, the last
 /// reading of the mounted files, and its miss tally.
 pub struct MachineGate {
@@ -1225,8 +1299,45 @@ pub struct MachineGate {
     /// does not.
     evidence: Evidence,
     /// When a degraded `enforce` last said, on the request path, that it
-    /// admitted a request it would have refused ([`Throttled`]).
-    degraded_said: Mutex<Throttled>,
+    /// admitted a request it would have refused.
+    degraded_said: Mutex<Said>,
+    /// The dedicated credentials this gate admits in place of the estate
+    /// token, each on its own declared operations only ([`CredentialDoor`]).
+    doors: Vec<Arc<dyn CredentialDoor>>,
+}
+
+/// A credential of its own that opens a few declared operations of one
+/// service in place of the estate token (review f8d0b4f7 F1 on car
+/// b1986b15, backlog 7bfa8db1).
+///
+/// WHY. The estate token is held by every agent door, so an identity that
+/// must stay out of a seat's reach (a factory seat's launcher, design
+/// b1a57de0 decision 5) cannot be asked to hold it as well: that would
+/// widen its credential inventory to everything the token opens. Behind
+/// an enforcing gate such a caller was refused before its own door could
+/// resolve it. A door names the exact (method, path) pairs its credential
+/// is FOR, and the gate admits a request there when the door authenticates
+/// what it presents, and nowhere else.
+///
+/// WHAT IT DOES NOT DO. It confers nothing: the request reaches the
+/// service unchanged, and the service's own door (which still runs behind
+/// this gate) resolves the identity and its handler judges it. A request
+/// presenting any `x-boss-machine-token` value is judged as an estate
+/// caller and never by a door; a path or method the door does not name is
+/// refused in `enforce` exactly as before; a credential the door does not
+/// authenticate is a plain miss. A door-admitted request is not an estate
+/// miss, so it is not tallied and ends no clean window.
+pub trait CredentialDoor: Send + Sync {
+    /// The door's name, for the log: never a value.
+    fn name(&self) -> &str;
+    /// Whether this door's credential is for `method` on exactly `path`.
+    fn opens(&self, method: &Method, path: &str) -> bool;
+    /// Whether `headers` present exactly one value of this door's
+    /// credential that it authenticates. Never logs or returns a value.
+    fn authenticates<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
 }
 
 impl std::fmt::Debug for MachineGate {
@@ -1235,6 +1346,10 @@ impl std::fmt::Debug for MachineGate {
             .field("service", &self.service)
             .field("health", &self.health)
             .field("reading", &self.reading())
+            .field(
+                "doors",
+                &self.doors.iter().map(|d| d.name()).collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1260,8 +1375,36 @@ impl MachineGate {
             reading: RwLock::new(Arc::new(reading)),
             tally: Mutex::new(Tally::starting(since)),
             evidence,
-            degraded_said: Mutex::new(Throttled::default()),
+            degraded_said: Mutex::new(Said::default()),
+            doors: Vec::new(),
         }
+    }
+
+    /// The gate admitting each door's credential on that door's declared
+    /// operations ([`CredentialDoor`]).
+    pub fn with_doors(mut self, doors: Vec<Arc<dyn CredentialDoor>>) -> Self {
+        self.doors = doors;
+        self
+    }
+
+    /// Does a door whose credential is for this request's operation
+    /// authenticate what it presents? Only ever asked of a request that
+    /// presents no estate token value at all. Takes the request's parts,
+    /// never the request: a body is not `Sync`, and the gate's future must
+    /// stay `Send` across the door's await.
+    async fn door_admits(&self, method: &Method, path: &str, headers: &HeaderMap) -> bool {
+        for door in self.doors.iter().filter(|d| d.opens(method, path)) {
+            if door.authenticates(headers).await {
+                tracing::debug!(
+                    service = %self.service,
+                    door = door.name(),
+                    %path,
+                    "machine gate: admitted on a dedicated credential for its declared operation"
+                );
+                return true;
+            }
+        }
+        false
     }
 
     /// The gate stating its facts through `evidence`, beginning with
@@ -1286,6 +1429,10 @@ impl MachineGate {
     /// Take a fresh reading, and say so when it differs from the last —
     /// by mode and slot NAMES, never by value.
     pub fn observe(&self, next: Reading) {
+        self.observe_file(next, None);
+    }
+
+    fn observe_file(&self, next: Reading, missing_path: Option<&std::path::Path>) {
         // The tally FIRST, held across the swap and the reset. `misses`
         // reads the mode under this same lock, so no reader can see the
         // new mode beside the old tally's start — `off` turned `report`
@@ -1309,6 +1456,13 @@ impl MachineGate {
         // 70d449f9, B2).
         let restarts = (cur.mode == Mode::Off && next.mode != Mode::Off) || left;
         let moved = (cur.mode != next.mode).then_some(next.mode);
+        let mode = next.mode;
+        if cur.degraded() && !next.degraded() {
+            *self
+                .degraded_said
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Said::default();
+        }
         *cur = Arc::new(next);
         drop(cur);
         let now = Utc::now();
@@ -1324,10 +1478,18 @@ impl MachineGate {
             self.evidence.recording_began(mode, now);
         }
         drop(tally);
-        if left {
+        if let Some(file) = missing_path.filter(|_| left) {
+            tracing::error!(
+                service = %self.service,
+                file = %file.display(),
+                mode = mode.name(),
+                "machine gate LEFT enforce — mode file is absent. Off admits requests this gate \
+                 would refuse and records nothing for it. Restore the mode file with `report`."
+            );
+        } else if left {
             tracing::warn!(
                 service = %self.service,
-                mode = self.reading().mode.name(),
+                mode = mode.name(),
                 "machine gate LEFT enforce — a tokenless caller is admitted again"
             );
         }
@@ -1336,6 +1498,23 @@ impl MachineGate {
         } else {
             "machine gate reading changed"
         });
+    }
+
+    fn degraded_statement_due(
+        &self,
+        observed: &Arc<Reading>,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let current = self.reading.read().unwrap_or_else(PoisonError::into_inner);
+        // An older request may still hold the degraded reading. It
+        // cannot refill the throttle after the watcher resets it.
+        if !Arc::ptr_eq(&current, observed) {
+            return None;
+        }
+        self.degraded_said
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .due(false, now)
     }
 
     /// One line naming the mode and which slots are present.
@@ -1502,14 +1681,18 @@ impl MachineGate {
         // presented, once for each presentation (review of car 1dff2293):
         // once per tally, asks overflowing first left a later miss
         // overflow with no fact naming it a caller `enforce` refuses.
-        let held = if asking {
-            tally.asked
-        } else {
-            tally.rows.len() - tally.asked
+        let (held, bound) = match presented {
+            Presented::Asked => (tally.asked, MAX_TALLY_KEYS),
+            Presented::Previous => (tally.previous, MAX_PREVIOUS_KEYS),
+            _ => (
+                tally.rows.len() - tally.asked - tally.previous,
+                MAX_TALLY_KEYS,
+            ),
         };
-        if held >= MAX_TALLY_KEYS {
-            tally.overflow += 1;
-            if tally.overflow_stated.insert(presented) {
+        if held >= bound {
+            let count = tally.overflow.entry(presented).or_default();
+            *count = count.saturating_add(1);
+            if *count == 1 {
                 self.evidence.emit(
                     Fact::TallyOverflowed,
                     serde_json::json!({
@@ -1522,7 +1705,7 @@ impl MachineGate {
                 tracing::warn!(
                     service = %self.service,
                     presented = presented.name(),
-                    "machine gate tally is full ({MAX_TALLY_KEYS} keys); further new keys \
+                    "machine gate room is full ({bound} keys); further new keys \
                      no one source's share can take are counted as overflow, which names no \
                      caller"
                 );
@@ -1589,6 +1772,8 @@ impl MachineGate {
         tally.rows.insert(key, (1, now, now));
         if asking {
             tally.asked += 1;
+        } else if presented == Presented::Previous {
+            tally.previous += 1;
         }
         if shared {
             *tally.per_source.entry(share).or_insert(0) += 1;
@@ -1623,11 +1808,21 @@ impl MachineGate {
             )
             .collect();
         source_overflow.sort_by(|a, b| (&a.source, a.presented).cmp(&(&b.source, b.presented)));
+        let overflow_by_presented = tally
+            .overflow
+            .iter()
+            .map(|(&presented, &count)| TallyOverflow { presented, count })
+            .collect();
         let mut misses = Misses {
             service: self.service.clone(),
             mode: self.reading().mode,
             rows,
-            overflow: tally.overflow,
+            overflow: tally
+                .overflow
+                .values()
+                .copied()
+                .fold(0, u64::saturating_add),
+            overflow_by_presented: Some(overflow_by_presented),
             source_overflow,
             recording_since: tally.since,
             not_clean: Vec::new(),
@@ -1878,12 +2073,12 @@ pub fn source_of(ip: std::net::IpAddr) -> String {
 }
 
 /// Is a request from `ip` presenting `presented` held to its source's
-/// [`MAX_KEYS_PER_SOURCE`]? Two are not (review ebc7b1cc), and both stay
-/// under the global [`MAX_TALLY_KEYS`]:
+/// [`MAX_KEYS_PER_SOURCE`]? Two are not (review ebc7b1cc); each is
+/// still held to its room's global bound:
 ///
 /// * a `previous`: only a holder of the old secret can present it, so no
 ///   tokenless sprayer can use it to grow the tally, and a caller still
-///   on the old value must be keyed by name — a row ages out of the
+///   on the old value gets a name in the reserved room — a row ages out of the
 ///   broker's drain window, and a count past a share held every later
 ///   revoke until the pod restarted (B1);
 /// * loopback (127.0.0.0/8, ::1, and either mapped into IPv6): every
@@ -2009,6 +2204,18 @@ pub async fn machine_gate(
     if reading.mode == Mode::Off || gate.exempt(&req) {
         return next.run(req).await;
     }
+    // A dedicated credential on its own declared operation ([`CredentialDoor`];
+    // review f8d0b4f7 F1). Only a request presenting NO estate token value
+    // at all is asked about: any value, even an empty one, makes the caller
+    // an estate caller judged by the slots below. Admitted, it is no
+    // estate miss, so it is not tallied and ends no clean window.
+    if !req.headers().contains_key(machine_token::HEADER)
+        && gate
+            .door_admits(req.method(), req.uri().path(), req.headers())
+            .await
+    {
+        return next.run(req).await;
+    }
     match (matched, provided.as_deref()) {
         (Some(Slot::Previous), _) => gate.record(&req, Presented::Previous),
         (Some(_), _) => {}
@@ -2032,11 +2239,7 @@ pub async fn machine_gate(
         // Once, then on the interval, never per request (must-fix of the
         // review of car 1): with no readable token EVERY request lands
         // here, and a line per request buried the one a reader needed.
-        let due = gate
-            .degraded_said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .due(std::time::Instant::now());
+        let due = gate.degraded_statement_due(&reading, std::time::Instant::now());
         if let Some(unsaid) = due {
             tracing::error!(
                 service = %gate.service,
@@ -2124,12 +2327,16 @@ pub(crate) fn gated_with_request_latency(
 
 /// The same machine gate with operational timing outside its refusal edge.
 /// No routes or authority are added by the observer. ConnectInfo is retained.
+/// `doors` are the dedicated credentials admitted on their own declared
+/// operations in place of the estate token ([`CredentialDoor`]); empty,
+/// every route keeps the estate token's policy, as before.
 pub fn mount_with_request_latency(
     router: Router,
     service: &str,
     health: &[&str],
     recorder: Option<Arc<dyn EventRecorder>>,
     timing: Arc<crate::request_latency::Timing>,
+    doors: Vec<Arc<dyn CredentialDoor>>,
 ) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
     let gate = launched_gate(
         service,
@@ -2137,6 +2344,7 @@ pub fn mount_with_request_latency(
         recorder,
         MountedFiles::from_env(),
         std::env::var(crate::gate_window::LAUNCH_RECORD_ENV).ok(),
+        doors,
     );
     gated_with_request_latency(router, gate, timing)
         .into_make_service_with_connect_info::<SocketAddr>()
@@ -2196,7 +2404,7 @@ pub fn mount_launched(
 ) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
     gated(
         router,
-        launched_gate(service, health, recorder, files, launch_record),
+        launched_gate(service, health, recorder, files, launch_record, Vec::new()),
     )
     .into_make_service_with_connect_info::<SocketAddr>()
 }
@@ -2207,6 +2415,7 @@ fn launched_gate(
     recorder: Option<Arc<dyn EventRecorder>>,
     files: MountedFiles,
     launch_record: Option<String>,
+    doors: Vec<Arc<dyn CredentialDoor>>,
 ) -> Arc<MachineGate> {
     let evidence = match recorder {
         Some(r) => Evidence::spawn(EvidenceGate::MachineGate, service, r),
@@ -2232,15 +2441,19 @@ fn launched_gate(
         record.as_deref().map_err(Clone::clone),
         crate::startup::build_commit(),
     ));
-    let gate =
-        Arc::new(MachineGate::new(service, health, files.read_blocking()).with_evidence(evidence));
+    let gate = Arc::new(
+        MachineGate::new(service, health, files.read_blocking())
+            .with_evidence(evidence)
+            .with_doors(doors),
+    );
     gate.announce("machine gate mounted");
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let watched = Arc::clone(&gate);
         rt.spawn(async move {
             loop {
                 tokio::time::sleep(REREAD).await;
-                watched.observe(files.read().await);
+                let (next, absent) = files.read_with_presence().await;
+                watched.observe_file(next, absent.then_some(files.mode_file.as_path()));
             }
         });
     } else {
@@ -2403,6 +2616,129 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    // A dedicated credential's door (review f8d0b4f7 F1 on car b1986b15):
+    // a fixture door whose credential is for POST on WHOAMI only.
+    const DOOR_HEADER: &str = "x-boss-fixture-door-credential";
+    const DOOR_VALUE: &str = "fixture-door-credential-value";
+
+    struct FixtureDoor;
+
+    impl CredentialDoor for FixtureDoor {
+        fn name(&self) -> &str {
+            "fixture-door"
+        }
+        fn opens(&self, method: &Method, path: &str) -> bool {
+            *method == Method::POST && path == WHOAMI
+        }
+        fn authenticates<'a>(
+            &'a self,
+            headers: &'a HeaderMap,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            let values: Vec<_> = headers.get_all(DOOR_HEADER).iter().collect();
+            let ok = matches!(values.as_slice(), [one] if *one == DOOR_VALUE);
+            Box::pin(async move { ok })
+        }
+    }
+
+    fn door_gate(mode: Mode) -> Arc<MachineGate> {
+        Arc::new(
+            MachineGate::new("things", &[HEALTH], Reading::new(mode, slots()))
+                .with_doors(vec![Arc::new(FixtureDoor)]),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_credential_opens_its_declared_operation_in_enforce() {
+        let g = door_gate(Mode::Enforce);
+        let (status, seen) =
+            call_with(&g, "POST", WHOAMI, None, &[(DOOR_HEADER, DOOR_VALUE)]).await;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+        // The gate confers nothing: the request reaches the service as it
+        // was sent, the door's header for the service's own door to judge.
+        assert_eq!(
+            seen,
+            format!(r#"{{"id":"agent-seeder"}}|{DOOR_HEADER},x-boss-user"#)
+        );
+        assert!(g.misses().rows.is_empty(), "{:?}", g.misses().rows);
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_credential_opens_nothing_it_does_not_declare() {
+        let g = door_gate(Mode::Enforce);
+        let door = [(DOOR_HEADER, DOOR_VALUE)];
+        for (method, path) in [
+            ("GET", WHOAMI),
+            ("PUT", WHOAMI),
+            ("POST", "/api/things/1"),
+            ("PUT", "/api/things/1"),
+            ("GET", "/api/things/1"),
+            ("POST", HEALTH),
+        ] {
+            let (status, body) = call_with(&g, method, path, None, &door).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_door_authenticated_credential_presented_alone_is_admitted() {
+        let g = door_gate(Mode::Enforce);
+        let refused: [(&str, Option<&str>, Vec<(&str, &str)>); 5] = [
+            ("no credential", None, vec![]),
+            (
+                "a value the door does not hold",
+                None,
+                vec![(DOOR_HEADER, "not-it")],
+            ),
+            (
+                "two door values",
+                None,
+                vec![(DOOR_HEADER, DOOR_VALUE), (DOOR_HEADER, DOOR_VALUE)],
+            ),
+            // Any estate value makes the caller an estate caller, judged
+            // by the estate slots and never by a door.
+            (
+                "a wrong estate token beside it",
+                Some("wrong"),
+                vec![(DOOR_HEADER, DOOR_VALUE)],
+            ),
+            (
+                "an empty estate token beside it",
+                Some(""),
+                vec![(DOOR_HEADER, DOOR_VALUE)],
+            ),
+        ];
+        for (what, token, extra) in refused {
+            let (status, body) = call_with(&g, "POST", WHOAMI, token, &extra).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {body}");
+        }
+        // The estate token keeps its policy on every route, the door's own
+        // included.
+        for (method, path) in [("POST", WHOAMI), ("PUT", "/api/things/1")] {
+            let (status, body) = call(&g, method, path, Some("cur-value")).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_door_admission_is_no_estate_miss_in_report() {
+        let g = door_gate(Mode::Report);
+        let (status, _) = call_with(&g, "POST", WHOAMI, None, &[(DOOR_HEADER, DOOR_VALUE)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(g.misses().rows.is_empty(), "{:?}", g.misses().rows);
+        // A caller the door does not authenticate is still a miss.
+        let (status, _) = call_with(&g, "POST", WHOAMI, None, &[(DOOR_HEADER, "not-it")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(g.misses().rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gate_without_doors_refuses_a_dedicated_credential() {
+        let g = gate(Mode::Enforce, slots());
+        let (status, body) =
+            call_with(&g, "POST", WHOAMI, None, &[(DOOR_HEADER, DOOR_VALUE)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     }
 
     /// `user_id` of a header whose JSON `id` is `json_id`, spelled as
@@ -3242,24 +3578,85 @@ mod tests {
             );
         }
         let said = g.degraded_said.lock().unwrap();
-        assert_eq!(said.times, 1, "said once for five degraded requests");
-        assert_eq!(said.unsaid, 4, "the other four counted, not said");
+        assert_eq!(
+            said.counts(),
+            (1, 4),
+            "said once for five degraded requests"
+        );
     }
 
     #[test]
-    fn a_throttled_line_is_due_first_then_once_per_interval_with_its_count() {
+    fn a_new_degraded_spell_says_its_first_occurrence() {
+        let g = gate(Mode::Enforce, Slots::default());
         let t0 = std::time::Instant::now();
-        let mut said = Throttled::default();
-        assert_eq!(said.due(t0), Some(0), "the first occurrence is said");
-        assert_eq!(said.due(t0 + Duration::from_secs(1)), None);
-        assert_eq!(said.due(t0 + Duration::from_secs(2)), None);
+        let first = g.reading();
+        assert_eq!(g.degraded_statement_due(&first, t0), Some(0));
         assert_eq!(
-            said.due(t0 + RESAY_EVERY),
-            Some(2),
-            "said again on the interval, naming the two it did not say"
+            g.degraded_statement_due(&first, t0 + Duration::from_secs(1)),
+            None
         );
-        assert_eq!(said.due(t0 + RESAY_EVERY + Duration::from_secs(1)), None);
-        assert_eq!(said.times, 2);
+
+        g.observe(Reading::new(Mode::Enforce, slots()));
+        g.observe(Reading::new(Mode::Enforce, Slots::default()));
+
+        let now = t0 + Duration::from_secs(2);
+        assert_eq!(g.degraded_statement_due(&first, now), None);
+        assert_eq!(g.degraded_statement_due(&g.reading(), now), Some(0));
+    }
+
+    #[test]
+    fn a_mode_file_missing_at_open_is_unreadable() {
+        let path = std::path::Path::new("synthetic-mode");
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let error = mode_file_open_error(path, std::io::Error::from(kind));
+            let snapshot = classify_mode_file(Err(error), GATE);
+            let (mode, message) = snapshot.reading;
+            assert_eq!(mode, Mode::Report);
+            assert!(!snapshot.absent);
+            let message = message.unwrap();
+            assert!(message.contains("unreadable") && message.contains("synthetic-mode"));
+            if kind == std::io::ErrorKind::NotFound {
+                assert!(message.contains("present at the check, missing at open"));
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_enforce_says_error_only_for_a_missing_mode_file() {
+        let path = std::path::Path::new("synthetic-mode");
+        for (text, level) in [
+            (None, "ERROR"),
+            (Some("report"), "WARN"),
+            (Some("off"), "WARN"),
+            (Some(""), "WARN"),
+        ] {
+            let snapshot = || classify_mode_file(Ok(text.map(str::to_owned)), GATE);
+            let gate = gate(Mode::Enforce, slots());
+            let switch = ModeSwitch::new("test switch", path, (Mode::Enforce, None));
+            let machine_log = logged(|| {
+                let ModeFileSnapshot { reading, absent } = snapshot();
+                gate.observe_file(Reading::new(reading.0, slots()), absent.then_some(path));
+            });
+            let switch_log = logged(|| {
+                assert!(switch.observe_file(snapshot()));
+            });
+            for output in [machine_log, switch_log] {
+                let line = output
+                    .lines()
+                    .find(|line| line.contains("LEFT enforce"))
+                    .unwrap();
+                assert!(line.contains(level), "{line}");
+                if text.is_none() {
+                    assert!(line.contains("synthetic-mode"), "{line}");
+                    assert!(line.contains("mode file is absent"), "{line}");
+                    assert!(line.contains("records nothing"), "{line}");
+                    assert!(line.contains("report"), "{line}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3763,6 +4160,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_tally_snapshot_accounts_for_each_overflow_presentation() {
+        let gate = gate(Mode::Report, slots());
+        {
+            let mut tally = gate.tally.lock().unwrap();
+            tally.overflow.insert(Presented::Asked, 2);
+            tally.overflow.insert(Presented::Previous, 1);
+        }
+        let snapshot = gate.misses();
+        assert_eq!(snapshot.overflow, 3);
+        assert_eq!(snapshot.overflow_for(Presented::Asked), Some(2));
+        assert_eq!(snapshot.overflow_for(Presented::Previous), Some(1));
+        assert_eq!(snapshot.overflow_for(Presented::ReaderPrevious), Some(0));
+        assert!(
+            snapshot
+                .not_clean
+                .iter()
+                .any(|why| why.contains("overflow 3"))
+        );
+    }
+
     /// What the recorder's queue is sized against (review of car
     /// 1dff2293: QUEUE_DEPTH was 2048, exactly the two rooms' keys, so a
     /// full tally lost its spill and overflow facts — fail closed, as
@@ -3779,11 +4197,12 @@ mod tests {
     async fn the_facts_one_tally_can_state_are_its_keys_spills_and_overflows() {
         assert_eq!(
             FACTS_ONE_TALLY_CAN_STATE,
-            2 * MAX_TALLY_KEYS + 2 + 16 * 5 + 16 + 7,
-            "both rooms' keys, its two starts, every full share's spill (five presentations \
+            2 * MAX_TALLY_KEYS + MAX_PREVIOUS_KEYS + 2 + 16 * 5 + 16 + 7,
+            "all rooms' keys, its two starts, every full share's spill (five presentations \
              in a miss share, one in an ask share) and every presentation's overflow"
         );
-        assert_eq!(FACTS_ONE_TALLY_CAN_STATE + MAX_TALLY_KEYS, 3177);
+        assert_eq!(MAX_PREVIOUS_KEYS, 256);
+        assert_eq!(FACTS_ONE_TALLY_CAN_STATE + MAX_TALLY_KEYS, 3433);
         assert_eq!(crate::gate_evidence::QUEUE_DEPTH, 4096);
 
         for moved in [Mode::Enforce, Mode::Off] {
@@ -4274,10 +4693,15 @@ mod tests {
     }
 
     /// Many sources are not one noisy caller: sixteen full shares are the
-    /// whole tally, and every key after that is `overflow`, unattributed,
-    /// which the broker holds a revoke on exactly as before.
+    /// whole miss room, and every miss key after that is `overflow`,
+    /// counted as `none`. A late caller still on `previous` from a fresh
+    /// source is not among it: the estate previous has a room of its own
+    /// (design adadb528, D2; build note 2026-11-30: 16x64 none keys then
+    /// a previous), so it is keyed by name and only a later `none` adds
+    /// to the overflow. Before that room, it was one more unattributed
+    /// overflow (gate 07f0410c read this test's old expectation red).
     #[tokio::test]
-    async fn a_many_source_spray_still_overflows_the_tally() {
+    async fn a_many_source_spray_overflows_the_miss_room_and_not_a_previous() {
         let g = gate(Mode::Report, slots());
         for i in 0..100 {
             for s in 0..64u8 {
@@ -4287,11 +4711,23 @@ mod tests {
         let m = g.misses();
         assert_eq!(m.rows.len(), MAX_TALLY_KEYS);
         assert!(m.overflow > 0, "{} overflowed", m.overflow);
-        // A late real caller from a fresh source is past the whole tally.
+        assert_eq!(m.overflow_for(Presented::None), Some(m.overflow));
+        assert_eq!(m.overflow_for(Presented::Previous), Some(0));
         g.record(
             &from(v4(0, 30), "automation:forge-converge"),
             Presented::Previous,
         );
+        let after = g.misses();
+        assert_eq!(after.overflow, m.overflow, "a previous takes its own room");
+        assert_eq!(after.overflow_for(Presented::Previous), Some(0));
+        assert!(
+            after.rows.iter().any(|r| r.key.peer == "10.20.0.30"
+                && r.key.user == "automation:forge-converge"
+                && r.key.presented == Presented::Previous),
+            "the late previous is keyed by name"
+        );
+        // A late `none` from a fresh source is still past the miss room.
+        g.record(&from(v4(0, 31), "late-none"), Presented::None);
         assert_eq!(g.misses().overflow, m.overflow + 1);
     }
 

@@ -12,9 +12,9 @@
 # the host's deposit (infra/forge/registry-token-deposit.sh) completes
 # the packet's `delivered` step — a dedicated kind,
 # `credential-delivery`, so this fires on nothing else — carrying the
-# last eight of the value it installed. The handler then re-plans (the
+# fingerprint of the value it installed. The handler then re-plans (the
 # Secret already holds this packet's token; a delivery firing never
-# mints), compares the host's last eight with the Secret's, and only
+# mints), compares the host's fingerprint with the Secret's, and only
 # then revokes the token the scope step named.
 #
 # THE ARGS ARE THE ROTATION RULE'S, verbatim: one declaration, two
@@ -34,7 +34,8 @@ packet that fired it and spawns nothing. Design c8502e17 (2026-10-07).
 # `boss-gcp-root-tree-token-*`, the read-only token root on boss-gcp
 # fetches its tree with — another token of the same forge user. A
 # content edit is a version bump (backlog 732c3cf9).
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-delivery"
 when = 'subject_id = "forge-registry-push-token"'
 [[rule.do]]

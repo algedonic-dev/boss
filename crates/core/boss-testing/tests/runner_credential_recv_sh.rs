@@ -801,6 +801,13 @@ fn installed_delivery_case_at(receiver: &std::path::Path, mode: &'static str) {
                         command["evidence"]["delivered_receipt"]["event_id"],
                         "original-event"
                     );
+                    // The value is named by fingerprint and by nothing
+                    // that is part of it (backlog 0d9a9b86 car 2).
+                    assert_eq!(
+                        command["evidence"]["delivered_fingerprint"],
+                        boss_jobs::credentials::credential_fingerprint(value)
+                    );
+                    boss_testing::assert_absent!(command["evidence"], "delivered_last_eight");
                     (200, serde_json::json!({"outcome":"completed"}))
                 }
             };
@@ -1570,6 +1577,7 @@ fn the_installer_places_the_receivers_copy_and_one_rule_that_takes_no_arguments(
         files.contains(&installed_receiver(&dir.join("libexec"))),
         "the receiver the forced command names was not placed: {files:?}"
     );
+    assert!(files.contains(&copy.join("infra/lib/credential-fingerprint.sh")));
     for file in &files {
         let rel = file.strip_prefix(&copy).unwrap();
         let source = repo_root().join(rel);

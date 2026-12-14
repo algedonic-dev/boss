@@ -50,6 +50,22 @@ const ADRIFT = {
   live_window: 'One change to the tree from branch to live',
 };
 
+// Closing evidence for 50a1578f: render the record through the page's
+// real request parser and component, rather than calling its classifier.
+// The old answered/nonzero envelope stays old; a reader must correct
+// its interpretation without rewriting the packet or invoking a verb.
+const executionCases = [
+  { name: 'legacy answered exit 1', md: { disposition: 'answered', exit_code: '1' }, line: 'failed · exit 1', tone: 'warn' },
+  { name: 'refused before invocation', md: { disposition: 'refused', reason: 'fixture approval missing' }, line: 'refused — fixture approval missing', tone: 'warn' },
+  { name: 'executed exit 0', md: { disposition: 'answered', exit_code: '0' }, line: 'answered · exit 0', tone: 'ok' },
+  { name: 'executed exit 75', md: { disposition: 'answered', exit_code: '75' }, line: 'not yet · exit 75', tone: 'warn' },
+  { name: 'missing exit', md: { disposition: 'answered' }, line: 'indeterminate — the verb was invoked and no exit was recorded', tone: 'warn' },
+  { name: 'malformed exit', md: { disposition: 'answered', exit_code: 'abc' }, line: 'indeterminate — the recorded exit is not an exit status (exit recorded as abc)', tone: 'warn' },
+  { name: 'zero effect shown', md: { disposition: 'answered', exit_code: '0', effect: 'fixture read-back present' }, line: 'answered · exit 0', tone: 'ok' },
+  { name: 'zero effect unproven', md: { disposition: 'answered', exit_code: '0', effect_unproven: 'fixture no line matched' }, line: 'answered · exit 0 · effect unproven — fixture no line matched', tone: 'warn' },
+  { name: 'zero effect unread', md: { disposition: 'answered', exit_code: '0', effect_unread: 'fixture no read-back declared' }, line: 'answered · exit 0 · effect unread — fixture no read-back declared', tone: 'ok' },
+] as const;
+
 function packet(fields: ReadonlyArray<unknown> = []): Record<string, unknown> {
   return {
     id: PACKET,
@@ -117,6 +133,154 @@ async function install(page: Page, opts: Install = {}): Promise<void> {
 }
 
 const header = (page: Page) => page.locator('.pd-section').first();
+
+test.describe('ops execution finish line (50a1578f)', () => {
+  test('the future refusal terminal states non-execution without inventing a cause', async ({ page }) => {
+    await installSmokeMocks(page);
+    const id = 'a0f1a2b4-0000-4000-8000-000000000001';
+    // The real credential-door/engine test pins this materialized title
+    // to the authored row. Here it must survive the actual App job reader
+    // and rail; old pinned packet titles are deliberately not rewritten.
+    await page.route(/\/api\/jobs\/a0f1a2b4$/, r => json(r, {
+      id, kind: 'ops-request', title: 'Fixture refused for an expired approval', status: 'closed',
+      subject: { subject_kind: 'custom', id: 'fixture' }, owner_id: 'emp-001',
+      priority: 'standard', opened_on: '2026-09-27', due_on: null, closed_on: '2026-09-27',
+      metadata: { outcome: 'refused' }, tags: [], steps: [{
+        id: 'a0f1a2b4-0000-4000-8000-000000000002', job_id: id,
+        spec_slug: 'refused', kind: 'outcome', title: 'Refused — the request was not executed', status: 'completed',
+        sort_order: 1, assignee_id: null, blocked_by: [], fields: [],
+        sign_offs_required: [], sign_offs: [], completed_on: '2026-09-27', notes: null,
+        metadata: { outcome_kind: 'aborted' },
+      }],
+    }));
+    await page.goto('/jobs/a0f1a2b4');
+    await expect(page.getByText('Refused — the request was not executed', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('Refused — outside the allowlist', { exact: true })).toHaveCount(0);
+  });
+
+  test('a downstream step draws the failed verb and links its unchanged source record', async ({ page }) => {
+    await installSmokeMocks(page);
+    const id = 'a0f1a2b3-0000-4000-8000-000000000001';
+    const source = '02035ff0-77c0-4e38-ae26-b8a433f137d6';
+    await page.route(/\/api\/jobs\/a0f1a2b3$/, r => json(r, {
+      id, kind: 'backlog-item', title: 'Fixture waiting on a failed verb', status: 'open',
+      subject: { subject_kind: 'custom', id: 'fixture' }, owner_id: 'emp-001',
+      priority: 'standard', opened_on: '2026-09-27', due_on: null, closed_on: null,
+      metadata: {}, tags: [], steps: [{
+        id: 'a0f1a2b3-0000-4000-8000-000000000002', job_id: id,
+        spec_slug: 'build', kind: 'task', title: 'Fixture still waiting', status: 'ready',
+        sort_order: 1, assignee_id: null, blocked_by: [], fields: [],
+        sign_offs_required: [], sign_offs: [], completed_on: null, notes: null,
+        metadata: { failed: 'move: FAILED after 1204s', failed_exit: '1', failed_source: source },
+      }],
+    }));
+    await page.goto('/jobs/a0f1a2b3');
+    await expect(page.locator('h1')).toContainText('Fixture waiting on a failed verb');
+    const failure = page.getByTestId('step-failed-verb');
+    await expect(failure).toContainText('FAILED (exit 1) · move: FAILED after 1204s');
+    await expect(failure.getByRole('link')).toHaveAttribute('href', `/jobs/${source}`);
+  });
+
+  for (const c of executionCases) {
+    test(c.name, async ({ page }) => {
+      const request = {
+        id: '02035ff0-0000-4000-8000-000000000001', kind: 'ops-request',
+        title: 'Fixture publish-workflow ship-a-change', status: 'closed',
+        opened_on: '2026-09-27', metadata: {
+          verb: 'publish-workflow', args: ['ship-a-change'], host: 'forge',
+          opened_at: '2026-09-27T12:00:00Z', outcome: 'answered',
+        },
+        steps: [{ spec_slug: 'execute', status: 'completed',
+          completed_at: '2026-09-27T12:01:00Z',
+          metadata: { ...c.md, runner_host: 'forge', output: 'fixture retained output\n' } }],
+      };
+      const writes: string[] = [];
+      await install(page, {
+        drift: { data: [packet([ADRIFT])], total: 1 },
+        requests: r => json(r, { data: [request], total: 1 }),
+      });
+      await page.route('**/api/**', r => {
+        if (new URL(r.request().url()).pathname.startsWith('/api/jobs') && !['GET', 'HEAD'].includes(r.request().method())) writes.push(r.request().method());
+        return r.fallback();
+      });
+      await mountPage(page, PAGE, { titleMatch: new RegExp(TITLE) });
+      const answer = page.locator('.ap-answer-head').locator(`span.${c.tone}`);
+      await expect(answer).toHaveText(`${c.line} on forge`);
+      await expect(page.locator('.ap-output')).toHaveText('fixture retained output');
+      // An unproven zero is still adrift. A mere exit must not grey
+      // this row as a successful publication.
+      if (c.name === 'zero effect unproven') await expect(page.locator('.ap-kind')).not.toHaveClass(/ap-superseded/);
+      // The same envelope enters the yard over its own list read.
+      // It must keep the status words, qualification and severity.
+      await page.goto('/alarms?at=track');
+      const signal = page.locator('button.sig').filter({ hasText: 'ops-runner' });
+      const yardTone = c.tone === 'ok' ? 'ok' : c.name === 'executed exit 75' ? 'warn' : 'err';
+      const parts = c.line.split(' · ');
+      const [word, ...details] = parts;
+      const expected = `${word} on forge${details.length ? ` · ${details.join(' · ')}` : ''}`;
+      // Reasons follow the host in the yard's compact sentence.
+      const yardLine = c.line.includes(' — ') && !c.line.includes(' · ')
+        ? c.line.replace(' — ', ' on forge — ')
+        : expected;
+      await expect(signal).toContainText(`publish-workflow ${yardLine}`);
+      await expect(signal).toHaveClass(new RegExp(`\\b${yardTone}\\b`));
+      expect(writes).toEqual([]);
+      expect(request.metadata.outcome).toBe('answered');
+    });
+  }
+});
+
+test.describe('job detail execution result (50a1578f)', () => {
+  const id = 'a0f1a2b5-0000-4000-8000-000000000001';
+
+  async function installExecutionPacket(
+    page: Page,
+    metadata: Readonly<Record<string, unknown>>,
+    executeStatus: 'active' | 'completed' = 'completed',
+  ): Promise<void> {
+    await installSmokeMocks(page);
+    const step = {
+      job_id: id, assignee_id: null, blocked_by: [], fields: [],
+      sign_offs_required: [], sign_offs: [], notes: null,
+    };
+    await page.route(/\/api\/jobs\/a0f1a2b5$/, r => json(r, {
+      id, kind: 'ops-request', title: 'Fixture legacy operation', status: executeStatus === 'active' ? 'open' : 'closed',
+      subject: { subject_kind: 'custom', id: 'fixture' }, owner_id: 'emp-001',
+      priority: 'standard', opened_on: '2026-09-27', due_on: null,
+      closed_on: executeStatus === 'active' ? null : '2026-09-27',
+      metadata: { outcome: 'answered' }, tags: [], steps: [
+        {
+          ...step, id: 'a0f1a2b5-0000-4000-8000-000000000002', kind: 'task', spec_slug: 'execute',
+          title: 'Execute operation', status: executeStatus, sort_order: 1,
+          completed_on: executeStatus === 'active' ? null : '2026-09-27', metadata,
+        },
+        {
+          ...step, id: 'a0f1a2b5-0000-4000-8000-000000000003', kind: 'outcome', spec_slug: 'answered',
+          title: 'Answered', status: executeStatus === 'active' ? 'pending' : 'completed', sort_order: 2,
+          completed_on: executeStatus === 'active' ? null : '2026-09-27', metadata: { outcome_kind: 'completed' },
+        },
+      ],
+    }));
+    await mountPage(page, '/jobs/a0f1a2b5', { titleMatch: /Fixture legacy operation/ });
+  }
+
+  for (const c of executionCases) {
+    test(c.name, async ({ page }) => {
+      await installExecutionPacket(page, c.md);
+      const result = page.getByTestId('ops-execution-result');
+      await expect(result).toHaveText(c.line);
+      await expect(page.getByText('Answered', { exact: true }).first()).toBeVisible();
+      if (c.name === 'zero effect shown') {
+        await expect(result.locator('..').getByText('fixture read-back present', { exact: true })).toBeVisible();
+      }
+    });
+  }
+
+  test('an active execute step does not present an execution result', async ({ page }) => {
+    await installExecutionPacket(page, { disposition: 'answered', exit_code: '0' }, 'active');
+    await expect(page.getByRole('heading', { name: 'Execution result' })).toHaveCount(0);
+  });
+});
 
 test.describe('/engineering/registry/drift — the measurement header', () => {
   test('links the measured packet, names its age, the compared fields, and the tenant seeds', async ({ page }) => {

@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 
 use crate::steps::Wire;
 
+pub(crate) mod drift;
+pub(crate) mod seat_limit;
+
 fn show_path(name: &str, before: Option<i32>) -> String {
     let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
     match before {
@@ -158,7 +161,7 @@ mod tests {
 
     type Exchange = (Method, &'static str, Value, StatusCode, Value);
 
-    async fn serve(
+    pub(super) async fn serve(
         exchanges: impl Into<VecDeque<Exchange>>,
     ) -> (Wire, Arc<Mutex<VecDeque<Exchange>>>) {
         let exchanges = Arc::new(Mutex::new(exchanges.into()));
@@ -172,7 +175,11 @@ mod tests {
                     .pop_front()
                     .expect("unexpected request to the rules door");
                 assert_eq!(request.method(), &method);
-                assert_eq!(request.uri().path(), path);
+                if path.contains('?') {
+                    assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
+                } else {
+                    assert_eq!(request.uri().path(), path);
+                }
                 assert!(
                     request.headers()["x-boss-user"]
                         .to_str()
@@ -220,6 +227,30 @@ example = ["first", "second"]
             "why": "Include the new wording", "value": {"example": ["first", "second"]}
         });
         (file, row)
+    }
+
+    #[test]
+    fn rule_drift_cli_accepts_one_baseline_file() {
+        let args = ["boss", "rule", "drift", "seat-limit-wordings.toml"];
+        assert!(crate::Cli::try_parse_from(args).is_ok());
+        assert!(crate::Cli::try_parse_from(&args[..3]).is_err());
+    }
+
+    #[test]
+    fn rule_file_drift_is_an_explicit_write_for_one_named_rule() {
+        let args = ["boss", "rule", "file-drift", "seat-limit-wordings"];
+        assert!(crate::Cli::try_parse_from(args).is_ok());
+        assert!(crate::Cli::try_parse_from(&args[..3]).is_err());
+        assert!(
+            crate::Cli::try_parse_from([
+                "boss",
+                "rule",
+                "drift",
+                "seat-limit-wordings.toml",
+                "--file-drift"
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]

@@ -8,6 +8,8 @@ export LC_ALL=C
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA="$(cd "$HERE/.." && pwd)"
 . "$INFRA/lib/jq.sh"
+# shellcheck source=infra/lib/credential-fingerprint.sh
+. "$INFRA/lib/credential-fingerprint.sh"
 DEST="${BOSS_RUNNER_CREDENTIAL_FILE:-/etc/boss/ops-runner.credential}"
 HOST=boss-gcp
 CRED=ops-runner-credential-boss-gcp
@@ -193,7 +195,6 @@ sync -- "$DIR" || fail install-directory-sync
 CUR="$(cat "$DEST" 2>/dev/null)" || fail installed-unread
 present "$CUR" || fail installed-not-presented
 resolve_bound || fail "installed-$DOOR"
-last8() { printf '%s' "${1: -8}"; }
 rc=0
 DELIVERY_STATE="not recorded"
 runner_delivery_ack "$CRED" "$HOST" "$NEXT_FOR" "$CUR" "$DEST" "$DELIVERY_CONTEXT" "$PKT_STEP"

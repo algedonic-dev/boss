@@ -434,6 +434,8 @@ mod tests {
             release: None,
             owed: None,
             auto_release: None,
+            folded_into: None,
+            carrier_spent: None,
         });
         let cars = vec![(car, steps)];
         let runs = vec![(run, vec![building])];

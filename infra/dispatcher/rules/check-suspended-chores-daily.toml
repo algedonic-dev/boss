@@ -40,6 +40,8 @@ into an alarm. It adds no routing: one firing spawns one ops-request,
 and what happens next is that protocol's row.
 """
 schedule = { cadence = "daily", anchor_date = "2026-11-11" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"suspended-chores\"", title = "\"read which cluster chores stand suspended, and since when\"", "metadata.host" = "\"forge\"", "metadata.verb" = "\"check-suspended-chores\"", "metadata.area" = "\"platform\"" }

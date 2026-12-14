@@ -4,11 +4,9 @@
 //! The IT department map's top board shows what outranks regular order,
 //! what needs the viewer, and what happens next. The first and third are
 //! fields on `GET /api/yard/regions` (`outranks`, `next_up`), computed
-//! once on the server; the second is `GET /api/jobs/assignments?for=me`,
-//! the viewer's queue with the agents registry's aliases and the roles
-//! they hold expanded on the server (Q2). This verb prints the SAME
-//! payloads, so the terminal and the page cannot disagree about what is
-//! urgent, whose it is, or when the next train boards. One thing the
+//! once on the server; in orient, NEEDS YOU uses the strict personal
+//! assignments read, including registry-attested aliases. The broader
+//! role read is printed separately (9b381927). One thing the
 //! terminal adds: a claim an open car carries prints as that car, in MY
 //! WORK's words, off the cars orient already reads (backlog e7f3ed8c).
 //!
@@ -19,6 +17,7 @@
 //! Pure: the lines are functions of the payloads and the server's `now`,
 //! so every shape is pinned without a server.
 
+use boss_core::{job::Priority, priority};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -91,6 +90,15 @@ fn run_state_words(run: &Value) -> (bool, String) {
     let ago = |m: Option<i64>| m.map_or_else(|| "?".to_string(), span);
     match s(run, "state") {
         "building" => (false, format!("run {}", id8(s(run, "run")))),
+        // Handed to its gate, the verdict still open (backlog 8edfe21c):
+        // the gate holds it, the builder is free for other work.
+        "awaiting-verdict" => (
+            false,
+            format!(
+                "run {} handed to its gate, awaiting the verdict: not a held build",
+                id8(s(run, "run"))
+            ),
+        ),
         // Briefed, inside the start bound its protocol declares (backlog
         // 57326714): not stalled yet.
         "starting" => (
@@ -148,15 +156,42 @@ pub(crate) fn stalled(row: &Value) -> bool {
     row_run(row).is_some_and(|run| run_reading(run).0)
 }
 
-/// A row's place in the drain order: emergency, then urgent, then the
-/// rest. NEEDS YOU and MY WORK both rank by it, the order `dispatch
-/// --next` takes work in.
-pub(crate) fn priority_rank(row: &Value) -> u8 {
-    match s(row, "priority") {
-        "emergency" => 0,
-        "urgent" => 1,
-        _ => 2,
-    }
+/// A row's priority as the drain order reads it (`row["priority"]`, a
+/// stored word or a number, through the one reader): Standard when the
+/// row carries none or one that is neither, because ordering decides
+/// who goes first, never who goes.
+pub(crate) fn priority_of(row: &Value) -> Priority {
+    priority::on_wire(&row["priority"]).unwrap_or(Priority::Standard)
+}
+
+/// A priority's place in the drain order: the NUMBER, higher first
+/// (design 67f17da0 D1), so a key that sorts ascending drains it in
+/// order — the station comparator's own key since car b1a0a277.
+pub(crate) fn drain_rank(p: Priority) -> std::cmp::Reverse<u16> {
+    std::cmp::Reverse(p.number())
+}
+
+/// A row's place in the drain order. NEEDS YOU, MY WORK, the shared role
+/// list and the dock walk rank by it, the order `dispatch --next` takes
+/// work in. It was a four-step rank (emergency, urgent, the rest) until
+/// backlog 9ca42fe5's readers-first car: on it a 650 ranked level with a
+/// 200 and scheduled level with standard, while the station drained by
+/// the number (review 7014e0c5, note_rank_readers_left).
+pub(crate) fn priority_rank(row: &Value) -> std::cmp::Reverse<u16> {
+    drain_rank(priority_of(row))
+}
+
+/// Does a row drain ahead of standard work? NEEDS YOU and MY WORK name
+/// such a row's priority before its title, a 650 as urgent is.
+pub(crate) fn drains_ahead_of_standard(row: &Value) -> bool {
+    priority_rank(row) < drain_rank(Priority::Standard)
+}
+
+/// Does `p` jump regular order — its band's `outranks_standard` flag,
+/// the Critical band's today (design 67f17da0 D2)? `false` when the
+/// tree's registry cannot name its band, which its own tests refuse.
+pub(crate) fn outranks_standard(p: Priority) -> bool {
+    priority::band_of(p).is_ok_and(|band| band.outranks_standard)
 }
 
 /// `(inside)` with the row's run reading: inside the brackets when the
@@ -285,9 +320,15 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
     if rows.is_empty() {
         return vec!["  OUTRANKS REGULAR ORDER — nothing outranks regular order".to_string()];
     }
-    let count = |p: &str| rows.iter().filter(|r| s(r, "priority") == p).count();
-    let tally: Vec<String> = ["emergency", "urgent"]
-        .iter()
+    // Each row's priority read through the one reader (car 2b-1 of design
+    // 67f17da0), tallied by the word it stores.
+    let count = |p: Priority| {
+        rows.iter()
+            .filter(|r| priority::on_wire(&r["priority"]) == Some(p))
+            .count()
+    };
+    let tally: Vec<String> = [Priority::Emergency, Priority::Urgent]
+        .into_iter()
         .filter_map(|p| match count(p) {
             0 => None,
             n => Some(format!("{n} {p}")),
@@ -396,7 +437,8 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
         };
         out.push(format!(
             "    {} {} {} {} — {age}, {at}",
-            s(r, "priority"),
+            // Word or number, as served (design 67f17da0 D3).
+            priority::spelt(&r["priority"]).unwrap_or_default(),
             s(r, "kind"),
             id8(s(r, "id")),
             clip(s(r, "title")),
@@ -405,7 +447,7 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
     out
 }
 
-/// NEEDS YOU — the viewer's queue from `assignments?for=me`: the count,
+/// NEEDS YOU — the viewer's personal queue: the count,
 /// whom it was read for, and the first few rows, urgent first then
 /// oldest. MY WORK, further down, lists every row.
 pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -> Vec<String> {
@@ -434,7 +476,12 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
     // a stalled claim leads its rank (backlog e2519eca item 2) — it is
     // work the queue says is in hand and nobody is doing.
     sorted.sort_by_key(|r| (rank(r), !stalled_here(r)));
-    let urgent = rows.iter().filter(|r| rank(r) < 2).count();
+    // What outranks regular order is the band's flag on the number
+    // (backlog 9ca42fe5): a 750 is Critical, a 650 is not.
+    let urgent = rows
+        .iter()
+        .filter(|r| outranks_standard(priority_of(r)))
+        .count();
     let stalled_n = rows
         .iter()
         .filter(|r| !carried.unread && !carried.has_partial(s(r, "job_id")) && stalled_here(r))
@@ -467,9 +514,10 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
         ));
     }
     for r in sorted.iter().take(NEEDS_YOU_ROWS) {
-        let flag = match rank(r) {
-            2 => String::new(),
-            _ => format!("{} ", s(r, "priority")),
+        let flag = if drains_ahead_of_standard(r) {
+            format!("{} ", priority::spelt(&r["priority"]).unwrap_or_default())
+        } else {
+            String::new()
         };
         out.push(format!(
             "    {flag}{} {} {} {} {}",
@@ -517,8 +565,7 @@ pub(crate) fn for_ids(body: &Value) -> Vec<String> {
 }
 
 /// The roles a `for=me` answer was read for — the audience a step's
-/// `authority_role` is spelled in, which `dispatch --next` and MY WORK
-/// filter on (design 6e42c6de car 1).
+/// `authority_role` is spelled in for the role-inclusive queue.
 pub(crate) fn for_roles(body: &Value) -> Vec<String> {
     for_list(body, "/for/roles")
 }
@@ -610,6 +657,140 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
     read_queue(get, own_path(), Some(HELD_OWN)).await
+}
+
+/// The display needs a qualified snapshot even when the queue fits on
+/// one page. Reuse the bounded paging reader without changing the
+/// compatibility rules of dispatch's admission read.
+pub(crate) async fn read_display_queue<F, Fut>(
+    get: F,
+    caller: &str,
+    own: bool,
+) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let (path, held) = if own {
+        (own_path(), Some(HELD_OWN))
+    } else {
+        (for_me_path(), None)
+    };
+    let get = &get;
+    read_queue(
+        |path| async move {
+            let (path, offset) = match path.rsplit_once("&offset=") {
+                Some((_, offset)) => (path.clone(), offset.parse::<u64>()?),
+                None => (format!("{path}&offset=0"), 0),
+            };
+            let body = get(path.clone())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("GET {path} answered nothing"))?;
+            validate_display_page(&body, caller, own, offset)
+                .ok_or_else(|| anyhow::anyhow!("GET {path} returned an invalid assignment page"))?;
+            Ok(Some(body))
+        },
+        path,
+        held,
+    )
+    .await
+}
+
+fn distinct_strings(values: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    values
+        .iter()
+        .all(|v| !v.trim().is_empty() && seen.insert(v))
+}
+
+fn validate_display_page(body: &Value, caller: &str, own: bool, offset: u64) -> Option<()> {
+    let viewer = body.get("for")?;
+    let who: boss_jobs::me::Me = serde_json::from_value(viewer.clone()).ok()?;
+    let held = viewer.get("held").filter(|value| !value.is_null());
+    let own_scope = held.and_then(Value::as_str) == Some(HELD_OWN) && who.roles.is_empty();
+    // The caller is a MEMBER of the attested ids, not their first: the
+    // login door rewrites a mapped alias to the registered agent's id
+    // before resolve_me, so `ids[0]` is the canonical id and the alias
+    // BOSS_ACTOR named follows it (review accec8a8: every personal and
+    // shared section read "unread" as claude@algedonic.dev). Membership
+    // still refuses an answer read for another viewer.
+    if !who.ids.iter().any(|id| id == caller)
+        || !distinct_strings(&who.ids)
+        || !distinct_strings(&who.roles)
+        || (own && !own_scope)
+        || (!own && held.is_some())
+    {
+        return None;
+    }
+
+    let data = body.get("data")?.as_array()?;
+    let total = body.get("total")?.as_u64()?;
+    let end = offset.checked_add(data.len() as u64)?;
+    let more = end < total;
+    let snapshot = body.get("snapshot")?.as_str()?;
+    if body.get("offset")?.as_u64()? != offset
+        || body.get("limit")?.as_u64()? != FOR_ME_LIMIT as u64
+        || body.get("has_more")?.as_bool()? != more
+        || body.get("truncated")?.as_bool()? != (more || offset > 0)
+        || snapshot.len() != 64
+        || !snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+        || data.len() as u64 != total.checked_sub(offset)?.min(FOR_ME_LIMIT as u64)
+    {
+        return None;
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for row in data {
+        let job = row.get("job_id")?.as_str()?;
+        let id = row.pointer("/step/id")?.as_str()?;
+        let status = row.pointer("/step/status")?.as_str()?;
+        let assignee = row
+            .pointer("/step/assignee_id")
+            .filter(|value| !value.is_null());
+        if job.is_empty()
+            || !job.is_ascii()
+            || id.is_empty()
+            || !seen.insert(id)
+            || row.pointer("/step/job_id")?.as_str()? != job
+            || !matches!(status, "ready" | "active")
+            || assignee.is_some_and(|value| value.as_str().is_none_or(str::is_empty))
+        {
+            return None;
+        }
+        if personal_assignment(row, &who.ids) {
+            continue;
+        }
+        // The broad reader preserves role visibility into a peer's
+        // active work. A ready step already nominated to a peer has
+        // never been part of that role queue.
+        if own
+            || (assignee.is_some() && status != "active")
+            || !row["step"]["metadata"][boss_jobs::audience::AUTHORITY_ROLE_KEY]
+                .as_str()
+                .is_some_and(|role| who.roles.iter().any(|held| held == role))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The server also routes a ready proof to the owner of the act it
+/// waits on, preserving the proof step's original assignee.
+pub(crate) fn personal_assignment(row: &Value, ids: &[String]) -> bool {
+    row.pointer("/step/assignee_id")
+        .and_then(Value::as_str)
+        .is_some_and(|holder| ids.iter().any(|id| id == holder))
+        || (row["workflow"] == "ship-a-change"
+            && row["step"]["status"] == "ready"
+            && row["step"]["spec_slug"] == "proven"
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["car"] == row["job_id"]
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["owner"]
+                .as_str()
+                .is_some_and(|owner| ids.iter().any(|id| id == owner))
+            && row[boss_jobs::owned_wait_queue::ROW_KEY]["on"]
+                .as_str()
+                .is_some_and(|act| !act.trim().is_empty()))
 }
 
 /// One `for=me` queue at `path`, whole — complete caller assignments,
@@ -794,6 +975,84 @@ pub(crate) fn next_up_lines(map: &Value, fallback_now: DateTime<Utc>) -> Vec<Str
 
 #[cfg(test)]
 mod tests {
+    /// Car 2b-1 of design 67f17da0 (backlog 9ca42fe5): the drain rank
+    /// reads the row's priority through `boss_core::priority`, so every
+    /// stored word ranks as the number it migrates to (D6), and a row
+    /// with no priority or an unknown one as standard.
+    #[test]
+    fn the_drain_rank_reads_every_stored_word_as_its_number() {
+        let row = |p: serde_json::Value| serde_json::json!({ "priority": p });
+        for (p, want) in [
+            (serde_json::json!("emergency"), 900),
+            (serde_json::json!("urgent"), 800),
+            (serde_json::json!("standard"), 200),
+            (serde_json::json!("scheduled"), 100),
+            (serde_json::json!("high"), 200),
+            (serde_json::Value::Null, 200),
+        ] {
+            let rank = super::priority_rank(&row(p.clone()));
+            assert_eq!(rank, std::cmp::Reverse(want), "{p}");
+        }
+        assert_eq!(
+            super::priority_rank(&serde_json::Value::Null),
+            std::cmp::Reverse(200)
+        );
+    }
+
+    /// The front of a line is the band's: a 750 is Critical (floor 700)
+    /// and outranks standard as urgent does; a 650 is High and does not
+    /// (backlog 9ca42fe5, note_rank_readers_left).
+    #[test]
+    fn what_outranks_standard_is_the_bands_flag_read_off_the_number() {
+        let p = |n: u16| boss_core::job::Priority::try_from(n).expect("in range");
+        assert!(super::outranks_standard(p(750)));
+        assert!(super::outranks_standard(boss_core::job::Priority::Urgent));
+        assert!(super::outranks_standard(
+            boss_core::job::Priority::Emergency
+        ));
+        assert!(!super::outranks_standard(p(650)));
+        assert!(!super::outranks_standard(
+            boss_core::job::Priority::Standard
+        ));
+        assert!(!super::outranks_standard(
+            boss_core::job::Priority::Scheduled
+        ));
+    }
+
+    /// Readers before writers (backlog 9ca42fe5, review 7014e0c5 of car
+    /// b1a0a277, note_rank_readers_left): the drain rank reads the NUMBER,
+    /// higher first, as the station comparator has since b1a0a277. On
+    /// the old four-step rank a 650 ranked level with a 200 and a 750
+    /// level with standard, so MY WORK, orient and the dock walk would
+    /// have disagreed with `dispatch --next` on the first such packet.
+    #[test]
+    fn the_drain_rank_reads_the_number_higher_first() {
+        let rank =
+            |p: serde_json::Value| super::priority_rank(&serde_json::json!({ "priority": p }));
+        assert!(rank(serde_json::json!(650)) < rank(serde_json::json!(200)));
+        assert!(rank(serde_json::json!(750)) < rank(serde_json::json!(650)));
+        assert!(rank(serde_json::json!("urgent")) < rank(serde_json::json!(750)));
+        // Scheduled drains after standard, as the station does (D1).
+        assert!(rank(serde_json::json!("standard")) < rank(serde_json::json!("scheduled")));
+        assert_eq!(
+            rank(serde_json::json!(200)),
+            rank(serde_json::json!("standard"))
+        );
+        // No priority, or one that is neither a word nor a number in
+        // range, ranks standard: ordering decides who goes first.
+        for unread in [
+            serde_json::Value::Null,
+            serde_json::json!("high"),
+            serde_json::json!(1001),
+        ] {
+            assert_eq!(
+                rank(unread.clone()),
+                rank(serde_json::json!("standard")),
+                "{unread}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn assignment_paging_rejects_ignored_offsets_drift_repeats_and_no_progress() {
         for (case, expected) in [
@@ -1080,6 +1339,31 @@ mod tests {
         );
     }
 
+    /// A RUN HANDED TO ITS GATE IS NOT A HELD BUILD (backlog 8edfe21c):
+    /// the server reads `awaiting-verdict` for a run whose `building`
+    /// ended `handed` with its verdict still open, and MY WORK, NEEDS
+    /// YOU and OUTRANKS say the gate holds it, never `run <id>` — the
+    /// words of a run at work, which a seat read as a build it had to
+    /// finish before starting another (codex-factory turns 623-631).
+    #[test]
+    fn a_run_awaiting_its_gate_verdict_says_it_is_not_a_held_build() {
+        assert_eq!(
+            run_reading(&json!({"state": "awaiting-verdict", "run": "6f3f4525-a1b2-c3d4"})),
+            (
+                false,
+                "run 6f3f4525 handed to its gate, awaiting the verdict: not a held build"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            run_reading(
+                &json!({"state": "awaiting-verdict", "run": "6f3f4525-a1b2", "selected_by": "next"})
+            )
+            .1,
+            "run 6f3f4525 handed to its gate, awaiting the verdict: not a held build, selected_by next"
+        );
+    }
+
     /// A READY STEP NOTHING CAN DISPATCH SAYS SO (backlog e2519eca):
     /// ff309ce6 stood at `prove-delivery (ready, agent-claude)`, worded
     /// exactly like a step a dispatch would pick up, while `boss
@@ -1179,6 +1463,80 @@ mod tests {
         assert!(empty[0].starts_with("  NEEDS YOU — nothing"), "{empty:?}");
         let unread = needs_you_lines(&Err("HTTP 503".into()), &Carried::new());
         assert_eq!(unread, vec!["  NEEDS YOU — unread: HTTP 503"]);
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): OUTRANKS and NEEDS
+    /// YOU print a row served with its priority as the NUMBER exactly as
+    /// with the word. A string read printed an empty priority in front
+    /// of the kind, so the board lost the word it ranked the row by.
+    #[test]
+    fn a_served_priority_number_prints_as_its_word_on_the_board() {
+        let numbered = |p: &str| -> Value {
+            let p: Priority = serde_json::from_value(json!(p)).expect("a stored word");
+            json!(p.number())
+        };
+        let outranks = |a: Value, b: Value| {
+            json!({"outranks": [
+                {"id": "4a56c797-aaaa", "kind": "backlog-item", "title": "A", "priority": a,
+                 "age_minutes": 60, "at": null, "stations": null},
+                {"id": "e1e2e3e4-bbbb", "kind": "incident", "title": "B", "priority": b,
+                 "age_minutes": 12, "at": null, "stations": null}]})
+        };
+        let words = outranks_lines(
+            &outranks(json!("urgent"), json!("emergency")),
+            &Carried::new(),
+        );
+        let numbers = outranks_lines(
+            &outranks(numbered("urgent"), numbered("emergency")),
+            &Carried::new(),
+        );
+        assert_eq!(numbers, words);
+        assert!(
+            numbers[1].starts_with("    urgent backlog-item"),
+            "{numbers:?}"
+        );
+
+        let mut row = step_row("urgent", "ship-a-change", "sign-off", "t", "2026-09-26");
+        let words = needs_you_lines(&Ok(for_me(json!([row.clone()]))), &Carried::new());
+        row["priority"] = numbered("urgent");
+        let numbers = needs_you_lines(&Ok(for_me(json!([row]))), &Carried::new());
+        assert_eq!(numbers, words);
+        assert!(
+            numbers[1].starts_with("    urgent ship-a-change"),
+            "{numbers:?}"
+        );
+    }
+
+    /// Readers before writers (backlog 9ca42fe5, note_rank_readers_left):
+    /// NEEDS YOU leads with the higher NUMBER and counts as outranking
+    /// what its band says outranks — a 750 (Critical) is counted, a 650
+    /// (High) is named and leads standard work but is not counted.
+    #[test]
+    fn needs_you_ranks_and_counts_numbers_between_the_legacy_ones() {
+        let row = |p: Value, title: &str, opened: &str| {
+            let mut row = step_row("standard", "backlog-item", "build", title, opened);
+            row["priority"] = p;
+            row
+        };
+        let rows = json!([
+            row(json!(200), "plain", "2026-09-20"),
+            row(json!(650), "high", "2026-09-22"),
+            row(json!(750), "critical", "2026-09-24"),
+        ]);
+        let lines = needs_you_lines(&Ok(for_me(rows)), &Carried::new());
+        assert!(
+            lines[0].ends_with(", 1 outranking regular order"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[1].starts_with("    750 backlog-item build"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[2].starts_with("    650 backlog-item build"),
+            "{lines:#?}"
+        );
+        assert!(lines[3].starts_with("    backlog-item build"), "{lines:#?}");
     }
 
     /// NEEDS YOU SAYS WHETHER ANYONE IS ON A CLAIM (backlog e2519eca item
@@ -1312,7 +1670,7 @@ mod tests {
         let parent = "11111111-parent";
         let component = json!({"id":"22222222-car","status":"open","metadata":{"partial_item":parent,"branch":"fix/component"},"steps":[]});
         for carried in [
-            crate::orient::carried_items(&[component], &Default::default()),
+            crate::orient::carried_items(&[component], &Default::default(), &[]),
             Carried {
                 unread: true,
                 ..Default::default()

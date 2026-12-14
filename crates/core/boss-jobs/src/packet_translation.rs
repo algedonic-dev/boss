@@ -498,6 +498,7 @@ mod tests {
                 expected: basis.metadata.clone(),
                 patch: serde_json::Map::from_iter([("successor".into(), json!("next"))]),
                 immutable_keys: vec![],
+                expected_step: None,
                 guarded_keys: vec![],
             };
             assert!(command.validate().is_ok());

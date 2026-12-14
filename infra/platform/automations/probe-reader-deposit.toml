@@ -1,0 +1,6 @@
+[[automation]]
+id = "automation:probe-reader-deposit"
+role = "audit-readonly"
+description = "Attributes the forge probe-reader deposit's machine-gate accepts checks."
+# Vault, the station that owns credential deposits.
+station = "fa8b479f-1573-4153-9359-0ee123c3295c"

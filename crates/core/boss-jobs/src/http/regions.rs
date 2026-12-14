@@ -1233,14 +1233,14 @@ const SLOW_MAP_READ: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Each phase of one map pass and its elapsed milliseconds — the
 /// per-read profile the slow-read line carries.
-struct Lap {
+pub(super) struct Lap {
     started: std::time::Instant,
     last: std::time::Instant,
     phases: Vec<(&'static str, u128)>,
 }
 
 impl Lap {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let now = std::time::Instant::now();
         Self {
             started: now,
@@ -1249,14 +1249,29 @@ impl Lap {
         }
     }
 
-    fn mark(&mut self, phase: &'static str) {
+    pub(super) fn mark(&mut self, phase: &'static str) {
         let now = std::time::Instant::now();
         self.phases
             .push((phase, now.duration_since(self.last).as_millis()));
         self.last = now;
     }
 
-    fn report_if_slow(&self) {
+    /// The profile as a payload carries it: every phase's milliseconds
+    /// by name, and the `total` so far.
+    pub(super) fn phases_ms(&self) -> serde_json::Value {
+        let mut out: serde_json::Map<String, serde_json::Value> = self
+            .phases
+            .iter()
+            .map(|(phase, ms)| ((*phase).to_string(), serde_json::json!(*ms as u64)))
+            .collect();
+        out.insert(
+            "total".into(),
+            serde_json::json!(self.started.elapsed().as_millis() as u64),
+        );
+        serde_json::Value::Object(out)
+    }
+
+    pub(super) fn report_if_slow(&self) {
         let total = self.started.elapsed();
         if total >= SLOW_MAP_READ {
             tracing::warn!(
@@ -1269,10 +1284,16 @@ impl Lap {
 }
 
 /// The open REAL packets whose priority outranks regular order
-/// ([`crate::outranks::outranking_priorities`]), each with its steps.
+/// ([`crate::outranks::outranking_ranges`]: every band whose
+/// `outranks_standard` flag is set, by its range over the number), each
+/// with its steps.
 ///
-/// Narrowed in the query — `JobFilter::priority`, which the Postgres
-/// adapter ignored until this read became its first caller — and read
+/// Narrowed in the query — `JobFilter::priority_range` since backlog
+/// 9ca42fe5; it asked for `emergency` and `urgent` by exact priority
+/// before, and so never fetched a 750, which is Critical (review
+/// 7014e0c5 of car b1a0a277). The exact-priority filter was the one the
+/// Postgres adapter ignored until this read became its first caller —
+/// and read
 /// to the last page ([`list_every`]): measured 2026-09-27, 17 of 460 open
 /// packets were urgent, and a board drawn off one page of the open set
 /// would be a floor that does not say it is one. Real partition only: a
@@ -1294,10 +1315,12 @@ async fn read_outranking<R: JobsRepository + 'static, B: EventBus + 'static>(
         .map(|(j, s)| (j.id.to_string(), s))
         .collect();
     let mut out = Vec::new();
-    for priority in crate::outranks::outranking_priorities() {
+    // A registry that does not validate leaves the board unread (`None`),
+    // never an empty board that says nothing outranks.
+    for range in crate::outranks::outranking_ranges()? {
         let filter = JobFilter {
             status: Some(JobStatus::Open),
-            priority: Some(priority),
+            priority_range: Some(range),
             partition: Some(boss_core::partition::Partition::Real),
             scope: scope.clone(),
             ..Default::default()
@@ -1667,6 +1690,9 @@ fn empty_read() -> super::yard::YardRead {
         health: yard::conductor_health(None, None, None, None, None),
         gate_runs_truncated: false,
         open_trains: Vec::new(),
+        rules: Vec::new(),
+        cadence_reading: yard::Reading::Read,
+        lap: Lap::start(),
     }
 }
 

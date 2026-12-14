@@ -386,8 +386,8 @@ fn mode(p: &Path) -> u32 {
 /// THE DEPOSIT: with a `current` every gated port names `reader.current`,
 /// the file holds exactly that value, owner-only, with nothing left
 /// beside it; the effect line says how many gates were asked; each gated
-/// port was asked once with the value ALONE (one token header, no
-/// asserted identity); the edge was never sent it; and the API server
+/// port was asked once with one token header and the depositor's audit
+/// identity; the edge was never sent it; and the API server
 /// was never asked for another slot.
 #[test]
 fn current_is_deposited_when_every_gate_names_it_reader_current() {
@@ -418,17 +418,25 @@ fn current_is_deposited_when_every_gate_names_it_reader_current() {
         assert_eq!(requests.len(), 1, "each gate is asked once: {requests:?}");
         let (line, names, tokens) = &requests[0];
         assert!(line.starts_with("GET /api/machine-gate/accepts "), "{line}");
-        assert_eq!(tokens.len(), 1, "one token value, alone");
+        assert_eq!(tokens.len(), 1, "one token value");
         assert!(
             tokens[0] == LIVE,
             "the value asked about is the Secret's current"
         );
-        assert!(
-            !names
+        let boss_headers: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("x-boss-") || *name == "authorization")
+            .collect();
+        assert_eq!(
+            boss_headers
                 .iter()
-                .any(|n| n == "x-boss-user" || n == "authorization"),
-            "the value is presented alone, with no asserted identity: {names:?}"
+                .filter(|name| **name == "x-boss-user")
+                .count(),
+            1,
+            "one asserted identity: {names:?}"
         );
+        assert_eq!(boss_headers.len(), 2, "token and identity only: {names:?}");
     }
     assert!(
         c.gateway.requests().is_empty(),
@@ -444,6 +452,12 @@ fn current_is_deposited_when_every_gate_names_it_reader_current() {
         c.argv_of("curl.argv").contains("-H @"),
         "the header reaches curl as a file: {}",
         c.argv_of("curl.argv")
+    );
+    assert_eq!(
+        c.argv_of("curl.argv")
+            .matches(r#"-H x-boss-user: {"id":"automation:probe-reader-deposit"} "#)
+            .count(),
+        c.gates.len()
     );
 
     // A second pass changes nothing and says so; a looser mode an earlier

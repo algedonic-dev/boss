@@ -54,6 +54,10 @@ name = "all_sources_pushdown_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_priority_filter_reaches_past_the_scan_ceiling_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "steps_source_pg"
 required-features = ["postgres"]
 

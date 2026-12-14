@@ -18,7 +18,24 @@
   verb: "roll-back-forgejo-data-move",
   effect: ("Forgejo goes back onto " + $pre + ", renamed to " + $src
            + ". Anything Forgejo wrote since the move (pushes, registry uploads, issues) stays in "
-           + $tgt + " and is NOT copied back; that directory is left in place, untouched."),
+           + $tgt + " and is NOT copied back; that directory is left in place, untouched."
+           + (if $pre_main == "" then "" else " Forge main goes back to " + $pre_main + ", the pre-move copy's; every commit pushed since is not in it." end)
+           + (if $running_image == "lost"
+              then " The registry goes back to the images as of the move, so every image pushed since is gone from it, including the image the cluster runs, which cluster-watchdog rolls back to by name: while this rollback stands, a pod reschedule or a watchdog rollback cannot pull it."
+              elif $running_image == "unjudged"
+              then " Whether the image the cluster runs survives cannot be said (" + $running_image_why + "); every image pushed since the move is gone from the registry."
+              else " The registry goes back to the images as of the move; the image the cluster runs is among them." end)),
+  # What the approver loses, named (backlog a4710bb8). The current stamp
+  # itself is never in these bytes — every train would void the
+  # signature — only the verdict, which a flip from kept to lost changes.
+  loses: {
+    since: "the move went live",
+    main_reverts_to: (if $pre_main == "" then null else $pre_main end),
+    main_unread_why: (if $pre_main == "" then $pre_main_why else null end),
+    registry_as_of_stamp: (if $prove_stamp == "" then null else $prove_stamp end),
+    running_image: $running_image,
+    running_image_why: $running_image_why
+  },
   source: {
     path: $src,
     state: $src_state,
@@ -66,7 +83,9 @@
   ],
   proof: {
     healthz: $healthz,
-    repository: ("refs/heads/main of " + $repo + " must be readable inside the container after the start"),
+    repository: ("refs/heads/main of " + $repo + " must be readable inside the container after the start"
+                 + (if $pre_main == "" then ", and is NOT compared, reported: " + $pre_main_why
+                    else " and read " + $pre_main + ", the pre-move copy's own" end)),
     served_copy: ("the device and inode of " + $repo + " inside the container must be those of the same path under " + $src),
     # The stamp THE MOVE recorded, never the current one: after a later
     # converge the current image exists only in the moved copy, and its

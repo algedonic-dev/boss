@@ -31,6 +31,8 @@ mod admission_source_discovery_sh;
 mod an_executable_is_written_by_write_exec;
 #[path = "../break_glass_deposit_sh.rs"]
 mod break_glass_deposit_sh;
+#[path = "../every_door_that_hands_a_step_back_says_so_where_the_reader_looks.rs"]
+mod every_door_that_hands_a_step_back_says_so_where_the_reader_looks;
 #[path = "../every_health_body_carries_the_build_commit.rs"]
 mod every_health_body_carries_the_build_commit;
 #[path = "../every_job_bounds_its_finished_history.rs"]
@@ -81,6 +83,8 @@ mod the_privileged_namespace_holds_one_workload;
 mod the_public_mirror_url_lives_once;
 #[path = "../the_repair_door_moves_no_key_a_reader_spells.rs"]
 mod the_repair_door_moves_no_key_a_reader_spells;
+#[path = "../the_security_policy_clauses_are_unique_and_cited.rs"]
+mod the_security_policy_clauses_are_unique_and_cited;
 #[path = "../the_shared_dsl_prose_tracks_its_evaluator.rs"]
 mod the_shared_dsl_prose_tracks_its_evaluator;
 #[path = "../the_sim_bypass_has_one_door.rs"]

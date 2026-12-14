@@ -65,7 +65,7 @@
 #      packet always says whether this host could push right now.
 #   5. When the host holds the Secret's value and the registry accepts
 #      it, an open rotation packet of this credential whose `delivered`
-#      step is ready is completed with the last eight — the record the
+#      step is ready is completed with the fingerprint — the record the
 #      broker's revoke waits for (infra/lib/credential-delivery.sh, the
 #      one definition the checkout token's deposit shares).
 #
@@ -80,10 +80,12 @@
 # header file the login is proved with (infra/lib/secret-header.sh's
 # private directory, removed on exit): never an argv, a message, a
 # summary field or a request line.
-# Every line names a path, a length or a LAST EIGHT — the identifier the
-# forge shows beside each token, which is how the scoper of a later
-# rotation names this credential's old instance without holding it
-# (design 1c90d183, D3; `registry_token_last_eight` on the packet).
+# Every line names a path, a length or a sha256 FINGERPRINT
+# (`registry_token_fingerprint` on the packet). It named the LAST EIGHT
+# until backlog 0d9a9b86 car 2 (design c55a1862 D4): the forge shows
+# those only to its admin, and this packet, written every ten minutes,
+# published them to every reader of the log. The scoper of a later
+# rotation names the old instance by its forge NAME (`old_token`).
 #
 # What a value still passes through, stated and not closed: kubectl's
 # stdout carries the base64 value through docker's json-file log for the
@@ -192,16 +194,19 @@ rc=0
 SECRET_VALUE="" READ_VALUE="" READ_STATE="" CUR=""
 SECRET_STATE="" ACTION="untouched" EFFECT="not asked" DELIVERY_STATE="nothing to record"
 
-last8() { if [ "${#1}" -le 8 ]; then printf '%s' "$1"; else printf '%s' "${1: -8}"; fi; }
+# The summary and every message name a value by its sha256 fingerprint
+# (backlog 0d9a9b86 car 2, design c55a1862).
+# shellcheck source=infra/lib/credential-fingerprint.sh
+. "$INFRA/lib/credential-fingerprint.sh"
 kerr() { head -n 1 "$KERR" | cut -c1-200; }
 
 # finish — the one way out after the declaration: what this pass found,
 # did and proved, on the converge packet and in the journal.
 finish() {
     local held=none
-    [ -z "$CUR" ] || held="$(last8 "$CUR")"
+    [ -z "$CUR" ] || held="$(fingerprint "$CUR")"
     SECRET_VALUE="" READ_VALUE="" CUR="" AUTH_B64="" TOKEN=""
-    run_summary_field registry_token_last_eight "$held"
+    run_summary_field registry_token_fingerprint "$held"
     run_summary_field registry_token_secret "$SECRET_STATE"
     run_summary_field registry_token_action "$ACTION"
     run_summary_field registry_token_effect "$EFFECT"
@@ -210,7 +215,7 @@ finish() {
     say "file $FILE: $ACTION"
     say "effect: $EFFECT"
     say "delivery: $DELIVERY_STATE"
-    say "the registry login this host holds ends in $held"
+    say "the registry login this host holds: $held"
     if [ "$rc" -ne 0 ]; then
         echo "$ME: FAULT (exit $rc) — the lines above name it; what it found is as it found it unless a line above says it was written" >&2
     fi
@@ -351,7 +356,7 @@ read_secret() {
             READ_STATE="unreadable: key $KEY of $NS/$NAME is not one token word (${#READ_VALUE} bytes)"
             READ_VALUE=""
         else
-            READ_STATE="held:$(last8 "$READ_VALUE")"
+            READ_STATE="held:$(fingerprint "$READ_VALUE")"
         fi
     elif grep -q 'NotFound' "$KERR"; then
         READ_STATE="absent: Secret $NS/$NAME does not exist (the cluster converge creates it from the rule)"
@@ -412,7 +417,7 @@ if [ -z "$SECRET_VALUE" ]; then
     esac
 elif [ "$SECRET_VALUE" = "$CUR" ]; then
     if [ -d "$DEST" ] && held_mode "$DEST" 700 2>"$KERR" && held_mode "$FILE" 600 2>"$KERR"; then
-        ACTION="unchanged: the host holds the Secret's value (…$(last8 "$CUR"))"
+        ACTION="unchanged: the host holds the Secret's value ($(fingerprint "$CUR"))"
     else
         rc=1
         ACTION="unchanged, but $DEST and $FILE could not be held at root:root 0700 and 0600 ($(kerr))"
@@ -421,7 +426,7 @@ elif login_accepted "$SECRET_VALUE"; then
     if put "$SECRET_VALUE"; then
         CUR="$SECRET_VALUE"
         PROVED="$CUR"
-        ACTION="installed from the Secret (…$(last8 "$CUR")), proved by a login before it was written"
+        ACTION="installed from the Secret ($(fingerprint "$CUR")), proved by a login before it was written"
     else
         rc=1
         ACTION="NOT WRITTEN: $WHY; the file here is as it was"
@@ -430,9 +435,9 @@ else
     case "$LOGIN_VERDICT" in
         refused)
             rc=1
-            ACTION="NOT WRITTEN: the registry refused the Secret's value (…$(last8 "$SECRET_VALUE")) — $LOGIN_WHY; the file here is as it was"
+            ACTION="NOT WRITTEN: the registry refused the Secret's value ($(fingerprint "$SECRET_VALUE")) — $LOGIN_WHY; the file here is as it was"
             ;;
-        *) ACTION="not written yet: the Secret's value (…$(last8 "$SECRET_VALUE")) could not be proved — $LOGIN_WHY; the next pass asks again" ;;
+        *) ACTION="not written yet: the Secret's value ($(fingerprint "$SECRET_VALUE")) could not be proved — $LOGIN_WHY; the next pass asks again" ;;
     esac
 fi
 
@@ -441,10 +446,10 @@ if [ -z "$CUR" ]; then
     EFFECT="nothing to present: this host holds no registry login"
 elif [ "$PROVED" = "$CUR" ] || login_accepted "$CUR"; then
     PROVED="$CUR"
-    EFFECT="accepted: $REG_URL/v2/token answers the login this host holds (as $FORGE_USER, …$(last8 "$CUR")) with a token"
+    EFFECT="accepted: $REG_URL/v2/token answers the login this host holds (as $FORGE_USER, $(fingerprint "$CUR")) with a token"
 elif [ "$LOGIN_VERDICT" = refused ]; then
     rc=1
-    EFFECT="NOT ACCEPTED: the registry refuses the login this host holds (…$(last8 "$CUR")) — $LOGIN_WHY"
+    EFFECT="NOT ACCEPTED: the registry refuses the login this host holds ($(fingerprint "$CUR")) — $LOGIN_WHY"
 else
     EFFECT="UNVERIFIED: $LOGIN_WHY; the next pass asks again"
 fi

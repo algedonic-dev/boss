@@ -93,14 +93,102 @@ pub enum JobStatus {
     Cancelled,
 }
 
-/// Job priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Priority {
-    Emergency,
-    Urgent,
-    Standard,
-    Scheduled,
+/// Job priority: a NUMBER 0..=1000, higher drains first (backlog
+/// 9ca42fe5, design 67f17da0 D1; David, 2026-10-31). Car 2b-2b-2a
+/// deleted the closed four-value enum this type was; the number is now
+/// in the type, and the bands over it are `crate::priority`'s registry.
+///
+/// ANY NUMBER IS ONE (car 2b-2b-2b, 2026-12-08). `TryFrom<u16>` and the
+/// wire's reader construct every value in 0..=1000, not only the four
+/// consts. A legacy const still serialises and prints as its word, so
+/// what a packet stores and serves is unchanged; any other value
+/// serialises and prints as its number, and `Debug` as `Priority(n)`,
+/// none of them able to panic (backlog 15137b61: `legacy_word` ended in
+/// `unreachable!`, and car 2b-2b-2a's Serialize and Debug both reached
+/// it). The wire READS a number as well as a word (readers first). Since
+/// car 2b-2b-2c (2026-12-09) the jobs table stores the number in
+/// `priority_number`, which the jobs adapter reads, beside the
+/// `priority` word an older image reads; until the queues order by the
+/// number, every write door refuses a number with no word by name
+/// (`boss_jobs::priority::stored_word`).
+///
+/// The consts keep their variant names so the code naming them compiles
+/// unchanged; they are temporary (design 67f17da0 D4, an engineering
+/// call recorded on the item 2026-12-07) and go in car 2b-2c.
+/// `priority::tests::each_legacy_const_is_the_number_its_word_migrates_to`
+/// holds each to the registry's migrated number (D6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Priority(u16);
+
+#[allow(non_upper_case_globals)]
+impl Priority {
+    pub const Emergency: Priority = Priority(900);
+    pub const Urgent: Priority = Priority(800);
+    pub const Standard: Priority = Priority(200);
+    pub const Scheduled: Priority = Priority(100);
+
+    /// The number itself (D1).
+    pub const fn number(self) -> u16 {
+        self.0
+    }
+}
+
+/// Every number 0..=[`crate::priority::MAX`] is a priority; above it is
+/// refused, naming the number.
+impl TryFrom<u16> for Priority {
+    type Error = crate::priority::PriorityError;
+
+    fn try_from(n: u16) -> Result<Self, Self::Error> {
+        if n > crate::priority::MAX {
+            return Err(crate::priority::PriorityError::OutOfRange(n.to_string()));
+        }
+        Ok(Priority(n))
+    }
+}
+
+// The words are matched only in `crate::priority`, the one reader
+// (`infra/lint/priority-is-read-through-its-reader.sh`); these impls
+// hand the value to it.
+
+/// A legacy const as its stored word, any other value as its number.
+impl Serialize for Priority {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match crate::priority::legacy_word(*self) {
+            Some(w) => w.serialize(s),
+            None => s.serialize_u16(self.0),
+        }
+    }
+}
+
+/// A stored word (with the closed enum's own refusal for any other
+/// text) or a number 0..=MAX.
+impl<'de> Deserialize<'de> for Priority {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(crate::priority::WireVisitor)
+    }
+}
+
+/// Debug names the variant for a legacy const, as the enum's derive did
+/// (the live jobs page's change signature prints `{:?}` of a priority),
+/// and `Priority(n)` for any other value.
+impl std::fmt::Debug for Priority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match crate::priority::legacy_word(*self) {
+            Some(w) => w.fmt(f),
+            None => write!(f, "Priority({})", self.0),
+        }
+    }
+}
+
+/// Prose spells a legacy const as its stored word and any other value
+/// as its number — what the wire serialises, without the quotes.
+impl std::fmt::Display for Priority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match crate::priority::word(*self) {
+            Some(w) => f.write_str(w),
+            None => write!(f, "{}", self.0),
+        }
+    }
 }
 
 /// Status of a single Step line item.

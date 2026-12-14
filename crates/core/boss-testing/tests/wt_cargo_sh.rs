@@ -29,6 +29,11 @@
 //!     (backlog 1150c518), so a seed built after this tree's checkout,
 //!     from other sources, is rebuilt rather than trusted — pinned with
 //!     real cargo on a two-crate workspace, not the stub.
+//!
+//! tree-wide pin — it reads infra/dev/dev-build.py (the controller's
+//! WORKER_FULL_BYTES, which the suite's disk floor must equal) and the
+//! builder rules under infra/platform/documents/, files no changed-file
+//! map attributes to boss-testing (backlog e9e9c2b6).
 
 use boss_testing::{repo_root, scratch_dir, write_exec};
 use std::path::{Path, PathBuf};
@@ -1516,6 +1521,168 @@ fn a_failing_target_is_named_its_log_is_shown_and_only_it_runs_again() {
         "only the target that had not passed runs again: {out}"
     );
     assert!(out.contains("suite result: ok. 5 of 5"), "{out}");
+}
+
+// ---------------------------------------------------------------------
+// The suite is DISK-bounded too (backlog e9e9c2b6, design 831a2f20 D2).
+// ---------------------------------------------------------------------
+// Time-chunking was not disk-chunking. The verb read its target list off
+// a `--no-run` build that linked EVERY test binary before the first
+// chunk ran, and nothing removed one afterwards, so the whole of
+// boss-jobs (424 binaries plus the lib, `--all-features`) filled a 40 GiB
+// dev-build worker twice — "DISK FULL IN THE WORKER: 0.0 GiB free of
+// 39.1" (run 784ddafc, backlog 250d01da) — and boss-jobs plus boss-cli
+// did the same in run a480ed50 (ld Bus error, ENOSPC, no test ran). The
+// list now comes from `cargo metadata`, which links nothing; each chunk
+// links only its own targets and deletes their test executables once
+// they have run, keeping the dependency rlibs warm; and a volume below
+// the floor stops the call NOT GREEN YET rather than reading as red.
+
+impl Suite {
+    /// This worktree's own cargo target dir (wt-target-dir.sh).
+    fn deps(&self) -> PathBuf {
+        let name = self.wt.file_name().expect("worktree name");
+        self.targets()
+            .join(format!("target-{}", name.to_string_lossy()))
+            .join("debug")
+            .join("deps")
+    }
+
+    /// Every file in deps/ whose name starts `<stem>-`: a target's test
+    /// executable, its dep-info, its rlib.
+    fn deps_named(&self, stem: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.deps()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{stem}-")))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+/// A target's test executable is `deps/<name>-<hash>`, with no extension.
+fn executables(names: &[String]) -> Vec<&String> {
+    names.iter().filter(|n| !n.contains('.')).collect()
+}
+
+/// A green suite leaves no test executable behind — the library's unit
+/// test binary included — and keeps the library's rlib, which every
+/// next chunk links against rather than rebuilding.
+#[test]
+fn a_green_suite_leaves_no_test_executable_behind_and_keeps_the_rlib() {
+    let s = Suite::new("frees");
+    // Incremental is cargo's dev default, which a worker's wt-cargo
+    // keeps; the gate exports CARGO_INCREMENTAL=0, so say it here.
+    let (rc, out) = s.run(&[("CARGO_INCREMENTAL", "1")]);
+    assert_eq!(rc, 0, "{out}");
+    for stem in ["fx", "alpha", "beta", "gamma"] {
+        let names = s.deps_named(stem);
+        assert!(
+            executables(&names).is_empty(),
+            "{stem}'s test executable is deleted once its chunk ran: {names:?}\n{out}"
+        );
+    }
+    let fx = s.deps_named("libfx");
+    assert!(
+        fx.iter().any(|n| n.ends_with(".rlib")),
+        "the library's rlib stays warm for the next chunk: {fx:?}\n{out}"
+    );
+    // MEASURED in this car's own worker (run 91c9565e, 2026-12-07): with
+    // the executables deleted, boss-jobs still grew 4.3 GiB over 60 test
+    // targets, and debug/incremental held 8.1 GiB — each integration
+    // test crate's incremental cache, 12-150 MB apiece, which no later
+    // chunk reads. A chunk's integration-test crates leave none behind.
+    let incremental = s.deps().with_file_name("incremental");
+    let caches: Vec<String> = std::fs::read_dir(&incremental)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        caches.iter().any(|n| n.starts_with("fx-")),
+        "control: the build was incremental, and the library's cache stays: {caches:?}\n{out}"
+    );
+    let left: Vec<&String> = caches
+        .iter()
+        .filter(|n| {
+            ["alpha-", "beta-", "gamma-"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "an integration test's incremental cache is deleted with its chunk: {left:?}\n{out}"
+    );
+}
+
+/// A call links only the chunks it runs: with one chunk per call, the
+/// first call (the library and alpha) never builds beta or gamma, so
+/// the target holds no more than the shared rlibs and ONE chunk.
+#[test]
+fn a_call_links_only_the_chunks_it_runs() {
+    let s = Suite::new("onlyruns");
+    let (rc, out) = s.run(&[("WT_SUITE_BUDGET_SECS", "1")]);
+    assert_eq!(rc, 75, "{out}");
+    assert!(chunk_lines(&out)[0].ends_with("lib test:alpha"), "{out}");
+    for stem in ["beta", "gamma"] {
+        let names = s.deps_named(stem);
+        assert!(
+            names.is_empty(),
+            "{stem} is not in this call's chunk, so nothing of it is built: {names:?}\n{out}"
+        );
+    }
+}
+
+/// Free space is read before every chunk. Below the floor the call stops
+/// before building anything more, exits 75 (NOT GREEN YET, never a red
+/// verdict on the branch) and names the free space it read; the next
+/// call with room runs the suite to green.
+#[test]
+fn a_volume_below_the_floor_stops_the_suite_not_green_naming_its_free_space() {
+    let s = Suite::new("floor");
+    let (rc, out) = s.run(&[("WT_SUITE_MIN_FREE_BYTES", "9223372036854775807")]);
+    assert_eq!(rc, 75, "a full volume is not a pass and not a fail: {out}");
+    assert!(chunk_lines(&out).is_empty(), "no chunk runs: {out}");
+    assert!(out.contains("NOT GREEN YET"), "{out}");
+    assert!(
+        out.contains("GiB free") && out.contains("below the"),
+        "it names the free space it read and the floor: {out}"
+    );
+    assert!(
+        s.deps_named("alpha").is_empty(),
+        "nothing was built past the floor: {out}"
+    );
+    let (rc, out) = s.run(&[]);
+    assert_eq!(rc, 0, "with room the suite runs: {out}");
+    assert!(out.contains("suite result: ok. 5 of 5"), "{out}");
+}
+
+/// The floor is the controller's own (CLAUDE.md 9a): below
+/// WORKER_FULL_BYTES dev-build names a failure DISK FULL IN THE WORKER,
+/// and the suite stops at the same number rather than walking into it.
+#[test]
+fn the_suites_floor_is_the_controllers_disk_full_bound() {
+    let suite = std::fs::read_to_string(repo_root().join("infra/dev/wt-cargo-suite.sh"))
+        .expect("wt-cargo-suite.sh");
+    let controller =
+        std::fs::read_to_string(repo_root().join("infra/dev/dev-build.py")).expect("dev-build.py");
+    let bound = controller
+        .lines()
+        .find_map(|l| l.strip_prefix("WORKER_FULL_BYTES = "))
+        .expect("dev-build.py declares WORKER_FULL_BYTES")
+        .trim();
+    assert!(
+        suite.contains(&format!("WT_SUITE_MIN_FREE_BYTES:-$(({bound}))")),
+        "the suite's default floor is WORKER_FULL_BYTES ({bound})"
+    );
 }
 
 /// Rule 4 of the builder rules is where a builder learns to run a whole

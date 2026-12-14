@@ -11,6 +11,86 @@ use crate::{
 };
 pub const IDENTITY_BOUND: &str = "jobs.step.resource_identity_bound";
 pub const LEASE_EXPIRED: &str = "jobs.step.resource_lease_expired";
+/// The sweep moved an agent-run's lease to its newest progress + 2 x the
+/// claim's duration instead of expiring it (design 4b7a304d D1, item
+/// 740b25b2). The claim body is the holder's token and stays frozen; the
+/// renewal moves only the live deadline (`step_resource_claims.lease_until`),
+/// and this fact, on the server's clock, is how a replay moves it again.
+pub const LEASE_RENEWED: &str = "jobs.step.resource_lease_renewed";
+
+/// Every top-level key a renewal fact carries, in the order
+/// `renewal_payload` writes them. The claims projection keeps only the keys
+/// it names (`claims_console::source::PAYLOAD_KEYS`), and its pin reads this
+/// list: the first renewal once folded `progress_at` and `lease_until` as
+/// nulls and stopped GET /api/claims (review 7d105f3f F1).
+pub const RENEWAL_KEYS: [&str; 6] = [
+    "job_id",
+    "step_id",
+    "claim",
+    "progress_at",
+    "lease_until",
+    "observed_at",
+];
+
+/// The renewal fact's payload, built from `RENEWAL_KEYS` so no writer can
+/// carry a key the projection's pin has not read. Both ledgers write it.
+pub fn renewal_payload(
+    claim: &Claim,
+    progress_at: DateTime<Utc>,
+    lease_until: DateTime<Utc>,
+    observed: DateTime<Utc>,
+) -> serde_json::Value {
+    let values = [
+        serde_json::json!(claim.job_id),
+        serde_json::json!(claim.step_id),
+        serde_json::json!(claim),
+        serde_json::json!(progress_at),
+        serde_json::json!(lease_until),
+        serde_json::json!(observed),
+    ];
+    serde_json::Value::Object(
+        RENEWAL_KEYS
+            .iter()
+            .zip(values)
+            .map(|(key, value)| ((*key).to_owned(), value))
+            .collect(),
+    )
+}
+
+/// The deadline a claim's lease now holds to: its frozen `lease_until`,
+/// or a later renewal. The stored column carries microseconds, so the
+/// frozen instant stays the canonical one until a renewal passes it.
+pub fn live_deadline(claim: &Claim, renewed: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (claim.lease_until, renewed) {
+        (Some(frozen), Some(renewed)) => Some(frozen.max(renewed)),
+        (frozen, renewed) => frozen.or(renewed),
+    }
+}
+
+/// What a renewal fact must say to be one (the sweep writes it, a replay
+/// re-judges it): a lease no claim's own clock has passed, renewed to the
+/// run's progress + 2 x the claim's resolved duration, on the observing
+/// clock, never from a future progress.
+pub fn validate_renewal(
+    claim: &Claim,
+    progress_at: DateTime<Utc>,
+    lease_until: DateTime<Utc>,
+    observed: DateTime<Utc>,
+) -> Result<(), String> {
+    let duration = claim
+        .resolved_duration_ms
+        .ok_or("a renewed lease names no resolved duration")?;
+    if claim.workflow_kind != crate::run_progress::RUN_KIND {
+        return Err("only an agent-run's lease renews from its progress".into());
+    }
+    if progress_at > observed || lease_until <= observed {
+        return Err("a renewal must come from past progress and reach past its sweep".into());
+    }
+    if crate::flow_resources::lease_until(progress_at, duration).ok() != Some(lease_until) {
+        return Err("a renewal differs from progress + 2 x its frozen duration".into());
+    }
+    Ok(())
+}
 pub const STOCK_RETURNED: &str = "jobs.step.stock_returned";
 pub const MAX_SWEEP: usize = 64;
 
@@ -68,6 +148,7 @@ pub(crate) fn error(reason: &str) -> JobsError {
         pool: "acquisition".into(),
         reason: reason.into(),
         observed: Vec::new(),
+        kept: None,
     })
 }
 pub(crate) fn validate_binding(

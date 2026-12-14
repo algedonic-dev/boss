@@ -91,7 +91,8 @@ spawns nothing. Its sibling for the forge token is
 broker-rotates-the-boss-dev-forge-token; this is the second issuer
 on the same protocol (04e5f833).
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "cloudflare-tunnel-credentials"'
 [[rule.do]]

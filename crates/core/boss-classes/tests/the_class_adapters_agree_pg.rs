@@ -17,6 +17,10 @@
 //! The refusal (a row whose stamps show a change outside the doors) is
 //! the Postgres adapter's alone — the in-memory double has no path that
 //! writes a row outside its doors — and is in `classes_pg.rs`.
+//!
+//! Backlog 2987fb2d. The ordered reads use punctuation pairs that an
+//! English collation sorts differently from byte order. The fixture
+//! applies that collation in the isolated test database.
 
 use boss_classes::InMemoryClasses;
 use boss_classes::port::{Backfill, ClassRepository};
@@ -47,10 +51,41 @@ fn undeclared(code: &str) -> Class {
 
 const CODES: [&str; 3] = ["pre-door-edit", "pre-door-retire", "pre-door-restated"];
 
+fn rows() -> Vec<Class> {
+    CODES
+        .into_iter()
+        .map(undeclared)
+        .chain(
+            [
+                ("suite-ab", "suite-ab", 30),
+                ("suite-a-z", "suite-ab", 30),
+                ("suite-a-z", "suite-a-z", 30),
+                ("suite-a-z", "suite-first", 10),
+            ]
+            .map(|(subject_kind, code, sort_order)| Class {
+                subject_kind: subject_kind.into(),
+                sort_order,
+                ..undeclared(code)
+            }),
+        )
+        .collect()
+}
+
 async fn postgres_holding_the_undeclared_rows() -> (PgClasses, boss_testing::TestDb) {
     let db = boss_testing::TestDb::new().await;
-    for code in CODES {
-        let c = undeclared(code);
+    sqlx::raw_sql(
+        "CREATE COLLATION suite_class_locale (provider = icu, locale = 'en-u-ka-shifted');
+         ALTER TABLE classes
+           ALTER COLUMN subject_kind TYPE text COLLATE suite_class_locale,
+           ALTER COLUMN code TYPE text COLLATE suite_class_locale;
+         INSERT INTO subject_kinds (kind, label, owning_team)
+              VALUES ('suite-ab', 'Suite AB', 'platform'),
+                     ('suite-a-z', 'Suite A-Z', 'platform');",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("use a locale that puts suite-ab before suite-a-z");
+    for c in rows() {
         sqlx::query(
             "INSERT INTO classes (subject_kind, code, display_name, member_attribute, sort_order) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -119,17 +154,44 @@ async fn a_restatement_through_the_door_declares_nothing<R: ClassRepository>(
     );
 }
 
+async fn a_class_list_breaks_sort_order_ties_by_code_bytes<R: ClassRepository>(
+    repo: &R,
+    adapter: &str,
+) {
+    let rows = repo.list_for_subject_kind("suite-a-z").await.unwrap();
+    let codes: Vec<_> = rows.iter().map(|row| row.code.as_str()).collect();
+    assert_eq!(codes, ["suite-first", "suite-a-z", "suite-ab"], "{adapter}");
+}
+
+async fn birth_plans_order_kinds_and_codes_by_bytes<R: ClassRepository>(repo: &R, adapter: &str) {
+    let plans = repo.birth_plans(None).await.unwrap();
+    let keys: Vec<_> = plans
+        .iter()
+        .filter(|plan| plan.subject_kind.starts_with("suite-"))
+        .map(|plan| (plan.subject_kind.as_str(), plan.code.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("suite-a-z", "suite-a-z"),
+            ("suite-a-z", "suite-ab"),
+            ("suite-a-z", "suite-first"),
+            ("suite-ab", "suite-ab"),
+        ],
+        "{adapter}"
+    );
+}
+
 boss_testing::adapters_agree! {
     adapters {
-        in_memory => (
-            InMemoryClasses::new(CODES.iter().map(|c| undeclared(c)).collect()),
-            (),
-        ),
+        in_memory => (InMemoryClasses::new(rows()), ()),
         postgres => postgres_holding_the_undeclared_rows().await,
     }
     cases {
         a_door_edit_declares_an_untouched_undeclared_class,
         a_door_retire_declares_an_untouched_undeclared_class,
         a_restatement_through_the_door_declares_nothing,
+        a_class_list_breaks_sort_order_ties_by_code_bytes,
+        birth_plans_order_kinds_and_codes_by_bytes,
     }
 }

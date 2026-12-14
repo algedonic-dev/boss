@@ -9,7 +9,7 @@
 //! back from the directory until `propagate`, which is kubelet's 60-90 s.
 
 use super::*;
-use crate::handlers::credential_subject::stub::{About, steerings};
+use crate::handlers::credential_subject::stub::{About, PASTED, assert_unechoed, steerings};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -550,10 +550,14 @@ fn scope() -> InvocationContext {
     ctx("credential-rotation", json!({}))
 }
 
-fn delivered(l8: &str) -> InvocationContext {
+/// The delivery the host records for `value`: its fingerprint.
+fn delivered(value: &str) -> InvocationContext {
     ctx(
         "credential-delivery",
-        json!({"delivered_last_eight": l8, "delivered_to": "forge:/etc/boss/ops-runner.credential"}),
+        json!({
+            "delivered_fingerprint": credential_fingerprint(value),
+            "delivered_to": "forge:/etc/boss/ops-runner.credential",
+        }),
     )
 }
 
@@ -667,18 +671,20 @@ fn a_promotion_takes_only_this_packets_staged_value_and_only_the_one_delivered()
         next_for: Some(JOB.into()),
         ..Held::default()
     };
+    let staged = credential_fingerprint("stagedSTAGEDstagedSTAGEDstagedSTAGEDab12cd34");
     assert_eq!(
-        plan_promotion(&held, JOB, "ab12cd34", HOST),
+        plan_promotion(&held, JOB, &staged, HOST),
         Ok(Promotion::Promote {
             value: "stagedSTAGEDstagedSTAGEDstagedSTAGEDab12cd34".into()
         })
     );
-    let err = plan_promotion(&held, JOB, "00000000", HOST).unwrap_err();
+    let other = credential_fingerprint(OLD);
+    let err = plan_promotion(&held, JOB, &other, HOST).unwrap_err();
     assert!(
-        err.contains("00000000") && err.contains("ab12cd34"),
-        "{err}"
+        err.contains(&other) && err.contains(&staged) && !err.contains("ab12cd34"),
+        "names both by fingerprint, neither by suffix: {err}"
     );
-    let err = plan_promotion(&held, OTHER_JOB, "ab12cd34", HOST).unwrap_err();
+    let err = plan_promotion(&held, OTHER_JOB, &staged, HOST).unwrap_err();
     assert!(
         err.contains(JOB),
         "names the packet the value is staged for: {err}"
@@ -701,7 +707,11 @@ fn the_scope_may_name_the_old_value_only_by_currents_last_eight() {
     assert!(judge_scope_naming(None, Some(last_eight(OLD)), Some(OLD), HOST).is_ok());
     assert!(judge_scope_naming(None, Some("zzzzzzzz"), Some(OLD), HOST).is_err());
     assert!(judge_scope_naming(None, Some("zzzzzzzz"), None, HOST).is_err());
-    assert!(judge_scope_naming(Some("a-name"), None, Some(OLD), HOST).is_err());
+    // Nobody is sent to a credential's own characters to name it (design
+    // c55a1862 D4): the host's current value is the only one a rotation
+    // replaces, so the way past this refusal is to name nothing.
+    let err = judge_scope_naming(Some("a-name"), None, Some(OLD), HOST).expect_err("no name");
+    assert!(err.ends_with("Leave old_token empty"), "{err}");
 }
 
 // ----- the scope firing -----
@@ -843,6 +853,92 @@ async fn the_scope_naming_a_value_the_host_does_not_hold_mints_nothing() {
     assert!(jobs.phases().is_empty());
 }
 
+/// Backlog f63545d4. A runner credential has no name, so whatever is typed
+/// as `old_token` is refused, and a pasted value would be copied out of the
+/// step into the refusal. The refusal names the field instead.
+#[tokio::test]
+async fn a_refused_old_token_is_named_by_its_field_and_never_repeated() {
+    let secrets = MountedSecret::new("pasted");
+    secrets.seed("forge.current", OLD);
+    let jobs = jobs(secrets.dir.clone(), FRESH).await;
+    let err = handler(&jobs, &secrets)
+        .invoke(
+            &args(),
+            &ctx("credential-rotation", json!({"old_token": PASTED})),
+        )
+        .await
+        .expect_err("refused");
+    assert!(err.is_permanent(), "{err}");
+    let said = format!("{err} {err:?}");
+    assert_unechoed(PASTED, &said);
+    assert!(
+        said.contains("old_token") && said.contains("no name or id"),
+        "{said}"
+    );
+    assert_eq!(secrets.writes(), 0);
+    assert!(jobs.phases().is_empty());
+}
+
+#[tokio::test]
+async fn a_scope_fingerprint_needs_no_suffix_and_cannot_override_a_disagreement() {
+    let secrets = MountedSecret::new("fingerprint-scope");
+    secrets.seed("forge.current", OLD);
+    let jobs = jobs(secrets.dir.clone(), FRESH).await;
+    let h = handler(&jobs, &secrets);
+    let fingerprint = credential_fingerprint(OLD);
+
+    let err = h
+        .invoke(
+            &args(),
+            &ctx(
+                "credential-rotation",
+                json!({"old_token_fingerprint": fingerprint, "old_token_last_eight": "zzzzzzzz"}),
+            ),
+        )
+        .await
+        .expect_err("the suffix disagrees");
+    assert!(err.is_permanent(), "{err}");
+    assert_eq!(secrets.writes(), 0);
+
+    h.invoke(
+        &args(),
+        &ctx(
+            "credential-rotation",
+            json!({"old_token_fingerprint": fingerprint}),
+        ),
+    )
+    .await
+    .expect("the fingerprint names current");
+    assert_eq!(jobs.status("verify"), "completed");
+    assert_eq!(secrets.get("forge.current").as_deref(), Some(OLD));
+}
+
+#[tokio::test]
+async fn a_scope_fingerprint_must_name_a_present_current_value() {
+    for (name, current) in [("mismatch", Some(OLD)), ("absent", None)] {
+        let secrets = MountedSecret::new(name);
+        if let Some(value) = current {
+            secrets.seed("forge.current", value);
+        }
+        let jobs = jobs(secrets.dir.clone(), FRESH).await;
+        let error = handler(&jobs, &secrets)
+            .invoke(
+                &args(),
+                &ctx(
+                    "credential-rotation",
+                    json!({"old_token_fingerprint": credential_fingerprint(LEFT)}),
+                ),
+            )
+            .await
+            .expect_err("scope cannot name a missing or different current value");
+        assert!(error.is_permanent(), "{error:?}");
+        assert!(error.to_string().contains("scope fingerprint"), "{error:?}");
+        assert_eq!(secrets.writes(), 0);
+        assert_eq!(secrets.get("forge.current").as_deref(), current);
+        assert!(jobs.phases().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn an_undeclared_registry_row_mints_nothing() {
     let secrets = MountedSecret::new("undeclared");
@@ -897,13 +993,7 @@ async fn a_packet_steered_off_its_subject_stages_nothing_and_promotes_nothing() 
         let before = secrets.writes();
         jobs.about.set(&subject, restated.clone());
         let r = handler(&jobs, &secrets)
-            .invoke(
-                &args(),
-                &ctx(
-                    "credential-delivery",
-                    json!({"delivered_last_eight": last_eight(&value)}),
-                ),
-            )
+            .invoke(&args(), &delivered(&value))
             .await;
         assert!(
             r.as_ref().is_err_and(HandlerError::is_permanent),
@@ -945,7 +1035,7 @@ async fn a_forged_deposit_label_without_an_authenticated_owner_receipt_promotes_
         *jobs.delivered_by.lock().unwrap() = Some(actor.into());
         let before = secrets.writes();
         let result = handler(&jobs, &secrets)
-            .invoke(&args(), &delivered(last_eight(&value)))
+            .invoke(&args(), &delivered(&value))
             .await;
         if result.is_ok() {
             accepted.push(actor);
@@ -965,7 +1055,7 @@ async fn a_forged_deposit_label_without_an_authenticated_owner_receipt_promotes_
 async fn a_recorded_delivery_promotes_the_value_and_the_old_one_resolves_nothing() {
     let (jobs, secrets, value) = staged("promote").await;
     handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .expect("promoted");
 
@@ -1000,7 +1090,10 @@ async fn a_recorded_delivery_promotes_the_value_and_the_old_one_resolves_nothing
             && revoke["confirmed_dead"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("(…{}) answered resolved: false", last_eight(OLD))),
+                .contains(&format!(
+                    "({}) answered resolved: false",
+                    credential_fingerprint(OLD)
+                )),
         "{revoke}"
     );
     assert_eq!(
@@ -1014,12 +1107,156 @@ async fn a_recorded_delivery_promotes_the_value_and_the_old_one_resolves_nothing
     );
 }
 
+/// Backlog 0d9a9b86 car 2 (design c55a1862, decided by David 2026-11-30):
+/// the broker's own records — the issue, install, verify and revoke step
+/// fields and every phase it posts — name a credential by its sha256
+/// fingerprint and never by its last eight characters, which are part of
+/// the secret. Car 1 taught every reader the fingerprint first.
+#[tokio::test]
+async fn a_rotation_names_every_value_by_fingerprint_never_by_its_last_eight() {
+    let (jobs, secrets, value) = staged("fingerprint-writers").await;
+    handler(&jobs, &secrets)
+        .invoke(
+            &args(),
+            &ctx(
+                "credential-delivery",
+                json!({"delivered_fingerprint": credential_fingerprint(&value)}),
+            ),
+        )
+        .await
+        .expect("promoted");
+    assert_eq!(jobs.status("revoke"), "completed");
+
+    let written = jobs.everything_written();
+    for (what, secret) in [
+        ("the new value", value.as_str()),
+        ("the old value", OLD),
+        ("the carried value", LEFT),
+    ] {
+        assert!(
+            !written.contains(last_eight(secret)),
+            "{what}'s last eight characters reached the record:\n{written}"
+        );
+    }
+    assert!(
+        !written.contains("last_eight"),
+        "a suffix field was written:\n{written}"
+    );
+    for slug in ["issue", "install", "verify"] {
+        let fields = jobs.step_fields(slug).to_string();
+        assert!(
+            fields.contains(&credential_fingerprint(&value)),
+            "the {slug} step names the value by its fingerprint: {fields}"
+        );
+    }
+    assert!(
+        jobs.step_fields("revoke")["confirmed_dead"]
+            .as_str()
+            .unwrap()
+            .contains(&credential_fingerprint(OLD)),
+        "{}",
+        jobs.step_fields("revoke")
+    );
+}
+
+#[tokio::test]
+async fn fingerprint_delivery_promotes_only_matching_evidence() {
+    let (jobs, secrets, candidate) = staged("fingerprint-delivery").await;
+    let h = handler(&jobs, &secrets);
+    let before = secrets.writes();
+    let right_eight = last_eight(&candidate);
+    for identifiers in [
+        // The retired last eight, though it is the candidate's, stands in
+        // for no fingerprint: alone, or beside one that is not usable
+        // (backlog 0d9a9b86, design c55a1862 D3).
+        json!({"delivered_last_eight": right_eight}),
+        json!({"delivered_last_eight": right_eight, "delivered_fingerprint": ""}),
+        json!({"delivered_last_eight": right_eight, "delivered_fingerprint": 42}),
+        json!({
+            "delivered_last_eight": right_eight,
+            "delivered_fingerprint": credential_fingerprint(LEFT),
+        }),
+        json!({}),
+    ] {
+        let error = h
+            .invoke(&args(), &ctx("credential-delivery", identifiers))
+            .await
+            .expect_err("no matching fingerprint, no promotion");
+        assert!(error.is_permanent(), "{error:?}");
+        assert_eq!(secrets.writes(), before);
+        assert_eq!(secrets.get("forge.current").as_deref(), Some(OLD));
+        assert_ne!(jobs.status("revoke"), "completed");
+    }
+
+    // Nothing reads the retired key, so one that names another value
+    // beside a matching fingerprint changes nothing.
+    h.invoke(
+        &args(),
+        &ctx(
+            "credential-delivery",
+            json!({
+                "delivered_fingerprint": credential_fingerprint(&candidate),
+                "delivered_last_eight": "00000000",
+            }),
+        ),
+    )
+    .await
+    .expect("the fingerprint alone identifies the delivered candidate");
+    assert_eq!(
+        secrets.get("forge.current").as_deref(),
+        Some(candidate.as_str())
+    );
+    assert_eq!(jobs.status("revoke"), "completed");
+}
+
+#[tokio::test]
+async fn a_recovery_witness_accepts_fingerprint_only_identifiers() {
+    let (jobs, secrets, candidate) = staged("fingerprint-witness").await;
+    let h = handler(&jobs, &secrets);
+    let arguments = args();
+    let declaration = Declaration::parse(&arguments).unwrap();
+    let mut observed = h.observed_secret(&declaration).await.unwrap();
+    let key = witness_key(HOST, JOB);
+    let mut witness: JsonValue = serde_json::from_str(&observed.data[&key]).unwrap();
+    let fingerprint = json!(credential_fingerprint(&candidate));
+    witness.as_object_mut().unwrap().remove("last_eight");
+    witness["fingerprint"] = fingerprint.clone();
+    let installed = &mut witness["commands"]["installed"];
+    installed.as_object_mut().unwrap().remove("last_eight");
+    installed["fingerprint"] = fingerprint.clone();
+    let revoked = witness["commands"]["revoked"].as_object_mut().unwrap();
+    for field in [
+        "delivered_last_eight",
+        "old_last_eight",
+        "carried_last_eight",
+    ] {
+        revoked.remove(field);
+    }
+    revoked.insert("delivered_fingerprint".into(), fingerprint);
+    revoked.insert("old_fingerprint".into(), json!(credential_fingerprint(OLD)));
+    revoked.insert("carried_fingerprint".into(), JsonValue::Null);
+
+    let carried_key = recovery_key(HOST, JOB, "carried");
+    let carried_value = observed.data.remove(&carried_key).unwrap();
+    observed.data.insert(key.clone(), witness.to_string());
+    h.witness(&declaration, &observed, JOB)
+        .expect("fingerprint-only witness, with an explicitly empty carried value");
+
+    let carried = json!(credential_fingerprint(&carried_value));
+    observed.data.insert(carried_key, carried_value);
+    witness["commands"]["installed"]["carried_to_previous"] = carried.clone();
+    witness["commands"]["revoked"]["carried_fingerprint"] = carried;
+    observed.data.insert(key, witness.to_string());
+    h.witness(&declaration, &observed, JOB)
+        .expect("fingerprint-only witness with a carried value");
+}
+
 #[tokio::test]
 async fn a_delivery_of_another_value_promotes_nothing() {
     let (jobs, secrets, value) = staged("wrong-delivery").await;
     let before = secrets.writes();
     let err = handler(&jobs, &secrets)
-        .invoke(&args(), &delivered("00000000"))
+        .invoke(&args(), &delivered(LEFT))
         .await
         .expect_err("the host delivered something the Secret does not stage");
     assert!(err.is_permanent(), "{err}");
@@ -1035,7 +1272,7 @@ async fn a_promotion_the_mount_has_not_refreshed_is_not_yet_and_its_redelivery_f
     secrets.lag(true);
     let h = handler(&jobs, &secrets);
     let err = h
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .expect_err("the door still reads the staged slots");
     assert!(
@@ -1055,7 +1292,7 @@ async fn a_promotion_the_mount_has_not_refreshed_is_not_yet_and_its_redelivery_f
 
     secrets.propagate();
     acknowledge(&jobs, &secrets, JOB, &value).await;
-    h.invoke(&args(), &delivered(last_eight(&value)))
+    h.invoke(&args(), &delivered(&value))
         .await
         .expect("the redelivery confirms");
     assert_eq!(secrets.writes(), writes, "promoted once");
@@ -1067,7 +1304,7 @@ async fn a_promotion_the_mount_has_not_refreshed_is_not_yet_and_its_redelivery_f
 
     // A finished rotation, redelivered: nothing written, nothing recorded.
     let phases = jobs.phases().len();
-    h.invoke(&args(), &delivered(last_eight(&value)))
+    h.invoke(&args(), &delivered(&value))
         .await
         .expect("a no-op");
     assert_eq!(secrets.writes(), writes);
@@ -1082,7 +1319,7 @@ async fn the_first_rotation_of_a_host_promotes_over_nothing() {
     h.invoke(&args(), &scope()).await.expect("staged");
     let value = secrets.get("forge.next").unwrap();
     acknowledge(&jobs, &secrets, JOB, &value).await;
-    h.invoke(&args(), &delivered(last_eight(&value)))
+    h.invoke(&args(), &delivered(&value))
         .await
         .expect("promoted");
     assert_eq!(door(&secrets, &value), resolved("forge", "current"));
@@ -1109,7 +1346,7 @@ async fn a_delivery_whose_verify_never_landed_verifies_before_it_promotes() {
     // the value through the door later and recorded delivery.
     secrets.propagate();
     acknowledge(&jobs, &secrets, JOB, &value).await;
-    h.invoke(&args(), &delivered(last_eight(&value)))
+    h.invoke(&args(), &delivered(&value))
         .await
         .expect("verified, then promoted");
     assert_eq!(jobs.status("verify"), "completed");
@@ -1163,7 +1400,7 @@ async fn review_a_second_stage_keeps_the_value_the_host_already_installed() {
             &ctx_for(
                 OTHER_JOB,
                 "credential-delivery",
-                json!({"delivered_last_eight": last_eight(&v2)}),
+                json!({"delivered_fingerprint": credential_fingerprint(&v2)}),
             ),
         )
         .await
@@ -1180,8 +1417,8 @@ async fn review_a_second_stage_keeps_the_value_the_host_already_installed() {
             .as_str()
             .unwrap()
             .contains(&format!(
-                "(…{}) answered resolved: false",
-                last_eight(&installed)
+                "({}) answered resolved: false",
+                credential_fingerprint(&installed)
             )),
         "the carried value is confirmed dead too: {}",
         p2.step_fields("revoke")
@@ -1220,8 +1457,11 @@ async fn a_third_stage_records_the_previous_value_it_drops() {
         .iter()
         .find(|(phase, _)| phase == &format!("{CREDENTIAL}/installed"))
         .expect("installed event");
-    assert_eq!(installed.1["dropped_previous"], last_eight(&v1));
-    assert_eq!(installed.1["carried_to_previous"], last_eight(&v2));
+    assert_eq!(installed.1["dropped_previous"], credential_fingerprint(&v1));
+    assert_eq!(
+        installed.1["carried_to_previous"],
+        credential_fingerprint(&v2)
+    );
     assert!(!serde_json::to_string(&installed.1).unwrap().contains(&v1));
     assert!(!serde_json::to_string(&installed.1).unwrap().contains(&v2));
 }
@@ -1272,8 +1512,14 @@ async fn a_lost_installed_post_replays_the_original_dropped_previous_observation
         installed[0].1, installed[1].1,
         "replay the complete original command"
     );
-    assert_eq!(installed[1].1["dropped_previous"], last_eight(&v1));
-    assert_eq!(installed[1].1["carried_to_previous"], last_eight(&v2));
+    assert_eq!(
+        installed[1].1["dropped_previous"],
+        credential_fingerprint(&v1)
+    );
+    assert_eq!(
+        installed[1].1["carried_to_previous"],
+        credential_fingerprint(&v2)
+    );
     assert_eq!(secrets.get("forge.next"), Some(v3));
     assert_eq!(
         secrets.writes(),
@@ -1289,13 +1535,13 @@ async fn promotion_done_replays_original_old_and_carried_history_after_restart()
     *jobs.phase_fault.lock().unwrap() = Some("before:revoked".into());
     assert!(
         handler(&jobs, &secrets)
-            .invoke(&args(), &delivered(last_eight(&value)))
+            .invoke(&args(), &delivered(&value))
             .await
             .is_err()
     );
     let writes = secrets.writes();
     handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .unwrap();
     let attempts = jobs.attempts.lock().unwrap();
@@ -1308,7 +1554,7 @@ async fn promotion_done_replays_original_old_and_carried_history_after_restart()
         revoked[0].1, revoked[1].1,
         "Promotion::Done must preserve the original full command"
     );
-    assert_eq!(revoked[1].1["old_last_eight"], last_eight(OLD));
+    assert_eq!(revoked[1].1["old_fingerprint"], credential_fingerprint(OLD));
     assert_eq!(secrets.writes(), writes, "restart does not promote twice");
     assert_eq!(jobs.status("revoke"), "completed");
 }
@@ -1411,19 +1657,19 @@ async fn lost_secret_ack_and_committed_phase_ack_are_read_back_without_duplicate
     *secrets.lost_write_ack.lock().unwrap() = true;
     assert!(
         handler(&jobs, &secrets)
-            .invoke(&args(), &delivered(last_eight(&candidate)))
+            .invoke(&args(), &delivered(&candidate))
             .await
             .is_err()
     );
     *jobs.phase_fault.lock().unwrap() = Some("after:revoked".into());
     assert!(
         handler(&jobs, &secrets)
-            .invoke(&args(), &delivered(last_eight(&candidate)))
+            .invoke(&args(), &delivered(&candidate))
             .await
             .is_err()
     );
     handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&candidate)))
+        .invoke(&args(), &delivered(&candidate))
         .await
         .unwrap();
     assert_eq!(
@@ -1461,7 +1707,7 @@ async fn malformed_foreign_missing_and_changed_uid_witnesses_never_promote() {
         let before = secrets.writes();
         assert!(
             handler(&jobs, &secrets)
-                .invoke(&args(), &delivered(last_eight(&candidate)))
+                .invoke(&args(), &delivered(&candidate))
                 .await
                 .is_err()
         );
@@ -1475,7 +1721,7 @@ async fn malformed_foreign_missing_and_changed_uid_witnesses_never_promote() {
         let before = secrets.writes();
         assert!(
             handler(&jobs, &secrets)
-                .invoke(&args(), &delivered(last_eight(&candidate)))
+                .invoke(&args(), &delivered(&candidate))
                 .await
                 .is_err()
         );
@@ -1542,7 +1788,7 @@ async fn distinct_registered_stage_and_delivery_actors_converge_without_imperson
     let candidate = secrets.get("forge.next").unwrap();
     secrets.propagate();
     acknowledge(&jobs, &secrets, JOB, &candidate).await;
-    let mut delivery = delivered(last_eight(&candidate));
+    let mut delivery = delivered(&candidate);
     delivery.rule_name = delivery_rule;
     handler(&jobs, &secrets)
         .invoke(&args(), &delivery)
@@ -1564,7 +1810,7 @@ async fn promotion_records_an_existing_previous_value_even_when_stage_had_no_nex
     let candidate = secrets.get("forge.next").unwrap();
     acknowledge(&jobs, &secrets, JOB, &candidate).await;
     handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&candidate)))
+        .invoke(&args(), &delivered(&candidate))
         .await
         .unwrap();
     let phases = jobs.rotations.lock().unwrap();
@@ -1574,8 +1820,8 @@ async fn promotion_records_an_existing_previous_value_even_when_stage_had_no_nex
         .unwrap()
         .1;
     assert_eq!(
-        revoked["carried_last_eight"],
-        last_eight(LEFT),
+        revoked["carried_fingerprint"],
+        credential_fingerprint(LEFT),
         "all retired original candidates remain in the record"
     );
     assert_eq!(
@@ -1594,7 +1840,7 @@ async fn a_delivery_completed_by_anyone_but_the_deposit_promotes_nothing() {
     *jobs.delivered_by.lock().unwrap() = Some("emp-david".into());
     let before = secrets.writes();
     let err = handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .expect_err("a hand completion");
     assert!(
@@ -1614,7 +1860,7 @@ async fn the_checkout_token_deposit_cannot_attest_runner_delivery() {
     *jobs.delivered_by.lock().unwrap() = Some("automation:credential-deposit".into());
     let before = secrets.writes();
     let err = handler(&jobs, &secrets)
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .expect_err("checkout-token deposit is not the runner deposit");
     assert!(err.is_permanent(), "{err}");
@@ -1706,7 +1952,7 @@ async fn a_named_token_file_is_presented_on_every_phase_and_read_again_each_time
     let rotated = format!("{STAGE_TOKEN}.rotated");
     boss_testing::write_file(&token_file, &rotated);
     presenting(&jobs, &secrets, &token_file)
-        .invoke(&args(), &delivered(last_eight(&value)))
+        .invoke(&args(), &delivered(&value))
         .await
         .expect("promoted");
     assert_eq!(jobs.status("revoke"), "completed");
@@ -1793,7 +2039,7 @@ async fn a_token_file_unpresentable_at_the_delivery_promotes_nothing_and_the_old
         let (writes, phases) = (secrets.writes(), jobs.phases());
 
         let error = presenting(&jobs, &secrets, &token_file)
-            .invoke(&args(), &delivered(last_eight(&value)))
+            .invoke(&args(), &delivered(&value))
             .await
             .expect_err(name);
         let said = format!("{error:?}");

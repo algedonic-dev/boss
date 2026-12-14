@@ -466,3 +466,110 @@ async fn an_unapproved_or_reused_approval_writes_nothing_and_states_nothing() {
     assert_eq!(after.len(), before.len(), "and states nothing: {after:?}");
     assert_eq!(spent(&db.pool).await, 1);
 }
+
+/// A second connection's cancellation of approval packet `id`, uncommitted,
+/// holding what the job update transaction holds when it cancels
+/// (`update_job_expecting_at`): the job row `FOR UPDATE` and written
+/// cancelled, then the step table reserved and every step of the packet
+/// `FOR UPDATE`, in that order.
+async fn pending_cancellation(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT status FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET status = 'cancelled', closed_on = CURRENT_DATE WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("LOCK TABLE steps IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM steps WHERE job_id = $1 ORDER BY id FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// Wait until a session on this private database waits on a lock, read
+/// from the server rather than from a sleep.
+async fn until_a_lock_waits(pool: &sqlx::PgPool) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session ever waited on the pending cancellation's locks");
+}
+
+/// Review 78c70f85 F1, on the door that shares the observer grant's
+/// approval reader (`passkey_approval::read_in`): a cancellation that
+/// commits while a record is in flight withdraws the approval, so the
+/// record that waited on it is refused and writes no tier, no spend and no
+/// fact. The packet is open with its approve step completed. Control: a
+/// cancellation rolled back leaves the approval standing, and the waiting
+/// record lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_cancellation_leaves_no_tier_and_no_spend() {
+    for commit in [true, false] {
+        let db = TestDb::new().await;
+        let pg = PgAgents::new(db.pool.clone());
+        let observer = untiered_observer(&pg).await;
+        let approval = signed_approval(&db.pool).await;
+        sqlx::query("UPDATE jobs SET status = 'open', closed_on = NULL WHERE id = $1")
+            .bind(approval)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let cancellation = pending_cancellation(&db.pool, approval).await;
+        let pool = db.pool.clone();
+        let record = tokio::spawn(async move {
+            post(
+                &pool,
+                "automation:movement-observer",
+                json!({
+                    "tier": "auditor",
+                    "why": "qualify the movement observer",
+                    "approval": approval.to_string(),
+                }),
+            )
+            .await
+        });
+        until_a_lock_waits(&db.pool).await;
+        assert!(
+            !record.is_finished(),
+            "a record must wait for the cancellation"
+        );
+        if commit {
+            cancellation.commit().await.unwrap();
+            let (status, body) = record.await.unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("is cancelled"), "{body}");
+            assert_eq!(pg.list_automations().await.unwrap(), vec![observer]);
+            assert!(tier_facts(&db.pool).await.is_empty());
+            assert_eq!(spent(&db.pool).await, 0);
+        } else {
+            cancellation.rollback().await.unwrap();
+            let (status, body) = record.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(tier_facts(&db.pool).await.len(), 1);
+            assert_eq!(spent(&db.pool).await, 1);
+        }
+    }
+}

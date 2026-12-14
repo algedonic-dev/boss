@@ -65,7 +65,7 @@ use crate::region_states::{self as bands, Finding, OutRail, Settled, at_capacity
 use crate::registry::WorkflowSpec;
 use crate::yard::{ConductorHealth, Reading, YardStatus};
 
-mod alone;
+pub(crate) mod alone;
 mod arrivals;
 pub(crate) mod automation;
 mod dock;
@@ -520,8 +520,10 @@ pub struct Regions {
     #[serde(default)]
     pub plant: Vec<Machine>,
     /// WHAT OUTRANKS REGULAR ORDER (backlog 74569e94, design ea906603
-    /// Q1): every open real packet whose priority drains before
-    /// standard, oldest first, each with where it stands —
+    /// Q1): every open real packet whose band's `outranks_standard`
+    /// flag is set (backlog 9ca42fe5; High drains before Standard but
+    /// carries no flag, so it is not here), oldest first, each with
+    /// where it stands —
     /// [`crate::outranks::outranks`]'s one definition, which the top
     /// board and `boss orient` both print. The handler fills it from its
     /// own narrowed read, after [`regions`] (as the moves record's

@@ -139,6 +139,27 @@
 #     directories the runner puts under it are made by the kubelet for
 #     the pod's subPath mounts.
 #
+# W-4'S BAY (design f0a10a23 D2, car 3; backlog 739d417d). David chose
+# on 2026-12-09 ~01:05Z (option A) that a gate bay on w-4 keeps its seed
+# and workspaces in a DIRECTORY on w-4's EPHEMERAL, the build-scratch
+# filesystem it shares with builds, and no second drive for now. That is
+# w-1's first arrangement again: a directory the node's Talos config
+# makes and binds into the kubelet (`machine.files` and
+# `machine.kubelet.extraMounts` for /var/local/gate, declared in
+# infra/cluster/talos/patches/w-4.yaml), and a local PV on it, so the
+# seed copy is a reflink within one xfs. Declared at the end of this file
+# as PV gate-w-4 and its claim gate-w-4, pre-bound both ways, on w-4
+# only. Inert until a pod mounts them: no gate does until the launcher
+# picks a node's claim and the w-4 host row lands (cars 2 and 5). Between
+# the two, David applies w-4's Talos patch (plan-a-node-converge /
+# node-converge, passkey) and it is PROVEN as the seed directory was: a
+# pod in boss-dev mounting claim gate-w-4 writes a file, `cp
+# --reflink=always` succeeds, and the device it reads is w-4's
+# EPHEMERAL. That pod is the verb `prove-gate-volume w-4`'s, in its
+# shared-scratch mode, read off w-4's gate host row in gates.toml once
+# that row exists. Until the directory exists, a pod mounting the claim waits
+# at ContainerCreating; it writes nowhere else.
+#
 # WHAT IT COSTS. The PV's node affinity makes gating REQUIRE w-1: the
 # gate-runner's "preferred, not required" build-node affinity is now
 # effectively required through the claim, so cordoning w-1 stops gating
@@ -255,3 +276,46 @@ spec:
   resources:
     requests:
       storage: 450Gi
+---
+# W-4'S BAY (see W-4'S BAY above): the directory w-4's Talos config
+# makes on its EPHEMERAL. The capacity is a label, not a quota, as
+# gate-w-1's is: the filesystem is the node's whole scratch disk, shared
+# with containerd, the kubelet and Longhorn's dev-build replicas, so
+# what keeps a gate from filling it is the runner's start floor on the
+# host row (design f0a10a23 D4, car 4), never this number. Retain, the
+# class's reasons.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: gate-w-4
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: build}
+spec:
+  capacity:
+    storage: 200Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: gate-seed-local
+  claimRef: {namespace: boss-dev, name: gate-w-4}
+  local:
+    path: /var/local/gate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: ["w-4"]}
+---
+# Bound BY NAME to gate-w-4, as `gate` is to gate-w-1: every gate on w-4
+# co-mounts it, on w-4 only.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gate-w-4
+  namespace: boss-dev
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: build}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gate-seed-local
+  volumeName: gate-w-4
+  resources:
+    requests:
+      storage: 200Gi

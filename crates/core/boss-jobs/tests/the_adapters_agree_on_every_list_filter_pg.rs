@@ -64,12 +64,14 @@ boss_testing::adapters_agree! {
         terminal,
         terminal_inside_the_window,
         priority,
+        priority_range,
         owner_id,
         subject_id,
         waiting_on,
         metadata_contains,
         a_non_object_metadata_filter_is_refused,
         metadata_has,
+        review_car,
         company_outcome,
         scope,
         partition,
@@ -83,6 +85,7 @@ boss_testing::adapters_agree! {
 /// named — and each name points at the case that covers it.
 const _: fn(JobFilter) = |filter| {
     let JobFilter {
+        review_car: _,            // case `review_car`
         step_completed_since: _,  // case `step_completed_since`
         unassigned_ready_step: _, // case `unassigned_ready_step`
         kind: _,                  // case `kind`
@@ -95,6 +98,7 @@ const _: fn(JobFilter) = |filter| {
         closed_since: _,          // case `closed_since`
         terminal: _,              // cases `terminal`, `terminal_inside_the_window`
         priority: _,              // case `priority`
+        priority_range: _,        // case `priority_range`
         owner_id: _,              // case `owner_id`
         subject_id: _,            // case `subject_id`
         waiting_on: _,            // case `waiting_on`
@@ -661,6 +665,41 @@ async fn priority<R: JobsRepository>(repo: &R, adapter: &str) {
     }
 }
 
+/// An inclusive `(floor, ceiling)` over the priority NUMBER (backlog
+/// 9ca42fe5): the top board's read asks for a band's floor and ceiling.
+/// Both ends are inside it, and a range no seeded number falls in
+/// answers none. The seed holds only the legacy numbers (urgent 800,
+/// emergency 900, the rest standard 200), because the store refuses a
+/// number between them until the writers car;
+/// `a_priority_filter_narrows_the_list_in_postgres_pg.rs` sets one below
+/// the door.
+///
+/// EMPTY keeps nothing on both adapters (review b6a8944d F1). The port
+/// took a `RangeInclusive` until then, and an exhausted `800..=800`
+/// (`is_empty()` true, endpoints still 800 and 800) listed the urgent
+/// train in Postgres and nothing in memory; this case caught it at
+/// 7d16c28a. A pair cannot be exhausted, so the one empty spelling left
+/// is a floor above its ceiling, pinned here together with the two
+/// bounds past SMALLINT that Postgres clamps.
+async fn priority_range<R: JobsRepository>(repo: &R, adapter: &str) {
+    seed_world(repo).await;
+    for (range, expect) in [
+        ((700, 1000), &["train", "emergency"][..]),
+        ((800, 800), &["train"][..]),
+        ((801, 900), &["emergency"][..]),
+        ((201, 799), &[][..]),
+        ((801, 800), &[][..]),
+        ((u16::MAX, 800), &[][..]),
+        ((1001, u16::MAX), &[][..]),
+    ] {
+        let filter = JobFilter {
+            priority_range: Some(range),
+            ..Default::default()
+        };
+        narrows(repo, adapter, filter, expect).await;
+    }
+}
+
 async fn owner_id<R: JobsRepository>(repo: &R, adapter: &str) {
     seed_world(repo).await;
     let filter = JobFilter {
@@ -729,6 +768,47 @@ async fn metadata_has<R: JobsRepository>(repo: &R, adapter: &str) {
         ..Default::default()
     };
     narrows(repo, adapter, filter, &["finding", "finding-null"]).await;
+}
+
+async fn review_car<R: JobsRepository>(repo: &R, adapter: &str) {
+    let from = |title, metadata| {
+        with(title, |job| {
+            job.kind = "agent-run".into();
+            job.metadata = metadata;
+        })
+    };
+    let world = [
+        from(
+            "dispatched",
+            serde_json::json!({"packet": BLOCKER, "step": "review"}),
+        ),
+        from(
+            "hand-filed",
+            serde_json::json!({"review": {"car": BLOCKER}}),
+        ),
+        from(
+            "another step",
+            serde_json::json!({"packet": BLOCKER, "step": "build"}),
+        ),
+        from(
+            "another car",
+            serde_json::json!({"review": {"car": "another-car"}}),
+        ),
+    ];
+    seed(repo, &world, |i| instant(i as i64)).await;
+    let filter = JobFilter {
+        kind: Some("agent-run".into()),
+        review_car: Some(BLOCKER.into()),
+        ..Default::default()
+    };
+    let (rows, total) = repo.list_jobs(&filter, 200, 0).await.unwrap();
+    let mut titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        (titles, total),
+        (vec!["dispatched", "hand-filed"], 2),
+        "{adapter}"
+    );
 }
 
 async fn company_outcome<R: JobsRepository>(repo: &R, adapter: &str) {

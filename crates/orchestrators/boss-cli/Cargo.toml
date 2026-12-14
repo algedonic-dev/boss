@@ -125,6 +125,8 @@ rustix = { version = "1", features = ["process", "fs"] }
 rsa = { version = "0.9", features = ["sha2", "getrandom"] }
 # The dock replay diagnostic bounds its concurrent audit reads in orient.
 futures = { workspace = true }
+# `boss check` applies the station's budget to the parsed Job before launch.
+yaml_serde = "0.10"
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

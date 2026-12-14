@@ -86,8 +86,9 @@ fn publish_to_github_v6_keeps_its_decided_shape() {
         "open-pr still requires pr_url at done — the machine records where the PR is"
     );
 
-    // The terminal set is v5's, plus v11's `merged` (backlog 602fe95f)
-    // and v12's `merge-refused` (backlog 16a9c5ae).
+    // The terminal set is v5's, plus v11's `merged` (backlog 602fe95f),
+    // v12's `merge-refused` (backlog 16a9c5ae) and v20's
+    // `source-gate-failed` (backlog 44db84f6).
     let mut terminals: Vec<&str> = wf
         .steps
         .iter()
@@ -102,6 +103,7 @@ fn publish_to_github_v6_keeps_its_decided_shape() {
             "merged",
             "nothing-to-publish",
             "pr-opened",
+            "source-gate-failed",
             "superseded"
         ]
     );
@@ -760,4 +762,129 @@ fn publish_to_github_v15_measure_and_review_are_bounded_and_the_watch_names_them
              closes every packet before its alarm fires"
         );
     }
+}
+
+/// v20 (backlog 44db84f6; design 9370a31d Q1, decided 2026-11-26).
+/// Publish packet fbe2e977 measured source 1d371be5 at 04:16Z on
+/// 2026-11-19; our own full main gate on that same sha, 3a625365, closed
+/// FAILED at 04:52Z in a named gateway route test, and the approve step
+/// went ready and was signed at 14:43Z with nothing on it saying so. The
+/// publication edge has refused such a tree since car 3286fee3; this is
+/// the half BEFORE the passkey, driven through the bundled row itself:
+///
+/// (1) a measurement whose `source_gate_check` is `known_failure` never
+///     makes `review` or `approve` ready — even a review completed
+///     anyway leaves approve pending — and the packet closes on its own
+///     terminal, `source-gate-failed`, so the next daily packet measures
+///     a newer source;
+/// (2) a measurement that recorded no check cannot reach approve
+///     either, though measure requires the field at done: approve's own
+///     guard is `=`, so no evidence is not a pass;
+/// (3) `no_known_failure` (green, pending, a controlled absence, an
+///     infrastructure refusal) reaches approve as before;
+/// (4) approve declares the observation it shows, `source_gate`, as a
+///     filer object beside the two shas, and its human text says a
+///     missing gate is said, never drawn as passed.
+#[test]
+fn publish_to_github_v20_a_red_source_gate_never_reaches_a_ready_approve() {
+    use boss_core::job::{FilledBy, JobId, Step, StepId, StepStatus, Subject};
+    use boss_jobs::registry::{materialize_steps, reevaluate};
+
+    let wf = bundled("publish-to-github");
+    let idx = |slug: &str| {
+        wf.steps
+            .iter()
+            .position(|s| s.title == slug)
+            .unwrap_or_else(|| panic!("publish-to-github has no `{slug}` step"))
+    };
+    // Measured with drift; then review completed whether or not it was
+    // ever ready — the worst case for the guard on approve itself.
+    let measured = |check: Option<&str>| -> (Vec<Step>, StepStatus) {
+        let subject = Subject::new("custom", "github-mirror");
+        let job_metadata = serde_json::json!({});
+        let mut steps = materialize_steps(&wf, &subject, JobId::new(), &job_metadata, StepId::new);
+        let mut measure = serde_json::json!({"has_drift": "true"});
+        if let Some(check) = check {
+            measure["source_gate_check"] = serde_json::json!(check);
+        }
+        for (slug, md) in [("opened", serde_json::json!({})), ("measure", measure)] {
+            steps[idx(slug)].status = StepStatus::Completed;
+            steps[idx(slug)].metadata = md;
+        }
+        reevaluate(&wf, &mut steps, &subject, &job_metadata);
+        let review = steps[idx("review")].status;
+        steps[idx("review")].status = StepStatus::Completed;
+        reevaluate(&wf, &mut steps, &subject, &job_metadata);
+        (steps, review)
+    };
+
+    // (1) the incident's shape.
+    let (red, review) = measured(Some("known_failure"));
+    assert_ne!(
+        review,
+        StepStatus::Ready,
+        "a tree its own full main gate failed is not sent to review"
+    );
+    assert_ne!(
+        red[idx("approve")].status,
+        StepStatus::Ready,
+        "a known-red source reached a ready approve step"
+    );
+    assert_eq!(red[idx("source-gate-failed")].status, StepStatus::Ready);
+    let terminal = &wf.steps[idx("source-gate-failed")];
+    assert_eq!(terminal.kind, "outcome");
+    assert_eq!(
+        terminal.terminal.as_ref().map(|t| t.outcome.as_str()),
+        Some("source-gate-failed")
+    );
+
+    // (2) no check recorded is no pass.
+    let (unread, _) = measured(None);
+    assert_ne!(
+        unread[idx("approve")].status,
+        StepStatus::Ready,
+        "a measurement with no source-gate check reached a ready approve step"
+    );
+    assert_ne!(unread[idx("source-gate-failed")].status, StepStatus::Ready);
+
+    // (3) no known failure goes on, and the red terminal cannot fire.
+    let (clear, review) = measured(Some("no_known_failure"));
+    assert_eq!(review, StepStatus::Ready);
+    assert_eq!(clear[idx("approve")].status, StepStatus::Ready);
+    assert_ne!(clear[idx("source-gate-failed")].status, StepStatus::Ready);
+
+    // Whoever measures records the check, and only a verdict completes it.
+    let measure = wf.steps[idx("measure")]
+        .fields
+        .iter()
+        .find(|f| f.name == "source_gate_check")
+        .expect("measure declares source_gate_check");
+    assert!(
+        measure.required,
+        "a measurement completes only with the check, whoever measures"
+    );
+    assert_eq!(
+        measure.field_type, "known_failure|no_known_failure",
+        "`unavailable` is no measurement: an unread verdict completes nothing"
+    );
+
+    // (4) the observation the sign-off surface draws, on the signed step.
+    let approve = &wf.steps[idx("approve")];
+    let gate = approve
+        .fields
+        .iter()
+        .find(|f| f.name == "source_gate")
+        .expect("approve declares source_gate");
+    assert_eq!(gate.field_type, "object");
+    assert_eq!(gate.filled_by, FilledBy::Filer);
+    assert!(
+        !gate.required,
+        "a required filer field is demanded at admission, before any measurement"
+    );
+    let shown = approve.metadata_defaults.to_string();
+    assert!(
+        shown.contains("full main gate") && shown.contains("never a pass"),
+        "approve's human text must name the source's full main gate and say an absence \
+         is not a pass: {shown}"
+    );
 }

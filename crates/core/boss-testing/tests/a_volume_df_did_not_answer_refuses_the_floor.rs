@@ -59,7 +59,9 @@ impl Fixture {
         // models one poll seeing the volume and the next one not. The
         // stub resolves the path through the kernel (`cd -P`), never
         // GNU's `realpath -m`, which a runner's coreutils need not carry
-        // (backlog 9b74c84b).
+        // (backlog 9b74c84b). A path this account cannot stat gets df's
+        // own answer for it — the complaint and no row — as GNU df, which
+        // stats every path it is handed, gives (backlog e9599816).
         boss_testing::write_exec(
             &dir.join("df"),
             &format!(
@@ -69,6 +71,7 @@ impl Fixture {
                  echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n\
                  rc=0\n\
                  for a in \"$@\"; do\n\
+                 if [ ! -e \"$a\" ]; then echo \"df: $a: Permission denied\" >&2; rc=1; continue; fi\n\
                  p=$(CDPATH='' cd -P -- \"$a\" 2>/dev/null && pwd -P) || p=$a\n\
                  case \"$p/\" in\n\
                  '{denied}'/*) echo \"df: $a: Permission denied\" >&2; rc=1 ;;\n\
@@ -372,4 +375,190 @@ fn a_volume_that_stops_answering_mid_run_refuses_with_a_receipt() {
         r["free_gb"].is_null(),
         "free_gb is null when a volume went unmeasured, never a minimum over the rest: {r}"
     );
+}
+
+/// A directory under the fixture this account cannot search, holding
+/// `tmp`, or None when the account searches it anyway (root): then no
+/// path below it is unreadable and there is nothing to model. The gate
+/// runs as uid 65534, so its run always models it.
+fn sealed(f: &Fixture) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = f.dir.join("sealed");
+    boss_testing::create_dir(&dir.join("tmp"));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    if std::fs::metadata(dir.join("tmp")).is_ok() {
+        unseal(&dir);
+        eprintln!("this account searches a mode-0 directory (root): not modelled here");
+        return None;
+    }
+    Some(dir)
+}
+
+fn unseal(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // mode-bits-ok: a directory given its search bit back so Drop can remove it; nothing execs it
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+/// `gate_existing_path` over each path, in order, one line each.
+fn existing_paths(paths: &[&Path]) -> Output {
+    let source = std::fs::read_to_string(boss_testing::repo_root().join("infra/gate.sh")).unwrap();
+    let start = source.find("gate_existing_path() {\n").unwrap();
+    let end = source[start..].find("\n}\n").unwrap() + start + 3;
+    let mut script = String::from("set -euo pipefail\n");
+    script.push_str(&source[start..end]);
+    script.push_str("for p in \"$@\"; do gate_existing_path \"$p\"; done\n");
+    Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("gate_existing_path")
+        .args(paths)
+        .output()
+        .unwrap()
+}
+
+/// A symbolic link in the readable fixture directory.
+fn link(f: &Fixture, name: &str, to: &Path) -> PathBuf {
+    let at = f.dir.join(name);
+    std::os::unix::fs::symlink(to, &at).expect("symlink");
+    at
+}
+
+/// The nearest-existing-ancestor walk is for a path that is MISSING —
+/// a cold target dir — and only for that (backlog e9599816, found by
+/// review 5b87e9e7). `[ -e ]` is false for a path this account may not
+/// stat as well, and the walk then handed df the unreadable directory's
+/// readable parent, so the floor recorded the parent's volume as the
+/// path's. A path below a directory nobody here can search is handed to
+/// df as itself; a missing one below a searchable directory still walks.
+#[test]
+fn an_unreadable_path_is_not_walked_up_as_if_missing() {
+    let f = Fixture::new("existing-path-denied");
+    let Some(sealed) = sealed(&f) else {
+        return;
+    };
+    let denied = sealed.join("tmp/cargo");
+    let cold = f.roomy.join("target/debug");
+    let out = existing_paths(&[&denied, &cold]);
+    unseal(&sealed);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n{}\n", denied.display(), f.roomy.display()),
+        "an unreadable path goes to df as itself; a missing one walks to its nearest \
+         existing ancestor: {}",
+        text(&out)
+    );
+}
+
+/// A link whose target this account cannot inspect is not a missing path
+/// either (review 7ea9fd07 F1): `[ -e ]` follows it and answers false, and
+/// the walk then left the link behind for the searchable directory that
+/// holds it, on the link's own filesystem. Where the link leads is
+/// unknown, so the path goes to df as itself — the link, a path below it,
+/// and the link with the trailing slash that makes `[ -L ]` follow it too.
+#[test]
+fn a_link_to_an_unreadable_target_is_not_walked_past() {
+    let f = Fixture::new("existing-path-link-denied");
+    let Some(sealed) = sealed(&f) else {
+        return;
+    };
+    let at = link(&f, "link", &sealed.join("tmp"));
+    let slashed = PathBuf::from(format!("{}/", at.display()));
+    let below = at.join("target/debug");
+    let out = existing_paths(&[&at, &slashed, &below]);
+    unseal(&sealed);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{}\n{}\n{}\n",
+            at.display(),
+            slashed.display(),
+            below.display()
+        ),
+        "a link this account cannot resolve is never answered by the directory that \
+         holds it: {}",
+        text(&out)
+    );
+}
+
+/// The controls beside it, which any account models: a cold path below a
+/// link that resolves still walks, to the link and so to its target's
+/// volume; a link that resolves to nothing is handed to df, which gives
+/// it no row — its target's volume is not the link's, and `mkdir -p`
+/// creates nothing through it.
+#[test]
+fn a_cold_path_below_a_link_that_resolves_still_walks() {
+    let f = Fixture::new("existing-path-link-cold");
+    let warm = link(&f, "warm", &f.roomy);
+    let cold = warm.join("target/debug");
+    let dangling = link(&f, "dangling", &f.dir.join("nowhere")).join("target");
+    let out = existing_paths(&[&cold, &dangling]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n{}\n", warm.display(), dangling.display()),
+        "{}",
+        text(&out)
+    );
+}
+
+/// The reviewer's measurement through the floor's own readers: TMPDIR
+/// inside a directory the run may not search, named directly and through
+/// a link the run can read (review 7ea9fd07 F1). The report holds no
+/// measurement (a row short is unmeasured), and the unanswered list
+/// names TMPDIR, so the floor refuses by name rather than passing on the
+/// parent's volume. Through the readers, not `--lint`: a TMPDIR the run
+/// cannot write stops `--lint` at its first mktemp, before the floor.
+#[test]
+fn a_tmpdir_the_run_cannot_read_is_unmeasured_and_named() {
+    let f = Fixture::new("tmp-sealed");
+    let Some(sealed) = sealed(&f) else {
+        return;
+    };
+    let source = std::fs::read_to_string(boss_testing::repo_root().join("infra/gate.sh")).unwrap();
+    let mut script = String::from("set -euo pipefail\nQUICK=0\nLINT=1\n");
+    for name in [
+        "gate_floor_volumes",
+        "gate_existing_path",
+        "gate_free_report",
+        "gate_unanswered_volumes",
+    ] {
+        let start = source.find(&format!("{name}() {{\n")).unwrap();
+        let end = source[start..].find("\n}\n").unwrap() + start + 3;
+        script.push_str(&source[start..end]);
+    }
+    script.push_str("echo \"report=[$(gate_free_report)]\"\ngate_unanswered_volumes\n");
+    let direct = sealed.join("tmp");
+    let linked = link(&f, "link", &direct);
+    let runs = [direct, linked].map(|tmp| {
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("TMPDIR", &tmp)
+            .env("CARGO_TARGET_DIR", f.roomy.join("target"))
+            .env("BOSS_GATE_DF_CMD", f.dir.join("df"))
+            .output()
+            .unwrap();
+        (tmp, out)
+    });
+    unseal(&sealed);
+    for (tmp, out) in runs {
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "report=[]\n{}\tthe lint roster's scratch (TMPDIR)\n",
+                tmp.display()
+            ),
+            "a TMPDIR the run cannot read is unmeasured and named, never measured on the \
+             volume of a directory it does not name (backlog e9599816): {t}"
+        );
+        assert!(
+            t.contains("Permission denied"),
+            "df's own complaint reaches the log: {t}"
+        );
+    }
 }

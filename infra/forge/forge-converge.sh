@@ -123,8 +123,8 @@ host_check forge forge-converge
 # rotates it: credential-deposit.sh reads the Secret the broker rule
 # declares through the forge's admin kubeconfig, proves a new value by
 # effect before it replaces the file, strips the remote's userinfo once
-# the helper authenticates, reports the held token's last eight on this
-# run's packet, and records delivery on the rotation packet so the
+# the helper authenticates, reports the held token's sha256 fingerprint
+# on this run's packet (backlog 0d9a9b86), and records delivery on the rotation packet so the
 # broker may revoke the old token. BEFORE the fetch, because it owes
 # nothing to the forge token: a revoked or broken one cannot stop the
 # step that repairs it. Its exit is carried like install.sh's, so the

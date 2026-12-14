@@ -19,8 +19,8 @@ of that day's `gates` row (3 since 2026-11-08; §3's table). The proposal's `bui
 
 There are two producing departments with one boundary between them.
 
-- **Engineering makes the change.** It takes work from scope to a merged,
-  green, image-built train. It owns the forge as a *product* (the repo,
+- **Engineering makes the change.** It takes work from scope to a tested
+  train that has not merged. It owns the forge as a *product* (the repo,
   the gates, the dock) and the workspaces where robots build.
 - **Operations runs the software and the servers.** It owns the hosts,
   the cluster, the deploys and converges, the observers and sweeps, the
@@ -32,11 +32,26 @@ There are two producing departments with one boundary between them.
   pools, the record, the registry, a dispatcher, and the protocols that
   cross departments. No infrastructure machine lives at the root.
 
-The boundary is a contract: **Engineering hands Operations a train that
-is merged and green with its image built, and Operations rolls it.** The
-last step of `pr-train` is a `fulfilled_by` hand-off to Operations'
-`roll-a-train`. Nothing in Engineering names a cluster node, and nothing
-in Operations edits a branch.
+The boundary is a contract, decided by design d3870570 (David,
+2026-12-03):
+
+**Engineering hands Operations a tested train that has not merged.**
+**Operations deploys the assembled branch, converges, probes, then merges on proof.**
+
+Main then holds only changes proven in service. Nothing in Engineering
+names a cluster node, and nothing in Operations edits a branch: a broken
+job goes back to Engineering.
+
+This is the decided direction, not what runs. As of 2026-12-13 a train
+still merges first and the converge follows the merge: the conductor
+merges a green train, and the converge on the forge host then builds the
+image from main and rolls the cluster.
+
+The first version of this document (design 4b27a65a, 2026-11-06) had
+Engineering merge the train and build its image, and Operations roll it
+under a new protocol, `roll-a-train`. Design d3870570 replaces that
+order. It names no protocol for Operations' part, and `roll-a-train` was
+never built.
 
 A protocol names only stations in its owner's subtree. Work that crosses
 a boundary is a hand-off, never a reference.
@@ -82,10 +97,11 @@ be wrong about.
               footprint on host:forge
     machines  dispatcher (Engineering discipline: dock WIP 24, train
               window, dock depth)
-    protocols ship-a-change, pr-train (through image-built, then the
-              hand-off), gate-run, flight-a-change, emergency-merge,
-              rerail-a-car, park-a-job, correct-the-record, design-doc,
-              design-doc-review, doc-flatten, page-audit,
+    protocols ship-a-change, pr-train (to a tested, unmerged train, then
+              the hand-off; §1), gate-run, flight-a-change,
+              emergency-merge, rerail-a-car, park-a-job,
+              correct-the-record, design-doc, design-doc-review,
+              doc-flatten, page-audit,
               publish-to-github, agent-run, agent-execution, work-session,
               workflow-design (fulfilment), maintenance-codebase-metrics,
               maintenance-protocol-drift
@@ -114,8 +130,8 @@ be wrong about.
               footprint on every box
     machines  dispatcher (Operations discipline: one converge at a time;
               the cadence of sweeps)
-    protocols roll-a-train (new: image, converge, verified, rolled; today
-              the back half of pr-train), regenerate-deployment, every
+    protocols the delivery frame (deploy, converge, probe, merge; not
+              built, §1), regenerate-deployment, every
               maintenance-* except the two Engineering keeps, join-a-node,
               replace-a-disk, dns-zone-observation, ops-request,
               diagnostic-request, diagnostic-recovery-assessment,
@@ -204,14 +220,20 @@ names which one satisfied it (the console's "on root slack" edge).
 
 A constraint's row may declare a `feed_limit`, and the stations whose work
 enters its line declare `feeds` naming it (design 09bf454d as David amended
-it on 2026-12-01, backlog 277df300). The limit bounds the work in front of
-the constraint: the runs in progress at the stations that feed it plus its
-own depth. It is judged at the feeding station's claim, so units not drawn
-there go to the stations downstream. The limit is the constraint's rate
-times the feeding work's time, plus a small buffer, so the constraint is
-neither starved nor buried. Both fields are data on the rows.
+it on 2026-12-01, backlog 277df300). The limit is sized from the
+constraint's rate times the upstream build time, plus a small buffer.
 `GET /api/stations/load` serves the count and `boss orient` prints it
-(f8ae2894); as of 2026-12-01 no claim is refused by it (22d20e93). `infra/platform/stations/README.md` states the fields.
+(f8ae2894). At `gates`, the count is active builder runs at feeding
+stations plus waiting and running car gates (design dbe69786). Train
+and main gates consume bays and are listed beside the feed. Cars owed
+a repair also appear beside the count until their repair starts.
+
+David's order `david_order_20261201T045000Z` stops new builds and repairs
+when the reading reaches the served limit and sends spare capacity downstream.
+Hold new starts on an unread feed. In-flight builds and downstream work
+continue. The claim transaction enforces this stop (car a73a9817 on
+22d20e93). One urgent new build at a time passes a full feed (09bf454d Q3).
+See the [station registry fields](../../infra/platform/stations/README.md).
 
 ### Executors
 
@@ -239,12 +261,22 @@ Operations'; `workflow-design`, `protocol-experiment`, `protocol-retro`,
 Finance's. The rows' `metadata.owner` and the pin
 `every_platform_protocol_names_a_standing_owner_station`
 (crates/core/boss-jobs/tests/station_tree.rs) are the record; §2's tree
-drawing predates c0ae096f's stations too. The hand-offs:
+drawing predates c0ae096f's stations too.
+
+Design e7da3143 (2026-12-13, backlog bced966e) places two of these:
+
+- Every work step of `incident` stands at `operations` itself, not at
+  `repair`, which stands under engineering since design d3870570.
+- Finance's two ledger `run` steps name no station.
+  `automation:boss-step` runs them from `estate`, outside finance, and
+  `FINANCE_AUTOMATA_HOSTED_ELSEWHERE` in that test file records why.
+
+The hand-offs:
 
 | protocol | owner | step | fulfilled_by |
 |---|---|---|---|
 | `backlog-item` | the company | "Engineering: ship it" | engineering's `ship-a-change` |
-| `pr-train` | engineering | "Operations: roll it" (after image-built) | operations' `roll-a-train` |
+| `pr-train` | engineering | the hand-off of a tested train, before it merges (design d3870570; not built) | operations' delivery frame; no protocol is named yet |
 | `incident` | the company | "Operations: repair", then "Engineering: fix" | operations first, then engineering's `emergency-merge` |
 | `keep-the-estate` (new; what the systemd timers become) | the company | one step per maintenance family, on cadence | estate's `maintenance-*` |
 | `ops-request`, `diagnostic-request` | operations | any department may open one | none |
@@ -253,14 +285,18 @@ drawing predates c0ae096f's stations too. The hand-offs:
 
 Inside Engineering, `ship-a-change.gate` becomes a `gate-run` at gates,
 and `pr-train` consumes `ship-a-change` packets at the dock. Inside
-Operations, `roll-a-train` runs at deploy, and every `maintenance-*` runs
-at an `ops/<run>` ad hoc station or a seat at estate.
+Operations, every `maintenance-*` runs at an `ops/<run>` ad hoc station or
+a seat at estate.
 
-`pr-train` splits where the image is built. Boarded, gate-run, merged and
-image are Engineering's steps; converge, verified and rolled are
-`roll-a-train`'s. The cadence timers that board trains stay at the dock;
-the converge discipline ("one at a time, holds the floor") is
-Operations'.
+`pr-train` splits before the merge (design d3870570). Collecting the
+changes, assembling the train and opening its PR are Assembly's work, and
+Testing tests the assembled train. Deploy, converge, probe and merge are
+Operations' delivery frame, in that order. Operations delivers one train
+at a time, unless the next train is rebased onto it. As of 2026-12-13 the
+split is not built: `pr-train` holds every step, and its `merged` step
+comes before `deployed` and `converged`. The cadence timers that board
+trains stay at the dock; the converge discipline ("one at a time, holds
+the floor") is Operations'.
 
 ## 5. The eleven regions, mapped
 
@@ -308,9 +344,9 @@ The repo facts below are reconciled with main as of 2026-11-06; see
    of `host:w-1`.
 3. **Workflows get an `owner` (T6)**, and steps get a station spec
    (`under` / `at`, `executor`, `machines`, `resources`) or
-   `fulfilled_by`. `pr-train` splits, and `roll-a-train` and
-   `keep-the-estate` are new. `metadata.department = "it"` retires with
-   the cutover stamp.
+   `fulfilled_by`. `pr-train` splits before the merge, and Operations
+   merges on proof (design d3870570, §4). `keep-the-estate` is new.
+   `metadata.department = "it"` retires with the cutover stamp.
 4. **Automations get a host station** (`station = <its station id>`).
    The automation row is the machine, and the field says where it is
    provisioned, so a station's machines are the automation rows that name

@@ -1036,6 +1036,53 @@ async fn the_read_carries_what_outranks_regular_order_oldest_first() {
     assert_eq!(board[1]["at"]["slug"], "triage");
 }
 
+/// The board READ narrows by the band, not by the legacy words
+/// (backlog 9ca42fe5; review 7014e0c5 of car b1a0a277,
+/// note_rank_readers_left). It asked the store for `emergency` and then
+/// `urgent` by exact priority, so a packet at 750 — Critical, whose
+/// `outranks_standard` flag is set — was never fetched and could not be
+/// on OUTRANKS. A 650 is High, which carries no flag, and stays off.
+#[tokio::test]
+async fn the_read_carries_a_critical_number_and_not_a_high_one() {
+    let (app, jobs) = app_with_intake();
+    let number = |n: u16| Priority::try_from(n).expect("a priority");
+    backlog_item_ranked(
+        &jobs,
+        1,
+        true,
+        number(750),
+        Some("2026-09-18T09:00:00Z"),
+        Partition::Real,
+    )
+    .await;
+    backlog_item_ranked(
+        &jobs,
+        2,
+        true,
+        number(650),
+        Some("2026-09-17T09:00:00Z"),
+        Partition::Real,
+    )
+    .await;
+    backlog_item_ranked(
+        &jobs,
+        3,
+        true,
+        Priority::Urgent,
+        Some("2026-09-19T09:00:00Z"),
+        Partition::Real,
+    )
+    .await;
+
+    let (status, v) = get(&app, "operator", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let board = v["outranks"].as_array().expect("an answered board");
+    let titles: Vec<&str> = board.iter().filter_map(|o| o["title"].as_str()).collect();
+    assert_eq!(titles, ["item 1", "item 3"], "{v}");
+    assert_eq!(board[0]["priority"], 750);
+    assert_eq!(board[1]["priority"], "urgent");
+}
+
 #[tokio::test]
 async fn stranded_builds_count_unassigned_active_steps_after_the_run_closed() {
     let (app, jobs) = app_with_intake();

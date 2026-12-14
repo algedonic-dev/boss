@@ -50,7 +50,13 @@
 use serde_json::Value;
 
 mod git_objects;
+mod key_samples;
+mod path_samples;
 pub use git_objects::{Refused, git_objects_only, reads_only_git_objects};
+pub use key_samples::{
+    KEY_SAMPLE_ROWS, KeySampleFinding, key_sample_stamp, record_kinds_read, unproduced_keys,
+};
+pub use path_samples::{MAX_PATH_SAMPLES, PathSample, PathSampleKind, host_path_operands};
 
 /// WHERE A RECORDED PROBE RUNS — the forge host's absence manifest.
 ///
@@ -97,26 +103,53 @@ pub fn commands_invoked(probe: &str) -> Vec<&str> {
         .collect()
 }
 
+const COMMAND_DELIMITERS: [char; 9] = ['|', '&', ';', '\n', '(', ')', '`', '{', '}'];
+
+#[cfg(test)]
+#[test]
+fn host_path_diagnostics_take_only_literal_supported_operands() {
+    let probe = r#"
+        if ! grep -Fq 'expected output' /usr/local/bin/boss; then
+            test -f /var/lib/boss-proof/ready
+            cat -- "/var/lib/boss-proof/result" | head -n 1
+            sha256sum /var/lib/boss-proof/check
+            head -c 2 /var/lib/boss-proof/recent
+        fi
+        grep /not-an-operand
+        grep -f /ambiguous-pat /ambiguous-arg
+        printf 'grep -Fq text /not-run\n'
+        # cat /comment
+        cat /computed/"$name"
+        cat /parent/../outside
+        cat /var/lib/boss-proof/ready
+    "#;
+    assert_eq!(
+        host_path_operands(probe),
+        [
+            "/usr/local/bin/boss",
+            "/var/lib/boss-proof/ready",
+            "/var/lib/boss-proof/result",
+            "/var/lib/boss-proof/check",
+            "/var/lib/boss-proof/recent",
+        ]
+    );
+}
+
 fn invoked_commands(probe: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
     const NOT_THE_PROGRAM: [&str; 17] = [
         "if", "then", "elif", "else", "fi", "while", "until", "for", "do", "done", "case", "esac",
         "!", "time", "sudo", "env", "command",
     ];
-    probe
-        .split(['|', '&', ';', '\n', '(', ')', '`', '{', '}'])
-        .filter_map(|segment| {
-            let mut words = segment
-                .split_whitespace()
-                .map(|w| w.trim_matches(['"', '\'', '$', '\\']));
-            let program = words.find(|w| {
-                !w.is_empty()
-                    && !w.contains('=')
-                    && !w.starts_with('-')
-                    && !NOT_THE_PROGRAM.contains(w)
-            })?;
-            let program = program.rsplit('/').next().unwrap_or(program);
-            (!program.is_empty()).then(|| (program, words.collect()))
-        })
+    probe.split(COMMAND_DELIMITERS).filter_map(|segment| {
+        let mut words = segment
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'', '$', '\\']));
+        let program = words.find(|w| {
+            !w.is_empty() && !w.contains('=') && !w.starts_with('-') && !NOT_THE_PROGRAM.contains(w)
+        })?;
+        let program = program.rsplit('/').next().unwrap_or(program);
+        (!program.is_empty()).then(|| (program, words.collect()))
+    })
 }
 
 fn record_command<'a>(program: &'a str, arguments: &'a [&'a str]) -> (&'a str, &'a [&'a str]) {
@@ -1953,31 +1986,45 @@ enum Lexed {
 /// a probe's `# the tally's start` must not flip every quote after it.
 fn lexed_bytes(text: &str) -> Vec<Lexed> {
     let mut out = vec![Lexed::Quoted; text.len()];
-    let (mut single, mut double, mut escaped, mut comment) = (false, false, false, false);
-    let mut prev = '\n';
-    for (i, c) in text.char_indices() {
-        if comment {
-            comment = c != '\n';
-            out[i] = if comment { Lexed::Comment } else { Lexed::Bare };
-        } else if escaped {
-            escaped = false;
-        } else if single {
-            single = c != '\'';
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == '\'' && !double {
-            single = true;
-        } else if c == '"' {
-            double = !double;
-        } else if c == '#' && !double && prev.is_whitespace() {
-            comment = true;
-            out[i] = Lexed::Comment;
-        } else if !double {
-            out[i] = Lexed::Bare;
-        }
-        prev = c;
+    for (i, _, lexed) in lexed_chars(text) {
+        out[i] = lexed;
     }
     out
+}
+
+fn lexed_chars(text: &str) -> impl Iterator<Item = (usize, char, Lexed)> {
+    let (mut single, mut double, mut escaped, mut comment) = (false, false, false, false);
+    let mut prev = '\n';
+    text.char_indices().map(move |(i, c)| {
+        let lexed = if comment {
+            comment = c != '\n';
+            if comment { Lexed::Comment } else { Lexed::Bare }
+        } else if escaped {
+            escaped = false;
+            Lexed::Quoted
+        } else if single {
+            single = c != '\'';
+            Lexed::Quoted
+        } else if c == '\\' {
+            escaped = true;
+            Lexed::Quoted
+        } else if c == '\'' && !double {
+            single = true;
+            Lexed::Quoted
+        } else if c == '"' {
+            double = !double;
+            Lexed::Quoted
+        } else if c == '#' && !double && prev.is_whitespace() {
+            comment = true;
+            Lexed::Comment
+        } else if double {
+            Lexed::Quoted
+        } else {
+            Lexed::Bare
+        };
+        prev = c;
+        (i, c, lexed)
+    })
 }
 
 /// The jq filters a probe turns `recording_since` into a comparable time
@@ -2452,7 +2499,8 @@ writes.";
 ///
 /// - the probe reads a content id: `git rev-parse <ref>:<path>` (a
 ///   blob or tree id — a colon the shell owns, as in `${1:-HEAD}`, is
-///   not one), `git hash-object`, or a `sha256sum` / `sha1sum` /
+///   not one), `git hash-object`, `git ls-tree`, `git cat-file` in a
+///   batch mode that prints object names, or `sha256sum` / `sha1sum` /
 ///   `md5sum`;
 /// - and it carries a LITERAL 40- or 64-hex id to compare that against.
 ///
@@ -2469,6 +2517,54 @@ pub fn pins_file_bytes(probe: &str) -> Option<&'static str> {
     ["git hash-object", "sha256sum", "sha1sum", "md5sum"]
         .into_iter()
         .find(|tool| probe.contains(tool))
+        .or_else(|| git_content_id_reader(probe))
+}
+
+/// The train 898 probes read the blob ID from `ls-tree` (a970a710).
+/// Find the first Git subcommand that reads an ID in command position.
+fn git_content_id_reader(probe: &str) -> Option<&'static str> {
+    let mut rest = probe;
+    for part in probe.split_inclusive(COMMAND_DELIMITERS) {
+        let command = rest;
+        rest = &rest[part.len()..];
+        if let Some(("git", args)) = invoked_commands(part).next() {
+            match args.first().copied() {
+                Some("ls-tree") => return Some("git ls-tree"),
+                Some("cat-file") if git_cat_file_reads_object_id(command) => {
+                    return Some("git cat-file");
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// `cat-file` can report existence, type, size, or contents without
+/// reading an object ID for comparison. The batch modes print IDs by
+/// default. A custom format must ask for `%(objectname)` explicitly.
+fn git_cat_file_reads_object_id(command: &str) -> bool {
+    // The command-position scan splits even on quoted parentheses.
+    // Read the arguments to the next shell boundary to retain format atoms.
+    let end = lexed_chars(command)
+        .find(|&(_, ch, lexed)| {
+            lexed == Lexed::Comment || (lexed == Lexed::Bare && COMMAND_DELIMITERS.contains(&ch))
+        })
+        .map_or(command.len(), |(at, _, _)| at);
+    shell_words(&command[..end])
+        .iter()
+        .map(String::as_str)
+        .skip_while(|&word| word != "cat-file")
+        .skip(1)
+        .take_while(|&arg| arg.starts_with('-') && arg != "--")
+        .filter_map(|arg| {
+            let (option, format) = arg
+                .split_once('=')
+                .map_or((arg, None), |(option, format)| (option, Some(format)));
+            matches!(option, "--batch" | "--batch-check" | "--batch-command").then_some(format)
+        })
+        .last()
+        .is_some_and(|format| format.is_none_or(|format| format.contains("%(objectname)")))
 }
 
 /// A maximal run of lowercase hex exactly 40 (sha-1) or 64 (sha-256)
@@ -2987,6 +3083,59 @@ pub fn override_record(rule: &str, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sampled_probe_keys_name_the_missing_converge_field() {
+        let probe = r#"body=$(boss-sor-read '/api/jobs?kind=maintenance-forge-converge&limit=40')
+runs=$(printf '%s' "$body" | jq -c --argjson s "$since" '[.data[] | select(.opened_at > $s) | ([.steps[] | select(.spec_slug == "run") | .metadata][0] // {})]')
+green=$(printf '%s' "$runs" | jq '[.[] | select(.exit_status == "0")] | length')
+absent=$(printf '%s' "$runs" | jq '[.[] | select(has("deposit_secret")) | select(."exit_status" != "0")] | length')"#;
+        let rows = serde_json::json!({"data": [{
+        "opened_at": 1, "steps": [{"spec_slug": "run", "metadata": {
+            "result": "ok", "deposit_secret": null
+        }}]}]});
+        let kind = "maintenance-forge-converge";
+        assert_eq!(super::record_kinds_read(probe), [kind]);
+        let findings = super::unproduced_keys(probe, &[(kind, &rows)]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key.as_deref(), Some("exit_status"));
+        assert_eq!(findings[0].sampled, 1);
+        assert!(
+            super::unproduced_keys(&probe.replace("exit_status", "result"), &[(kind, &rows)])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_or_missing_probe_samples_are_unread() {
+        let probe = "boss-api GET '/api/jobs?kind=backlog-item' | jq '.data[].never'";
+        let empty = serde_json::json!({"data": []});
+        for samples in [vec![], vec![("backlog-item", &empty)]] {
+            let findings = super::unproduced_keys(probe, &samples);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].key, None);
+            assert_eq!(findings[0].sampled, 0);
+        }
+    }
+
+    #[test]
+    fn probe_key_sampling_ignores_command_mentions_and_jq_string_literals() {
+        let probe = "# boss-sor-read '/api/jobs?kind=other'\necho '/api/jobs?kind=other'\nboss-sor-read '/api/jobs?kind=backlog-item' | jq '.data[] | select(.title == \".ignored\")'";
+        let rows = serde_json::json!({"data": [{"title": ".ignored"}]});
+        assert_eq!(super::record_kinds_read(probe), ["backlog-item"]);
+        assert!(super::unproduced_keys(probe, &[("backlog-item", &rows)]).is_empty());
+        assert!(super::record_kinds_read("boss-sor-read /api/jobs/specific-id").is_empty());
+    }
+
+    #[test]
+    fn repeated_probe_keys_do_not_spend_the_distinct_key_limit() {
+        let repeats = ".result | ".repeat(30);
+        let probe = format!("boss-sor-read '/api/jobs?kind=backlog-item' | jq '{repeats}.unknown'");
+        let rows = serde_json::json!({"data": [{"result": null}]});
+        let findings = super::unproduced_keys(&probe, &[("backlog-item", &rows)]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key.as_deref(), Some("unknown"));
+    }
+
     use super::*;
 
     /// The manifest is DATA, and the measured absence is in it. A list
@@ -5362,8 +5511,8 @@ enum Commands {
     /// Replaces the seven-step by-hand sequence recorded in 51ca3405.
     /// Gates run in PARALLEL: every workspace is a per-run emptyDir
     /// seeded from a warm target, so verdicts are independent by
-    /// construction. At the concurrency bound (BOSS_GATE_MAX_CONCURRENT,
-    /// default 3) `--wait` QUEUES — the gate-run takes a place in line
+    /// construction. At the concurrency bound (the gates station's bays,
+    /// the sum of its gate_hosts) `--wait` QUEUES — the gate-run takes a place in line
     /// and launches when a slot frees, oldest first, so one call
     /// replaces a hand-rolled retry loop. Without `--wait` the bound
     /// refuses, naming the running gates and filing nothing.
@@ -5522,6 +5671,40 @@ actual=$(git hash-object "$body")
         }
     }
 
+    /// The original probes of three cars on train 898 read blob ids
+    /// with ls-tree. Two legitimate shared-file edits changed each
+    /// other's pins when they rode the same train (backlog a970a710).
+    #[test]
+    fn a_probe_that_pins_a_blob_from_git_plumbing_is_named() {
+        let recorded = [
+            include_str!("../tests/fixtures/file-byte-pins/56645f27.txt"),
+            include_str!("../tests/fixtures/file-byte-pins/42f69399.txt"),
+            include_str!("../tests/fixtures/file-byte-pins/f7cce2de.txt"),
+        ];
+        assert_eq!(recorded.map(pins_file_bytes), [Some("git ls-tree"); 3]);
+
+        let cat_file = r#"git cat-file --batch-check='%(objectname)' < objects | grep '^9f2c1b0e4d5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c$'"#;
+        assert_eq!(pins_file_bytes(cat_file), Some("git cat-file"));
+        let substitution = r#"actual="$(git cat-file --batch-check='%(objectname)' < objects)"; test "$actual" = 1383df753778f96d04a1bde6fec53f1abbb01455"#;
+        assert_eq!(pins_file_bytes(substitution), Some("git cat-file"));
+        let mixed = format!("{cat_file}; git ls-tree HEAD -- path");
+        assert_eq!(pins_file_bytes(&mixed), Some("git cat-file"));
+        let mixed = format!("git cat-file -e HEAD:path; git ls-tree HEAD -- path; {cat_file}");
+        assert_eq!(pins_file_bytes(&mixed), Some("git ls-tree"));
+
+        for option in [
+            "--batch",
+            "--batch-check",
+            "--batch-command",
+            "--batch-check='%(objecttype) %(objectname)'",
+        ] {
+            let probe = format!(
+                "git cat-file {option} < objects | grep '1383df753778f96d04a1bde6fec53f1abbb01455'"
+            );
+            assert_eq!(pins_file_bytes(&probe), Some("git cat-file"), "{probe}");
+        }
+    }
+
     /// And the shapes that share its tools without pinning anything stay
     /// quiet: a digest the probe computes of its OWN fixture and checks
     /// against the verb's output (car c6e882c7 — no literal), a commit
@@ -5530,13 +5713,30 @@ actual=$(git hash-object "$body")
     #[test]
     fn a_probe_that_hashes_without_pinning_is_not_named() {
         let quiet = [
+            include_str!("../tests/fixtures/file-byte-pins/26d434e7.txt"),
             r#"sha=$(sha256sum "$c/second-stack.sql" | cut -c1-64); case "$out" in *"sha256 $sha"*) ;; *) exit 1;; esac"#,
             r#"commit=$(git rev-parse --verify "${1:-HEAD}^{commit}") || exit 75; git merge-base --is-ancestor 777524920b4a3f3c1e3d0a5c5b5e1f2a3b4c5d6e "$commit""#,
             r#"git cat-file -e HEAD:infra/dev/probe-rehearsal/boss-sor-read || exit 75; echo ok"#,
+            r#"git ls-tree HEAD -- infra/dev | wc -l"#,
+            r#"echo 'git ls-tree' 1383df753778f96d04a1bde6fec53f1abbb01455"#,
             r#"git show HEAD:crates/core/boss-jobs/src/probe.rs | grep -c '^pub fn pins_file_bytes('"#,
         ];
         for probe in quiet {
             assert_eq!(pins_file_bytes(probe), None, "{probe}");
+        }
+        for args in [
+            "-e HEAD:path",
+            "-t HEAD:path",
+            "-s HEAD:path",
+            "-p HEAD:path",
+            "blob HEAD:path",
+            "--batch-check='%(objecttype) %(objectsize)' < objects",
+            "--batch-check= < objects",
+            "-p HEAD:path # --batch-check",
+        ] {
+            let probe =
+                format!("git cat-file {args} | grep '1383df753778f96d04a1bde6fec53f1abbb01455'");
+            assert_eq!(pins_file_bytes(&probe), None, "{probe}");
         }
         assert_eq!(pins_file_bytes(PINNED_BYTES_EVIDENCE), None);
     }

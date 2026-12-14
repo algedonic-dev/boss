@@ -38,8 +38,12 @@ mod gate_names_its_failures_in_public_annotations;
 mod gate_runner_manifests;
 #[path = "../gate_runner_parallel_workspace.rs"]
 mod gate_runner_parallel_workspace;
+#[path = "../gate_runner_shared_scratch.rs"]
+mod gate_runner_shared_scratch;
 #[path = "../machine_gate_value_header_sh.rs"]
 mod machine_gate_value_header_sh;
+#[path = "../managed_issuer_py.rs"]
+mod managed_issuer_py;
 #[path = "../mirror_missing_sh.rs"]
 mod mirror_missing_sh;
 #[path = "../node_converge_sh.rs"]

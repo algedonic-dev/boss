@@ -28,9 +28,13 @@ mod retire_user_volume_sh;
 mod retire_volume_claim_sh;
 #[path = "../retire_volume_replica_sh.rs"]
 mod retire_volume_replica_sh;
+#[path = "../tag_longhorn_node_sh.rs"]
+mod tag_longhorn_node_sh;
 #[path = "../talos_read_diskstats_sh.rs"]
 mod talos_read_diskstats_sh;
 #[path = "../the_file_store_rides_a_declared_volume.rs"]
 mod the_file_store_rides_a_declared_volume;
+#[path = "../volume_node_selector_sh.rs"]
+mod volume_node_selector_sh;
 #[path = "../volume_snapshots_sh.rs"]
 mod volume_snapshots_sh;

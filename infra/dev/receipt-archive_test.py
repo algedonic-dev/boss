@@ -8,6 +8,7 @@ a live controller store.
 """
 import base64
 import contextlib
+import datetime
 import errno
 import hashlib
 import importlib.util
@@ -122,7 +123,255 @@ class ReceiptArchive(unittest.TestCase):
     def assertNothingLeft(self, out):
         self.assertEqual(sorted(p.name for p in out.iterdir()), [], "no artifact and no temporary may remain")
 
+    def roll_up_fixture(self):
+        root = self.store()
+        self.mod.save_record(root / (self.SESSION + ".run-owner.json"),
+                             {"run": self.RUN, "session": self.SESSION,
+                              "local_root": "/work/tree"})
+        packet = {"id": self.RUN, "kind": "agent-run", "partition": "real", "status": "closed",
+                  "metadata": {"closed_at": "2026-11-30T00:00:00Z", "outcome": "refused"}}
+        return root, packet
+
+    def roll_up_plan(self, root, packet, now="2026-12-07T00:00:00Z", status=200):
+        def read(path):
+            self.assertEqual(path, "/api/jobs/" + self.RUN)
+            return status, packet
+        return self.mod.plan_exec_roll_up(root, self.RUN, read, datetime.datetime.fromisoformat(now))
+
+    def test_roll_up_plans_exact_files_at_seven_days_even_for_refused_run(self):
+        root, packet = self.roll_up_fixture()
+        exec_id = self.exec_in(root, stdout=b"original output", code=2)
+        files = {path.name: path.read_bytes() for path in root.iterdir() if ".exec-" in path.name}
+        before = {path.name for path in root.iterdir()}
+        plan = self.roll_up_plan(root, packet)
+        self.assertEqual(plan["closed_at"], packet["metadata"]["closed_at"])
+        self.assertEqual(plan["archive"], str(root / "archive" / "2026-11" / (self.RUN + ".tar.gz")))
+        self.assertEqual(plan["source_bytes"], sum(map(len, files.values())))
+        self.assertEqual({Path(entry["path"]).name: entry["sha256"] for entry in plan["members"]},
+                         {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()})
+        self.assertEqual({path.name for path in root.iterdir()}, before)
+        self.assertEqual(self.path(root, exec_id).read_bytes(), files[self.path(root, exec_id).name])
+
+    def test_roll_up_requires_exact_controller_ownership(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        path = root / (self.SESSION + ".run-owner.json")
+        owner = json.loads(path.read_bytes())
+        for field, replacement in (
+            ("run", "7bfdc63f-47ee-45be-bfec-a37d3d04a8c3"),
+            ("session", "dev-build-fedcba0987654321"),
+            ("local_root", "/work/other-tree"),
+            ("schema", 1),
+        ):
+            with self.subTest(field=field):
+                self.replace(path, json.dumps({**owner, field: replacement}).encode())
+                with self.assertRaisesRegex(ValueError, "owner record does not bind"):
+                    self.roll_up_plan(root, packet)
+
+    def test_roll_up_names_the_missing_controller_owner_record(self):
+        _, packet = self.roll_up_fixture()
+        root = self.store()
+        with self.assertRaisesRegex(ValueError, "cannot read controller owner record.*run-owner.json"):
+            self.roll_up_plan(root, packet)
+
+    def test_roll_up_refuses_before_using_receipts_without_an_aged_real_run(self):
+        root, packet = self.roll_up_fixture()
+        invalid = (
+            ({**packet, "status": "open"}, 200, "closed"),
+            ({**packet, "id": "other"}, 200, "packet"),
+            ({**packet, "partition": "simulated"}, 200, "packet"),
+            ({**packet, "metadata": {"closed_at": "2026-11-30"}}, 200, "closed_at"),
+            ({**packet, "metadata": {"closed_at": "2026-11-30T00:00:00.000000001Z"}}, 200, "seven days"),
+            (packet, 403, "HTTP 403"),
+        )
+        with mock.patch.object(self.mod, "run_sessions", side_effect=AssertionError("read receipts too early")):
+            for body, status, reason in invalid:
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    self.roll_up_plan(root, body, status=status)
+
+    def test_roll_up_never_selects_a_partial_run_or_collects_beyond_its_bound(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.started_only(root)
+        with self.assertRaisesRegex(ValueError, "started and terminal"):
+            self.roll_up_plan(root, packet)
+        with mock.patch.object(self.archive_mod, "MAX_ROLL_UP_SOURCE_FILES", 2), \
+                mock.patch.object(self.mod, "receipt_archive_module", return_value=self.archive_mod):
+            with self.assertRaisesRegex(ValueError, "file bound"):
+                self.roll_up_plan(root, packet)
+        self.assertFalse((root / "archive").exists())
+
+    def test_roll_up_refuses_when_restore_evidence_already_exists(self):
+        root, packet = self.roll_up_fixture()
+        exec_id = self.exec_in(root)
+        artifact = self.store_archive(root)
+        before = artifact.read_bytes()
+        self.path(root, exec_id).unlink()
+        with self.assertRaisesRegex(ValueError, "archive already exists"):
+            self.roll_up_plan(root, packet)
+        self.assertEqual(artifact.read_bytes(), before)
+
     # --- the exact valid round trip -------------------------------------
+
+    def store_archive(self, root):
+        shard = root / "archive" / "2026-12"
+        shard.parent.mkdir(mode=0o700)
+        shard.mkdir(mode=0o700)
+        artifact = shard / (self.RUN + ".tar.gz")
+        code, _, err = self.cli(root, "--archive", str(artifact))
+        self.assertEqual(code, 0, err)
+        return artifact
+
+    def test_receipt_summary_matches_when_verified_archive_members_replace_flat_files(self):
+        root = self.store()
+        exec_id = self.exec_in(root, stdout=b"\x00result\xff", stderr=b"warning", code=2)
+        code, before, err = self.cli(root, "--head", "b" * 40)
+        self.assertEqual(code, 0, err)
+        self.store_archive(root)
+
+        # The roll-up can be interrupted after removing only one of these
+        # names. Both intermediate and final reads must preserve the row.
+        for started in (False, True):
+            self.path(root, exec_id, started).unlink()
+            code, after, err = self.cli(root, "--head", "b" * 40)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(after), json.loads(before))
+
+    def test_receipt_summary_refuses_an_unreadable_archive_instead_of_answering_empty(self):
+        root = self.store()
+        exec_id = self.exec_in(root)
+        artifact = self.store_archive(root)
+        artifact.write_bytes(artifact.read_bytes()[:24])
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("archive", err)
+
+    def test_receipt_summary_refuses_a_month_shard_it_cannot_open(self):
+        # The shard holds the only copy here, so reading its failure as
+        # absence would answer an empty run.
+        root = self.store()
+        exec_id = self.exec_in(root)
+        self.store_archive(root)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+        real_open = os.open
+
+        def failing_open(path, flags, *rest, **named):
+            if path == "2026-12" and flags & os.O_DIRECTORY:
+                raise OSError(errno.EIO, "injected: shard open failed", path)
+            return real_open(path, flags, *rest, **named)
+
+        with mock.patch.object(self.archive_mod.os, "open", failing_open):
+            code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("REFUSED receipt archive lookup", err)
+
+    def test_receipt_summary_refuses_two_archives_of_one_run(self):
+        root = self.store()
+        self.exec_in(root)
+        artifact = self.store_archive(root)
+        other = root / "archive" / "2026-11"
+        other.mkdir(mode=0o700)
+        shutil.copy2(artifact, other / artifact.name)
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("more than one archive", err)
+
+    def test_receipt_summary_survives_a_release_between_its_listing_and_its_read(self):
+        # The roll-up may publish the archive and release the originals after
+        # this reader listed the flat names and found no archive. Its first
+        # missing name looks once more instead of answering unproven.
+        root = self.store()
+        exec_id = self.exec_in(root, stdout=b"known original\n", code=2)
+        code, before, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        real_load, released = self.mod.load_record, []
+
+        def load(path, **named):
+            if path == self.path(root, exec_id, True) and not released:
+                released.append(path)
+                self.store_archive(root)
+                self.path(root, exec_id, True).unlink()
+                self.path(root, exec_id).unlink()
+            return real_load(path, **named)
+
+        with mock.patch.object(self.mod, "load_record", load):
+            code, after, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(released), 1)
+        self.assertEqual(json.loads(after), json.loads(before))
+
+    def test_receipt_summary_uses_the_literal_record_when_both_copies_stand(self):
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        self.store_archive(root)
+        self.edit(self.path(root, exec_id), lambda record: record.update(exit=17))
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        [row] = json.loads(output)["receipts"]
+        self.assertEqual((row["state"], row["exit"]), ("observed", 17))
+
+    def test_receipt_summary_rejects_changed_member_bytes_in_a_readable_archive(self):
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        artifact = self.store_archive(root)
+        entries = self.members(artifact)
+        terminal = "records/" + self.path(root, exec_id).name
+        record = json.loads(entries[terminal])
+        record["exit"] = 17
+        entries[terminal] = json.dumps(record).encode()
+        with tarfile.open(artifact, "w:gz") as tar:
+            for name, raw in entries.items():
+                self.archive_mod.member(tar, name, raw)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("disagrees with its manifest", err)
+
+    def test_receipt_summary_refuses_an_archive_row_for_a_session_the_run_never_held(self):
+        # 36efe424 A1: the archive verifies whole, but the store's run claims
+        # no longer bind its session, so no row of it may answer for the run.
+        # It is also why a roll-up leaves the files run_sessions() reads.
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        self.store_archive(root)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+        intent = self.mod.run_worker_path(root, self.RUN, "intent.json")
+        self.edit(intent, lambda record: record.update(session="dev-build-fedcba0987654321"))
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("names an unbound session", err)
+
+    def test_a_run_id_that_is_not_canonical_is_refused_and_the_help_says_so(self):
+        # 36efe424 A2: an empty list here would read as a run with no receipts.
+        root = self.store()
+        self.exec_in(root)
+        for run in (self.RUN.upper(), self.RUN.replace("-", ""), "not-a-run"):
+            with self.subTest(run=run):
+                code, output, err = self.cli(root, "--run", run)
+                self.assertEqual(code, 75, err)
+                self.assertEqual(output, "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            self.mod.parse_arguments(["receipt", "--help"])
+        said = " ".join(out.getvalue().split())
+        self.assertIn("exit 75 and no list", said)
+        self.assertIn("not canonical", said)
 
     def test_a_valid_run_archives_exact_record_bytes_and_decoded_streams_and_round_trips(self):
         root = self.store()
@@ -475,16 +724,24 @@ class ReceiptArchive(unittest.TestCase):
     # retry and no removal.
 
     def test_a_directory_failure_after_the_link_names_the_standing_artifact_as_unconfirmed(self):
-        real_open, real_fsync = os.open, os.fsync
+        # The fault is armed by the link itself. The receipt reader opens the
+        # run's archive directories before the link (ca0349c1), so a fault on
+        # every directory open fails that read first: a refusal with nothing
+        # standing, which is the next test's case and not this one's.
+        real_open, real_fsync, real_link = os.open, os.fsync, os.link
+
+        def arming_link(source, target, *rest, **named):
+            real_link(source, target, *rest, **named)
+            linked.append(target)
 
         def failing_open(path, flags, *rest, **named):
-            if flags & os.O_DIRECTORY:
+            if linked and flags & os.O_DIRECTORY:
                 calls.append(path)
                 raise OSError(errno.EIO, "injected: directory open failed")
             return real_open(path, flags, *rest, **named)
 
         def failing_fsync(fd):
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
+            if linked and stat.S_ISDIR(os.fstat(fd).st_mode):
                 calls.append(fd)
                 raise OSError(errno.EIO, "injected: directory sync failed")
             return real_fsync(fd)
@@ -496,10 +753,12 @@ class ReceiptArchive(unittest.TestCase):
                 self.exec_in(root, stdout=b"known original\n")
                 out = self.out_dir()
                 artifact = out / "originals.tar.gz"
-                calls = []
-                with mock.patch.object(self.archive_mod.os, name, fault):
+                calls, linked = [], []
+                with mock.patch.object(self.archive_mod.os, "link", arming_link), \
+                        mock.patch.object(self.archive_mod.os, name, fault):
                     code, printed, err = self.cli(root, "--archive", str(artifact))
                 self.assertEqual(code, 4, err)
+                self.assertEqual(linked, [artifact], "the fault was armed by this archive's link")
                 self.assertEqual(len(calls), 1, "the failed step is not retried")
                 answer = json.loads(printed)
                 raw = artifact.read_bytes()
@@ -516,6 +775,38 @@ class ReceiptArchive(unittest.TestCase):
                 self.assertIs(self.manifest(artifact)["complete"], True)
                 self.assertEqual(sorted(p.name for p in out.iterdir()), ["originals.tar.gz"],
                                  "the artifact stands, not removed, and no temporary is left")
+
+    def test_a_directory_failure_in_the_archive_lookup_refuses_and_nothing_stands(self):
+        # The same fault one phase earlier. `--archive` reads the receipts
+        # twice before its link, and each read looks for the run's archive;
+        # one it cannot open is unread, never absent, so the door refuses
+        # and leaves neither an artifact nor its temporary.
+        real_open = os.open
+        for read in (1, 2):
+            with self.subTest(lookup=read):
+                root = self.store()
+                self.exec_in(root, stdout=b"known original\n")
+                out = self.out_dir()
+                temporaries, calls = [], []
+
+                def failing_open(path, flags, *rest, **named):
+                    if os.fspath(path) == str(root / "archive"):
+                        calls.append(path)
+                        temporaries[:] = [p.name for p in out.iterdir()]
+                        if len(calls) == read:
+                            raise OSError(errno.EIO, "injected: directory open failed", os.fspath(path))
+                    return real_open(path, flags, *rest, **named)
+
+                with mock.patch.object(self.archive_mod.os, "open", failing_open):
+                    code, printed, err = self.cli(root, "--archive", str(out / "originals.tar.gz"))
+                self.assertEqual(code, 75, err)
+                self.assertEqual(printed, "")
+                self.assertIn("REFUSED receipt archive lookup", err)
+                self.assertIn("Errno 5", err)
+                self.assertNotIn("PUBLISHED", err)
+                self.assertEqual(len(calls), read, "a failed lookup is not retried")
+                self.assertEqual(len(temporaries), read - 1, "the second read is the one made beside the temporary")
+                self.assertNothingLeft(out)
 
     def test_a_temporary_that_cannot_be_removed_after_the_link_is_named_with_the_artifact(self):
         root = self.store()

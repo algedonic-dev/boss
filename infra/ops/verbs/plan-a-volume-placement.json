@@ -1,0 +1,41 @@
+{
+  "about": "READ-ONLY: render the signed plan for set-volume-placement — ONE Longhorn volume's spec.diskSelector (disk tags from the disk-tag door's vocabulary, or none), spec.replicaSoftAntiAffinity and spec.replicaDiskSoftAntiAffinity (enabled | disabled | ignored). The plan is stdout byte for byte; its plan-sha256 line and the live free space on each admitted disk ride stderr, unsigned. Signs the volume's identity, replica count, node selector, data engine and zone rule, current and requested values, every replica and whether the new rule admits its disk, every disk it admits (with its type), and every disk the rule's tags admit but Longhorn's scheduler would skip, with why. A disk counts only when it passes the scheduler's conditions before space (infra/lib/longhorn-ledger.sh lh_disks: node and disk scheduling, eviction, Ready and Schedulable, a UUID) and its type serves the volume's engine (filesystem for v1, block for v2); space and size are not judged, and the plan says so. Refuses a rule under which fewer places exist than the replica count (distinct nodes while same-node copies are refused, else distinct disks while same-disk copies are refused, and never more than distinct zones while same-zone copies are refused), a volume with a backing image, and a no-op. Moves nothing; writes nothing. Backlog e24e0dfb, David's plan A (decision_20261204).",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/volume-placement.sh",
+    "--plan",
+    "{1}",
+    "{2}",
+    "{3}",
+    "{4}"
+  ],
+  "params": [
+    {
+      "name": "volume",
+      "pattern": "^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    {
+      "name": "selector",
+      "pattern": "^(none|[a-z]+(,[a-z]+)*)$"
+    },
+    {
+      "name": "node_anti_affinity",
+      "one_of": [
+        "enabled",
+        "disabled",
+        "ignored"
+      ]
+    },
+    {
+      "name": "disk_anti_affinity",
+      "one_of": [
+        "enabled",
+        "disabled",
+        "ignored"
+      ]
+    }
+  ],
+  "timeout": 240
+}

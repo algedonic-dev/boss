@@ -27,6 +27,7 @@ category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
 description = "One daily reading of a DNS zone against the declaration in the tree (infra/cluster/dns/<zone>.toml): every live record gets a verdict — MATCH, DRIFT (both values), ABSENT, or UNDECLARED (live, named by nobody; reported, never a failure). The read and the comparison are machine work on the observe step; the packet is the record the series is read from. DRIFT or ABSENT also raises the estate alarm dns_drift:<zone>, refreshed on later readings rather than twinned."
+# department stays until boss_jobs::department reads the station owner.
 metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin" }
 
 [[workflow.step]]
@@ -44,6 +45,7 @@ metadata_defaults = { trigger_kind = "periodic", trigger_name = "dns-zone-observ
 [[workflow.step]]
 title = "observe"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.due.done"
 title_template = "Read the zone and compare it to the declaration"
 

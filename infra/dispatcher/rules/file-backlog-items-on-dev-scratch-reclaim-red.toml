@@ -42,6 +42,8 @@ problem repeated every hour is ONE item until someone closes it.
 """
 on_event = "jobs.job.closed"
 when = 'kind = "maintenance-dev-scratch-reclaim" AND outcome = "failed"'
+version = 2
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 [[rule.do]]
 handler = "maintenance.chore.file_reds"
 args = { step = "\"run\"", design = "\"5e5d4be8\"", area = "\"infra/cluster\"" }

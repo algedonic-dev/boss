@@ -76,6 +76,24 @@
 //! hourly tick reads no history it will not use. The alarm can be late;
 //! it cannot be false.
 //!
+//! A PACKET THAT WAITS ON ANOTHER IS NOT WAITING ON ITS AGENT (backlog
+//! d7c6223c). On 2026-12-04 close-a-period 3e486258's `period` step had
+//! sat ready on agent-claude 72.9h behind a block recorded through the
+//! block keys — David's answer fcd30538 Q2: the period step waits for the
+//! owner deposit to post — and this watch, which never read the block,
+//! filed an urgent alarm telling the agent to do the step that answer
+//! forbids. So, read through `boss_jobs::block` (one definition, the one
+//! urgent-first and the boards already read):
+//! - a packet carrying a live `waiting_on` has none of its steps judged;
+//!   they are counted in the journal, and an open alarm for one of them is
+//!   withdrawn like any other end of a wait;
+//! - once a block ends, its clear's recorded instant
+//!   (`waiting_on_cleared.at`) is a third lower bound on the wait, so the
+//!   hours spent behind the block never count against the agent. A clear
+//!   that recorded no instant dates nothing, and the first two bounds
+//!   stand as before — an alarm that may come early on such a packet,
+//!   rather than one that never comes.
+//!
 //! WHICH STEPS. `ready` or `active`, assigned to an id the agents
 //! registry (`GET /api/agents`) names as an agent's id or alias. An
 //! empty registry is refused, never read as "no agents": a dark or
@@ -86,8 +104,8 @@
 //! a step whose alarm is open, or was closed by a person, is not alarmed
 //! again, so a person's close is final and no tick nags. An OPEN alarm
 //! whose step no longer waits (completed, reassigned to a person, its
-//! packet closed, its workflow no longer declared, its step no longer
-//! bounded) is withdrawn at the step the alarm waits on
+//! packet closed or now waiting on a recorded block, its workflow no
+//! longer declared, its step no longer bounded) is withdrawn at the step the alarm waits on
 //! (`common::retraction`), stamped `cleared_by` this handler — and that
 //! withdrawal ENDS the episode rather than settling the step. Review
 //! 677d1c9e P1: on a car pinned to ship-a-change v17, landed-review's 2.0
@@ -386,7 +404,8 @@ pub struct Overdue {
     pub slug: String,
     pub status: String,
     pub assignee: String,
-    /// The later of the packet's last movement and the step's assignment.
+    /// The latest of the packet's last movement, the step's assignment
+    /// and the end of the packet's last block.
     pub since: DateTime<Utc>,
     pub waited_hours: f64,
     pub bound_hours: f64,
@@ -395,12 +414,14 @@ pub struct Overdue {
     pub bound_source: String,
 }
 
-/// What one workflow's judgement read: the late steps, and how many
-/// watched steps it could not judge for want of a bound.
+/// What one workflow's judgement read: the late steps, how many watched
+/// steps it could not judge for want of a bound, and how many it did not
+/// judge because their packet waits on a recorded block.
 #[derive(Debug, Default, PartialEq)]
 pub struct Judged {
     pub late: Vec<Overdue>,
     pub unbounded: usize,
+    pub blocked: usize,
 }
 
 /// step id → the instant its hold began ([`assigned_since`]).
@@ -409,10 +430,13 @@ pub type Held = BTreeMap<String, DateTime<Utc>>;
 /// The late steps among one declaration's open packets. Each watched
 /// step's bound is its pinned version's (`bounds`, from
 /// [`pinned_bounds`]), else the declaration's default, else it is not
-/// judged and counted. Its wait runs from the later of the packet's last
-/// movement and its assignment (`held`; a step absent there is dated by
-/// the packet alone). Pure. A packet whose age cannot be read is
-/// skipped — "I cannot tell how old this is" is not "late".
+/// judged and counted. Its wait runs from the latest of the packet's last
+/// movement, its assignment (`held`; a step absent there is dated by the
+/// packet alone) and the recorded end of the packet's last block. A
+/// packet that waits on a block now is not judged, and its watched steps
+/// are counted as `blocked` (backlog d7c6223c). Pure. A packet whose age
+/// cannot be read is skipped — "I cannot tell how old this is" is not
+/// "late".
 pub fn overdue_steps(
     workflow: &str,
     watch: &Watch,
@@ -423,10 +447,17 @@ pub fn overdue_steps(
     now: DateTime<Utc>,
 ) -> Judged {
     let mut out = Judged::default();
+    let no_metadata = Json::Null;
     for job in packets {
+        let metadata = job.get("metadata").unwrap_or(&no_metadata);
+        if boss_jobs::block::waits_on(metadata).is_some() {
+            out.blocked += watched_steps(watch, job, agents).count();
+            continue;
+        }
         let Some(moved) = last_moved(job, None) else {
             continue;
         };
+        let moved = boss_jobs::block::cleared_at(metadata).map_or(moved, |end| moved.max(end));
         let version = job.get("workflow_version").and_then(Json::as_i64);
         for step in watched_steps(watch, job, agents) {
             let since = held
@@ -470,8 +501,8 @@ pub fn alarm_body(o: &Overdue, owner: &str, now: DateTime<Utc>, rule: &str) -> J
     let detail = format!(
         "Raised by {HANDLER} (rule {rule}, backlog 078ddcb0) at {now}: step `{slug}` of \
          {workflow} packet {packet} ({title}) is {status} and assigned to {assignee}, and has \
-         waited on it since {since} (the later of its assignment and the packet's last \
-         movement) — {waited}h, past the step's {bound}h bound ({source}). An agent acts only when a session reads its queue, so a step on an \
+         waited on it since {since} (the latest of its assignment, the packet's last \
+         movement and the end of the packet's last block) — {waited}h, past the step's {bound}h bound ({source}). An agent acts only when a session reads its queue, so a step on an \
          agent that no session reads waits in silence; this alarm is that read. Do the step — \
          `boss orient` lists it first under MY WORK. This alarm refuses nothing, and it is \
          withdrawn once the step no longer waits on an agent.",
@@ -606,8 +637,8 @@ impl JobsAgentStepOverdue {
         let evidence = format!(
             "{HANDLER} read the declared workflows' open packets at {}: step {step_id} is no \
              longer a ready or active step held by an agent past its bound (completed, \
-             reassigned, its packet closed, its workflow no longer declared, or its step no \
-             longer bounded).",
+             reassigned, its packet closed, its packet now waits on a recorded block, its \
+             workflow no longer declared, or its step no longer bounded).",
             now.to_rfc3339()
         );
         match retraction(alarm) {
@@ -700,6 +731,9 @@ impl Handler for JobsAgentStepOverdue {
 
         let mut late: Vec<Overdue> = Vec::new();
         let mut unbounded = 0usize;
+        // Watched steps whose packet waits on a recorded block: not
+        // judged, and said so in the journal (backlog d7c6223c).
+        let mut blocked = 0usize;
         for (workflow, watch) in &declared {
             let packets = open_jobs_of_kind(&self.client, self.base(), workflow, rule).await?;
             // Each pinned version once, and only the ones a watched step
@@ -756,6 +790,7 @@ impl Handler for JobsAgentStepOverdue {
                 );
             }
             unbounded += judged.unbounded;
+            blocked += judged.blocked;
             late.extend(judged.late);
         }
 
@@ -803,6 +838,7 @@ impl Handler for JobsAgentStepOverdue {
             rule,
             late = late.len(),
             unbounded,
+            blocked,
             raised,
             withdrawn,
             "{HANDLER}: read {} declared workflow(s)",
@@ -963,6 +999,176 @@ mod tests {
             at(NOW),
         );
         assert!(judged.late.is_empty(), "{judged:?}");
+    }
+
+    /// A payout packet carrying the block 3e486258 carried (backlog
+    /// d7c6223c): `waiting_on` another packet, with why, who and when.
+    fn blocked(mut p: Json) -> Json {
+        let block = boss_jobs::block::block_patch(
+            "0c6b001c-eebe-421e-859c-52dc5286d2b4",
+            None,
+            "David, fcd30538 Q2: the period step waits for the owner deposit to post.",
+            "claude-b",
+            "2026-09-21T01:15:00Z",
+        );
+        for (k, v) in block.as_object().unwrap() {
+            p["metadata"][k] = v.clone();
+        }
+        p
+    }
+
+    /// THE CASE (backlog d7c6223c). close-a-period 3e486258's `period`
+    /// step sat ready on agent-claude 72.9h behind a RECORDED block — David
+    /// had answered that it waits for the owner deposit — and the watch,
+    /// which never read the block, filed an urgent alarm telling the agent
+    /// to do the step that answer forbids. A packet that waits on another
+    /// packet is not waiting on its agent: not late, and counted.
+    #[test]
+    fn a_packet_waiting_on_a_recorded_block_is_not_late() {
+        let packets = vec![
+            blocked(payout(
+                "held",
+                "2026-09-21T01:10:00Z",
+                "ready",
+                "agent-claude",
+            )),
+            payout("free", "2026-09-21T01:10:00Z", "ready", "agent-claude"),
+        ];
+        let judged = overdue_steps(
+            "receive-a-payout",
+            &whole(4),
+            &packets,
+            &Bounds::new(),
+            &Held::new(),
+            &agents(),
+            at(NOW),
+        );
+        let ids: Vec<&str> = judged.late.iter().map(|o| o.packet.as_str()).collect();
+        assert_eq!(ids, vec!["free"], "{judged:?}");
+        assert_eq!(judged.blocked, 1, "the blocked step is counted, not lost");
+        // A cleared edge is `""` (block.rs): that packet waits on nothing.
+        let mut cleared = payout("cleared", "2026-09-21T01:10:00Z", "ready", "agent-claude");
+        cleared["metadata"]["waiting_on"] = json!("");
+        let judged = overdue_steps(
+            "receive-a-payout",
+            &whole(4),
+            &[cleared],
+            &Bounds::new(),
+            &Held::new(),
+            &agents(),
+            at(NOW),
+        );
+        assert_eq!(judged.late.len(), 1, "{judged:?}");
+        assert_eq!(judged.blocked, 0);
+    }
+
+    /// The same packet once its block ends is judged from the END, as the
+    /// clear recorded it (`waiting_on_cleared.at`): the hours it spent
+    /// waiting on another packet were never the agent's. A clear that
+    /// recorded no instant dates nothing, and the wait reads from the
+    /// packet's own bounds as before.
+    #[test]
+    fn a_cleared_block_dates_the_wait_from_its_clearing() {
+        let clear = |when: Option<&str>| {
+            let mut p = blocked(payout(
+                "p1",
+                "2026-09-21T01:10:00Z",
+                "ready",
+                "agent-claude",
+            ));
+            let patch = boss_jobs::block::clear_patch(&p["metadata"], "deposit posted", "x", when);
+            for (k, v) in patch.as_object().unwrap() {
+                if v.is_null() {
+                    p["metadata"].as_object_mut().unwrap().remove(k);
+                } else {
+                    p["metadata"][k] = v.clone();
+                }
+            }
+            overdue_steps(
+                "receive-a-payout",
+                &whole(4),
+                &[p],
+                &Bounds::new(),
+                &Held::new(),
+                &agents(),
+                at(NOW),
+            )
+        };
+        let recent = clear(Some("2026-09-23T14:00:00Z"));
+        assert!(recent.late.is_empty(), "2h since the clear: {recent:?}");
+        assert_eq!(recent.blocked, 0);
+        let earlier = clear(Some("2026-09-23T10:00:00Z"));
+        assert_eq!(earlier.late.len(), 1, "{earlier:?}");
+        assert_eq!(earlier.late[0].since, at("2026-09-23T10:00:00Z"));
+        assert_eq!(earlier.late[0].waited_hours, 6.0);
+        let undated = clear(None);
+        assert_eq!(undated.late.len(), 1, "{undated:?}");
+        assert_eq!(undated.late[0].since, at("2026-09-21T01:10:00Z"));
+        // A packet that moved AFTER the clear reads from its movement.
+        let mut moved = blocked(payout(
+            "p2",
+            "2026-09-21T01:10:00Z",
+            "ready",
+            "agent-claude",
+        ));
+        moved["metadata"]["waiting_on"] = json!("");
+        moved["metadata"]["waiting_on_cleared"] = json!({"at": "2026-09-22T00:00:00Z"});
+        moved["steps"][0]["completed_at"] = json!("2026-09-23T10:30:00Z");
+        let judged = overdue_steps(
+            "receive-a-payout",
+            &whole(4),
+            &[moved],
+            &Bounds::new(),
+            &Held::new(),
+            &agents(),
+            at(NOW),
+        );
+        assert_eq!(judged.late[0].since, at("2026-09-23T10:30:00Z"));
+    }
+
+    /// End to end: the blocked packet files nothing, and an alarm already
+    /// open for its step is withdrawn through the alarm's own triage step,
+    /// the way every other end of a wait withdraws one.
+    #[tokio::test]
+    async fn a_blocked_packet_files_no_alarm_and_withdraws_an_open_one() {
+        let held = || {
+            listing(vec![blocked(payout(
+                "p1",
+                "2026-09-21T01:10:00Z",
+                "ready",
+                "agent-claude",
+            ))])
+        };
+        let stub = listing_stub::serve(vec![
+            (AGENTS, agents_listing()),
+            (OPEN, held()),
+            (P1_EVENTS, no_history()),
+            (ALARMS, listing(vec![])),
+        ])
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+
+        let stub = listing_stub::serve(vec![
+            (AGENTS, agents_listing()),
+            (OPEN, held()),
+            (P1_EVENTS, no_history()),
+            (ALARMS, listing(vec![alarm_row("p1-post", "open", "ready")])),
+        ])
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 2, "the merge, then the flip: {sent:?}");
+        assert_eq!(sent[0].0, "PATCH /api/jobs/al-1/steps/al-1-triage/metadata");
+        assert_eq!(sent[0].1["cleared_by"], HANDLER);
+        assert!(
+            sent[0].1["evidence"]
+                .as_str()
+                .is_some_and(|e| e.contains("waits on a recorded block")),
+            "the withdrawal names the block as a reason: {:?}",
+            sent[0].1
+        );
+        assert_eq!(sent[1].0, "PUT /api/jobs/al-1/steps/al-1-triage");
     }
 
     #[test]

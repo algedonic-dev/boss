@@ -334,6 +334,7 @@ async fn direct_first_record_actor_assertions_are_checked_by_the_real_http_bound
             } else {
                 vec![key.into()]
             },
+            expected_step: None,
             guarded_keys: if key == model::ATTEMPT {
                 vec![key.into()]
             } else {
@@ -408,6 +409,7 @@ async fn a_same_id_attempt_rewrite_by_another_principal_is_refused_at_the_http_b
         )]),
         patch: serde_json::Map::from_iter([(model::ATTEMPT.into(), attempt(state))]),
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: if guarded {
             vec![model::ATTEMPT.into()]
         } else {
@@ -495,6 +497,7 @@ async fn a_replaced_attempt_id_reposted_under_a_new_actor_is_refused_and_writes_
         )]),
         patch: serde_json::Map::from_iter([(model::ATTEMPT.into(), next)]),
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: if guarded {
             vec![model::ATTEMPT.into()]
         } else {

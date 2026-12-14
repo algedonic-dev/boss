@@ -34,7 +34,8 @@ adds no routing beyond the release, which returns the step to `ready`
 and unassigned under its own authority role — the state a claim takes
 it from — and it refuses nothing and dispatches nothing.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.assigned.*"
 [[rule.do]]
 handler = "jobs.release_executor_refused"

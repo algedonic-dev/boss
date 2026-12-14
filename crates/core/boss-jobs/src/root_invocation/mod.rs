@@ -9,12 +9,17 @@
 //! (`admit`), not from the actor row that later owners overwrite.
 
 use async_trait::async_trait;
-use boss_core::{actor::ActorId, job::JobId, publisher::EventStamp};
+use boss_core::{
+    actor::ActorId,
+    job::{Job, JobId, JobStatus},
+    publisher::EventStamp,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::agents::{AgentRow, types::is_agent_id};
+use crate::port::JobsRepository;
 use crate::station_claim::AuthenticatedSelectionIngress;
 
 /// A root ownership key resolved by the server from an authenticated actor.
@@ -175,6 +180,8 @@ pub enum OwnershipError {
     UnregisteredActor,
     #[error("authenticated actor matches more than one registered agent row")]
     AmbiguousActor,
+    #[error("no root ownership record exists for the authenticated actor")]
+    OwnershipMissing,
     #[error("root ownership generation changed")]
     GenerationChanged,
     #[error(
@@ -187,6 +194,10 @@ pub enum OwnershipError {
     },
     #[error("native lifecycle is unknown, stopped, stale or does not match this invocation")]
     LifecycleUnproved,
+    #[error("the bound work-session packet is missing")]
+    WorkSessionMissing,
+    #[error("the bound packet is not a real open work-session for the authenticated actor")]
+    WorkSessionMismatch,
     #[error("root observation moved backwards")]
     ObservationRegressed,
     #[error("request identity was already recorded with different input")]
@@ -199,6 +210,16 @@ pub enum OwnershipError {
     OriginalReceiptChanged,
     #[error("root ownership renewal expired; expiry does not prove the old root stopped")]
     Expired,
+    #[error("the filer is not a lifecycle observer granted this adapter")]
+    ObserverUnauthorized,
+    #[error("a lifecycle observer must be isolated from every root executor it could attest")]
+    ObserverNotIsolated,
+    #[error("this lifecycle evidence was already attested; a replay is not a new observation")]
+    ObservationReplayed,
+    #[error(
+        "an executor of this adapter, or a lifecycle observer, may not grant the adapter's observer"
+    )]
+    GrantorNotIsolated,
 }
 
 /// A refusal before recording, or an unconfirmed write boundary. The complete
@@ -454,6 +475,55 @@ pub fn check_current(
     Ok(())
 }
 
+/// Read only the work-session named by the current root binding. The owning
+/// boundary supplies the authenticated canonical actor, its authoritative
+/// registry view and the read's time. A session recorded under a unique alias
+/// still belongs to that canonical actor. There is no actor-wide lookup.
+///
+/// This is a read, with separately read ownership and job snapshots. A writer
+/// or queue-driving operation must revalidate the binding, generation and
+/// target under its own transaction and existing policy.
+pub async fn read_bound_work_session(
+    ownership: &dyn RootOwnershipRepository,
+    jobs: &dyn JobsRepository,
+    agents: &[AgentRow],
+    caller: &CanonicalRootActor,
+    binding: &RootBinding,
+    generation: u64,
+    now: DateTime<Utc>,
+) -> Result<Job, OwnershipError> {
+    if caller.actor_id() != &binding.actor {
+        return Err(OwnershipError::ActorMismatch);
+    }
+    validate_binding(binding)?;
+    let state = ownership
+        .read(caller.actor_id())
+        .await?
+        .ok_or(OwnershipError::OwnershipMissing)?;
+    if state.latest.request.binding.actor != binding.actor {
+        return Err(OwnershipError::Invalid);
+    }
+    check_current(&state, binding, generation, now)?;
+
+    let session = jobs
+        .get_job(&binding.work_session)
+        .await
+        .map_err(|_| OwnershipError::Unavailable)?
+        .ok_or(OwnershipError::WorkSessionMissing)?;
+    let same_actor = session.metadata["actor"].as_str().is_some_and(|actor| {
+        matches!(CanonicalRootActor::from_registry(agents, actor), Ok(actor) if &actor == caller)
+    });
+    if session.id != binding.work_session
+        || session.kind != "work-session"
+        || session.status != JobStatus::Open
+        || !session.partition.is_real()
+        || !same_actor
+    {
+        return Err(OwnershipError::WorkSessionMismatch);
+    }
+    Ok(session)
+}
+
 /// Shared service algorithm for the eventual authenticated boundary and its
 /// persistence adapter. This function grants no policy or queue authority.
 /// The trusted factory mints the existing wall-clock EventStamp AFTER native
@@ -583,6 +653,8 @@ fn validate_receipt(
 
 #[cfg(test)]
 mod tests;
+
+pub mod observer;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;

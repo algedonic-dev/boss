@@ -16,7 +16,8 @@ unconverged cluster is a system of record telling you about a
 commit that is no longer true. (Ratchet history: 42 -> 45,
 2026-08-14, migration 122.)
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "daily", anchor_date = "2026-08-14" }
 # One outstanding packet per target (0517387b): yesterday's sweep
 # still open means today has nothing new to say - spawning a twin

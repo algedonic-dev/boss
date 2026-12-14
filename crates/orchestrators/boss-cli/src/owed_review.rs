@@ -1,6 +1,5 @@
-//! AN OWED REVIEW AND A CHANGES REPAIR OUTRANK A NEW BUILD, AT THE
-//! URGENT-FIRST DOOR (backlog 544984e5; design 3f6b579f D1, as David
-//! amended it 2026-11-25/26).
+//! AN OWED REVIEW OUTRANKS A NEW BUILD, AT THE URGENT-FIRST DOOR (backlog
+//! 544984e5; design 3f6b579f D1, as David amended it 2026-11-25/26).
 //!
 //! THE CASE. Measured 2026-11-25: from 18:56Z to 00:00Z no train arrived
 //! and the held pile rose from 25 cars to 30, while builder slots ran 3-4
@@ -14,21 +13,21 @@
 //! at 23:35Z to put re-reviews first could not be carried out, and the
 //! interim was five `boss job priority` raises by hand.
 //!
-//! TWO LIFTS, capped at urgent, applied to the rank the
-//! door judges the dispatched step at, before it asks what else waits:
+//! ONE LIFT, capped at urgent, applied to the rank the door judges the
+//! dispatched step at, before it asks what else waits: A REVIEW OWED ON A
+//! CAR — a held car's `review`, first or after CHANGES, or a landed car's
+//! `landed-review` — ranks urgent while the yard's held pile is at or over
+//! `held_review_bound`, the delivery policy's (D1 rule 2). One read, `GET
+//! /api/yard/status`, which serves the pile (`held_cars`) and the policy
+//! that bounds it (`policy.held_review_bound`) side by side, so the count
+//! and the bound cannot come from two moments.
 //!
-//!   - A REPAIR AFTER CHANGES ranks as its car's item plus one level (D1
-//!     rule 3): the in-flight door's [`crate::dispatch::Repair`] of origin
-//!     `Review` (backlog 99b7ae76), a car whose newest review asked for
-//!     changes at the head it stands at. No read: the repair is already
-//!     judged by the time the door runs.
-//!   - A REVIEW OWED ON A CAR — a held car's `review`, first or after
-//!     CHANGES, or a landed car's `landed-review` — ranks urgent while the
-//!     yard's held pile is at or over `held_review_bound`, the delivery
-//!     policy's (D1 rule 2). One read, `GET /api/yard/status`, which serves
-//!     the pile (`held_cars`) and the policy that bounds it
-//!     (`policy.held_review_bound`) side by side, so the count and the
-//!     bound cannot come from two moments.
+//! A REPAIR AFTER CHANGES IS NOT LIFTED (backlog 8756ed61; design 374a5dac
+//! Q1, answered A by David 2026-12-12). D1 rule 3 ranked it as its car's
+//! item plus one level, so a standard repair outranked every fresh urgent
+//! build; measured 2026-12-12, 37 standard repairs stood ahead of 14 fresh
+//! urgent builds on the live build queue, undrained in 80 days. It keeps its
+//! item's rank here and in the queue, and drains first only within it.
 //!
 //! THE PILE is the held cars a REVIEWER can move: `held_cars` of kind
 //! `operator`, a hold on the review step. A car held because its dock
@@ -47,15 +46,12 @@
 //! the SAME rank) is an ordering of a queue, where this is the door's
 //! admission of one target — `boss_jobs::station_queue::Owed`, the order
 //! the station pull `dispatch --next` takes. Rule 4 (the door and the
-//! pull reading one ranking): the CHANGES repair's lift is ONE function,
-//! `station_queue::changes_repair_rank`. Named dispatch and station pulls
-//! use the station scale before applying that lift. A scheduled item's
-//! repair ranks as standard, and a standard item's repair ranks as urgent.
+//! pull reading one ranking) holds with no function to share: a CHANGES
+//! repair ranks at its item's own priority in named dispatch, in the
+//! station pull and in the queue alike.
 
+use boss_core::job::Priority;
 use serde_json::Value;
-
-/// The ceiling for a lift in [`boss_jobs::station_queue::priority_rank`]'s scale.
-pub(crate) const URGENT: u8 = 1;
 
 /// Is `slug` on a packet of `kind` a review owed on a car — the held
 /// car's `review` (its first, or its re-review after CHANGES) or the
@@ -134,40 +130,24 @@ pub(crate) fn pile(yard: &Value) -> Pile {
 
 /// The rank the urgent-first door judges this dispatch at, and the line
 /// that says why when a lift applied or could not be judged. `rank` is
-/// the step's own ([`crate::urgent_first::rank`]); `repair` is the
-/// in-flight door's verdict on the dispatched item.
-pub(crate) async fn door_rank<F, Fut>(
+/// the step's own ([`crate::urgent_first::effective_priority`]); a CHANGES
+/// repair keeps it (backlog 8756ed61).
+pub(crate) async fn door_priority<F, Fut>(
     get: &F,
-    rank: u8,
+    priority: Priority,
     kind: &str,
     slug: &str,
     packet: &str,
-    repair: Option<&crate::dispatch::Repair>,
-) -> (u8, Option<String>)
+) -> (Priority, Option<String>)
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    if rank <= URGENT {
-        return (rank, None);
-    }
-    if let Some(r) = repair.filter(|r| r.origin == crate::dispatch::RepairOrigin::Review) {
-        // The same lift as the station queue (D1 rule 4).
-        let lifted = boss_jobs::station_queue::changes_repair_rank(rank);
-        return (
-            lifted,
-            Some(format!(
-                "boss dispatch: `{slug}` on {} is the repair car {}'s review asked for changes \
-                 on — it ranks one level above its item, as {} work (design 3f6b579f D1, \
-                 backlog 544984e5)",
-                id8(packet),
-                id8(&r.car),
-                crate::urgent_first::word(lifted)
-            )),
-        );
+    if priority.number() >= Priority::Urgent.number() {
+        return (priority, None);
     }
     if !owed_review(kind, slug) {
-        return (rank, None);
+        return (priority, None);
     }
     const YARD: &str = "/api/yard/status";
     let read = match get(YARD.to_string()).await {
@@ -177,7 +157,7 @@ where
     };
     match read {
         Pile::Read { held, bound } if held as u64 >= bound => (
-            URGENT,
+            Priority::Urgent,
             Some(format!(
                 "boss dispatch: `{slug}` on {} is a review owed on a car, and the yard holds \
                  {held} held car(s), at or over the delivery policy's held_review_bound of \
@@ -185,9 +165,9 @@ where
                 id8(packet)
             )),
         ),
-        Pile::Read { .. } => (rank, None),
+        Pile::Read { .. } => (priority, None),
         Pile::Unread(why) => (
-            rank,
+            priority,
             Some(format!(
                 "boss dispatch: the held pile could not be read ({why}) — this review owed on \
                  a car keeps its item's rank"
@@ -199,7 +179,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch::{Repair, RepairOrigin};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -242,19 +221,6 @@ mod tests {
             })
         };
         (get, seen)
-    }
-
-    fn repair(origin: RepairOrigin) -> Repair {
-        Repair {
-            origin,
-            car: CAR.into(),
-            branch: "fix/the-car".into(),
-            head: "1".repeat(40),
-            continuation_head: None,
-            review: "fae63341-0000-4000-8000-000000000002".into(),
-            gate_run: String::new(),
-            findings: String::new(),
-        }
     }
 
     const CAR_KIND: &str = boss_jobs::regions::CAR_KIND;
@@ -345,12 +311,25 @@ mod tests {
     #[tokio::test]
     async fn the_door_lifts_on_the_full_dock_and_says_unread_on_a_scoped_one() {
         let (full, _) = reader(Some(yard(10, 0, json!(10))));
-        let (rank, _) = door_rank(&full, 2, CAR_KIND, boss_jobs::car::REVIEW_SLUG, CAR, None).await;
-        assert_eq!(rank, URGENT, "ten held at a bound of ten");
+        let (rank, _) = door_priority(
+            &full,
+            Priority::Standard,
+            CAR_KIND,
+            boss_jobs::car::REVIEW_SLUG,
+            CAR,
+        )
+        .await;
+        assert_eq!(rank, Priority::Urgent, "ten held at a bound of ten");
         let (slice, _) = reader(Some(scoped(yard(9, 0, json!(10)))));
-        let (rank, said) =
-            door_rank(&slice, 2, CAR_KIND, boss_jobs::car::REVIEW_SLUG, CAR, None).await;
-        assert_eq!(rank, 2, "a slice lifts nothing");
+        let (rank, said) = door_priority(
+            &slice,
+            Priority::Standard,
+            CAR_KIND,
+            boss_jobs::car::REVIEW_SLUG,
+            CAR,
+        )
+        .await;
+        assert_eq!(rank, Priority::Standard, "a slice lifts nothing");
         let said = said.expect("a scoped pile is said, not silent");
         assert!(said.contains("could not be read"), "{said}");
         assert!(said.contains("scoped"), "{said}");
@@ -367,8 +346,8 @@ mod tests {
             (boss_jobs::car::LANDED_REVIEW_SLUG, 10),
         ] {
             let (get, _) = reader(Some(yard(held, 0, json!(10))));
-            let (rank, said) = door_rank(&get, 2, CAR_KIND, slug, CAR, None).await;
-            assert_eq!(rank, URGENT, "{slug} with {held} held");
+            let (rank, said) = door_priority(&get, Priority::Standard, CAR_KIND, slug, CAR).await;
+            assert_eq!(rank, Priority::Urgent, "{slug} with {held} held");
             let said = said.expect("the lift is said");
             assert!(said.contains(&format!("{held} held")), "{said}");
             assert!(said.contains("held_review_bound of 10"), "{said}");
@@ -380,8 +359,15 @@ mod tests {
     #[tokio::test]
     async fn under_the_bound_an_owed_review_keeps_its_rank() {
         let (get, seen) = reader(Some(yard(9, 5, json!(10))));
-        let got = door_rank(&get, 2, CAR_KIND, boss_jobs::car::REVIEW_SLUG, CAR, None).await;
-        assert_eq!(got, (2, None));
+        let got = door_priority(
+            &get,
+            Priority::Standard,
+            CAR_KIND,
+            boss_jobs::car::REVIEW_SLUG,
+            CAR,
+        )
+        .await;
+        assert_eq!(got, (Priority::Standard, None));
         assert_eq!(*seen.lock().unwrap(), vec!["/api/yard/status".to_string()]);
     }
 
@@ -389,60 +375,42 @@ mod tests {
     #[tokio::test]
     async fn an_unread_yard_lifts_nothing_and_says_so() {
         let (get, _) = reader(None);
-        let (rank, said) =
-            door_rank(&get, 2, CAR_KIND, boss_jobs::car::REVIEW_SLUG, CAR, None).await;
-        assert_eq!(rank, 2);
+        let (rank, said) = door_priority(
+            &get,
+            Priority::Standard,
+            CAR_KIND,
+            boss_jobs::car::REVIEW_SLUG,
+            CAR,
+        )
+        .await;
+        assert_eq!(rank, Priority::Standard);
         let said = said.expect("an unread pile is said");
         assert!(said.contains("/api/yard/status"), "{said}");
         assert!(said.contains("keeps its item's rank"), "{said}");
     }
 
-    /// RULE 3: the repair a CHANGES review asked for ranks one level above
-    /// its standard item — urgent — with no read; any other repair (a red
-    /// dock re-gate, an unfinished car) is not a CHANGES repair and keeps
-    /// its rank.
+    /// A CHANGES REPAIR KEEPS ITS ITEM'S RANK (backlog 8756ed61; design
+    /// 374a5dac, David 2026-12-12, retiring D1 rule 3's lift a level up).
+    /// The build a CHANGES review returned is judged at its item's own
+    /// rank, as the queue ranks it, so a scheduled item's repair stays
+    /// scheduled and a standard one's stays standard — the door refuses it
+    /// URGENT FIRST while its caller holds urgent work — and it costs no
+    /// read.
     #[tokio::test]
-    async fn a_changes_repair_ranks_one_level_above_its_item_without_a_read() {
+    async fn a_changes_repair_keeps_its_items_rank_without_a_read() {
         let (get, seen) = reader(None);
-        let fix = repair(RepairOrigin::Review);
-        let (rank, said) =
-            door_rank(&get, 2, "backlog-item", "build", "6e6ab9ac", Some(&fix)).await;
-        assert_eq!(rank, URGENT);
-        let said = said.expect("the lift is said");
-        assert!(said.contains(&CAR[..8]), "{said}");
-        assert!(said.contains("asked for changes"), "{said}");
-        // The lift is the queue's own (`station_queue::changes_repair_rank`,
-        // the order `--next` pulls in), on the door's scale.
-        assert_eq!(
-            rank,
-            boss_jobs::station_queue::changes_repair_rank(2),
-            "the door and the queue read one lift"
-        );
-        assert!(said.contains("as urgent work"), "{said}");
-        for origin in [
-            RepairOrigin::DockRed,
-            RepairOrigin::Build,
-            RepairOrigin::ReturnedGate,
+        for (priority, expected) in [
+            ("scheduled", Priority::Scheduled),
+            ("standard", Priority::Standard),
         ] {
-            let other = repair(origin);
-            let got = door_rank(&get, 2, "backlog-item", "build", "6e6ab9ac", Some(&other)).await;
-            assert_eq!(got, (2, None));
+            let item = json!({"kind": "backlog-item", "priority": priority});
+            let rank = crate::urgent_first::effective_priority(&get, &item)
+                .await
+                .unwrap();
+            let got = door_priority(&get, rank, "backlog-item", "build", "6e6ab9ac").await;
+            assert_eq!(got, (expected, None), "CHANGES repair of a {priority} item");
         }
         assert!(seen.lock().unwrap().is_empty(), "a repair needs no read");
-    }
-
-    #[tokio::test]
-    async fn a_scheduled_review_repair_keeps_the_urgent_first_check() {
-        let (get, seen) = reader(None);
-        let repair = repair(RepairOrigin::Review);
-        for (priority, expected) in [("scheduled", 2), ("standard", 1)] {
-            let item = json!({"kind": "backlog-item", "priority": priority});
-            let rank = crate::urgent_first::rank(&get, &item).await.unwrap();
-            let (rank, _) =
-                door_rank(&get, rank, "backlog-item", "build", CAR, Some(&repair)).await;
-            assert_eq!(rank, expected, "CHANGES repair of a {priority} item");
-        }
-        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// Work already urgent or an emergency is never touched, and costs no
@@ -450,21 +418,19 @@ mod tests {
     #[tokio::test]
     async fn urgent_work_and_a_plain_build_are_left_as_they_are() {
         let (get, seen) = reader(Some(yard(30, 0, json!(10))));
-        let fix = repair(RepairOrigin::Review);
-        for rank in [0, 1] {
-            let got = door_rank(
-                &get,
-                rank,
-                CAR_KIND,
-                boss_jobs::car::REVIEW_SLUG,
-                CAR,
-                Some(&fix),
-            )
-            .await;
+        for rank in [Priority::Emergency, Priority::Urgent] {
+            let got = door_priority(&get, rank, CAR_KIND, boss_jobs::car::REVIEW_SLUG, CAR).await;
             assert_eq!(got, (rank, None));
         }
-        let got = door_rank(&get, 2, "backlog-item", "build", "6e6ab9ac", None).await;
-        assert_eq!(got, (2, None));
+        let got = door_priority(
+            &get,
+            Priority::Standard,
+            "backlog-item",
+            "build",
+            "6e6ab9ac",
+        )
+        .await;
+        assert_eq!(got, (Priority::Standard, None));
         assert!(
             seen.lock().unwrap().is_empty(),
             "{:?}",

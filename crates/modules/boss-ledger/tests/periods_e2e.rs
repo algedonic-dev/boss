@@ -13,6 +13,9 @@ use uuid::Uuid;
 #[path = "support/reopening.rs"]
 mod reopening;
 
+#[path = "support/locked_year.rs"]
+mod locked_year;
+
 async fn reviewed_unlock(db: &TestDb, id: Uuid) {
     let period = list_periods(&db.pool)
         .await
@@ -101,9 +104,7 @@ async fn an_approved_year_reopening_still_refuses_without_clearing_the_lock() {
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) VALUES ($1, 'year', '2090-01-01', '2090-12-31', 'open')")
         .bind(id).execute(&db.pool).await.unwrap();
-    lock_period(&db.pool, id, "emp-founder", &stamp(), "test")
-        .await
-        .unwrap();
+    locked_year::lock_as_closed(&db.pool, id).await;
     let period = list_periods(&db.pool)
         .await
         .unwrap()
@@ -122,6 +123,37 @@ async fn an_approved_year_reopening_still_refuses_without_clearing_the_lock() {
         .is_err()
     );
     assert_eq!(list_periods(&db.pool).await.unwrap()[0].status, "locked");
+}
+
+/// Review B1 of car 84767b8b: `lock_period` is the month close, and it
+/// locked a year with no closing entry and no reviewed packet. Only the
+/// reviewed year close (design c2820008 D5) locks a year, so the month
+/// lock refuses one, writes nothing and records no lock event.
+#[tokio::test]
+async fn the_month_lock_refuses_a_year() {
+    let db = TestDb::new().await;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) VALUES ($1, 'year', '2090-01-01', '2090-12-31', 'open')")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let refused = lock_period(&db.pool, id, "emp-founder", &stamp(), "test").await;
+    assert!(
+        matches!(refused, Err(LedgerError::InvalidPayload { ref reason, .. }) if reason.contains("/close")),
+        "{refused:?}"
+    );
+    let period = list_periods(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert_eq!(period.status, "open");
+    assert!(period.locked_checksum.is_none());
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM event_outbox WHERE kind = 'ledger.period.locked'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0);
 }
 
 fn stamp() -> boss_core::publisher::EventStamp {

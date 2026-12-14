@@ -136,6 +136,85 @@ pub(crate) async fn bind_identity(
     crate::flow_resources_pg::finish_write(tx, outcome, "resource identity bind").await
 }
 
+/// The births of packets created naming `run` under `metadata.agent_run`,
+/// from both logs (an outbox row not yet relayed is still a birth). The
+/// predicate's link must be that key: the partial indexes of migration
+/// 20261213161500 serve exactly this expression, so the read stays one
+/// index probe per log inside the sweep's statement budget.
+const BIRTHS_SQL: &str = "SELECT payload FROM audit_log
+        WHERE kind IN ('jobs.job.created', 'jobs.job.updated')
+            AND payload #>> '{metadata,agent_run}' IS NOT NULL
+            AND left(payload #>> '{metadata,agent_run}', 36) = $1
+            AND kind = 'jobs.job.created'
+    UNION ALL
+    SELECT payload FROM event_outbox
+        WHERE kind IN ('jobs.job.created', 'jobs.job.updated')
+            AND payload #>> '{metadata,agent_run}' IS NOT NULL
+            AND left(payload #>> '{metadata,agent_run}', 36) = $1
+            AND kind = 'jobs.job.created'";
+
+/// Judge a lapsed claim's renewal from its run's stored record, in the
+/// sweep's transaction: the run packet with its steps, and every packet
+/// BORN linked to it (aaf5cafa: a link written later proves nothing).
+async fn run_renewal_in_tx(
+    tx: &mut PgConnection,
+    claim: &Claim,
+    now: chrono::DateTime<chrono::Utc>,
+    budget: Option<StatementBudget>,
+) -> Result<crate::run_progress::Renewal, JobsError> {
+    use crate::run_progress::{self as progress, Renewal};
+    if claim.workflow_kind != progress::RUN_KIND || claim.resolved_duration_ms.is_none() {
+        return Ok(Renewal::Lapse);
+    }
+    let guard = progress::LinkedProgress::agent_run();
+    if guard.link != "agent_run" {
+        return Ok(Renewal::Unknown(format!(
+            "linked progress names `{}`, which the births index does not serve",
+            guard.link
+        )));
+    }
+    refresh(tx, budget).await.map_err(storage)?;
+    let Some(run) = crate::postgres::get_job_on(&mut *tx, &claim.job_id).await? else {
+        return Ok(Renewal::Lapse);
+    };
+    refresh(tx, budget).await.map_err(storage)?;
+    let steps = crate::postgres::steps_for_jobs_on(&mut *tx, &[claim.job_id]).await?;
+    let source = progress::packet_json(&run, &steps);
+    let run_id = claim.job_id.to_string();
+    refresh(tx, budget).await.map_err(storage)?;
+    let births: Vec<Value> = sqlx::query_scalar(BIRTHS_SQL)
+        .bind(&run_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+    let mut ids: Vec<boss_core::job::JobId> = births
+        .iter()
+        .filter(|payload| {
+            guard.born_with(&json!({"kind": crate::events::JOB_CREATED, "payload": payload}))
+                == Some(run_id.as_str())
+        })
+        .filter_map(|payload| payload.get("id").and_then(Value::as_str))
+        .filter_map(|id| id.parse::<uuid::Uuid>().ok())
+        .map(boss_core::job::JobId::from_uuid)
+        .collect();
+    ids.sort_by_key(|id| *id.inner().as_uuid());
+    ids.dedup();
+    let mut linked = Vec::new();
+    if !ids.is_empty() {
+        refresh(tx, budget).await.map_err(storage)?;
+        let steps = crate::postgres::steps_for_jobs_on(&mut *tx, &ids).await?;
+        for id in &ids {
+            refresh(tx, budget).await.map_err(storage)?;
+            let Some(job) = crate::postgres::get_job_on(&mut *tx, id).await? else {
+                continue;
+            };
+            let own: Vec<_> = steps.iter().filter(|s| s.job_id == *id).cloned().collect();
+            linked.push(progress::packet_json(&job, &own));
+        }
+    }
+    Ok(progress::judge_renewal(claim, &source, &linked, now))
+}
+
 pub(crate) async fn sweep(
     pool: &PgPool,
     stamp: &EventStamp,
@@ -162,12 +241,35 @@ pub(crate) async fn sweep(
             let locked:Option<String>=sqlx::query_scalar("SELECT j.partition FROM steps s JOIN jobs j ON j.id=s.job_id WHERE s.id=$1 FOR UPDATE OF s SKIP LOCKED").bind(id).fetch_optional(&mut *tx).await.map_err(storage)?;
             let Some(partition)=locked else {continue;};
             refresh(&mut tx,budget).await.map_err(storage)?;
-            let body:Option<Value>=sqlx::query_scalar("SELECT body FROM step_resource_claims WHERE step_id=$1 AND active AND lease_until<=$2 FOR UPDATE").bind(id).bind(stamp.timestamp).fetch_optional(&mut *tx).await.map_err(storage)?;
-            let Some(body)=body else {continue;};let claim:Claim=serde_json::from_value(body).map_err(storage)?;claim.validate().map_err(storage)?;
+            let row:Option<(Value,Option<chrono::DateTime<chrono::Utc>>)>=sqlx::query_as("SELECT body,lease_until FROM step_resource_claims WHERE step_id=$1 AND active AND lease_until<=$2 FOR UPDATE").bind(id).bind(stamp.timestamp).fetch_optional(&mut *tx).await.map_err(storage)?;
+            let Some((body,stored))=row else {continue;};let claim:Claim=serde_json::from_value(body).map_err(storage)?;claim.validate().map_err(storage)?;
             // PostgreSQL timestamps carry microseconds; the immutable fact
             // retains the injected clock's full precision. Index candidates
-            // still need this canonical comparison before any mutation.
-            if claim.lease_until.is_none_or(|until|until>stamp.timestamp) {continue;}
+            // still need this canonical comparison before any mutation —
+            // against the live deadline, which a renewal moved past the
+            // frozen one (design 4b7a304d D1).
+            if leases::live_deadline(&claim,stored).is_none_or(|until|until>stamp.timestamp) {continue;}
+            // RENEWED BY THE RUN'S OWN PROGRESS (design 4b7a304d D1, item
+            // 740b25b2). An agent-run's lease is judged by the died rule's
+            // predicate, read here under this row lock on the server's
+            // clock: a run that moved since renews to its newest progress
+            // + 2 x the claim's duration, and only a run the died rule would
+            // judge silent lapses. No worker, gate or batch writer touches
+            // this row; the sweep already holds the lock, clock and grant.
+            match run_renewal_in_tx(&mut tx,&claim,stamp.timestamp,budget).await? {
+                crate::run_progress::Renewal::Unknown(why) => {
+                    tracing::warn!(step=%id,%why,"lease renewal judgement refused: neither renewed nor expired this tick");
+                    continue;
+                }
+                crate::run_progress::Renewal::Renew{progress_at,lease_until} => {
+                    refresh(&mut tx,budget).await.map_err(storage)?;
+                    sqlx::query("UPDATE step_resource_claims SET lease_until=$2 WHERE step_id=$1").bind(id).bind(lease_until).execute(&mut *tx).await.map_err(storage)?;
+                    let event=stamp.clone().with_partition(crate::postgres::parse_partition(&partition)).event(leases::LEASE_RENEWED,leases::renewal_payload(&claim,progress_at,lease_until,stamp.timestamp));
+                    boss_events::outbox::record_event_with_budget_in_tx(&mut tx,&event,budget).await.map_err(storage)?;
+                    continue;
+                }
+                crate::run_progress::Renewal::Lapse => {}
+            }
             for a in &claim.allocations {crate::declared_version::lock_and_read_newest_with_budget(&mut tx,"resource_pools","name",&a.pool,budget).await.map_err(storage)?;}
             let obligations=collect_stock_obligations_in_tx(&mut tx,&claim,budget).await?;
             store_stock_obligations_in_tx(&mut tx,&obligations,budget).await?;

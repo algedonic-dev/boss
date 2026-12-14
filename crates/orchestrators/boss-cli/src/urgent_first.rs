@@ -25,8 +25,8 @@
 //! refuses an answer that does not echo it (backlog fa402f71): the role
 //! half holds nothing the door counts, and past 1000 rows written
 //! between pages it made every dispatch refuse.
-//! Ranked by `top_board::priority_rank`, the drain order every
-//! other surface keeps. A candidate is then CONFIRMED with the reads a
+//! Ranked by the actual priority number, as in the station queue.
+//! A candidate is then CONFIRMED with the reads a
 //! dispatch of it would itself make — its packet, the cars that name it,
 //! the open runs that name it, and its kind's row when its step carries
 //! no projected block — because the queue row does not hold the facts
@@ -86,7 +86,6 @@
 use boss_core::job::Priority;
 use boss_dispatcher_handlers::handlers::jobs_urgent_pin_watch::{self as urgent_pin, Exit};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// The key on the STANDARD packet's metadata that records an override:
@@ -157,38 +156,43 @@ fn id8(id: &str) -> &str {
 }
 
 /// The rows of a `for=me` answer that may be the caller's urgent work
-/// waiting to be started: READY, ranked above standard — or a car's
+/// waiting to be started: READY, in a band that guards dispatch — or a car's
 /// review, whose rank is its item's and is read in [`confirm`] (review
 /// e22dd1c6 F1: every car is filed standard) — assigned or nominated to
 /// one of the ids the answer was read for, and not on the packet being
 /// dispatched. One row per step, in the drain order MY WORK and `--next`
 /// keep: rank, then admission, then id; so the reviews come last.
-pub(crate) fn queued<'a>(for_me: &'a Value, target: &str) -> Vec<&'a Value> {
+fn queued<'a>(for_me: &'a Value, target: &str) -> Result<Vec<&'a Value>, String> {
     let me = crate::top_board::for_ids(for_me);
     let mut seen = std::collections::BTreeSet::new();
     let car_review = |r: &Value| {
         text(r, "/workflow") == boss_jobs::regions::CAR_KIND
             && text(r, "/step/spec_slug") == boss_jobs::car::REVIEW_SLUG
     };
-    let mut rows: Vec<&Value> = for_me
+    let candidates = for_me
         .get("data")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|r| crate::top_board::priority_rank(r) < 2 || car_review(r))
         .filter(|r| text(r, "/step/status") == "ready")
         .filter(|r| me.iter().any(|m| m == text(r, "/step/assignee_id")))
-        .filter(|r| text(r, "/job_id") != target)
-        .filter(|r| seen.insert(text(r, "/step/id").to_string()))
-        .collect();
+        .filter(|r| text(r, "/job_id") != target);
+    let mut rows = Vec::new();
+    for candidate in candidates {
+        if (car_review(candidate) || guarded(packet_priority(candidate))?)
+            && seen.insert(text(candidate, "/step/id").to_string())
+        {
+            rows.push(candidate);
+        }
+    }
     rows.sort_by_key(|r| {
         (
-            crate::top_board::priority_rank(r),
+            std::cmp::Reverse(packet_priority(r).number()),
             text(r, "/opened_on").to_string(),
             text(r, "/job_id").to_string(),
         )
     });
-    rows
+    Ok(rows)
 }
 
 /// Why a queued urgent row is not the caller's to start now, judged on
@@ -233,7 +237,10 @@ pub(crate) fn excluded(
     if crate::dispatch::unheld_review_refusal(text(job, "/kind"), slug, step).is_some() {
         return Some("its car carries no hold — its review is owed after it lands".to_string());
     }
-    if let Some(state) = crate::orient::carried_items(cars, gates).whole.get(packet) {
+    if let Some(state) = crate::orient::carried_items(cars, gates, me)
+        .whole
+        .get(packet)
+    {
         return Some(state.clone());
     }
     if !crate::dispatch::is_delivery_read_back(job, step)
@@ -418,14 +425,14 @@ pub(crate) fn service_of(path: &str) -> Option<&'static str> {
     .find_map(|(prefix, service)| path.starts_with(prefix).then_some(service))
 }
 
-/// The word for a dispatch priority rank.
-pub(crate) fn word(rank: u8) -> &'static str {
-    match rank {
-        0 => "emergency",
-        1 => "urgent",
-        3 => "scheduled",
-        _ => "standard",
-    }
+fn packet_priority(packet: &Value) -> Priority {
+    boss_core::priority::on_wire(&packet["priority"]).unwrap_or(Priority::Standard)
+}
+
+/// The station selector's question too (design 9115467d Q1): one
+/// definition in boss-jobs, so the door and the pull cannot disagree.
+pub(crate) fn guarded(priority: Priority) -> Result<bool, String> {
+    boss_jobs::urgent_first::guarded(priority)
 }
 
 /// The item a car carries — the packet it closes, or one piece of.
@@ -445,24 +452,25 @@ fn car_item(job: &Value) -> Option<&str> {
 /// and its item's: every car is filed `standard` (boss-jobs car.rs), so
 /// the review a trust-boundary hold on an URGENT item waits for read as
 /// standard work and was refused. One read, for cars only; an item that
-/// cannot be read is an error. The station scale retains the scheduled
-/// level so that a CHANGES repair gets the same lift as a station pull.
-pub(crate) async fn rank<F, Fut>(get: &F, job: &Value) -> Result<u8, String>
+/// cannot be read is an error. This keeps the exact priority number
+/// for the shared CHANGES lift and the band's first-dispatch guard.
+pub(crate) async fn effective_priority<F, Fut>(get: &F, job: &Value) -> Result<Priority, String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let priority_rank = |packet: &Value| {
-        let priority = Priority::deserialize(&packet["priority"]).unwrap_or(Priority::Standard);
-        boss_jobs::station_queue::priority_rank(priority)
-    };
-    let own = priority_rank(job);
+    let own = packet_priority(job);
     let Some(item) = car_item(job) else {
         return Ok(own);
     };
     let path = format!("/api/jobs/{item}");
     match get(path.clone()).await {
-        Ok(Some(item)) => Ok(own.min(priority_rank(&item))),
+        // The station selector ranks a car by the same function
+        // (design 9115467d Q1).
+        Ok(Some(item)) => Ok(boss_jobs::urgent_first::rank(
+            own,
+            Some(packet_priority(&item)),
+        )),
         Ok(None) => Err(format!("{path} answered nothing")),
         Err(e) => Err(format!("{path}: {e:#}")),
     }
@@ -845,11 +853,15 @@ where
         Ok(job) => job,
         Err(why) => return Read::Unread(why),
     };
-    let level = match rank(get, &job).await {
-        Ok(r) if r < 2 => r,
-        Ok(_) => return Read::NotUrgent,
+    let priority = match effective_priority(get, &job).await {
+        Ok(priority) => priority,
         Err(why) => return Read::Unread(why),
     };
+    match guarded(priority) {
+        Ok(true) => {}
+        Ok(false) => return Read::NotUrgent,
+        Err(why) => return Read::Unread(why),
+    }
     // B1 (fc24ec5f): an actor's own held car is somebody else's review
     // work, even when that review was nominated to one of its aliases.
     if text(&job, "/kind") == boss_jobs::regions::CAR_KIND
@@ -908,7 +920,7 @@ where
     // dispatch of it would read them ([`item_waits`], [`review_decided`]),
     // and only for a car `excluded` left counted — what its own packet
     // says needs neither read (review 8e653d5c, B1b). The item is read a
-    // second time here, beside `rank`'s read, so that function stays the
+    // second time here, beside `effective_priority`'s read, so it stays the
     // one dispatch shares; a failed read is this candidate's. The item's
     // wait is judged BEFORE the reviewer is read (review 94c4bb83, B1),
     // and the reviewer is read only for the review step, the one its
@@ -948,7 +960,7 @@ where
         title: text(row, "/job_title").to_string(),
         workflow: text(row, "/workflow").to_string(),
         slug: text(row, "/step/spec_slug").to_string(),
-        priority: word(level).to_string(),
+        priority: priority.to_string(),
         opened_on: text(row, "/opened_on").parse().ok(),
         ready_since: ready_since(&job, &step),
         holds,
@@ -979,7 +991,10 @@ where
         return Verdict::Unread(format!("the queue answer is cut: {why}"));
     }
     let me = crate::top_board::for_ids(&for_me);
-    let candidates = queued(&for_me, target);
+    let candidates = match queued(&for_me, target) {
+        Ok(candidates) => candidates,
+        Err(why) => return Verdict::Unread(why),
+    };
     let mut once = Once::default();
     let mut skipped = Vec::new();
     let mut unread = Vec::new();
@@ -1113,6 +1128,7 @@ mod tests {
             row(URGENT, "urgent", "ready", Some("claude-b@algedonic.dev")),
         ]);
         let got: Vec<&str> = queued(&answer, TARGET)
+            .unwrap()
             .iter()
             .filter_map(|r| r.get("job_id").and_then(Value::as_str))
             .collect();
@@ -1355,6 +1371,40 @@ mod tests {
 
         let old = |_path: String| async { Ok(Some(json!({ "data": [], "total": 0 }))) };
         assert!(matches!(judge(old, TARGET).await, Verdict::Unread(_)));
+    }
+
+    #[tokio::test]
+    async fn the_door_counts_a_numeric_critical_and_orders_candidates_by_number() {
+        let numbered_row = |id, priority| {
+            let mut candidate = row(id, "urgent", "ready", Some(ME[1]));
+            candidate["priority"] = json!(priority);
+            candidate
+        };
+        let answer = for_me(vec![
+            numbered_row(URGENT, 750),
+            numbered_row(OTHER, 751),
+            numbered_row("high-0123456789", 699),
+        ]);
+        let mut higher = packet(OTHER, json!({}));
+        higher["priority"] = json!(751);
+        let get = |path: String| {
+            let (answer, higher) = (answer.clone(), higher.clone());
+            async move {
+                Ok(Some(match path.as_str() {
+                    p if p.starts_with("/api/jobs/assignments?for=me") => answer,
+                    p if p == format!("/api/jobs/{OTHER}") => higher,
+                    p if p.starts_with("/api/jobs?") => json!({ "data": [], "total": 0 }),
+                    other => panic!("unexpected read {other}"),
+                }))
+            }
+        };
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                assert_eq!(urgent[0].packet, OTHER);
+                assert_eq!(urgent[0].priority, "751");
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
     }
 
     /// A CARRYING CAR'S GATE IS SAID AS ITS VERDICT (801aa00a). The cars
@@ -1834,22 +1884,45 @@ mod tests {
     async fn a_car_ranks_as_the_better_of_itself_and_its_item() {
         for key in ["backlog_item", "partial_item"] {
             let (get, reads) = served(vec![(at(ITEM), Ok(item("urgent")))]);
-            assert_eq!(rank(&get, &car(key, ITEM, true)).await, Ok(1), "{key}");
+            assert_eq!(
+                effective_priority(&get, &car(key, ITEM, true)).await,
+                Ok(Priority::Urgent),
+                "{key}"
+            );
             assert_eq!(*reads.lock().unwrap(), vec![at(ITEM)], "one read: {key}");
         }
         let (get, _) = served(vec![(at(ITEM), Ok(item("standard")))]);
-        assert_eq!(rank(&get, &car("backlog_item", ITEM, true)).await, Ok(2));
+        assert_eq!(
+            effective_priority(&get, &car("backlog_item", ITEM, true)).await,
+            Ok(Priority::Standard)
+        );
 
         let (get, reads) = served(vec![]);
-        assert_eq!(rank(&get, &packet(URGENT, json!({}))).await, Ok(1));
+        assert_eq!(
+            effective_priority(&get, &packet(URGENT, json!({}))).await,
+            Ok(Priority::Urgent)
+        );
         assert!(reads.lock().unwrap().is_empty(), "a non-car costs no read");
 
         // An item that cannot be read is no rank at all — never standard.
         let (get, _) = served(vec![(at(ITEM), Err("502 the proxy"))]);
-        let why = rank(&get, &car("backlog_item", ITEM, true))
+        let why = effective_priority(&get, &car("backlog_item", ITEM, true))
             .await
             .expect_err("unread");
         assert!(why.contains("502 the proxy"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_car_inherits_a_numeric_critical_priority_from_its_item() {
+        let mut numeric_item = item("standard");
+        numeric_item["priority"] = json!(750);
+        let (get, _) = served(vec![(at(ITEM), Ok(numeric_item))]);
+        let priority = effective_priority(&get, &car("partial_item", ITEM, true))
+            .await
+            .unwrap();
+        assert_eq!(priority.number(), 750);
+        assert!(guarded(priority).unwrap());
+        assert!(!guarded(Priority::try_from(699).unwrap()).unwrap());
     }
 
     /// F1, the other half: a held review on an urgent item's car is

@@ -34,6 +34,10 @@ struct FakeSecrets {
     /// The next write to this namespace's Secret fails once: a firing
     /// that stops part way through staging (review fd151a97, D4).
     fail_once_in: Mutex<Option<String>>,
+    /// A version-only write lands before the next conditional write here.
+    move_once_in: Mutex<Option<String>>,
+    /// A harmless fixture update after the next mirror snapshot.
+    after_mirror_read: Mutex<Option<OnMisses>>,
     /// (reads of the PRIMARY still to serve, what then lands): once that
     /// many have been served, the next store call of any kind is preceded
     /// by it — a write placed exactly between two of a firing's own reads
@@ -93,6 +97,11 @@ impl FakeSecrets {
             .unwrap()
             .insert(format!("{ns}/{SECRET}/{key}"), value.to_string());
     }
+    fn seed_promotion_times(&self, at: &str) {
+        for ns in [PRIMARY, MIRROR] {
+            self.seed(ns, PROMOTED_AT, at);
+        }
+    }
     fn values(&self) -> Vec<String> {
         self.map
             .lock()
@@ -148,11 +157,18 @@ impl SecretStore for FakeSecrets {
             .iter()
             .filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone())))
             .collect();
-        Ok(Some(SecretData {
+        let snapshot = SecretData {
             uid: "self-issued-fixture".into(),
             version: self.version(ns, name),
             data,
-        }))
+        };
+        if ns == MIRROR {
+            let update = self.after_mirror_read.lock().unwrap().take();
+            if let Some(update) = update {
+                update();
+            }
+        }
+        Ok(Some(snapshot))
     }
     async fn write_keys_at(
         &self,
@@ -168,6 +184,13 @@ impl SecretStore for FakeSecrets {
                 self.seed(n, "next", &theirs);
                 self.seed(n, "next.minted-for", JOB);
                 self.bump(n, name);
+            }
+        }
+        {
+            let mut target = self.move_once_in.lock().unwrap();
+            if target.as_deref() == Some(ns) {
+                target.take();
+                self.bump(ns, name);
             }
         }
         if self.version(ns, name) != version {
@@ -1033,8 +1056,7 @@ async fn promotion_of_every_copy_stops_when_one_copy_holds_another_value() {
 /// read again just before writing: the primary's next is replaced right
 /// after the judge pass read it, and the primary's write is refused as
 /// moved with the superseding next intact (review 34313729, P6 and M4).
-/// The mirror, written first, IS promoted here — the half-applied
-/// promotion main already had, and not this car's to redesign (F4).
+/// A refused primary write must leave every mirror unpromoted (F4).
 #[tokio::test]
 async fn promotion_writes_at_the_version_it_judged() {
     let (_j, s, _g, h) = staged().await;
@@ -1056,6 +1078,234 @@ async fn promotion_writes_at_the_version_it_judged() {
     assert_eq!(s.get(PRIMARY, "next").as_deref(), Some(COMPETING));
     assert_eq!(s.get(PRIMARY, "next.minted-for").as_deref(), Some(OTHER));
     assert!(s.get(PRIMARY, "current").is_none());
+    assert!(s.get(MIRROR, "current").is_none());
+}
+
+#[tokio::test]
+async fn a_deferred_mirror_write_finishes_on_the_next_firing() {
+    let (j, s, g, h) = staged().await;
+    let candidate = s.get(PRIMARY, "next");
+    let old = "synthetic current";
+    for ns in [PRIMARY, MIRROR] {
+        s.seed(ns, "current", old);
+        s.seed(ns, "current.minted-for", OTHER);
+    }
+    g.refresh(&s);
+    *s.fail_once_in.lock().unwrap() = Some(MIRROR.into());
+
+    tick(&h).await.expect("the incomplete promotion defers");
+    assert_eq!(s.get(PRIMARY, "current"), candidate);
+    assert_eq!(s.get(PRIMARY, "previous").as_deref(), Some(old));
+    assert_eq!(s.get(MIRROR, "current").as_deref(), Some(old));
+    assert!(j.meta(JOB, "verify", "verify_deferred").is_some());
+    assert_ne!(j.status(JOB, "verify"), "completed");
+
+    g.refresh(&s);
+    tick(&h).await.expect("the next firing finishes the mirror");
+    assert_eq!(s.get(MIRROR, "current"), candidate);
+    g.refresh(&s);
+    tick(&h).await.expect("the gates and copies agree");
+    assert_eq!(j.status(JOB, "verify"), "completed");
+}
+
+#[tokio::test]
+async fn a_mirror_version_change_after_primary_promotion_is_recorded_as_a_wait() {
+    let (j, s, g, h) = staged().await;
+    let candidate = s.get(PRIMARY, "next");
+    let old = "synthetic current";
+    for copy in [PRIMARY, MIRROR] {
+        s.seed(copy, "current", old);
+        s.seed(copy, "current.minted-for", OTHER);
+    }
+    g.refresh(&s);
+    *s.move_once_in.lock().unwrap() = Some(MIRROR.into());
+
+    tick(&h).await.expect("the version conflict defers");
+    assert!(s.move_once_in.lock().unwrap().is_none());
+    assert!(j.meta(JOB, "verify", "verify_deferred").is_some());
+    assert_ne!(j.status(JOB, "verify"), "completed");
+    assert_eq!(s.get(PRIMARY, "current"), candidate);
+    assert_eq!(s.get(MIRROR, "current"), s.get(PRIMARY, "previous"));
+    assert_eq!(
+        s.get(MIRROR, "current.minted-for"),
+        s.get(PRIMARY, "previous.minted-for")
+    );
+
+    g.refresh(&s);
+    tick(&h).await.expect("the next firing finishes the mirror");
+    assert_eq!(s.get(MIRROR, "current"), candidate);
+}
+
+#[tokio::test]
+async fn finishing_a_mirror_rechecks_that_its_previous_slot_is_empty() {
+    let (j, s, g, h) = staged().await;
+    for copy in [PRIMARY, MIRROR] {
+        s.seed(copy, "current", "synthetic current");
+        s.seed(copy, "current.minted-for", OTHER);
+    }
+    g.refresh(&s);
+    *s.move_once_in.lock().unwrap() = Some(MIRROR.into());
+    tick(&h).await.expect("the mirror version conflict defers");
+    g.refresh(&s);
+
+    let expected = Arc::new(Mutex::new(None));
+    let (observed, shared) = (expected.clone(), s.clone());
+    *s.after_mirror_read.lock().unwrap() = Some(Box::new(move || {
+        shared.seed(MIRROR, "previous", "retained fixture state");
+        shared.bump(MIRROR, SECRET);
+        *observed.lock().unwrap() = Some(snapshot(&shared));
+    }));
+
+    tick(&h).await.expect("a changed mirror shape defers");
+    assert_eq!(
+        snapshot(&s),
+        expected.lock().unwrap().take().expect("mirror reread")
+    );
+    assert!(j.meta(JOB, "verify", "verify_deferred").is_some());
+    assert_ne!(j.status(JOB, "verify"), "completed");
+}
+
+#[test]
+fn primary_first_requires_every_part_of_the_unfinished_copy_shape() {
+    let previous = Held {
+        value: Some("synthetic old".into()),
+        minted_for: Some(OTHER.into()),
+    };
+    let current = Held {
+        value: Some("synthetic new".into()),
+        minted_for: Some(JOB.into()),
+    };
+    let primary = SecretSlots {
+        current: current.clone(),
+        previous: previous.clone(),
+        ..SecretSlots::default()
+    };
+    let mirror = SecretSlots {
+        current: previous,
+        next: current,
+        ..SecretSlots::default()
+    };
+    assert!(follows_primary_promotion(&primary, &mirror));
+
+    type Change = fn(&mut SecretSlots, &mut SecretSlots);
+    let invalid: [(&str, Change); 6] = [
+        ("missing current value", |p, m| {
+            p.current.value = None;
+            m.next.value = None;
+        }),
+        ("missing current origin", |p, m| {
+            p.current.minted_for = None;
+            m.next.minted_for = None;
+        }),
+        ("primary next still occupied", |p, m| {
+            p.next = m.next.clone();
+        }),
+        ("mirror current differs", |_, m| m.current = Held::default()),
+        ("mirror next differs", |_, m| m.next = Held::default()),
+        ("mirror previous still occupied", |_, m| {
+            m.previous = m.current.clone();
+        }),
+    ];
+    for (name, change) in invalid {
+        let (mut primary, mut mirror) = (primary.clone(), mirror.clone());
+        change(&mut primary, &mut mirror);
+        assert!(!follows_primary_promotion(&primary, &mirror), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn primary_first_requires_a_matching_finished_mirror_alongside_the_unfinished_one() {
+    const FINISHED: &str = "finished-fixture";
+    let (_j, s, _g, h) = staged().await;
+    let mut arguments = args(&[]);
+    arguments
+        .iter_mut()
+        .find(|(key, _)| key == "also_in_namespaces")
+        .expect("fixture declares mirrors")
+        .1 = Value::String(format!("{MIRROR},{FINISHED}"));
+    let declaration = Declaration::parse(&arguments).unwrap();
+    for copy in [PRIMARY, FINISHED] {
+        s.seed(copy, "current", "synthetic new");
+        s.seed(copy, "current.minted-for", JOB);
+        s.seed(copy, "previous", "synthetic old");
+        s.seed(copy, "previous.minted-for", OTHER);
+        s.seed(copy, "next", "");
+        s.seed(copy, "next.minted-for", "");
+    }
+    s.seed(MIRROR, "current", "synthetic old");
+    s.seed(MIRROR, "current.minted-for", OTHER);
+    s.seed(MIRROR, "next", "synthetic new");
+    s.seed(MIRROR, "next.minted-for", JOB);
+
+    let primary = h.read_slots(PRIMARY, SECRET).await.unwrap();
+    assert!(matches!(
+        h.copies(&declaration, &primary).await.unwrap(),
+        Copies::RollForward {
+            order: PromotionOrder::PrimaryFirst,
+            ..
+        }
+    ));
+
+    for (slot, original) in [("next", ""), ("previous", "synthetic old")] {
+        s.seed(FINISHED, slot, "different fixture state");
+        let before = snapshot(&s);
+        assert!(matches!(
+            h.copies(&declaration, &primary).await.unwrap(),
+            Copies::Disagree(_)
+        ));
+        assert_eq!(snapshot(&s), before);
+        s.seed(FINISHED, slot, original);
+    }
+}
+
+#[tokio::test]
+async fn every_mirror_current_stays_in_a_primary_slot_across_version_conflicts() {
+    for move_at in [None, Some(0), Some(1)] {
+        let (_j, s, g, h) = staged().await;
+        for copy in [PRIMARY, MIRROR] {
+            s.seed(copy, "current", "synthetic current");
+            s.seed(copy, "current.minted-for", OTHER);
+        }
+        if move_at == Some(1) {
+            // Keep the finishing write pending until the second firing.
+            *s.fail_once_in.lock().unwrap() = Some(MIRROR.into());
+        }
+        for firing in 0..2 {
+            if move_at == Some(firing) {
+                *s.move_once_in.lock().unwrap() = Some(MIRROR.into());
+            }
+            g.refresh(&s);
+            tick(&h).await.expect("a mirror conflict defers");
+            let current = s.get(MIRROR, "current").expect("mirror current");
+            let origin = s.get(MIRROR, "current.minted-for");
+            assert!(
+                SLOTS.iter().any(|slot| {
+                    s.get(PRIMARY, slot).as_ref() == Some(&current)
+                        && s.get(PRIMARY, &minted_for_key(slot)) == origin
+                }),
+                "mirror current must remain accepted after firing {firing}, update at {move_at:?}"
+            );
+        }
+        assert!(s.move_once_in.lock().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_primary_version_only_change_leaves_both_copies_ready_to_retry() {
+    let (_j, s, _g, h) = staged().await;
+    let candidate = s.get(PRIMARY, "next");
+    let shared = s.clone();
+    *s.after_primary_reads.lock().unwrap() =
+        Some((2, Box::new(move || shared.bump(PRIMARY, SECRET))));
+
+    assert!(tick(&h).await.unwrap_err().to_string().contains("moved"));
+    for copy in [PRIMARY, MIRROR] {
+        assert!(s.get(copy, "current").is_none());
+        assert_eq!(s.get(copy, "next"), candidate);
+    }
+    tick(&h).await.expect("the staged identities still agree");
+    assert_eq!(s.get(PRIMARY, "current"), candidate);
+    assert_eq!(s.get(MIRROR, "current"), candidate);
 }
 
 /// `previous` still holding a value in ONE copy refuses before ANY copy
@@ -1384,6 +1634,7 @@ fn misses(service: &str, f: impl FnOnce(&mut Misses)) -> (String, GateRead<Misse
         mode: Mode::Report,
         rows: Vec::new(),
         overflow: 0,
+        overflow_by_presented: None,
         source_overflow: Vec::new(),
         recording_since: Utc::now() - chrono::Duration::days(3),
         not_clean: Vec::new(),
@@ -1391,6 +1642,30 @@ fn misses(service: &str, f: impl FnOnce(&mut Misses)) -> (String, GateRead<Misse
     };
     f(&mut m);
     (service.to_string(), GateRead::Answered(m))
+}
+
+#[test]
+fn a_drain_note_names_attributed_overflow_for_other_presentations() {
+    use boss_core::machine_gate::TallyOverflow;
+
+    let reads = [misses("jobs", |m| {
+        m.overflow = 3;
+        m.overflow_by_presented = Some(vec![
+            TallyOverflow {
+                presented: Presented::Asked,
+                count: 2,
+            },
+            TallyOverflow {
+                presented: Presented::ReaderPrevious,
+                count: 1,
+            },
+        ]);
+    })];
+    assert_eq!(
+        other_tally_overflow(&reads, Presented::Previous),
+        "; jobs tally overflow (2 asked, 1 reader.previous)"
+    );
+    assert!(other_tally_overflow(&reads, Presented::ReaderPrevious).is_empty());
 }
 
 /// A `previous` counted past a source's share ages out of the window as
@@ -1784,6 +2059,14 @@ async fn a_rotation_keeps_the_old_value_as_previous_until_nothing_presents_it() 
     // held, and the caller is named.
     let long_ago = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
     s.seed(PRIMARY, PROMOTED_AT, &long_ago);
+    fire(&h, &tick_ctx(), &tick).await;
+    assert!(s.get(PRIMARY, "previous").is_some());
+    assert!(
+        j.meta(JOB, "revoke", "revoke_deferred")
+            .unwrap()
+            .contains("drain window runs")
+    );
+    s.seed(MIRROR, PROMOTED_AT, &long_ago);
     g.with("jobs", |gate| {
         gate.extra_rows
             .push(previous_row(Utc::now() - chrono::Duration::minutes(20)))
@@ -1819,22 +2102,20 @@ async fn a_rotation_keeps_the_old_value_as_previous_until_nothing_presents_it() 
 async fn a_gate_in_mode_off_holds_the_revoke_because_its_silence_is_not_evidence() {
     let j = jobs(&[(JOB, packet("2026-09-30T01:00:00Z"))]).await;
     let s = Arc::new(FakeSecrets::default());
-    s.seed(
-        PRIMARY,
-        "current",
-        "the-new-value-this-packet-promoted-xxxxxxxxx",
-    );
-    s.seed(PRIMARY, "current.minted-for", JOB);
+    for ns in [PRIMARY, MIRROR] {
+        s.seed(
+            ns,
+            "current",
+            "the-new-value-this-packet-promoted-xxxxxxxxx",
+        );
+        s.seed(ns, "current.minted-for", JOB);
+    }
     s.seed(
         PRIMARY,
         "previous",
         "the-old-value-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     );
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     let g = FakeGates::new(&ROSTER, &[]);
     g.refresh(&s);
     g.with("policy", |gate| gate.mode = Mode::Off);
@@ -1883,11 +2164,7 @@ async fn a_clean_durable_restart_can_finish_the_original_one_day_drain() {
         "previous",
         "the-old-value-still-in-the-previous-slot-xx",
     );
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     let g = FakeGates::new(&ROSTER, &[]);
     g.refresh(&s);
     g.with("jobs", |gate| {
@@ -1956,11 +2233,7 @@ async fn a_drain_blanks_nothing_when_current_moved_while_it_judged() {
         );
         s.seed(ns, "previous.minted-for", OTHER);
     }
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     let g = FakeGates::new(&ROSTER, &[]);
     g.refresh(&s);
     {
@@ -2230,11 +2503,7 @@ async fn a_gate_that_leaves_off_after_the_promotion_holds_the_revoke() {
     assert_ne!(j.status(JOB, "revoke"), "completed");
 
     // A day and more after the promotion, the report flip lands.
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     g.set_mode(Mode::Report);
     fire(&h, &tick_ctx(), &tick).await;
     assert_ne!(j.status(JOB, "revoke"), "completed");
@@ -2271,11 +2540,7 @@ async fn a_port_down_at_the_drain_holds_unless_it_was_down_at_verify() {
     g.refresh(&s);
     fire(&h, &tick_ctx(), &tick).await;
     assert_eq!(j.status(JOB, "verify"), "completed");
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
 
     g.with("policy", |gate| gate.served = false);
     fire(&h, &tick_ctx(), &tick).await;
@@ -2346,11 +2611,7 @@ async fn a_port_excused_at_verify_loses_the_excuse_once_it_answers() {
 
     // It crashes, taking its tally; the window has since passed.
     g.with("sim-control", |gate| gate.served = false);
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     fire(&h, &tick_ctx(), &tick).await;
     let why = j.meta(JOB, "revoke", "revoke_deferred").unwrap();
     assert!(why.contains("sim-control refused the connection"), "{why}");
@@ -2587,9 +2848,57 @@ async fn an_abandoned_half_applied_promotion_is_rolled_forward_from_the_data() {
     assert!(!record.contains(old) && !record.contains(new));
 }
 
-/// F3 (review 363facd0): the event lands BEFORE the primary is written,
-/// so a firing that stops between the two leaves the value's going-live
-/// on the record rather than nowhere.
+/// The already-promoted primary stays untouched when a known abandoned
+/// rotation left its mirror behind.
+#[tokio::test]
+async fn an_abandoned_primary_first_promotion_finishes_its_mirror() {
+    let abandoned = "2710c8fc-0000-4000-8000-00000000abcd";
+    let j = jobs(&[
+        (abandoned, abandoned_packet()),
+        (JOB, packet("2026-09-30T01:00:00Z")),
+    ])
+    .await;
+    let s = Arc::new(FakeSecrets::default());
+    let (old, new) = ("synthetic previous", "synthetic current");
+    s.seed(PRIMARY, "current", new);
+    s.seed(PRIMARY, "current.minted-for", abandoned);
+    s.seed(PRIMARY, "previous", old);
+    s.seed(PRIMARY, "previous.minted-for", OTHER);
+    s.seed(PRIMARY, PROMOTED_AT, &Utc::now().to_rfc3339());
+    s.seed(MIRROR, "current", old);
+    s.seed(MIRROR, "current.minted-for", OTHER);
+    s.seed(MIRROR, "next", new);
+    s.seed(MIRROR, "next.minted-for", abandoned);
+    let g = FakeGates::new(&ROSTER, &[]);
+    g.refresh(&s);
+    let h = handler(&j, &s, &g);
+    let before = s.version(PRIMARY, SECRET);
+    let before_drain = snapshot(&s);
+    let arguments = args(&[]);
+    let declaration = Declaration::parse(&arguments).unwrap();
+    let primary = h.read_slots(PRIMARY, SECRET).await.unwrap();
+    let held = h
+        .drain_previous(&declaration, &primary)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        held[0].contains("does not agree with the primary"),
+        "{held:?}"
+    );
+    assert_eq!(snapshot(&s), before_drain);
+    fire(&h, &scope_ctx(JOB), &args(&[])).await;
+
+    assert_eq!(s.version(PRIMARY, SECRET), before);
+    assert_eq!(s.get(MIRROR, "current").as_deref(), Some(new));
+    assert_eq!(s.get(MIRROR, "previous").as_deref(), Some(old));
+    assert!(s.get(MIRROR, "next").is_none());
+    assert!(j.meta(JOB, "issue", "issue_rolled_forward").is_some());
+    assert!(!j.everything_written().contains(new));
+}
+
+/// The old order remains readable, including its event-before-write
+/// guarantee when its primary write is the finishing act.
 #[tokio::test]
 async fn a_roll_forward_records_its_event_before_it_writes_the_primary() {
     let abandoned = "2710c8fc-0000-4000-8000-00000000abcd";
@@ -2641,11 +2950,7 @@ async fn a_roll_forward_records_the_ports_down_at_that_moment() {
     );
     // The window passes; sim-control never ran. The leftover drains and
     // this packet stages its own value.
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     g.refresh(&s);
     fire(&h, &tick_ctx(), &args(&[("phase", ADVANCE_PHASE)])).await;
     let deferred = j.meta(JOB, "issue", "issue_deferred").unwrap_or_default();
@@ -3240,11 +3545,7 @@ async fn the_actual_drain_uses_exact_declared_minutes_inside_the_hour_reader() {
                 "the-old-value-still-in-the-previous-slot-xx",
             );
         }
-        s.seed(
-            PRIMARY,
-            PROMOTED_AT,
-            &(Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
-        );
+        s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(10)).to_rfc3339());
         let g = FakeGates::new(&ROSTER, &[]);
         g.refresh(&s);
         // A known previous use 90 minutes ago is outside a 61-minute
@@ -3322,11 +3623,7 @@ async fn the_actual_drain_refuses_insufficient_misaligned_and_overlong_reader_in
                 "the-old-value-still-in-the-previous-slot-xx",
             );
         }
-        s.seed(
-            PRIMARY,
-            PROMOTED_AT,
-            &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-        );
+        s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
         let g = FakeGates::new(&ROSTER, &[]);
         g.refresh(&s);
         *g.window_change.lock().unwrap() = Some(change);
@@ -3376,11 +3673,7 @@ async fn durable_down_exception_case(raced: bool) {
             "the-old-value-still-in-the-previous-slot-xx",
         );
     }
-    s.seed(
-        PRIMARY,
-        PROMOTED_AT,
-        &(Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-    );
+    s.seed_promotion_times(&(Utc::now() - chrono::Duration::days(2)).to_rfc3339());
     s.seed(PRIMARY, NOT_SERVED_AT_VERIFY, "sim-control");
     let g = FakeGates::new(&["jobs", "policy"], &["sim-control"]);
     g.refresh(&s);

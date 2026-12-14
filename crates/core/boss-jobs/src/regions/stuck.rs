@@ -751,6 +751,8 @@ mod tests {
             release: None,
             owed: None,
             auto_release: None,
+            folded_into: None,
+            carrier_spent: None,
         }];
         status.held = vec![crate::yard::HeldGreen {
             branch: "feat/held-green".into(),

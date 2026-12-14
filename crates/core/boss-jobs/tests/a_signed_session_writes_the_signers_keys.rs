@@ -35,6 +35,306 @@ fn cookie() -> String {
     cookie_until(boss_core::presence::now_epoch() + 3600)
 }
 
+async fn withdraw(
+    app: &axum::Router,
+    step: &Step,
+    session: Option<&str>,
+    caller: serde_json::Value,
+) -> StatusCode {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/jobs/{}/steps/{}/sign-offs/withdrawals",
+            step.job_id, step.id
+        ))
+        .header("content-type", "application/json")
+        .header("x-boss-user", caller.to_string());
+    if let Some(session) = session {
+        request = request.header("cookie", session);
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(r#"{"role":"approver"}"#)).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn only_the_person_who_signed_can_withdraw_a_live_stamp() {
+    use boss_core::job::{Assurance, SignOffStamp, StepStatus};
+    use boss_jobs::events::STEP_STAMPS_INVALIDATED;
+
+    let (app, jobs, step) = memory_fixture(None).await;
+    let stamp = SignOffStamp {
+        authority_id: "emp-david".into(),
+        role: "approver".into(),
+        stamped_at: chrono::Utc::now(),
+        shape_hash: step.shape_hash(),
+        assurance: Assurance::Session,
+        presence_nonce: None,
+        voided_at: None,
+        voided_by_event: None,
+    };
+    // An isolated fixture simulates the already signed row without a live
+    // sign-off or passkey ceremony.
+    for authority_id in ["emp-david", "emp-other"] {
+        let event_stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::human(authority_id),
+        );
+        jobs.append_sign_off(
+            &step.id,
+            &SignOffStamp {
+                authority_id: authority_id.into(),
+                ..stamp.clone()
+            },
+            &event_stamp,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    let david = json!({"id":"emp-david","role":"platform-admin","access_tier":"user"});
+    let no_session = withdraw(&app, &step, None, david.clone()).await;
+    assert_eq!(no_session, StatusCode::UNAUTHORIZED);
+
+    let other_admin = cookie_payload(
+        json!({"u":"other","i":"emp-admin","r":"platform-admin","t":"user","e":boss_core::presence::now_epoch()+3600}),
+    );
+    assert_eq!(
+        withdraw(&app, &step, Some(&other_admin), david.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+    let role_holder = cookie_payload(
+        json!({"u":"holder","i":"emp-holder","r":"approver","t":"user","e":boss_core::presence::now_epoch()+3600}),
+    );
+    assert_eq!(
+        withdraw(&app, &step, Some(&role_holder), david.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+    let automation = cookie_payload(
+        json!({"u":"automation","i":"automation:runner","r":"platform-admin","t":"user","e":boss_core::presence::now_epoch()+3600}),
+    );
+    assert_eq!(
+        withdraw(&app, &step, Some(&automation), david.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let runner = app.clone().layer(axum::Extension(
+        boss_jobs::field_writer::CredentialedCaller {
+            principal: "runner:ops".into(),
+            actor_id: "automation:runner".into(),
+            host: None,
+        },
+    ));
+    assert_eq!(
+        withdraw(&runner, &step, Some(&cookie()), david.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut wrong_packet = step.clone();
+    wrong_packet.job_id = boss_core::job::JobId::new();
+    assert_eq!(
+        withdraw(&app, &wrong_packet, Some(&cookie()), david.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let before = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(
+        withdraw(&app, &step, Some(&cookie()), david.clone()).await,
+        StatusCode::OK
+    );
+    let after = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(before.status, after.status);
+    assert_eq!(before.shape_hash(), after.shape_hash());
+    assert_eq!(
+        after
+            .live_stamps()
+            .map(|stamp| stamp.authority_id.as_str())
+            .collect::<Vec<_>>(),
+        ["emp-other"]
+    );
+    let marker = jobs
+        .recorded_events()
+        .into_iter()
+        .find(|event| event.kind == STEP_STAMPS_INVALIDATED)
+        .unwrap();
+    assert_eq!(marker.payload["reason"], "withdrawn");
+    assert_eq!(marker.payload["withdrawn_by"], "emp-david");
+    let listed: Vec<SignOffStamp> =
+        serde_json::from_value(marker.payload["voided"].clone()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].voided_by_event, Some(marker.id));
+    let mut replayed = before.sign_offs;
+    boss_core::job::apply_voids(&mut replayed, &listed);
+    assert_eq!(json!(replayed), json!(after.sign_offs));
+    assert_eq!(
+        withdraw(&app, &step, Some(&cookie()), david.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let other = cookie_payload(
+        json!({"u":"other","i":"emp-other","r":"approver","t":"user","e":boss_core::presence::now_epoch()+3600}),
+    );
+    jobs.change_before_next_judged_write(&step.id, |row| row.status = StepStatus::Completed);
+    assert_eq!(
+        withdraw(&app, &step, Some(&other), david.clone()).await,
+        StatusCode::CONFLICT
+    );
+    let terminal = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(terminal.status, StepStatus::Completed);
+    assert_eq!(terminal.live_stamps().count(), 1);
+    assert_eq!(
+        withdraw(&app, &step, Some(&other), david).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        jobs.recorded_events()
+            .iter()
+            .filter(|event| event.kind == STEP_STAMPS_INVALIDATED)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn withdrawal_wins_over_a_completion_based_on_the_prior_stamp_and_replays() {
+    use boss_clock_client::{ClockClient, ClockNow, WallClockClient};
+    use boss_core::actor::ActorId;
+    use boss_core::job::{Assurance, SignOffStamp, StepStatus};
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::events;
+
+    // The completion reads its clock after judging the sign-off contract and
+    // before its version-checked write. The withdrawal uses its audit stamp.
+    #[derive(Default)]
+    struct PausedClock {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl ClockClient for PausedClock {
+        async fn now(&self) -> ClockNow {
+            self.entered.notify_one();
+            self.release.notified().await;
+            WallClockClient.now().await
+        }
+    }
+
+    let db = boss_testing::TestDb::new().await;
+    let jobs = Arc::new(boss_jobs::PgJobs::new(db.pool.clone()));
+    let job = Job::new(
+        "signer-fixture",
+        Subject::new("custom", "approval"),
+        "Approve",
+        "emp-david",
+        Priority::Standard,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+    );
+    let publisher_stamp = EventStamp::new("jobs", ActorId::human("emp-david"));
+    jobs.create_job_at(
+        &job,
+        publisher_stamp.timestamp,
+        &[publisher_stamp.event(events::JOB_CREATED, json!(job))],
+    )
+    .await
+    .unwrap();
+    let mut step =
+        Step::new(job.id, "task", "Approve", 0).with_sign_offs_required(vec!["approver".into()]);
+    step.status = StepStatus::Ready;
+    jobs.add_step_at(
+        &step,
+        publisher_stamp.timestamp,
+        &[publisher_stamp.event(events::STEP_CREATED, events::step_state_payload(&step))],
+    )
+    .await
+    .unwrap();
+    for (id, role) in [("emp-david", "approver"), ("emp-other", "witness")] {
+        let at = EventStamp::new("jobs", ActorId::human(id));
+        let stamp = SignOffStamp {
+            authority_id: id.into(),
+            role: role.into(),
+            stamped_at: at.timestamp,
+            shape_hash: step.shape_hash(),
+            assurance: Assurance::Session,
+            presence_nonce: None,
+            voided_at: None,
+            voided_by_event: None,
+        };
+        jobs.append_sign_off(&step.id, &stamp, &at, &[])
+            .await
+            .unwrap();
+    }
+    let bus = RecordingEventBus::new();
+    let clock = Arc::new(PausedClock::default());
+    let policy = Arc::new(
+        FakePolicyClient::builder()
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::step(),
+                Scope::All,
+            )
+            .build(),
+    );
+    let mut state = JobsApiState::minimal(
+        jobs.clone(),
+        bus.clone(),
+        boss_core::publisher::DomainPublisher::new(bus.clone(), "jobs"),
+        policy,
+        clock.clone(),
+    );
+    state.gateway_verifier = Some(Arc::new(FixtureGatewayVerifier::new(KEY.to_vec())));
+    let app = router(state);
+    let actor = json!({"id":"emp-david","role":"platform-admin","access_tier":"operator"});
+    let request = || {
+        Request::put(format!("/api/jobs/{}/steps/{}", job.id, step.id))
+            .header("content-type", "application/json")
+            .header("x-boss-user", actor.to_string())
+            .body(Body::from(r#"{"status":"completed"}"#))
+            .unwrap()
+    };
+    let mut completing = Box::pin(app.clone().oneshot(request()));
+    tokio::select! {
+        response = &mut completing => panic!("completion did not get to its write: {}", response.unwrap().status()),
+        () = clock.entered.notified() => {},
+        () = tokio::time::sleep(std::time::Duration::from_secs(15)) => panic!("completion did not reach its clock"),
+    }
+    assert_eq!(
+        withdraw(&app, &step, Some(&cookie()), actor.clone()).await,
+        StatusCode::OK
+    );
+    clock.release.notify_one();
+    assert_eq!(completing.await.unwrap().status(), StatusCode::CONFLICT);
+    let retry = tokio::time::timeout(std::time::Duration::from_secs(15), app.oneshot(request()))
+        .await
+        .expect("a missing stamp refuses before the completion clock")
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+
+    let row = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(row.status, StepStatus::Ready);
+    assert_eq!(row.shape_hash(), step.shape_hash());
+    assert_eq!(
+        row.live_stamps()
+            .map(|stamp| stamp.role.as_str())
+            .collect::<Vec<_>>(),
+        ["witness"]
+    );
+    let events = bus as Arc<dyn boss_core::port::EventBus>;
+    boss_events::outbox::drain_outbox_once(&db.pool, &events, 500)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM steps WHERE id = $1")
+        .bind(*step.id.inner().as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    boss_jobs::rebuild_jobs_and_steps(&db.pool).await.unwrap();
+    let rebuilt = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(rebuilt.status, row.status);
+    assert_eq!(rebuilt.sign_offs, row.sign_offs);
+}
+
 async fn memory_fixture(signoff: Option<Scope>) -> (axum::Router, Arc<InMemoryJobs>, Step) {
     let mut builder = FakePolicyClient::builder().allow(
         "platform-admin",

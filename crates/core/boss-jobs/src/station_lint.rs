@@ -77,6 +77,9 @@
 //!   named steps exist, needs other rows and is
 //!   [`crate::stations::validate_station_flow_marks`]'s and
 //!   [`crate::stations::validate_flow_mark_steps`]'s question.
+//! - **A still bound no floor could read** (backlog f54fa212). A bound of
+//!   no hours or over a year, a declaration that names none, or one on a
+//!   row outside the tree, which no floor draws.
 //!
 //! Runs at author time (`POST /api/stations/_validate`) and at publish
 //! time (inside `StationRegistry::publish`, in BOTH adapters, against
@@ -148,6 +151,8 @@ pub fn validate_station(spec: &StationSpec) -> Vec<StationLintError> {
     check_placement(spec, &mut errs);
     check_feed(spec, &mut errs);
     check_flow(spec, &mut errs);
+    check_still_bound(spec, &mut errs);
+    check_empty_recheck(spec, &mut errs);
     errs
 }
 
@@ -561,6 +566,15 @@ fn check_tree_fields(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
             ));
         }
     }
+    for pool in spec.host_budgets.keys() {
+        if !pool.starts_with("host:") || !spec.allocation.contains_key(pool) {
+            errs.push(err(
+                spec,
+                "host_budgets",
+                format!("budget for {pool:?} requires an allocation of that host pool"),
+            ));
+        }
+    }
 }
 
 /// A placement the row alone proves cannot be drawn (backlog e3a927c3):
@@ -722,6 +736,72 @@ fn check_flow(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
                 format!("the {side} mark's `{key}` is blank, so it would count nothing"),
             ));
         }
+    }
+}
+
+/// The longest a still bound may be, a year: past that it says nothing.
+const STILL_HOURS_MAX: u32 = 8760;
+
+/// A still bound the row alone proves no floor could read (backlog
+/// f54fa212).
+fn check_still_bound(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let Some(bound) = spec.still_bound else {
+        return;
+    };
+    let declared = [
+        ("waiting_hours", bound.waiting_hours),
+        ("held_hours", bound.held_hours),
+        ("quiet_hours", bound.quiet_hours),
+    ];
+    if spec.id.is_none() {
+        errs.push(err(
+            spec,
+            "still_bound",
+            "declares `still_bound` but no `id`; a row with no id stands outside the station \
+             tree, where no floor draws it",
+        ));
+    }
+    if declared.iter().all(|(_, hours)| hours.is_none()) {
+        errs.push(err(
+            spec,
+            "still_bound",
+            "names no bound; declare `waiting_hours`, `held_hours` or `quiet_hours`, or drop \
+             `still_bound`",
+        ));
+    }
+    for (key, hours) in declared {
+        if let Some(hours) = hours.filter(|h| !(1..=STILL_HOURS_MAX).contains(h)) {
+            errs.push(err(
+                spec,
+                "still_bound",
+                format!(
+                    "declares a `{key}` of {hours}; a bound is at least one hour and at most \
+                     {STILL_HOURS_MAX}, a year"
+                ),
+            ));
+        }
+    }
+}
+
+/// An Empty recheck the row alone proves wrong (design ecc45bb1 Q1, item
+/// 2ae53ee2). Zero would settle an empty pull with a `check_at` already
+/// due, so a pool runner would pull, and launch, on every tick: the loop
+/// the interval exists to stop. Past what the INT column holds it could
+/// not be stored as declared.
+fn check_empty_recheck(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let Some(minutes) = spec.empty_recheck_minutes else {
+        return;
+    };
+    if minutes == 0 || i32::try_from(minutes).is_err() {
+        errs.push(err(
+            spec,
+            "empty_recheck_minutes",
+            format!(
+                "declares an `empty_recheck_minutes` of {minutes}; an empty pull's recheck is \
+                 at least one minute, or a puller would ask again at once, and at most {}",
+                i32::MAX
+            ),
+        ));
     }
 }
 
@@ -1089,6 +1169,62 @@ mod tests {
             let errs = validate_station(&spec);
             assert_eq!(reasons(&errs), vec![field], "{errs:?}");
             assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
+        }
+    }
+
+    // -- the stillness bound (backlog f54fa212) ---------------------------
+
+    #[test]
+    fn a_still_bound_no_floor_could_read_is_refused() {
+        let with = |of: StationSpec, bound: serde_json::Value| -> StationSpec {
+            let mut wire = serde_json::to_value(of).unwrap();
+            wire["still_bound"] = bound;
+            serde_json::from_value(wire).unwrap()
+        };
+        for ok in [
+            serde_json::json!({"held_hours": 1}),
+            serde_json::json!({"waiting_hours": 8760, "held_hours": 24, "quiet_hours": 48}),
+        ] {
+            assert_eq!(validate_station(&with(tree_row(), ok)), Vec::new());
+        }
+        for (of, bound, says) in [
+            (tree_row(), serde_json::json!({}), "names no bound"),
+            (
+                tree_row(),
+                serde_json::json!({"waiting_hours": 0}),
+                "`waiting_hours` of 0",
+            ),
+            (
+                tree_row(),
+                serde_json::json!({"quiet_hours": 8761}),
+                "`quiet_hours` of 8761",
+            ),
+            (equipment(), serde_json::json!({"held_hours": 4}), "no `id`"),
+        ] {
+            let errs = validate_station(&with(of, bound));
+            assert_eq!(reasons(&errs), vec!["still_bound"], "{errs:?}");
+            assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
+        }
+    }
+
+    // -- the empty pull's recheck (design ecc45bb1 Q1) --------------------
+
+    #[test]
+    fn an_empty_recheck_a_puller_could_not_wait_on_is_refused() {
+        let with = |minutes: u32| -> StationSpec {
+            let mut row = tree_row();
+            row.empty_recheck_minutes = Some(minutes);
+            row
+        };
+        assert_eq!(validate_station(&with(1)), Vec::new());
+        assert_eq!(validate_station(&with(5)), Vec::new());
+        for minutes in [0, u32::MAX] {
+            let errs = validate_station(&with(minutes));
+            assert_eq!(reasons(&errs), vec!["empty_recheck_minutes"], "{errs:?}");
+            assert!(
+                errs[0].reason.contains(&format!("of {minutes}")),
+                "{errs:?}"
+            );
         }
     }
 

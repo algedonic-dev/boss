@@ -75,6 +75,26 @@ describe('splitQueues', () => {
     expect(q.mine[0]?.priority).toBe('urgent');
   });
 
+  // Backlog e7f584ab: this caller's fallback was named and never pinned.
+  // An unknown priority sorts AS SCHEDULED here — below standard, level
+  // with scheduled — and a number (design 67f17da0 D1, served by the next
+  // car) sorts by the number: High's 500 below urgent, above standard.
+  test('an unknown priority sorts as scheduled and a number by the number', () => {
+    const mine = (job_id: string, priority: unknown, due_on: string | null = null) =>
+      row({ job_id, priority: priority as AssignmentRow['priority'], due_on, step: { assignee_id: 'me' } });
+    const q = splitQueues(
+      [
+        mine('unknown', 'bogus', '2026-08-01'),
+        mine('scheduled', 'scheduled', '2026-08-02'),
+        mine('standard', 'standard'),
+        mine('high', 500),
+        mine('urgent', 'urgent'),
+      ],
+      'me',
+    );
+    expect(q.mine.map((r) => r.job_id)).toEqual(['urgent', 'high', 'standard', 'unknown', 'scheduled']);
+  });
+
   test('a due date outranks no due date at equal priority', () => {
     const q = splitQueues(
       [
@@ -182,6 +202,15 @@ describe('assignmentPacket', () => {
   test('non-standard priority and due date ride as tag chips', () => {
     const p = assignmentPacket(row({ priority: 'urgent', due_on: '2026-08-13' }));
     expect(p.tags).toEqual(['urgent', 'due 2026-08-13']);
+  });
+
+  // Car 2b-2b-1 of design 67f17da0: the number the next car serves rides
+  // as its band's label and the number; one in the Standard band, like
+  // the standard word, rides as no chip.
+  test('a number rides as its band and number, a Standard one as no chip', () => {
+    expect(assignmentPacket(row({ priority: 800 })).tags).toEqual(['Critical 800']);
+    expect(assignmentPacket(row({ priority: 500 })).tags).toEqual(['High 500']);
+    expect(assignmentPacket(row({ priority: 200 })).tags).toEqual([]);
   });
 
   test('a not-yet-actionable step is tagged blocked', () => {

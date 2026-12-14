@@ -42,7 +42,7 @@ audience = { role = "platform-admin" }
 # authorizes the physical machine BEFORE maintenance-mode measurements.
 sign_offs_required = ["platform-admin"]
 fields = [{ name = "hardware_addr", field_type = "string", required = true, writer = "signer" }]
-metadata_defaults = { procedure = "The human platform administrator reads hardware_addr from the physical machine's firmware or PXE banner and enters it in this signed-in browser before network boot. Approve the authorization through the existing sign-off door. This key's signer writer refuses machine-header or asserted-actor writes. The forge reads only completed protected authorizations on open joins, normalizes uppercase and dash-separated MACs, and refreshes every minute. An old packet without this authorization step permits no PXE answer: use the explicit protocol conversion door, never patch its fields. A refused source read answers nobody and records its named reason on the netboot maintenance packet. No add-MAC or remove-MAC car is needed.", context_md = "Authorize only the firmware MAC read from the physical machine being admitted. This allows it to boot the estate-declared Talos image into maintenance mode; it does not apply cluster configuration." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "The human platform administrator reads hardware_addr from the physical machine's firmware or PXE banner and enters it in this signed-in browser before network boot. Approve the authorization through the existing sign-off door. This key's signer writer refuses machine-header or asserted-actor writes. The forge reads only completed protected authorizations on open joins, normalizes uppercase and dash-separated MACs, and refreshes every minute. An old packet without this authorization step permits no PXE answer: use the explicit protocol conversion door, never patch its fields. A refused source read answers nobody and records its named reason on the netboot maintenance packet. No add-MAC or remove-MAC car is needed.", context_md = "Authorize only the firmware MAC read from the physical machine being admitted. This allows it to boot the estate-declared Talos image into maintenance mode; it does not apply cluster configuration." }
 
 [[workflow.step]]
 title = "measure"
@@ -54,7 +54,7 @@ fields = [
   { name = "install_disk", field_type = "string", required = true },
   { name = "schematic", field_type = "string", required = true },
 ]
-metadata_defaults = { procedure = "After the completed network-boot authorization is reflected by the forge, boot the physical machine into maintenance mode and record the actual install_disk and schematic. The MAC belongs to authorize-netboot, not this measurement. Claiming apply makes the next refresh retire the MAC; apply must observe the served script's retirement before configuration rather than guess a timer has fired." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "After the completed network-boot authorization is reflected by the forge, boot the physical machine into maintenance mode and record the actual install_disk and schematic. The MAC belongs to authorize-netboot, not this measurement. Claiming apply makes the next refresh retire the MAC; apply must observe the served script's retirement before configuration rather than guess a timer has fired." }
 
 [[workflow.step]]
 title = "apply"
@@ -67,11 +67,12 @@ fields = [
   { name = "install_disk_confirmed", field_type = "string", required = true },
   { name = "netboot_retired", field_type = "non-empty-string", required = true },
 ]
-metadata_defaults = { procedure = "Claim this step FIRST: that makes the next forge allowlist refresh exclude this join. Read the actual served boot.ipxe from the forge's estate-declared netboot address and wait until the normalized hardware_addr no longer appears in its iseq MAC guards, before applying configuration or allowing the node to reboot. The response must be the BOSS iPXE script for the declared Talos pair, with the default exit before the boot label; an unavailable, empty or malformed response is not retirement. Retain the source URL, read time and complete response original or attachment id in netboot_retired. Never substitute a remembered elapsed minute, the packet's status, a rendered source file or a hand-edited allowlist for that served read. Only after that evidence, apply the measured configuration through the supported maintenance-mode apply door or the person's recorded operator act, and record applied_at and install_disk_confirmed. This receipt requirement records the actor's observed precondition; it does not claim an automatic apply implementation or a new passkey bypass." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "Claim this step FIRST: that makes the next forge allowlist refresh exclude this join. Read the actual served boot.ipxe from the forge's estate-declared netboot address and wait until the normalized hardware_addr no longer appears in its iseq MAC guards, before applying configuration or allowing the node to reboot. The response must be the BOSS iPXE script for the declared Talos pair, with the default exit before the boot label; an unavailable, empty or malformed response is not retirement. Retain the source URL, read time and complete response original or attachment id in netboot_retired. Never substitute a remembered elapsed minute, the packet's status, a rendered source file or a hand-edited allowlist for that served read. Only after that evidence, apply the measured configuration through the supported maintenance-mode apply door or the person's recorded operator act, and record applied_at and install_disk_confirmed. This receipt requirement records the actor's observed precondition; it does not claim an automatic apply implementation or a new passkey bypass." }
 
 [[workflow.step]]
 title = "verify-boot"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.apply.done"
 title_template = "Boot verified on {metadata.node}"
 audience = { role = "platform-admin" }
@@ -91,7 +92,7 @@ fields = [{ name = "image_pulled", field_type = "string", required = true }]
 # The three procedures below name the forge's doors for these steps
 # (backlog 01927489): w-2's join (829f75a8) closed them with kubectl run
 # by hand, and w-3's (aca68557) stood here for want of a door.
-metadata_defaults = { procedure = """Run the registry probe through its door: `boss ops forge registry-probe <node> --wait`. It applies the tree's one-shot Job (infra/forge/registry-probe.yaml) pinned to the node with imagePullPolicy Always and the mirrored image named by digest, prints the pod's whole log and the kubelet's Pulling/Pulled events, removes the Job by its uid, and prints `registry-probe: PULLED <image> on <node> — …` only when the pod exited 0 on that node with the image's digest. Put that line, the Pulled event and the ops-request's id in `image_pulled`. A FAILED or REFUSED answer is the finding: record it, do not complete the step, and never apply a probe Job by hand.""" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = """Run the registry probe through its door: `boss ops forge registry-probe <node> --wait`. It applies the tree's one-shot Job (infra/forge/registry-probe.yaml) pinned to the node with imagePullPolicy Always and the mirrored image named by digest, prints the pod's whole log and the kubelet's Pulling/Pulled events, removes the Job by its uid, and prints `registry-probe: PULLED <image> on <node> — …` only when the pod exited 0 on that node with the image's digest. Put that line, the Pulled event and the ops-request's id in `image_pulled`. A FAILED or REFUSED answer is the finding: record it, do not complete the step, and never apply a probe Job by hand.""" }
 
 [[workflow.step]]
 title = "verify-role"
@@ -103,7 +104,7 @@ fields = [
   { name = "labels", field_type = "string", required = true },
   { name = "declared_in", field_type = "string", required = true },
 ]
-metadata_defaults = { procedure = """Read the node's labels through their door: `boss ops forge node-labels <node> --wait` (read-only). It prints every label and taint, and closes on `boss.dev/purpose declared <d>, carried <c>: AGREES|DISAGREES|UNDECLARED|AMBIGUOUS`, comparing the purpose the estate registry's row declares with the one the Node carries. Put the labels it printed and the ops-request's id in `labels`; put where the role is declared — the estate registry row it compared against, and the apply patch's machine.nodeLabels on this packet — in `declared_in`. Anything but AGREES is the finding: record it and do not complete the step.""" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = """Read the node's labels through their door: `boss ops forge node-labels <node> --wait` (read-only). It prints every label and taint, and closes on `boss.dev/purpose declared <d>, carried <c>: AGREES|DISAGREES|UNDECLARED|AMBIGUOUS`, comparing the purpose the estate registry's row declares with the one the Node carries. Put the labels it printed and the ops-request's id in `labels`; put where the role is declared — the estate registry row it compared against, and the apply patch's machine.nodeLabels on this packet — in `declared_in`. Anything but AGREES is the finding: record it and do not complete the step.""" }
 
 [[workflow.step]]
 title = "prove"
@@ -115,7 +116,7 @@ fields = [
   { name = "workload", field_type = "string", required = true },
   { name = "evidence", field_type = "string", required = true },
 ]
-metadata_defaults = { procedure = """Read what the cluster runs on the node through its door: `boss ops forge node-pods <node> --wait` (read-only). It prints every pod placed there, in every phase, with namespace, name, phase, images and owner, and fails rather than answer none for a node it could not read. Put the pods it names — the DaemonSet pods the cluster placed, and the registry probe from verify-registry — in `workload`; put the ops-request ids of node-pods, node-status (Ready, cordon) and the verify-registry probe in `evidence`. A node with no Running pod has not proven real work: record that and do not complete the step.""" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = """Read what the cluster runs on the node through its door: `boss ops forge node-pods <node> --wait` (read-only). It prints every pod placed there, in every phase, with namespace, name, phase, images and owner, and fails rather than answer none for a node it could not read. Put the pods it names — the DaemonSet pods the cluster placed, and the registry probe from verify-registry — in `workload`; put the ops-request ids of node-pods, node-status (Ready, cordon) and the verify-registry probe in `evidence`. A node with no Running pod has not proven real work: record that and do not complete the step.""" }
 
 [[workflow.step]]
 title = "joined"

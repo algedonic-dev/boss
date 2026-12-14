@@ -51,7 +51,7 @@
 //! interrupted mark, landed or not, is told apart by the receipt.
 
 use super::common::{
-    Judged, dispatcher_reader_header, get_json, sim_origin_value, write_json, write_json_expecting,
+    Judged, dispatcher_reader_header, get_row, sim_origin_value, write_json, write_json_expecting,
 };
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
@@ -241,7 +241,7 @@ impl JobsReofferWaiting {
         step: &str,
         ctx: &InvocationContext,
     ) -> Result<Option<serde_json::Value>, HandlerError> {
-        let packet = get_json(
+        let packet = get_row(
             &self.client,
             &format!("{base}/api/jobs/{job}"),
             &ctx.rule_name,
@@ -334,7 +334,7 @@ impl Handler for JobsReofferWaiting {
                 ))
             })?;
         let packet_url = format!("{base}/api/jobs/{packet}");
-        let read = get_json(&self.client, &packet_url, &ctx.rule_name).await?;
+        let read = get_row(&self.client, &packet_url, &ctx.rule_name).await?;
         let mut spent = consumed(
             read.get("metadata").unwrap_or(&serde_json::Value::Null),
             release,

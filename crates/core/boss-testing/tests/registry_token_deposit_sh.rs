@@ -19,7 +19,10 @@
 //! converge packet. And root ownership: the gate's uid cannot chown, so
 //! the modes are held here and the owner only when run as root.
 
-use boss_testing::{create_dir, repo_root, scratch_dir, without_proxy, write_exec};
+use boss_jobs::credentials::credential_fingerprint as fingerprint;
+use boss_testing::{
+    assert_absent, create_dir, credential_runs, repo_root, scratch_dir, without_proxy, write_exec,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -39,9 +42,12 @@ const OLD: &str = "0ldf0rgepusht0ken0ldf0rgepusht0ken0a1b2c3";
 const NEW: &str = "newf0rgepusht0kennewf0rgepusht0ken4d5e6f7";
 const FIXTURES: [&str; 2] = [OLD, NEW];
 
-fn last8(s: &str) -> &str {
-    &s[s.len() - 8..]
-}
+// For the fragment check alone: mixed case with no digit runs, so no four
+// characters of either occur in anything the script honestly prints (its
+// name, the paths, the port, the packet ids) — the check then catches a
+// printed fragment and nothing else (the shape of credential_render_sh.rs).
+const RUN_OLD: &str = "QzVwKxPmJtRyBnHfLdGsAeUoQiKqWvZrTxMbNcLp";
+const RUN_NEW: &str = "ZrHtQmXbNkCwVyGjPdSfLaEuRoNhIxZyWkTbVcMq";
 
 fn b64(input: &str) -> String {
     let out = Command::new("base64")
@@ -367,7 +373,7 @@ fn an_unminted_token_is_a_not_yet_and_writes_nothing() {
             .starts_with("nothing to present"),
         "{text}"
     );
-    assert_eq!(c.summary("registry_token_last_eight"), "none");
+    assert_eq!(c.summary("registry_token_fingerprint"), "none");
     assert_eq!(c.server.logins(), 0, "nothing to prove: {text}");
 }
 
@@ -411,7 +417,7 @@ fn a_minted_token_is_proved_then_written_root_only_and_its_delivery_recorded() {
         c.summary("registry_token_effect").starts_with("accepted:"),
         "the effect is the registry's own answer: {text}"
     );
-    assert_eq!(c.summary("registry_token_last_eight"), last8(NEW));
+    assert_eq!(c.summary("registry_token_fingerprint"), fingerprint(NEW));
     assert_eq!(
         c.server.logins(),
         1,
@@ -427,7 +433,10 @@ fn a_minted_token_is_proved_then_written_root_only_and_its_delivery_recorded() {
         "the delivered step of THIS credential's packet: {writes:?}"
     );
     let merged: serde_json::Value = serde_json::from_str(&writes[0].1).unwrap();
-    assert_eq!(merged["delivered_last_eight"], last8(NEW));
+    // By fingerprint alone (backlog 0d9a9b86 car 2): the shared delivery
+    // record writes no last eight for either deposit.
+    assert_absent!(merged, "delivered_last_eight");
+    assert_eq!(merged["delivered_fingerprint"], fingerprint(NEW));
     assert!(
         merged["delivered_to"]
             .as_str()
@@ -472,7 +481,7 @@ fn a_value_the_registry_refuses_is_not_written_and_nothing_is_recorded() {
             c.summary("registry_token_effect").starts_with("accepted:"),
             "the login still held still works, and the packet says so: {text}"
         );
-        assert_eq!(c.summary("registry_token_last_eight"), last8(OLD));
+        assert_eq!(c.summary("registry_token_fingerprint"), fingerprint(OLD));
         assert!(c.server.writes().is_empty(), "no delivery: {text}");
     }
 }
@@ -519,6 +528,97 @@ fn a_held_value_is_proved_again_and_a_pending_delivery_is_still_recorded() {
     assert_eq!(mode(&c.file()), 0o600);
     assert!(c.summary("registry_token_effect").starts_with("accepted:"));
     assert_eq!(c.server.writes().len(), 2, "{text}");
+}
+
+/// Backlog 0d9a9b86 car 2 (design c55a1862 D5): the forge-converge
+/// packet this pass writes every ten minutes names a login by its sha256
+/// fingerprint, and no run of four or more of a token's characters
+/// reaches its output or its summary, on every path that names a value.
+/// The rotation packet's delivered step is judged with them: what is
+/// written there is kept for good.
+#[test]
+fn the_converge_record_names_logins_by_fingerprint_and_carries_no_four_of_their_characters() {
+    // The control: a fingerprint is no fragment of its value, so a
+    // coincidental hex overlap cannot pass for a leak below.
+    for v in [RUN_OLD, RUN_NEW] {
+        assert!(
+            credential_runs(v, &fingerprint(v)).is_empty(),
+            "the fixture's own fingerprint carries a run of it: {}",
+            fingerprint(v)
+        );
+    }
+    // `text` is the pass's output and its summary, as run() returns it.
+    let judge = |what: &str, text: &str| {
+        assert!(!text.contains("last_eight"), "{what}: {text}");
+        for v in [RUN_OLD, RUN_NEW] {
+            let runs = credential_runs(v, text);
+            assert!(
+                runs.is_empty(),
+                "{what}: {runs:?} of a token reached the record:\n{text}"
+            );
+        }
+    };
+
+    let c = Case::new("runs-minted");
+    c.secret(RUN_NEW);
+    c.server.admit(RUN_NEW);
+    c.server.open_rotation(CREDENTIAL);
+    let (rc, text) = c.run();
+    assert_eq!(rc, 0, "{text}");
+    assert_eq!(
+        c.summary("registry_token_fingerprint"),
+        fingerprint(RUN_NEW)
+    );
+    assert_eq!(
+        c.summary("registry_token_delivery"),
+        format!("recorded on c4fe0001: delivered {}", fingerprint(RUN_NEW)),
+        "{text}"
+    );
+    judge("installed and recorded", &text);
+    let written: String = c.server.writes().into_iter().map(|(_, b)| b).collect();
+    assert!(written.contains(&fingerprint(RUN_NEW)), "{written}");
+    judge("the delivered step", &written);
+
+    let c = Case::new("runs-refused");
+    c.held(RUN_OLD);
+    c.secret(RUN_NEW);
+    c.server.admit(RUN_OLD);
+    c.server.refuse_with(401);
+    let (rc, text) = c.run();
+    assert_eq!(rc, 1, "{text}");
+    assert!(
+        c.summary("registry_token_action")
+            .contains(&fingerprint(RUN_NEW)),
+        "{text}"
+    );
+    judge("refused", &text);
+
+    let c = Case::new("runs-unanswered");
+    c.secret(RUN_NEW);
+    c.server.refuse_with(503);
+    let (rc, text) = c.run();
+    assert_eq!(rc, 0, "{text}");
+    judge("unanswered", &text);
+
+    let c = Case::new("runs-unchanged");
+    c.held(RUN_NEW);
+    c.secret(RUN_NEW);
+    c.server.admit(RUN_NEW);
+    let (rc, text) = c.run();
+    assert_eq!(rc, 0, "{text}");
+    judge("unchanged", &text);
+
+    let c = Case::new("runs-dead");
+    c.held(RUN_OLD);
+    c.secret(RUN_OLD);
+    let (rc, text) = c.run();
+    assert_eq!(rc, 1, "{text}");
+    assert!(
+        c.summary("registry_token_effect")
+            .contains(&fingerprint(RUN_OLD)),
+        "{text}"
+    );
+    judge("not accepted", &text);
 }
 
 /// The login the host holds is proved on EVERY pass, so a token revoked

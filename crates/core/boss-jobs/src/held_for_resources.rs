@@ -44,12 +44,24 @@ const MAX_CHARS: usize = 200;
 
 /// PURE: what a refused claim asked for and of whom, as the claim door
 /// answers it. Only exhaustion holds: an unknown capacity or duration is
-/// a declaration to repair, and no release will ever cure it.
+/// a declaration to repair, and no release will ever cure it. A claim
+/// refused the slot its bill keeps for other profiles holds too (backlog
+/// e88ca65c; review e779cdb9 F2): a release on its line is what cures it.
+/// It needs what it asked AND the slot beside it, on that host or another
+/// of its line, so both are said: what it asked alone read as a need the
+/// host already met, 2.5 with 3.5 free (review 8f590dfb F3).
 pub fn need(refusal: &crate::flow_resources::Refusal) -> Option<Value> {
-    if refusal.reason != crate::flow_resources::CAPACITY_EXHAUSTED {
+    if !crate::flow_resources::is_no_room(&refusal.reason) {
         return None;
     }
     let mut need = Map::from_iter([(POOL.to_string(), json!(refusal.pool))]);
+    if let Some(kept) = &refusal.kept {
+        let asks = &kept.asks;
+        need.insert(
+            NEEDS.into(),
+            json!(format!("{asks} beside one kept slot of {asks}")),
+        );
+    }
     if let Some(demand) = refusal.observed.iter().find(|d| d.pool == refusal.pool) {
         need.insert(NEEDS.into(), json!(demand.amount));
     }
@@ -159,6 +171,7 @@ mod tests {
                     level("algedonic", "32", "0", None),
                 ],
             }],
+            kept: None,
         }
     }
 

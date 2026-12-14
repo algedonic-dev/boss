@@ -44,7 +44,8 @@ nomination_requested record boss step nominate writes, and it writes no
 automatic_assignment key (the_dispatcher_nominates_nobody, e1eaf72b).
 The step's role still decides who may claim and complete it.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.ready.task"
 when = 'workflow_kind = "backlog-item" AND spec_slug = "triage"'
 [[rule.do]]

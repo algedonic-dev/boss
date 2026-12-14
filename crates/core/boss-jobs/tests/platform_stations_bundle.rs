@@ -29,6 +29,114 @@ fn bundle() -> Vec<StationSpec> {
 }
 
 #[test]
+fn engineering_can_pull_the_mirror_review_without_offering_its_approval() {
+    use boss_core::job::{Job, JobStatus, Priority, StepId, StepStatus, Subject};
+    use boss_jobs::port::JobScope;
+    use boss_jobs::registry::{materialize_steps, reevaluate, seedable_platform_workflows};
+    use boss_jobs::station_claim::{PullExecutor, head};
+    use boss_jobs::station_tree::{protocol_owner, subtree};
+    use serde_json::json;
+
+    let workflows = seedable_platform_workflows();
+    let publish = workflows
+        .iter()
+        .find(|spec| spec.kind == "publish-to-github")
+        .expect("the mirror protocol ships");
+    let owner = protocol_owner(publish).expect("the mirror protocol names its owner");
+    let stations = bundle();
+    let station = subtree(&stations, &[], owner)
+        .expect("the protocol owner's station exists")
+        .into_iter()
+        .find(|row| row.station.name == "mirror-publish-review")
+        .expect("the owner's subtree offers the mirror review")
+        .station;
+    let now = chrono::DateTime::from_timestamp(1_795_961_600, 0).expect("fixed instant");
+    let subject = Subject::new("custom", "github-mirror");
+    let mut job = Job::new(
+        &publish.kind,
+        subject.clone(),
+        "Mirror review",
+        "emp-owner",
+        Priority::Standard,
+        now.date_naive(),
+    );
+    job.status = JobStatus::Open;
+    let job_metadata = json!({});
+    let mut steps = materialize_steps(publish, &subject, job.id, &job_metadata, StepId::new);
+    let step_index = |slug| {
+        publish
+            .steps
+            .iter()
+            .position(|step| step.title == slug)
+            .expect("the protocol declares this step")
+    };
+    steps[step_index("opened")].status = StepStatus::Completed;
+    let measure = &mut steps[step_index("measure")];
+    measure.status = StepStatus::Completed;
+    measure.metadata["has_drift"] = json!("true");
+    measure.metadata["source_gate_check"] = json!("no_known_failure");
+    reevaluate(publish, &mut steps, &subject, &job_metadata);
+
+    let active = [(publish.kind.clone(), publish.clone())].into();
+    let select = |steps| {
+        head(
+            &station,
+            &JobScope::All,
+            &active,
+            &[(job.clone(), steps)],
+            now,
+        )
+        .expect("the station has an unambiguous head")
+        .map(|(_, step)| step)
+    };
+    let review = select(steps.clone()).expect("the ready analyst review is offered");
+    assert_eq!(review.spec_slug.as_deref(), Some("review"));
+    assert_eq!(review.metadata["agent_profile"], "analyst");
+    let caller = PullExecutor {
+        ids: vec!["agent-analyst".into()],
+        roles: vec!["platform-admin".into()],
+        model: Some("opus-5-5".into()),
+        model_class: Some("opus".into()),
+        ..PullExecutor::default()
+    };
+    let demand = boss_jobs::step_executor::demanded_by(publish, review.spec_slug.as_deref());
+    assert_eq!(
+        caller.refusal(&review.metadata, None, "opus-5-5", &demand),
+        None,
+        "an eligible analyst can take the offered review"
+    );
+    let outside_authority = PullExecutor {
+        roles: Vec::new(),
+        ..caller
+    };
+    assert!(
+        outside_authority
+            .refusal(&review.metadata, None, "opus-5-5", &demand)
+            .is_some(),
+        "being routed to a station adds no platform-admin authority"
+    );
+
+    let mut human_review = steps.clone();
+    human_review[step_index("review")].metadata["human_only"] = json!(true);
+    assert!(
+        select(human_review).is_none(),
+        "a human marker fences the route"
+    );
+
+    steps[step_index("review")].status = StepStatus::Completed;
+    reevaluate(publish, &mut steps, &subject, &job_metadata);
+    let approval = &steps[step_index("approve")];
+    assert_eq!(approval.status, StepStatus::Ready);
+    assert_eq!(approval.kind, "sign-off");
+    assert!(boss_jobs::human_only::declared(&approval.metadata));
+    assert!(approval.assurance_required.is_some());
+    assert!(
+        select(steps).is_none(),
+        "the ready passkey approval stays outside this route"
+    );
+}
+
+#[test]
 fn every_platform_station_uses_automatic_route_placement() {
     let rows = bundle();
     assert!(!rows.is_empty(), "the bundle holds stations");
@@ -66,13 +174,16 @@ fn the_bundle_is_one_file_per_station() {
     assert_eq!(
         names,
         [
+            "admission",
             "algedonic",
             "build",
+            "checks",
             "converge",
             "deploy",
             "design",
             "design-decided",
             "design-review",
+            "development",
             "drafting",
             "edge",
             "engineering",
@@ -86,6 +197,7 @@ fn the_bundle_is_one_file_per_station() {
             "loading-dock",
             "maintenance",
             "me",
+            "mirror-publish-review",
             "my-watchlist",
             "operations",
             "probe-shed",
@@ -107,7 +219,12 @@ fn the_bundle_is_one_file_per_station() {
          person's own station (design 01fa5bdf, backlog 5cb56bb3), `drafting`, \
          the backlog's draft-design queue under design (2026-11-27, backlog \
          c4ab4e11), `folding`, the designs waiting for their fold (2026-11-28, \
-         backlog 84d94505), and no other"
+         backlog 84d94505), Engineering's `admission` (design 187ab077, \
+         item 00fa31bf), the mirror's explicit analyst review queue \
+         (2026-11-29, backlog 8132a435), Engineering's `development`, where \
+         code changes (design d3870570, backlog b6c74d34), Engineering's `checks`, \
+         the shared check lane's host and cores (design 71deb9bf, item 0ce148fc), \
+         and no other"
     );
 }
 
@@ -143,7 +260,8 @@ fn the_dock_the_gates_and_the_converges_three_are_equipment_and_every_other_stat
             row("converge", "automation:train-conductor", 1),
             row("deploy", "automation:cluster-deploy-runner", 1),
             row("forge-ci", "automation:forge-actions-runner", 1),
-            row("gates", "automation:gate-runner", 3),
+            // w-1's three and w-4's one since gates v11 (f0a10a23 car 5).
+            row("gates", "automation:gate-runner", 4),
             row("loading-dock", "automation:train-conductor", 1),
             row("probe-shed", "automation:ops-runner", 1),
         ]
@@ -195,8 +313,9 @@ fn the_gate_capacity_is_the_gates_rows_bays() {
     let gates = station(boss_jobs::stations::GATES_STATION);
     assert_eq!(gates.kind, boss_jobs::StationKind::Equipment);
     // Three since 2026-11-07 (backlog a082371d, design 121f44a1 D2):
-    // the Micron gate volume took the I/O bound away.
-    assert_eq!(gates.bays, Some(3));
+    // the Micron gate volume took the I/O bound away. Four since gates
+    // v11 (design f0a10a23 car 5): w-4's one bay beside w-1's three.
+    assert_eq!(gates.bays, Some(4));
     assert_eq!(gates.predicate.kind.as_deref(), Some("gate-run"));
     assert_eq!(gates.predicate.status, Some(JobStatus::Open));
     let policy = std::fs::read_to_string(
@@ -222,6 +341,411 @@ fn the_compiled_gate_bays_are_the_gates_rows() {
         "infra/platform/stations/gates.toml `bays` and \
          boss_jobs::stations::COMPILED_GATE_BAYS drifted: move them together"
     );
+}
+
+/// The gates row's text, as authored.
+fn gates_toml() -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../infra/platform/stations/gates.toml"),
+    )
+    .expect("gates.toml reads")
+}
+
+/// One more gate host, appended to the gates row's text. It carries no
+/// share of its node: that is the row's `host:<node>` allocation, which
+/// [`allocate`] adds. A shared-scratch host declares its floor (car 4);
+/// the values here are a fixture's, not w-4's.
+fn with_host(text: &str, node: &str, bays: i32) -> String {
+    format!(
+        "{text}\n[[station.gate_hosts]]\nnode = \"{node}\"\nclaim = \"gate-{node}\"\n\
+         bays = {bays}\ndisk = \"shared-scratch\"\nmin_free_gb = 1\nkeep_free_pct = 1\n"
+    )
+}
+
+/// A SHARED-SCRATCH HOST DECLARES ITS FLOOR (design f0a10a23 D4, car 4;
+/// backlog 739d417d). A gate on a disk it shares with builds starts only
+/// above `min_free_gb` plus `keep_free_pct` of the disk, and those two
+/// numbers live on the host row — never typed in the runner (backlog
+/// 33fbff95). So the loader refuses a shared-scratch host missing either,
+/// a `keep_free_pct` of 100 or more (no disk is ever that free), and
+/// either field on a dedicated host, where nothing reads them (the gate
+/// drive is the gate's alone, and gate.sh's own floor rules it).
+#[test]
+fn a_shared_scratch_gate_host_declares_its_floor() {
+    let text = gates_toml();
+    let two = allocate(&with_host(&text, "w-9", 1), "w-9", 5);
+    boss_jobs::seed_loader::parse_stations(&two, "with a floor")
+        .expect("a shared-scratch host with both floor fields loads");
+    let parse = |t: &str| {
+        boss_jobs::seed_loader::parse_stations(t, "case")
+            .expect_err("refused")
+            .to_string()
+    };
+    for (drop, other) in [
+        ("min_free_gb", "keep_free_pct"),
+        ("keep_free_pct", "min_free_gb"),
+    ] {
+        let without = two.replacen(&format!("{drop} = 1\n"), "", 1);
+        assert_ne!(without, two, "the fixture dropped `{drop}`");
+        let err = parse(&without);
+        assert!(
+            err.contains("w-9") && err.contains(drop) && err.contains("shared-scratch"),
+            "a shared-scratch host without `{drop}` (with `{other}`): {err}"
+        );
+    }
+    let err = parse(&two.replacen("keep_free_pct = 1\n", "keep_free_pct = 100\n", 1));
+    assert!(
+        err.contains("w-9") && err.contains("keep_free_pct"),
+        "{err}"
+    );
+    for line in ["min_free_gb = 12", "keep_free_pct = 50"] {
+        let err = parse(&in_w1_host(&text, line));
+        assert!(
+            err.contains("w-1") && err.contains("dedicated"),
+            "{line} on the dedicated host: {err}"
+        );
+    }
+}
+
+/// The gates row's text with `host:<node>` added to its allocation.
+fn allocate(text: &str, node: &str, vcpu: u32) -> String {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("allocation = { ") && l.ends_with(" }"))
+        .expect("the gates row has a one-line allocation");
+    let grown = format!(
+        "{}, \"host:{node}\" = {vcpu} }}",
+        line.strip_suffix(" }").expect("it ends the table")
+    );
+    text.replacen(line, &grown, 1)
+}
+
+/// The one `<key><sep><whole number>` line of `text`, read as a number.
+fn the_one_number(text: &str, rel: &str, key: &str) -> i64 {
+    let found: Vec<i64> = text
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix(key))
+        .map(|v| {
+            v.trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{rel}: {key}{v}: {e}"))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{rel} declares {key} once: {found:?}");
+    found[0]
+}
+
+/// A SHARED-SCRATCH HOST'S FLOOR IS READ FROM WHERE IT IS DECLARED
+/// (design f0a10a23 D4, car 5; backlog d20e2f1f). The host row is the
+/// floor's one home for the runner (car 4), but its two numbers are
+/// another file's: `min_free_gb` is the gate floor GATE_MIN_FREE_GB of
+/// infra/build-floor.env, and `keep_free_pct` the free share the node's
+/// kubelet image GC keeps — 100 minus `imageGCHighThresholdPercent` in its
+/// Talos patch (50% used on w-4) — which is the larger of the two shares
+/// D4 names: Longhorn's storage-minimal-available-percentage is 25, a live
+/// setting no file in this tree declares, so it cannot be read here; it is
+/// below the kubelet's half while the patch keeps 50. Retyped, either
+/// would drift from its source silently; here it cannot.
+#[test]
+fn a_shared_scratch_hosts_floor_is_read_from_where_it_is_declared() {
+    let floor_env = "infra/build-floor.env";
+    let gate_min_free_gb = the_one_number(&repo_file(floor_env), floor_env, "GATE_MIN_FREE_GB=");
+    let mut shared = 0;
+    for host in authored_hosts(&gates_toml()) {
+        if host["disk"].as_str() != Some("shared-scratch") {
+            continue;
+        }
+        shared += 1;
+        let node = host["node"].as_str().expect("a host names its node");
+        let patch = format!("infra/cluster/talos/patches/{node}.yaml");
+        let gc_high = the_one_number(&repo_file(&patch), &patch, "imageGCHighThresholdPercent:");
+        assert_eq!(
+            host["min_free_gb"].as_integer(),
+            Some(gate_min_free_gb),
+            "{node}'s min_free_gb is {floor_env}'s GATE_MIN_FREE_GB"
+        );
+        assert_eq!(
+            host["keep_free_pct"].as_integer(),
+            Some(100 - gc_high),
+            "{node}'s keep_free_pct is the share {patch}'s image GC keeps free"
+        );
+    }
+    assert_eq!(shared, 1, "w-4 is the one shared-scratch host (car 5)");
+}
+
+/// The authored gates row's host rows, as TOML tables.
+fn authored_hosts(text: &str) -> Vec<toml::Table> {
+    let raw: toml::Value = toml::from_str(text).expect("gates.toml is TOML");
+    raw["station"][0]["gate_hosts"]
+        .as_array()
+        .expect("the gates row declares gate_hosts")
+        .iter()
+        .map(|h| h.as_table().expect("a host row is a table").clone())
+        .collect()
+}
+
+/// A repo file's text.
+fn repo_file(rel: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// Where a gate host's claim is declared: the converged gate volumes file.
+const GATE_VOLUMES: &str = "infra/cluster/manifests/gate-seed-local.yaml";
+
+/// The documents of [`GATE_VOLUMES`].
+fn gate_volume_docs() -> Vec<serde_json::Value> {
+    use serde::Deserialize;
+    yaml_serde::Deserializer::from_str(&repo_file(GATE_VOLUMES))
+        .map(|d| {
+            serde_json::Value::deserialize(d).unwrap_or_else(|e| panic!("{GATE_VOLUMES}: {e}"))
+        })
+        .collect()
+}
+
+/// Whether `claim` is a PersistentVolumeClaim in boss-dev in `docs`, bound
+/// by `volumeName` to a PersistentVolume whose claimRef names it back and
+/// whose node affinity is `node` alone; else what is missing.
+fn claim_on_node(docs: &[serde_json::Value], node: &str, claim: &str) -> Result<(), String> {
+    let of_kind = |kind: &str, name: &str| {
+        docs.iter()
+            .find(|d| d["kind"] == kind && d["metadata"]["name"] == name)
+    };
+    let pvc = of_kind("PersistentVolumeClaim", claim)
+        .ok_or_else(|| format!("{GATE_VOLUMES} declares no claim `{claim}` for {node}'s gates"))?;
+    if pvc["metadata"]["namespace"] != "boss-dev" {
+        return Err(format!("claim `{claim}` is not in boss-dev"));
+    }
+    let volume = pvc["spec"]["volumeName"]
+        .as_str()
+        .ok_or_else(|| format!("claim `{claim}` binds no volume by name"))?;
+    let pv = of_kind("PersistentVolume", volume)
+        .ok_or_else(|| format!("{GATE_VOLUMES} declares no volume `{volume}` for `{claim}`"))?;
+    if (
+        &pv["spec"]["claimRef"]["namespace"],
+        &pv["spec"]["claimRef"]["name"],
+    ) != (&serde_json::json!("boss-dev"), &serde_json::json!(claim))
+    {
+        return Err(format!("volume `{volume}` does not name `{claim}` back"));
+    }
+    let affinity = serde_json::json!([{"matchExpressions": [
+        {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]}]);
+    if pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"] != affinity {
+        return Err(format!("volume `{volume}` is not {node}'s alone"));
+    }
+    Ok(())
+}
+
+/// EVERY GATE HOST'S CLAIM IS DECLARED, ON ITS NODE (design f0a10a23 D2,
+/// car 2; review f5092a61 F2, written by car 5's builder and moved here).
+/// Car 2 makes a host row's `node` and `claim` load-bearing: the launcher
+/// binds every gate it sends to that node with a required hostname match
+/// and mounts that claim, and nothing creates the claim but the converged
+/// [`GATE_VOLUMES`]. A row naming a claim the file does not declare, or a
+/// claim whose local volume is on another node, would leave each of its
+/// gates Pending (unscheduled, so never judged too long) while it holds a
+/// bay until the Job's deadline. So each host's claim is a claim in
+/// boss-dev there, bound by name to a local volume that names it back and
+/// whose node affinity is that host's node alone (CLAUDE.md §9a: a fact
+/// that lives twice gets an equality test). With this pin a host row
+/// cannot board ahead of its volume.
+#[test]
+fn every_gate_hosts_claim_is_declared_on_its_node() {
+    let docs = gate_volume_docs();
+    let hosts = authored_hosts(&gates_toml());
+    assert!(!hosts.is_empty(), "the gates row declares a host");
+    for host in hosts {
+        let node = host["node"].as_str().expect("a host names its node");
+        let claim = host["claim"].as_str().expect("a host names its claim");
+        if let Err(e) = claim_on_node(&docs, node, claim) {
+            panic!("gate host {node}: {e}");
+        }
+    }
+    // The pin refuses what review f5092a61 F2 named: a claim no manifest
+    // declares, and a declared claim whose volume is another node's.
+    let missing = claim_on_node(&docs, "w-9", "gate-w-9").expect_err("gate-w-9 is undeclared");
+    assert!(
+        missing.contains("declares no claim `gate-w-9`"),
+        "{missing}"
+    );
+    let elsewhere = claim_on_node(&docs, "w-4", "gate").expect_err("claim gate is w-1's");
+    assert!(elsewhere.contains("is not w-4's alone"), "{elsewhere}");
+}
+
+/// The gates row's text with `key = value` added to w-1's host row.
+fn in_w1_host(text: &str, line: &str) -> String {
+    let anchor = "disk = \"dedicated\"\n";
+    assert!(text.contains(anchor), "w-1's host row is dedicated");
+    text.replacen(anchor, &format!("{anchor}{line}\n"), 1)
+}
+
+/// A GATE BAY IS A NODE'S (design f0a10a23 D1, backlog 739d417d): the
+/// gates row declares one `gate_hosts` row per node that may run gates,
+/// and its `bays` and `capacity` are DERIVED as the sum of the hosts'
+/// bays — never typed (David's rule of 2026-12-08, backlog 33fbff95: a
+/// hard-coded value becomes data). The authored row carries neither key.
+/// Car 1 derived today's three from w-1 alone; car 5 (backlog d20e2f1f)
+/// activates w-4's one bay on its scratch filesystem, so the derived
+/// count is four, and the row allocates w-4 the share D4 gives it.
+#[test]
+fn the_gates_bays_are_the_sum_of_its_gate_hosts() {
+    let text = gates_toml();
+    let raw: toml::Value = toml::from_str(&text).expect("gates.toml is TOML");
+    let row = &raw["station"][0];
+    assert!(
+        row.get("bays").is_none() && row.get("capacity").is_none(),
+        "the gates row types no bays or capacity; they are its hosts' sum"
+    );
+    let hosts = authored_hosts(&text);
+    let shape: Vec<_> = hosts
+        .iter()
+        .map(|h| {
+            (
+                h["node"].as_str().unwrap_or("?"),
+                h["claim"].as_str().unwrap_or("?"),
+                h["bays"].as_integer().unwrap_or(0),
+                h["disk"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    // w-1 first, so it is tried first on a tie (D3): w-4's bay is
+    // overflow, and builds keep w-4's disk unless gates are queued. The
+    // seed is `seed/` on claim `gate` since 2026-09-30 (52ea56ac); the
+    // `gate-seed` claim was retired 2026-10-10 (1f13b894), so a host row
+    // names the one claim the runner mounts and no seed claim.
+    assert_eq!(
+        shape,
+        [
+            ("w-1", "gate", 3, "dedicated"),
+            ("w-4", "gate-w-4", 1, "shared-scratch")
+        ]
+    );
+    // ONE HOME FOR A HOST'S SHARE (CLAUDE.md §9a): a host's vCPU are the
+    // row's `host:<node>` allocation, so no host row restates a `vcpu`.
+    for host in &hosts {
+        assert!(
+            !host.contains_key("seed_claim") && !host.contains_key("vcpu"),
+            "a host row names no seed claim and restates no vCPU: {host:?}"
+        );
+    }
+    assert_eq!(
+        row["allocation"]
+            .get("host:w-4")
+            .and_then(toml::Value::as_integer),
+        Some(5),
+        "w-4's bay holds 5 vCPU of w-4 (design f0a10a23 D4)"
+    );
+
+    let gates = station(boss_jobs::stations::GATES_STATION);
+    assert_eq!((gates.bays, gates.capacity), (Some(4), Some(4)));
+
+    // A further host adds its bays to both.
+    let three = boss_jobs::seed_loader::parse_stations(
+        &allocate(&with_host(&text, "w-9", 1), "w-9", 5),
+        "three hosts",
+    )
+    .expect("a row with three gate hosts loads");
+    assert_eq!((three[0].bays, three[0].capacity), (Some(5), Some(5)));
+}
+
+/// What the derivation refuses, each by name: a typed `bays` or
+/// `capacity` beside the hosts (two homes for one number), a node
+/// declared twice, a host with no bay, a host with no claim, and a host
+/// whose node the row allocates nothing of.
+#[test]
+fn a_gates_row_refuses_a_typed_count_a_twice_declared_node_and_an_empty_host() {
+    let text = gates_toml();
+    let parse = |t: &str| {
+        boss_jobs::seed_loader::parse_stations(t, "case")
+            .expect_err("refused")
+            .to_string()
+    };
+    for typed_line in ["bays = 3", "capacity = 3"] {
+        let typed = text.replacen(
+            "kind = \"equipment\"\n",
+            &format!("kind = \"equipment\"\n{typed_line}\n"),
+            1,
+        );
+        assert_ne!(typed, text, "the fixture inserted `{typed_line}`");
+        let err = parse(&typed);
+        assert!(
+            err.contains("derived") && err.contains("gate_hosts"),
+            "{typed_line}: {err}"
+        );
+    }
+
+    let err = parse(&with_host(&text, "w-1", 1));
+    assert!(err.contains("w-1") && err.contains("twice"), "{err}");
+
+    let err = parse(&allocate(&with_host(&text, "w-9", 0), "w-9", 5));
+    assert!(
+        err.contains("w-9") && err.contains("at least one bay"),
+        "{err}"
+    );
+
+    let blank = allocate(&with_host(&text, "w-9", 1), "w-9", 5).replacen(
+        "claim = \"gate-w-9\"",
+        "claim = \" \"",
+        1,
+    );
+    let err = parse(&blank);
+    assert!(err.contains("w-9") && err.contains("no claim"), "{err}");
+
+    // A host's share of its node is the row's `host:<node>` allocation,
+    // its one home: a host the row allocates nothing of — absent or
+    // zero — holds no share to run a bay on.
+    let err = parse(&with_host(&text, "w-9", 1));
+    assert!(err.contains("w-9") && err.contains("host:w-9"), "{err}");
+    let err = parse(&allocate(&with_host(&text, "w-9", 1), "w-9", 0));
+    assert!(err.contains("w-9") && err.contains("host:w-9"), "{err}");
+
+    // The authored w-1 row itself at a zero share (review 6da577f2): the
+    // shape a recorded proof once derived three bays from, refused here
+    // as the car's probe now refuses it.
+    let zero = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("allocation = { \"host:w-1\" = ") {
+                "allocation = { \"host:w-1\" = 0 }"
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(
+        zero,
+        text.lines().collect::<Vec<_>>().join("\n"),
+        "the fixture zeroed w-1's allocation line"
+    );
+    let err = parse(&zero);
+    assert!(err.contains("w-1") && err.contains("host:w-1"), "{err}");
+}
+
+/// The host row restates neither a retired seed claim nor its node's
+/// share. `seed_claim` named `gate-seed`, a claim retired on 2026-10-10
+/// (backlog 1f13b894) that car 2 would have mounted on every w-1 gate;
+/// `vcpu` restated the row's `host:<node>` allocation and only a comment
+/// held the two equal (CLAUDE.md §9a). Both are collapsed: the loader
+/// refuses either key as unknown, so a second home cannot come back.
+#[test]
+fn a_gate_host_names_no_seed_claim_and_restates_no_vcpu() {
+    let text = gates_toml();
+    for line in ["seed_claim = \"gate-seed\"", "vcpu = 7"] {
+        let key = line.split(' ').next().expect("a key");
+        let err = boss_jobs::seed_loader::parse_stations(&in_w1_host(&text, line), "case")
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            err.contains(&format!("unknown field `{key}`")),
+            "{line}: {err}"
+        );
+    }
 }
 
 /// Pass item 4 of design ccfe87ff (backlog 1bb8c479): the pin. Every
@@ -292,6 +816,10 @@ fn an_edge_to_a_station_no_active_row_declares_is_refused_naming_both() {
 /// 2026-12-01): the gates, the factory's constraint, declare the most work
 /// their feed may hold, and build declares that it feeds them. The feeds of
 /// the bundle are judged by the check the seed runs before any publish.
+///
+/// Backlog 98a38ff6 (David's decision of 2026-12-05 00:11Z): the review
+/// station declares its seats, as `capacity`, and a WIP target, as its
+/// `feed_limit`, which nothing feeds, so its depth alone is judged.
 #[test]
 fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
     let stations = bundle();
@@ -304,6 +832,9 @@ fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
     };
     assert_eq!(of("gates"), (Some(6), vec![]));
     assert_eq!(of("build"), (None, vec!["gates".to_string()]));
+    assert_eq!(of("review"), (Some(6), vec![]));
+    let review = stations.iter().find(|s| s.name == "review").unwrap();
+    assert_eq!(review.capacity, Some(3), "the review station's seats");
     let declaring: Vec<&str> = stations
         .iter()
         .filter(|s| s.feed_limit.is_some() || !s.feeds.is_empty())
@@ -311,13 +842,33 @@ fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
         .collect();
     assert_eq!(
         declaring.len(),
-        2,
+        3,
         "no other row declares one: {declaring:?}"
     );
     assert_eq!(
         boss_jobs::stations::validate_station_feeds(&stations, &stations),
         Vec::new()
     );
+}
+
+/// Backlog f70c4726 (David, 2026-12-05T00:11Z): the gates' row names
+/// what its feed counts, on one line, and that line is the parts the
+/// counter counts, in its order (`station_feed::FEED_PARTS`). A part added
+/// to the count without the row, or to the row without the count, fails
+/// here.
+#[test]
+fn the_gates_row_names_the_parts_its_feed_counts() {
+    let file = std::path::Path::new(platform_stations_path()).join("gates.toml");
+    let text = std::fs::read_to_string(&file).expect("read the gates row");
+    let line = format!(
+        "# The feed counts: {}.",
+        boss_jobs::station_feed::FEED_PARTS.join(" + ")
+    );
+    let named: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("# The feed counts:"))
+        .collect();
+    assert_eq!(named, [line.as_str()], "{}", file.display());
 }
 
 fn platform_workflows() -> Vec<boss_jobs::registry::WorkflowSpec> {
@@ -455,6 +1006,29 @@ fn marks_on_a_station_that_holds_stations_are_refused() {
     );
 }
 
+/// A row file says its stillness bound as the wire does (backlog
+/// f54fa212), and a key no floor reads is refused, not dropped.
+#[test]
+fn a_row_file_declares_its_still_bound() {
+    let with = |bound: &str| {
+        boss_jobs::seed_loader::parse_stations(
+            &format!(
+                "[[station]]\nname = \"press\"\nversion = 1\nstatus = \"active\"\n\
+                 title = \"Press\"\nkind = \"group\"\nid = \"press-id\"\nmode = \"standing\"\n\
+                 predicate = {{ tags_any = [\"station:press\"] }}\nstill_bound = {bound}\n"
+            ),
+            "fixture",
+        )
+    };
+    let rows = with("{ waiting_hours = 72, held_hours = 8 }").expect("a declared bound parses");
+    assert_eq!(
+        serde_json::to_value(&rows[0]).unwrap()["still_bound"],
+        serde_json::json!({"waiting_hours": 72, "held_hours": 8})
+    );
+    assert!(with("{ waiting_days = 3 }").is_err());
+    assert!(with("{ waiting_hours = 0 }").is_err());
+}
+
 /// The limit is data: another number is another number in the row, and the
 /// loader refuses one the lint refuses, or one that is not a whole number,
 /// naming it.
@@ -482,12 +1056,23 @@ fn a_feed_limit_is_a_whole_number_of_at_least_one_in_the_row() {
 
 /// Every bundled row passes the same viability gate an API publish
 /// passes (`station_lint::gate_active`) and can be published as-is
-/// into an empty registry at its declared version.
+/// into an empty registry at its declared version. The seed publishes
+/// the Workflow bundle first, so a row declaring `admits_with` (the
+/// admission station, 00fa31bf) is judged against the bundle's owner.
 #[tokio::test]
 async fn every_bundled_station_is_viable_and_publishable() {
-    let registry = boss_jobs::stations::InMemoryStations::new();
+    use boss_jobs::registry::WorkflowRegistry;
     let actor = boss_core::actor::ActorId::Automation("platform-workflow-seed".into());
     let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let workflows = std::sync::Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
+    let bundle_workflows =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the Workflow bundle parses");
+    workflows
+        .bootstrap_reconcile(&bundle_workflows, &actor, now)
+        .await
+        .expect("the Workflow bundle publishes");
+    let registry = boss_jobs::stations::InMemoryStations::new().with_admission_workflows(workflows);
     for spec in bundle() {
         boss_jobs::station_lint::gate_active(&spec)
             .unwrap_or_else(|problems| panic!("{} is not viable: {problems:?}", spec.name));

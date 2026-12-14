@@ -46,10 +46,9 @@ impl InventoryReceive {
     /// buy at the vendor's price, so the receipt (and therefore the
     /// emergent `avg_cost_cents`) chains from the same numbers the
     /// vendor bill will. Returns (part_sku → (qty, unit_cost_cents)).
-    /// A refused read returns an empty map and the caller skips
-    /// unmatched lines (loudly zero, not silently mispriced). A read
-    /// that never answered is no answer about the lines, so the firing
-    /// is retried (2fee79e8).
+    /// A missing order leaves the existing unmatched-line behavior.
+    /// Transport and policy failures stop the firing before it records
+    /// a receipt using an incomplete contract (2fee79e8, cda177ef).
     async fn po_lines(
         &self,
         po_id: &str,
@@ -68,8 +67,14 @@ impl InventoryReceive {
             .send()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(Default::default());
+        }
+        if !status.is_success() {
+            return Err(HandlerError::Downstream(format!(
+                "GET {url} returned {status}"
+            )));
         }
         let v: serde_json::Value = resp
             .json()
@@ -211,6 +216,43 @@ impl Handler for InventoryReceive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::inventory_bill_approve::InventoryBillApprove;
+
+    #[tokio::test]
+    async fn a_purchase_order_policy_outage_stops_receipt_and_billing_writes() {
+        let service = crate::handlers::listing_stub::serve(vec![]).await;
+        let order_read = "GET /api/inventory/orders/PO-1";
+        service.refuse(order_read);
+        let ctx = InvocationContext {
+            rule_name: "r".into(),
+            triggering_event_id: "e-1".into(),
+            triggering_topic: "step.done.task".into(),
+            event_payload: json!({
+                "job_id": "j-1", "step_id": "s-1", "kind": "task",
+                "subject_kind": "vendor", "subject_id": "v-1",
+                "completed_on": "2026-11-30",
+                "metadata": {
+                    "po_id": "PO-1",
+                    "expected_items": [{"part_sku": "P-1"}],
+                    "lines": [{"part_sku": "P-1"}, {"part_sku": "P-2", "qty": 2, "unit_cost_cents": 500}],
+                },
+            }),
+            event_timestamp: None,
+        };
+        let receive = InventoryReceive::new(service.base.clone(), service.base.clone());
+        let bill = InventoryBillApprove::new(service.base.clone());
+        let received = receive.invoke(&[], &ctx).await;
+        let billed = bill.invoke(&[], &ctx).await;
+
+        assert_eq!(service.read_count("/api/inventory/orders/PO-1"), 2);
+        assert!(service.writes().is_empty(), "{:?}", service.writes());
+        for result in [received, billed] {
+            assert!(
+                matches!(&result, Err(HandlerError::Downstream(message)) if message.contains("503")),
+                "{result:?}"
+            );
+        }
+    }
 
     /// Backlog 2fee79e8: the shared client now gives up on a silent
     /// service, and a PO read given up on is not a PO with no lines. Read

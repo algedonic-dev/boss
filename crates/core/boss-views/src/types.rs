@@ -10,6 +10,10 @@
 //! See `docs/architecture-decisions.md` §Step UX & frontend (the
 //! folded home of the Views / department-apps decisions).
 
+use boss_policy_client::{
+    Resource,
+    controls::{READ_EVENT, READ_JOB, READ_STEP, READ_SUBJECT},
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +50,17 @@ impl ViewSource {
         ViewSource::Subjects,
         ViewSource::Events,
     ];
+
+    /// The declared read resource used to scope rows from this source.
+    pub fn resource(self) -> Resource {
+        let control = match self {
+            ViewSource::Jobs => READ_JOB,
+            ViewSource::Steps => READ_STEP,
+            ViewSource::Subjects => READ_SUBJECT,
+            ViewSource::Events => READ_EVENT,
+        };
+        control.resource()
+    }
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -303,4 +318,25 @@ pub struct PushableField {
     pub field: String,
     #[serde(rename = "type")]
     pub column_type: crate::pushdown::ColumnType,
+}
+
+#[cfg(test)]
+mod tests {
+    use boss_policy_client::{Action, controls::CONTROLS};
+
+    use super::ViewSource;
+
+    #[test]
+    fn view_sources_ask_for_declared_read_controls() {
+        for source in ViewSource::ALL {
+            let resource = source.resource();
+            assert!(
+                CONTROLS.iter().any(|control| {
+                    control.action() == Action::Read && control.resource_name() == resource.as_str()
+                }),
+                "View source {} has no declared read control for {resource}",
+                source.as_str()
+            );
+        }
+    }
 }

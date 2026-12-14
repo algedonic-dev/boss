@@ -84,6 +84,8 @@ one firing spawns one ops-request, and what happens next is that
 protocol's row.
 """
 schedule = { cadence = "daily", anchor_date = "2026-09-27" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"forge-registry\"", title = "\"prune the forge registry's image versions outside the derived keep set\"", "metadata.host" = "\"forge\"", "metadata.verb" = "\"prune-registry-versions-daily\"", "metadata.area" = "\"platform\"" }

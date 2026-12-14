@@ -1,0 +1,138 @@
+# ---------------------------------------------------------------------------
+# marshal-a-car — Engineering's admission protocol (backlog 00fa31bf,
+# design ac03ddee position 4; the station once called marshalling, named
+# `admission` by 187ab077). The first station protocol: a packet routed
+# to the admission station is admitted with this protocol as a FRAME
+# (074cb7c8), runs these steps, and pops one of four outcomes, each with
+# the fields the return contract (dbcc0fed) names. The pop writes those
+# fields onto the packet as `return_output.<name>`.
+#
+# THE FOUR WAYS OUT, as 00fa31bf names them:
+#   car-formed {car, items}  — this item forms a car with the items named
+#   joined     {car}         — this item rides a car another item formed
+#   data-only  {registry, publish-door} — no code car: the change is
+#                              registry data, published through its door
+#   refused    {reason}      — not buildable as it stands
+#
+# D1: the protocol is namespaced to its station, so `metadata.owner` is
+# the admission station's id, and its steps draw only from Engineering.
+#
+# WHERE ITS STEPS STAND: every work step names `at` = admission's id,
+# its own station (design 4c92860f q4, closed 2026-12-10; backlog
+# baac0b65, T6). The queue read already reached admission through the
+# owner, so this moves no packet; it makes the placement a declaration
+# the station line and the claim's resolution read first.
+#
+# NOT YET (recorded on 00fa31bf): the parent's routing of each outcome
+# (car-formed to build, data-only to the registry's door) is aae79d4d;
+# the cluster pass the `sort` analyst runs is 5dd77f43's
+# `boss bundle-suggest`; the multi-item car it forms is c6e4d75e. Until
+# a protocol routes a packet here with an `at-station` step, nothing is
+# admitted, so this row is inert on deploy.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "marshal-a-car"
+label = "Marshal a car"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "Engineering's admission protocol: sort an incoming backlog item into a car (forming one, or joining one another item formed), a data-only change published through its registry's door, or a refusal, and return that outcome with the fields the parent routes on."
+metadata = { owner = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "car-formed", required_fields = ["return_output.car", "return_output.items"] }, { outcome = "joined", required_fields = ["return_output.car"] }, { outcome = "data-only", required_fields = ["return_output.registry", "return_output.publish-door"] }, { outcome = "refused", required_fields = ["return_output.reason"] }] }, packet_outputs = [{ step = "assemble", field = "car", packet_field = "return_output.car" }, { step = "form", field = "items", packet_field = "return_output.items" }, { step = "route-data", field = "registry", packet_field = "return_output.registry" }, { step = "route-data", field = "publish_door", packet_field = "return_output.publish-door" }, { step = "refuse", field = "reason", packet_field = "return_output.reason" }] }
+
+# The analyst's sort: read the item, run the cluster pass over what is
+# admitted (`boss bundle-suggest`), and choose one way out.
+[[workflow.step]]
+title = "sort"
+kind = "task"
+ready_when = "true"
+title_template = "Sort into a car, data, or a refusal"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Measure the item on origin/main, then run `boss bundle-suggest` over the items admitted here. Record `result`: car-formed when this item forms a car with others (or alone), joined when it rides a car another admitted item formed, data-only when the change is registry data with a publish door and no code, refused when it cannot be built as it stands." }
+fields = [
+  { name = "result", field_type = "car-formed|joined|data-only|refused", required = true },
+]
+
+# The car this item rides, whether it formed it or joined it.
+[[workflow.step]]
+title = "assemble"
+kind = "task"
+ready_when = 'steps.sort.done AND (steps.sort.metadata.result = "car-formed" OR steps.sort.metadata.result = "joined")'
+title_template = "Name the car"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Record `car`: the id of the car this item rides. The forming item files the car; a joining item names the car its bundle formed." }
+fields = [
+  { name = "car", field_type = "string", required = true },
+]
+
+# The forming item names every item its car carries.
+[[workflow.step]]
+title = "form"
+kind = "task"
+ready_when = 'steps.assemble.done AND steps.sort.metadata.result = "car-formed"'
+title_template = "Name the car's items"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Record `items`: every backlog item the car carries, this one included, comma-separated full ids, as the car's also_answers names them." }
+fields = [
+  { name = "items", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "route-data"
+kind = "task"
+ready_when = 'steps.sort.done AND steps.sort.metadata.result = "data-only"'
+title_template = "Name the registry and its publish door"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Record `registry` (the registry the change is data in) and `publish_door` (the verb that publishes it), so the change ships without a code car." }
+fields = [
+  { name = "registry", field_type = "string", required = true },
+  { name = "publish_door", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "refuse"
+kind = "task"
+ready_when = 'steps.sort.done AND steps.sort.metadata.result = "refused"'
+title_template = "Say why it cannot be built"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Record `reason`: what the item would need before it can be built." }
+fields = [
+  { name = "reason", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "car-formed"
+kind = "outcome"
+ready_when = 'steps.form.done AND steps.sort.metadata.result = "car-formed"'
+title_template = "Car formed"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "car-formed" }
+
+[[workflow.step]]
+title = "joined"
+kind = "outcome"
+ready_when = 'steps.assemble.done AND steps.sort.metadata.result = "joined"'
+title_template = "Joined a car"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "joined" }
+
+[[workflow.step]]
+title = "data-only"
+kind = "outcome"
+ready_when = 'steps.route-data.done AND steps.sort.metadata.result = "data-only"'
+title_template = "Data only"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "data-only" }
+
+[[workflow.step]]
+title = "refused"
+kind = "outcome"
+ready_when = 'steps.refuse.done AND steps.sort.metadata.result = "refused"'
+title_template = "Refused"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "refused" }

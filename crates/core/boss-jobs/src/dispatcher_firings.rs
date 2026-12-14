@@ -73,6 +73,15 @@ pub const OUTCOME_DEAD_LETTER: &str = "dead-letter";
 /// re-exports this one; the rollup below reads it.
 pub const DEAD_LETTER_KEY: &str = "dead_letter";
 
+/// The `detail` key a firing names the dispatcher row it was attributed
+/// to under — the station's machine (design 3d91184f D2, backlog
+/// 096a4354). The writer (`boss_dispatcher::rules::attribution`, which
+/// depends on this crate) re-exports this one and stamps it; both reads
+/// below answer it as `executed_by`. ONE COPY, as [`DEAD_LETTER_KEY`]:
+/// a reader spelling its own `"_executed_by"` could drift from the
+/// stamp and read every firing as unattributed.
+pub const EXECUTED_BY_KEY: &str = "_executed_by";
+
 /// Which firing of a rule is its NEWEST: the later `fired_at`, and at
 /// one instant the greater `firing_id` in byte order. The primary key
 /// makes that a total order, so "the newest" names one row.
@@ -112,6 +121,10 @@ pub struct LastFiring {
     /// The topic the rule matched on.
     pub fired_on: String,
     pub fired_at: DateTime<Utc>,
+    /// The dispatcher row the firing was attributed to
+    /// ([`EXECUTED_BY_KEY`]); `None` for a firing recorded before
+    /// attribution, or of a rule the station walk could not attribute.
+    pub executed_by: Option<String>,
 }
 
 #[async_trait]
@@ -157,6 +170,11 @@ pub struct RuleLastFiring {
     pub rule: String,
     pub fired_on: String,
     pub fired_at: DateTime<Utc>,
+    /// Which station's machine fired it — [`LastFiring::executed_by`],
+    /// served as `null` rather than guessed when the firing named none.
+    /// Until backlog 096a4354 the record held this and no door served
+    /// it, so a station's machines could not be observed at work.
+    pub executed_by: Option<String>,
 }
 
 /// Every rule a dead-letter annotation names. The hoisted `rule` is the
@@ -330,6 +348,7 @@ impl DispatcherFiringsRepository for InMemoryDispatcherFirings {
                 rule: rule.to_string(),
                 fired_on: f.fired_on.clone(),
                 fired_at: f.fired_at,
+                executed_by: f.executed_by.clone(),
             })
             .collect())
     }
@@ -370,6 +389,14 @@ mod pg {
         }
     }
 
+    /// The attributed machine, as both firing reads select it: text, or
+    /// NULL where the firing's `detail` names none. The newest row is
+    /// read from the heap already (`fired_on` is in no index), so the
+    /// key costs the walk no plan change.
+    fn executed_by_column() -> String {
+        format!("detail ->> '{EXECUTED_BY_KEY}' AS executed_by")
+    }
+
     fn storage(e: sqlx::Error) -> DispatcherFiringsError {
         DispatcherFiringsError::Storage(e.to_string())
     }
@@ -380,8 +407,9 @@ mod pg {
             &self,
             rule: &str,
         ) -> Result<Option<LastFiring>, DispatcherFiringsError> {
+            let executed_by = executed_by_column();
             let sql = format!(
-                "SELECT firing_id, fired_on, fired_at FROM dispatcher_firings \
+                "SELECT firing_id, fired_on, fired_at, {executed_by} FROM dispatcher_firings \
                  WHERE rule_name = $1 AND outcome = $2 ORDER BY {NEWEST_FIRST} LIMIT 1"
             );
             let row = sqlx::query(&sql)
@@ -395,6 +423,7 @@ mod pg {
                 firing_id: r.try_get("firing_id").map_err(storage)?,
                 fired_on: r.try_get("fired_on").map_err(storage)?,
                 fired_at: r.try_get("fired_at").map_err(storage)?,
+                executed_by: r.try_get("executed_by").map_err(storage)?,
             }))
         }
 
@@ -405,19 +434,20 @@ mod pg {
         /// fired predicate. SQL uses the index's default rule collation; only
         /// the bounded one-row-per-rule answer is ordered in Rust byte order.
         async fn last_firings(&self) -> Result<Vec<RuleLastFiring>, DispatcherFiringsError> {
+            let executed_by = executed_by_column();
             let sql = format!(
                 "WITH RECURSIVE newest AS ( \
-                   (SELECT rule_name, fired_on, fired_at FROM dispatcher_firings \
+                   (SELECT rule_name, fired_on, fired_at, {executed_by} FROM dispatcher_firings \
                     WHERE outcome = $1 AND outcome = '{OUTCOME_FIRED}' \
                     ORDER BY rule_name, {NEWEST_FIRST} LIMIT 1) \
                    UNION ALL \
                    SELECT next.* FROM newest previous CROSS JOIN LATERAL ( \
-                     SELECT rule_name, fired_on, fired_at FROM dispatcher_firings \
+                     SELECT rule_name, fired_on, fired_at, {executed_by} FROM dispatcher_firings \
                      WHERE rule_name > previous.rule_name \
                        AND outcome = $1 AND outcome = '{OUTCOME_FIRED}' \
                      ORDER BY rule_name, {NEWEST_FIRST} LIMIT 1 \
                    ) next \
-                 ) SELECT rule_name, fired_on, fired_at FROM newest"
+                 ) SELECT rule_name, fired_on, fired_at, executed_by FROM newest"
             );
             let rows = sqlx::query(&sql)
                 .bind(OUTCOME_FIRED)
@@ -431,6 +461,7 @@ mod pg {
                         rule: r.try_get("rule_name").map_err(storage)?,
                         fired_on: r.try_get("fired_on").map_err(storage)?,
                         fired_at: r.try_get("fired_at").map_err(storage)?,
+                        executed_by: r.try_get("executed_by").map_err(storage)?,
                     })
                 })
                 .collect::<Result<Vec<_>, DispatcherFiringsError>>()?;
@@ -486,6 +517,7 @@ mod tests {
                 firing_id: format!("dispatcher:{rule}:{at}"),
                 fired_on: "step.done.gate-verdict".into(),
                 fired_at: t(at),
+                executed_by: None,
             },
         )
     }

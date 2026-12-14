@@ -1028,3 +1028,34 @@ fn an_unreadable_weight_contract_refuses_before_running_a_binary() {
         );
     }
 }
+
+/// The CHECKED-IN weights, not a fixture's (backlog 7b1aa67b). Measured
+/// 2026-12-10 over the newest gate receipts: boss-jobs:flow_resource_claims
+/// ran 530-988 s in every one of the 30 that ran boss-jobs, yet weighed
+/// the `test` default of 1 s, so it started 1170-1892 s into the phase and
+/// ran last and alone; group_operations (492-1014 s) weighed the group
+/// default. On the FULL main gates c03b57bf and 0c5547fe the phase took
+/// 2291 s and 2498 s against a longest-first bound of 1942 s and 2174 s.
+/// The binaries that set a phase's tail must outweigh every kind default,
+/// so no unmeasured binary starts ahead of them.
+#[test]
+fn the_checked_in_weights_start_the_longest_measured_binaries_first() {
+    let path = repo_root().join("infra/gate-runner/test-binary-weights.json");
+    let weights: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let top = weights["kind_defaults"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_f64)
+        .fold(0.0, f64::max);
+    for target in [
+        "boss-jobs:flow_resource_claims",
+        "boss-testing:group_operations",
+    ] {
+        let seconds = weights["targets"][target]["seconds"].as_f64();
+        assert!(
+            seconds.is_some_and(|s| s > top),
+            "{target} weighs {seconds:?}, not above the largest kind default {top}: it would start behind unmeasured binaries and end the phase alone"
+        );
+    }
+}

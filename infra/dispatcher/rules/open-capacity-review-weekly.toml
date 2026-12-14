@@ -15,7 +15,8 @@
 
 [[rule]]
 name = "open-capacity-review-weekly"
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A TIMER, the standing exemption: a week passing is not a packet event.
 David approved a weekly capacity review in design 27c94d85 so hardware

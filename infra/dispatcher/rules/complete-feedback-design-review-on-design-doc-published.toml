@@ -90,7 +90,8 @@ review-time rule says it at the review, and this one is the backstop
 for a design decided before that rule was live: idempotent, silent
 when the step is already complete.
 """
-version = 3
+version = 4
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"design-doc\" AND outcome = \"published\""
 [[rule.do]]

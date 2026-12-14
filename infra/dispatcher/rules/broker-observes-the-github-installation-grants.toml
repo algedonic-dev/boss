@@ -10,6 +10,8 @@ any permission change or publication retry remains separately authorized.
 """
 on_event = "step.done.task"
 when = 'metadata.installation_diagnostic = "scope" AND subject_id = "github-app-algedonic-dev"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "credential.observe.github-installation"
 args = { credential_id = "\"github-app-algedonic-dev\"", permissions = "\"contents:write,metadata:read,pull_requests:write,workflows:write\"" }

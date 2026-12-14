@@ -260,17 +260,13 @@ class PublishedDoors(unittest.TestCase):
                 with self.subTest(door=tool):
                     _, env = self.mod.tool_plan(root, tool, ["dispatch"], dict(identity))
                     self.assertEqual({k: env.get(k) for k in identity}, identity)
-            for tool, args in (("wt-cargo", []), ("wt-web", []), ("boss", ["--built", "gate"])):
-                with self.subTest(worker=tool, args=args):
+            for tool, args in (("wt-cargo", []), ("wt-web", []), ("dev-build", ["exec-auto"])):
+                with self.subTest(controller=tool):
                     _, env = self.mod.tool_plan(root, tool, args, dict(identity))
-                    self.assertEqual([k for k in identity if k in env], [])
-            # Backlog 14849e85: the controller itself reads which run the
-            # caller names, as the ownership claim on the worker it moves
-            # (a run is not a signer); it never signs and never hands the
-            # run to a worker, so the actor names stay out.
-            _, env = self.mod.tool_plan(root, "dev-build", ["exec-auto"], dict(identity))
-            self.assertEqual([k for k in identity if k in env], ["BOSS_AGENT_RUN"])
-            self.assertEqual(env["BOSS_AGENT_RUN"], identity["BOSS_AGENT_RUN"])
+                    self.assertEqual({k: env[k] for k in identity if k in env},
+                                     {"BOSS_AGENT_RUN": identity["BOSS_AGENT_RUN"]})
+            _, env = self.mod.tool_plan(root, "boss", ["--built", "gate"], dict(identity))
+            self.assertEqual([k for k in identity if k in env], [])
 
     def test_the_trusted_doors_carry_what_dispatch_refuses_on_and_what_a_brief_prints(self):
         # Backlog c02f30c5 (found 2026-10-18 building 19dbaab9): two

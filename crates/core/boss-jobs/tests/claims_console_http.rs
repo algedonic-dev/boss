@@ -358,8 +358,14 @@ async fn the_cuts_route_is_retired() {
 
 /// A history whose head answers a fixed set of open claims, each at the
 /// station it records (or none), so the route's narrowing is what is
-/// judged and not the fold.
-struct FixedClaims(Vec<Option<&'static str>>);
+/// judged and not the fold. The second list is the run each claim names,
+/// by position (none past its end); the third the `(job, step)` each
+/// claim stands on, by position (`j-<i>`, `s-<i>` past its end).
+struct FixedClaims(
+    Vec<Option<&'static str>>,
+    Vec<Option<String>>,
+    Vec<(String, String)>,
+);
 #[async_trait::async_trait]
 impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
     async fn read(
@@ -377,6 +383,7 @@ impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
                 source_observed_at: Some(now),
                 sequence_distance: Some(0),
                 source_unavailable_at: None,
+                retention: Default::default(),
                 unknown_kinds: vec![],
                 other_waits: vec![],
                 wait_attention: vec![],
@@ -391,13 +398,23 @@ impl boss_jobs::claims_console::ClaimsHistory for FixedClaims {
                 .iter()
                 .enumerate()
                 .map(|(i, station)| OpenClaim {
-                    step_id: format!("s-{i}"),
-                    job_id: format!("j-{i}"),
+                    step_id: self
+                        .2
+                        .get(i)
+                        .map_or_else(|| format!("s-{i}"), |(_, step)| step.clone()),
+                    job_id: self
+                        .2
+                        .get(i)
+                        .map_or_else(|| format!("j-{i}"), |(job, _)| job.clone()),
                     holder: Some("agent-claude".into()),
                     executor_kind: None,
                     executor_kind_basis: None,
-                    run: None,
+                    run: self.1.get(i).cloned().flatten(),
                     run_unavailable: None,
+                    run_open: None,
+                    held_for: None,
+                    runless_claim_timing: None,
+                    runless_claim_expiry: None,
                     station: station.map(str::to_owned),
                     station_id: None,
                     station_resolution: None,
@@ -429,6 +446,29 @@ fn tree_rows() -> Vec<boss_jobs::StationSpec> {
 }
 
 fn claims_app(with_stations: bool) -> axum::Router {
+    claims_app_over(
+        FixedClaims(
+            vec![
+                Some("gates"),
+                Some("forge-ci"),
+                Some("deploy"),
+                None,
+                Some("engineering"),
+                Some("a-station-outside-the-tree"),
+            ],
+            vec![],
+            vec![],
+        ),
+        Arc::new(InMemoryJobs::new()),
+        with_stations,
+    )
+}
+
+fn claims_app_over(
+    history: FixedClaims,
+    jobs: Arc<InMemoryJobs>,
+    with_stations: bool,
+) -> axum::Router {
     let registry = Arc::new(boss_jobs::InMemoryStations::new());
     for row in tree_rows() {
         registry.seed(row).expect("seed a station");
@@ -442,23 +482,303 @@ fn claims_app(with_stations: bool) -> axum::Router {
             .build(),
     );
     router(JobsApiState {
-        claims_history: Some(Arc::new(FixedClaims(vec![
-            Some("gates"),
-            Some("forge-ci"),
-            Some("deploy"),
-            None,
-            Some("engineering"),
-            Some("a-station-outside-the-tree"),
-        ]))),
+        claims_history: Some(Arc::new(history)),
         stations: with_stations.then_some(registry as Arc<dyn boss_jobs::StationRegistry>),
         ..JobsApiState::minimal(
-            Arc::new(InMemoryJobs::new()),
+            jobs,
             bus,
             DomainPublisher::new(events, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     })
+}
+
+/// A CLAIM SAYS WHETHER ITS RUN IS OPEN (design 834c9d5e D3, item
+/// 740b25b2). Read 2026-12-01 23:46Z: 56 open claims against 4 open runs,
+/// and no field told work from leftovers, so every reader drew all 56 as
+/// work. Each claim now says it, read from the run packets: `true` for a
+/// run still open, `false` for one that closed, and `null` — never a
+/// guess — for a claim naming no run, a run id that does not parse, or
+/// one the jobs API holds no run packet for.
+#[tokio::test]
+async fn each_claim_says_whether_the_run_it_names_is_open() {
+    use boss_core::job::{Job, JobStatus, Priority, Subject};
+    use boss_jobs::port::JobsRepository;
+    let jobs = Arc::new(InMemoryJobs::new());
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).expect("a day");
+    let job = |kind, status| {
+        let mut job = Job::new(
+            kind,
+            Subject::new("custom", "bosspipeline"),
+            "builder run",
+            "emp-david",
+            Priority::Standard,
+            day,
+        );
+        job.status = status;
+        job
+    };
+    let open = job("agent-run", JobStatus::Open);
+    let closed = job("agent-run", JobStatus::Closed);
+    let open_item = job("backlog-item", JobStatus::Open);
+    let closed_item = job("backlog-item", JobStatus::Closed);
+    jobs.create_job(&open).await.expect("the open run");
+    jobs.create_job(&closed).await.expect("the closed run");
+    jobs.create_job(&open_item).await.expect("the open item");
+    jobs.create_job(&closed_item)
+        .await
+        .expect("the closed item");
+    let app = claims_app_over(
+        FixedClaims(
+            vec![Some("engineering"); 7],
+            vec![
+                Some(open.id.to_string()),
+                Some(closed.id.to_string()),
+                Some(uuid::Uuid::new_v4().to_string()),
+                None,
+                Some("not-a-run".into()),
+                Some(open_item.id.to_string()),
+                Some(closed_item.id.to_string()),
+            ],
+            vec![],
+        ),
+        jobs,
+        false,
+    );
+    let body = claims_at(&app, "/api/claims").await;
+    let run_open: Vec<serde_json::Value> = body["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|claim| claim["run_open"].clone())
+        .collect();
+    assert_eq!(
+        run_open,
+        vec![
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ],
+        "{body}"
+    );
+}
+
+/// A CLAIM ITS CLOSED RUN LEFT SAYS WHAT HOLDS IT (item 740b25b2,
+/// evidence 20261207T2155Z). Read 2026-12-07 21:51Z: 19 claims named a
+/// closed run, and every one stood on purpose — 8 car REVIEW steps whose
+/// edge the dock reads for the standing verdict, 11 item BUILD steps an
+/// open car carries — yet `run_open: false` alone read as 19 leftovers,
+/// and the cockpit kept its own copy of the rule to tell them apart. The
+/// claim now names its holder: `review-edge` for a car's review step,
+/// `carried-by-car` with the car for a packet an open car carries (the
+/// one rule the run-close release keeps it by), and nothing for a claim
+/// nothing holds — a leftover the release has yet to reach. A claim
+/// whose run is open, or names none, is work or unanswered, never held.
+#[tokio::test]
+async fn a_claim_its_closed_run_left_names_what_holds_it() {
+    use boss_core::job::{Job, JobStatus, Priority, Step, Subject};
+    use boss_jobs::port::JobsRepository;
+    let jobs = Arc::new(InMemoryJobs::new());
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).expect("a day");
+    let job = |kind: &str, status, metadata: serde_json::Value| {
+        let mut job = Job::new(
+            kind,
+            Subject::new("custom", "bosspipeline"),
+            kind,
+            "emp-david",
+            Priority::Standard,
+            day,
+        );
+        job.status = status;
+        job.metadata = metadata;
+        job
+    };
+    let step = |job: &Job, slug: &str| Step {
+        spec_slug: Some(slug.into()),
+        ..Step::new(job.id, "task", slug, 1)
+    };
+    let (open_run, closed_run) = (
+        job("agent-run", JobStatus::Open, serde_json::json!({})),
+        job("agent-run", JobStatus::Closed, serde_json::json!({})),
+    );
+    let carried = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let answered = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let loose = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let car = job(
+        "ship-a-change",
+        JobStatus::Open,
+        serde_json::json!({
+            "backlog_item": carried.id.to_string(),
+            "also_answers": [answered.id.to_string()],
+        }),
+    );
+    let landed = job(
+        "ship-a-change",
+        JobStatus::Closed,
+        serde_json::json!({ "backlog_item": loose.id.to_string() }),
+    );
+    for job in [
+        &open_run,
+        &closed_run,
+        &carried,
+        &answered,
+        &loose,
+        &car,
+        &landed,
+    ] {
+        jobs.create_job(job).await.expect("a job");
+    }
+    let (review, build, answer, leftover, working) = (
+        step(&car, "review"),
+        step(&carried, "build"),
+        step(&answered, "build"),
+        step(&loose, "build"),
+        step(&carried, "build"),
+    );
+    for step in [&review, &build, &answer, &leftover] {
+        jobs.add_step(step).await.expect("a step");
+    }
+    let at = |step: &Step| (step.job_id.to_string(), step.id.to_string());
+    let app = claims_app_over(
+        FixedClaims(
+            vec![Some("engineering"); 6],
+            vec![
+                Some(closed_run.id.to_string()),
+                Some(closed_run.id.to_string()),
+                Some(closed_run.id.to_string()),
+                Some(closed_run.id.to_string()),
+                Some(open_run.id.to_string()),
+                None,
+            ],
+            vec![
+                at(&review),
+                at(&build),
+                at(&answer),
+                at(&leftover),
+                at(&working),
+                at(&build),
+            ],
+        ),
+        jobs,
+        false,
+    );
+    let body = claims_at(&app, "/api/claims").await;
+    let held_for: Vec<serde_json::Value> = body["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|claim| claim["held_for"].clone())
+        .collect();
+    assert_eq!(
+        held_for,
+        vec![
+            serde_json::json!({ "by": "review-edge" }),
+            serde_json::json!({ "by": "carried-by-car", "car": car.id.to_string() }),
+            serde_json::json!({ "by": "carried-by-car", "car": car.id.to_string() }),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ],
+        "{body}"
+    );
+}
+
+/// A RE-DISPATCH HOLDS A CLAIM ITS CLOSED RUN LEFT (item 740b25b2,
+/// review f0961f0e F1). A re-dispatch files its run before it writes the
+/// step's edge, so for a moment the edge still names the closed run
+/// while an open run names the same packet and step — and the run-close
+/// release keeps that claim (guard 5, backlog dd49f300). The read
+/// answered `run_open: false` with no `held_for`, which its contract
+/// calls a leftover. It now names the newer run, by the release's own
+/// reading ([`boss_jobs::step_release::replaces_run`]). A run naming the
+/// packet's OTHER step holds nothing here, and a genuine leftover beside
+/// them still names nothing.
+#[tokio::test]
+async fn a_claim_a_newer_run_has_taken_names_that_run() {
+    use boss_core::job::{Job, JobStatus, Priority, Step, Subject};
+    use boss_jobs::port::JobsRepository;
+    let jobs = Arc::new(InMemoryJobs::new());
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).expect("a day");
+    let job = |kind: &str, status, metadata: serde_json::Value| {
+        let mut job = Job::new(
+            kind,
+            Subject::new("custom", "bosspipeline"),
+            kind,
+            "emp-david",
+            Priority::Standard,
+            day,
+        );
+        job.status = status;
+        job.metadata = metadata;
+        job
+    };
+    let step = |job: &Job, slug: &str| Step {
+        spec_slug: Some(slug.into()),
+        ..Step::new(job.id, "task", slug, 1)
+    };
+    let redispatched = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let elsewhere = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let loose = job("backlog-item", JobStatus::Open, serde_json::json!({}));
+    let closed_run = job("agent-run", JobStatus::Closed, serde_json::json!({}));
+    let newer = job(
+        "agent-run",
+        JobStatus::Open,
+        serde_json::json!({ "packet": redispatched.id.to_string(), "step": "build" }),
+    );
+    let other_step = job(
+        "agent-run",
+        JobStatus::Open,
+        serde_json::json!({ "packet": elsewhere.id.to_string(), "step": "triage" }),
+    );
+    for job in [
+        &redispatched,
+        &elsewhere,
+        &loose,
+        &closed_run,
+        &newer,
+        &other_step,
+    ] {
+        jobs.create_job(job).await.expect("a job");
+    }
+    let (taken, not_taken, leftover) = (
+        step(&redispatched, "build"),
+        step(&elsewhere, "build"),
+        step(&loose, "build"),
+    );
+    for step in [&taken, &not_taken, &leftover] {
+        jobs.add_step(step).await.expect("a step");
+    }
+    let at = |step: &Step| (step.job_id.to_string(), step.id.to_string());
+    let app = claims_app_over(
+        FixedClaims(
+            vec![Some("engineering"); 3],
+            vec![Some(closed_run.id.to_string()); 3],
+            vec![at(&taken), at(&not_taken), at(&leftover)],
+        ),
+        jobs,
+        false,
+    );
+    let body = claims_at(&app, "/api/claims").await;
+    let held_for: Vec<serde_json::Value> = body["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|claim| claim["held_for"].clone())
+        .collect();
+    assert_eq!(
+        held_for,
+        vec![
+            serde_json::json!({ "by": "replaced-by-run", "run": newer.id.to_string() }),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ],
+        "{body}"
+    );
 }
 
 async fn claims_at(app: &axum::Router, uri: &str) -> serde_json::Value {

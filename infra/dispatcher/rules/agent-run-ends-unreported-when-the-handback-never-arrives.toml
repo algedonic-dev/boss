@@ -74,8 +74,8 @@
 # door stores as unknown and prices at nothing, with `detail.unpriced`
 # saying why. A report that arrives after this replaces the row, once,
 # because a row that holds no count is a placeholder for a cost and not
-# a cost (`boss_jobs::agent_runs::port::replaces`). The died and refused
-# endings still post nothing; that is backlog 4f45f5ec.
+# a cost (`boss_jobs::agent_runs::port::replaces`). The separate
+# died/refused rule posts only when the run already holds a finish record.
 #
 # NO RECLAIM FOLLOWS THIS ONE, BY CONSTRUCTION. The step the run was
 # executing is already completed: `reported` cannot even open unless
@@ -111,7 +111,8 @@ it. It posts the run's `agent_runs` record first, holding no count and
 saying so (b5a3a174): a run that never reported was either missing from
 the cost record or, on 21 of the 56 rows of 2026-10-08, in it at $0.
 """
-version = 3
+version = 4
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-09-22" }
 [[rule.do]]
 handler = "jobs.age_out_step"

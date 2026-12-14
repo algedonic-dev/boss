@@ -322,6 +322,21 @@ test('optional null and absent values remain unknown, with extensible strings an
   expect(result.queues.verdicts[0]).toMatchObject(own);
 });
 
+// Car 2b-2b-1 of design 67f17da0 (2026-12-07): the next car serves the
+// priority as a NUMBER (D1), and this read refused a row whose priority
+// was not a non-empty string, so My Day would have read as failed the day
+// it landed. A number 0..1000 is read; one outside it is refused.
+test('a numeric priority is read, and one outside 0..1000 is refused', async () => {
+  const numbered = { ...row('mine', 'me'), priority: 800 } as unknown as AssignmentRow;
+  mock(url => page(url, [numbered]));
+  const result = await fetchMyDay('me', 'brewer');
+  expect(result.kind).toBe('ready');
+  if (result.kind !== 'ready') return;
+  expect(result.queues.verdicts[0]?.priority).toBe(800);
+  mock(url => page(url, [{ ...numbered, priority: 1001 } as unknown as AssignmentRow]));
+  expect((await fetchMyDay('me', 'brewer')).kind).toBe('error');
+});
+
 test('an absent full-queue held qualifier may also be null', async () => {
   mock(url => {
     const result = page(url, [row('mine', 'me')]);

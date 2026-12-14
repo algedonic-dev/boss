@@ -679,6 +679,47 @@ async fn native_original_replay_is_not_replaced_by_later_slice_uncertainty() {
     assert_eq!(Owners::read(&f).await, before);
 }
 
+/// An Empty original names no packet (design ecc45bb1 Q1, item 2ae53ee2),
+/// so its replay is bound by the request's identity alone: the native read
+/// asked it for a captured job and refused it, and a replayed empty pull
+/// could never settle. Planted, because readers ship before the writer.
+#[tokio::test]
+async fn a_native_empty_original_replays_without_claiming() {
+    let mut f = fixture().await;
+    let empty = boss_jobs::station_claim::SelectionReceipt::from_json(
+        serde_json::json!({
+            "version": 2,
+            "event_id": uuid::Uuid::new_v4(),
+            "request_id": f.context.request_id,
+            "actor": "automation:ops-runner",
+            "station": {"name": f.context.station.name},
+            "outcome": "empty",
+            "check_at": "2026-12-14T02:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.repo
+        .plant_station_receipt(f.context.request_id, empty.clone());
+    let read = f
+        .repo
+        .native_selection_read(
+            &ingress().await,
+            f.context.request_id,
+            &f.context.station.name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.original.unwrap().json(), empty.json());
+    let before = Owners::read(&f).await;
+    let SelectionResult::Replayed(original) = claim_answer(&mut f).await.unwrap() else {
+        panic!("an Empty original is replayed, never claimed over")
+    };
+    assert_eq!(original.json(), empty.json());
+    assert_eq!(Owners::read(&f).await, before);
+}
+
 #[tokio::test]
 async fn an_actual_automation_row_prepares_without_becoming_an_agent_candidate() {
     let agents = Arc::new(InMemoryAgents::new());

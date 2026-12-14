@@ -1,0 +1,33 @@
+{
+  "about": "MUTATING — set ONE Longhorn volume's spec.nodeSelector (infra/forge/volume-node-selector.sh <volume> <selector> <plan_sha256>) through the forge's ops_kubectl door. Filed as backlog e4fdfd80 (slice 2) on 2026-12-07: plan A step 4 (a4f981e4, decision_20261207T1450Z_david_plan_a_go) raises pgdata (pvc-93e11a6e) to three copies and retires w-4's, and the raise was refused because the volume has no nodeSelector while w-1, w-2 and w-4 carry tags, so its placement read the global allow-empty-node-selector-volume, which a volume patch cannot test (review 6cb8e17b); on origin/main 3b3c7e09a1 no door set a nodeSelector. Authorised per run by David's passkey in design 17835005's shape: it declares requires_approval with the read-only plan-a-volume-node-selector (this script's --plan) as its plan_verb, so the runner renders the plan onto the request's approve step, runs this only after a passkey on the approvers list signs those bytes, and hands the script sha256 of the SIGNED plan; the script re-renders and patches nothing unless today's plan hashes to it. THE BOUND IS THE SCRIPT'S, NEVER A PARAM: one pvc-<uuid> volume with no backing image; a selector of node tags from the node-tag door's vocabulary (durable, dev-build), sorted and each once, or none; a selector the volume does not already read (so an applied plan cannot run twice); and at least numberOfReplicas healthy places under the rule it makes — the volume's own diskSelector and anti-affinity with the wanted nodeSelector, judged by the shared lh_admits over the disks the scheduler would use — or a rebuild would be stranded and nothing is done (exit 78). THE WRITE is one JSON patch that TESTS the volume's uid, its resourceVersion as read, its replica count, its diskSelector and both anti-affinity values, then sets spec.nodeSelector — a compare-and-set; no replica is moved, detached or deleted. After the patch is sent a failure says what was observed: REFUSED (a definite rejection, and the old selector reads), UNKNOWN (no definite answer, or a read that cannot say) or ACKNOWLEDGED but NOT proven. THE EFFECT IS READ BACK: every 5 s for up to 60 s, the volume, until its nodeSelector reads the approved one. The inverse is a fresh approved plan for the selector before. Timeout 300: the plan's reads again (up to 240 s with a first image pull), the patch (20 s) and the 60 s read-back.",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-volume-node-selector",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/forge/volume-node-selector.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "volume",
+      "pattern": "^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    {
+      "name": "selector",
+      "pattern": "^(none|[a-z][a-z-]*(,[a-z][a-z-]*)*)$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 300,
+  "effect": "^set-volume-node-selector: pvc-[0-9a-f-]{36} reads back nodeSelector \\[[a-z\",-]*\\] \\(was \\[[a-z\",-]*\\]\\)$"
+}

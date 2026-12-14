@@ -84,7 +84,7 @@ kind = "task"
 ready_when = "steps.opened.done"
 title_template = "What would hold a drain of {metadata.node}"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge node-status <node> --wait` and `boss ops forge node-disk-usage <node> --wait` and record their packet ids in `measured_via`. `holds_drain` is the verb's own answer: the live node-drain-policy and whether anything on the node would block a drain under it. `last_replica_volumes` names every volume whose ONLY replica is on this node, or `none` — a window with any such volume stops here until a replica is placed elsewhere (set-volume-replicas / move-volume-replica). `pods_present` names the pods a drain would evict that are not daemonsets, and where each can reschedule. Read, do not reason: a node that looks idle on the yard can hold the one copy of a volume." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge node-status <node> --wait` and `boss ops forge node-disk-usage <node> --wait` and record their packet ids in `measured_via`. `holds_drain` is the verb's own answer: the live node-drain-policy and whether anything on the node would block a drain under it. `last_replica_volumes` names every volume whose ONLY replica is on this node, or `none` — a window with any such volume stops here until a replica is placed elsewhere (set-volume-replicas / move-volume-replica). `pods_present` names the pods a drain would evict that are not daemonsets, and where each can reschedule. Read, do not reason: a node that looks idle on the yard can hold the one copy of a volume." }
 fields = [
   { name = "measured_via", field_type = "string", required = true },
   { name = "holds_drain", field_type = "string", required = true },
@@ -98,7 +98,7 @@ kind = "task"
 ready_when = "steps.measure.done AND steps.measure.metadata.last_replica_volumes = \"none\""
 title_template = "Hold the work {metadata.node} carries"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "Name what the pipeline runs on this node and hold it before the cordon: on w-1 the gate volume (every gate runs there) and the dev pod; on a node that carries only daemonsets and reschedulable controllers, `held` is `nothing: <what was checked>`. `expected_dark` says what will read as down while the node is off, so an alarm filed in the window is read as expected rather than diagnosed. `release_action` is the exact step that lifts the hold afterwards, named now so it cannot be forgotten later." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "Name what the pipeline runs on this node and hold it before the cordon: on w-1 the gate volume (every gate runs there) and the dev pod; on a node that carries only daemonsets and reschedulable controllers, `held` is `nothing: <what was checked>`. `expected_dark` says what will read as down while the node is off, so an alarm filed in the window is read as expected rather than diagnosed. `release_action` is the exact step that lifts the hold afterwards, named now so it cannot be forgotten later." }
 fields = [
   { name = "held", field_type = "string", required = true },
   { name = "expected_dark", field_type = "string", required = true },
@@ -111,7 +111,7 @@ kind = "task"
 ready_when = "steps.quiesce.done"
 title_template = "Cordon {metadata.node}"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge cordon-node <node> --wait` (no approval: it stops new scheduling and reads spec.unschedulable back). Record the packet id and the verb's readback line verbatim in `unschedulable_read_back`; it must say true. Nothing is evicted by a cordon; running pods finish where they are." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge cordon-node <node> --wait` (no approval: it stops new scheduling and reads spec.unschedulable back). Record the packet id and the verb's readback line verbatim in `unschedulable_read_back`; it must say true. Nothing is evicted by a cordon; running pods finish where they are." }
 fields = [
   { name = "cordon_request", field_type = "string", required = true },
   { name = "unschedulable_read_back", field_type = "string", required = true },
@@ -123,7 +123,7 @@ kind = "task"
 ready_when = "steps.cordon.done"
 title_template = "Render the shutdown plan for {metadata.node}"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge plan-a-node-shutdown <node> --wait`. It refuses an uncordoned node and prints the one command the write would run, the Node uid, its cordon and Ready condition, and `plan-sha256:` on stderr. Record the packet id and the hash. `drain_would_block` restates, from the plan, whether Talos's graceful drain can complete (never --force: the write cordons and drains through the eviction API before it powers off)." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge plan-a-node-shutdown <node> --wait`. It refuses an uncordoned node and prints the one command the write would run, the Node uid, its cordon and Ready condition, and `plan-sha256:` on stderr. Record the packet id and the hash. `drain_would_block` restates, from the plan, whether Talos's graceful drain can complete (never --force: the write cordons and drains through the eviction API before it powers off)." }
 fields = [
   { name = "plan_request", field_type = "string", required = true },
   { name = "plan_sha256", field_type = "string", required = true },
@@ -136,7 +136,7 @@ kind = "task"
 ready_when = "steps.plan.done"
 title_template = "Power off {metadata.node} under the signed plan"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge shutdown-node <node> <plan_sha256>`. The runner renders plan-a-node-shutdown onto that request's approve step; a platform-admin signs it with a passkey on the website (presence, bound to the plan bytes, single-use, under ten minutes old) and only then does the host run `talosctl shutdown`. Record the request id, who approved it (from the request's approve step, not from memory) and when the Node went NotReady (`boss ops forge node-status <node>`)." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge shutdown-node <node> <plan_sha256>`. The runner renders plan-a-node-shutdown onto that request's approve step; a platform-admin signs it with a passkey on the website (presence, bound to the plan bytes, single-use, under ten minutes old) and only then does the host run `talosctl shutdown`. Record the request id, who approved it (from the request's approve step, not from memory) and when the Node went NotReady (`boss ops forge node-status <node>`)." }
 fields = [
   { name = "shutdown_request", field_type = "string", required = true },
   { name = "approved_by", field_type = "string", required = true },
@@ -149,7 +149,7 @@ kind = "task"
 ready_when = "steps.power-off.done"
 title_template = "The hands-on act on {metadata.node}"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "The physical act, in the operator's words: what was installed, removed or moved. `device_identity` is the new device's STABLE identity (its /dev/disk/by-id/ name or serial, read after boot with `boss ops forge talos-get <node> disks`), never a kernel name, or `none` when nothing was added. `powered_on_at` is when the box came back, from the clock." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "The physical act, in the operator's words: what was installed, removed or moved. `device_identity` is the new device's STABLE identity (its /dev/disk/by-id/ name or serial, read after boot with `boss ops forge talos-get <node> disks`), never a kernel name, or `none` when nothing was added. `powered_on_at` is when the box came back, from the clock." }
 fields = [
   { name = "act", field_type = "string", required = true },
   { name = "device_identity", field_type = "string", required = true },
@@ -162,7 +162,7 @@ kind = "task"
 ready_when = "steps.hands-on.done"
 title_template = "{metadata.node} rejoined and its replicas are whole"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge node-status <node> --wait` (Ready true, still cordoned) and `boss ops forge node-disk-usage <node> --wait` (every Longhorn replica on the node listed healthy again, none rebuilding or faulted). Record both packet ids. A node that is Ready with a degraded replica is not back; wait for the rebuild and read again." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge node-status <node> --wait` (Ready true, still cordoned) and `boss ops forge node-disk-usage <node> --wait` (every Longhorn replica on the node listed healthy again, none rebuilding or faulted). Record both packet ids. A node that is Ready with a degraded replica is not back; wait for the rebuild and read again." }
 fields = [
   { name = "node_status_request", field_type = "string", required = true },
   { name = "ready", field_type = "string", required = true },
@@ -175,7 +175,7 @@ kind = "task"
 ready_when = "steps.verify-rejoin.done"
 title_template = "Uncordon {metadata.node}"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "File `boss ops forge uncordon-node <node> --wait`. Record the packet id and the readback line (spec.unschedulable unset or false). Then perform `release_action` from `quiesce` and say so in `released`." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "File `boss ops forge uncordon-node <node> --wait`. Record the packet id and the readback line (spec.unschedulable unset or false). Then perform `release_action` from `quiesce` and say so in `released`." }
 fields = [
   { name = "uncordon_request", field_type = "string", required = true },
   { name = "schedulable_read_back", field_type = "string", required = true },
@@ -188,7 +188,7 @@ kind = "task"
 ready_when = "steps.uncordon.done"
 title_template = "Real work ran on {metadata.node} again"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "Name a workload that scheduled on the node after the uncordon and ran to completion, and the read that shows it (a pod on the node by `boss ops forge node-disk-usage <node>`, a gate or worker Job that succeeded there). Component health is not system health: a Ready node nothing has run on is a belief." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "Name a workload that scheduled on the node after the uncordon and ran to completion, and the read that shows it (a pod on the node by `boss ops forge node-disk-usage <node>`, a gate or worker Job that succeeded there). Component health is not system health: a Ready node nothing has run on is a belief." }
 fields = [
   { name = "workload", field_type = "string", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -200,7 +200,7 @@ kind = "task"
 ready_when = "steps.verify-work.done AND steps.hands-on.metadata.device_identity != \"none\""
 title_template = "The new device on {metadata.node} is declared capacity"
 authority_role = "platform-admin"
-metadata_defaults = { procedure = "A new disk is capacity only once the tree declares it and the cluster uses it. `declared_in` names the car that adds the UserVolumeConfig to infra/cluster/talos/patches/<node>.yaml and the node-converge request that applied it (its plan signed by a passkey). `consumer` names what now uses the volume: the Longhorn disk declaration (the door of backlog 493a02b6, or the item id while that door is unbuilt), a local PV, or `none yet` with the item that owes it. `capacity_read` is the `boss ops forge node-disk-usage <node>` packet whose longhorn disks line lists the new disk, or the reason it cannot yet." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", procedure = "A new disk is capacity only once the tree declares it and the cluster uses it. `declared_in` names the car that adds the UserVolumeConfig to infra/cluster/talos/patches/<node>.yaml and the node-converge request that applied it (its plan signed by a passkey). `consumer` names what now uses the volume: the Longhorn disk declaration (the door of backlog 493a02b6, or the item id while that door is unbuilt), a local PV, or `none yet` with the item that owes it. `capacity_read` is the `boss ops forge node-disk-usage <node>` packet whose longhorn disks line lists the new disk, or the reason it cannot yet." }
 fields = [
   { name = "declared_in", field_type = "string", required = true },
   { name = "consumer", field_type = "string", required = true },

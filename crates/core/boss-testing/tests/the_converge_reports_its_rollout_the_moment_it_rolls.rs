@@ -268,3 +268,17 @@ fn the_runner_reports_right_after_the_source_instance_rolls() {
         "and before every stage that follows the source instance's roll"
     );
 }
+
+#[test]
+fn the_roll_window_uses_candidate_health_and_counts_new_replicasets() {
+    let output = Command::new("bash")
+        .arg(repo_root().join("infra/forge/tests/converge-roll-window-test.sh"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

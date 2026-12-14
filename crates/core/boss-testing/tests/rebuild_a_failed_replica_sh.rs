@@ -116,6 +116,11 @@ case "$1 $2" in
     progress; exit 0 ;;
 "get engines.longhorn.io")
     printf '{"apiVersion":"v1","kind":"List","items":[%s]}\n' "$(cat "$S/engine.json")"; exit 0 ;;
+"get settings.longhorn.io")
+    v=$(jq -r --arg k "$3" '.[$k] // empty' "$S/settings.json")
+    [ -n "$v" ] && [ -z "${STUB_NO_SETTINGS:-}" ] || { echo "Error from server (NotFound): settings.longhorn.io \"$3\" not found" >&2; exit 1; }
+    jq -cn --arg k "$3" --arg v "$v" '{apiVersion: "longhorn.io/v1beta2", kind: "Setting", metadata: {name: $k, namespace: "longhorn-system"}, value: $v}'
+    exit 0 ;;
 "delete --raw")
     [ "$stdin_enabled" = yes ] || { echo 'a raw delete needs docker -i' >&2; exit 1; }
     path="$3"; r=${path##*/}
@@ -185,6 +190,19 @@ impl Longhorn {
         write_exec(&dir.join("bin/sleep"), CLOCK_SLEEP);
         let l = Longhorn { dir };
         l.state("clock", &format!("{NOW}\n"));
+        // Longhorn's own defaults for the four settings of a volume's
+        // placement rule (lh_rule, infra/lib/longhorn-ledger.sh): one copy
+        // per node, so this estate's copies count on distinct NODES.
+        l.state(
+            "settings.json",
+            &json!({
+                "allow-empty-disk-selector-volume": "true",
+                "allow-empty-node-selector-volume": "true",
+                "replica-soft-anti-affinity": "false",
+                "replica-disk-soft-anti-affinity": "true"
+            })
+            .to_string(),
+        );
         l.state(
             "vol.json",
             &json!({
@@ -1292,4 +1310,195 @@ fn the_read_back_is_a_read_only_verb_its_rules_file_on_in_progress() {
         assert_eq!(lit("then_host"), "forge", "{file}");
         assert_eq!(lit("then_args"), "{volume}", "{file}");
     }
+}
+
+// Backlog f50996f0, its fourth door (follow-up from alarm b39b6c18,
+// 2026-12-08). Plan A steered the system of record's volume with
+// set-volume-placement: diskSelector ["durable"], same-node copies
+// allowed, same-disk copies refused. The durable disks are w-3/u-postgres
+// and w-3/u-data, so the volume settled with three healthy RW copies on
+// {w-4, w-3, w-3} — correct under its own rule. read-a-replica-rebuild
+// (ops-request 83645bf6) counted distinct NODES, 2 of 3, read for its
+// whole 1200 s bound, answered "STALLED" for a rebuild that had finished,
+// and its exit 1 filed an urgent alarm. The doors that raise and lower
+// copies already count by the volume's rule (car fcddd363, lh_rule and
+// lh_place in infra/lib/longhorn-ledger.sh); this door now does too.
+const W4_DISK: &str = "1a2b3c4d-0000-4000-8000-0000000000b4";
+const U_POSTGRES: &str = "1a2b3c4d-0000-4000-8000-0000000000a1";
+const U_DATA: &str = "1a2b3c4d-0000-4000-8000-0000000000a2";
+const NEW_DISK: &str = "5d1c0a2e-7b44-4f0e-9a51-0c6e2b1d9f10";
+
+impl Longhorn {
+    /// The volume steered as plan A steered it: copies on distinct disks,
+    /// several of them on one node — or, with `node_rule`, the same
+    /// selector under a volume that refuses two copies on one node.
+    fn steer(&self, node_rule: bool) {
+        self.edit_volume(|v| {
+            v["spec"]["diskSelector"] = json!(["durable"]);
+            v["spec"]["replicaSoftAntiAffinity"] =
+                json!(if node_rule { "disabled" } else { "enabled" });
+            v["spec"]["replicaDiskSoftAntiAffinity"] = json!("disabled");
+        });
+    }
+
+    /// The estate of 2026-12-08T00:02Z: the read-back's whole answer —
+    /// three copies, every one RW and healthy, nothing rebuilding,
+    /// robustness healthy, two of them on two disks of w-3.
+    fn settled_on_two_disks_of_one_node(&self) {
+        self.edit_replicas(|r| {
+            for (i, (node, disk)) in [("w-3", U_POSTGRES), ("w-4", W4_DISK), ("w-3", U_DATA)]
+                .into_iter()
+                .enumerate()
+            {
+                r[i]["spec"]["nodeID"] = json!(node);
+                r[i]["spec"]["diskID"] = json!(disk);
+                r[i]["spec"]["healthyAt"] = json!("2026-12-07T23:40:00Z");
+                r[i]["spec"]["failedAt"] = json!("");
+            }
+        });
+        self.engine(|e| {
+            e["status"]["replicaModeMap"] = json!({CP1_REP: "RW", REP: "RW", CP3_REP: "RW"});
+            e["status"]["rebuildStatus"] = json!({});
+        });
+        self.edit_volume(|v| v["status"]["robustness"] = json!("healthy"));
+    }
+}
+
+#[test]
+fn a_volume_whose_copies_count_on_disks_proves_its_read_back_on_two_disks_of_one_node() {
+    let l = Longhorn::new("rebuild-read-back-disks");
+    l.steer(false);
+    l.settled_on_two_disks_of_one_node();
+    let o = l.run(&["--read-back", VOL], &[]);
+    let out = text(&o);
+    assert!(
+        o.status.success(),
+        "a settled volume is proven under its own rule: {out}"
+    );
+    let re = verb("read-a-replica-rebuild")["effect"]
+        .as_str()
+        .expect("the read declares its proof")
+        .to_string();
+    let proven: Vec<&str> = out.lines().filter(|l| jq_test(&re, l)).collect();
+    assert_eq!(
+        proven,
+        vec![format!(
+            "read-a-replica-rebuild: {VOL} has 3 healthy RW replicas on 3 distinct disks (w-3/{U_POSTGRES}, w-3/{U_DATA}, w-4/{W4_DISK}) — spec.numberOfReplicas=3, robustness healthy: the rebuild is proven (after 0s)"
+        )],
+        "{out}"
+    );
+    assert!(!out.contains("STALLED"), "{out}");
+    assert_eq!(
+        captured_volume(READ_CHAIN, &out),
+        None,
+        "proven ends the chain"
+    );
+    assert!(l.writes().is_empty(), "a read-back writes nothing");
+}
+
+#[test]
+fn a_settled_volume_that_fails_only_its_placement_says_that_clause_not_stalled() {
+    // The same copies under a volume whose rule counts NODES: they are
+    // three copies on two nodes, and the read cannot prove them. But
+    // nothing is rebuilding and nothing failed — the one unmet clause is
+    // placement, and the answer names it rather than calling a finished
+    // volume a stalled rebuild.
+    let l = Longhorn::new("rebuild-read-back-placement-only");
+    l.steer(true);
+    l.settled_on_two_disks_of_one_node();
+    let o = l.run(&["--read-back", VOL], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains("STALLED"), "{out}");
+    assert!(!out.contains("IN PROGRESS"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "read-a-replica-rebuild: FAILED — NOT PROVEN, settled: every copy of {VOL} reads healthy and RW, nothing is rebuilding and robustness reads healthy, but its 3 copies stand on 2 distinct nodes (w-3, w-4) and its placement rule counts distinct nodes"
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        captured_volume(READ_CHAIN, &out),
+        None,
+        "a settled volume files no further read"
+    );
+    assert!(l.writes().is_empty(), "a read-back writes nothing");
+}
+
+#[test]
+fn a_stuck_copy_beside_two_on_one_nodes_two_disks_is_planned_and_rebuilt_by_disk() {
+    // Plan A's shape before its steps 5 and 6: the stuck copy on w-4,
+    // the two that serve on w-3's two durable disks.
+    let l = Longhorn::new("rebuild-disks-write");
+    l.steer(false);
+    l.edit_replicas(|r| {
+        r[0]["spec"]["nodeID"] = json!("w-3");
+        r[0]["spec"]["diskID"] = json!(U_POSTGRES);
+        r[1]["spec"]["nodeID"] = json!("w-4");
+        r[1]["spec"]["diskID"] = json!(W4_DISK);
+        r[2]["spec"]["nodeID"] = json!("w-3");
+        r[2]["spec"]["diskID"] = json!(U_DATA);
+    });
+    let (plan, hash) = l.plan();
+    for want in [
+        format!("remain: 2 RW healthy replicas on 2 distinct disks (w-3/{U_POSTGRES}, w-3/{U_DATA})"),
+        "placement: diskSelector [\"durable\"], same-node copies allowed, same-disk copies refused — copies count on distinct disks".to_string(),
+    ] {
+        assert!(plan.contains(&want), "the plan says {want:?}:\n{plan}");
+    }
+    let o = l.run(&[VOL, REP, &hash], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert_eq!(
+        effect_lines(&out),
+        vec![format!(
+            "rebuild-a-failed-replica: {VOL} has 3 healthy RW replicas on 3 distinct disks (w-1/{NEW_DISK}, w-3/{U_POSTGRES}, w-3/{U_DATA}) — {REP} is gone, rebuilt as {NEW} on w-1 — read back: spec.numberOfReplicas=3 unchanged, robustness healthy (after 0s)"
+        )],
+        "{out}"
+    );
+
+    // Two retained copies on ONE disk are still one place: refused.
+    let l = Longhorn::new("rebuild-disks-shared-disk");
+    l.steer(false);
+    l.edit_replicas(|r| {
+        r[0]["spec"]["nodeID"] = json!("w-3");
+        r[0]["spec"]["diskID"] = json!(U_DATA);
+        r[2]["spec"]["nodeID"] = json!("w-3");
+        r[2]["spec"]["diskID"] = json!(U_DATA);
+    });
+    let out = l.refused_plan();
+    assert!(out.contains("two share a disk"), "{out}");
+
+    // Under a rule that counts nodes, w-3's two disks are one place.
+    let l = Longhorn::new("rebuild-nodes-shared-node");
+    l.steer(true);
+    l.edit_replicas(|r| {
+        r[0]["spec"]["nodeID"] = json!("w-3");
+        r[0]["spec"]["diskID"] = json!(U_POSTGRES);
+        r[2]["spec"]["nodeID"] = json!("w-3");
+        r[2]["spec"]["diskID"] = json!(U_DATA);
+    });
+    let out = l.refused_plan();
+    assert!(out.contains("two share a node"), "{out}");
+}
+
+#[test]
+fn a_placement_rule_that_cannot_be_read_cannot_answer() {
+    // The rule decides what counts as two copies; without it neither the
+    // plan nor the read-back can judge, and no evidence is not a pass.
+    let l = Longhorn::new("rebuild-no-settings");
+    let o = l.run(&["--plan", VOL, REP], &[("STUB_NO_SETTINGS", "1")]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("CANNOT ANSWER"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("plan: ")), "{out}");
+
+    let l = Longhorn::new("rebuild-read-back-no-settings");
+    l.steer(false);
+    l.settled_on_two_disks_of_one_node();
+    let o = l.run(&["--read-back", VOL], &[("STUB_NO_SETTINGS", "1")]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("CANNOT ANSWER"), "{out}");
+    assert!(l.writes().is_empty());
 }

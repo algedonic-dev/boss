@@ -30,5 +30,7 @@ cadence. (Ratchet history: 51 -> 52, 2026-08-30, migration
 202608302200.)
 """
 on_event = "jobs.estate.observed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "estate.compare"

@@ -150,11 +150,19 @@ class Reads:
                                   "diskStatus": {"disk": {"diskUUID": f"d{i}", "conditions": [{"type": "Ready", "status": "True"}]}}}}
                       for i in (1, 2, 3)]
 
+        # Longhorn's default: one copy per node (backlog f50996f0).
+        self.same_node_setting = "false"
+
     def get(self, resource, name=None, namespace=lower.LH):
         return copy.deepcopy({"volumes.longhorn.io": self.v,
                               "replicas.longhorn.io": {"items": self.reps},
                               "engines.longhorn.io": {"items": [self.engine]},
-                              "nodes.longhorn.io": {"items": self.nodes}}[resource])
+                              "nodes.longhorn.io": {"items": self.nodes},
+                              "settings.longhorn.io": {
+                                  "kind": "Setting",
+                                  "metadata": {"name": "replica-soft-anti-affinity", "namespace": lower.LH,
+                                               "uid": "s"},
+                                  "value": self.same_node_setting}}[resource])
 
     def context(self):
         return {"volume": "volume", "volume_uid": "v", "replica": "r1", "replicas": [lower.identity(r) for r in self.reps],
@@ -268,6 +276,49 @@ class Runtime(unittest.TestCase):
     def test_positive_rw_control(self):
         r = Reads()
         lower.runtime(r, r.context(), "before-lower")
+
+    # Backlog f50996f0: a volume that allows two copies on one node is
+    # counted by DISK, as set-volume-placement steered it; one that refuses
+    # them is counted by node; two copies on one disk are never two.
+    def two_on_one_node(self):
+        r = Reads()
+        r.reps[1]["spec"]["nodeID"] = "n1"
+        r.nodes[0]["status"]["diskStatus"]["disk2"] = {
+            "diskUUID": "d2", "conditions": [{"type": "Ready", "status": "True"}]}
+        return r
+
+    def test_two_disks_of_one_node_are_two_places_where_the_volume_allows_it(self):
+        r = self.two_on_one_node()
+        r.v["spec"]["replicaSoftAntiAffinity"] = "enabled"
+        c = dict(r.context(), place="disk")
+        lower.runtime(r, c, "before-lower")
+        r.v["spec"]["replicaSoftAntiAffinity"] = "ignored"
+        r.same_node_setting = "true"
+        lower.runtime(r, c, "before-lower")
+
+    def test_two_copies_on_one_node_are_one_place_where_the_volume_refuses_it(self):
+        r = self.two_on_one_node()
+        with self.assertRaisesRegex(lower.Refusal, "distinct replicas not proven"):
+            lower.runtime(r, r.context(), "before-lower")
+
+    def test_a_placement_rule_that_moved_since_the_plan_refuses(self):
+        r = self.two_on_one_node()
+        r.v["spec"]["replicaSoftAntiAffinity"] = "disabled"
+        with self.assertRaisesRegex(lower.Refusal, "placement rule"):
+            lower.runtime(r, dict(r.context(), place="disk"), "before-lower")
+
+    def test_two_copies_on_one_disk_are_one_place_even_counted_by_disk(self):
+        r = self.two_on_one_node()
+        r.v["spec"]["replicaSoftAntiAffinity"] = "enabled"
+        r.reps[1]["spec"]["diskID"] = "d1"
+        with self.assertRaisesRegex(lower.Refusal, "distinct replicas not proven"):
+            lower.runtime(r, dict(r.context(), place="disk"), "before-lower")
+
+    def test_an_unreadable_same_node_setting_refuses(self):
+        r = Reads()
+        r.same_node_setting = "maybe"
+        with self.assertRaisesRegex(lower.Refusal, "replica-soft-anti-affinity"):
+            lower.runtime(r, r.context(), "before-lower")
 
     def test_foreign_consumer_still_refuses_destructive_work(self):
         claims = ClaimReads()

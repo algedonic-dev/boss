@@ -60,9 +60,7 @@ pub const COVERAGE_PATH: &str = "/api/policy/coverage";
 /// What the read does not enumerate, said on every answer so an empty
 /// `orphans` is never read as "everything is covered" past its edge
 /// (design 1c4e42e1, "Limits, stated").
-pub const UNMEASURED: [&str; 6] = [
-    "resources only data names — a View's source (boss-views) — are not enumerated; every \
-     other door asks through a declared control (boss_policy_client::controls)",
+pub const UNMEASURED: [&str; 5] = [
     "the readers of /api/credentials entries are not enumerated: nothing maps a credential to \
      the door that reads it",
     "per-kind packet grants (create on job:<kind>) are covered by create on job, the all-kinds \

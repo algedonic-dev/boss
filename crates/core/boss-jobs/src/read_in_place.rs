@@ -68,9 +68,14 @@ pub fn handoff_stamp(key: &str) -> Option<String> {
 /// decisions (`decided_`) and the executor keys are held by their own
 /// predicates, below.
 pub const FAMILIES: &[&str] = &[
-    // The drain's orders, read off its work-session (factory-loop.sh).
+    // Keep both seat-order families readable during the D4 rollout (cd705b61).
     "conductor_order_add_",
+    "coordinator_order_add_",
     "david_order_",
+    // A person's answer to a flag, `decision_<at>_<person>` (design
+    // 59728673 car 3, `crate::flags::DECISION_PREFIX`): the record the
+    // flagger reads where it stands, and the job PUT keeps in place.
+    "decision_",
     // The restart note the silent-session watch finds by its key having
     // changed, which a move would be (jobs_silent_session_watch.rs).
     "factory_restart_",
@@ -270,6 +275,7 @@ mod tests {
             "handoff_90b6_FULL_accepted_20261030T2300Z",
             "david_order_20261124T171058Z",
             "conductor_order_add_20261028T2133Z",
+            "coordinator_order_add_20261130T022530Z",
             "decided_2026-11-13_6ab85352",
             "factory_restart_20261029T141859Z",
             "gate_settlement_b2cf8d80-cc28-4345-bce4-c038e8fcd2f9",

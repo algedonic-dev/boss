@@ -22,5 +22,7 @@ mod node_trim_check_sh;
 mod read_longhorn_setting_sh;
 #[path = "../read_postgres_placement_sh.rs"]
 mod read_postgres_placement_sh;
+#[path = "../volume_placement_sh.rs"]
+mod volume_placement_sh;
 #[path = "../volume_replica_history_sh.rs"]
 mod volume_replica_history_sh;

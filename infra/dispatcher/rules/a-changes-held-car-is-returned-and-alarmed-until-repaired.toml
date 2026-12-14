@@ -1,6 +1,9 @@
 # Every hour, each HELD car whose review stands at a CHANGES verdict is
-# judged again: its item's build goes back to its station by the same
-# judgement the verdict's own rule makes. A CHANGES that has stood at the
+# judged again: its item's build goes back to the car's builder seat by
+# the same judgement and the same writes the verdict's own rule makes —
+# one return, this its backstop, never a second route (be65f8ef). A
+# build returned before the seat, or whose nomination was refused, and
+# still ready and nobody's, is nominated here. A CHANGES that has stood at the
 # recorded held head for `alarm_hours` files one alarm (205ce78a, 8493ca22).
 #
 # THE CASE. Measured 2026-11-21 16:14-16:30Z (triage run 85bad576, 15
@@ -18,12 +21,14 @@
 # the sweep adds one case, a build this verdict returned that was taken
 # again by a run that has since CLOSED. THE ALARM uses the hold's recorded
 # head, which a parked repair or refresh can advance. One alarm per car,
-# held while it stays open. Closing it re-arms.
+# held while it stays open. Closing it re-arms, except a close as a
+# duplicate of a packet still open, at the same held head and review
+# (backlog 1f4fe3a0): that settles it until one of the three moves.
 #
 # The pull half — a returned repair drains before fresh work of its
-# rank, and a CHANGES repair ranks a level above its item — is the
-# station queue's discipline (boss-jobs `station_queue::order_owed_first`),
-# not a rule.
+# own rank, and keeps its item's rank (since design 374a5dac, 2026-12-12,
+# no lift above it: urgent work drains first) — is the station queue's
+# discipline (boss-jobs `station_queue::order_owed_first`), not a rule.
 [[rule]]
 name = "a-changes-held-car-is-returned-and-alarmed-until-repaired"
 why = """
@@ -33,11 +38,14 @@ passed at the reviewed head of this held car" or "the run this build
 waited on closed". Its event twin acts only on the verdict's own write.
 Measured 2026-11-21 (backlog 205ce78a): 11 of 15 held CHANGES cars
 stranded, the oldest eight days, four of them on a build active on a
-closed run. It returns a build to its station exactly as the verdict
-rule would and files one urgent alarm per unrepaired car, owned by the
-platform owner, assigned to nobody; it nominates and claims nothing.
+closed run. It returns a build to the car's builder seat exactly as the
+verdict rule would (be65f8ef: nominated, through the conditional door,
+to the seat that built the car) and files one urgent alarm per
+unrepaired car, owned by the platform owner, assigned to nobody; it
+claims nothing.
 """
-version = 1
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-21" }
 [[rule.do]]
 handler = "jobs.changes_repair_watch"

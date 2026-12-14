@@ -7,6 +7,7 @@ by row rather than line by line.
     tenant-rows.py read-files TREE READ
     tenant-rows.py export TREE LIVE READ
     tenant-rows.py plan-locations SNAPSHOT
+    tenant-rows.py materialize-locations SNAPSHOT
 
 TREE is the tenant directory publish-tenant.sh publishes, LIVE a copy of
 it that `boss tenant export` has rewritten from the instance. Both read
@@ -33,6 +34,13 @@ location arrays, the example reference `example_inventory` object, and
 `base` from the last published snapshot. Use `base: null` only for a
 known first export. An empty array represents a read with zero rows.
 The result records excluded baseline identities and field-level changes.
+
+`materialize-locations` uses the same frozen inputs and adds a candidate
+location array to that plan. It takes proved live-only additions and
+updates, preserves repo rows for repo-ahead changes, conflicts and
+first-export ambiguity, and names missing live rows that require a deletion
+decision. It prints JSON to stdout for inspection. The deployed export
+still holds differing files.
 
 `status` prints one line per declared row that is not the same live,
 `<file>\\t<row>\\t<differs|absent>`, sorted — the read-back's comparison.
@@ -452,6 +460,12 @@ def location_values(rows):
         ident = row.get("id") if isinstance(row, dict) else None
         if not isinstance(ident, str) or not ident.strip() or ident in values:
             raise ValueError("missing or duplicate location identity")
+        if ident.endswith("\n"):
+            raise ValueError("a location identity cannot end in a newline")
+        # Q2's generic row comparer treats subject_kind as an identity
+        # prefix. Location has one identity, its id, on all three sides.
+        if "subject_kind" in row:
+            raise ValueError("a location row cannot declare subject_kind")
         # Compare the full value. The publish convergence reader may
         # disregard extra live fields, which could be a tenant edit here.
         values[ident] = canonical(normal(row))
@@ -480,8 +494,7 @@ def unchanged_platform_location_ids(declared, live, seeded, example_inventory):
     )
 
 
-def plan_locations(path):
-    """Compose the location comparisons from explicit frozen reads (77e36e73 Q1/Q2)."""
+def read_location_snapshot(path):
     limit = 1024 * 1024
     with open(path, "rb") as source:
         body = source.read(limit + 1)
@@ -492,17 +505,45 @@ def plan_locations(path):
     inputs = ("base", "repo", "live", "seeded", "example_inventory")
     if not isinstance(snapshot, dict) or snapshot.keys() != set(inputs):
         raise ValueError("location snapshot requires base, repo, live, seeded and example_inventory")
-    base, repo, live, seeded, example_inventory = (normal(snapshot[key]) for key in inputs)
+    return tuple(snapshot[key] for key in inputs)
 
+
+def location_plan(base, repo, live, seeded, example_inventory):
+    """Compose the location comparisons from explicit frozen reads (77e36e73 Q1/Q2)."""
     # A published declaration remains material when the repo removes it.
     # Compare that removal against the live row even if it is still seeded.
     previously_declared = location_values(base) if base is not None else {}
-    candidates = unchanged_platform_location_ids(repo, live, seeded, example_inventory)
+    candidates = unchanged_platform_location_ids(repo, live, seeded, normal(example_inventory))
     excluded = set(candidates) - previously_declared.keys()
     visible = [row for row in live if row["id"] not in excluded]
     return {
         "changes": three_way_rows(base, repo, visible, "locations"),
         "excluded_baseline_ids": sorted(excluded),
+    }
+
+
+def materialize_locations(base, repo, live, seeded, example_inventory):
+    plan = location_plan(base, repo, live, seeded, example_inventory)
+
+    def change(row):
+        return plan["changes"].get(f"locations[id={row['id']}]", {})
+
+    # Use the original values for both materialized sides. Normalization
+    # judges changes but must not rewrite fields the repository kept.
+    rows = {row["id"]: row for row in repo}
+    adopted = {
+        row["id"]: row for row in live if change(row).get("kind") == "live-only"
+    }
+    held_absent = [
+        ident for ident, row in rows.items()
+        if (decision := change(row)).get("kind") == "live-only" and decision["live"] is None
+    ]
+    rows.update(adopted)
+    return {
+        **plan,
+        "adopted_ids": sorted(adopted),
+        "held_absent_ids": sorted(held_absent),
+        "rows": [rows[ident] for ident in sorted(rows)],
     }
 
 
@@ -603,15 +644,20 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "export":
         export(argv[2], argv[3], files(argv[4]))
         return 0
-    if len(argv) == 3 and argv[1] == "plan-locations":
+    location_commands = {
+        "plan-locations": location_plan,
+        "materialize-locations": materialize_locations,
+    }
+    if len(argv) == 3 and argv[1] in location_commands:
         try:
-            print(canonical(plan_locations(argv[2])))
+            snapshot = read_location_snapshot(argv[2])
+            print(canonical(location_commands[argv[1]](*snapshot)))
         except (OSError, ValueError, RecursionError) as error:
-            print(f"plan-locations: {error}", file=sys.stderr)
+            print(f"{argv[1]}: {error}", file=sys.stderr)
             return 2
         return 0
     print("usage: tenant-rows.py report TREE LIVE READ TAKEN | status TREE LIVE READ "
-          "| export TREE LIVE READ | plan-locations SNAPSHOT "
+          "| export TREE LIVE READ | plan-locations SNAPSHOT | materialize-locations SNAPSHOT "
           "(READ and TAKEN: comma-joined tenant-relative files)", file=sys.stderr)
     return 2
 

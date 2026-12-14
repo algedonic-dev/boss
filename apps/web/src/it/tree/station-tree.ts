@@ -56,6 +56,8 @@ export type TreeNode = Readonly<{
   allocation: Readonly<Record<string, number | null>>;
   /** Outbound routes by station name (pass 4, design ccfe87ff). */
   edges: ReadonlyArray<string>;
+  feeds: ReadonlyArray<string>;
+  feedLimit: number | null;
   /** The row's `kind`: `equipment` or `group`; null where it names none. */
   kind: string | null;
   /** The protocol step the row's admission predicate names, when it names
@@ -70,7 +72,22 @@ export type TreeNode = Readonly<{
    *  The row's `floor` key is v1's {row, col} grid cell, which the station
    *  tree retired, and is not read here. */
   placement: Placement | null;
+  /** How long work may stand still here, in ms, as the row declares it
+   *  (`still_bound`, backlog f54fa212); a kind it does not declare is
+   *  null, and the floor reads the nearest station up (`boundOf`). */
+  still: StillDeclared;
 }>;
+
+/** The kinds of stillness a row may bound: a packet waiting, a claim
+ *  held, the station quiet while it holds work. */
+export type StillKind = 'waiting' | 'held' | 'quiet';
+export type StillDeclared = Readonly<Record<StillKind, number | null>>;
+
+function stillOfRow(raw: unknown): StillDeclared {
+  const o = obj(raw);
+  const ms = (v: unknown): number | null => (typeof v === 'number' && v > 0 ? v * 3_600_000 : null);
+  return { waiting: ms(o?.waiting_hours), held: ms(o?.held_hours), quiet: ms(o?.quiet_hours) };
+}
 
 export type Placement = Readonly<{ x: number; y: number; w: number; h: number }>;
 
@@ -185,9 +202,12 @@ function parseNode(raw: unknown): TreeNode {
     machines: strs(o.machines),
     allocation: Object.fromEntries(Object.entries(alloc).map(([k, v]) => [k, quantity(v)])),
     edges: strs(s.edges),
+    feeds: strs(s.feeds),
+    feedLimit: quantity(s.feed_limit),
     kind: str(s.kind),
     admits: admitsOf(s.predicate),
     placement: placementOf(s.placement),
+    still: stillOfRow(s.still_bound),
   };
 }
 

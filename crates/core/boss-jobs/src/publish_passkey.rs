@@ -410,6 +410,19 @@ pub fn judge(
         }
         return Ok(());
     }
+    // A missing or renamed slug removes the old step's guarantee. This
+    // is candidate-specific, so use the rows under the ordinary publish
+    // fence and leave the live-only preflight's answer unchanged.
+    if let Some(live) = live
+        && let Some(removed) = first_removed_eligibility(live, candidate)
+    {
+        return Err(WorkflowError::Conflict(format!(
+            "{kind} v{} step `{}` loses an eligibility predicate: name a publish-a-protocol packet \
+             signed by a named approver with a passkey for the exact candidate bytes over this \
+             live version — nothing published",
+            live.version, removed.title,
+        )));
+    }
     let Some(protection) = protection(kind, active, rules)? else {
         return Ok(());
     };
@@ -427,6 +440,18 @@ pub fn judge(
          nothing published",
         live.version, protection.why
     )))
+}
+
+fn first_removed_eligibility<'a>(
+    live: &'a WorkflowSpec,
+    candidate: &WorkflowSpec,
+) -> Option<&'a crate::registry::StepSpec> {
+    live.steps.iter().find(|old| {
+        let next = candidate.steps.iter().find(|new| new.title == old.title);
+        old.eligibility
+            .iter()
+            .any(|predicate| !next.is_some_and(|step| step.eligibility.contains(predicate)))
+    })
 }
 
 /// Why an UNSIGNED publish of `kind` would be refused: the baseline row

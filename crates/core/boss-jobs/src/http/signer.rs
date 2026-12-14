@@ -104,7 +104,7 @@ pub(super) async fn policy_first<R: JobsRepository, B: EventBus>(
     Err(refusal)
 }
 
-async fn verify_request<R: JobsRepository, B: EventBus>(
+pub(super) async fn verify_request<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     headers: &axum::http::HeaderMap,
 ) -> Result<Signer, &'static str> {

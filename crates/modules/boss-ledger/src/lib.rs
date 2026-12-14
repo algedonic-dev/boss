@@ -27,6 +27,7 @@ pub mod revenue_accounts;
 pub mod rules;
 pub mod tax_registry;
 pub mod types;
+pub mod year_close;
 
 // Kani bounded-model-checker proofs. The module compiles under both
 // `cargo build` and `cargo kani`, but only `cargo kani` runs the

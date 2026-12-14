@@ -206,6 +206,10 @@ async fn complete_with_a_failing_close(kind: &str) -> (StatusCode, String, serde
             .unwrap(),
     )
     .await;
+    assert!(
+        body.contains("send the same request again"),
+        "the close failure tells the caller how to finish settling: {body}"
+    );
     (status, body, get_job(&app, &job_id).await)
 }
 

@@ -216,6 +216,8 @@ pub(crate) fn fit(s: &str, width: usize) -> String {
 /// mis-key a row the way fifteen throwaway parsers did.
 pub(crate) fn render_packet(job: &Value, width: usize) -> String {
     let g = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("-");
+    // Read as served, word or number (design 67f17da0 D3, 2026-12-09).
+    let priority = boss_core::priority::spelt(&job["priority"]).unwrap_or_else(|| "-".into());
     let version = job
         .get("workflow_version")
         .and_then(Value::as_i64)
@@ -227,7 +229,7 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
         g("kind"),
         version,
         g("status"),
-        g("priority"),
+        priority,
         g("opened_on"),
         crate::envelope::job_title(job).unwrap_or("-"),
         g("owner_id"),
@@ -306,6 +308,14 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
     if let Some(notice) = run_delivery_notice(job, &steps) {
         out.push_str(&format!("\n{}\n", fit(notice, width)));
     }
+    if g("kind") == "ops-request"
+        && let Some(execution) = boss_jobs::ops_execution::of_packet(job)
+    {
+        out.push_str(&format!(
+            "\n{}\n",
+            fit(&ops_execution_line(&execution), width)
+        ));
+    }
 
     // A gate receipt, when the packet carries one. A verdict must name
     // what failed (CLAUDE.md §Diagnosis), so a red lists its fails here
@@ -341,6 +351,36 @@ pub(crate) fn render_packet(job: &Value, width: usize) -> String {
     out
 }
 
+/// Display how the verb ended alongside the terminal its pinned protocol recorded.
+fn ops_execution_line(execution: &boss_jobs::ops_execution::Execution) -> String {
+    use boss_jobs::ops_execution::{Effect, Execution, NOT_YET_EXIT};
+
+    let result = match execution {
+        Execution::Refused { .. } => "refused before invocation".to_string(),
+        Execution::Answered { effect } => {
+            let qualification = match effect {
+                Effect::Shown(_) => ", effect shown",
+                Effect::Unproven(_) => ", effect not shown",
+                Effect::Unread(_) => ", effect unread",
+                Effect::Undeclared => "",
+            };
+            format!("exit 0{qualification}")
+        }
+        e if e.not_yet() => format!("not yet (exit {NOT_YET_EXIT})"),
+        Execution::Failed {
+            exit,
+            timed_out: true,
+        } => format!("failed (exit {exit}, wrapper timed out)"),
+        Execution::Failed { exit, .. } => format!("failed (exit {exit})"),
+        Execution::Indeterminate {
+            raw: Some(raw),
+            cause,
+        } => format!("indeterminate ({cause}, recorded exit {raw:?})"),
+        Execution::Indeterminate { raw: None, cause } => format!("indeterminate ({cause})"),
+    };
+    format!("Execution result  {result}")
+}
+
 /// Read the terminal already on the run. A legacy delivered result with
 /// no bound receipt needs reconciliation (dd49f300, design a0951d90).
 /// The report's free text and an absent link supply no delivery verdict.
@@ -370,16 +410,21 @@ fn run_delivery_notice(run: &Value, steps: &[&Value]) -> Option<&'static str> {
         || recorded(metadata.pointer("/review/verdict"));
     let delivery = building.pointer("/metadata/delivered");
 
-    if terminal == "evidence-recorded" {
+    if terminal == crate::dispatch::EVIDENCE_TERMINAL {
+        if gate_link
+            || other_delivery
+            || recorded(delivery)
+            || matches!(result, Some("gated" | "delivered" | "handed"))
+        {
+            return Some("Evidence-recorded terminal conflicts with delivery evidence");
+        }
         return Some(
-            if gate_link
-                || other_delivery
-                || recorded(delivery)
-                || matches!(result, Some("gated" | "delivered"))
+            if result == Some(boss_jobs::agent_runs::evidence_only::EVIDENCE_RESULT)
+                && evidence_receipt_matches(run, metadata, steps).unwrap_or(false)
             {
-                "Evidence-recorded terminal conflicts with delivery evidence"
+                "Recorded terminal: evidence-recorded (receipt matches report and claim)"
             } else {
-                "Recorded terminal: evidence-recorded"
+                "Evidence-recorded terminal lacks a matching receipt"
             },
         );
     }
@@ -419,31 +464,49 @@ fn unbound_legacy_rule_delivery(metadata: &Value, receipt: &Value) -> bool {
 }
 
 fn matching_run_delivery(metadata: &Value, receipt: &Value) -> bool {
-    let parent = metadata.get("packet").and_then(Value::as_str);
-    let slug = metadata.get("step").and_then(Value::as_str);
-    let step_id = metadata
-        .pointer("/claim_receipt/id")
-        .and_then(Value::as_str);
-    parent.is_some_and(looks_like_uuid)
-        && step_id.is_some_and(looks_like_uuid)
-        && slug.is_some_and(|slug| !slug.is_empty())
-        && parent
-            == metadata
-                .pointer("/claim_receipt/job_id")
-                .and_then(Value::as_str)
-        && slug
-            == metadata
-                .pointer("/claim_receipt/spec_slug")
-                .and_then(Value::as_str)
-        && step_id == receipt.get("step").and_then(Value::as_str)
+    let Some((parent, step_id)) = run_claim_binding(metadata) else {
+        return false;
+    };
+    receipt.get("step").and_then(Value::as_str) == Some(step_id)
         && ["packet", "car"]
             .iter()
-            .any(|key| receipt.get(*key).and_then(Value::as_str) == parent)
+            .any(|key| receipt.get(*key).and_then(Value::as_str) == Some(parent))
         && ["packet", "car"].iter().all(|key| {
             receipt
                 .get(*key)
-                .is_none_or(|value| value.as_str() == parent)
+                .is_none_or(|value| value.as_str() == Some(parent))
         })
+}
+
+fn run_claim_binding(metadata: &Value) -> Option<(&str, &str)> {
+    let parent = metadata.get("packet")?.as_str()?;
+    let slug = metadata.get("step")?.as_str()?;
+    let claim = metadata.get("claim_receipt")?;
+    let step_id = claim.get("id")?.as_str()?;
+    (looks_like_uuid(parent)
+        && looks_like_uuid(step_id)
+        && !slug.is_empty()
+        && claim.get("job_id").and_then(Value::as_str) == Some(parent)
+        && claim.get("spec_slug").and_then(Value::as_str) == Some(slug))
+    .then_some((parent, step_id))
+}
+
+fn evidence_receipt_matches(run: &Value, metadata: &Value, steps: &[&Value]) -> Option<bool> {
+    let (parent, step_id) = run_claim_binding(metadata)?;
+    let report = metadata.get("report")?.as_str()?;
+    let terminal = steps.iter().find(|step| {
+        step.get("spec_slug").and_then(Value::as_str) == Some(crate::dispatch::EVIDENCE_TERMINAL)
+            && step.get("kind").and_then(Value::as_str) == Some("outcome")
+            && step.get("status").and_then(Value::as_str) == Some("completed")
+    })?;
+    let receipt = terminal.pointer("/metadata/evidence_receipt")?;
+    Some(boss_jobs::agent_runs::evidence_only::receipt_matches(
+        receipt,
+        crate::envelope::job_id(run)?,
+        parent,
+        step_id,
+        report,
+    ))
 }
 
 /// A station's queue: the station's own facts, then one line per packet.
@@ -500,7 +563,8 @@ pub(crate) fn station_table(body: &Value, width: usize) -> Result<String> {
             "  {}  {:kw$}  {:8}  {}  {}",
             &id[..8.min(id.len())],
             r.get("kind").and_then(Value::as_str).unwrap_or("?"),
-            r.get("priority").and_then(Value::as_str).unwrap_or("?"),
+            // Word or number, as served (design 67f17da0 D3).
+            boss_core::priority::spelt(&r["priority"]).unwrap_or_else(|| "?".into()),
             r.get("opened_on").and_then(Value::as_str).unwrap_or("-"),
             crate::envelope::job_title(r).unwrap_or("?"),
         );
@@ -1626,12 +1690,44 @@ pub(crate) async fn move_judged(
         .context("the moved packet reads back with no workflow_version")
 }
 
-/// The priority word as the API spells it, or the refusal naming the
-/// vocabulary — the one the jobs API deserializes, read off the type.
+/// What `boss job priority` sets (design 67f17da0 D4): a word the jobs
+/// API reads (the type's own deserializer), else a number 0..=1000 or a
+/// band's name through the registry, which sets the band's default — so
+/// `high` sets 500 (backlog 9ca42fe5, the writers car). Legacy words are
+/// still taken until the car that refuses them (D4, car 2b-2b-3).
+/// Anything else is refused naming the bands, never guessed.
 pub(crate) fn parse_priority(word: &str) -> Result<boss_core::job::Priority> {
-    serde_json::from_value(json!(word.trim())).map_err(|_| {
-        anyhow!("{word:?} is not a priority — one of emergency, urgent, standard, scheduled")
-    })
+    let word = word.trim();
+    if let Ok(p) = serde_json::from_value(json!(word)) {
+        return Ok(p);
+    }
+    let bands = boss_core::priority::bands()
+        .map_err(|e| anyhow!("the tree's priority bands do not validate: {e}"))?;
+    let names = bands
+        .all()
+        .iter()
+        .rev()
+        .map(|b| b.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    bands
+        .setting(word)
+        .and_then(boss_core::job::Priority::try_from)
+        .map_err(|e| {
+            anyhow!(
+                "{word:?} is not a priority — a number 0..=1000, a band ({names}), or one of \
+                 emergency, urgent, standard, scheduled: {e}"
+            )
+        })
+}
+
+/// The body `PUT /api/jobs/{id}/priority` takes: the priority as the wire
+/// serialises it — a legacy const as its word, any other value as its
+/// NUMBER. It sent `priority::word`, a string, and the door reads a
+/// string only as a word, so a High 650 was refused (note_raise_parent_wire,
+/// review accf9cd8 F3).
+pub(crate) fn priority_ask(p: boss_core::job::Priority, why: &str) -> Value {
+    json!({ "priority": p, "why": why })
 }
 
 /// PURE: what `boss job priority` reports, judged against the packet
@@ -1647,7 +1743,13 @@ pub(crate) fn confirm_priority(
 ) -> std::result::Result<String, String> {
     let id = after.get("id").and_then(Value::as_str).unwrap_or("?");
     let asked = boss_jobs::priority::word(asked);
-    let holds = after.get("priority").and_then(Value::as_str).unwrap_or("?");
+    // The packet's priority and its record's, each read as served, word
+    // or number, and spelt as the asked one is (design 67f17da0 D3).
+    let spelt = |v: Option<&Value>| {
+        v.and_then(boss_core::priority::spelt)
+            .unwrap_or_else(|| "?".into())
+    };
+    let holds = spelt(after.get("priority"));
     if holds != asked {
         return Err(format!(
             "the door answered but packet {id} reads priority {holds}, not {asked}"
@@ -1669,7 +1771,7 @@ pub(crate) fn confirm_priority(
         Some(r) if Some(r) == answer.get("record") && r.get("why") == Some(&json!(why)) => {
             Ok(format!(
                 "boss job priority: {id} {} -> {asked}, by {}, why: {why} — confirmed by reading it back",
-                r.get("from").and_then(Value::as_str).unwrap_or("?"),
+                spelt(r.get("from")),
                 r.get("by").and_then(Value::as_str).unwrap_or("?"),
             ))
         }
@@ -1695,7 +1797,7 @@ pub async fn priority(job_ref: &str, level: &str, why: &str) -> Result<()> {
         &http,
         reqwest::Method::PUT,
         &format!("/api/jobs/{id}/priority"),
-        Some(json!({ "priority": boss_jobs::priority::word(asked), "why": why })),
+        Some(priority_ask(asked, why)),
     )
     .await?
     .context("the priority door answered no body")?;
@@ -1856,11 +1958,29 @@ pub(crate) mod tests {
             super::parse_priority(" emergency ").unwrap(),
             Priority::Emergency
         );
-        let err = super::parse_priority("high").unwrap_err().to_string();
-        assert!(
-            err.contains("emergency, urgent, standard, scheduled"),
-            "{err}"
-        );
+        // A band's name sets its default, and a number 0..=1000 sets
+        // itself (design 67f17da0 D4; backlog 9ca42fe5, the writers car).
+        assert_eq!(super::parse_priority("high").unwrap().number(), 500);
+        assert_eq!(super::parse_priority("critical").unwrap(), Priority::Urgent);
+        assert_eq!(super::parse_priority(" 650 ").unwrap().number(), 650);
+        for refused in ["1001", "-1", "hgih", ""] {
+            let err = super::parse_priority(refused).unwrap_err().to_string();
+            assert!(err.contains("critical, high, standard"), "{refused}: {err}");
+        }
+    }
+
+    /// note_raise_parent_wire (review accf9cd8 F3): a priority between
+    /// the words goes on the wire as the NUMBER the door reads, never as
+    /// the string "650", which the door reads only as a word and refuses.
+    #[test]
+    fn the_priority_ask_carries_the_number_the_door_reads() {
+        use boss_core::job::Priority;
+        let high = Priority::try_from(650).unwrap();
+        let ask = super::priority_ask(high, "w");
+        assert_eq!(ask["priority"], serde_json::json!(650), "{ask}");
+        assert_eq!(boss_core::priority::on_wire(&ask["priority"]), Some(high));
+        let ask = super::priority_ask(Priority::Urgent, "w");
+        assert_eq!(ask["priority"], "urgent", "{ask}");
     }
 
     /// eb26059d: the verb's report is judged on the packet READ BACK. A
@@ -1900,6 +2020,24 @@ pub(crate) mod tests {
 
         let other_reason = super::confirm_priority(&answer, &after, Priority::Urgent, "other");
         assert!(other_reason.is_err(), "{other_reason:?}");
+
+        // Readers first (design 67f17da0 D3, 2026-12-08): the packet read
+        // back serves its priority as the NUMBER, and the move confirms
+        // as it does on the word; a record moving from a number between
+        // the consts names that number. As a string read, `800` failed
+        // the move that landed, reading priority `?`.
+        let numbered = json!({"from": 650, "to": "urgent", "by": "agent-claude-b",
+                              "why": "blocked", "at": "2026-10-20T08:00:00+00:00"});
+        let answer = json!({"changed": true, "from": 650, "priority": "urgent",
+                            "record": numbered});
+        let served = json!({"id": "eb26059d", "priority": 800,
+                            "metadata": {"priority_changes": [numbered]}});
+        let said = super::confirm_priority(&answer, &served, Priority::Urgent, "blocked").unwrap();
+        assert!(said.contains("650 -> urgent"), "{said}");
+        let unmoved = json!({"id": "eb26059d", "priority": 200, "metadata": {}});
+        let err =
+            super::confirm_priority(&answer, &unmoved, Priority::Urgent, "blocked").unwrap_err();
+        assert!(err.contains("reads priority standard"), "{err}");
     }
 
     /// 228c9a7d: the outcome a closed packet owes is its completed
@@ -2238,6 +2376,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packet_read_qualifies_legacy_ops_terminals_from_the_execute_record() {
+        let mut job = packet();
+        job["kind"] = json!("ops-request");
+        job["workflow_version"] = json!(17);
+        job["status"] = json!("closed");
+        job["metadata"]["outcome"] = json!("answered");
+        job["steps"] = json!([
+            {"spec_slug": "execute", "status": "completed", "kind": "task"},
+            {"spec_slug": "answered", "status": "completed", "kind": "outcome"}
+        ]);
+
+        for (record, result) in [
+            (
+                json!({"disposition": "answered", "exit_code": "1"}),
+                "failed (exit 1)",
+            ),
+            (
+                json!({"disposition": "refused"}),
+                "refused before invocation",
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": 75}),
+                "not yet (exit 75)",
+            ),
+            (
+                json!({"disposition": "answered"}),
+                "indeterminate (the verb was invoked and no exit was recorded)",
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": "bad\nrecord"}),
+                r#"indeterminate (the recorded exit is not an exit status, recorded exit "bad\nrecord")"#,
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": "124", "output": "[ops-runner: command killed at 60s timeout]"}),
+                "failed (exit 124, wrapper timed out)",
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": 0, "effect": "read-back"}),
+                "exit 0, effect shown",
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": 0, "effect_unproven": "missing"}),
+                "exit 0, effect not shown",
+            ),
+            (
+                json!({"disposition": "answered", "exit_code": 0, "effect_unread": "no read-back"}),
+                "exit 0, effect unread",
+            ),
+            (json!({"disposition": "answered", "exit_code": 0}), "exit 0"),
+        ] {
+            job["steps"][0]["metadata"] = record;
+            let out = render_packet(&job, 140);
+            assert!(
+                out.lines()
+                    .any(|line| line == format!("Execution result  {result}")),
+                "{out}"
+            );
+            assert!(out.lines().any(|line| {
+                line.split_whitespace().collect::<Vec<_>>().starts_with(&[
+                    "completed",
+                    "answered",
+                    "outcome",
+                ])
+            }));
+        }
+
+        job["steps"][0]["status"] = json!("active");
+        assert!(!render_packet(&job, 140).contains("Execution result"));
+        job["steps"][0]["status"] = json!("completed");
+        job["kind"] = json!("backlog-item");
+        assert!(!render_packet(&job, 140).contains("Execution result"));
+    }
+
+    #[test]
     fn packet_read_shows_effective_company_outcome_for_backlog_only() {
         let mut job = packet();
         for metadata in [
@@ -2272,6 +2484,28 @@ pub(crate) mod tests {
 
         job["kind"] = json!("ship-a-change");
         assert!(!render_packet(&job, 120).contains("company outcome "));
+    }
+
+    /// Readers first (design 67f17da0 D3; repair of review c60157e0,
+    /// 2026-12-09): the packet's header line prints its priority served as
+    /// a word or as a number the same way, through the one reader. Read as
+    /// a string, a number printed `priority -`.
+    #[test]
+    fn the_header_prints_a_served_priority_number_as_its_word() {
+        for (served, printed) in [
+            (json!("standard"), "priority standard"),
+            (json!(800), "priority urgent"),
+            (json!(650), "priority 650"),
+            (json!(null), "priority -"),
+        ] {
+            let mut job = packet();
+            job["priority"] = served.clone();
+            let out = render_packet(&job, 120);
+            assert!(
+                out.contains(&format!("{printed}   opened")),
+                "{served}: {out}"
+            );
+        }
     }
 
     #[test]
@@ -2376,7 +2610,35 @@ pub(crate) mod tests {
 
         run["steps"][0]["metadata"] = json!({"result": "evidence-only"});
         run["steps"][1]["spec_slug"] = json!("evidence-recorded");
+        let unresolved = "Evidence-recorded terminal lacks a matching receipt";
+        assert!(render_packet(&run, 120).contains(unresolved));
+
+        let report = run["metadata"]["report"].as_str().unwrap();
+        run["steps"][1]["metadata"] = json!({"evidence_receipt": {
+            "schema": 1,
+            "run": run["id"],
+            "parent_job": run["metadata"]["packet"],
+            "parent_step": run["metadata"]["claim_receipt"]["id"],
+            "reason": "Captured evidence for the next station run.",
+            "report_sha256": boss_jobs::execution_inputs::sha256_hex(report.as_bytes())
+        }});
         assert!(render_packet(&run, 120).contains("Recorded terminal: evidence-recorded"));
+
+        let bound = run.clone();
+        run["metadata"]["report"] =
+            json!("No edits, push, preflight, car, gate, or live changes. ");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["steps"][1]["metadata"]["evidence_receipt"]["parent_step"] =
+            json!("0a3dc0aa-cc59-4f57-9a6b-667c376bee89");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["metadata"]["claim_receipt"]["spec_slug"] = json!("triage");
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound.clone();
+        run["steps"][1]["metadata"]["evidence_receipt"]["reason"] = json!("é".repeat(4096));
+        assert!(render_packet(&run, 120).contains(unresolved));
+        run = bound;
         run["metadata"]["handed_to_gate"] = json!({"gate_run": "a-gate"});
         assert!(
             render_packet(&run, 120)
@@ -2490,6 +2752,24 @@ pub(crate) mod tests {
                            "discipline": ["priority"], "total": 0, "data": []});
         let empty = station_table(&empty, 120).expect("an empty queue is an answer");
         assert!(empty.contains("empty"), "{empty}");
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): a station row
+    /// served with its priority as the NUMBER prints as with the word —
+    /// a string read printed `?` for every row once the wire served one.
+    #[test]
+    fn a_station_row_prints_a_served_priority_number_as_its_word() {
+        let body = |p: Value| {
+            json!({"station": "s", "kind": "constraint", "discipline": ["priority"],
+                   "total": 1, "data": [{"id": "ac356440-2aab-4d0d-af09-93a6f6488ba6",
+                   "kind": "backlog-item", "priority": p, "opened_on": "2026-09-03",
+                   "title": "A row"}]})
+        };
+        let word = station_table(&body(json!("urgent")), 120).unwrap();
+        assert_eq!(station_table(&body(json!(800)), 120).unwrap(), word);
+        assert!(word.contains("urgent"), "{word}");
+        let between = station_table(&body(json!(650)), 120).unwrap();
+        assert!(between.contains(" 650 "), "{between}");
     }
 
     #[test]
@@ -2826,6 +3106,151 @@ pub(crate) mod tests {
             assert_eq!(stored(&jobs).await.len(), 1);
         }
 
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_bundle_review_records_each_member_at_the_reviewed_head() {
+            use crate::review_verdict::{ReviewJudgment, ReviewSourceRepo, record_judgment_in};
+            use clap::Parser;
+
+            const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
+            const PRIMARY: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+            const MEMBER: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+            const FOREIGN: &str = "aaaaaaaa-0000-4000-8000-000000000003";
+            let source = ReviewSourceRepo::new();
+            let (base, jobs) = serve().await;
+            a_held_car_at_the_dock_with_answers(
+                &jobs,
+                BUILDER,
+                LOGIN,
+                &source.head,
+                Some((PRIMARY, MEMBER)),
+            )
+            .await;
+            let wire = crate::steps::Wire::at(
+                base,
+                Some(crate::identity::Caller {
+                    id: HUMAN.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+            let run = a_review_run_filed_by(&wire).await;
+            for (case, declarations, refusal) in [
+                (
+                    "too few verdicts",
+                    vec![format!("{PRIMARY}=release")],
+                    "supply exactly one member verdict for each of the 2 declared items".into(),
+                ),
+                (
+                    "duplicate member",
+                    vec![format!("{PRIMARY}=release"), format!("{PRIMARY}=release")],
+                    format!("duplicate member verdict for item {PRIMARY}"),
+                ),
+                (
+                    "undeclared member in place of a declared member",
+                    vec![format!("{PRIMARY}=release"), format!("{FOREIGN}=release")],
+                    format!("missing member verdict for declared item {MEMBER}"),
+                ),
+                (
+                    "undeclared member alongside all declared members",
+                    vec![
+                        format!("{PRIMARY}=release"),
+                        format!("{MEMBER}=release"),
+                        format!("{FOREIGN}=release"),
+                    ],
+                    "supply exactly one member verdict for each of the 2 declared items".into(),
+                ),
+                (
+                    "inconsistent overall verdict",
+                    vec![format!("{PRIMARY}=release"), format!("{MEMBER}=changes")],
+                    "overall verdict must be release only when every member verdict is release"
+                        .into(),
+                ),
+            ] {
+                let issue = record_judgment_in(
+                    source.path(),
+                    &wire,
+                    "feat/held",
+                    ReviewJudgment {
+                        verdict: "release",
+                        findings: "I reviewed both members against the head.",
+                        findings_items: None,
+                        member_verdicts: &declarations,
+                    },
+                    Some(&run),
+                    |r| source.forge(r),
+                )
+                .await
+                .expect_err("incomplete or inconsistent declarations are refused");
+                assert_eq!(format!("{issue:#}"), refusal, "{case}");
+                assert!(
+                    wire.packet(&run).await.unwrap()["metadata"]["review"].is_null(),
+                    "{case} left a review record"
+                );
+            }
+            // Parse the full CLI without stacking Clap's command tree on
+            // top of the running HTTP fixture's async frame.
+            let (car, verdict, member_verdict) = tokio::task::spawn_blocking(|| {
+                let parsed = crate::Cli::try_parse_from([
+                    "boss",
+                    "review",
+                    "feat/held",
+                    "--verdict",
+                    "changes",
+                    "--member-verdict",
+                    &format!("{MEMBER}=changes"),
+                    "--member-verdict",
+                    &format!("{PRIMARY}=release"),
+                ])
+                .expect("the ordinary review CLI accepts a repeated member declaration");
+                let crate::Commands::Steps(crate::steps::Cmd::Review {
+                    car,
+                    verdict,
+                    member_verdict,
+                    ..
+                }) = parsed.command
+                else {
+                    panic!("expected a review command");
+                };
+                (car, verdict, member_verdict)
+            })
+            .await
+            .expect("the CLI parser task finishes");
+            record_judgment_in(
+                source.path(),
+                &wire,
+                &car,
+                ReviewJudgment {
+                    verdict: &verdict,
+                    findings: "The additional answer needs a correction.",
+                    findings_items: None,
+                    member_verdicts: &member_verdict,
+                },
+                Some(&run),
+                |r| source.forge(r),
+            )
+            .await
+            .expect("both judgments are recorded through the review door");
+            let record = &wire.packet(&run).await.unwrap()["metadata"]["review"];
+            assert_eq!(record["reviewed_sha"], source.head);
+            assert_eq!(record["verdict"], "changes");
+            assert_eq!(record["findings_items"][0]["id"], "F1");
+            assert_eq!(record["findings_items"][0]["severity"], "blocking");
+            assert_eq!(
+                record["findings_items"][0]["claim"],
+                "The additional answer needs a correction."
+            );
+            assert_eq!(
+                record["member_verdicts"],
+                json!([
+                    {"item": PRIMARY, "verdict": "release"},
+                    {"item": MEMBER, "verdict": "changes"}
+                ]),
+            );
+            assert!(!crate::train::parked_ready(
+                &wire.packet(CAR).await.unwrap()
+            ));
+        }
+
         /// THE OPERATOR'S ROAD, WITH NO AGENT RUNNING (backlog b7b02024,
         /// DR rule 62dac114, re-review D1). A car held for its review
         /// carries `hold_sha`, so only a release naming an agent-run
@@ -2839,6 +3264,327 @@ pub(crate) mod tests {
         /// verdict recorded on a run no agent opened, a release by a
         /// person — and it ends at the dock: the conductor's own `dock()`
         /// and `vouches` board the car.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_live_review_and_release_doors_read_hand_filed_blockers() {
+            use crate::review_verdict::{
+                Releaser, ReviewJudgment, ReviewSourceRepo, record_in, record_judgment_in, release,
+            };
+            const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
+            let source = ReviewSourceRepo::new();
+            let forge = |r: &str| source.forge(r);
+            let (base, jobs) = serve().await;
+            a_held_car_at_the_dock(&jobs, BUILDER, LOGIN, &source.head).await;
+            let reviewer = crate::steps::Wire::at(
+                base,
+                Some(crate::identity::Caller {
+                    id: HUMAN.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+
+            let old_release = a_review_run_filed_by(&reviewer).await;
+            record_in(
+                source.path(),
+                &reviewer,
+                "feat/held",
+                "release",
+                "",
+                Some(&old_release),
+                forge,
+            )
+            .await
+            .unwrap();
+            let changes = a_review_run_filed_by(&reviewer).await;
+            record_in(
+                source.path(),
+                &reviewer,
+                "feat/held",
+                "changes",
+                "The write needs validation",
+                Some(&changes),
+                forge,
+            )
+            .await
+            .unwrap();
+            let record = reviewer.packet(&changes).await.unwrap();
+            assert!(
+                record.pointer("/metadata/packet").is_none(),
+                "hand-filed run: {record}"
+            );
+            let why = release(
+                &reviewer,
+                "feat/held",
+                &old_release,
+                &Releaser::default(),
+                forge,
+            )
+            .await
+            .unwrap_err();
+            let why = format!("{why:#}");
+            assert!(
+                why.contains(&changes) && why.contains("F1") && why.contains("unresolved"),
+                "{why}"
+            );
+
+            let rereview = a_review_run_filed_by(&reviewer).await;
+            let why = record_in(
+                source.path(),
+                &reviewer,
+                "feat/held",
+                "release",
+                "",
+                Some(&rereview),
+                forge,
+            )
+            .await
+            .unwrap_err();
+            let why = format!("{why:#}");
+            assert!(
+                why.contains(&changes) && why.contains("F1") && why.contains("unresolved"),
+                "{why}"
+            );
+            assert!(
+                reviewer
+                    .packet(&rereview)
+                    .await
+                    .unwrap()
+                    .pointer("/metadata/review")
+                    .is_none()
+            );
+            let prior = format!(
+                "[[prior]]\nreview_run = '{changes}'\nid = 'F1'\nstatus = 'resolved'\nnote = 'The write now validates input'\n"
+            );
+            record_judgment_in(
+                source.path(),
+                &reviewer,
+                "feat/held",
+                ReviewJudgment {
+                    verdict: "release",
+                    findings: "SAFE TO RELEASE WITHOUT DAVID: yes.",
+                    findings_items: Some(&prior),
+                    member_verdicts: &[],
+                },
+                Some(&rereview),
+                forge,
+            )
+            .await
+            .unwrap();
+            release(
+                &reviewer,
+                "feat/held",
+                &rereview,
+                &Releaser::default(),
+                forge,
+            )
+            .await
+            .unwrap();
+            assert!(crate::train::parked_ready(
+                &reviewer.packet(CAR).await.unwrap()
+            ));
+            let unrelated = boss_jobs::car_release::review_history_path(&changes);
+            let why = reviewer
+                .call(reqwest::Method::GET, &unrelated, None)
+                .await
+                .expect_err("review history is served only for cars");
+            assert!(format!("{why:#}").contains("404 Not Found"), "{why:#}");
+        }
+
+        /// THE HISTORY, THE BRIEF AND THE DOOR NAME ONE SET (backlog
+        /// 66646900), walked through the real router at a repaired head. A
+        /// CHANGES recorded at an earlier head with items and no marker, as
+        /// car 163d34d8's 8c91885d was: the history lists its F1 and the
+        /// brief asks for it, a RELEASE leaving it out is refused naming
+        /// it, and the answer the brief asked for is recorded and releases
+        /// the car. A prose CHANGES beside it is left out with its reason.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_review_history_the_brief_and_the_door_name_one_set_of_blockers() {
+            use crate::review_verdict::{
+                Releaser, ReviewJudgment, ReviewSourceRepo, record_judgment_in, release,
+            };
+            const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
+            let source = ReviewSourceRepo::new();
+            let forge = |r: &str| source.forge(r);
+            let (base, jobs) = serve().await;
+            a_held_car_at_the_dock(&jobs, BUILDER, LOGIN, &source.head).await;
+            let reviewer = crate::steps::Wire::at(
+                base,
+                Some(crate::identity::Caller {
+                    id: HUMAN.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+            let earlier = |findings: serde_json::Value| {
+                let mut review = json!({"car": CAR, "branch": "feat/held",
+                    "reviewed_sha": "a".repeat(40), "verdict": "changes",
+                    "findings": "The write is unchecked", "at": "2026-12-10T07:22:43Z"});
+                if !findings.is_null() {
+                    review["findings_items"] = findings;
+                }
+                Some(json!({ "review": review }))
+            };
+            let structured = a_run_filed_with(
+                &reviewer,
+                earlier(json!([
+                    {"id": "F1", "severity": "blocking", "claim": "The write is unchecked",
+                     "reproduce": "Send an empty body"},
+                    {"id": "F2", "severity": "advisory", "claim": "Rename the field",
+                     "reproduce": "Read it"}])),
+            )
+            .await;
+            let prose = a_run_filed_with(&reviewer, earlier(json!(null))).await;
+
+            let path = boss_jobs::car_release::review_history_path(CAR);
+            let read = || async {
+                let body = reviewer
+                    .call(reqwest::Method::GET, &path, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                body["findings"].clone()
+            };
+            let findings = read().await;
+            assert_eq!(
+                findings["blockers"],
+                json!([{"review_run": structured, "id": "F1", "status": "open",
+                        "claim": "The write is unchecked"}])
+            );
+            assert_eq!(findings["left_out"][0]["review_run"], json!(prose));
+            assert_eq!(findings["left_out"].as_array().unwrap().len(), 1);
+
+            let car = reviewer.packet(CAR).await.unwrap();
+            let brief = crate::dispatch::read_applicable_findings(&car, &|path: String| {
+                let reviewer = &reviewer;
+                async move { reviewer.call(reqwest::Method::GET, &path, None).await }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            for want in [
+                format!("review_run = '{structured}'"),
+                "id = 'F1'".into(),
+                format!("Nothing to answer from review run {prose}: recorded in prose"),
+            ] {
+                assert!(brief.contains(&want), "{want}: {brief}");
+            }
+            assert!(!brief.contains("Rename the field"), "{brief}");
+
+            let rereview = a_review_run_filed_by(&reviewer).await;
+            let verdict = |items: Option<String>| {
+                let (reviewer, rereview, source) = (&reviewer, &rereview, &source);
+                async move {
+                    record_judgment_in(
+                        source.path(),
+                        reviewer,
+                        "feat/held",
+                        ReviewJudgment {
+                            verdict: "release",
+                            findings: "SAFE TO RELEASE WITHOUT DAVID: yes.",
+                            findings_items: items.as_deref(),
+                            member_verdicts: &[],
+                        },
+                        Some(rereview),
+                        forge,
+                    )
+                    .await
+                }
+            };
+            let why = format!("{:#}", verdict(None).await.unwrap_err());
+            assert!(
+                why.contains(&structured) && why.contains("F1") && why.contains("unresolved"),
+                "{why}"
+            );
+            verdict(Some(format!(
+                "[[prior]]\nreview_run = '{structured}'\nid = 'F1'\nstatus = 'resolved'\nnote = 'The write now validates input'\n"
+            )))
+            .await
+            .unwrap();
+            assert_eq!(read().await["blockers"][0]["status"], json!("resolved"));
+            release(
+                &reviewer,
+                "feat/held",
+                &rereview,
+                &Releaser::default(),
+                forge,
+            )
+            .await
+            .unwrap();
+            assert!(crate::train::parked_ready(
+                &reviewer.packet(CAR).await.unwrap()
+            ));
+        }
+
+        /// A VERDICT THE CAR'S HISTORY WOULD NOT READ IS REFUSED BEFORE ANY
+        /// WRITE (review eb532274 F2). The history counts a run opened on
+        /// this car's `review` step, or a hand-filed run whose review names
+        /// this car. A CHANGES recorded on any other run — opened on another
+        /// car, or on this car's `landed-review` — printed success while no
+        /// later judgment ever read its blocker, so a release with no answer
+        /// was granted. A hand-filed run already holding another car's
+        /// review is refused too: overwriting it would take that run out of
+        /// the other car's history, and its blockers with it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_verdict_the_cars_history_would_not_read_is_refused_before_any_write() {
+            use crate::review_verdict::{ReviewJudgment, ReviewSourceRepo, record_judgment_in};
+            const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
+            const OTHER: &str = "0ther000-0000-4000-8000-000000000000";
+            let source = ReviewSourceRepo::new();
+            let forge = |r: &str| source.forge(r);
+            let (base, jobs) = serve().await;
+            a_held_car_at_the_dock(&jobs, BUILDER, LOGIN, &source.head).await;
+            let reviewer = crate::steps::Wire::at(
+                base,
+                Some(crate::identity::Caller {
+                    id: HUMAN.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+            let items = "[[finding]]\nid = 'F1'\nseverity = 'blocking'\nclaim = 'The write is unchecked'\nreproduce = 'Send an empty body'\n";
+            for (metadata, wants) in [
+                (
+                    json!({"packet": OTHER, "step": "review"}),
+                    vec!["0ther000", "`review`"],
+                ),
+                (
+                    json!({"packet": CAR, "step": "landed-review"}),
+                    vec!["c0ffee00", "`landed-review`"],
+                ),
+                (
+                    json!({"review": {"car": OTHER, "verdict": "changes"}}),
+                    vec!["0ther000", "already records a review"],
+                ),
+            ] {
+                let run = a_run_filed_with(&reviewer, Some(metadata.clone())).await;
+                let why = record_judgment_in(
+                    source.path(),
+                    &reviewer,
+                    "feat/held",
+                    ReviewJudgment {
+                        verdict: "changes",
+                        findings: "The write needs validation",
+                        findings_items: Some(items),
+                        member_verdicts: &[],
+                    },
+                    Some(&run),
+                    forge,
+                )
+                .await
+                .expect_err("a verdict no history reads");
+                let why = format!("{why:#}");
+                assert!(why.contains("REFUSED"), "{metadata}: {why}");
+                for want in wants {
+                    assert!(why.contains(want), "{want} for {metadata}: {why}");
+                }
+                assert_eq!(
+                    reviewer.packet(&run).await.unwrap()["metadata"]["review"],
+                    metadata.get("review").cloned().unwrap_or(json!(null)),
+                    "nothing written onto {run}"
+                );
+            }
+        }
+
         #[tokio::test(flavor = "multi_thread")]
         async fn a_human_alone_releases_a_review_held_car_through_the_three_verbs() {
             const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
@@ -2869,6 +3615,12 @@ pub(crate) mod tests {
             )
             .await
             .expect("a human records a verdict on the run they opened");
+            let record = wire.packet(&run).await.expect("the run");
+            assert!(
+                record["metadata"]["review"]
+                    .get("member_verdicts")
+                    .is_none()
+            );
             // 3. `boss release feat/held --review <run>`
             crate::review_verdict::release(
                 &wire,
@@ -3152,6 +3904,130 @@ pub(crate) mod tests {
             assert!(!crate::train::parked_ready(&held), "still held: {held}");
         }
 
+        /// THE EARLIER EDITOR RECORDS THE VERDICT, THE LATEST DOES NOT
+        /// (backlog 72756166, decision 197882a9). Car 465dff41's shape,
+        /// measured 2026-12-09: signed by claude@ (`built_by`), its last
+        /// green a repair run of agent-claude-b. The claim door admitted
+        /// claude@ to its review and `boss review` then refused claude@ as
+        /// `built_by`. Now `boss review` and the release door read the
+        /// latest editor the claim door reads: claude@'s verdict records
+        /// and releases the car; agent-claude-b's is refused naming the
+        /// rule, at `boss review` and, merged by hand, at the release door.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_repaired_cars_earlier_editor_reviews_it_and_its_latest_editor_does_not() {
+            const REPAIR: &str = "4e9a1000-0000-4000-8000-000000000000";
+            const LATEST: &str = "agent-claude-b";
+            const ITS_REVIEW: &str = "4e9a2000-0000-4000-8000-000000000000";
+            let source = crate::review_verdict::ReviewSourceRepo::new();
+            let forge = |r: &str| source.forge(r);
+            let (base, jobs) = serve().await;
+            a_held_car_at_the_dock(&jobs, REPAIR, LOGIN, &source.head).await;
+            a_run_in_the_record(&jobs, REPAIR, LATEST).await;
+            a_run_in_the_record(&jobs, ITS_REVIEW, LATEST).await;
+            let agent = wire(base.clone());
+
+            let why = crate::review_verdict::record_in(
+                source.path(),
+                &agent,
+                "feat/held",
+                "release",
+                "",
+                Some(ITS_REVIEW),
+                forge,
+            )
+            .await
+            .expect_err("the latest editor's review is refused before it is recorded");
+            let why = format!("{why:#}");
+            for want in ["boss review: REFUSED", "197882a9", LATEST] {
+                assert!(why.contains(want), "{want} in {why}");
+            }
+            agent
+                .patch_job_metadata(
+                    ITS_REVIEW,
+                    json!({"review": {"car": CAR, "branch": "feat/held",
+                                      "reviewed_sha": source.head, "verdict": "release",
+                                      "findings": "", "at": "2026-12-09T20:00:00Z"}}),
+                )
+                .await
+                .expect("a hand-merged verdict");
+            let david = crate::steps::Wire::at(
+                base,
+                Some(crate::identity::Caller {
+                    id: HUMAN.into(),
+                    source: crate::identity::Source::Env,
+                }),
+            )
+            .unwrap();
+            let why = crate::review_verdict::release(
+                &david,
+                "feat/held",
+                ITS_REVIEW,
+                &crate::review_verdict::Releaser::default(),
+                forge,
+            )
+            .await
+            .expect_err("the release door refuses the latest editor's review");
+            assert!(format!("{why:#}").contains("197882a9"), "{why:#}");
+
+            // The earlier editor, claude@, reviews and releases it.
+            let run = a_run_filed_with(&agent, Some(json!({"agent": AGENT}))).await;
+            crate::review_verdict::record_in(
+                source.path(),
+                &agent,
+                "feat/held",
+                "release",
+                "",
+                Some(&run),
+                forge,
+            )
+            .await
+            .expect("an earlier editor records the verdict");
+            crate::review_verdict::release(
+                &david,
+                "feat/held",
+                &run,
+                &crate::review_verdict::Releaser::default(),
+                forge,
+            )
+            .await
+            .expect("an earlier editor's review releases the car");
+            let after = david.packet(CAR).await.expect("the car");
+            assert!(crate::train::parked_ready(&after), "unheld: {after}");
+        }
+
+        /// An agent-run standing in the record as `agent`'s, as a dispatch
+        /// or a repair leaves it.
+        async fn a_run_in_the_record(jobs: &InMemoryJobs, id: &str, agent: &str) {
+            let mut run = boss_core::job::Job::new(
+                "agent-run",
+                boss_core::job::Subject::new("custom", "bosspipeline"),
+                "a run",
+                HUMAN,
+                boss_core::job::Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 9).expect("a date"),
+            );
+            run.id = serde_json::from_value(json!(id)).expect("a run id");
+            run.status = boss_core::job::JobStatus::Open;
+            run.metadata = json!({"agent": agent});
+            let stamp = boss_core::publisher::EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::Automation("test".into()),
+            );
+            let _admitted = jobs
+                .create_job_with_steps_at(
+                    &run,
+                    &[],
+                    stamp.timestamp,
+                    &[stamp.event(
+                        boss_jobs::events::JOB_CREATED,
+                        serde_json::to_value(&run).expect("a run birth"),
+                    )],
+                    &[],
+                )
+                .await
+                .expect("the run stands in the record");
+        }
+
         const HUMAN: &str = "emp-david";
         const CAR: &str = "c0ffee00-0000-4000-8000-00000000ca25";
         /// `boss job file --kind agent-run`, as the wire's signer: the
@@ -3201,6 +4077,16 @@ pub(crate) mod tests {
             built_by: &str,
             head: &str,
         ) {
+            a_held_car_at_the_dock_with_answers(jobs, builder, built_by, head, None).await;
+        }
+
+        async fn a_held_car_at_the_dock_with_answers(
+            jobs: &InMemoryJobs,
+            builder: &str,
+            built_by: &str,
+            head: &str,
+            answers: Option<(&str, &str)>,
+        ) {
             let mut car = boss_core::job::Job::new(
                 "ship-a-change",
                 boss_core::job::Subject::new("custom", "bosspipeline"),
@@ -3213,6 +4099,10 @@ pub(crate) mod tests {
             car.status = boss_core::job::JobStatus::Open;
             car.metadata = json!({"branch": "feat/held", "agent_run": builder,
                                   boss_jobs::car::BUILT_BY: built_by});
+            if let Some((primary, additional)) = answers {
+                car.metadata[boss_jobs::car::BACKLOG_ITEM] = json!(primary);
+                car.metadata[boss_jobs::car::ALSO_ANSWERS] = json!([additional]);
+            }
             let step = |slug: &str, status: &str, md: serde_json::Value| {
                 serde_json::from_value::<boss_core::job::Step>(json!({
                     "id": uuid::Uuid::new_v4().to_string(), "job_id": CAR,

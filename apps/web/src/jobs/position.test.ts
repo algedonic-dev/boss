@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { groupByPosition, positionOf, standingAt, standingNote, standingOf } from './position';
 import type { Job } from './types';
 
-function job(id: string, priority: string, opened: string, steps: unknown[]): Job {
+function job(id: string, priority: unknown, opened: string, steps: unknown[]): Job {
   return { id, priority, opened_on: opened, steps } as unknown as Job;
 }
 
@@ -46,6 +46,30 @@ describe('groupByPosition', () => {
       'new-urgent',
       'old-standard',
       'new-standard',
+    ]);
+  });
+
+  // Backlog e7f584ab: this caller's fallback was named and never pinned.
+  // An unknown or missing priority sorts AS STANDARD here — level with
+  // standard, so age decides — and a number (design 67f17da0 D1, served
+  // by the next car) sorts by the number: High's 500 between them.
+  it('sorts an unknown priority as standard and a number by the number', () => {
+    const t = [{ status: 'ready', spec_slug: 't', title: 'T' }];
+    const grouped = groupByPosition([
+      job('new-standard', 'standard', '2026-08-08', t),
+      job('old-unknown', 'bogus', '2026-08-01', t),
+      job('older-scheduled', 'scheduled', '2026-07-01', t),
+      job('newest-high', 500, '2026-08-09', t),
+      job('newest-urgent', 'urgent', '2026-08-10', t),
+      job('missing', undefined, '2026-08-09', t),
+    ]);
+    expect(grouped.get('t')!.map((j) => j.id)).toEqual([
+      'newest-urgent',
+      'newest-high',
+      'old-unknown',
+      'new-standard',
+      'missing',
+      'older-scheduled',
     ]);
   });
 });

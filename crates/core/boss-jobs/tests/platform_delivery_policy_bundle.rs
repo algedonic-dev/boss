@@ -116,6 +116,26 @@ async fn every_bundled_policy_is_publishable_at_its_declared_version() {
     // (2026-11-24 00:43:58Z), so v15 is the next unoccupied version.
     // v16 (backlog 544984e5) declares the held-review bound: at ten cars
     // held for review, an owed review outranks urgent builds at dispatch.
+    // v17 (backlog 9dbac3e7) declares the gates' queue floor: three cars
+    // waiting for a bay, which the yard serves beside the line.
+    // v18 (backlog 6986138a) re-pins the Dockerfile guard for the
+    // trust-area list's rust-build-stage COPY and changes no column read
+    // here; live was v17 and versions/18 null when read
+    // (2026-12-04 16:53:27Z), so v18 is the next unoccupied version.
+    // v19 (backlog e5c3ed96) re-pins the same guard for the admission
+    // tag registry's four rust-build-stage COPYs and changes no column
+    // read here; live was v17 with v18 merged but unpublished, and
+    // versions/18 and versions/19 null when read (2026-12-04 20:24Z), so
+    // v19 is the next version no publish can already hold.
+    // v20 (backlog 9ca42fe5) re-pins it for the priority band registry's
+    // rust-build-stage COPY and changes no column read here; live was v19
+    // and versions/20 null when read (2026-12-05 18:02Z).
+    // v21 (item 0ce148fc) re-pins it for the check lane's two
+    // rust-build-stage COPYs and changes no column read here; live was
+    // v20 and versions/21 null when read (2026-12-11 19:14Z).
+    // v22 (backlog c8dd1293) re-pins it for the runtime stage's pinned
+    // age and backup recipient and changes no column read here; live was
+    // v21 and versions/22 null when read (2026-12-14 03:30Z).
     assert_eq!(
         (
             served.version,
@@ -123,9 +143,10 @@ async fn every_bundled_policy_is_publishable_at_its_declared_version() {
             served.consist_budget_secs,
             served.gate_queue_owner.as_str(),
             served.car_gate_age_bound_mins,
-            served.held_review_bound
+            served.held_review_bound,
+            served.gate_queue_floor
         ),
-        (16, 40, 120, "resident", 120, 10),
+        (22, 40, 120, "resident", 120, 10, 3),
         "the row the conductor reads is the row the bundle declares"
     );
 }

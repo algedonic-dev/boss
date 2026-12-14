@@ -98,7 +98,16 @@ async fn main() -> Result<()> {
     if report.externalisations_unverified > 0 {
         warn!(
             externalisations_unverified = report.externalisations_unverified,
-            "rebuilt jobs carry evidence externalisations that did not verify against the previous Job row; see the per-event warnings above"
+            "rebuilt jobs carry evidence externalisations that did not verify against the previous Job row or the file store; see the per-event warnings above"
+        );
+    }
+    // This binary is given no file store (backlog 065b9d3c): each
+    // externalisation's files are unread, and it says so rather than
+    // letting a right hash stand for a file nobody opened.
+    if report.externalisations_unread > 0 {
+        warn!(
+            externalisations_unread = report.externalisations_unread,
+            "rebuilt jobs carry evidence externalisations whose files this replay did not read; their artifacts are unknown, not verified"
         );
     }
     Ok(())

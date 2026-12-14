@@ -54,6 +54,8 @@ without that rule's fallback route for a failure that prints no RED line.
 """
 on_event = "jobs.job.closed"
 when = 'kind = "maintenance-machine-token-push" AND outcome = "failed"'
+version = 2
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 [[rule.do]]
 handler = "maintenance.chore.file_reds"
 args = { step = "\"run\"", design = "\"bdc60b65\"", area = "\"credentials\"" }

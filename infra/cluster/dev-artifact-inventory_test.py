@@ -446,7 +446,11 @@ class InventoryTests(unittest.TestCase):
         plant(self.scratch / "run-a/a.json", b"a" * 10, 9 * DAY)
         report = self.run_inventory(fake_proc(self.root, unreadable=[77]))
         self.assertEqual(report["liveness"]["unreadable_processes"], 1)
-        self.assertEqual(report["liveness"]["unreadable_sample"], [{"pid": 77, "comm": "stranger"}])
+        # The fixture's stranger has no status file, so no uid, and so it
+        # matches no declaration (design 45ba4201).
+        self.assertEqual(report["liveness"]["unreadable_sample"],
+                         [{"pid": 77, "comm": "stranger", "uid": None, "non_writer": None}])
+        self.assertEqual(report["liveness"]["undeclared_processes"], 1)
         self.assertEqual(report["uncertainty"]["liveness_unknown_files"], 1)
         self.assertEqual(report["candidates"], [])
 
@@ -752,6 +756,163 @@ class JoinTests(LifecycleCase):
         self.assertEqual(len(record.run_reads()), 2)
         reasons = sorted(u["join"]["reason"] for u in family(report, "evidence")["units"])
         self.assertEqual(reasons, ["candidate", "candidate", "owner-unread"])
+
+
+def stranger(proc, pid, comm, uid=None, exe=None):
+    """An unreadable process with a name and, when given, the uid its
+    status file states and the binary its exe link names: what a pod's
+    other containers show a reader that holds no capability (backlog
+    f715ff7d). Without `uid` there is no status file at all, so the uid
+    cannot be read."""
+    where = proc / str(pid)
+    where.mkdir(parents=True)
+    (where / "comm").write_text(comm + "\n")
+    if uid is not None:
+        (where / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    if exe is not None:
+        (where / "exe").symlink_to(exe)
+    (where / "fd").write_text("")  # a file where the directory should be: listing it is refused
+
+
+NON_WRITERS = """
+[[non_writer]]
+name = "pod-pause"
+uid = 65535
+comm = "pause"
+writes = []
+why = "fixture: the pod's pause holds the namespaces and writes nothing"
+
+[[non_writer]]
+name = "pg"
+uid = 999
+comm = "postgres"
+exe = "/usr/lib/postgresql/16/bin/postgres"
+writes = ["/pgdata", "/dev/shm"]
+why = "fixture: the database writes its own volume and shared memory, neither under the work mount"
+"""
+
+
+class NonWriterTests(LifecycleCase):
+    """Liveness reads AROUND a declared non-writer and never past one
+    (design 45ba4201, backlog f715ff7d). An unreadable process that the
+    policy declares, by uid and comm (and exe when readable), with
+    declared writes outside a family's root does not make that family's
+    files unknown; one that matches no row, or whose declared writes
+    reach the family, still does. The capability that would read past
+    the boundary (CAP_SYS_PTRACE) is refused by the design, so the
+    declaration is the only way around it, and it is evidence the report
+    names by pid and row."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy = inv.load_policy(write_policy(self.root, POLICY_V2 + NON_WRITERS))
+
+    def pass_with(self, *strangers, where="p-strangers"):
+        proc = self.root / where / "proc"
+        if all(pid != 1 for pid, *_ in strangers):
+            (proc / "1" / "fd").mkdir(parents=True)
+            (proc / "1" / "comm").write_text("init\n")
+        for pid, comm, uid, exe in strangers:
+            stranger(proc, pid, comm, uid, exe)
+        return self.run_pass(FakeRecord(runs={RUN: closed()}), act=False, proc=proc)
+
+    def reasons(self, report):
+        return self.unit(report, "evidence", f"window-1/run-{RUN}")["primary_reasons"]
+
+    def test_an_undeclared_unreadable_process_still_makes_every_file_unknown(self):
+        self.snapshot()
+        report = self.pass_with((77, "stranger", 1234, None))
+        self.assertEqual(self.reasons(report), {"liveness-unknown": 1})
+        self.assertEqual(report["candidates"], [])
+        self.assertEqual(report["uncertainty"]["liveness_unknown_files"], 1)
+        self.assertEqual(family(report, "evidence")["liveness"], "unknown")
+        self.assertEqual(report["liveness"]["relied_on_processes"], 0)
+
+    def test_a_declared_name_under_another_uid_or_an_unread_uid_is_no_declaration(self):
+        self.snapshot()
+        for uid in (0, None):
+            with self.subTest(uid=uid):
+                report = self.pass_with((77, "postgres", uid, None), where=f"p-uid-{uid}")
+                self.assertEqual(self.reasons(report), {"liveness-unknown": 1})
+                self.assertEqual(report["candidates"], [])
+
+    def test_a_readable_exe_that_differs_from_the_declared_one_is_no_declaration(self):
+        self.snapshot()
+        report = self.pass_with((77, "postgres", 999, "/usr/bin/python3"))
+        self.assertEqual(self.reasons(report), {"liveness-unknown": 1})
+
+    def test_a_declared_non_writer_whose_writes_reach_the_family_leaves_it_unknown(self):
+        self.policy = inv.load_policy(write_policy(self.root, POLICY_V2 + NON_WRITERS.replace(
+            '"/pgdata"', json.dumps(str(self.work / "home/agent/scratch/window-1")))))
+        self.snapshot()
+        plant(self.sessions / "window-1" / f"run-{RUN}" / "t.jsonl", b"t" * 10, 9 * DAY)
+        report = self.pass_with((77, "postgres", 999, None))
+        self.assertEqual(self.reasons(report), {"liveness-unknown": 1})
+        self.assertEqual(report["candidates"], [])
+        self.assertEqual(family(report, "evidence")["liveness"], "unknown")
+        # The other family's root is outside that write, so it is judged
+        # around the declaration (and retained for its own reason).
+        self.assertEqual(family(report, "transcripts")["liveness"], "read-around-declared-non-writers")
+        self.assertEqual(family(report, "transcripts")["by_primary_reason"]["reader-unqualified"]["files"], 1)
+        self.assertEqual(report["uncertainty"]["liveness_unknown_files"], 1)
+
+    def test_a_declared_non_writer_outside_the_family_leaves_the_rest_judged_and_is_named(self):
+        self.snapshot()
+        report = self.pass_with((1, "pause", 65535, None), (77, "postgres", 999, None))
+        self.assertEqual([c["unit"] for c in report["candidates"]], [f"window-1/run-{RUN}"])
+        self.assertEqual(report["uncertainty"]["liveness_unknown_files"], 0)
+        self.assertEqual(family(report, "evidence")["liveness"], "read-around-declared-non-writers")
+        live = report["liveness"]
+        self.assertEqual(live["unreadable_processes"], 2)
+        self.assertEqual(live["relied_on_processes"], 2)
+        self.assertEqual(live["relied_on_sample"],
+                         [{"pid": 1, "comm": "pause", "uid": 65535, "non_writer": "pod-pause"},
+                          {"pid": 77, "comm": "postgres", "uid": 999, "non_writer": "pg"}])
+        self.assertEqual(live["relied_on_by_row"], {"pod-pause": 1, "pg": 1})
+        self.assertEqual(live["undeclared_processes"], 0)
+
+    def test_the_act_pass_still_reads_no_further_than_a_whole_table(self):
+        # This car moves the DRY RUN's judgement only. The act pass and
+        # the release check re-read the table without the declarations,
+        # so an unreadable process of any kind still refuses an archive.
+        self.snapshot()
+        proc = self.root / "p-act" / "proc"
+        (proc / "1" / "fd").mkdir(parents=True)
+        (proc / "1" / "comm").write_text("init\n")
+        stranger(proc, 77, "postgres", 999)
+        before = tree_state(self.work)
+        report = self.run_pass(FakeRecord(runs={RUN: closed()}), proc=proc)
+        self.assertEqual(report["act"]["status"], "refused")
+        self.assertIn("could not be read whole", report["act"]["refusal"])
+        self.untouched(before)
+
+    def test_a_non_writer_row_is_validated_like_a_family(self):
+        def refused(text, needle):
+            with self.assertRaises(inv.PolicyError) as caught:
+                inv.load_policy(write_policy(self.root, POLICY_V2 + text))
+            self.assertIn(needle, str(caught.exception))
+        refused(NON_WRITERS.replace('writes = []\n', ''), "missing 'writes'")
+        refused(NON_WRITERS.replace('why = "fixture: the pod', 'why = " "\n#'), "'why' is blank")
+        refused(NON_WRITERS.replace('"/pgdata"', '"pgdata"'), "absolute")
+        refused(NON_WRITERS.replace('"/pgdata"', '"/pgdata/../work"'), "'..'")
+        refused(NON_WRITERS.replace('exe = "/usr', 'shell = "x"\nexe = "/usr'), "unknown key 'shell'")
+        refused(NON_WRITERS.replace('name = "pg"', 'name = "pod-pause"'), "twice")
+        refused(NON_WRITERS.replace('uid = 999', 'uid = -1'), "uid")
+        with self.assertRaises(inv.PolicyError) as caught:
+            inv.load_policy(write_policy(self.root, POLICY + NON_WRITERS))
+        self.assertIn("unknown key 'non_writer'", str(caught.exception))
+
+    def test_the_tree_policy_declares_pause_and_postgres_outside_the_work_mount(self):
+        policy = inv.load_policy(HERE / "artifact-lifecycle.toml")
+        rows = {row["name"]: row for row in policy["non_writers"]}
+        self.assertEqual({name: (row["uid"], row["comm"]) for name, row in rows.items()},
+                         {"pod-pause": (65535, "pause"), "dev-postgres": (999, "postgres")})
+        for row in rows.values():
+            self.assertTrue(row["why"].strip())
+            for write in row["writes"]:
+                self.assertFalse(write == "/work" or write.startswith("/work/") or write == "/", write)
+        # Declarations grant nothing: the policy still grants no action.
+        self.assertTrue(all(f.get("action") is None for f in policy["families"]))
 
 
 class ArchiveTests(LifecycleCase):
@@ -2108,6 +2269,121 @@ class MainTests(unittest.TestCase):
         self.assertIn("latest.json", said)
 
 
+HOUR = 3600
+
+
+def ring_sample(at, families, complete=True, policy="a" * 64):
+    """One ring line as ring_line writes it; complete=None is a line
+    written before the ring carried its accounting flag."""
+    line = {"observed_at": inv.iso(at), "policy_sha256": policy, "files": 1,
+            "allocated_bytes": sum(families.values()), "free_bytes": 1 << 30,
+            "liveness_unknown_files": 0, "candidate_bytes": 0, "archived_files": 0,
+            "saved_allocated_bytes": 0, "families": families}
+    if complete is not None:
+        line["accounting_complete"] = complete
+    return json.dumps(line, sort_keys=True)
+
+
+class GrowthTests(unittest.TestCase):
+    """The growth reading over the ring (backlog 25022367: "measure growth
+    over a defined window"; design 195276f0: "with censored/unknown
+    samples explicit"). Measured 2026-12-03 on the live ring: 720 samples
+    over 36.9 days, none carrying whether its accounting was complete
+    while the latest report said it was not, four policy shas, a 36.3 h
+    gap, and two families present in only 118 of the samples."""
+
+    def test_the_ring_line_records_whether_its_accounting_was_complete(self):
+        root = fixture_root()
+        work = root / "work"
+        plant(work / "home/agent/scratch/run-a/a.json", b"a" * 10, 9 * DAY)
+        report = inv.run_inventory(inv.load_policy(write_policy(root)), work, fake_proc(root), NOW, 0)
+        self.assertTrue(json.loads(inv.ring_line(report))["accounting_complete"])
+        report["accounting_complete"] = False
+        self.assertIs(json.loads(inv.ring_line(report))["accounting_complete"], False)
+
+    def test_each_family_grows_between_its_first_and_last_sample_inside_the_window(self):
+        lines = [ring_sample(NOW - 30 * HOUR, {"evidence": 1}),  # before the window
+                 ring_sample(NOW - 20 * HOUR, {"evidence": 1000}),
+                 ring_sample(NOW - 10 * HOUR, {"evidence": 4000}),
+                 ring_sample(NOW - 8 * HOUR, {"evidence": 6000}),
+                 ring_sample(NOW + HOUR, {"evidence": 9})]  # after the window's end
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["samples"], 3)
+        self.assertEqual(g["complete_samples"], 3)
+        self.assertEqual(g["censored"], {})
+        e = g["families"]["evidence"]
+        self.assertEqual((e["from_allocated_bytes"], e["to_allocated_bytes"]), (1000, 6000))
+        self.assertEqual(e["growth_allocated_bytes"], 5000)
+        self.assertEqual(e["per_day_allocated_bytes"], 10000)
+        self.assertEqual(e["basis"], "complete")
+        self.assertEqual(e["censored_by"], [])
+        self.assertEqual(g["largest_gap_hours"], 10.0)
+        self.assertEqual(g["window"], {"hours": 24, "from": inv.iso(NOW - 24 * HOUR), "to": inv.iso(NOW)})
+
+    def test_a_sample_whose_accounting_is_incomplete_or_unrecorded_censors_the_reading(self):
+        lines = [ring_sample(NOW - 5 * HOUR, {"evidence": 100}, complete=None),
+                 ring_sample(NOW - 3 * HOUR, {"evidence": 150}),
+                 ring_sample(NOW - HOUR, {"evidence": 200}, complete=False)]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["complete_samples"], 1)
+        self.assertEqual(g["censored"], {"accounting-unrecorded": 1, "accounting-incomplete": 1})
+        e = g["families"]["evidence"]
+        self.assertEqual(e["growth_allocated_bytes"], 100)
+        self.assertEqual(e["basis"], "censored")
+        self.assertEqual(e["censored_by"], ["from: accounting-unrecorded", "to: accounting-incomplete"])
+        self.assertIn("censored", g["says"])
+
+    def test_a_policy_change_and_a_family_absent_from_samples_are_named(self):
+        lines = [ring_sample(NOW - 6 * HOUR, {"evidence": 10}, policy="a" * 64),
+                 ring_sample(NOW - 4 * HOUR, {"evidence": 20, "receipts": 500}, policy="b" * 64),
+                 ring_sample(NOW - 2 * HOUR, {"evidence": 30, "receipts": 700}, policy="b" * 64)]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["policies"], [{"sha256": "a" * 64, "first_at": inv.iso(NOW - 6 * HOUR)},
+                                         {"sha256": "b" * 64, "first_at": inv.iso(NOW - 4 * HOUR)}])
+        self.assertEqual(g["families"]["evidence"]["censored_by"], ["policy-changed"])
+        self.assertEqual(g["families"]["evidence"]["basis"], "censored")
+        r = g["families"]["receipts"]
+        self.assertEqual((r["samples"], r["absent_from"], r["growth_allocated_bytes"]), (2, 1, 200))
+        self.assertEqual(r["basis"], "complete")
+
+    def test_fewer_than_two_samples_is_unknown_never_zero(self):
+        g = inv.growth([ring_sample(NOW - HOUR, {"evidence": 10})], 24, NOW)
+        e = g["families"]["evidence"]
+        self.assertIsNone(e["growth_allocated_bytes"])
+        self.assertIn("fewer than two samples", e["unknown"])
+        self.assertIsNone(g["largest_gap_hours"])
+        empty = inv.growth([], 24, NOW)
+        self.assertEqual((empty["samples"], empty["families"]), (0, {}))
+        self.assertIn("no samples", empty["says"])
+
+    def test_an_unreadable_line_is_counted_not_skipped(self):
+        lines = ["{not json", json.dumps({"observed_at": "yesterday"}), "[]",
+                 ring_sample(NOW - 2 * HOUR, {"evidence": 1}), ring_sample(NOW - HOUR, {"evidence": 3})]
+        g = inv.growth(lines, 24, NOW)
+        self.assertEqual(g["unreadable_lines"], 3)
+        self.assertEqual(g["families"]["evidence"]["growth_allocated_bytes"], 2)
+        self.assertIn("3 unreadable", g["says"])
+
+    def test_main_reads_the_ring_and_writes_nothing(self):
+        root = fixture_root()
+        ring = root / "growth.jsonl"
+        ring.write_text("\n".join([ring_sample(NOW - 2 * HOUR, {"evidence": 1}),
+                                   ring_sample(NOW - HOUR, {"evidence": 3})]) + "\n")
+        before = tree_state(root)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = inv.main(["--growth", "24", "--ring", str(ring), "--now", str(int(NOW))])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["families"]["evidence"]["growth_allocated_bytes"], 2)
+        self.assertEqual(before, tree_state(root))
+        for argv, want in ((["--growth", "24"], 64), (["--growth", "0", "--ring", str(ring)], 64),
+                           (["--growth", "24", "--ring", str(root / "absent.jsonl")], 66)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(inv.main(argv), want, buf.getvalue())
+        self.assertEqual(before, tree_state(root))
+
+
 class ControllerReceiptInventoryTests(unittest.TestCase):
     def setUp(self):
         self.root = fixture_root()
@@ -2375,6 +2651,43 @@ class ControllerReceiptInventoryTests(unittest.TestCase):
             report = self.execute()
         self.assertFalse(report["accounting_complete"])
         self.assertFalse(family(report, "controller-receipts")["scan_complete"])
+
+    def test_an_observation_in_its_sessions_shard_joins_exactly_like_a_flat_one(self):
+        # Backlog ca0349c1: the controller now writes each session's
+        # observation receipts under observations/<session>/ rather than into
+        # the flat store. The shard is taken from the WRITER's own helper, so
+        # the layout it writes and the layout this join reads cannot drift
+        # (CLAUDE.md 9a). Only an observation whose file names its shard's
+        # session is interpreted; anything else nested stays unknown.
+        spec = importlib.util.spec_from_file_location("dev_build", HERE.parent / "dev" / "dev-build.py")
+        dev = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dev)
+        binding = self.seed_run()
+        native = binding["native"]
+        payload = json.dumps({"kind": "Job", "metadata": {"name": native["job"], "uid": native["job_uid"]}})
+        body = {"completion": "observed", "exit": 0, "argv": ["get", "job", native["job"], "-o", "json"],
+                "stdout_base64": base64.b64encode(payload.encode()).decode(), "stderr_base64": ""}
+        name = binding["session"] + ".observation-" + "c" * 32 + ".json"
+        shard = dev.observation_shard(self.store, binding["session"])
+        self.assertEqual(shard.parent.parent, self.store)
+        self.put(str(shard.relative_to(self.store) / name), body)
+        before = tree_state(self.work)
+        report = self.execute(self.records(binding), act=True)
+        unit = self.joined(report, binding["run"])
+        self.assertEqual(unit["files"], 3, "binding, owner and the sharded observation join one run")
+        self.assertEqual(unit["record_kinds"].get("observation"), 1)
+        self.assertEqual(report["candidate_bytes"], 0)
+        self.assertFalse(report["mutated"])
+        self.assertEqual(before, tree_state(self.work))
+        other = dev.observation_shard(self.store, "dev-build-" + "f" * 16)
+        strays = [other / name, shard / (binding["session"] + ".exec-" + "b" * 32 + ".json")]
+        for stray in strays:
+            self.put(str(stray.relative_to(self.store)), body)
+        report = self.execute(self.records(binding))
+        self.assertEqual(self.joined(report, binding["run"])["files"], 3,
+                         "a file in another session's shard, or a non-observation in a shard, is not affiliated")
+        unknown = next(u for u in family(report, "controller-receipts")["units"] if u["unit"] == "unknown")
+        self.assertEqual(unknown["files"], len(strays))
 
     def test_observation_decode_is_strict_and_valid_native_identity_still_joins(self):
         binding = self.seed_run()

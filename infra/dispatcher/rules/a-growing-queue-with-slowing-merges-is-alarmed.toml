@@ -1,0 +1,17 @@
+[[rule]]
+name = "a-growing-queue-with-slowing-merges-is-alarmed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+why = """
+Flow watchdog invariant 4 (4338f39d). Review grew from 13 to 21 in the
+roughly nine-hour November 30 watch. Start with that growth bound and
+compare distinct cars merged in the same window with the preceding
+equal window. Review is the first enrollment, and the merge count
+comes from the trains, independent of when cars close after proof.
+Unread evidence cannot raise or clear the alarm. One quiet day clears
+the alarm if the station has not relapsed or a person taken its work.
+"""
+schedule = { cadence = "hourly", anchor_date = "2026-12-09" }
+[[rule.do]]
+handler = "jobs.station_queue_growth"
+args = { station = '"review"', window_hours = "9", min_queue_growth = "8", hold_days = "1" }

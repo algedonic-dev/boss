@@ -35,7 +35,8 @@ export type TrainBlock =
   | { readonly kind: 'deploy-blocked'; readonly reason: string; readonly since: string | null }
   | { readonly kind: 'ci-red'; readonly checks: string | null }
   | { readonly kind: 'converge-overdue' }
-  | { readonly kind: 'stalled'; readonly since: string };
+  | { readonly kind: 'stalled'; readonly since: string }
+  | { readonly kind: 'pre-pr-stalled'; readonly since: string };
 
 /** When a train in flight is expected to arrive — or why that cannot
  *  be said. A discriminated union on `kind`, mirroring the Rust
@@ -141,7 +142,115 @@ export type HeldCar = Readonly<{
    *  must not look like one nobody tried. `null` when the rule never
    *  refused it, or on an older server. */
   auto_release?: AutoRelease | null;
+  /** The carrier car this car is FOLDED into (`boss_jobs::yard::
+   *  car_folded_into`, design 2f75d67d Q1): it lands when that car lands
+   *  and no Release lifts it. Absent for every other car and on an older
+   *  server. */
+  folded_into?: string | null;
+  /** How that carrier was SPENT without landing ('closed, outcome
+   *  'abandoned''; `boss_jobs::car_fold::carrier_spent`, design 2f75d67d
+   *  D2): the car will not land with it. Absent for a carrier in flight
+   *  or landed, one this viewer cannot read, and on an older server. */
+  carrier_spent?: string | null;
 }>;
+
+/** The sentence a folded held car's row says (design 2f75d67d Q1,
+ *  backlog 6e6ab9ac), or null for a car that is not folded. The review
+ *  cell already prints the release door's fold refusal, but the server
+ *  computes that decision only for an operator-held car the viewer can
+ *  read; this line rides the row's own `folded_into` field and so does
+ *  not depend on that per-car read. A car held
+ *  before it was folded keeps its own reason ('waiting on a node'), so the
+ *  line names the carrier; a car the fold found unheld already carries the
+ *  fold's own reason ('folded into car X (branch) — it lands when that car
+ *  lands', car_fold.rs), so the line adds only what that reason does not
+ *  say (review b639b5cf F2). The road back is the fold door's undo.
+ *
+ *  The structured `folded_into` is the truth, never the prose: the fold
+ *  door KEEPS a hold reason that was already there, so a preserved note
+ *  can begin 'folded into ' and name no car, or name an earlier carrier.
+ *  Only the fold door's own sentence for THIS carrier lets the line skip
+ *  the carrier (review 1fd1b257 F1) — the WHOLE sentence, not its
+ *  opening: a preserved note may open 'folded into car <this carrier>'
+ *  and go on to deny the fold, and the row must still state the landing
+ *  dependency from the structured field (review e1460c8d F1). */
+export function heldCarFold(car: HeldCar): string | null {
+  const into = car.folded_into?.trim();
+  if (!into) return null;
+  const carrier = into.slice(0, 8);
+  // The undo names the folded packet's UUID, never its branch: a legal
+  // Git branch such as feat/example(v2) is not a bare shell word, so the
+  // copied line broke the shell before the door could read it, while the
+  // door resolves a UUID just the same (rerail::select_car; review
+  // e0b47ac9 F1).
+  const rest = `no Release lifts it; the road back is \`boss car fold ${car.id} --undo --why <reason>\``;
+  // A SPENT carrier (design 2f75d67d D2): the fold door's own reason still
+  // says 'it lands when that car lands', which is now false, so this line
+  // names the carrier and contradicts it whatever the reason says.
+  const spent = car.carrier_spent?.trim();
+  if (spent) {
+    return `folded into car ${carrier}, which was spent without landing (${spent}) — this car will not land with it; ${rest}`;
+  }
+  return isFoldReasonFor(car.reason, carrier)
+    ? rest
+    : `folded into car ${carrier} — it lands when that car lands, and ${rest}`;
+}
+
+/** What a held car's REASON cell says: the stored hold reason, then the
+ *  fold line (null for a car that is not folded). Review 0ff9804f F1: a
+ *  car the fold door found unheld carries the door's own reason, 'it
+ *  lands when that car lands', and the panel printed it above the fold
+ *  line, so a SPENT carrier drew that promise beside 'this car will not
+ *  land with it'. When the carrier is spent and the reason is exactly the
+ *  fold door's sentence for it (isFoldReasonFor, never a looser match),
+ *  the cell drops that sentence and the orphaned-carrier line stands in
+ *  its place. An operator's own reason stays, and the row's stored
+ *  reason is not touched: this is a view of the record, never a write. */
+export function heldCarReasonCell(car: HeldCar): Readonly<{ reason: string | null; fold: string | null }> {
+  const fold = heldCarFold(car);
+  const into = car.folded_into?.trim();
+  const spent = car.carrier_spent?.trim();
+  const superseded = !!into && !!spent && isFoldReasonFor(car.reason, into.slice(0, 8));
+  return { reason: superseded ? null : car.reason, fold };
+}
+
+/** Is the hold reason exactly the one the fold door writes for this
+ *  carrier: 'folded into car <short id> (<branch or id>) — it lands when
+ *  that car lands' (car_fold.rs, fold_writes)? Nothing may precede,
+ *  follow or interrupt it, so a note that only borrows its opening, or
+ *  names a car whose id merely begins with the same characters, is not
+ *  read as stating the dependency. `shortId` is the carrier's FIRST EIGHT
+ *  characters and nothing else: the door writes only short(carrier), so a
+ *  note spelling the full UUID was never the door's, and accepting it hid
+ *  a person's note kept beside a spent carrier (review 0c449202 F1).
+ *
+ *  The target is the carrier's branch printed VERBATIM, and the row
+ *  carries no structured record of which door wrote the hold or of the
+ *  carrier's branch, so the target is judged by the rule Git itself
+ *  applies to it: any name `git check-ref-format` accepts is the door's
+ *  sentence. Refusing parentheses kept the door's promise in the cell for
+ *  a spent carrier on feat/carrier(v2), a legal branch (review 6537c8a9
+ *  F1). A target no branch can be — whitespace, `..` — is a person's. */
+function isFoldReasonFor(reason: string, shortId: string): boolean {
+  const head = `folded into car ${shortId} (`;
+  const tail = ') — it lands when that car lands';
+  if (!reason.startsWith(head) || !reason.endsWith(tail)) return false;
+  return isGitBranchName(reason.slice(head.length, reason.length - tail.length));
+}
+
+/** Git's own rules for a branch name, as `git check-ref-format --branch`
+ *  applies them (git-check-ref-format(1)): no control character, space or
+ *  any of ~ ^ : ? * [ \, no `..`, no `@{`, no empty component or one
+ *  beginning with `.` or ending in `.lock`, no trailing `.`, and --branch
+ *  also refuses `HEAD` and a leading `-`. Parentheses are legal, and so is
+ *  `@` alone: the rule against a bare `@` is about the whole ref, and
+ *  refs/heads/@ is not one (review c75b2bff F1; every verdict in the test
+ *  measured with git 2.39.5). */
+function isGitBranchName(name: string): boolean {
+  if (name === '' || name === 'HEAD' || name.startsWith('-') || name.endsWith('.')) return false;
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name) || name.includes('..') || name.includes('@{')) return false;
+  return name.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
+}
 
 type HeldCarOwed = 'repair' | 're-review';
 
@@ -252,6 +361,13 @@ export type BoardingPredicate = Readonly<{
    *  trains, the dock). Null on an older server, with `next_board` null
    *  beside it; the page then states the rule and never a hold. */
   held_because: string | null;
+  /** A board is running now: its firing has no outcome yet and its train
+   *  is not on the track (backlog 5b392fd4). `held_because` then reads
+   *  "boarding in progress since HH:MMZ (…)" — a board at work, not a
+   *  hold, so it is drawn without the `held:` word. The server omits the
+   *  key when false, and an older server never sends it: both are false,
+   *  because nothing here says a board is running. */
+  board_in_progress: boolean;
   /** Minutes left of the DEPTH rule's cooldown — measured on that rule's
    *  own last firing, never on `last_board_at`. The server names the
    *  rule beside it (`cooldown_rule`, not parsed here: nothing renders
@@ -544,7 +660,8 @@ function parseBlock(raw: unknown): TrainBlock | null {
     case 'converge-overdue':
       return { kind: 'converge-overdue' };
     case 'stalled':
-      return { kind: 'stalled', since: String(o.since ?? '') };
+    case 'pre-pr-stalled':
+      return { kind: o.kind, since: String(o.since ?? '') };
     default:
       // An unknown block kind is not a reason to fail the whole page —
       // a newer conductor may write one this build doesn't model — so it
@@ -640,6 +757,11 @@ function parseHeldCar(raw: unknown): HeldCar {
     ...(o.owed === 'repair' || o.owed === 're-review' ? { owed: o.owed } : {}),
     release: parseReleaseDecision(o.release),
     auto_release: parseAutoRelease(o.auto_release),
+    // Every field the panel draws is copied here by name: a key this
+    // literal leaves out never reaches the row (review b639b5cf F1).
+    folded_into: typeof o.folded_into === 'string' && o.folded_into.trim() !== '' ? o.folded_into.trim() : null,
+    carrier_spent:
+      typeof o.carrier_spent === 'string' && o.carrier_spent.trim() !== '' ? o.carrier_spent.trim() : null,
   };
 }
 
@@ -712,6 +834,51 @@ export function releaseBody(h: HeldCar): ReleaseBody | null {
   return { review: d.review, hold: { reason: h.reason, sha: d.head } };
 }
 
+/** What the yard's Undo control posts to `POST /api/jobs/{car}/unfold`
+ *  (design 2f75d67d Q1, backlog 6e6ab9ac): the reason, and the full id of
+ *  the carrier the row SHOWED, so a car folded elsewhere since keeps that
+ *  newer fold. Null for a blank reason, which the door refuses. */
+export type UnfoldAsk = Readonly<{ why: string; folded_into: string }>;
+
+export function unfoldAsk(into: string, why: string): UnfoldAsk | null {
+  return why.trim() === '' ? null : { why: why.trim(), folded_into: into };
+}
+
+/** The unfold door's answer as the row prints it. A refusal and a
+ *  part-way stop are the door's own words, whole. An OK says what became
+ *  of the claim on the carrier, which can be left standing; an OK that is
+ *  not the door's record is shown as it came and claims no undo. */
+export function unfoldSaid(ok: boolean, status: number, body: string): string {
+  if (ok) {
+    try {
+      const o = asObjectOrEmpty(JSON.parse(body));
+      if (typeof o.carrier === 'string' && typeof o.claim === 'string') {
+        return `fold into car ${o.carrier.slice(0, 8)} undone; its claim on that car: ${o.claim}`;
+      }
+    } catch {
+      // Not JSON: shown as it came, below.
+    }
+  }
+  const text = body.trim();
+  return `HTTP ${status}${text ? ` — ${text}` : ''}`;
+}
+
+/** What the car reads as NOW, off the yard's own read and never off the
+ *  door's answer: the door can answer 409 'Nothing was written' after it
+ *  cleared the mark (backlog d2940c88). A read that failed, or one that
+ *  does not list the car, says so; neither is a fold that is gone. */
+export function foldNow(status: Remote<YardStatus>, id: string): string {
+  if (status.kind === 'loading') return 'reading the car again…';
+  if (status.kind === 'failed') {
+    return `the yard could not be read again (${status.error}), so whether the fold still stands is not known here`;
+  }
+  const car = status.data.held_cars.find(h => h.id === id);
+  if (car === undefined) return 'the car is not among the held cars this read lists; open its packet to see why';
+  return car.folded_into
+    ? `the car now reads: folded into car ${car.folded_into.slice(0, 8)}`
+    : `the car now reads: not folded, and held (${car.reason})`;
+}
+
 /** Did the reviewer answer "no" on its SAFE TO RELEASE WITHOUT DAVID
  *  line? The Release-all confirmation marks such a car (review 4822764d
  *  N1). Only the answer after the colon is read, and only a leading
@@ -754,6 +921,7 @@ function parseBoarding(raw: unknown): BoardingPredicate {
     // is not there, and never a "boards on the next tick" the server did
     // not say.
     held_because: typeof o.held_because === 'string' ? o.held_because : null,
+    board_in_progress: o.board_in_progress === true,
     cooldown_remaining_minutes:
       typeof o.cooldown_remaining_minutes === 'number' ? o.cooldown_remaining_minutes : null,
     last_board_at: typeof o.last_board_at === 'string' ? o.last_board_at : null,
@@ -1014,6 +1182,8 @@ export function blockLabel(block: TrainBlock | null): string | null {
       return 'CONVERGE OVERDUE — the cluster has not converged past threshold';
     case 'stalled':
       return 'STALLED — no step completed inside the policy window';
+    case 'pre-pr-stalled':
+      return 'STALLED BEFORE PR — the train passed the boarding time limit';
   }
 }
 
@@ -1225,8 +1395,13 @@ export function boardHold(b: BoardingPredicate): BoardHoldView | null {
         ? NOT_IN_SCOPE
         : clockText(b.last_board_at);
   if (b.held_because !== null) {
+    // A board in progress is the dock working, not held: the server's
+    // sentence stands alone (5b392fd4).
     return {
-      primary: { tone: unread ? 'muted' : null, text: `held: ${b.held_because}` },
+      primary: {
+        tone: unread ? 'muted' : null,
+        text: b.board_in_progress ? b.held_because : `held: ${b.held_because}`,
+      },
       next: b.next_board,
       lastBoard,
     };

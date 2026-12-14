@@ -16,6 +16,15 @@
 //! standing station carries is refused, naming the owner; a door with
 //! no station registry refuses a spec that names a station (503) rather
 //! than pass it, and still judges a spec that names none.
+//!
+//! And WHERE A STEP STANDS (T6 of the station tree, backlog baac0b65;
+//! docs/design/station-tree.md §8 rule 3): the same doors refuse a step
+//! whose `at` names no active station or one outside its protocol's
+//! owner's subtree. Until 2026-12-13 only a test over the platform
+//! bundle asked that, so a row edited and published live could carry a
+//! placement the claim door then resolves to no station
+//! (`station_tree::resolve_claim_station`): the claim of a step that
+//! bills a pool is refused, and any other claim records no station.
 
 use std::sync::Arc;
 
@@ -85,6 +94,29 @@ fn station(name: &str) -> Option<Audience> {
     Some(Audience::Station(name.into()))
 }
 
+/// The tree id the platform bundle gives the station `name`.
+fn station_id(name: &str) -> String {
+    platform_stations()
+        .into_iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.id)
+        .unwrap_or_else(|| panic!("the bundle declares `{name}` with an id"))
+}
+
+/// [`spec_for`] with its work step standing at station `at`, under the
+/// protocol owner `owner` when one is named.
+fn placed_at(at: &str, owner: Option<&str>) -> WorkflowSpec {
+    let mut spec = spec_for(None);
+    spec.steps[0].metadata_defaults = serde_json::json!({ "at": at });
+    if let Some(owner) = owner {
+        spec.metadata = serde_json::json!({ "owner": owner });
+    }
+    spec
+}
+
+/// An id no station row carries.
+const GHOST: &str = "00000000-0000-4000-8000-000000000000";
+
 /// The tree's own rows pass the door they will be published through: every
 /// platform protocol, judged against the platform's stations, so the new
 /// refusal refuses nothing the deployment already runs.
@@ -141,7 +173,9 @@ fn app(stations: Option<Arc<dyn StationRegistry>>) -> Router {
 }
 
 async fn validate(app: Router, spec: &WorkflowSpec) -> (StatusCode, serde_json::Value) {
-    let body = serde_json::json!({ "kind": spec.kind, "steps": spec.steps });
+    let body = serde_json::json!({
+        "kind": spec.kind, "steps": spec.steps, "metadata": spec.metadata,
+    });
     let resp = app
         .oneshot(
             Request::builder()
@@ -202,6 +236,35 @@ async fn the_dry_run_with_no_station_registry_refuses_a_station_audience_rather_
     let (status, body) = validate(
         app(None),
         &spec_for(Some(Audience::Role("platform-admin".into()))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"].as_bool(), Some(true), "{body}");
+}
+
+#[tokio::test]
+async fn the_dry_run_names_the_step_placed_outside_its_owners_subtree() {
+    let engineering = station_id("engineering");
+    let (status, body) = validate(
+        app(Some(station_registry())),
+        &placed_at(&station_id("estate"), Some(&engineering)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"].as_bool(), Some(false), "{body}");
+    let problems = body["problems"].as_array().expect("problems array");
+    assert!(
+        problems.iter().any(|p| p["step"] == "draft-brief"
+            && p["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("(estate)") && m.contains("outside"))),
+        "the refusal names the step and the station: {body}"
+    );
+
+    // The control: a station inside the owner's subtree passes.
+    let (status, body) = validate(
+        app(Some(station_registry())),
+        &placed_at(&station_id("build"), Some(&engineering)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -317,6 +380,61 @@ async fn every_publish_door_refuses_an_owner_that_is_no_standing_station() {
     }
 }
 
+/// Where a step stands is judged at every door that can set a row
+/// ACTIVE, not only over the bundle. A row naming no owner is judged
+/// too: its `at` still has to be a station.
+#[tokio::test]
+async fn every_publish_door_refuses_a_step_standing_where_its_owner_holds_no_station() {
+    let engineering = station_id("engineering");
+    let estate = station_id("estate");
+    let build = station_id("build");
+    let both = {
+        let mut spec = placed_at(&build, Some(&engineering));
+        spec.steps[0].metadata_defaults["fulfilled_by"] = serde_json::json!("gate-run");
+        spec
+    };
+    let blank = placed_at("  ", Some(&engineering));
+    for door in 0..3 {
+        for (spec, says) in [
+            (placed_at(&estate, Some(&engineering)), "outside"),
+            (placed_at(GHOST, Some(&engineering)), GHOST),
+            (placed_at(GHOST, None), GHOST),
+            (both.clone(), "names both"),
+            (blank.clone(), "at must name a station id"),
+        ] {
+            let registry = InMemoryWorkflows::guarded(holders()).with_stations(station_registry());
+            let err = publish_through(door, &registry, spec)
+                .await
+                .expect_err("a step placed at no station of its owner's must not go active");
+            assert!(
+                matches!(&err, WorkflowError::Unviable(p)
+                    if p.iter().any(|p| p.step == "draft-brief" && p.reason.contains(says))),
+                "door {door}: the refusal names the step and says `{says}`: {err:?}"
+            );
+            assert!(registry.get_active("plan-a-campaign").await.is_err());
+        }
+        for spec in [
+            placed_at(&build, Some(&engineering)),
+            placed_at(&build, None),
+        ] {
+            let registry = InMemoryWorkflows::guarded(holders()).with_stations(station_registry());
+            publish_through(door, &registry, spec)
+                .await
+                .unwrap_or_else(|e| panic!("door {door}: a placed step publishes: {e}"));
+        }
+        // A placement names a station, so a door that could not read the
+        // roster refuses it, as it refuses an audience or an owner.
+        let registry = InMemoryWorkflows::guarded(holders());
+        let err = publish_through(door, &registry, placed_at(&build, None))
+            .await
+            .expect_err("no roster is no evidence");
+        assert!(
+            matches!(err, WorkflowError::StationsUnavailable(_)),
+            "door {door}: {err:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_runtime_door_with_no_station_registry_refuses_a_station_rather_than_pass_it() {
     for door in 0..3 {
@@ -349,19 +467,45 @@ async fn postgres_judges_a_station_audience_against_the_stations_table() {
     let db = boss_testing::TestDb::new().await;
     let actor = ActorId::Automation("station-audience-test".into());
     let now = chrono::Utc::now();
-    let design_review: Vec<StationSpec> = platform_stations()
-        .into_iter()
+    let stations = boss_jobs::PgStations::new(db.pool.clone());
+    let bundle = platform_stations();
+    // The row alone is an orphan: its parent is no active row, so a
+    // claim at it would read line-unreadable, and the seed refuses it
+    // before it writes (backlog 713cf842, review 315c3aba B1). This test
+    // seeded it alone until then; gate e12964bb went red on it.
+    let lone: Vec<StationSpec> = bundle
+        .iter()
         .filter(|s| s.name == "design-review")
+        .cloned()
         .collect();
-    boss_jobs::station_seed::seed_stations(
-        &boss_jobs::PgStations::new(db.pool.clone()),
-        &design_review,
-        &actor,
-        now,
-        false,
-    )
-    .await
-    .expect("the design-review row seeds");
+    let refused =
+        boss_jobs::station_seed::seed_stations(&stations, &lone, &actor, now, false).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(boss_jobs::station_seed::StationSeedError::Unordered { why, .. })
+                if why.contains("design-review")
+        ),
+        "a lone row with no line to the root is refused: {refused:?}"
+    );
+    // So it seeds with the line it stands in: itself and every parent
+    // up to the root, read off the bundle rather than named here.
+    let line: Vec<StationSpec> =
+        std::iter::successors(bundle.iter().find(|s| s.name == "design-review"), |s| {
+            s.parent
+                .as_deref()
+                .and_then(|p| bundle.iter().find(|r| r.id.as_deref() == Some(p)))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        line.last().is_some_and(|root| root.parent.is_none()),
+        "design-review's line reaches the root: {:?}",
+        line.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    boss_jobs::station_seed::seed_stations(&stations, &line, &actor, now, false)
+        .await
+        .expect("the design-review row seeds with its line");
     for door in 0..3 {
         let registry = boss_jobs::registry::PgWorkflows::guarded(db.pool.clone(), holders());
         let mut spec = spec_for(station("marketing"));
@@ -415,4 +559,49 @@ async fn postgres_judges_a_station_audience_against_the_stations_table() {
         };
         result.unwrap_or_else(|e| panic!("door {door}: a seeded station publishes: {e}"));
     }
+}
+
+/// The Postgres adapter reads its `stations` table for a row whose only
+/// station is a step's `at`: with no owner and no station audience, such
+/// a row named nothing the door looked for and was published unjudged.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_judges_where_a_step_stands_against_the_stations_table() {
+    let db = boss_testing::TestDb::new().await;
+    let actor = ActorId::Automation("station-audience-test".into());
+    let now = chrono::Utc::now();
+    let stations = boss_jobs::PgStations::new(db.pool.clone());
+    let root: Vec<StationSpec> = platform_stations()
+        .into_iter()
+        .filter(|s| s.id.is_some() && s.parent.is_none())
+        .collect();
+    let [only] = root.as_slice() else {
+        panic!("the bundle has one root: {root:?}");
+    };
+    let root_id = only.id.clone().expect("the root has an id");
+    boss_jobs::station_seed::seed_stations(&stations, &root, &actor, now, false)
+        .await
+        .expect("the root seeds alone");
+    let registry = boss_jobs::registry::PgWorkflows::guarded(db.pool.clone(), holders());
+    let mut astray = placed_at(GHOST, None);
+    astray.kind = "stands-nowhere".into();
+    registry.create_draft(astray, &actor, now).await.unwrap();
+    let err = registry
+        .publish("stands-nowhere", &actor, now)
+        .await
+        .expect_err("a step at no station must not go active");
+    assert!(
+        matches!(&err, WorkflowError::Unviable(p)
+            if p.iter().any(|p| p.step == "draft-brief" && p.reason.contains(GHOST))),
+        "{err:?}"
+    );
+    assert!(registry.get_active("stands-nowhere").await.is_err());
+
+    let mut placed = placed_at(&root_id, None);
+    placed.kind = "stands-at-the-root".into();
+    registry.create_draft(placed, &actor, now).await.unwrap();
+    registry
+        .publish("stands-at-the-root", &actor, now)
+        .await
+        .unwrap_or_else(|e| panic!("a step at a seeded station publishes: {e}"));
 }

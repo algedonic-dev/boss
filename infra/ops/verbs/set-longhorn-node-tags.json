@@ -1,0 +1,33 @@
+{
+  "about": "MUTATING — set the tags of ONE Longhorn node (infra/forge/tag-longhorn-node.sh <node> <tags> <plan_sha256>) through the forge's ops_kubectl door (the admin kubeconfig David placed, infra/estate/ops-credentials.sh). Filed as backlog e4fdfd80 (slice 1) on 2026-12-07: plan A step 4 (a4f981e4, decision_20261207T1450Z_david_plan_a_go) pins pgdata to w-3 with a nodeSelector, and on origin/main 3b3c7e09a1 no door wrote a Longhorn node's spec.tags (the Talos annotation node.longhorn.io/default-node-tags was their only source; read-longhorn-node-tags reads, set-longhorn-disk-tags writes disk tags). Authorised per run by David's passkey in design 17835005's shape, as set-longhorn-disk-tags is: it declares requires_approval with the read-only plan-a-longhorn-node-tags (this script's --plan) as its plan_verb, so the runner renders the plan onto the request's approve step, runs this only after a passkey on the approvers list signs those bytes, and hands the script sha256 of the SIGNED plan; the script re-renders and patches nothing unless today's plan hashes to it. The node's spec before is in the bytes, and a node that already carries the tags is refused, so a second run of an applied plan is refused: at most once. THE BOUND IS THE SCRIPT'S, NEVER A PARAM: a registry node whose role is talos-worker, the cluster agreeing on its address and carrying no control-plane label (refused before any door opens); tags spelled exactly as one of the script's ADMITTED_TAGS — durable, dev-build, dev-build,durable, or none; Longhorn reading the node Ready=True and Schedulable=True; tags that differ from the node's now; no tag the node's Talos annotation declares dropped; and no replica on the node whose volume's nodeSelector the new tags would no longer hold (a volume with none judged by allow-empty-node-selector-volume, read and carried in the signed bytes, unreadable is CANNOT ANSWER) — or nothing is done (exit 78). THE WRITE is one kubectl patch --type=json that TESTS spec is still exactly the spec the plan read and REPLACES spec.tags (ADDS it when the record has no tags key) — a compare-and-set; nothing is moved or deleted, no other field is written. THE EFFECT IS READ BACK: every 10 s for up to 300 s, the Longhorn node; only when spec.tags reads the planned tags, every other field of the spec reads as the plan did, and Longhorn reads the node Ready=True and Schedulable=True is the effect line printed, and otherwise the run exits 1 saying the tags are NOT proven with what was read (the inverse is this verb again with the tags before). Timeout 720: the plan's reads again (up to ~300 s with a first image pull), the patch (20 s), and the script's own 300 s read-back, which gives its verdict before the runner's kill.",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-longhorn-node-tags",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/forge/tag-longhorn-node.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "tags",
+      "pattern": "^[a-z][a-z-]*(,[a-z][a-z-]*)?$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 720,
+  "effect": "^set-longhorn-node-tags: Longhorn node [a-z0-9-]+ is tagged [a-z,-]+ — read back: Ready=True, Schedulable=True, and its disks and every other field of its spec unchanged \\(after [0-9]+s\\)$"
+}

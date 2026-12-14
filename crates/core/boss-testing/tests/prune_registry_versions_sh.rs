@@ -385,6 +385,9 @@ emit() { # <code> <body-file>
         tot=$(cat "$STUB_DIR/total")
         if [ -f "$STUB_DIR/total-text" ]; then tot=$(cat "$STUB_DIR/total-text")
         else rmn=$(grep -c . "$STUB_DIR/removed" 2>/dev/null || true); tot=$((tot - ${rmn:-0})); fi
+        # `total-page-<n>`: the registry moved under the walk, so listing
+        # page n carries this count instead (backlog 8a0e533d).
+        if [ -n "${page:-}" ] && [ -f "$STUB_DIR/total-page-$page" ]; then tot=$(cat "$STUB_DIR/total-page-$page"); fi
         printf 'HTTP/1.1 %s\r\nX-Total-Count: %s\r\n\r\n' "$code" "$tot" > "$hdr"
     fi
     if [ -n "$out" ]; then cat "$body" > "$out"; else cat "$body"; fi
@@ -2979,4 +2982,125 @@ fn the_registry_and_the_stamp_are_the_ones_the_converge_declares() {
             .any(|l| !l.trim_start().starts_with('#') && l.contains("$HOME")),
         "the script reads $HOME (the ops runner has none)"
     );
+}
+
+/// Backlog 8a0e533d (1), from the third review of 1bef55a6: Forgejo
+/// pages newest-first by offset, so a push during the walk repeats a
+/// row on the next page and a concurrent delete in the part already
+/// read skips one. The two cancel in a ROW count — 25 rows against an
+/// X-Total-Count of 25 — while one version was never read. Planted: page
+/// 2 opens with a repeat of page 1's last row and has lost the landed
+/// train 1111111's boss-ci tag, which keeps its children. Distinct
+/// versions must EQUAL the count, so this judges nothing.
+#[test]
+fn a_repeated_row_cannot_stand_in_for_a_version_never_read() {
+    if !has("jq") {
+        return;
+    }
+    let c = Case::new("repeat-and-skip");
+    let p1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(c.stub.join("page-1.json")).unwrap())
+            .unwrap();
+    let last = p1.as_array().unwrap().last().unwrap().clone();
+    let p2_path = c.stub.join("page-2.json");
+    let mut p2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p2_path).unwrap()).unwrap();
+    let rows = p2.as_array_mut().unwrap();
+    let skipped = forty("1111111");
+    rows.retain(|e| e["version"] != skipped.as_str());
+    rows.insert(0, last);
+    write_file(&p2_path, &p2.to_string());
+    let (rc, out) = c.run(&["--for-real"]);
+    assert_eq!(
+        rc, 2,
+        "a listing with a repeat and a skip was judged:\n{out}"
+    );
+    assert!(c.deleted().is_empty(), "{:?}", c.deleted());
+    contains_all(
+        &out,
+        &[
+            "REFUSED",
+            "the listing read 24 version(s) of the 25",
+            "1 of them a repeat",
+            "Nothing was deleted",
+        ],
+        "a repeat standing in for a skipped version",
+    );
+}
+
+/// The other half of 8a0e533d (1): the forge's count is read on the
+/// walk's LAST page too, and a registry that moved between the first and
+/// the last is not one listing.
+#[test]
+fn a_count_that_moved_under_the_walk_is_refused() {
+    if !has("jq") {
+        return;
+    }
+    let c = Case::new("count-moved");
+    // Page 3 is the empty page that ends the walk.
+    write_file(&c.stub.join("total-page-3"), "26");
+    let (rc, out) = c.run(&["--for-real"]);
+    assert_eq!(rc, 2, "{out}");
+    assert!(c.deleted().is_empty(), "{:?}", c.deleted());
+    contains_all(
+        &out,
+        &[
+            "REFUSED",
+            "25 version(s) on the listing's first page and 26 on its last",
+        ],
+        "a moved count",
+    );
+}
+
+/// Backlog f280dd01 item 4: `awk … | grep -c . || true` read an awk that
+/// failed as a count of 0. Planted with an `awk` that fails only the
+/// count it is aimed at and runs the real awk for the rest. Before the
+/// deletes a failed count refuses; after them it fails, saying the
+/// deletes were sent — never a record carrying 0.
+#[test]
+fn a_count_whose_awk_fails_refuses_or_fails_never_reads_zero() {
+    if !has("jq") {
+        return;
+    }
+    // The stub fails the one count it is aimed at (the program text
+    // as it stands before AND after the fix, so the plant holds on both
+    // trees), and runs the real awk for every other program.
+    let aimed = |c: &Case, arm: &str| {
+        write_exec(
+            &c.bin.join("awk"),
+            &format!(
+                "#!/usr/bin/env bash\ncase \"$*\" in {arm}) echo 'awk: planted failure' >&2; exit 2 ;; esac\nPATH=\"${{PATH#*:}}\" exec awk \"$@\"\n"
+            ),
+        );
+    };
+
+    let c = Case::new("tags-count-fails");
+    aimed(&c, r#"*'$3 =='*) ;; *'$2 !~ /^sha256:/'*"#);
+    let (rc, out) = c.run(&["--for-real"]);
+    assert_eq!(rc, 2, "{out}");
+    assert!(c.deleted().is_empty(), "{:?}", c.deleted());
+    contains_all(
+        &out,
+        &["REFUSED", "could not count the tags", "Nothing was deleted"],
+        "a failed tag count",
+    );
+
+    let c = Case::new("unclassified-count-fails");
+    aimed(&c, r#"*printf*) ;; *'$3 == "unclassified"'*"#);
+    let (rc, out) = c.run(&["--for-real"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        !c.deleted().is_empty(),
+        "the fixture's plan deletes before the record is counted"
+    );
+    contains_all(
+        &out,
+        &[
+            "FAILED",
+            "could not count the unclassified versions",
+            "were sent",
+        ],
+        "a failed count after the deletes",
+    );
+    assert!(!out.contains("OK —"), "{out}");
 }

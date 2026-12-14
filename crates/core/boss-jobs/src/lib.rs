@@ -21,12 +21,18 @@ pub mod block;
 pub mod board_decision;
 pub mod bootstrap;
 pub mod borders;
+pub mod build_pool_observe;
+pub mod build_pool_plan;
+pub mod build_pool_reservation;
+pub mod build_pool_runner;
+pub mod build_pool_supervisor;
 pub mod bundle_seed;
 pub mod cadence;
 pub mod cadence_seed;
 pub mod calendar_hook;
 pub mod car;
 pub mod car_disprove;
+pub mod car_editor;
 pub mod car_fold;
 pub mod car_qualification;
 pub mod car_refresh;
@@ -39,12 +45,14 @@ pub mod channels;
 pub mod claims_console;
 mod company_outcome;
 pub use company_outcome::{
-    KEY as COMPANY_OUTCOME_KEY, UPKEEP as COMPANY_OUTCOME_UPKEEP,
-    effective as effective_company_outcome,
+    KEY as COMPANY_OUTCOME_KEY, OutcomeBuild, OutcomeRow, OutcomeShareChoice, OutcomeShareSnapshot,
+    OutcomeStatus, UPKEEP as COMPANY_OUTCOME_UPKEEP, choose_outcome_share,
+    compiled as compiled_company_outcomes, effective as effective_company_outcome,
 };
 pub mod conditional_metadata;
 pub mod corrections;
 pub mod credential_executor;
+pub mod credential_shape;
 pub mod credentials;
 pub mod decision_record;
 pub mod declared_version;
@@ -55,6 +63,7 @@ pub mod design_answer;
 pub mod dispatcher_firings;
 pub mod dispatcher_schedule;
 pub mod dock_red;
+pub mod eligibility;
 pub mod escalation;
 pub mod estate_seed;
 pub mod events;
@@ -69,6 +78,8 @@ pub mod packet_translation;
 // The fold fixtures' one budget and stall (backlog ebbf38c6).
 #[cfg(any(test, feature = "test-support"))]
 mod fixture_budget;
+pub mod flag_desk;
+pub mod flags;
 pub mod flake;
 pub mod flights;
 pub mod flow_resources;
@@ -95,6 +106,7 @@ pub mod job_outcome;
 pub mod jobs_config;
 pub mod kind_ledger;
 pub mod landing;
+pub mod launcher_credential;
 pub mod list_every;
 pub mod lost_gate;
 pub mod me;
@@ -106,9 +118,11 @@ pub mod moves;
 #[cfg(feature = "postgres")]
 pub mod native_selection_store;
 pub mod next_up;
+pub mod observer_credential;
 pub mod open_authority;
 pub mod open_subject;
 pub mod opened_by;
+pub mod operating_rule_seed;
 pub mod operating_rules;
 pub mod ops_execution;
 pub mod ops_verbs;
@@ -117,6 +131,7 @@ pub mod orphan_steps;
 pub mod outranks;
 pub mod owned_wait_queue;
 pub mod packet_budget;
+pub mod passkey_approval;
 pub mod pick;
 pub mod plugin_version_repair;
 pub mod policy_glue;
@@ -125,8 +140,10 @@ pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod priority;
+pub mod priority_bands;
 pub mod probe;
 pub mod protocol_conversion;
+pub mod protocol_scope;
 pub mod publish_passkey;
 pub mod publish_source_gate;
 pub mod qualified_slice;
@@ -150,28 +167,38 @@ pub mod resource_leases;
 mod resource_leases_pg;
 pub mod resource_occupancy;
 pub mod resources;
+pub mod review_carry;
+pub mod review_findings;
 pub mod review_nominee;
 pub mod role_standby;
 pub mod root_invocation;
 pub mod routes;
 pub mod routes_every_stand;
 pub mod rule_lineage;
+pub mod run_progress;
 pub mod runner_credential;
 pub mod scheduling;
 pub mod schema_level;
 pub mod scratch;
 pub mod selection_evidence;
+mod selection_phases;
+pub mod selection_population;
 mod selection_serialization;
 pub mod signer_write;
 pub mod station_claim;
 pub mod station_feed;
 pub mod station_flow;
+pub mod station_frames;
 pub mod station_lint;
 pub mod station_projection;
 pub mod station_quarantine;
 pub mod station_queue;
 pub mod station_reach;
+pub mod station_returns;
+pub mod station_route_release;
+pub mod station_routes;
 pub mod station_seed;
+pub mod station_summary;
 pub mod station_tree;
 pub mod station_window;
 pub mod stations;
@@ -180,7 +207,11 @@ pub mod step_metadata_write;
 pub mod step_release;
 pub mod stranded;
 pub mod thirds;
+pub mod train_stall;
 pub mod trust;
+pub mod trust_areas;
+pub mod trust_mark;
+pub mod urgent_first;
 pub mod while_open;
 pub mod worker_teardown;
 pub mod workflow_lint;
@@ -203,6 +234,7 @@ pub mod step_wait;
 pub mod subject_existence;
 pub mod superseded_area;
 pub mod surface_opens;
+pub mod tag_kinds;
 pub mod tenant_publishes;
 pub mod tenant_stations;
 
@@ -211,7 +243,9 @@ pub use port::{Admission, JobFilter, JobsError, JobsRepository};
 #[cfg(feature = "postgres")]
 pub use postgres::PgJobs;
 #[cfg(feature = "postgres")]
-pub use rebuild::{RebuildError, RebuildReport, rebuild_jobs_and_steps};
+pub use rebuild::{
+    RebuildError, RebuildReport, rebuild_jobs_and_steps, rebuild_jobs_and_steps_reading,
+};
 #[cfg(feature = "postgres")]
 pub use registry::PgWorkflows;
 pub use registry::{

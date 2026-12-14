@@ -45,6 +45,17 @@ use async_trait::async_trait;
 pub trait RosterLookup: Send + Sync {
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String>;
     async fn is_active_employee(&self, id: &str) -> Result<bool, String>;
+    /// Every ACTIVE person seated at a station, with the station names
+    /// they are seated at in their row's order (design 59728673 D4,
+    /// backlog 274148b2 car 2). A person seated nowhere is absent.
+    ///
+    /// A roster that does not serve seats ANSWERS AN ERROR, never an
+    /// empty list (builder rule 21.2): an empty answer would route every
+    /// flag to the root's fallback as if nobody were seated, and the
+    /// person seated lower in the tree would never see theirs.
+    async fn seated(&self) -> Result<Vec<crate::flag_desk::Seat>, String> {
+        Err("this roster does not serve seats (`stations` on the people row)".into())
+    }
 }
 
 /// True when the id names a machine-shaped actor rather than a
@@ -168,6 +179,9 @@ struct EmployeeRow {
     role: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    /// The person's seats (design 59728673 D4), absent when seated nowhere.
+    #[serde(default)]
+    stations: Option<Vec<String>>,
 }
 
 /// The production roster read's whole-request bound. Named so a test can
@@ -266,6 +280,23 @@ impl RosterLookup for ReqwestRosterLookup {
         Ok(rows
             .iter()
             .any(|r| r.id == id && r.status.as_deref().unwrap_or("active") == "active"))
+    }
+
+    /// Read uncached: a seat write re-routes open flags on the next desk
+    /// read (design 59728673 D4), not a TTL later.
+    async fn seated(&self) -> Result<Vec<crate::flag_desk::Seat>, String> {
+        let rows = self.fetch_all().await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.status.as_deref().unwrap_or("active") == "active")
+            .filter_map(|r| {
+                let stations = r.stations.filter(|s| !s.is_empty())?;
+                Some(crate::flag_desk::Seat {
+                    person: r.id,
+                    stations,
+                })
+            })
+            .collect())
     }
 }
 

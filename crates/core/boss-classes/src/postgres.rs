@@ -75,7 +75,7 @@ impl ClassRepository for PgClasses {
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM classes \
              WHERE subject_kind = $1 AND retired_at IS NULL \
-             ORDER BY sort_order ASC, code ASC"
+             ORDER BY sort_order ASC, code COLLATE \"C\" ASC"
         );
         let rows: Vec<ClassRow> = sqlx::query_as(&sql)
             .bind(subject_kind)
@@ -423,7 +423,8 @@ impl ClassRepository for PgClasses {
         // Two reads, no lock: a dry run answers for the moment it read.
         let sql = format!(
             "SELECT {SELECT_COLUMNS}, created_at, updated_at FROM classes \
-             WHERE ($1::text IS NULL OR subject_kind = $1) ORDER BY subject_kind, code"
+             WHERE ($1::text IS NULL OR subject_kind = $1) \
+             ORDER BY subject_kind COLLATE \"C\", code COLLATE \"C\""
         );
         let rows: Vec<LockedRow> = sqlx::query_as(&sql)
             .bind(subject_kind)

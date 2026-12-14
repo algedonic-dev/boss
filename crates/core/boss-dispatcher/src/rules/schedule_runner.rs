@@ -54,6 +54,7 @@ use futures::StreamExt;
 use serde_json::json;
 use tracing::{debug, error, info, warn};
 
+use super::attribution::stamped;
 use super::firings::{Firing, FiringSink, Outcome, fired_rules, firing_id};
 use super::handler::{self, HandlerRegistry};
 use super::registry::{MatchedInvocation, MatchedRule, Registry};
@@ -575,7 +576,13 @@ impl ScheduleRunner {
                 rule: rule.clone(),
                 fired_on: topic.to_string(),
                 fired_at,
-                detail: json!({ "event_id": event_id }),
+                // The same attribution the event runner stamps (design
+                // 3d91184f D2): a clock rule has no packet, so its
+                // station is the one its row names.
+                detail: stamped(
+                    json!({ "event_id": event_id }),
+                    self.registry.executed_by(rule),
+                ),
                 outcome: Outcome::Fired,
             })
             .collect();

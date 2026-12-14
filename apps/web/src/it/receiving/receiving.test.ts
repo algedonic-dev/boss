@@ -530,6 +530,27 @@ describe('origin — grouped by what the server read', () => {
     expect(p.noArea.map((r) => r.id).sort()).toEqual(['g1', 'h1', 'h2', 'm1']);
   });
 
+  // Backlog cff9ba35 (car 2b-2b-1 of design 67f17da0, 2026-12-07): the
+  // tally counted the urgent word alone, where the Rust receiving region
+  // counts the band that escalates — Critical, emergency included. And
+  // the number the next car serves (D1) counts by its band, not as
+  // standard, which is what an unread number used to fall back to.
+  test('the urgent tally is the band that escalates, emergency and a Critical number included', () => {
+    const { rows } = parseJobsPage({
+      data: [
+        job({ id: 'e1', priority: 'emergency', origin: { ...recorded('review', 'review:fix/a'), area: 'jobs' } }),
+        job({ id: 'u1', priority: 'urgent', origin: { ...recorded('review', 'review:fix/a'), area: 'jobs' } }),
+        job({ id: 'n1', priority: 850, origin: { ...recorded('review', 'review:fix/a'), area: 'jobs' } }),
+        job({ id: 'h1', priority: 500, origin: { ...recorded('review', 'review:fix/a'), area: 'jobs' } }),
+        job({ id: 's1', priority: 'scheduled', origin: { ...recorded('review', 'review:fix/a'), area: 'jobs' } }),
+      ],
+      total: 5,
+    });
+    const p = provenance(waiting(rows, '2026-09-12'));
+    expect(p.kinds).toEqual([{ kind: 'review', items: 5, sources: 1, urgent: 3 }]);
+    expect(p.groups.map((g) => g.urgent)).toEqual([3]);
+  });
+
   test('nothing standing is an empty reading, not a missing one', () => {
     const p = provenance([]);
     expect(p.items).toBe(0);

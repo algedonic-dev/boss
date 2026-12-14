@@ -51,6 +51,7 @@ boss_testing::adapters_agree! {
     cases {
         a_claim_drops_the_record_and_nothing_else,
         a_refused_claim_answers_the_need_the_job_records,
+        a_claim_ends_a_pull_refusal_and_keeps_the_release,
     }
 }
 
@@ -217,6 +218,75 @@ async fn a_claim_drops_the_record_and_nothing_else<J: JobsRepository + 'static>(
         );
         assert!(boss_jobs::held_for_resources::held(row.status, &row.metadata).is_none());
     }
+}
+
+/// A CLAIM ENDS A PULL'S PASS-OVER (review 487bd417 B2, backlog
+/// 68d70af5). A station pull's refused hand-back marks the step
+/// `released.pull_refused`, and pulls pass it over for a window. A later
+/// claim — a named `boss dispatch` — is the fresh fact the refusal did
+/// not judge, so it takes the marker off in its own write, on both
+/// adapters, and keeps the rest of the release. Without that, a run that
+/// claim filed could end and return the step to READY through a writer
+/// that never touches `released` (`returned_refused`, `reclaimed`), and
+/// the old marker would hide it from every pull until its window ended.
+async fn a_claim_ends_a_pull_refusal_and_keeps_the_release<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = seed(f).await;
+    let app = app(f);
+    let job = Job::new(
+        "flow-contract",
+        Subject::new("custom", "flow-contract"),
+        "Refused by a pull",
+        "emp-owner",
+        Priority::Standard,
+        stamp.timestamp.date_naive(),
+    );
+    f.jobs
+        .create_job_at(
+            &job,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(job))],
+        )
+        .await
+        .unwrap();
+    let mut step = Step::new(job.id, "task", "Start", 0);
+    step.spec_slug = Some("start".into());
+    step.status = StepStatus::Ready;
+    let released = json!({"why": "a pull's door refused", "by": "emp-one", "from": "emp-one",
+        "at": stamp.timestamp.to_rfc3339(), "pull_refused": true});
+    step.metadata = json!({"note": 1, "released": released});
+    f.jobs
+        .add_step_at(
+            &step,
+            stamp.timestamp,
+            &[stamp.event(boss_jobs::events::STEP_CREATED, json!(step))],
+        )
+        .await
+        .unwrap();
+    assert!(
+        boss_jobs::step_release::passed_over_until(None, &step.metadata, stamp.timestamp).is_some(),
+        "the fixture is passed over before the claim"
+    );
+    let (status, body) = claim(&app, &step, "emp-one").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = f.jobs.get_step(&step.id).await.unwrap().unwrap();
+    let mut kept = released.clone();
+    kept.as_object_mut().unwrap().remove("pull_refused");
+    assert_eq!(
+        row.metadata,
+        json!({"note": 1, "released": kept}),
+        "the claim drops the marker and only it"
+    );
+    assert_eq!(
+        body["metadata"], row.metadata,
+        "what the claim answered is the row"
+    );
+    assert!(
+        boss_jobs::step_release::passed_over_until(None, &row.metadata, stamp.timestamp).is_none(),
+        "returned to READY by any writer, the step competes again"
+    );
 }
 
 async fn a_refused_claim_answers_the_need_the_job_records<J: JobsRepository + 'static>(

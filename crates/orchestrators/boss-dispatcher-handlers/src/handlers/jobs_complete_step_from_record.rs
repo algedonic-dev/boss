@@ -66,7 +66,8 @@
 //!   binding refuses; `unless_claimed = "true"` leaves a step an agent
 //!   has claimed, which completing would land as that run's delivery;
 //! - `also` — `{step slug: {field: source}}` merged onto OTHER steps
-//!   first (the two shas on `approve`), refused on a different held value;
+//!   first (the two shas on `approve`, and its `source_gate` observation,
+//!   an object copied whole: 44db84f6), refused on a different held value;
 //! - `requires_equal` — `{source: value}` the RE-READ packet must hold
 //!   exactly: the conditions the rule's `when` judged on the triggering
 //!   event, judged again on what is copied, because a late or retried
@@ -120,9 +121,15 @@
 //! redelivery reads the packet, finds the step closed, and writes
 //! nothing. A builder whose own `--report` completes the step first
 //! wins the same way.
+//!
+//! A rule with `post_closed_outcomes` posts from an already closed
+//! packet instead. It names a map of close outcomes to the value the
+//! post's `outcome` field takes. The close marker and the packet's
+//! completed terminal must agree. `post_actor_step` supplies the step
+//! whose canonical assignee must match the finish record's actor.
 
 use super::common::{
-    api_client, complete_step, dispatcher_actor_header, get_json, sim_origin_value, write_json,
+    api_client, complete_step, dispatcher_actor_header, get_row, sim_origin_value, write_json,
 };
 use super::jobs_complete_linked_step::{is_open, is_unset, step_by_slug, template_arg};
 use async_trait::async_trait;
@@ -189,6 +196,20 @@ fn as_field(v: &serde_json::Value) -> Option<serde_json::Value> {
         serde_json::Value::Bool(b) => Some(json!(b.to_string())),
         serde_json::Value::Array(_) => Some(v.clone()),
         _ => None,
+    }
+}
+
+/// A value `also` writes onto ANOTHER step as filer context: what a
+/// field takes, or a non-empty object as itself. Publish's `approve`
+/// carries the exact-source full main gate as one structured observation
+/// (`source_gate`, backlog 44db84f6, design 9370a31d decision 5), and the
+/// sign-off surface checks its fields against the step's own
+/// `source_sha` — flattened to text it could be shown but not checked.
+/// An empty object is nothing observed, so it is refused like null.
+fn as_context(v: &serde_json::Value) -> Option<serde_json::Value> {
+    match v {
+        serde_json::Value::Object(m) if !m.is_empty() => Some(v.clone()),
+        _ => as_field(v),
     }
 }
 
@@ -309,17 +330,19 @@ pub(crate) fn landing_from_args<'a>(
 /// `held` (a step's metadata) already says: `None` when a source is
 /// missing (in `whole` mode) or a held value differs (in `whole` mode,
 /// or always for `also`), else the fields still unset and the sources
-/// they came from.
+/// they came from. `take` is what a source may hold: [`as_field`] for
+/// the landed step's own record, [`as_context`] for `also`.
 fn fill(
     md: &serde_json::Value,
     map: &serde_json::Map<String, serde_json::Value>,
     held: Option<&serde_json::Map<String, serde_json::Value>>,
     strict: bool,
+    take: fn(&serde_json::Value) -> Option<serde_json::Value>,
 ) -> Option<(serde_json::Map<String, serde_json::Value>, Vec<String>)> {
     let mut fields = serde_json::Map::new();
     let mut copied = Vec::new();
     for (field, src) in map {
-        let value = src.as_str().and_then(|s| source(md, s)).and_then(as_field);
+        let value = src.as_str().and_then(|s| source(md, s)).and_then(take);
         let Some(value) = value else {
             if strict {
                 return None;
@@ -337,6 +360,39 @@ fn fill(
         copied.push(src.as_str().unwrap_or_default().to_string());
     }
     Some((fields, copied))
+}
+
+/// The part of `map` (`{field: source}`) that `step` declares, read off
+/// the step as its packet's PINNED version materialized it. A rule is
+/// one row and in-flight packets stay on the protocol version they were
+/// admitted under, so a field a newer version adds is copied onto the
+/// packets that declare it and left off the ones that do not — readers
+/// before writers. Measured, not assumed (backlog 44db84f6): a human-only
+/// step refuses a non-person's undeclared key as the person's record
+/// (`human_only::record_keys_changed`), so writing approve's new
+/// `source_gate` onto a packet pinned before it would refuse the whole
+/// landing, and every daily measure would wait for an agent again, the
+/// 41.8 h and 96.9 h waits f4bafd6b ended. A step that carries no field
+/// list (a fixture, an older read) is copied as the rule names it.
+fn declared_by(
+    step: &serde_json::Value,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let Some(fields) = step
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .filter(|f| !f.is_empty())
+    else {
+        return map.clone();
+    };
+    map.iter()
+        .filter(|(name, _)| {
+            fields
+                .iter()
+                .any(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// PURE: what completes the rule's step on `job`, or `None` when this
@@ -378,13 +434,15 @@ pub(crate) fn plan_landing(
         return None;
     }
     let existing = step.get("metadata").and_then(|m| m.as_object());
-    let (mut fields, copied) = fill(md, &l.record, existing, l.whole)?;
+    let record = declared_by(step, &l.record);
+    let (mut fields, copied) = fill(md, &record, existing, l.whole, as_field)?;
     let mut also = Vec::new();
     for (slug, map) in &l.also {
         let other = step_by_slug(job, slug)?;
         let other_id = other.get("id").and_then(|v| v.as_str())?;
         let held = other.get("metadata").and_then(|m| m.as_object());
-        let (w, _) = fill(md, map.as_object()?, held, true)?;
+        let map = declared_by(other, map.as_object()?);
+        let (w, _) = fill(md, &map, held, true, as_context)?;
         if !w.is_empty() {
             also.push((other_id.to_string(), w));
         }
@@ -563,6 +621,109 @@ fn post_args<'a>(
     }
 }
 
+impl JobsCompleteStepFromRecord {
+    async fn post_on_close(
+        &self,
+        args: &[(String, Value)],
+        p: &Post<'_>,
+        ctx: &InvocationContext,
+    ) -> Result<(), HandlerError> {
+        let kind = arg_string(args, "kind")?;
+        let outcomes =
+            template_arg(args, "post_closed_outcomes", &ctx.rule_name).ok_or_else(|| {
+                HandlerError::Permanent("post_closed_outcomes must be an object".into())
+            })?;
+        let event = &ctx.event_payload;
+        if ctx.triggering_topic != boss_jobs::events::JOB_CLOSED || event["kind"] != kind {
+            return Ok(());
+        }
+        let Some(terminal) = event["outcome"].as_str() else {
+            return Ok(());
+        };
+        let Some(outcome) = outcomes.get(terminal).and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Some(job_id) = event["id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            return Err(HandlerError::Permanent(
+                "close marker has no packet UUID".into(),
+            ));
+        };
+        let at = ctx.firing_instant()?;
+        let job = get_row(
+            &self.client,
+            &format!("{}/api/jobs/{job_id}", self.base()),
+            &ctx.rule_name,
+        )
+        .await?;
+        if job["id"] != event["id"]
+            || job["kind"] != kind
+            || job["status"] != "closed"
+            || job["metadata"]["outcome"] != terminal
+            || !step_by_slug(&job, terminal)
+                .is_some_and(|step| step["kind"] == "outcome" && step["status"] == "completed")
+        {
+            return Ok(());
+        }
+
+        // A report can carry explicit unknown usage; a packet with no
+        // finish record supplies neither usage nor a row to post.
+        let Some(record) = p.record.and_then(|key| job["metadata"][key].as_object()) else {
+            return Ok(());
+        };
+        let refusal = |reason: &str| {
+            tracing::warn!(rule = %ctx.rule_name, packet = %job_id, event = %ctx.triggering_event_id, "{reason}");
+        };
+        let key = p
+            .id_key
+            .ok_or_else(|| HandlerError::Permanent("a close post requires post_id_key".into()))?;
+        if record.get(key).and_then(|id| id.as_str()) != event["id"].as_str() {
+            refusal("stored finish record does not name the closed packet");
+            return Ok(());
+        }
+        let parent = job.pointer("/metadata/packet").and_then(|id| id.as_str());
+        if parent.is_none() || record.get("job_id").and_then(|id| id.as_str()) != parent {
+            refusal("stored finish record names a different parent packet");
+            return Ok(());
+        }
+        let actor_step = arg_string(args, "post_actor_step")?;
+        let assignee = step_by_slug(&job, actor_step).and_then(|step| step["assignee_id"].as_str());
+        if assignee.is_none() || record.get("actor_id").and_then(|id| id.as_str()) != assignee {
+            refusal("stored finish record actor does not match the run executor");
+            return Ok(());
+        }
+        let finished = record
+            .get("finished_at")
+            .and_then(|value| value.as_str())
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+        if finished.is_none_or(|finished| finished > at) {
+            refusal("stored finish record does not have a report instant at or before close");
+            return Ok(());
+        }
+        let Some(body) = post_body(&job, p) else {
+            return Ok(());
+        };
+        let mut body = body.map_err(HandlerError::Permanent)?;
+        body["outcome"] = json!(outcome);
+        if body["detail"].is_null() {
+            body["detail"] = json!({});
+        }
+        let Some(detail) = body["detail"].as_object_mut() else {
+            refusal("stored finish record detail is not an object");
+            return Ok(());
+        };
+        detail.insert("terminal_event".into(), json!(ctx.triggering_event_id));
+
+        let url = format!("{}{}", self.base(), p.to);
+        if let Err(reason) = post_record(&self.client, &url, &body, &ctx.rule_name).await? {
+            return Err(HandlerError::Permanent(reason));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Handler for JobsCompleteStepFromRecord {
     fn name(&self) -> &'static str {
@@ -574,9 +735,15 @@ impl Handler for JobsCompleteStepFromRecord {
         args: &[(String, Value)],
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
+        let post = post_args(args, &ctx.rule_name)?;
+        if arg(args, "post_closed_outcomes").is_some() {
+            let post = post.as_ref().ok_or_else(|| {
+                HandlerError::Permanent("post_closed_outcomes requires a post".into())
+            })?;
+            return self.post_on_close(args, post, ctx).await;
+        }
         let landing = landing_from_args(args, &ctx.rule_name)?;
         let (step, requires, evidence_key) = (landing.step, landing.requires, landing.evidence_key);
-        let post = post_args(args, &ctx.rule_name)?;
         // A `step.ready` marker names the packet and the step; the
         // `jobs.job.updated` a metadata PATCH emits IS the packet, so it
         // names only the packet (`id`), and the rule's own step is the
@@ -590,7 +757,7 @@ impl Handler for JobsCompleteStepFromRecord {
             return Ok(());
         };
         let step_id = payload.get("step_id").and_then(|v| v.as_str());
-        let job = get_json(
+        let job = get_row(
             &self.client,
             &format!("{}/api/jobs/{job_id}", self.base()),
             &ctx.rule_name,
@@ -961,6 +1128,136 @@ mod tests {
                 "workflow_kind": "agent-run", "spec_slug": "reported" })
     }
 
+    fn failed_run(outcome: &str) -> serde_json::Value {
+        let mut job = run(Some("report before the verdict"));
+        job["status"] = json!("closed");
+        job["metadata"]["outcome"] = json!(outcome);
+        job["metadata"]["packet"] = json!("the-parent");
+        job["metadata"]["finish_record"]["job_id"] = json!("the-parent");
+        job["metadata"]["finish_record"]["finished_at"] = json!("2026-12-10T14:10:00Z");
+        job["steps"][0]["assignee_id"] = json!("agent-claude");
+        job["steps"].as_array_mut().unwrap().push(json!({
+            "id": "terminal", "kind": "outcome", "spec_slug": outcome, "status": "completed"
+        }));
+        job["steps"].as_array_mut().unwrap().push(json!({
+            "id": "run-verdict", "kind": "task", "spec_slug": "verdict", "status": "completed",
+            "metadata": {"result": outcome, "gate_run": {"branch": "fix/the-red-car"}}
+        }));
+        job
+    }
+
+    fn failed_run_close(outcome: &str) -> InvocationContext {
+        InvocationContext {
+            triggering_topic: "jobs.job.closed".into(),
+            event_timestamp: Some("2026-12-10T14:11:00Z".parse().unwrap()),
+            event_payload: json!({ "id": RUN, "kind": "agent-run", "outcome": outcome }),
+            ..ctx(json!({}))
+        }
+    }
+
+    fn failed_run_post_args(event: &InvocationContext) -> Vec<(String, Value)> {
+        use boss_dispatcher::rules::expr::NoHelpers;
+        use boss_dispatcher::rules::registry::{Registry, match_event, parse_raw};
+
+        let path = boss_testing::repo_root().join(
+            "infra/dispatcher/rules/agent-run-posts-cost-when-it-closes-died-or-refused.toml",
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let raw = parse_raw(&text).unwrap();
+        boss_dispatcher::rules::authoring::validate(&raw.rules[0]).unwrap();
+        let reg = Registry::from_raw(raw).unwrap();
+        let matched = match_event(
+            &reg,
+            &event.triggering_topic,
+            &event.event_payload,
+            &NoHelpers,
+        );
+        assert!(matched.skipped.is_empty(), "{:?}", matched.skipped);
+        assert_eq!(matched.matched.len(), 1);
+        let invocation = &matched.matched[0].invocations[0];
+        assert_eq!(invocation.handler, "jobs.complete_step_from_record");
+        invocation.args.clone()
+    }
+
+    #[tokio::test]
+    async fn a_closed_failed_run_posts_its_stored_report_to_the_idempotent_door() {
+        for (terminal, outcome) in [("died", "failed"), ("refused", "cancelled")] {
+            let mut job = failed_run(terminal);
+            let usage = if terminal == "died" {
+                json!(43)
+            } else {
+                json!(null)
+            };
+            job["metadata"]["finish_record"]["total_tokens"] = usage.clone();
+            job["metadata"]["finish_record"]["outcome"] = json!("success");
+            let (base, writes) = mock(job, 200).await;
+            let handler = JobsCompleteStepFromRecord::with_client(api_client(), &base);
+            let event = failed_run_close(terminal);
+            let args = failed_run_post_args(&event);
+            for _ in 0..2 {
+                handler.invoke(&args, &event).await.unwrap();
+            }
+            let writes = writes.lock().unwrap();
+            assert_eq!(
+                writes.len(),
+                2,
+                "only cost posts go to the door, even on replay"
+            );
+            assert_eq!(
+                writes[0], writes[1],
+                "replay carries the same identity and evidence"
+            );
+            let (method, path, record) = &writes[0];
+            assert_eq!(
+                (method.as_str(), path.as_str()),
+                ("POST", "/api/agent-runs")
+            );
+            assert_eq!(record["run_id"], RUN);
+            assert_eq!(record["outcome"], outcome);
+            assert_eq!(record["total_tokens"], usage);
+            assert_eq!(record["branch"], "fix/the-red-car");
+            assert_eq!(record["detail"]["terminal_event"], "ev-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_posts_nothing_without_matching_terminal_and_finish_record() {
+        let mut no_record = failed_run("died");
+        no_record["metadata"]["finish_record"] = serde_json::Value::Null;
+        let mut foreign_record = failed_run("died");
+        foreign_record["metadata"]["finish_record"]["run_id"] = json!("another-run");
+        let mut foreign_parent = failed_run("died");
+        foreign_parent["metadata"]["finish_record"]["job_id"] = json!("another-parent");
+        let mut foreign_actor = failed_run("died");
+        foreign_actor["metadata"]["finish_record"]["actor_id"] = json!("agent-codex");
+        let mut unassigned = failed_run("died");
+        unassigned["steps"][0]["assignee_id"] = serde_json::Value::Null;
+        let mut pending = failed_run("died");
+        pending["steps"][2]["status"] = json!("ready");
+        let mut late = failed_run("died");
+        late["metadata"]["finish_record"]["finished_at"] = json!("2026-12-10T14:12:00Z");
+        let event = failed_run_close("died");
+        let args = failed_run_post_args(&event);
+        for (case, job) in [
+            ("absent report", no_record),
+            ("different run", foreign_record),
+            ("different parent", foreign_parent),
+            ("wrong executor", foreign_actor),
+            ("missing executor", unassigned),
+            ("pending terminal", pending),
+            ("late report", late),
+            ("different terminal", failed_run("refused")),
+        ] {
+            let (base, writes) = mock(job, 200).await;
+            let handler = JobsCompleteStepFromRecord::with_client(api_client(), &base);
+            handler.invoke(&args, &event).await.unwrap();
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "{case} must never reach the cost door"
+            );
+        }
+    }
+
     /// The firing end to end: the finish record posted FIRST, then one
     /// merge and one flip, and a redelivery of the same event writes
     /// nothing more (bb32b2a0).
@@ -1205,6 +1502,21 @@ mod tests {
             "newly_public_files": ["infra/forge/a.sh", "infra/forge/b.py"],
             "secrets_scan": "clean", "blocking": "",
             "source_sha": SHA, "scanned_sha": SHA,
+            "source_gate_check": "no_known_failure", "source_gate": gate(),
+        })
+    }
+
+    /// The exact-source full main gate the verb reads for `SHA` (backlog
+    /// 44db84f6, design 9370a31d): `boss job read-publish-source-gate`'s
+    /// `source_gate`, one bounded object, as the reading carries it.
+    fn gate() -> serde_json::Value {
+        json!({
+            "source_ref": "origin/main", "source_sha": SHA, "state": "green",
+            "reason": "the newest judged full main gate on this source passed",
+            "gate_run": "8d42b17d-0000-4000-8000-000000000000",
+            "executed_mode": "full", "verified_head": SHA,
+            "named_failures": [], "failures_omitted": false,
+            "observed_at": "2026-10-16T00:04:20Z",
         })
     }
 
@@ -1262,6 +1574,7 @@ mod tests {
         assert_eq!(f["has_drift"], "true");
         assert_eq!(f["source_sha"], SHA);
         assert_eq!(f["scanned_sha"], SHA);
+        assert_eq!(f["source_gate_check"], "no_known_failure");
         assert!(
             f["items"].as_array().is_some_and(|i| !i.is_empty()),
             "the checklist kind requires items: {f:?}"
@@ -1271,12 +1584,13 @@ mod tests {
             plan.also,
             vec![(
                 "pub-approve".to_string(),
-                json!({ "source_sha": SHA, "scanned_sha": SHA })
+                json!({ "source_sha": SHA, "scanned_sha": SHA, "source_gate": gate() })
                     .as_object()
                     .unwrap()
                     .clone()
             )],
-            "approve carries the measured tree before the passkey signs it"
+            "approve carries the measured tree, and its own full main gate, \
+             before the passkey signs it"
         );
     }
 
@@ -1369,6 +1683,8 @@ mod tests {
             "scanned_sha",
             "newly_public_files",
             "newly_public_sensitive",
+            "source_gate_check",
+            "source_gate",
         ] {
             let mut r = reading("2026-10-16T00:04:27Z");
             r.as_object_mut().unwrap().remove(key);
@@ -1378,6 +1694,117 @@ mod tests {
             );
         }
         assert!(plan_landing(&publish(None), None, &l, json!({})).is_none());
+    }
+
+    /// THE OBSERVATION RIDES WHOLE (backlog 44db84f6, design 9370a31d
+    /// decision 5): `source_gate` is one structured object, and the
+    /// sign-off surface checks its fields against the step's own
+    /// `source_sha`, so `also` copies it as itself. Nothing observed —
+    /// null, which the verb writes for an unread answer, or an empty
+    /// object — lands nothing, because a partial copy is not a
+    /// measurement; and a step's own `record` fields still never take an
+    /// object. (A scalar is not refused here: `also` cannot tell it from
+    /// a sha, and the sign-off draws any non-object as unavailable.)
+    #[test]
+    fn the_source_gate_lands_on_approve_as_the_object_it_is() {
+        let a = publish_args();
+        let l = publish_landing(&a);
+        let plan = plan_landing(
+            &publish(Some(reading("2026-10-16T00:04:27Z"))),
+            None,
+            &l,
+            json!({}),
+        )
+        .expect("a clean, fresh reading lands");
+        assert_eq!(plan.also[0].1["source_gate"], gate());
+        assert!(
+            plan.fields.get("source_gate").is_none(),
+            "measure records the check, not the observation"
+        );
+        for not_one in [json!(null), json!({})] {
+            let mut r = reading("2026-10-16T00:04:27Z");
+            r["source_gate"] = not_one.clone();
+            assert!(
+                plan_landing(&publish(Some(r)), None, &l, json!({})).is_none(),
+                "{not_one}"
+            );
+        }
+        let mut objects = serde_json::Map::new();
+        objects.insert("summary".into(), json!("/drift_refresh/source_gate"));
+        let md = &publish(Some(reading("2026-10-16T00:04:27Z")))["metadata"];
+        assert_eq!(
+            fill(md, &objects, None, true, as_field),
+            None,
+            "a step's own record field is text or a list, never an object"
+        );
+    }
+
+    /// READERS BEFORE WRITERS (backlog 44db84f6). A packet pinned to a
+    /// version from before the source gate — registry v22, every publish
+    /// packet open when this rule goes live — declares neither
+    /// `source_gate_check` on measure nor `source_gate` on approve, and
+    /// a human-only approve refuses a non-person's undeclared key. Its
+    /// measurement lands exactly as before, whether or not the verb that
+    /// wrote the reading has converged; a packet on the new version takes
+    /// both keys, and cannot land without them.
+    #[test]
+    fn a_packet_pinned_before_the_source_gate_lands_as_it_did() {
+        let named = |names: &[&str]| -> serde_json::Value {
+            names.iter().map(|n| json!({ "name": n })).collect()
+        };
+        let measured = [
+            "commits_ahead",
+            "files_changed",
+            "secrets_scan",
+            "newly_public",
+            "newly_public_files",
+            "has_drift",
+            "source_sha",
+            "scanned_sha",
+            "items",
+        ];
+        let pinned = |measure: &[&str], approve: &[&str], r: serde_json::Value| {
+            let mut p = publish(Some(r));
+            p["steps"][1]["fields"] = named(measure);
+            p["steps"][2]["fields"] = named(approve);
+            p
+        };
+        let a = publish_args();
+        let l = publish_landing(&a);
+        let old = ["decision", "source_sha", "scanned_sha"];
+        // A reading from a verb that has not converged yet carries no gate.
+        let mut before = reading("2026-10-16T00:04:27Z");
+        let o = before.as_object_mut().unwrap();
+        o.remove("source_gate_check");
+        o.remove("source_gate");
+        for r in [reading("2026-10-16T00:04:27Z"), before.clone()] {
+            let plan = plan_landing(&pinned(&measured, &old, r), None, &l, json!({}))
+                .expect("a packet pinned before the source gate still lands");
+            assert!(plan.fields.get("source_gate_check").is_none(), "{plan:?}");
+            assert_eq!(
+                plan.also[0].1,
+                *json!({ "source_sha": SHA, "scanned_sha": SHA })
+                    .as_object()
+                    .unwrap()
+            );
+        }
+
+        let mut now = measured.to_vec();
+        now.push("source_gate_check");
+        let new = ["decision", "source_sha", "scanned_sha", "source_gate"];
+        let plan = plan_landing(
+            &pinned(&now, &new, reading("2026-10-16T00:04:27Z")),
+            None,
+            &l,
+            json!({}),
+        )
+        .expect("a packet on the new version lands with its gate");
+        assert_eq!(plan.fields["source_gate_check"], "no_known_failure");
+        assert_eq!(plan.also[0].1["source_gate"], gate());
+        assert!(
+            plan_landing(&pinned(&now, &new, before), None, &l, json!({})).is_none(),
+            "a reading with no source gate cannot complete a packet that declares one"
+        );
     }
 
     /// An agent that CLAIMED the step is re-measuring; completing it
@@ -1435,7 +1862,10 @@ mod tests {
         let w = writes.lock().unwrap().clone();
         assert_eq!(w.len(), 3, "approve, measure, flip: {w:?}");
         assert_eq!(w[0].1, "pub-approve/metadata");
-        assert_eq!(w[0].2, json!({ "source_sha": SHA, "scanned_sha": SHA }));
+        assert_eq!(
+            w[0].2,
+            json!({ "source_sha": SHA, "scanned_sha": SHA, "source_gate": gate() })
+        );
         assert_eq!(w[1].1, "pub-measure/metadata");
         assert_eq!(w[1].2["source_sha"], SHA);
         assert_eq!(w[1].2["from_record"]["event"], "ev-9");

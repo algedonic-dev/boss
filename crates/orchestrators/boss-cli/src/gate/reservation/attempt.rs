@@ -176,6 +176,7 @@ impl Claim {
             } else {
                 vec![model::INTENT.into()]
             },
+            expected_step: None,
             guarded_keys: if previous.is_none() {
                 vec![KEY.into()]
             } else {
@@ -310,6 +311,7 @@ pub(super) fn no_child_command(
         expected,
         patch: serde_json::Map::from_iter([(KEY.into(), serde_json::to_value(next)?)]),
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: vec![],
     })
 }

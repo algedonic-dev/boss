@@ -42,6 +42,7 @@
   import { humanPresentation } from './humanPresentation';
   import { routedOwnedWait } from './assignment-owned-wait';
   import PasskeysPanel from './PasskeysPanel.svelte';
+  import FlagDesk from './FlagDesk.svelte';
 
   // The session rune exposes the current user. The fetch effect
   // tracks exactly (id, role) — the two halves of the lens query:
@@ -388,6 +389,12 @@
     {/if}
 
     <div class="me-grid">
+      <!-- The decisions jobs have flagged for this person (design
+           59728673 D7, backlog 274148b2 ask 4). First, because each is a
+           question waiting on a person, and its own read, so a failed
+           step queue cannot hide a flag and a desk the server cannot
+           compute cannot blank the queues. -->
+      <FlagDesk personId={user.id} />
       {#if loadError !== null && queues === null}
         <!-- The FIRST read failed: there is no last good view to keep,
              so the page says error. Four sections of "you have no

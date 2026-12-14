@@ -34,6 +34,8 @@ which no Workflow definition can address. It adds no routing: it
 advances the packets it finds and spawns nothing.
 """
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-09-30" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "credential.rotate.self-issued"
 args = { phase = "\"advance\"", secret_namespace = "\"boss\"", secret_name = "\"boss-machine-token\"", also_in_namespaces = "\"boss-dev\"", credential_id = "\"boss-machine-token\"", drain_minutes = "\"1440\"" }

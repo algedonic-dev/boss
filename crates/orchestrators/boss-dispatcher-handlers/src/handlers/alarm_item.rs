@@ -58,9 +58,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Hold, complete_step, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
-    post_json, post_json_minted_id, recovery_note, relapse_patch, retraction, told_recovered,
-    with_note, withdrawal_fields, write_json,
+    Hold, Judged, complete_step, get_row, held_evidence, hold, hold_end_note, hold_note,
+    hold_priority, merge_while_unchanged, post_json, post_json_minted_id, recovery_note,
+    relapse_patch, retraction, told_recovered, with_note, withdrawal_fields, write_json,
 };
 
 /// How many times the item's condition has occurred: 1 when filed.
@@ -78,7 +78,7 @@ pub const EVIDENCE_BYTES: usize = 1024;
 
 /// The keys this module writes on an alarm. They are the filer's own,
 /// so a judge that closes only an item "nobody has written on"
-/// (`verdict_streak::withdrawal`) counts them as its own writes.
+/// (`common::withdrawal`) counts them as its own writes.
 pub const OWN_KEYS: [&str; 4] = [OCCURRENCES, LAST_SEEN, LAST_EPISODE, OCCURRENCE_LOG];
 
 /// The filing handlers whose dedup is STRICTER than one open item per
@@ -180,6 +180,30 @@ pub fn open_item<'a>(rows: &'a [Value], key: &str, subject: &str) -> Option<&'a 
                 .and_then(Value::as_str)
                 == Some(subject)
     })
+}
+
+/// PURE: the packet a CLOSED alarm was answered as a duplicate of — the
+/// `duplicate_of` a step records beside a `duplicate` disposition (`boss
+/// triage <alarm> duplicate --of <packet>` writes both, the id resolved
+/// whole) — or `None` for an open alarm, another answer, or a duplicate
+/// that names nothing.
+///
+/// A duplicate close is not a fix (module doc: a recurrence after a FIX
+/// is a new fact), so a filer may hold its next occurrence while the
+/// original stands; what else the hold requires is the filer's to say
+/// (backlog 1f4fe3a0, `jobs.changes_repair_watch`).
+pub fn duplicate_of(alarm: &Value) -> Option<&str> {
+    if alarm.get("status").and_then(Value::as_str) != Some("closed") {
+        return None;
+    }
+    alarm
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.get("metadata"))
+        .filter(|m| m.get("disposition").and_then(Value::as_str) == Some("duplicate"))
+        .filter_map(|m| m.get("duplicate_of").and_then(Value::as_str))
+        .find(|of| !of.trim().is_empty())
 }
 
 /// PURE: how many occurrences `item` records — one for an item filed
@@ -400,6 +424,43 @@ pub async fn raise_minted(
     .await
 }
 
+/// [`raise`] onto the open `item`, landing only while every key in
+/// `judged` still reads as it does on `item` (backlog a8151276). `None`
+/// is a lost race: nothing was written, and the caller reads the item
+/// again and judges it again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn raise_judged(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    item: &Value,
+    judged: &[&str],
+    body: Value,
+    occ: &Occurrence,
+    refresh: Map<String, Value>,
+    rule: &str,
+) -> Result<Option<Raised>, HandlerError> {
+    let Plan::Patch {
+        id,
+        merge,
+        appended,
+    } = plan(Some(item), body, occ, refresh)
+    else {
+        return Ok(Some(Raised::Held(
+            item["id"].as_str().unwrap_or_default().to_string(),
+        )));
+    };
+    let after = with_note(item, &Value::Object(merge.clone()));
+    if merge_while_unchanged(client, jobs_base, item, judged, merge, rule).await? == Judged::Moved {
+        return Ok(None);
+    }
+    hold_priority(client, jobs_base, &after, rule).await?;
+    Ok(Some(if appended {
+        Raised::Appended(id)
+    } else {
+        Raised::Held(id)
+    }))
+}
+
 /// The open alarm of one handler, read clear: THE HOLD (backlog
 /// f4b0ad41, `common::hold`), for a watch whose alarm is one item per
 /// subject. Moved here from `jobs.held_review_age_watch` when
@@ -440,7 +501,7 @@ impl Recovery<'_> {
         };
         let id = text(listed, "/id");
         let subject = format!("/metadata/{key}");
-        let alarm = get_json(client, &format!("{base}/api/jobs/{id}"), rule).await?;
+        let alarm = get_row(client, &format!("{base}/api/jobs/{id}"), rule).await?;
         // A close or a change of subject since the listing is not ours.
         if !is_open(&alarm)
             || text(&alarm, "/id") != id
@@ -588,6 +649,31 @@ mod tests {
         );
         assert!(open_item(&rows[..2], "alarm_key", "host-a").is_none());
         assert!(open_item(&rows, "other_key", "host-a").is_none());
+    }
+
+    #[test]
+    fn only_a_closed_duplicate_that_names_its_original_answers_duplicate_of() {
+        let closed = |status: &str, md: Value| {
+            json!({"id": "a", "status": status,
+                   "steps": [{"spec_slug": "filed", "metadata": {}},
+                             {"spec_slug": "triage", "metadata": md}]})
+        };
+        let dup = json!({"disposition": "duplicate", "duplicate_of": "orig-1"});
+        assert_eq!(duplicate_of(&closed("closed", dup.clone())), Some("orig-1"));
+        assert_eq!(duplicate_of(&closed("open", dup)), None, "still open");
+        let built = json!({"disposition": "build", "duplicate_of": "orig-1"});
+        assert_eq!(
+            duplicate_of(&closed("closed", built)),
+            None,
+            "not a duplicate"
+        );
+        let unnamed = json!({"disposition": "duplicate", "duplicate_of": " "});
+        assert_eq!(
+            duplicate_of(&closed("closed", unnamed)),
+            None,
+            "names nothing"
+        );
+        assert_eq!(duplicate_of(&json!({"status": "closed"})), None, "no steps");
     }
 
     #[test]

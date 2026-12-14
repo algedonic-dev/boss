@@ -97,6 +97,21 @@ export const RELEASED_KEY = 'released';
 /// the holder that released it (backlog ff0f0ff5).
 export const RELEASED_FROM = 'from';
 
+/// The last run the step stood on: the run it names, else the one its
+/// last release kept — `boss_jobs::step_release::last_run`, the same
+/// reading. The stamp is replaced whole by each release, so a step handed
+/// back unclaimed and naming no run would otherwise erase the run before
+/// it, and with it whose verdict a car's review stands on (6d28de49).
+function lastRun(metadata: Readonly<Record<string, unknown>>): string | null {
+  const named = (run: unknown) => (typeof run === 'string' && run.trim() ? run.trim() : null);
+  const released = metadata[RELEASED_KEY];
+  const kept =
+    released && typeof released === 'object'
+      ? (released as Record<string, unknown>)['from_run']
+      : null;
+  return named(metadata[AGENT_RUN_EDGE]) ?? named(kept);
+}
+
 /// What a release writes through the merge door before the status
 /// write — `release_patch` in boss-cli/src/steps.rs, key for key:
 ///
@@ -110,9 +125,9 @@ export const RELEASED_FROM = 'from';
 ///   key; only the merge door's `null` can.
 /// - `released` — `{why, by, at, from_run, from}`: a hand-release is
 ///   testimony, and the reason is the whole artifact it leaves (#2).
-///   `from_run` is the run the snapshot named, or null; the null above
-///   clears whatever the server holds either way. `from` is the holder
-///   the snapshot named ([`RELEASED_FROM`]).
+///   `from_run` is the last run the snapshot names ([`lastRun`]), or
+///   null; the null above clears whatever the server holds either way.
+///   `from` is the holder the snapshot named ([`RELEASED_FROM`]).
 export function releaseMetadata(
   metadata: Readonly<Record<string, unknown>>,
   why: string,
@@ -126,7 +141,7 @@ export function releaseMetadata(
       why: why.trim(),
       by,
       at,
-      from_run: metadata[AGENT_RUN_EDGE] ?? null,
+      from_run: lastRun(metadata),
       [RELEASED_FROM]: from,
     },
   };

@@ -161,6 +161,7 @@ fn negative_command(md: &Value, id: Uuid, claim: &Value) -> Result<Command> {
         expected,
         patch: serde_json::Map::from_iter([("gate_orphan_claim".into(), claim.clone())]),
         immutable_keys: vec!["gate_orphan_claim".into()],
+        expected_step: None,
         guarded_keys: vec![],
     })
 }

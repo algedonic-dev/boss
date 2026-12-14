@@ -100,13 +100,17 @@
 //! `install` step recorded, mints nothing and records only what is left.
 //!
 //! THE VALUE NEVER ENTERS A PACKET, AN EVENT OR AN ERROR: identifiers
-//! (installation id, Secret path, a value's length and last eight) and
-//! observed effects only.
+//! (installation id, Secret path, a value's length and sha256
+//! fingerprint) and observed effects only. Never a value's last eight:
+//! those characters are part of the secret (backlog 0d9a9b86 car 2,
+//! design c55a1862). A packet admitted under a rotate-a-credential row
+//! that offered `old_token_last_eight` may still NAME the held value by
+//! it; the broker compares it and never echoes it.
 
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg, arg_string};
-use boss_jobs::credentials::RotationPhase;
+use boss_jobs::credentials::{RotationPhase, credential_fingerprint};
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -117,6 +121,7 @@ use super::credential_issuer::{
 };
 use super::credential_rotate_forgejo::last_eight;
 use super::credential_subject::{judge_event, judge_packet};
+use super::credential_verification::{VerifyMethod, verification_event, verify_fields};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.github-app-installation";
@@ -256,26 +261,30 @@ pub fn judge_scope_naming(
     old_last8: Option<&str>,
     installed: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(name) = old_token {
-        return Err(format!(
-            "the scope step names old_token {name:?}, but a GitHub installation token has no \
+    // A refusal names the field, never what was typed in it: that may be a
+    // pasted value (f63545d4). It names the held value by fingerprint, never
+    // by the suffix it was given or the one it read (0d9a9b86 car 2).
+    if old_token.is_some() {
+        return Err(
+            "the scope step fills in old_token, but a GitHub installation token has no \
              name or id to revoke by — GitHub ends one only when it is presented, so the \
-             broker revokes the value the Secret holds. Name it by old_token_last_eight, or \
-             name none"
-        ));
+             broker revokes the value the Secret holds. Leave old_token empty"
+                .to_string(),
+        );
     }
     match (old_last8, installed) {
         (None, _) => Ok(()),
-        (Some(l8), None) => Err(format!(
-            "the scope step names a token ending in {l8}, but the Secret holds no token; the \
-             broker can revoke only a value it holds, and nothing is minted"
-        )),
+        (Some(_), None) => Err(
+            "the scope step's old_token_last_eight names a token, but the Secret holds no \
+             token; the broker can revoke only a value it holds, and nothing is minted"
+                .to_string(),
+        ),
         (Some(l8), Some(v)) if last_eight(v) == l8 => Ok(()),
-        (Some(l8), Some(v)) => Err(format!(
-            "the scope step names a token ending in {l8}, but the Secret holds one ending in \
-             {}; a token replaced earlier is no longer held, cannot be presented to GitHub to \
-             end it, and expires on its own within an hour of its mint. Nothing is minted",
-            last_eight(v)
+        (Some(_), Some(v)) => Err(format!(
+            "the scope step's old_token_last_eight does not name the token the Secret holds \
+             ({}); a token replaced earlier is no longer held, cannot be presented to GitHub \
+             to end it, and expires on its own within an hour of its mint. Nothing is minted",
+            credential_fingerprint(v)
         )),
     }
 }
@@ -602,6 +611,10 @@ impl CredentialRotateGitHubApp {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let body = super::common::row_or_refuse(body, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&body, credential_id)?;
         Ok(body
             .get("steps")
@@ -855,11 +868,13 @@ impl CredentialRotateGitHubApp {
                 rule,
                 d.credential_id,
                 RotationPhase::Verified,
-                json!({
-                    "job_id": ev.job_id,
-                    "verify_repo": d.verify_repo,
-                    "method": "api",
-                }),
+                verification_event(
+                    VerifyMethod::Api,
+                    json!({
+                        "job_id": ev.job_id,
+                        "verify_repo": d.verify_repo,
+                    }),
+                ),
             )
             .await?;
 
@@ -898,17 +913,19 @@ impl CredentialRotateGitHubApp {
                         .installation_token_is_dead(old)
                         .await
                         .map_err(HandlerError::Downstream)?;
+                    // Named by fingerprint, never by its last eight
+                    // (0d9a9b86 car 2): this phase, the error and the
+                    // revoke step's receipt are all records.
+                    let old_fp = credential_fingerprint(old);
                     if !dead {
                         return Err(HandlerError::Downstream(format!(
-                            "the held token ending in {} still authenticates after DELETE \
+                            "the held token {old_fp} still authenticates after DELETE \
                              /installation/token; the fresh token is NOT written over it, and \
-                             expires unused within the hour",
-                            last_eight(old)
+                             expires unused within the hour"
                         )));
                     }
                     let confirmed = format!(
-                        "GET /installation/repositories with the token ending in {} answered 401",
-                        last_eight(old)
+                        "GET /installation/repositories with the token {old_fp} answered 401"
                     );
                     self.record_phase(
                         rule,
@@ -916,7 +933,7 @@ impl CredentialRotateGitHubApp {
                         RotationPhase::Revoked,
                         json!({
                             "job_id": ev.job_id,
-                            "old_token_last_eight": last_eight(old),
+                            "old_token_fingerprint": old_fp,
                             "deleted_now": ended_now,
                             "confirmed_dead": confirmed,
                         }),
@@ -925,15 +942,13 @@ impl CredentialRotateGitHubApp {
                     (
                         if ended_now {
                             format!(
-                                "installation token ending in {} (the value the Secret held) \
-                                 revoked via DELETE /installation/token",
-                                last_eight(old)
+                                "installation token {old_fp} (the value the Secret held) \
+                                 revoked via DELETE /installation/token"
                             )
                         } else {
                             format!(
-                                "installation token ending in {} (the value the Secret held) \
-                                 was already dead — expired or revoked before this firing",
-                                last_eight(old)
+                                "installation token {old_fp} (the value the Secret held) \
+                                 was already dead — expired or revoked before this firing"
                             )
                         },
                         Some(confirmed),
@@ -1014,10 +1029,7 @@ impl CredentialRotateGitHubApp {
             ev.job_id,
             &steps,
             "verify",
-            &[
-                ("verified", evidence.verified),
-                ("method", "api".to_string()),
-            ],
+            &verify_fields(evidence.verified, VerifyMethod::Api),
         )
         .await?;
         let mut revoke = vec![("revoked", evidence.revoked)];

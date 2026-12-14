@@ -80,7 +80,8 @@ record door and bounds both target kinds from that server observation.
 Changing the declaration cannot renew the bound. The original waiting_on
 field remains the owner's declaration; the watch writes only its own receipt.
 """
-version = 4
+version = 5
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-19" }
 [[rule.do]]
 handler = "jobs.idle_actor_watch"

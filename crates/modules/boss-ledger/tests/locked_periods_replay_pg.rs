@@ -18,6 +18,9 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "support/locked_year.rs"]
+mod locked_year;
+
 fn payload(id: &str, day: &str, cents: i64) -> Value {
     json!({
         "id": id,
@@ -102,6 +105,18 @@ async fn lock(db: &TestDb, period: Uuid) {
     lock_period(&db.pool, period, "emp-founder", &stamp, "test")
         .await
         .unwrap();
+    drain(db).await;
+}
+
+/// Lock the year as its reviewed close leaves it: the month lock refuses
+/// a year (review B1 of car 84767b8b), and this test's subject is the
+/// lock, not the close.
+async fn lock_year(db: &TestDb, year: Uuid) {
+    locked_year::lock_as_closed(&db.pool, year).await;
+    drain(db).await;
+}
+
+async fn drain(db: &TestDb) {
     boss_events::outbox::drain_outbox_once(
         &db.pool,
         &(boss_testing::RecordingEventBus::new() as std::sync::Arc<dyn boss_core::port::EventBus>),
@@ -341,7 +356,7 @@ async fn a_locked_years_closing_entry_survives_while_december_is_open() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    lock(&db, year).await;
+    lock_year(&db, year).await;
     let (entry, all) = (rows(&db, year).await, rollup(&db).await);
 
     rebuild_facts(&db.pool).await.unwrap();

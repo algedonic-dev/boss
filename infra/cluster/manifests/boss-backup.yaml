@@ -1,8 +1,8 @@
 # Nightly pg_dump of the cluster BOSS database — the system of
 # record gets backups on day one (David, 2026-08-12).
 #
-# Dump to a Longhorn PVC (at most three: protect the last verified dump
-# and one newer candidate before writing the next), then upload the fresh
+# Dump to a Longhorn PVC (at most two: only the last verified dump stays
+# while the next is written, design 4432148f), then upload the fresh
 # dump offsite to a GCS bucket. A failed upload fails the Job loudly —
 # an offsite copy that silently stops is worse than none.
 #
@@ -50,15 +50,73 @@
 # boss-files-gc deletes bytes only when their last ref was soft-deleted
 # more than 30 days earlier (DEFAULT_GC_GRACE_DAYS). So the newest
 # archive holds every object any dump younger than 30 days points to —
-# and every dump either copy keeps (three here, 21 in the bucket) is. Each
+# and every dump either copy keeps (two here, 21 in the bucket) is. Each
 # archive is a FULL copy, so keeping one per bucket dump would fill this
-# volume long before the dumps did; three are kept on each side, enough
-# to survive a bad night.
+# volume long before the dumps did. The bucket keeps three, enough to
+# survive a bad night; this volume keeps ONE, the archive the run just
+# verified (design 494c442d Q2, 2026-12-06; the bucket already holds the
+# older two). Because it keeps one, an archive listing under half the
+# objects of the last verified one (.latest-files-objects) is refused
+# rather than allowed to replace it: an emptied store would otherwise
+# archive as empty, pass, and prune the last full copy (design 4432148f
+# D3).
+#
+# TWO LOCAL DUMPS, ON MEASURED SIZES (design 4432148f, David
+# 2026-12-07). 494c442d sized its retention on 1.6 GiB dumps; the
+# nightly dump was 17G on 2026-11-25 and 24G on 2026-12-06 (the size on
+# each maintenance-backup packet), so the three local dumps kept then
+# were about 70 of the 80.36 GiB used and, by subtraction, the archives
+# nearer 3 GiB each than 13 (the first run printing the tally below,
+# 2026-12-07 09:10Z, had not been read when this was written). So this
+# volume keeps two dumps, not three (the dump leg's prune). That buys
+# weeks, not a fix: the dump grows about 0.6 GiB a night, which is
+# backlog aeadabe5.
+#
+# WHAT FILLS THIS VOLUME IS PRINTED, NOT GUESSED (design 494c442d Q1).
+# Every run's open-packet leg prints a tally of /backup by class —
+# dumps, partial dumps, file-store archives, markers, other — in count
+# and bytes, beside its start sample and before any leg writes or
+# prunes, so the night's log names what accumulated before the run
+# cleans it up.
+#
+# WHAT GROWS IN THE DATABASE IS RECORDED, NOT GUESSED (backlog
+# aeadabe5; design 4432148f Q2). The same leg reads the database's size
+# and its largest relations (heap, toast, indexes and a row estimate),
+# read-only and before the dump, prints them as `backup relations:`
+# lines and records them on the run step as relation_sample, beside
+# filesystem_sample, dump and size. The tally says what fills this
+# volume; this says which table fills the dump.
 #
 # boss-files is ReadWriteOnce, so this pod runs beside deploy/boss (the
 # podAffinity below); a run while that pod is down waits until it is
 # back. The four consumers of the root are held equal by
 # crates/core/boss-testing/tests/the_file_store_rides_a_declared_volume.rs.
+#
+# THE BREAK-GLASS CREDENTIALS, ENCRYPTED (backlog c8dd1293, design
+# c950d7ca decided 2026-12-08). David's plan A (e24e0dfb
+# decision_20261204) makes this nightly GCS copy the cover for losing
+# w-3, and the boss-auth volume (credentials.toml, the break-glass
+# password rows, until e9703d8f retires it) had none. So the `auth` leg
+# archives it, stamped like the dump, and ENCRYPTS it with age to ONE
+# public recipient committed in the tree (infra/cluster/
+# backup-recipient.txt, a post-quantum hybrid age1pq1 recipient that
+# David generated on 2026-12-14; the private half is on his recovery
+# stick and on no host). The bucket has no versioning yet and the
+# writer key can read it (cd4e67d5), so a plaintext there would put
+# every break-glass row one key away: without the recipient the leg
+# refuses, and since the legs are initContainers nothing uploads that
+# night. The boss image carries age (pinned in infra/oss-quickstart/
+# Dockerfile, which proves at build time that it encrypts to that file)
+# and the recipient at /opt/boss/infra/cluster/. The plaintext archive
+# lives only in the pod's memory-backed /dev/shm, for the seconds before
+# it is encrypted. The `auth` leg runs as uid 1500 and seals into an
+# emptyDir; the root `auth-publish` leg, which sees only ciphertext,
+# puts it on this volume (root:root 0755, no fsGroup), and the offsite
+# leg uploads it BEFORE the dump. Three are kept here and three in
+# the bucket: it is point-in-time file state like boss-files, and a few kilobytes.
+# check-gcs-backup reads the ciphertext back beside the dump and never
+# decrypts it. The leg, its check and its restore line go when
+# e9703d8f's car retires credentials.toml.
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -69,13 +127,17 @@ spec:
   accessModes: ["ReadWriteOnce"]
   resources:
     requests:
-      # 80Gi since the approved expansion a6bb0366 (2026-11-06): estate
-      # alarm cddc5a07 read 7.0 GiB free of 39.2 against a 7.8 floor.
-      # The policy is exact, so this line must equal the live claim or
-      # every instance-volumes comparison reads drift; it never shrinks,
-      # which Kubernetes refuses and which stops the converge. Pinned by
+      # 100Gi since ops-request 3503e33b (expand-instance-volume,
+      # 2026-11-28), whose tree write-back failed and is written here by
+      # design 494c442d Q3 (backlog f4f6576b); 80Gi before it, from
+      # a6bb0366 (2026-11-06, alarm cddc5a07). 100Gi is the expansion
+      # door's ceiling, so this volume is now kept by retention, not by
+      # growing it (see the header). The policy is exact, so this line
+      # must equal the live claim or every instance-volumes comparison
+      # reads drift; it never shrinks, which Kubernetes refuses and
+      # which stops the converge. Pinned by
       # the_file_store_rides_a_declared_volume.rs.
-      storage: 80Gi
+      storage: 100Gi
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -150,6 +212,157 @@ spec:
                     || echo "open-packet: the packet did not open (exit $?) — the backup runs anyway; only this run's visibility is lost" >&2
                   bash /usr/local/bin/boss-filesystem-sample.sh maintenance-backup run boss-backups /backup start \
                     || echo 'WARNING: mounted start sample was not recorded; filesystem health remains blind' >&2
+                  # THE TALLY (design 494c442d Q1, estate alarm fdde3291):
+                  # what fills /backup, by class, in count and bytes,
+                  # read before any leg writes or prunes, so the log
+                  # names what accumulated rather than what the run left.
+                  # Read-only, like this whole leg, and visibility only:
+                  # a failed read says INCOMPLETE and the backup runs on.
+                  # lost+found is the filesystem's, root's alone (0700),
+                  # and this image runs as uid 1500, so it is left
+                  # unread by name rather than turn every night's read
+                  # into a partial one.
+                  TALLY=$(mktemp "${TMPDIR:-/tmp}/volume-tally.XXXXXX") || TALLY=
+                  TALLY_OF='backup tally:'
+                  if [ -z "$TALLY" ] || ! find /backup -mindepth 1 -path /backup/lost+found -prune -o -type f -printf '%s %P\n' > "$TALLY"; then
+                    TALLY_OF='backup tally (INCOMPLETE, a lower bound):'
+                    echo 'WARNING: /backup was not read whole; the tally below counts only what was read' >&2
+                  fi
+                  declare -A count=() bytes=()
+                  for class in dumps partials archives markers other total; do count[$class]=0; bytes[$class]=0; done
+                  while read -r size name; do
+                    # A name carrying a newline splits into a line with
+                    # no size; under set -u its arithmetic would end this
+                    # leg, so it is counted as unread instead.
+                    case "$size" in ''|*[!0-9]*) TALLY_OF='backup tally (INCOMPLETE, a lower bound):'; continue ;; esac
+                    case "$name" in
+                      */*) class=other ;;
+                      boss-files-*.tar.gz|boss-auth-*.tar.gz.age) class=archives ;;
+                      boss-*.sql.gz) class=dumps ;;
+                      .boss-*.partial.*) class=partials ;;
+                      .latest|.latest-files|.latest-files-objects|.latest-auth) class=markers ;;
+                      *) class=other ;;
+                    esac
+                    # 10#: a size read as base ten. GNU find prints %s
+                    # with no leading zero, but bash reads 089 as a bad
+                    # octal and exits, and a failed initContainer stops
+                    # the whole backup (design 4432148f D4).
+                    for c in "$class" total; do
+                      count[$c]=$((count[$c] + 1)); bytes[$c]=$((bytes[$c] + 10#$size))
+                    done
+                  done < "${TALLY:-/dev/null}"
+                  for class in dumps partials archives markers other total; do
+                    echo "$TALLY_OF $class count=${count[$class]} bytes=${bytes[$class]}"
+                  done
+                  if [ -n "$TALLY" ]; then rm -f -- "$TALLY"; fi
+                  # THE LARGEST RELATIONS (backlog aeadabe5; design
+                  # 4432148f Q2, David 2026-12-07). The dump grew from 17G
+                  # (2026-11-25) to 24G (2026-12-06) and no read surface
+                  # gave every table's size, so the one measurement of
+                  # which table grows was by hand (audit_log at 28.2 GiB,
+                  # 2026-12-07 06:07Z) and could not see the rest. So each
+                  # night reads the database's size and its RELATIONS_TOP
+                  # largest tables by pg_total_relation_size (heap + toast
+                  # + indexes; a toast table counts inside its owner, so
+                  # only tables and materialized views are ranked), before
+                  # the dump, prints them, and records them on the run step
+                  # as relation_sample, beside filesystem_sample and through
+                  # the same metadata-only door: the table that grows is
+                  # two nights' packets compared, not a query run by hand.
+                  # Bounded by RELATIONS_TOP, in the query and again here.
+                  # Visibility only, like the tally: a read-only
+                  # transaction under its own deadlines, and a read that
+                  # fails says UNREAD, on the log and on the record, and
+                  # the backup runs on.
+                  RELATIONS_TOP=15
+                  REL_SQL="SELECT * FROM (
+                      SELECT 'database' AS kind, pg_database_size(current_database()) AS total,
+                             0::bigint, 0::bigint, 0::bigint, 0::bigint, current_database()::text
+                      UNION ALL
+                      (SELECT 'relation', pg_total_relation_size(c.oid), pg_relation_size(c.oid),
+                              CASE WHEN c.reltoastrelid = 0 THEN 0
+                                   ELSE pg_total_relation_size(c.reltoastrelid) END,
+                              pg_indexes_size(c.oid), GREATEST(c.reltuples, 0)::bigint,
+                              n.nspname || '.' || c.relname
+                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.relkind IN ('r', 'm')
+                        ORDER BY 2 DESC LIMIT $RELATIONS_TOP)
+                    ) s ORDER BY kind <> 'database', total DESC"
+                  REL_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+                  REL_OUT=$(mktemp "${TMPDIR:-/tmp}/relations.XXXXXX") || REL_OUT=
+                  REL_ROWS=$(mktemp "${TMPDIR:-/tmp}/relation-rows.XXXXXX") || REL_ROWS=
+                  REL_UNREAD='' REL_DB='' REL_DB_BYTES=''
+                  if [ -z "$REL_OUT" ] || [ -z "$REL_ROWS" ]; then
+                    REL_UNREAD='no scratch file to read the sample into'
+                  elif [ -z "${DATABASE_URL:-}" ]; then
+                    REL_UNREAD='DATABASE_URL is not set in this container'
+                  else
+                    PGCONNECT_TIMEOUT=10 \
+                    PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60s -c lock_timeout=5s' \
+                      timeout -k 5 90 psql "$DATABASE_URL" -X -q -A -t -F ' ' -v ON_ERROR_STOP=1 \
+                        -c "$REL_SQL" > "$REL_OUT" 2> "$REL_OUT.err"
+                    rc=$?
+                    if [ "$rc" -ne 0 ]; then
+                      REL_UNREAD="psql exit $rc: $(head -c 300 "$REL_OUT.err" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+                    fi
+                  fi
+                  # Each row is five figures and a name. One that is not
+                  # is named rather than counted, and the rows that read
+                  # are kept, marked INCOMPLETE.
+                  REL_N=0
+                  while read -r kind total heap toast idx rows name; do
+                    bad=''
+                    for v in "$total" "$heap" "$toast" "$idx" "$rows"; do
+                      case "$v" in ''|*[!0-9]*) bad=1 ;; esac
+                    done
+                    if [ -n "$bad" ] || [ -z "$name" ]; then
+                      REL_UNREAD="${REL_UNREAD:+$REL_UNREAD; }a row was not five figures and a name: $kind $total $heap $toast $idx $rows $name"
+                      continue
+                    fi
+                    case "$kind" in
+                      database) REL_DB=$name REL_DB_BYTES=$total ;;
+                      relation)
+                        if [ "$REL_N" -lt "$RELATIONS_TOP" ]; then
+                          REL_N=$((REL_N + 1))
+                          echo "$total $heap $toast $idx $rows $name" >> "$REL_ROWS"
+                        fi ;;
+                      *) REL_UNREAD="${REL_UNREAD:+$REL_UNREAD; }a row of no known kind: $kind" ;;
+                    esac
+                  done < "${REL_OUT:-/dev/null}"
+                  if [ -z "$REL_UNREAD" ]; then
+                    REL_OF='backup relations:'
+                  elif [ -n "$REL_DB" ] || [ -s "${REL_ROWS:-/dev/null}" ]; then
+                    REL_OF='backup relations (INCOMPLETE):'
+                  else
+                    REL_OF='backup relations (UNREAD):'
+                  fi
+                  if [ -n "$REL_DB" ]; then echo "$REL_OF database $REL_DB bytes=$REL_DB_BYTES"; fi
+                  while read -r total heap toast idx rows name; do
+                    echo "$REL_OF $name total=$total heap=$heap toast=$toast indexes=$idx rows=$rows"
+                  done < "${REL_ROWS:-/dev/null}"
+                  if [ -n "$REL_UNREAD" ]; then echo "$REL_OF $REL_UNREAD"; fi
+                  # Every key is written every night, null when unread: the
+                  # step door deep-merges onto a reused packet's step, and a
+                  # key left out would keep an earlier night's value.
+                  REL_REC=$(mktemp "${TMPDIR:-/tmp}/relation-sample.XXXXXX") || REL_REC=
+                  if [ -n "$REL_REC" ] && jq -nc --arg at "$REL_AT" --argjson top "$RELATIONS_TOP" \
+                      --arg db "$REL_DB" --arg db_bytes "$REL_DB_BYTES" --arg unread "$REL_UNREAD" \
+                      --rawfile rows "${REL_ROWS:-/dev/null}" '
+                      {relation_sample: {schema: 1, observed_at: $at, top: $top,
+                        database: (if $db == "" then null else $db end),
+                        database_bytes: (if $db_bytes == "" then null else ($db_bytes | tonumber) end),
+                        relations: [$rows | split("\n")[] | select(length > 0) | split(" ")
+                          | {name: (.[5:] | join(" ")), total_bytes: (.[0] | tonumber),
+                             heap_bytes: (.[1] | tonumber), toast_bytes: (.[2] | tonumber),
+                             index_bytes: (.[3] | tonumber), rows_estimate: (.[4] | tonumber)}],
+                        unread: (if $unread == "" then null else $unread[:1000] end)}}' > "$REL_REC"; then
+                    BOSS_RUN_SUMMARY_FILE="$REL_REC" BOSS_STEP_METADATA_ONLY=1 \
+                      bash /usr/local/bin/boss-step.sh maintenance-backup run \
+                      || echo 'WARNING: the relation sample was not recorded on the packet; the lines above hold it' >&2
+                  else
+                    echo 'WARNING: the relation sample could not be written as JSON; the lines above hold it' >&2
+                  fi
+                  rm -f -- ${REL_OUT:+"$REL_OUT" "$REL_OUT.err"} ${REL_ROWS:+"$REL_ROWS"} ${REL_REC:+"$REL_REC"}
                   exit 0
               env:
                 - name: BOSS_FS_NAMESPACE
@@ -170,6 +383,13 @@ spec:
                 # every_maintenance_wrap_caller_retries_its_open.rs.
                 - name: BOSS_WRAP_OPEN_RETRY
                   value: "3"
+                # The relation sample's read (backlog aeadabe5): the same
+                # Secret the dump leg reads, in a read-only transaction.
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: boss-secrets
+                      key: database-url
                 # The hosts its packet writes may carry the estate machine
                 # token to, besides loopback: this namespace's Services, by
                 # suffix (backlog 2ee29275; the car-4 checklist on 2710c8fc
@@ -192,12 +412,41 @@ spec:
                   if [ -e "$FINAL" ] || [ -L "$FINAL" ]; then
                     echo "REFUSED: this dump name already exists: $FINAL" >&2; exit 1
                   fi
-                  # Keep two existing dumps BEFORE creating the third.
-                  # Age is not count: retries can fill this volume in a
-                  # day, and pruning after a full-volume failure never
-                  # runs (06fea058). Names carry UTC order; mtimes can
-                  # change during a restore. Only regular dump files in
-                  # this mount are eligible, never archives or symlinks.
+                  # Sweep LEAKED partial dumps (design 494c442d Q2,
+                  # backlog 71b7bc54). The EXIT trap below removes this
+                  # attempt's partial, but a SIGKILL (OOM, eviction, a
+                  # node lost) skips every trap, and no prune matched the
+                  # name, so each killed night stayed here for good. Only
+                  # STALE ones go: untouched for a day (-mtime +0, which
+                  # this image's find already runs nightly as -mtime).
+                  # A live pg_dump writes its partial continuously, a
+                  # second scheduled run is refused by concurrencyPolicy
+                  # Forbid, and this run's own partial is created below,
+                  # after the sweep, so neither is ever a candidate. Only
+                  # regular files in this mount, never a symlink. Loudly.
+                  find /backup -maxdepth 1 -type f -name '.boss-*.partial.*' -mtime +0 -print -delete
+                  # Keep ONE existing dump, the verified .latest, BEFORE
+                  # creating the next, so the volume holds two at the
+                  # peak and never fewer than one verified copy (design
+                  # 4432148f Q1, David 2026-12-07: a dump is 24 GiB, and
+                  # three of them were about 70 of the 80.36 GiB used).
+                  # Fewer is refused: the only verified copy would go
+                  # before its replacement exists. Age is not count:
+                  # retries can fill this volume in a day, and pruning
+                  # after a full-volume failure never runs (06fea058).
+                  # Only regular dump files in this mount are eligible,
+                  # never archives or symlinks.
+                  # KEEP_DUMPS is the count the volume holds after the
+                  # run, the verified .latest and tonight's among them,
+                  # so the prune keeps KEEP_DUMPS - 2 others. It is the
+                  # one line that states the count: the recovery sheet
+                  # reads it (infra/recovery/re-entry.toml), so the paper
+                  # and the prune cannot disagree (gate 674e0184 went red
+                  # when the line it read was deleted).
+                  KEEP_DUMPS=2
+                  if [ "$KEEP_DUMPS" -lt 2 ]; then
+                    echo "REFUSED: KEEP_DUMPS=$KEEP_DUMPS would prune the only verified dump before its replacement exists" >&2; exit 1
+                  fi
                   PRUNE=$(mktemp "${TMPDIR:-/tmp}/pg-retention.XXXXXX")
                   PENDING=
                   trap 'rm -f "$PRUNE"; if [ -n "$PENDING" ]; then rm -f -- "$PENDING"; fi' EXIT
@@ -219,10 +468,10 @@ spec:
                     fi
                     gzip -t "$GOOD"
                     gzip -dc "$GOOD" | tail -5 | grep -q 'PostgreSQL database dump complete'
-                    kept=0
+                    others=$((KEEP_DUMPS - 2))
                     while IFS= read -r old; do
                       if [ "$old" = "$GOOD" ]; then continue; fi
-                      if [ "$kept" -lt 1 ]; then kept=$((kept + 1)); continue; fi
+                      if [ "$others" -gt 0 ]; then others=$((others - 1)); continue; fi
                       echo "pruning $old before next dump; protected $GOOD"
                       rm -- "$old"
                     done < "$PRUNE"
@@ -294,13 +543,188 @@ spec:
                     echo "files: $FOUT lists $GOT objects; the store held $WANT before it was written" >&2
                     exit 1
                   fi
+                  # AND AGAINST THE LAST VERIFIED ARCHIVE (design 4432148f
+                  # D3, backlog 78b7bfd4). WANT is the live store's count,
+                  # so an emptied store counts 0, its empty archive passes
+                  # the check above, and the prune below then deletes the
+                  # last full copy on this volume. So the count of the
+                  # last archive that verified is kept in a marker, and
+                  # an archive listing under HALF of it is refused (zero
+                  # under any nonzero count is under half): the store is
+                  # content-addressed and boss-files-gc deletes bytes only
+                  # 30 days after their last ref went, so an honest night
+                  # loses a small fraction, and a halving is a damaged or
+                  # wrong store. Refused before either marker is rewritten
+                  # and before the prune, so the archive before it stays.
+                  # A first run, with no marker, has only the check above.
+                  LASTN=/backup/.latest-files-objects
+                  if [ -e "$LASTN" ] || [ -L "$LASTN" ]; then
+                    if [ ! -f "$LASTN" ] || [ -L "$LASTN" ]; then
+                      echo "files: REFUSED: $LASTN is not a regular file; nothing pruned" >&2; exit 1
+                    fi
+                    LAST=$(cat "$LASTN")
+                    case "$LAST" in
+                      ''|*[!0-9]*) echo "files: REFUSED: $LASTN holds no object count; nothing pruned" >&2; exit 1 ;;
+                    esac
+                    if [ $((GOT * 2)) -lt "$LAST" ]; then
+                      echo "files: REFUSED: $FOUT lists $GOT objects, under half of the $LAST the last verified archive listed ($LASTN); nothing pruned, the archive before it kept" >&2
+                      exit 1
+                    fi
+                  fi
+                  echo "$GOT" > "$LASTN.new"
+                  mv -f -- "$LASTN.new" "$LASTN"
                   echo "$FOUT" > /backup/.latest-files
                   echo "archived $FOUT ($GOT objects, $(du -h "$FOUT" | cut -f1)), verified"
-                  # Retention: three archives (see the header). Loudly.
-                  find /backup -name 'boss-files-*.tar.gz' -mtime +2 -print -delete
+                  # Retention: ONE archive, the one verified above (see the
+                  # header; design 494c442d Q2). By count and name, never
+                  # by age: -mtime +2 kept every retried run's archive for
+                  # three days. Reached only after the verification above
+                  # passed (set -e), so a night whose archive fails keeps
+                  # the archive before it and the volume is never left
+                  # without a good one. Only regular files in this mount,
+                  # never a symlink. Loudly.
+                  find /backup -maxdepth 1 -type f -name 'boss-files-*.tar.gz' > "${TMPDIR:-/tmp}/archives.list"
+                  while IFS= read -r old; do
+                    if [ "$old" = "$FOUT" ]; then continue; fi
+                    echo "pruning $old; kept the verified $FOUT"
+                    rm -- "$old"
+                  done < "${TMPDIR:-/tmp}/archives.list"
               volumeMounts:
                 - {name: backups, mountPath: /backup}
                 - {name: file-store, mountPath: /var/lib/boss/files, readOnly: true}
+            # THE BREAK-GLASS CREDENTIALS (see the header; backlog
+            # c8dd1293). The boss image, because it carries the pinned
+            # age and the tree's recipient file, and runs as uid 1500:
+            # the uid the gateway writes credentials.toml as (0600, its
+            # local_auth save), so the read needs no privilege and no
+            # fsGroup (design c950d7ca decision 2).
+            #
+            # IT NEVER WRITES /backup (review of car c00a39a8, F1). The
+            # boss-backups volume mounts root:root 0755 and this pod
+            # sets no fsGroup, so a uid-1500 write there is refused, and
+            # a refused leg stops the pod before any upload. So this leg
+            # seals the archive into its own emptyDir, `auth-sealed`,
+            # and the root `auth-publish` leg after it, which never
+            # reads credentials.toml, puts the ciphertext on the volume.
+            # Neither leg gains a privilege: no fsGroup, no root read.
+            - name: auth
+              image: 10.20.0.15:3000/david/boss:latest
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  # The recipient, or nothing ships (design c950d7ca Q1):
+                  # one line, one age recipient. An image without it is
+                  # refused here, before anything is read or written.
+                  RECIPIENT=/opt/boss/infra/cluster/backup-recipient.txt
+                  if [ ! -f "$RECIPIENT" ] || [ -L "$RECIPIENT" ] \
+                      || [ "$(wc -l < "$RECIPIENT")" -ne 1 ] \
+                      || ! grep -qxE 'age1[0-9a-z]+' "$RECIPIENT"; then
+                    echo "auth: REFUSED: $RECIPIENT is not one age recipient line; nothing archived, nothing uploads in clear" >&2
+                    exit 1
+                  fi
+                  # The volume, or nothing, as the files leg refuses an
+                  # absent store: an empty archive is not a backup.
+                  test -d /var/lib/boss/auth || { echo "auth: /var/lib/boss/auth is not mounted — the boss-auth volume is not in this pod" >&2; exit 1; }
+                  if [ ! -f /var/lib/boss/auth/credentials.toml ] || [ ! -r /var/lib/boss/auth/credentials.toml ]; then
+                    echo "auth: REFUSED: /var/lib/boss/auth/credentials.toml is absent or unreadable by uid $(id -u)" >&2
+                    exit 1
+                  fi
+                  # Paired with the dump THIS run produced, by its stamp.
+                  STAMP=$(basename "$(cat /backup/.latest)" .sql.gz)
+                  STAMP=${STAMP#boss-}
+                  SEALED=/auth-sealed/boss-auth-${STAMP}.tar.gz.age
+                  if [ -e "$SEALED" ] || [ -L "$SEALED" ]; then
+                    echo "auth: REFUSED: this archive name already exists: $SEALED" >&2; exit 1
+                  fi
+                  # The plaintext lives in memory (/dev/shm), never on a
+                  # disk, and EXIT removes it and any unfinished
+                  # ciphertext. The ciphertext is written only to this
+                  # pod's emptyDir, which goes with the pod.
+                  PLAIN='' PENDING=''
+                  trap 'rm -f -- ${PLAIN:+"$PLAIN"} ${PENDING:+"$PENDING"}' EXIT
+                  PLAIN=$(mktemp /dev/shm/boss-auth.XXXXXX)
+                  tar -czf "$PLAIN" -C /var/lib/boss/auth credentials.toml
+                  # VERIFY THE PLAINTEXT before it is sealed: nothing can
+                  # list the ciphertext back without the private key.
+                  gzip -t "$PLAIN"
+                  LISTED=$(tar -tzf "$PLAIN")
+                  if [ "$LISTED" != credentials.toml ]; then
+                    echo "auth: REFUSED: the archive lists '$LISTED', not credentials.toml alone" >&2; exit 1
+                  fi
+                  PENDING=$(mktemp "/auth-sealed/.boss-auth-${STAMP}.partial.XXXXXX")
+                  age -R "$RECIPIENT" -o "$PENDING" "$PLAIN"
+                  # An age file opens with its version line; anything else
+                  # is not ciphertext and must never reach the bucket.
+                  HEADER=''
+                  IFS= read -r HEADER < "$PENDING" || true
+                  if [ "$HEADER" != 'age-encryption.org/v1' ]; then
+                    echo "auth: REFUSED: age wrote no age file; nothing uploads" >&2; exit 1
+                  fi
+                  mv -- "$PENDING" "$SEALED"
+                  PENDING=''
+                  echo "sealed $SEALED, encrypted to $RECIPIENT; auth-publish puts it on the backups volume"
+              volumeMounts:
+                - {name: backups, mountPath: /backup, readOnly: true}
+                - {name: auth-store, mountPath: /var/lib/boss/auth, readOnly: true}
+                - {name: auth-sealed, mountPath: /auth-sealed}
+            # PUBLISH THE SEALED ARCHIVE (review of car c00a39a8, F1).
+            # Root, as the dump and files legs are, because it writes
+            # the root-owned volume. It sees only ciphertext: the
+            # boss-auth volume is not mounted here. It checks the age
+            # header again, publishes through a partial named like the
+            # dump's (the dump leg's sweep takes one a SIGKILL leaked),
+            # writes .latest-auth, and keeps KEEP_AUTH.
+            - name: auth-publish
+              image: 10.20.0.15:3000/david/postgres:16-alpine
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  STAMP=$(basename "$(cat /backup/.latest)" .sql.gz)
+                  STAMP=${STAMP#boss-}
+                  SEALED=/auth-sealed/boss-auth-${STAMP}.tar.gz.age
+                  AOUT=/backup/boss-auth-${STAMP}.tar.gz.age
+                  if [ ! -f "$SEALED" ] || [ -L "$SEALED" ] || [ ! -s "$SEALED" ]; then
+                    echo "auth-publish: REFUSED: no sealed archive stamped beside tonight's dump: $SEALED" >&2; exit 1
+                  fi
+                  if [ -e "$AOUT" ] || [ -L "$AOUT" ]; then
+                    echo "auth-publish: REFUSED: this archive name already exists: $AOUT" >&2; exit 1
+                  fi
+                  HEADER=''
+                  IFS= read -r HEADER < "$SEALED" || true
+                  if [ "$HEADER" != 'age-encryption.org/v1' ]; then
+                    echo "auth-publish: REFUSED: $SEALED is not an age file; nothing published" >&2; exit 1
+                  fi
+                  PENDING=''
+                  trap 'rm -f -- ${PENDING:+"$PENDING"}' EXIT
+                  PENDING=$(mktemp "/backup/.boss-auth-${STAMP}.partial.XXXXXX")
+                  cp -- "$SEALED" "$PENDING"
+                  if ! cmp -s -- "$SEALED" "$PENDING"; then
+                    echo "auth-publish: REFUSED: the copy on the volume differs from the sealed archive" >&2; exit 1
+                  fi
+                  mv -- "$PENDING" "$AOUT"
+                  PENDING=''
+                  echo "$AOUT" > /backup/.latest-auth
+                  echo "published $AOUT ($(du -h "$AOUT" | cut -f1))"
+                  # Retention: KEEP_AUTH on this volume, tonight's among
+                  # them (design c950d7ca decision 1), by name order, which
+                  # is chronological, never by age. Reached only after the
+                  # archive verified, so a failed night keeps the ones
+                  # before it. Only regular files in this mount. Loudly.
+                  KEEP_AUTH=3
+                  find /backup -maxdepth 1 -type f -name 'boss-auth-*.tar.gz.age' > "${TMPDIR:-/tmp}/auth.list"
+                  LC_ALL=C sort -r -o "${TMPDIR:-/tmp}/auth.list" "${TMPDIR:-/tmp}/auth.list"
+                  others=$((KEEP_AUTH - 1))
+                  while IFS= read -r old; do
+                    if [ "$old" = "$AOUT" ]; then continue; fi
+                    if [ "$others" -gt 0 ]; then others=$((others - 1)); continue; fi
+                    echo "pruning $old; kept $AOUT and the newest before it"
+                    rm -- "$old"
+                  done < "${TMPDIR:-/tmp}/auth.list"
+              volumeMounts:
+                - {name: backups, mountPath: /backup}
+                - {name: auth-sealed, mountPath: /auth-sealed, readOnly: true}
             # THE OFFSITE LEG. This was the Pod's one main container
             # until the packet wiring landed; it is an initContainer now
             # for one reason — so a container that runs AFTER it can
@@ -318,6 +742,27 @@ spec:
                   gcloud auth activate-service-account --key-file=/gcs/sa.json --quiet
                   OUT=$(cat /backup/.latest)
                   test -s "$OUT"
+                  # The break-glass archive (backlog c8dd1293) is checked
+                  # BEFORE anything uploads: it ships only as an age file
+                  # stamped beside tonight's dump, never a plaintext and
+                  # never another night's file.
+                  AOUT=$(cat /backup/.latest-auth)
+                  test -s "$AOUT"
+                  ASTAMP=$(basename "$OUT" .sql.gz)
+                  if [ "$(basename "$AOUT")" != "boss-auth-${ASTAMP#boss-}.tar.gz.age" ]; then
+                    echo "offsite: REFUSED: $AOUT is not the encrypted auth archive stamped beside $OUT; nothing uploaded" >&2; exit 1
+                  fi
+                  AHEADER=''
+                  IFS= read -r AHEADER < "$AOUT" || true
+                  if [ "$AHEADER" != 'age-encryption.org/v1' ]; then
+                    echo "offsite: REFUSED: $AOUT is not an age file; nothing uploaded" >&2; exit 1
+                  fi
+                  # The encrypted break-glass archive FIRST (review of car
+                  # c00a39a8, F4): check-gcs-backup reads it beside the
+                  # newest dump, so the dump must never be in the bucket
+                  # before it, or a healthy run reads FAILED mid-upload.
+                  gcloud storage cp "$AOUT" "gs://${BUCKET}/$(basename "$AOUT")"
+                  echo "uploaded $(basename "$AOUT") to gs://${BUCKET}"
                   gcloud storage cp "$OUT" "gs://${BUCKET}/$(basename "$OUT")"
                   echo "uploaded $(basename "$OUT") to gs://${BUCKET}"
                   # The file-store archive this run produced, the same way.
@@ -328,7 +773,8 @@ spec:
                   # prune PATTERN KEEP. Dumps keep 21 — three weeks, the
                   # count the retired boss-gcp receiver kept, so the leg's
                   # retirement shortened no history; file-store archives
-                  # keep 3 (see the header).
+                  # keep 3 (see the header), and so do the encrypted auth
+                  # archives (design c950d7ca decision 1).
                   # Prune by NAME order, which is chronological because the
                   # stamp is %Y%m%d-%H%M%S — never by listing order.
                   prune() {
@@ -343,7 +789,8 @@ spec:
                   }
                   prune 'boss-.*\.sql\.gz$' 21
                   prune 'boss-files-.*\.tar\.gz$' 3
-                  echo "offsite copies now: $(gcloud storage ls "gs://${BUCKET}/" | grep -cE 'boss-.*\.sql\.gz$') dumps, $(gcloud storage ls "gs://${BUCKET}/" | grep -cE 'boss-files-.*\.tar\.gz$') file-store archives"
+                  prune 'boss-auth-.*\.tar\.gz\.age$' 3
+                  echo "offsite copies now: $(gcloud storage ls "gs://${BUCKET}/" | grep -cE 'boss-.*\.sql\.gz$') dumps, $(gcloud storage ls "gs://${BUCKET}/" | grep -cE 'boss-files-.*\.tar\.gz$') file-store archives, $(gcloud storage ls "gs://${BUCKET}/" | grep -cE 'boss-auth-.*\.tar\.gz\.age$') encrypted auth archives"
               volumeMounts:
                 - {name: backups, mountPath: /backup, readOnly: true}
                 - {name: gcs-key, mountPath: /gcs, readOnly: true}
@@ -381,11 +828,14 @@ spec:
                   # The file-store archive paired with it (gcs only).
                   FOUT=$(cat /backup/.latest-files 2>/dev/null || true)
                   FILES=$(basename "${FOUT:-unknown}")
-                  echo "close-packet: $DUMP ($SIZE), offsite gcs; $FILES to gcs"
+                  # The encrypted break-glass archive (backlog c8dd1293).
+                  AOUT=$(cat /backup/.latest-auth 2>/dev/null || true)
+                  AUTH=$(basename "${AOUT:-unknown}")
+                  echo "close-packet: $DUMP ($SIZE), offsite gcs; $FILES to gcs; $AUTH to gcs"
                   bash /usr/local/bin/boss-filesystem-sample.sh maintenance-backup run boss-backups /backup final \
                     || echo 'WARNING: mounted final sample was not recorded; filesystem health remains blind' >&2
                   /usr/local/bin/boss-step.sh maintenance-backup run \
-                      result=ok dump="$DUMP" size="$SIZE" offsite="gcs" files="$FILES" \
+                      result=ok dump="$DUMP" size="$SIZE" offsite="gcs" files="$FILES" auth="$AUTH" \
                     || echo "close-packet: the packet did not close (exit $?) — the dump is written, verified and uploaded; only this run's visibility is lost" >&2
                   exit 0
               env:
@@ -433,3 +883,16 @@ spec:
             # here: the backup copies them and never writes.
             - name: file-store
               persistentVolumeClaim: {claimName: boss-files, readOnly: true}
+            # credentials.toml (boss.yaml's boss-auth claim), read-only
+            # here: the auth leg encrypts a copy and never writes. RWO,
+            # on deploy/boss's node, which the podAffinity above puts
+            # this pod beside (backlog c8dd1293).
+            - name: auth-store
+              persistentVolumeClaim: {claimName: boss-auth, readOnly: true}
+            # The sealed boss-auth archive, between the uid-1500 `auth`
+            # leg that writes it and the root `auth-publish` leg that
+            # reads it (review of car c00a39a8, F1). The kubelet makes an
+            # emptyDir world-writable (mode 0777), so the leg writes it
+            # with no fsGroup. Ciphertext only, gone with the pod.
+            - name: auth-sealed
+              emptyDir: {}

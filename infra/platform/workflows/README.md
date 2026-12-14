@@ -203,8 +203,13 @@ that fulfils it under that kind's own owner; never both
 `station_tree::validate_protocol_subtree` judges every row and the
 station-tree pins hold the bundle to it, so moving a protocol to
 another owner names every step that would fall outside its new subtree
-(§8 rule 3). `at` is placement only: who may claim the step is still
-its `audience` and `executor`.
+(§8 rule 3). A live publish is held to the same: every publish door, the
+editor's dry run and `boss tenant check` refuse a step whose `at` names
+no active station or one outside the row's owner's subtree, naming the
+step (`workflow_lint::gate_active_at`). Only the bundle's check judges
+that a `fulfilled_by` names a protocol that exists, because a door holds
+one row and not the registry. `at` is placement only: who may claim the
+step is still its `audience` and `executor`.
 
 Engineering's protocols place every work step (sweep 2 of design
 c0ae096f, backlog baac0b65): a robot's work at `build`, a car's
@@ -212,7 +217,13 @@ c0ae096f, backlog baac0b65): a robot's work at `build`, a car's
 engineering's `review` stage, a boarding train at `loading-dock`, a
 train's PR and merge on the `forge` and its CI at `forge-ci`, a landed
 car's two debts at `probe-shed` and `landed-review`, a design's
-questions at `design-review` and its fold at `design`. A step that
+questions at `design-review` and its fold at `design`. Sweep 3 puts a
+protocol's experiment and its weekly retro at `design` as well, robot
+steps included, because that stage is where protocols are worked on;
+`build` holds the robot work that ships a car. `workflow-design`'s
+author, validate, approve and publish stand there too (backlog
+baac0b65, 2026-12-13); that row is held, so the placement goes live
+at the platform owner's signed publish. A step that
 waits on another packet hands off to it: a car's `gate` and a run's
 `verdict` are `fulfilled_by = "gate-run"`. An `at` never names a
 station whose own predicate refuses the packets standing at that step:
@@ -225,3 +236,42 @@ no honest station are named, each with its reason, in
 `ENGINEERING_UNPLACED` in `crates/core/boss-jobs/tests/station_tree.rs`,
 and `every_engineering_work_step_names_where_it_runs_or_why_not` refuses
 a new engineering step that is neither.
+
+A protocol engineering's `admission` station owns stands at admission,
+its own station (design 4c92860f q4, 2026-12-10): every work step of
+`marshal-a-car`, the frame admission admits with, names `at` =
+admission. `every_work_step_of_an_admission_protocol_stands_at_admission`
+reads the owner rather than a list, so a protocol admission comes to own
+is held to the same.
+
+Operations places a step an automation runs where that automation is
+provisioned (the first operations sweep of design c0ae096f, backlog
+baac0b65): a step whose `audience` names an automation row stands at
+the row's `station`, so every chore's `run` step, run by
+`automation:boss-step` or `automation:dev-scratch-reclaim`, stands at
+`estate`. Nothing lists the chores:
+`every_operations_step_an_automaton_runs_stands_at_its_host_station`
+reads both rows and names a new chore's `run` step that is not placed,
+and names, each with its reason, the steps whose automation stands
+outside operations' subtree.
+
+The steps of operations' protocols that a person or an agent works are
+held the way engineering's are (the second operations sweep, backlog
+baac0b65): `every_operations_work_step_names_where_it_runs_or_why_not`
+refuses an operations work step that names no station unless its
+protocol is in `OPERATIONS_UNPLACED` with its reason, and it re-checks
+that reason: a held kind still carries its file under
+`infra/platform/workflow-holds/`, and a row named for a signed publish
+is still one the server protects. The three protocols that keep a box
+by hand, `join-a-node`, `replace-a-disk` and
+`node-maintenance-window`, stand at `estate`, the hosts observed and
+kept. Design 4c92860f (2026-12-10) put eight more there, because each
+observes or acts on the hosts: `capacity-review`,
+`dns-zone-observation`, `factory-seat-alarm`,
+`inspect-a-github-installation`, `maintenance-sweep`,
+`regenerate-deployment`, `roll-the-dev-pod` and
+`runtime-roster-capture` (the third operations sweep).
+`incident` stands at `operations` itself, and finance's two ledger
+`run` steps, which `automation:boss-step` runs from `estate`, name no
+station and are listed with their reason in
+`FINANCE_AUTOMATA_HOSTED_ELSEWHERE` (design e7da3143).

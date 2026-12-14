@@ -172,7 +172,7 @@ pub trait AgentRunLog: Send + Sync {
         recorded_by: &boss_core::actor::ActorId,
     ) -> Result<RecordedRun, AgentRunError>;
 
-    /// Matching runs, newest finish first.
+    /// Matching runs, newest finish first, then run ID in ascending byte order.
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<AgentRun>, AgentRunError>;
 
     /// How many runs match `filter`, its `limit` aside — the listing's
@@ -192,7 +192,7 @@ pub trait AgentRunLog: Send + Sync {
         job_ids: &[uuid::Uuid],
     ) -> Result<std::collections::HashMap<uuid::Uuid, String>, AgentRunError>;
 
-    /// The rate card, model-ordered. Read-only on purpose — see
+    /// The rate card, by model in ascending byte order. Read-only on purpose — see
     /// `super::mod`'s doc comment for why a price is a tree change.
     async fn rate_card(&self) -> Result<Vec<RateCardRow>, AgentRunError>;
 
@@ -210,7 +210,7 @@ pub trait AgentRunLog: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<RunProfile, AgentRunError>;
 
-    /// Every profile read in `[since, until)`, oldest first.
+    /// Every profile read in `[since, until)`, oldest first, then run ID in ascending byte order.
     async fn list_profiles(
         &self,
         since: DateTime<Utc>,

@@ -2610,6 +2610,7 @@ mod tests {
             created: created.into(),
             carrier: true,
             judged_init: false,
+            inputs: Default::default(),
             finished: finished.then(|| Finished {
                 failed: true,
                 reason: "DeadlineExceeded".into(),

@@ -40,14 +40,24 @@
 # apps/web/src/it/tree/station-page.ts), and the seed refuses a declared
 # one. The retired department label is removed with its floor reader
 # (backlog aa82eb11); the station's parent places it in the tree.
+#
+# Version 8 (backlog b6c74d34, design d3870570 E2 and E7; bumped from the
+# LIVE newest, v7, read 2026-12-09 on GET /api/stations): repair leaves
+# Operations for Development (development.toml), because build and repair
+# are the same work in the same place, code changed in a workspace. One
+# `parent` edit, and a `placement` on Development's floor. Its name, `id`,
+# predicate and edge stay. d3870570 E7 retires it into Development as a
+# frame (design ac03ddee D8); until that frame exists it stands here as a
+# row. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "repair"
-version = 7
+version = 8
 id = "3304665a-841c-45af-bdc7-37357dcf9013"
-parent = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
+parent = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
 mode = "standing"
+placement = { x = 780, y = 560, w = 540, h = 220 }
 status = "active"
 title = "Repair — trains whose CI went red"
 kind = "group"

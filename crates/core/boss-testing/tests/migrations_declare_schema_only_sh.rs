@@ -626,11 +626,13 @@ fn the_cutover_is_one_fourteen_digit_stamp() {
             "step_plugins",
             "cadence_rules",
             "delivery_policy",
-            "automation_actors"
+            "automation_actors",
+            "priority_bands"
         ],
         "the registry list names the four registries 393d3234 moved — stations \
          (car 1), step_plugins (car 2), cadence_rules (car 3), delivery_policy \
-         (car 4) — and automation_actors, born a bundle (infra/platform/automations/, \
-         ddf0773e); a sixth arrives with its own bundle and pin: {tables:?}"
+         (car 4) — and automation_actors (infra/platform/automations/, ddf0773e) and \
+         priority_bands (infra/platform/priority-bands/, 9ca42fe5), each born a bundle; \
+         the next arrives with its own bundle and pin: {tables:?}"
     );
 }

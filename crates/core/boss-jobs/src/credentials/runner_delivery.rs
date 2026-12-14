@@ -4,7 +4,10 @@ use boss_core::publisher::EventStamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CredentialsError, receipt::RotationReceipt};
+use super::{
+    CredentialsError, credential_identity_matches, receipt::RotationReceipt,
+    valid_credential_fingerprint,
+};
 
 pub const PURPOSE: &str = "authenticated-runner-delivery";
 
@@ -19,7 +22,8 @@ pub struct InstalledCommand {
     pub secret_uid: String,
     pub precondition_version: String,
     pub value_length: usize,
-    pub last_eight: String,
+    pub last_eight: Option<String>,
+    pub fingerprint: Option<String>,
     pub replaced_staged_for: Value,
     pub carried_to_previous: Value,
     pub dropped_previous: Value,
@@ -37,7 +41,8 @@ struct Witness {
     host: String,
     uid: String,
     attempt: uuid::Uuid,
-    last_eight: String,
+    last_eight: Option<String>,
+    fingerprint: Option<String>,
     promoted: bool,
     commands: std::collections::BTreeMap<String, Value>,
 }
@@ -71,14 +76,6 @@ pub(crate) fn resolve_context(
     let packet = uuid::Uuid::parse_str(&packet).ok()?;
     let raw = read_slot_checked(&snapshot, &format!("{host}.recovery.{packet}.witness")).ok()??;
     let witness: Witness = serde_json::from_str(&raw).ok()?;
-    let last_eight: String = actual
-        .chars()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
     if witness.version != 1
         || witness.job_id != packet
         || witness.host != host
@@ -87,8 +84,11 @@ pub(crate) fn resolve_context(
         || witness.name.trim().is_empty()
         || witness.uid.trim().is_empty()
         || witness.attempt.is_nil()
-        || witness.last_eight != last_eight
-        || witness.last_eight.len() != 8
+        || !credential_identity_matches(
+            &actual,
+            witness.last_eight.as_deref(),
+            witness.fingerprint.as_deref(),
+        )
         || witness.promoted != (slot == "current")
         || !matches!(slot, "next" | "current")
         || witness.commands.len() != super::RotationPhase::ALL.len()
@@ -115,7 +115,11 @@ pub(crate) fn resolve_context(
         || command.secret_key != format!("{host}.next")
         || command.secret_uid != witness.uid
         || command.value_length != actual.len()
-        || command.last_eight != last_eight
+        || !credential_identity_matches(
+            &actual,
+            command.last_eight.as_deref(),
+            command.fingerprint.as_deref(),
+        )
         || command.delivery != "off-host"
         || command.precondition_version.is_empty()
         || command.precondition_version.len() > 128
@@ -133,9 +137,10 @@ pub(crate) fn resolve_context(
             .any(|value| {
                 !value.is_null()
                     && !value.as_str().is_some_and(|s| {
-                        s.len() == 8
-                            && s.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                        valid_credential_fingerprint(s)
+                            || (s.len() == 8
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
                     })
             })
     {
@@ -408,6 +413,64 @@ mod owner_order_tests {
     use crate::credentials::{
         CredentialRow, CredentialsRegistry, InMemoryCredentials, RotationPhase,
     };
+
+    #[test]
+    fn a_runner_delivery_accepts_legacy_and_fingerprint_evidence() {
+        let dir = boss_testing::scratch_dir("runner-delivery-identifier");
+        let packet = uuid::Uuid::new_v4();
+        let attempt = uuid::Uuid::new_v4();
+        let value = "fake-runner-generation-installed-on-forge";
+        let witness_path = dir.join(format!("forge.recovery.{packet}.witness"));
+        std::fs::write(dir.join("forge.next"), value).unwrap();
+        std::fs::write(dir.join("forge.next.minted-for"), packet.to_string()).unwrap();
+
+        let commands = RotationPhase::ALL
+            .iter()
+            .map(|phase| {
+                let phase = phase.as_str();
+                let mut command = json!({"job_id":packet,"host":"forge",
+                    "observation_id":format!("{attempt}:{phase}")});
+                if phase == "installed" {
+                    command.as_object_mut().unwrap().extend(
+                        json!({"secret_namespace":"fixture", "secret_name":"runner",
+                            "secret_key":"forge.next", "secret_uid":"fixture-uid",
+                            "precondition_version":"17", "value_length":value.len(),
+                            "replaced_staged_for":null, "carried_to_previous":null,
+                            "dropped_previous":null, "delivery":"off-host"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    );
+                }
+                (phase, command)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let witness = json!({"version":1,"job_id":packet,"credential_id":"fixture",
+            "namespace":"fixture","name":"runner","host":"forge","uid":"fixture-uid",
+            "attempt":attempt,"promoted":false,"commands":commands});
+        for (suffix, fingerprint, accepted) in [
+            (Some("on-forge"), None, true),
+            (None, Some("sha256:a587538bff85"), true),
+            (Some("on-forge"), Some("sha256:a587538bff85"), true),
+            (Some("wrong-id"), Some("sha256:a587538bff85"), false),
+            (Some("on-forge"), Some("sha256:000000000000"), false),
+            (None, None, false),
+        ] {
+            let mut witness = witness.clone();
+            for (key, id) in [("last_eight", suffix), ("fingerprint", fingerprint)] {
+                if let Some(id) = id {
+                    witness[key] = json!(id);
+                    witness["commands"]["installed"][key] = json!(id);
+                }
+            }
+            std::fs::write(&witness_path, witness.to_string()).unwrap();
+            assert_eq!(
+                resolve_context(&dir, value, "forge", "next").is_some(),
+                accepted,
+                "synthetic identifiers {suffix:?}, {fingerprint:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn latest_install_is_required_for_new_delivery_but_original_replay_is_conserved() {

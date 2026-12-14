@@ -611,6 +611,159 @@ pub async fn recent_for_job(
     Ok(rows)
 }
 
+// $1 the run id, $2 the containment shape, $3 the partition. The state
+// event kinds are literals and the run key is the indexed expression, so
+// the partial indexes of migration 20261213161500 serve each source
+// (backlog c6a95b41: the bare containment scanned both logs for its whole
+// 5 s budget). The key is bounded to a UUID's length so a legacy payload
+// cannot overflow an index entry; containment and the full admission id
+// remain the proof of identity.
+const BUILDER_HISTORY_SQL: &str = "WITH history AS (
+             SELECT count(DISTINCT payload->>'id') AS matched FROM (
+                 SELECT payload FROM audit_log
+                 WHERE kind IN ('jobs.job.created', 'jobs.job.updated')
+                     AND payload #>> '{metadata,agent_run}' IS NOT NULL
+                     AND left(payload #>> '{metadata,agent_run}', 36) = $1
+                     AND payload @> $2
+                 UNION ALL
+                 SELECT payload FROM event_outbox
+                 WHERE kind IN ('jobs.job.created', 'jobs.job.updated')
+                     AND payload #>> '{metadata,agent_run}' IS NOT NULL
+                     AND left(payload #>> '{metadata,agent_run}', 36) = $1
+                     AND payload @> $2
+             ) AS records
+             WHERE CASE
+                 WHEN payload->>'_partition' IN ('real', 'simulated', 'shadow')
+                     THEN payload->>'_partition'
+                 WHEN payload->'_simulated' = 'true'::jsonb THEN 'simulated'
+                 ELSE 'real'
+             END = $3
+         )
+         SELECT CASE WHEN matched > 0 OR ($3 <> 'simulated' AND EXISTS (
+             SELECT 1 FROM audit_log WHERE kind = 'jobs.job.created' AND payload->>'id' = $1
+             UNION ALL
+             SELECT 1 FROM event_outbox WHERE kind = 'jobs.job.created'
+                 AND left(payload->>'id', 36) = $1 AND payload->>'id' = $1
+         )) THEN matched END FROM history";
+
+/// Count distinct jobs whose committed state once named this builder run.
+/// The outbox covers state changes that committed before the audit relay copied them.
+/// A zero requires the observed run's retained admission, and simulated histories
+/// that can be trimmed at epoch reset cannot prove a zero.
+pub async fn count_jobs_in_builder_history(
+    pool: &PgPool,
+    kind: &str,
+    run: &boss_core::job::JobId,
+    partition: boss_core::partition::Partition,
+    deadline: tokio::time::Instant,
+) -> Result<Option<i64>, String> {
+    let mut transaction = tokio::time::timeout_at(deadline, pool.begin_with("BEGIN READ ONLY"))
+        .await
+        .map_err(|_| "metadata history read deadline expired".to_string())?
+        .map_err(|error| error.to_string())?;
+    crate::statement_budget::StatementBudget::until(deadline)
+        .refresh(&mut transaction)
+        .await?;
+    let shape = serde_json::json!({ "kind": kind, "metadata": { "agent_run": run } });
+    let count = sqlx::query_scalar(BUILDER_HISTORY_SQL)
+        .bind(run.to_string())
+        .bind(shape)
+        .bind(partition.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .rollback()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod builder_history_plan_tests {
+    use super::BUILDER_HISTORY_SQL;
+
+    // Backlog c6a95b41: measured live on 2026-12-09, every read of this
+    // history spent its whole 5 s budget scanning payload containment and
+    // answered unread. A generic plan over thousands of unrelated state rows
+    // in both logs must reach each source through an index, never a scan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_proof_uses_exact_lookup_paths_in_both_logs() {
+        let db = boss_testing::TestDb::new().await;
+        let mut connection = db.pool.acquire().await.unwrap();
+        let run = uuid::Uuid::new_v4();
+
+        sqlx::raw_sql(
+            "INSERT INTO event_outbox(event_id, timestamp, source, kind, payload)
+             SELECT gen_random_uuid(), now(), 'jobs', 'jobs.job.updated',
+                 jsonb_build_object('id', gen_random_uuid(), 'kind', 'ship-a-change',
+                     'metadata', jsonb_build_object('agent_run', gen_random_uuid()))
+             FROM generate_series(1, 20000);
+             INSERT INTO event_outbox(event_id, timestamp, source, kind, payload)
+             SELECT gen_random_uuid(), now(), 'jobs', 'jobs.job.created',
+                 jsonb_build_object('id', gen_random_uuid(), 'kind', 'agent-run')
+             FROM generate_series(1, 20000);
+             INSERT INTO audit_log(event_id, timestamp, source, kind, payload)
+             SELECT event_id, timestamp, source, kind, payload FROM event_outbox;",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO event_outbox(event_id, timestamp, source, kind, payload)
+             VALUES (gen_random_uuid(), now(), 'jobs', 'jobs.job.created',
+                 jsonb_build_object('id', $1::uuid, 'kind', 'agent-run'))",
+        )
+        .bind(run)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        sqlx::raw_sql("ANALYZE audit_log; ANALYZE event_outbox;")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        drop(connection);
+        let mut transaction = db.pool.begin().await.unwrap();
+        // The pool's prepared statement goes generic after five executions;
+        // the plan pinned is the one production keeps reusing.
+        sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "PREPARE builder_history_probe AS {BUILDER_HISTORY_SQL}"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        let query = format!(
+            "EXECUTE builder_history_probe('{run}', \
+             '{{\"kind\":\"ship-a-change\",\"metadata\":{{\"agent_run\":\"{run}\"}}}}', 'real')"
+        );
+        let plan: serde_json::Value =
+            sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}"))
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        let zero: Option<i64> = sqlx::query_scalar(&query)
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        assert_eq!(zero, Some(0));
+        let plan = serde_json::to_string_pretty(&plan).unwrap();
+        assert!(!plan.contains("Seq Scan"), "a source is scanned: {plan}");
+        for index in [
+            "audit_log_builder_history_run",
+            "event_outbox_builder_history_run",
+            "audit_log_payload_id",
+            "event_outbox_job_admission_id",
+        ] {
+            assert!(plan.contains(index), "expected {index}: {plan}");
+        }
+    }
+}
+
 /// Read the exact committed event, including one the relay still owes
 /// the audit log. Both retain the same immutable fact; a disagreement
 /// is unavailable provenance, never a receipt chosen arbitrarily.

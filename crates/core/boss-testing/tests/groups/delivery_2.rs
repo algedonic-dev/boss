@@ -6,10 +6,14 @@ mod a_lint_delta_runs_only_the_named_lints_on_the_car_merged_with_main;
 mod a_lint_that_cannot_answer_refuses_the_gate;
 #[path = "../a_manifest_the_converge_ignores_is_refused.rs"]
 mod a_manifest_the_converge_ignores_is_refused;
+#[path = "../a_model_service_stop_ends_the_run_refused.rs"]
+mod a_model_service_stop_ends_the_run_refused;
 #[path = "../a_policy_that_needs_a_newer_cilium_is_not_applied_blind.rs"]
 mod a_policy_that_needs_a_newer_cilium_is_not_applied_blind;
 #[path = "../a_preflight_says_which_files_the_gate_will_not_read.rs"]
 mod a_preflight_says_which_files_the_gate_will_not_read;
+#[path = "../a_preflight_stops_at_its_cheap_checks.rs"]
+mod a_preflight_stops_at_its_cheap_checks;
 #[path = "../build_image_retry.rs"]
 mod build_image_retry;
 #[path = "../builder_rules_do_not_restate_the_forge_toolset.rs"]
@@ -18,6 +22,8 @@ mod builder_rules_do_not_restate_the_forge_toolset;
 mod builder_rules_keep_the_worker_the_receipt_bound;
 #[path = "../builder_rules_run_every_compound_command_as_a_script.rs"]
 mod builder_rules_run_every_compound_command_as_a_script;
+#[path = "../builder_rules_sweep_a_tightened_probe_rule.rs"]
+mod builder_rules_sweep_a_tightened_probe_rule;
 #[path = "../ci_image_report_sh.rs"]
 mod ci_image_report_sh;
 #[path = "../clippy_checks_every_target_the_build_compiles.rs"]

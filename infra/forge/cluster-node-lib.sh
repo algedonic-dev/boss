@@ -240,6 +240,59 @@ node_pods() {
     fi
 }
 
+# node_capture_inventory <node> — after node_door, collect the three
+# native responses for host platform accounting (design ab8beddd). Raw
+# responses stay in a private child of the caller's restricted WORK.
+# Print its path only when all three reads were recorded. A collector
+# receipt is input to the host_platform qualifier. The qualifier still
+# needs authenticated clock, capture identity and per-pod Node UID evidence.
+node_capture_inventory() (
+    set -o pipefail
+    node_check_id "${1:-}"
+    umask 077
+    local node="$1" capture stage endpoint from to digest size status
+    # Bound disk use at the transport, even when there is no qualifier
+    # attached. The Rust ingress applies its own input budgets.
+    local byte_limit=8388608
+    local diagnostic_limit=65536 diagnostic_size
+    capture="$(mktemp -d "$WORK/host-inventory.XXXXXX")" || node_fail "cannot stage host inventory"
+    for stage in nodes-before pods nodes-after; do
+        endpoint='/api/v1/nodes?limit=500'
+        if [ "$stage" = pods ]; then
+            # A native list preserves the server's resourceVersion and any
+            # continuation cursor for qualification. Never follow a cursor
+            # here: the qualifier must see that the response is incomplete.
+            endpoint="/api/v1/pods?fieldSelector=spec.nodeName%3D$node&limit=500"
+        fi
+        from="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" || node_fail "cannot read the clock before $stage"
+        status=0
+        # Keep the native error separately in the private capture. FD 3
+        # carries the body to its own bound, leaving stderr in the inner pipe.
+        {
+            # shellcheck disable=SC2086 # K is the ops door's word-split line
+            $K get --raw "$endpoint" --request-timeout=20s 2>&1 >&3 |
+                dd bs="$((diagnostic_limit + 1))" iflag=fullblock count=1 status=none > "$capture/$stage.stderr"
+        } 3>&1 |
+            dd bs="$((byte_limit + 1))" iflag=fullblock count=1 status=none > "$capture/$stage.json" ||
+            status=$?
+        to="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" || node_fail "cannot read the clock after $stage"
+        size="$(wc -c < "$capture/$stage.json")" || node_fail "cannot size the $stage response"
+        [ "$size" -le "$byte_limit" ] || node_fail "$stage response crossed the inventory byte limit"
+        diagnostic_size="$(wc -c < "$capture/$stage.stderr")" ||
+            node_fail "cannot size the $stage diagnostics"
+        [ "$diagnostic_size" -le "$diagnostic_limit" ] ||
+            node_fail "$stage diagnostics crossed the inventory byte limit"
+        [ "$status" = 0 ] || node_fail "$stage native read failed (exit $status). Private diagnostic: $capture/$stage.stderr"
+        [ "$size" -gt 0 ] || node_fail "$stage native response was empty"
+        digest="$(sha256sum "$capture/$stage.json")" || node_fail "cannot digest the $stage response"
+        jq -cn --arg stage "$stage" --arg node "$node" --arg from "$from" --arg to "$to" \
+            --arg sha256 "${digest%% *}" '{$stage, $node, $from, $to, $sha256}' >> "$capture/reads.pending" ||
+            node_fail "cannot record the $stage read"
+    done
+    mv -- "$capture/reads.pending" "$capture/reads.jsonl" || node_fail "cannot finish the capture receipt"
+    printf '%s\n' "$capture"
+)
+
 # node_longhorn_volumes <node> — every Longhorn volume with a HEALTHY
 # replica on <node>, into $WORK/lhvols.json as [{name, pvc, state,
 # robustness, attached, last}] sorted by name: pvc "<ns>/<claim>" or "",

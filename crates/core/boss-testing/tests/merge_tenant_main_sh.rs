@@ -604,3 +604,45 @@ fn run_as_root_it_drops_to_the_checkouts_owner_before_any_git() {
     );
     assert_eq!(stdout, plain, "the owner renders the same plan root would");
 }
+
+/// Backlog f280dd01 item 2: `git merge-tree` answers 0 (clean) or 1
+/// (conflicted, tree written anyway); anything else wrote no tree. Its
+/// failure was swallowed by `|| true`, so an exit 128 read as "clean —
+/// the automatic merge had no conflict" in the plan a human approves.
+/// Planted with a `git` that fails only merge-tree, 128 like a bad
+/// object, and runs the real git for everything else.
+#[test]
+fn a_merge_tree_that_fails_is_a_failure_not_a_clean_merge() {
+    let f = forge();
+    let bin = f.root.join("bin-merge-tree-fails");
+    std::fs::create_dir_all(&bin).unwrap();
+    boss_testing::write_exec(
+        &bin.join("git"),
+        "#!/usr/bin/env bash\nfor a in \"$@\"; do [ \"$a\" = merge-tree ] && { echo 'fatal: unable to read tree' >&2; exit 128; }; done\nPATH=\"${PATH#*:}\" exec git \"$@\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("bash")
+        .arg(script())
+        .args(["--plan", "prod", "merge/ops-marketing"])
+        .envs(git_env())
+        .env("PATH", path)
+        .env("BOSS_TENANT_REMOTE_OF", &f.boss)
+        .env("BOSS_CLI", &f.cli)
+        .output()
+        .expect("the script runs");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        !stdout.contains("clean — the automatic merge had no conflict"),
+        "a failed merge-tree rendered as clean:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("merge-tree") && stderr.contains("exited 128"),
+        "the failure names merge-tree and its exit:\n{stderr}"
+    );
+}

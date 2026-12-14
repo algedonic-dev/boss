@@ -98,6 +98,21 @@ pub struct FieldSpec {
     pub field_type: &'static str,
     pub required: bool,
     pub description: &'static str,
+    /// What this field may never hold, judged at every door that writes
+    /// step metadata and again at done
+    /// ([`StepRegistry::refused_values`]). Absent (the default) means
+    /// nothing beyond its type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refuses: Option<RefusedValue>,
+}
+
+/// A class of value a step-type field declares it never holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusedValue {
+    /// The field names a credential, and its value is refused by its
+    /// shape ([`crate::credential_shape`]; backlog e9e1bdcb).
+    CredentialValue,
 }
 
 /// A registered step type — the schema, UX treatment, and **observed
@@ -585,6 +600,64 @@ impl StepRegistry {
         errors
     }
 
+    /// The values a step of `kind` may never hold, found in the fields
+    /// of `metadata` that `touched` names (backlog e9e1bdcb). Every door
+    /// that writes step metadata asks this before it stores anything:
+    /// a pasted credential refused only at done is already on the step
+    /// and in an event.
+    ///
+    /// The refusal names the field and the shape, never the text: it is
+    /// answered to the caller and kept on the refusal row.
+    pub fn refused_values(
+        &self,
+        kind: &str,
+        metadata: &serde_json::Value,
+        touched: impl Fn(&str) -> bool,
+    ) -> Vec<ValidationError> {
+        let Some(step_type) = self.types.get(kind) else {
+            return Vec::new();
+        };
+        step_type
+            .fields
+            .iter()
+            .filter(|field| touched(field.name))
+            .filter_map(|field| match field.refuses? {
+                RefusedValue::CredentialValue => {
+                    crate::credential_shape::credential_shape(metadata.get(field.name)?)
+                        .map(|shape| credential_refusal(field.name, shape))
+                }
+            })
+            .collect()
+    }
+
+    /// Why a correction of `field` on this step may not be appended, when
+    /// the field is one that never holds a credential value (backlog
+    /// e9e1bdcb). `texts` are the correction's own words. A correction
+    /// quotes what the field reads, so a step that already holds such a
+    /// value takes none: the quote would be a second copy, whole or in
+    /// part.
+    pub fn refused_correction(
+        &self,
+        kind: &str,
+        field: &str,
+        metadata: &serde_json::Value,
+        texts: &[&str],
+    ) -> Option<ValidationError> {
+        let declared = self
+            .types
+            .get(kind)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)?;
+        match declared.refuses? {
+            RefusedValue::CredentialValue => metadata
+                .get(field)
+                .and_then(crate::credential_shape::credential_shape)
+                .or_else(|| crate::credential_shape::credential_shape(&serde_json::json!(texts)))
+                .map(|shape| credential_refusal(field, shape)),
+        }
+    }
+
     pub fn validate_metadata(
         &self,
         kind: &str,
@@ -621,12 +694,26 @@ impl StepRegistry {
                 errors.push(e);
             }
         }
+        errors.extend(self.refused_values(kind, metadata, |_| true));
 
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+}
+
+/// The one wording of a credential refusal. `shape` is one of
+/// [`crate::credential_shape`]'s phrases, so no text from the caller is in it.
+fn credential_refusal(field: &str, shape: &str) -> ValidationError {
+    ValidationError {
+        field: field.to_string(),
+        message: format!(
+            "this looks like a credential value ({shape}), and a record never holds one. \
+             Give the credential's name or its numeric id at the issuer, or leave the field \
+             out. The text is not repeated here"
+        ),
     }
 }
 
@@ -844,12 +931,17 @@ fn default_surface() -> String {
     "generic".to_string()
 }
 
+/// Strict, because a misspelt `refuses` read loosely is a field that
+/// refuses nothing and says so nowhere.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoadedFieldSpec {
     name: String,
     field_type: String,
     required: bool,
     description: String,
+    #[serde(default)]
+    refuses: Option<RefusedValue>,
 }
 
 impl LoadedFieldSpec {
@@ -859,6 +951,7 @@ impl LoadedFieldSpec {
             field_type: String::leak(self.field_type),
             required: self.required,
             description: String::leak(self.description),
+            refuses: self.refuses,
         }
     }
 }
@@ -983,8 +1076,10 @@ mod tests {
         // credential's host records delivery before the broker revokes).
         // 47 with ledger-period-write: period mutations run on reviewed
         // packet steps instead of direct buttons on the Finance page.
+        // 48 with `at-station`: a protocol step that names only a station
+        // and resumes on its frame's return (backlog 074cb7c8).
         let reg = StepRegistry::v1();
-        assert_eq!(reg.all().len(), 47);
+        assert_eq!(reg.all().len(), 48);
     }
 
     #[test]
@@ -1034,12 +1129,52 @@ mod tests {
             d.typical_duration_hours, None,
             "a zero duration would let the dispatcher complete it empty"
         );
+        // The evidence names the installed value by its fingerprint,
+        // and the kind requires neither identifier: the unversioned
+        // bundle may only loosen (steptype-bundle-ratchet.sh), so the
+        // versioned rotate-a-credential row requires the fingerprint
+        // (platform_bundle_rotate_a_credential.rs), and the last eight
+        // is no longer required anywhere new, so its writers can stop
+        // (backlog 0d9a9b86 car 2, design c55a1862).
         let evidence = d
             .fields
             .iter()
-            .find(|f| f.name == "delivered_last_eight")
-            .expect("the evidence field");
-        assert!(evidence.required, "required at done");
+            .find(|f| f.name == "delivered_fingerprint")
+            .expect("the kind declares the fingerprint evidence field");
+        assert!(
+            !evidence.required,
+            "the versioned row requires it, not the bundle"
+        );
+        assert!(
+            d.fields
+                .iter()
+                .filter(|f| f.name == "delivered_last_eight")
+                .all(|f| !f.required),
+            "the last eight is never required by the kind"
+        );
+    }
+
+    /// Every field that names the old token refuses its value, as data
+    /// (backlog e9e1bdcb), the retiring one for as long as it is declared.
+    #[test]
+    fn the_fields_that_name_an_old_token_declare_that_they_refuse_its_value() {
+        let registry = StepRegistry::v1();
+        let naming: Vec<&FieldSpec> = registry
+            .get("credential-rotation")
+            .expect("the rotation kind is registered")
+            .fields
+            .iter()
+            .filter(|field| field.name.starts_with("old_token"))
+            .collect();
+        assert!(naming.iter().any(|field| field.name == "old_token"));
+        for field in naming {
+            assert_eq!(
+                field.refuses,
+                Some(RefusedValue::CredentialValue),
+                "{}",
+                field.name
+            );
+        }
     }
 
     /// The reason `scope-declaration` is registered at all.
@@ -1568,8 +1703,8 @@ mod tests {
         let v = all_v1_types();
         assert_eq!(
             v.len(),
-            47,
-            "step_types.toml should have 47 [[step_type]] blocks"
+            48,
+            "step_types.toml should have 48 [[step_type]] blocks"
         );
     }
 
@@ -2031,6 +2166,7 @@ mod tests {
                 field_type: "non-empty-string",
                 required: true,
                 description: "Test scalar contract",
+                refuses: None,
             });
         assert!(
             registry

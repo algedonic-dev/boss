@@ -60,7 +60,7 @@ fn eligible_review(packet: &Json) -> Option<(&Json, &str)> {
     }
     let step = held_review(packet)?;
     let metadata = step.get("metadata")?;
-    if car::has_operator_stop(metadata) || metadata.get(car::RELEASER).is_some() {
+    if car_release::review_reserved(metadata) {
         return None;
     }
     Some((step, car_release::hold_sha(packet)?))
@@ -132,19 +132,9 @@ fn waiting_reviews<'a>(
 /// Repairs and releasing an already-reviewed car have their own paths.
 /// Whose decision still stands is the dispatch door's own predicate, so a
 /// freed RELEASE counts here as it is admitted there (backlog 1f3f000d).
+/// The reading is shared with the review nominator (backlog bf4fb1bd).
 fn has_verdict(wait: &WaitingReview<'_>, run: &Json) -> bool {
-    let Some(review) = run
-        .get("metadata")
-        .and_then(|metadata| metadata.get(car_release::REVIEW_KEY))
-    else {
-        return false;
-    };
-    let verdict = text(review, "/verdict");
-    text(run, "/kind") == "agent-run"
-        && car_release::verdict_stands(wait.packet, text(run, "/id"), verdict)
-        && text(review, "/car") == wait.car
-        && text(review, "/reviewed_sha") == wait.head
-        && matches!(verdict, "release" | "changes")
+    car_release::decided_at(wait.packet, run, wait.head)
 }
 
 /// The episode a wait names: one car at one held head. A newer oldest

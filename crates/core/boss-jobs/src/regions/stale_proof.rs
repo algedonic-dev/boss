@@ -8,6 +8,125 @@ use super::*;
 #[path = "proof_contract_test.rs"]
 mod proof_contract_test;
 
+#[cfg(test)]
+#[test]
+fn path_advisory_names_only_findings_from_the_current_probe() {
+    use serde_json::json;
+
+    let probe = "grep -Fq expected /usr/local/bin/boss";
+    let mut md = json!({
+        "proof_probe": probe,
+        "proof_expect": "expected",
+        "proof_attempt": {
+            "at": "2026-12-05T09:00:00+00:00",
+            "probe": probe,
+            "expect": "expected",
+            "exit": 75,
+            "paths_read": [
+                {"path": "/not-an-operand", "exists": false, "kind": "missing"},
+                {"path": "/usr/local/bin/boss", "exists": true, "kind": "wrapper"}
+            ]
+        }
+    });
+    assert_eq!(
+        probe_path_advisory(&md).as_deref(),
+        Some("suspect probe path: /usr/local/bin/boss was a wrapper on the probe host")
+    );
+    md["proof_attempt"]["exit"] = json!(1);
+    md["proof_attempt"]["paths_read"][1] =
+        json!({"path": "/usr/local/bin/boss", "exists": false, "kind": "missing"});
+    assert_eq!(
+        probe_path_advisory(&md).as_deref(),
+        Some("suspect probe path: /usr/local/bin/boss was missing on the probe host")
+    );
+    md["proof_environment_refusal"] = json!({"at": "2026-12-05T09:00:30Z"});
+    assert_eq!(probe_path_advisory(&md), None);
+    md["proof_environment_refusal"] = json!({"at": "2026-12-05T08:59:30Z"});
+    assert!(probe_path_advisory(&md).is_some());
+    md["proof_attempt"]["exit"] = Value::Null;
+    assert_eq!(probe_path_advisory(&md), None);
+    md["proof_attempt"]["exit"] = json!(1);
+    md["proof_expect"] = json!("replacement");
+    assert_eq!(probe_path_advisory(&md), None);
+    md["proof_expect"] = json!("expected");
+    md["proof_probe"] = json!("cat /var/lib/boss-proof/other");
+    assert_eq!(probe_path_advisory(&md), None);
+    md["proof_probe"] = json!(probe);
+    md["proof_attempt"] = json!({"probe": probe, "expect": "expected", "exit": 75});
+    assert_eq!(probe_path_advisory(&md), None);
+}
+
+#[cfg(test)]
+#[test]
+fn current_probe_key_samples_only_add_advisory_text_to_the_shed() {
+    use crate::regions::fixtures::*;
+    use serde_json::json;
+
+    let probe = "boss-sor-read '/api/jobs?kind=ops-request&limit=40' | jq '.data[] | {at: .opened_at} | select(.at != null)'";
+    let absent = json!([{"kind": "ops-request", "key": "at", "sampled": 40}]);
+    let advisory = "probe key sample: none of the 40 sampled ops-request packets carried at (key named by the probe scan)";
+    let mut md = json!({
+        "branch": "fix/converge",
+        "merged": true,
+        "opened_at": "2026-09-19T11:00:00Z",
+        "proof_probe": probe,
+        "proof_probe_unproduced": absent,
+        "proof_attempt": {"exit": 75, "probe": probe}
+    });
+    let car = job("ship-a-change", "converge", JobStatus::Open, Value::Null);
+    let rendered = |md: &Value| {
+        let mut car = car.clone();
+        car.metadata = md.clone();
+        let steps = vec![step(&car, "proven", StepStatus::Ready, None)];
+        let yard = regions(&inputs(
+            &empty_status(),
+            &[],
+            &[],
+            &[(car, steps)],
+            &[],
+            Some(&[]),
+            Some(&[]),
+        ));
+        (by_name(&yard, "shed").clone(), yard.stuck)
+    };
+    let assert_advisory_only = |md: &Value| {
+        let (mut shed, stuck) = rendered(md);
+        let mut control = md.clone();
+        control["proof_attempt"]["unproduced"] = json!([]);
+        let (ordinary, ordinary_stuck) = rendered(&control);
+        assert_eq!(shed.state, ordinary.state);
+        assert_eq!(
+            shed.why,
+            format!("{}; fix/converge — {advisory}", ordinary.why)
+        );
+        shed.why.clone_from(&ordinary.why);
+        assert_eq!(shed, ordinary);
+        assert_eq!(stuck, ordinary_stuck);
+    };
+    assert_advisory_only(&md);
+
+    md["proof_attempt"]["unproduced"] = json!([]);
+    assert_eq!(rendered(&md).0.why, "1 landed car awaiting proof");
+    md["proof_attempt"]["unproduced"] = json!([
+        {"kind": "ops-request", "key": null, "sampled": 0}
+    ]);
+    assert_eq!(rendered(&md).0.why, "1 landed car awaiting proof");
+    md["proof_attempt"]["unproduced"] = absent;
+    assert_advisory_only(&md);
+    md["proof_attempt"]["probe"] = json!("a previous probe");
+    assert_eq!(rendered(&md).0.why, "1 landed car awaiting proof");
+
+    md["proof_attempt"]["probe"] = json!(probe);
+    md["opened_at"] = json!("2026-09-17T11:00:00Z");
+    assert_advisory_only(&md);
+
+    md["proof_attempt"]["waits_on_exit"] = json!(1);
+    md["waits_on"] = json!({"on": "a successful converge", "owner": "world", "seen": "true"});
+    let waiting = observed_wait_fixture(md);
+    assert_advisory_only(&waiting);
+    assert_eq!(rendered(&waiting).0.waits.len(), 1);
+}
+
 /// How long a landed car may stand unproven before the shed says so.
 ///
 /// WHY A BOUND AT ALL (backlog 488d42e6). The shed troubled itself only
@@ -153,6 +272,88 @@ pub(crate) enum ProofFault {
     Unobserved,
     Overdue(crate::car::OwnedWait),
     SatisfiedCondition(String),
+}
+
+pub(super) fn probe_key_advisory(md: &Value) -> Option<String> {
+    use crate::car::{
+        PROOF_ATTEMPT, PROOF_ATTEMPT_UNPRODUCED, PROOF_PROBE, PROOF_PROBE_UNPRODUCED,
+    };
+
+    let probe = md.get(PROOF_PROBE)?.as_str()?;
+    let attempt = md.get(PROOF_ATTEMPT)?;
+    if probe.trim().is_empty()
+        || attempt.get("probe").and_then(Value::as_str) != Some(probe)
+        || attempt.get("exit").and_then(Value::as_i64) != Some(75)
+        || attempt.get("not_yet").and_then(Value::as_bool) == Some(false)
+        || attempt.get("unrunnable").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    // An explicit fresh result wins even when it is empty, unread or
+    // malformed. Attempts without this field use the sample copied with
+    // their current proof intent, including attempts from the hand door.
+    let sample = attempt
+        .get(PROOF_ATTEMPT_UNPRODUCED)
+        .or_else(|| md.get(PROOF_PROBE_UNPRODUCED))?;
+    let checked = crate::probe::key_sample_stamp(sample)?;
+    let row = checked
+        .as_array()?
+        .iter()
+        .find(|row| row["key"].is_string())?;
+    let key = row["key"].as_str()?;
+    let sampled = row["sampled"].as_u64()?;
+    let kind = row["kind"].as_str()?;
+    Some(format!(
+        "probe key sample: none of the {sampled} sampled {kind} packets carried {key} (key named by the probe scan)"
+    ))
+}
+
+pub(super) fn probe_path_advisory(md: &Value) -> Option<String> {
+    use crate::car::{
+        PROOF_ATTEMPT, PROOF_ATTEMPT_PATHS_READ, PROOF_ENVIRONMENT_REFUSAL, PROOF_EXPECT,
+        PROOF_PROBE,
+    };
+    use crate::probe::{MAX_PATH_SAMPLES, PathSample, PathSampleKind, host_path_operands};
+
+    let probe = md.get(PROOF_PROBE)?.as_str()?;
+    let attempt = md.get(PROOF_ATTEMPT)?;
+    if attempt.get("probe").and_then(Value::as_str) != Some(probe)
+        || attempt.get("expect").and_then(Value::as_str)
+            != md.get(PROOF_EXPECT).and_then(Value::as_str)
+        || attempt.get("exit").and_then(Value::as_i64).is_none()
+        || attempt.get("unrunnable").and_then(Value::as_bool) == Some(true)
+        || attempt.get("environment").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let rows = attempt.get(PROOF_ATTEMPT_PATHS_READ)?.as_array()?;
+    // An environment refusal can preserve the last judged attempt for
+    // retry selection. Only a later observation can supply an advisory.
+    if let Some(refusal) = md.get(PROOF_ENVIRONMENT_REFUSAL) {
+        let at =
+            |record: &Value| chrono::DateTime::parse_from_rfc3339(record.get("at")?.as_str()?).ok();
+        if at(refusal)? >= at(attempt)? {
+            return None;
+        }
+    }
+    let operands = host_path_operands(probe);
+    if rows.len() > MAX_PATH_SAMPLES {
+        return None;
+    }
+    rows.iter().find_map(|row| {
+        let sample: PathSample = serde_json::from_value(row.clone()).ok()?;
+        let kind = match (sample.exists, sample.kind) {
+            (false, PathSampleKind::Missing) => "missing",
+            (true, PathSampleKind::Wrapper) => "a wrapper",
+            _ => return None,
+        };
+        operands.contains(&sample.path).then(|| {
+            format!(
+                "suspect probe path: {} was {kind} on the probe host",
+                sample.path
+            )
+        })
+    })
 }
 
 pub(crate) fn proof_fault(md: &Value, age_seconds: Option<i64>) -> Option<ProofFault> {

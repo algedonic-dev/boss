@@ -27,7 +27,8 @@ when = 'subject_id = "runner-deposit-key"'
 # v2 adds `purpose` and `forced_command` (above). The seed keeps a row it
 # already holds at its version, so without the bump the live rule would
 # stay at v1 and keep proposing a bare key (a-rule-edit-bumps-its-version).
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "credential.prepare.ssh-deposit"
 args = { secret_namespace = "\"boss\"", secret_name = "\"runner-deposit-key\"", credential_id = "\"runner-deposit-key\"", protocol_kind = "\"prepare-a-deposit-key\"", receiver_host = "\"boss-gcp\"", purpose = "\"ops-runner credential deposit\"", forced_command = "\"exec sudo -n /usr/local/libexec/boss/runner-delivery/infra/gcp/runner-credential-recv.sh\"" }

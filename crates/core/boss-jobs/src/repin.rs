@@ -565,6 +565,7 @@ mod tests {
             executor_class: None,
             audience: None,
             agent: None,
+            eligibility: Vec::new(),
             metadata_defaults: json!({}),
         }
     }

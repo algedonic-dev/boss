@@ -81,6 +81,7 @@ async fn operator_baseline_seed_round_trips_through_rebuild() {
         status: Some("active".to_string()),
         certifications: vec![],
         annual_salary_cents: None,
+        stations: None,
     };
 
     seed_via_canonical_path(&db.pool, &admin).await;

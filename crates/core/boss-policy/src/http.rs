@@ -37,7 +37,7 @@ use boss_policy_client::{CurrentUser, Pair, controls};
 use crate::authority::{self, Holdings};
 use crate::check_mode::{self, Arm, CheckMode, Mode};
 use crate::coverage::CoverageSources;
-use crate::guard::{self, Dark, Refusal, Standing};
+use crate::guard::{self, Dark, PolicyWrite, Refusal, Standing};
 use crate::refusals::{Announcer, Attempt};
 use crate::service_read;
 use boss_policy_client::coverage;
@@ -666,9 +666,15 @@ async fn write_rule<R: PolicyRepository + 'static>(
     let taken = OnceLock::new();
     let judge = |existing: Option<&PolicyRule>| {
         authority::judge_rule(&held, existing, &rule)?;
-        standing
-            .as_ref()
-            .map_or(Ok(()), |s| guarded(&taken, s.rule_write(existing, &rule)))
+        standing.as_ref().map_or(Ok(()), |s| {
+            guarded(
+                &taken,
+                s.judge_write(PolicyWrite::Rule {
+                    existing,
+                    written: &rule,
+                }),
+            )
+        })
     };
     let written = state.repo.upsert_rule_judged(&rule, &user.id, &judge).await;
     answer(
@@ -732,7 +738,13 @@ async fn retire_rule<R: PolicyRepository + 'static>(
             active: false,
             ..row.clone()
         };
-        guarded(&taken, standing.rule_write(existing, &retired))
+        guarded(
+            &taken,
+            standing.judge_write(PolicyWrite::Rule {
+                existing,
+                written: &retired,
+            }),
+        )
     };
     let written = state
         .repo
@@ -905,7 +917,11 @@ async fn write_override<R: PolicyRepository + 'static>(
         authority::judge_override(&held, existing, Some(&body.ov), now)?;
         guarded(
             &taken,
-            standing.override_write(existing, Some(&body.ov), now),
+            standing.judge_write(PolicyWrite::Override {
+                existing,
+                written: Some(&body.ov),
+                now,
+            }),
         )
     };
     let written = state
@@ -974,7 +990,11 @@ async fn retire_override<R: PolicyRepository + 'static>(
             return Ok(());
         }
         let verdict = match &standing {
-            Some(s) => s.override_write(existing, None, now),
+            Some(s) => s.judge_write(PolicyWrite::Override {
+                existing,
+                written: None,
+                now,
+            }),
             None => Err(Refusal::Blind(format!(
                 "override {id} was a deny when this retirement was read and is not one now; \
                  send it again so the guard reads what it now grants"

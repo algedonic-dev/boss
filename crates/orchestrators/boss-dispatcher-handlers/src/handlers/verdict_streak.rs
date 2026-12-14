@@ -89,8 +89,9 @@
 use super::alarm_item::{self, Occurrence, Raised};
 use super::chore_file_reds::RED_ROUTE;
 use super::common::{
-    RECOVERED_AT, TRIAGE_SLUG, api_client, complete_step, get_json, jobs_where, owner_for_filing,
-    recovery_note, row_or_refuse, rows_or_refuse, withdrawal_fields, write_json,
+    RECOVERED_AT, Recovery, api_client, complete_step, get_json, jobs_where, owner_for_filing,
+    recovery_note, row_or_refuse, rows_or_refuse, with_withdrawal_baseline, withdrawal,
+    withdrawal_fields, write_json,
 };
 use super::jobs_complete_linked_step::step_by_slug;
 use async_trait::async_trait;
@@ -228,20 +229,6 @@ fn read_args(args: &[(String, Value)]) -> Result<Args<'_>, HandlerError> {
     })
 }
 
-const WITHDRAWAL_BASELINE: &str = "withdrawal_baseline";
-const WITHDRAWAL_FIELDS: [&str; 2] = ["priority", "owner_id"];
-
-/// Record the assignment the producer actually filed, rather than
-/// assuming today's platform owner is the owner at admission (c1498507).
-pub(crate) fn with_withdrawal_baseline(mut body: serde_json::Value) -> serde_json::Value {
-    let baseline: serde_json::Map<String, serde_json::Value> = WITHDRAWAL_FIELDS
-        .into_iter()
-        .map(|field| (field.to_string(), body[field].clone()))
-        .collect();
-    body["metadata"][WITHDRAWAL_BASELINE] = baseline.into();
-    body
-}
-
 /// PURE: the ONE backlog-item a held streak becomes.
 fn item_body(
     a: &Args<'_>,
@@ -347,19 +334,6 @@ fn own_keys(a: &Args<'_>, ctx: &InvocationContext) -> BTreeSet<String> {
         .collect()
 }
 
-/// What a run that reads otherwise does to one open item of the route.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Recovery {
-    /// Nobody has acted on it since the judge filed it: complete its
-    /// `triage` step `stale`, the terminal "the claim no longer holds".
-    Close { step_id: String },
-    /// Someone has: say on it that the condition ended, close nothing.
-    Note { why_open: String },
-    /// Not this streak's to judge: another route or judge, an item that
-    /// already says it recovered, or a run no newer than the item.
-    Leave,
-}
-
 /// PURE: what the run opened at `run_opened_at` — which reads otherwise —
 /// does to `item`, an open backlog-item.
 ///
@@ -372,19 +346,7 @@ pub(crate) enum Recovery {
 /// whether the condition the item names has ended; an order that cannot
 /// be read (a timestamp missing or malformed) closes nothing.
 ///
-/// RECORDED ACTS KEEP IT OPEN (backlogs 3ff17da3, c1498507). Any metadata
-/// key beyond [`own_keys`] is someone writing on it; a `triage` step that
-/// is active, completed or skipped is someone holding or routing it. A
-/// current priority or owner differing from the producer's baseline also
-/// keeps it open. A missing or unreadable baseline cannot prove an
-/// unchanged assignment, so legacy items are told rather than closed.
-/// These checks use the current record, not a history of every job PUT.
-/// The judge only TELLS such an item its condition ended — the
-/// [`super::common::Retraction::Annotate`] shape — and the person decides.
-/// This is stricter than [`super::common::retraction`], which completes a
-/// routed item's ready `build` step: that is right for an alarm, whose
-/// route a person chose knowing it was a reading, and it is not what this
-/// item's packet asked for.
+/// The shared [`withdrawal`] rule judges whether anyone has acted on it.
 fn recovery(
     item: &serde_json::Value,
     a: &Args<'_>,
@@ -406,86 +368,6 @@ fn recovery(
         _ => return Recovery::Leave,
     }
     withdrawal(item, own)
-}
-
-/// PURE: how a judge withdraws an item of its OWN whose condition a later
-/// run no longer shows — closed `stale` at `triage` while nobody has
-/// acted on it, told otherwise. The tail of [`recovery`], shared with the
-/// chore judge's finding items (`chore_file_reds`, backlog 52534a15) so
-/// "never from under a person" has one definition (CLAUDE.md §9a). The
-/// caller has already decided the item is its own and the run is later.
-pub(crate) fn withdrawal(item: &serde_json::Value, own: &BTreeSet<String>) -> Recovery {
-    let meta = item.get("metadata");
-    let written: Vec<&str> = meta
-        .and_then(|m| m.as_object())
-        .into_iter()
-        .flat_map(|m| m.keys())
-        .map(String::as_str)
-        .filter(|k| !own.contains(*k))
-        .collect();
-    if !written.is_empty() {
-        return Recovery::Note {
-            why_open: format!(
-                "someone wrote on it after the judge filed it ({}), and the judge closes only \
-                 an item nobody has acted on",
-                written.join(", ")
-            ),
-        };
-    }
-    for field in WITHDRAWAL_FIELDS {
-        let original = meta
-            .and_then(|m| m.get(WITHDRAWAL_BASELINE))
-            .and_then(|baseline| baseline.get(field))
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty());
-        let Some(original) = original else {
-            return Recovery::Note {
-                why_open: format!(
-                    "the filing baseline for {field} is missing or unreadable; an unchanged assignment cannot be established"
-                ),
-            };
-        };
-        if item.get(field).and_then(|value| value.as_str()) != Some(original) {
-            return Recovery::Note {
-                why_open: format!(
-                    "{field} differs from its filing baseline, and the judge leaves that decision with the item's owner"
-                ),
-            };
-        }
-    }
-    let triage = item
-        .get("steps")
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-        .find(|s| s.get("spec_slug").and_then(|v| v.as_str()) == Some(TRIAGE_SLUG));
-    let Some(triage) = triage else {
-        return Recovery::Note {
-            why_open: "it has no `triage` step to close at".into(),
-        };
-    };
-    match triage.get("status").and_then(|v| v.as_str()) {
-        Some("completed") | Some("skipped") => Recovery::Note {
-            why_open: format!(
-                "triage routed it to `{}`, and the judge closes only an item nobody has acted on",
-                triage
-                    .pointer("/metadata/disposition")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("an unrecorded route")
-            ),
-        },
-        Some("active") => Recovery::Note {
-            why_open: "its `triage` step is active — someone holds it".into(),
-        },
-        _ => match triage.get("id").and_then(|v| v.as_str()) {
-            Some(id) => Recovery::Close {
-                step_id: id.to_string(),
-            },
-            None => Recovery::Note {
-                why_open: "its `triage` step carries no id to close at".into(),
-            },
-        },
-    }
 }
 
 /// PURE: the evidence a recovery cites — the run that read otherwise, by
@@ -1408,7 +1290,7 @@ mod tests {
             let x = file_one(&base, &writes, &rows).await;
             let before = row(&rows, &x);
             assert_eq!(
-                before["metadata"][WITHDRAWAL_BASELINE],
+                before["metadata"]["withdrawal_baseline"],
                 json!({
                     "priority": before["priority"], "owner_id": before["owner_id"],
                 }),

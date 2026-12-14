@@ -18,9 +18,11 @@
 //! - `jobs.job.evidence_externalised` — full Job row → UPSERT, after
 //!   checking that each key it moved to the file store holds a
 //!   reference to exactly the value it replaced and that nothing else
-//!   moved (backlog 4f8783fb, [`crate::externalise`]); one that does not
-//!   is applied and counted in
-//!   [`RebuildReport::externalisations_unverified`]
+//!   moved (backlog 4f8783fb, [`crate::externalise`]), then reading
+//!   each moved file back from the store the rebuild is given (backlog
+//!   065b9d3c); one that does not hold is applied and counted in
+//!   [`RebuildReport::externalisations_unverified`], and one whose files
+//!   were not read in [`RebuildReport::externalisations_unread`]
 //! - `jobs.step.created` — full Step row → INSERT
 //! - `jobs.step.updated` — full Step row → UPSERT
 //! - `jobs.step.stamps_invalidated` — the stamps an edit voided
@@ -37,6 +39,7 @@
 //! immutable-audit-log: events are the canonical clock, projections
 //! follow.
 
+use boss_core::evidence::EvidenceStore;
 use boss_core::job::{Job, SignOffStamp, Step};
 use boss_core::partition::Partition;
 use boss_events::replay::{Applied, replay_projection_checked};
@@ -44,8 +47,9 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tracing::warn;
 
+use crate::externalise::ReadBack;
 use crate::postgres::{
-    blocked_by_uuids, job_status_str, priority_str, step_status_str, subject_parts,
+    blocked_by_uuids, job_status_str, priority_number, priority_str, step_status_str, subject_parts,
 };
 
 /// Advisory-lock key for the jobs/steps rebuilder, derived from the
@@ -91,11 +95,19 @@ pub struct RebuildReport {
     pub bounded_closes_unreproduced: u64,
     /// `jobs.job.evidence_externalised` events whose row changes more
     /// than the listed replacements, or whose references disagree with
-    /// their original bytes (backlog 4f8783fb, design 6ab85352 point 5).
-    /// Applied, warned per event and counted, as an unreproduced
-    /// bounded close is: the log cannot change, and the originals stay
-    /// in the earlier state events.
+    /// their original bytes (backlog 4f8783fb, design 6ab85352 point 5),
+    /// or whose file the store says it does not hold or holds other
+    /// bytes under (backlog 065b9d3c). Applied, warned per event and
+    /// counted, as an unreproduced bounded close is: the log cannot
+    /// change, and the originals stay in the earlier state events.
     pub externalisations_unverified: u64,
+    /// `jobs.job.evidence_externalised` events whose references judged
+    /// true against the log but whose files this replay could not read:
+    /// no file store was given to it, or the store did not answer
+    /// (backlog 065b9d3c). Unknown, not verified: a reference whose hash
+    /// is right still names nothing if its file was never stored, so a
+    /// replay that did not read the file must not count it as checked.
+    pub externalisations_unread: u64,
 }
 
 /// The operator's one-line summary: EVERY counter, `name=value`.
@@ -116,6 +128,7 @@ impl std::fmt::Display for RebuildReport {
             sign_offs_unreproduced,
             bounded_closes_unreproduced,
             externalisations_unverified,
+            externalisations_unread,
         } = self;
         write!(
             f,
@@ -124,7 +137,8 @@ impl std::fmt::Display for RebuildReport {
              steps_inserted={steps_inserted} steps_updated={steps_updated} \
              stamps_voided={stamps_voided} sign_offs_unreproduced={sign_offs_unreproduced} \
              bounded_closes_unreproduced={bounded_closes_unreproduced} \
-             externalisations_unverified={externalisations_unverified}"
+             externalisations_unverified={externalisations_unverified} \
+             externalisations_unread={externalisations_unread}"
         )
     }
 }
@@ -186,7 +200,27 @@ impl SignedOff {
 /// `jobs.job.*` / `jobs.step.*` event from `audit_log` in id order.
 /// Wrapped in a single transaction holding an advisory lock for the
 /// duration — concurrent writes block briefly.
+///
+/// No file store is given, so every evidence externalisation whose
+/// references judge true is counted in
+/// [`RebuildReport::externalisations_unread`]: this crate has no
+/// file-store dependency (design 6ab85352 point 3), and a replay that
+/// did not read the files must not say they were checked (backlog
+/// 065b9d3c). [`rebuild_jobs_and_steps_reading`] reads them.
 pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, RebuildError> {
+    rebuild_jobs_and_steps_reading(pool, None).await
+}
+
+/// [`rebuild_jobs_and_steps`], reading each evidence externalisation's
+/// moved references back from `store` (backlog 065b9d3c): a file the
+/// store does not hold, or holds other bytes under, is counted in
+/// [`RebuildReport::externalisations_unverified`] and warned naming the
+/// event, the job, the key and the file; a store that does not answer
+/// counts the event in [`RebuildReport::externalisations_unread`].
+pub async fn rebuild_jobs_and_steps_reading(
+    pool: &PgPool,
+    store: Option<&dyn EvidenceStore>,
+) -> Result<RebuildReport, RebuildError> {
     let mut report = RebuildReport::default();
     // Sign-off markers whose stamp the replay has not yet seen carried
     // by a state event, keyed by step id (backlog f146a13a). The append
@@ -215,7 +249,7 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
         pool,
         REBUILD_LOCK_KEY,
         &["DELETE FROM station_claim_receipts", "DELETE FROM resource_stock_obligations", "DELETE FROM resource_identity_bindings", "DELETE FROM step_resource_allocations", "DELETE FROM step_resource_claims", "DELETE FROM steps", "DELETE FROM jobs"],
-        "kind LIKE 'jobs.job.%' OR kind LIKE 'jobs.step.%' OR kind IN ('jobs.pool.published', 'jobs.station.claimed', 'jobs.station.resource_refused', 'jobs.station.selection_evidence', 'jobs.metadata.conditionally_merged') OR kind LIKE 'jobs.yard.move.%'",
+        "kind LIKE 'jobs.job.%' OR kind LIKE 'jobs.step.%' OR kind IN ('jobs.pool.published', 'jobs.station.claimed', 'jobs.station.resource_refused', 'jobs.station.pull_empty', 'jobs.station.selection_evidence', 'jobs.metadata.conditionally_merged') OR kind LIKE 'jobs.yard.move.%'",
         async |_, events| {
             *resource_ledger.lock().map_err(|_|"resource ledger unavailable")?=crate::flow_resources_replay::reconstruct(events)?;
             *conditional_pairs.lock().map_err(|_|"conditional pair index unavailable")?=
@@ -238,7 +272,7 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
         },
         async |conn, ev| {
             match ev.kind.as_str() {
-                crate::flow_resources::RESERVED | crate::flow_resources::RELEASED | crate::resource_leases::IDENTITY_BOUND | crate::resource_leases::LEASE_EXPIRED | crate::resource_leases::STOCK_RETURNED => {
+                crate::flow_resources::RESERVED | crate::flow_resources::RELEASED | crate::resource_leases::IDENTITY_BOUND | crate::resource_leases::LEASE_EXPIRED | crate::resource_leases::LEASE_RENEWED | crate::resource_leases::STOCK_RETURNED => {
                     let entry=resource_ledger.lock().map_err(|_|"resource ledger unavailable")?.get(&ev.event_id).cloned().ok_or("resource fact was not prevalidated")?;
                     crate::flow_resources_replay::restore_flow_ledger_in_tx(&mut *conn,&entry).await?;
                     Ok(Applied::Yes)
@@ -267,6 +301,24 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                     let inserted = upsert_step(&mut *conn, &step, ev.ts).await.map_err(|error| error.to_string())?;
                     sqlx::query("INSERT INTO station_claim_receipts (request_id, receipt) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING").bind(request_id).bind(receipt_json).execute(&mut *conn).await.map_err(|error| error.to_string())?;
                     if inserted { report.steps_inserted += 1; } else { report.steps_updated += 1; }
+                    Ok(Applied::Yes)
+                }
+                // An Empty pull's original (design ecc45bb1 Q1, item
+                // 2ae53ee2): no step moved, so only the receipt is restored,
+                // byte for byte, and a different one already stored under
+                // the request is refused as a claim's is.
+                crate::events::STATION_PULL_EMPTY => {
+                    let receipt_json = ev.payload.get("receipt_json").and_then(serde_json::Value::as_str)
+                        .ok_or("an empty pull lacks its exact server JSON")?.to_owned();
+                    let receipt = crate::station_claim::SelectionReceipt::from_json(receipt_json.clone()).map_err(|error| error.to_string())?;
+                    if !receipt.is_empty_pull() { return Err("an empty pull's receipt is not an Empty original".into()); }
+                    let request_id = receipt.get("request_id").and_then(serde_json::Value::as_str)
+                        .and_then(|raw| uuid::Uuid::parse_str(raw).ok()).ok_or("an empty pull's receipt names no request")?;
+                    let stored: Option<String> = sqlx::query_scalar("SELECT receipt FROM station_claim_receipts WHERE request_id = $1").bind(request_id).fetch_optional(&mut *conn).await.map_err(|error| error.to_string())?;
+                    if stored.as_ref().is_some_and(|stored| stored != &receipt_json) {
+                        return Err("audit replay attempts to replace a station selection receipt".into());
+                    }
+                    sqlx::query("INSERT INTO station_claim_receipts (request_id, receipt) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING").bind(request_id).bind(receipt_json).execute(&mut *conn).await.map_err(|error| error.to_string())?;
                     Ok(Applied::Yes)
                 }
                 crate::events::STEP_FIRST_RECORDED => {
@@ -343,8 +395,10 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                 // The repair door's shrunken row, its moved keys checked
                 // against the originals they replaced (backlog 4f8783fb).
                 crate::events::JOB_EVIDENCE_EXTERNALISED => {
-                    if !apply_externalisation(&mut *conn, &ev).await? {
-                        report.externalisations_unverified += 1;
+                    match apply_externalisation(&mut *conn, &ev, store).await? {
+                        Externalisation::Verified => {}
+                        Externalisation::Unverified => report.externalisations_unverified += 1,
+                        Externalisation::Unread => report.externalisations_unread += 1,
                     }
                     report.jobs_updated += 1;
                     Ok(Applied::Yes)
@@ -502,7 +556,11 @@ pub async fn rebuild_jobs_and_steps(pool: &PgPool) -> Result<RebuildReport, Rebu
                 | "jobs.job.input_classified"
                 // A re-pin's rows ride its sibling JOB_UPDATED /
                 // STEP_UPDATED / STEP_CREATED (design 7cf202a9).
-                | "jobs.job.repinned" => Ok(Applied::Skipped),
+                | "jobs.job.repinned"
+                // Frame history is projected from its own events by
+                // station_frames::replay. This rebuild owns job and step rows.
+                | crate::events::STATION_FRAME_PUSHED
+                | crate::events::STATION_FRAME_POPPED => Ok(Applied::Skipped),
                 other => {
                     warn!(event_id = ev.audit_id, kind = %other, "unknown jobs.* event kind; skipping");
                     Ok(Applied::Skipped)
@@ -601,14 +659,18 @@ async fn apply_bounded_close(
 /// A payload that is not a Job, or an externalisation of a row no
 /// earlier event built, is an `Err`: there is nothing to judge it
 /// against, and the rebuild's transaction rolls back. A judgement that
-/// fails is `Ok(false)` — applied, warned by name and counted in
-/// [`RebuildReport::externalisations_unverified`], as a bounded close
-/// whose digest disagrees is: the log cannot change, and the originals
-/// stay in the earlier state events.
+/// fails is [`Externalisation::Unverified`] — applied, warned by name
+/// and counted in [`RebuildReport::externalisations_unverified`], as a
+/// bounded close whose digest disagrees is: the log cannot change, and
+/// the originals stay in the earlier state events. One that holds is
+/// then read back from `store` ([`crate::externalise::read_back`],
+/// backlog 065b9d3c): a file the store refutes is Unverified the same
+/// way, and one nobody could read is [`Externalisation::Unread`].
 async fn apply_externalisation(
     conn: &mut sqlx::PgConnection,
     ev: &boss_events::replay::ReplayEvent,
-) -> Result<bool, String> {
+    store: Option<&dyn EvidenceStore>,
+) -> Result<Externalisation, String> {
     let job: Job = serde_json::from_value(ev.payload.clone())
         .map_err(|e| format!("an evidence externalisation whose row does not parse: {e}"))?;
     let before = crate::postgres::get_job_on(&mut *conn, &job.id)
@@ -620,21 +682,56 @@ async fn apply_externalisation(
                 job.id
             )
         })?;
-    let judged = crate::externalise::moved_keys(&ev.payload)
-        .and_then(|moved| crate::externalise::judge_replayed_job(before, &job, &moved));
-    if let Err(disagreement) = &judged {
-        warn!(
-            event_id = ev.audit_id,
-            job_id = %job.id,
-            error = %disagreement,
-            "an evidence externalisation that did not verify against the previous Job row"
-        );
-    }
+    let judged = crate::externalise::moved_keys(&ev.payload).and_then(|moved| {
+        crate::externalise::judge_replayed_job(before, &job, &moved).map(|()| moved)
+    });
+    let found = match &judged {
+        Err(disagreement) => {
+            warn!(
+                event_id = ev.audit_id,
+                job_id = %job.id,
+                error = %disagreement,
+                "an evidence externalisation that did not verify against the previous Job row"
+            );
+            Externalisation::Unverified
+        }
+        Ok(moved) => match crate::externalise::read_back(store, &job.metadata, moved).await {
+            ReadBack::Read => Externalisation::Verified,
+            ReadBack::Refuted(disagreement) => {
+                warn!(
+                    event_id = ev.audit_id,
+                    job_id = %job.id,
+                    error = %disagreement,
+                    "an evidence externalisation whose file the store does not stand behind"
+                );
+                Externalisation::Unverified
+            }
+            ReadBack::Unknown(why) => {
+                warn!(
+                    event_id = ev.audit_id,
+                    job_id = %job.id,
+                    why = %why,
+                    "an evidence externalisation whose files this replay did not read: unknown, not verified"
+                );
+                Externalisation::Unread
+            }
+        },
+    };
     let partition = Partition::from_event_payload(&ev.payload);
     upsert_job(&mut *conn, &job, ev.ts, partition, None)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(judged.is_ok())
+    Ok(found)
+}
+
+/// What the replay of one evidence externalisation established.
+enum Externalisation {
+    /// Judged against the log and every moved file read back equal.
+    Verified,
+    /// The log or the store refutes it.
+    Unverified,
+    /// Judged against the log; its files were not read.
+    Unread,
 }
 
 /// Upsert a Job row, stamping `created_at` (only on insert) and
@@ -681,8 +778,10 @@ async fn upsert_job(
         r#"
         INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id,
                           status, priority, opened_on, opened_at, due_on, closed_on, metadata, tags,
-                          workflow_version, created_at, updated_at, partition, simulated)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18)
+                          workflow_version, created_at, updated_at, partition, simulated,
+                          priority_number)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18,
+                $19)
         ON CONFLICT (id) DO UPDATE SET
             kind = EXCLUDED.kind,
             workflow_version = EXCLUDED.workflow_version,
@@ -692,6 +791,7 @@ async fn upsert_job(
             owner_id = EXCLUDED.owner_id,
             status = EXCLUDED.status,
             priority = EXCLUDED.priority,
+            priority_number = EXCLUDED.priority_number,
             opened_on = EXCLUDED.opened_on,
             due_on = EXCLUDED.due_on,
             closed_on = EXCLUDED.closed_on,
@@ -719,6 +819,9 @@ async fn upsert_job(
     .bind(ts)
     .bind(partition.as_str())
     .bind(partition.fails_closed())
+    // The number itself (backlog 9ca42fe5, the writers car): a replayed
+    // High 500 stored as its word alone would rebuild as 200.
+    .bind(priority_number(job.priority))
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| RebuildError::Storage(e.to_string()))?;
@@ -958,12 +1061,14 @@ mod tests {
             sign_offs_unreproduced: 8,
             bounded_closes_unreproduced: 9,
             externalisations_unverified: 10,
+            externalisations_unread: 11,
         };
         assert_eq!(
             report.to_string(),
             "events_processed=1 events_skipped=2 jobs_inserted=3 jobs_updated=4 \
              steps_inserted=5 steps_updated=6 stamps_voided=7 sign_offs_unreproduced=8 \
-             bounded_closes_unreproduced=9 externalisations_unverified=10"
+             bounded_closes_unreproduced=9 externalisations_unverified=10 \
+             externalisations_unread=11"
         );
     }
 

@@ -210,9 +210,45 @@ pub fn assert_roster_floor_impl(found: usize, floor: usize, context: Option<Stri
     }
 }
 
+/// The shortest run of a credential's characters a record may not carry.
+/// Four, because a credential's last eight was the shape that leaked
+/// (backlog 76b90bfd, then 0d9a9b86) and any shorter fragment of the
+/// value is still part of the value (design c55a1862 D5).
+pub const CREDENTIAL_RUN: usize = 4;
+
+/// Every run of [`CREDENTIAL_RUN`] characters of `value` that appears in
+/// `text`: empty when the text carries no fragment of the value. One
+/// definition for the credential tests that judge a record by it.
+pub fn credential_runs<'a>(value: &'a str, text: &str) -> Vec<&'a str> {
+    if value.len() < CREDENTIAL_RUN {
+        return Vec::new();
+    }
+    (0..=value.len() - CREDENTIAL_RUN)
+        .filter_map(|i| value.get(i..i + CREDENTIAL_RUN))
+        .filter(|run| text.contains(run))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn credential_runs_names_every_four_character_fragment_and_nothing_else() {
+        let value = "QzVwKxPm";
+        assert!(super::credential_runs(value, "no fragment here").is_empty());
+        assert_eq!(
+            super::credential_runs(value, "ends in …KxPm"),
+            ["KxPm"],
+            "a last four is a fragment"
+        );
+        assert_eq!(
+            super::credential_runs(value, "zVwK and xPm"),
+            ["zVwK"],
+            "three characters are not"
+        );
+        assert!(super::credential_runs("abc", "abc").is_empty());
+    }
 
     /// THE CLAIM THESE MACROS EXIST FOR, PINNED RATHER THAN ASSERTED IN
     /// PROSE. `serde_json`'s `Index` answers `Value::Null` for a key that

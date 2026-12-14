@@ -1,5 +1,6 @@
 use boss_core::evidence::{
-    EvidenceError, EvidenceStore, JSON_MIME, PutRefusal, Stored, externalise_json, sha256_hex,
+    EvidenceError, EvidenceStore, GetRefusal, JSON_MIME, PutRefusal, Stored, externalise_json,
+    sha256_hex,
 };
 use boss_jobs::externalise::{Disagreement, judge, judge_for_write};
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ impl EvidenceStore for KnownOriginal {
         })
     }
 
-    async fn get(&self, id: Uuid) -> Result<Vec<u8>, String> {
+    async fn get(&self, id: Uuid) -> Result<Vec<u8>, GetRefusal> {
         assert_eq!(id, self.id);
         Ok(self.bytes.to_vec())
     }

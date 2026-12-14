@@ -292,6 +292,117 @@ image_boots() {
     $docker run --rm --entrypoint /usr/local/bin/boss-launch "$image" --check
 }
 
+# One bounded, credential-free health read per tick of the roll. The old
+# pod can still answer after the patch, so only the candidate's 200 is
+# recovery evidence. The epoch is an observation from the forge.
+roll_window_probe() {
+    local url="$1" head="$2" budget="$3" dir="${4:-.}" deadline
+    deadline=$((SECONDS + budget))
+    local response tick serving
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        [ -d "$dir" ] || return 1
+        tick=$SECONDS
+        if response=$(curl -q -s --noproxy '*' --max-time 1 --max-filesize 16384 -w '\n%{http_code}' \
+            "$url/api/jobs/health"); then
+            case "${response##*$'\n'}" in
+                401 | 403) printf 'refused\n'; return ;;
+                200)
+                    if serving=$(jq -r --arg head "$head" '.capabilities | .service == "boss-jobs-api" and .commit == $head' \
+                        2>/dev/null <<< "${response%$'\n'*}") && [ "$serving" = true ]; then
+                        date -u +%s
+                        return
+                    fi
+                    ;;
+            esac
+        else
+            case "$?" in 3 | 4 | 127) printf 'unknown\n'; return ;; esac
+        fi
+        if [ "$SECONDS" -eq "$tick" ]; then sleep 1; fi
+    done
+    printf 'unrecovered\n'
+}
+
+roll_window_count() {
+    local before="$1" after="$2"
+    if [ -z "$before" ] || [ -z "$after" ]; then
+        printf 'unknown\n'
+    else
+        jq -nr --argjson before "$before" --argjson after "$after" '($after - $before) | length'
+    fi
+}
+
+# A namespace's `app=boss` replicas can change in the manifest apply as
+# well as the image patch. Compare UIDs so pruning history cannot hide a
+# new ReplicaSet, and exclude anything controlled by another workload.
+roll_window_snapshot() (
+    local k="$1" ns="$2" list
+    # shellcheck disable=SC2086 # $k is a command line, split on purpose
+    list=$(timeout -k 1 5 $k get rs -n "$ns" -l app=boss -o json --request-timeout=4s) || return 1
+    jq -ce '[.items | if type == "array" then .[] else error("invalid ReplicaSet list") end |
+        select(any(.metadata.ownerReferences[]?;
+            .kind == "Deployment" and .name == "boss" and .controller == true)) |
+        .metadata.uid | if type == "string" and length > 0 then . else error("missing ReplicaSet UID") end]' \
+        <<< "$list"
+)
+
+# Each instance already exposes the jobs Service on the forge's LAN.
+# Read its own address and named port, never a fallback to the source.
+roll_window_url() {
+    local k="$1" ns="$2" service url rc=0
+    # shellcheck disable=SC2086 # $k is a command line, split on purpose
+    service=$(timeout -k 1 5 $k get svc boss-jobs-internal -n "$ns" -o json --request-timeout=4s) || rc=$?
+    case "$rc" in 0) ;; 124 | 137) return 1 ;; *) return 2 ;; esac
+    url=$(jq -r --arg ns "$ns" 'select(.metadata.namespace == $ns and .metadata.name == "boss-jobs-internal") |
+        . as $svc | .status.loadBalancer.ingress[0].ip |
+        strings | select(test("^[0-9.]+$")) | . as $ip |
+        $svc.spec.ports[] | select(.name == "jobs") | .port | numbers |
+        "http://\($ip):\(.)"' <<< "$service") || return 1
+    [ -n "$url" ] || return 1
+    printf '%s\n' "$url"
+}
+
+roll_window_baseline() {
+    [ -n "${ROLL_WINDOW_DIR:-}" ] || return 0
+    roll_window_snapshot "$1" "$2" > "$ROLL_WINDOW_DIR/$2.before" || true
+}
+
+roll_window_count_after() {
+    local k="$1" ns="$2" after before
+    [ -n "${ROLL_WINDOW_DIR:-}" ] && [ -s "$ROLL_WINDOW_DIR/$ns.before" ] || return 0
+    read -r before < "$ROLL_WINDOW_DIR/$ns.before" || return 0
+    if after=$(roll_window_snapshot "$k" "$ns"); then
+        roll_window_count "$before" "$after" > "$ROLL_WINDOW_DIR/$ns.count" || true
+    fi
+}
+
+# The observer owns only its result file and the journal. The parent
+# alone writes the run summary. Nothing joins the observer on the
+# rollout or rollback path (design 72aed985, independent review Q2).
+roll_window_finish() {
+    local ns="$1" prefix="$2" from to duration='unknown' count key at='unknown'
+    ROLL_WINDOW_VALUES=()
+    [ -n "${ROLL_WINDOW_DIR:-}" ] && [ -f "$ROLL_WINDOW_DIR/$ns.from" ] || return 0
+    read -r from < "$ROLL_WINDOW_DIR/$ns.from" || return 0
+    to=$(cat "$ROLL_WINDOW_DIR/$ns.to" 2>/dev/null) || to=unknown
+    count=$(cat "$ROLL_WINDOW_DIR/$ns.count" 2>/dev/null) || count=unknown
+    case "$to" in
+        unrecovered | refused | unknown) at=$to ;;
+        '' | *[!0-9]*) ;;
+        *)
+            if [ "$to" -ge "$from" ]; then
+                at=$(date -u -d "@$to" +%Y-%m-%dT%H:%M:%SZ) || at=unknown
+                [ "$at" = unknown ] || duration=$((to - from))
+            fi
+            ;;
+    esac
+    from=$(date -u -d "@$from" +%Y-%m-%dT%H:%M:%SZ) || return 0
+    ROLL_WINDOW_VALUES=("roll_namespace=$ns" "dark_from=$from" "dark_to=$at" "dark_seconds=$duration" "rollouts=$count")
+    printf 'cluster-deploy-runner: roll window %s\n' "${ROLL_WINDOW_VALUES[*]}"
+    for key in "${ROLL_WINDOW_VALUES[@]}"; do
+        run_summary_field "$prefix${key%%=*}" "${key#*=}"
+    done
+}
+
 # roll_deployment K REGISTRY HEAD LAST_GOOD FAILED_FILE [NAMESPACE]
 #   Patch deploy/boss to REGISTRY:HEAD and wait for Ready. If it never
 #   goes Ready: quarantine HEAD in FAILED_FILE and roll back to the
@@ -310,11 +421,33 @@ image_boots() {
 #   converge.
 roll_deployment() {
     local k="$1" registry="$2" head="$3" last_good="$4" failed_file="$5" ns="${6:-boss}"
-    local pre_image
+    local pre_image window="${ROLL_WINDOW_DIR:-}" from url to url_rc=0 patch_rc=0 budget=420
     pre_image=$($k get deploy boss -n "$ns" -o jsonpath='{.spec.template.spec.containers[0].image}')
     outgoing_follow "$k" "$ns"
+    if [ -n "$window" ]; then
+        url=$(roll_window_url "$k" "$ns") || url_rc=$?
+        if ! from=$(date -u +%s); then
+            echo "cluster-deploy-runner: roll start time unavailable in $ns" >&2
+        fi
+    fi
     _patch_boss_image "$k" "$registry:$head" "$ns"
-    if $k rollout status deploy/boss -n "$ns" --timeout=420s; then
+    patch_rc=$?
+    if [ "$patch_rc" -eq 0 ] && [ -n "${from:-}" ]; then
+        if printf '%s\n' "$from" > "$window/$ns.from"; then
+            printf 'cluster-deploy-runner: roll window started namespace=%s from_epoch=%s\n' "$ns" "$from"
+            case "$url_rc" in
+                0)
+                    (
+                        to=$(roll_window_probe "$url" "${HEAD_FULL:-$head}" "$budget" "$window") || exit 0
+                        printf 'cluster-deploy-runner: roll window namespace=%s from_epoch=%s recovery=%s\n' "$ns" "$from" "$to"
+                        printf '%s\n' "$to" > "$window/$ns.tmp" && mv "$window/$ns.tmp" "$window/$ns.to"
+                    ) &
+                    ;;
+                2) printf 'refused\n' > "$window/$ns.to" ;;
+            esac
+        fi
+    fi
+    if $k rollout status deploy/boss -n "$ns" --timeout="${budget}s"; then
         outgoing_last_words "$ns"
         return 0
     fi
@@ -691,17 +824,29 @@ _create_secret() {
 #   carries this line and nothing else about these Secrets.
 provision_instance_secrets() {
     local k="$1" ki="$2" km="$3" ns="$4" path="$5" share_ns="$6" absent="$7"
-    local name keys required key bad json err endpoint keymap
+    local name keys keys_unread class required key bad json err endpoint keymap
     local svc port user db pw
     local minted="" copied="" empty="" cannot="" byhand=""
     if [ -z "$absent" ]; then
         echo "nothing absent"
         return 0
     fi
-    keys=$(manifest_secret_keys "$km" "$path") || keys=""
+    # A FAILED KEY READ IS NOT "NO KEYS" (backlog f280dd01 item 3). It
+    # used to leave `required` empty, so boss-secrets passed its key
+    # check with nothing to check and a root Secret was created with no
+    # keys at all — a create acting on an input it never read. The two
+    # that consult the keys are named `cannot` instead and the next
+    # converge tries again; the rest never read them.
+    keys_unread=""
+    keys=$(manifest_secret_keys "$km" "$path") || keys_unread=1
     for name in $absent; do
+        class=$(instance_secret_class "$name")
+        if [ -n "$keys_unread" ] && { [ "$name" = boss-secrets ] || [ "$class" = root ]; }; then
+            cannot="${cannot:+$cannot, }$name (the rendered manifests' secret keys could not be read, so the keys it must carry are unknown)"
+            continue
+        fi
         required=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' <<< "$keys")
-        case "$(instance_secret_class "$name")" in
+        case "$class" in
             internal)
                 case "$name" in
                     boss-secrets)
@@ -1877,10 +2022,11 @@ take_converge_requests() {
     cat "$inbox" >> "$mine" && rm -f "$inbox"
 }
 
-# report_rolled STEP_SCRIPT SHA — say THAT THE ROLL HAPPENED the moment
-# it did (backlog 090720c3). Writes `rolled` (the full sha) and
-# `rolled_at` onto this run's own maintenance packet, on its still-open
-# `run` step, through boss-step.sh's metadata-only door; the dispatcher
+# report_rolled STEP_SCRIPT SHA [ROLL_WINDOW_FIELDS...] — say THAT THE
+# ROLL HAPPENED the moment it did (backlog 090720c3). Writes `rolled`
+# (the full sha), `rolled_at` and available window fields onto its own
+# maintenance packet's open `run` step through the metadata-only door.
+# The dispatcher
 # rule complete-train-converged-on-runner-rolled reacts to that write
 # and converges the train that merged SHA.
 #
@@ -1915,6 +2061,7 @@ take_converge_requests() {
 # and anything the bound cuts is still carried by the summary.
 report_rolled() {
     local step_script="$1" sha="$2" at
+    shift 2
     local bound="${BOSS_REPORT_ROLLED_TIMEOUT:-20}"
     case "$bound" in '' | *[!0-9]* | 0) bound=20 ;; esac
     at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -1922,7 +2069,7 @@ report_rolled() {
     run_summary_field rolled_at "$at"
     if timeout -k 5 "$bound" env -u BOSS_RUN_SUMMARY_FILE BOSS_STEP_METADATA_ONLY=1 \
         BOSS_API_RETRY_DEADLINE=$((bound / 3)) \
-        "$step_script" maintenance-cluster-converge run "rolled=$sha" "rolled_at=$at"; then
+        "$step_script" maintenance-cluster-converge run "rolled=$sha" "rolled_at=$at" "$@"; then
         echo "cluster-deploy-runner: reported rolled=$sha at $at on this run's packet"
     else
         echo "cluster-deploy-runner: could not record rolled=$sha on this run's packet now (refused, or no answer within ${bound}s) — the run summary carries it to the end of the run, and the conductor's reconcile converges the train meanwhile" >&2

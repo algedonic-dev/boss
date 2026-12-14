@@ -149,6 +149,7 @@ mod tests {
             channels: serde_json::Value::Null,
             car_gate_age_bound_mins: crate::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: crate::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: crate::delivery::DEFAULT_GATE_QUEUE_FLOOR,
         }
     }
 

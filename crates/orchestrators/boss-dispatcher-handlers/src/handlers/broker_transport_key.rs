@@ -285,6 +285,10 @@ impl boss_dispatcher::rules::handler::Handler for CredentialPrepareSshDeposit {
         // Native authorization is read before either credential storage or
         // key generation. Registry presence is not authority to mint.
         let body = self.read(&format!("/api/jobs/{}", event.job_id)).await?;
+        // A body with no row refuses as the identity check below does,
+        // and says what it carried (backlog 602640e1).
+        let body = super::common::row_or_refuse(body, "preparation packet read")
+            .map_err(HandlerError::Permanent)?;
         let packet =
             authorize_preparation(&body, event.job_id, event.step_id, protocol, credential)
                 .map_err(HandlerError::Permanent)?;

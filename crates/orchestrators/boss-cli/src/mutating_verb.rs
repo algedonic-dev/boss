@@ -1681,12 +1681,14 @@ pub(crate) const HOLD_SHA: &str = boss_jobs::car::HOLD_SHA;
 /// the check stands on a sha and an artifact instead.
 ///
 /// A RELEASE SURVIVES THE DOCK'S OWN REPLAY, AND NOTHING ELSE (review
-/// F3). The dock re-gate replays a released car onto main and so gives
-/// it a new head; re-holding it there would ask for a second review of
+/// F3). The dock re-gate replays a released car onto main, or merges main
+/// into one that has merged it before (28eedb03), and so gives it a new
+/// head; re-holding it there would ask for a second review of
 /// a mechanical rebase every time main moved. The release is carried
 /// only when the car's re-gate stamp records the replay FROM the
 /// release's head TO this one and `same_change(from, to)` proves the
-/// car's own diff identical (patch-ids). Anything else is a new head.
+/// resulting tree is the reviewed change on the new base. Anything else
+/// is a new head.
 ///
 /// ONLY A FINDING BINDS A HOLD TO A HEAD (review F1). A hold the judge
 /// placed because it could not READ the diff (a git blip) is written
@@ -1717,13 +1719,10 @@ pub(crate) fn dock(
                 "its release names no review, or its head could not be read ({ITEM_B7})"
             ));
         }
-        // THE RECORD IS A LABEL; THE PATCH-ID IS THE PROOF (re-review N1).
-        // `reviewed_sha` is plain step metadata: one PATCH could write a
-        // release at a new head naming a review of an old one. So a
-        // release whose review READ another head than this one boards
-        // only while the car's own diff at this head has the patch-id of
-        // the diff that review read — asked on every pass, never taken
-        // on the record's word.
+        // A cross-head release is tentative until the conductor checks
+        // the resulting Git tree in its own clone (`same_change`).
+        // This runs on every pass, including after the release door has
+        // recorded the candidate at the current head (aedf1a8d F1).
         if release.sha == head {
             if release.reviewed == head {
                 return check(None);
@@ -1741,7 +1740,7 @@ pub(crate) fn dock(
             .is_some_and(|s| s.head == head && s.from == release.sha);
         let why_not = if replayed {
             match same_change(release.reviewed, head) {
-                Ok(patch_id) => return check(Some(patch_id)),
+                Ok(tree) => return check(Some(tree)),
                 Err(why) => format!("the dock replayed it, but {why}"),
             }
         } else {
@@ -1783,9 +1782,8 @@ pub(crate) enum Dock {
     Board,
     /// Its release names `review`, which read `reviewed`: it boards when
     /// that run's recorded verdict vouches for the car at `reviewed`.
-    /// `carry` is the patch-id that carried the release over the dock's
-    /// replay to this head, when it was carried — the conductor then
-    /// records the release at this head.
+    /// `carry` is the tree the conductor independently verified for the
+    /// dock replay. The conductor then records the release at this head.
     Check {
         review: String,
         reviewed: String,
@@ -1798,63 +1796,64 @@ pub(crate) enum Dock {
     Hold { reason: String, bind: bool },
 }
 
-/// The car's own change at `sha`, as a patch-id: the diff from its
-/// merge-base with `main` to `sha`, through `git patch-id --verbatim`
-/// (line numbers ignored; whitespace and context KEPT). Two heads with
-/// one patch-id carry the same change onto different bases.
-///
-/// VERBATIM, NOT STABLE (re-review N2, measured 2026-09-28): `--stable`
-/// drops whitespace, and a YAML re-indent moving a key out of its parent
-/// gave the SAME id on both heads (ce26d30e46cc). In YAML, Python or a
-/// Makefile whitespace is meaning, and this id is the whole proof a
-/// carried release stands on. `--verbatim` needs git 2.39 or later.
-pub(crate) fn patch_id(repo: &Path, main: &str, sha: &str) -> Result<String, String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let base = git(repo, &["merge-base", main, sha])?;
-    let diff = git(repo, &["diff", "--no-renames", base.trim(), sha])?;
-    if diff.trim().is_empty() {
-        return Err(format!("{} carries no change of its own", short(sha)));
-    }
-    let mut child = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["patch-id", "--verbatim"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run git patch-id: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("git patch-id took no stdin")?;
-    let writer = std::thread::spawn(move || stdin.write_all(diff.as_bytes()));
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("git patch-id: {e}"))?;
-    writer
-        .join()
-        .map_err(|_| "git patch-id: the writer panicked".to_string())?
-        .map_err(|e| format!("git patch-id: {e}"))?;
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-        .filter(|_| out.status.success())
-        .ok_or_else(|| format!("git patch-id gave no id for {}", short(sha)))
-}
-
-/// Is the car's own change the same at `from` and `to`? `Ok(patch-id)`
-/// when both heads carry one patch-id; the reason otherwise.
+/// Verify the resulting tree against the reviewed head in the conductor's
+/// clone (aedf1a8d F1), and the order of the car's commits where both heads
+/// have a patch-id list. The three-way merge applies the reviewed head's
+/// net change to the candidate base without moving a ref or consulting the
+/// worktree, so it judges a replay and a merge-forward of main alike. A
+/// conflicting or ambiguous replay cannot stand for a review of the result.
 pub(crate) fn same_change(repo: &Path, main: &str, from: &str, to: &str) -> Result<String, String> {
-    let (a, b) = (patch_id(repo, main, from)?, patch_id(repo, main, to)?);
-    if a == b {
-        Ok(a)
-    } else {
-        Err(format!(
-            "its own diff changed in the replay (patch-id {} became {})",
-            short(&a),
-            short(&b)
-        ))
+    let is_oid = |sha: &str| {
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    if !is_oid(from) || !is_oid(to) {
+        return Err("the replay needs two full commit IDs".to_string());
     }
+    let main = git(
+        repo,
+        &["rev-parse", "--verify", &format!("{main}^{{commit}}")],
+    )?;
+    let from_base = git(repo, &["merge-base", "--all", main.trim(), from])?;
+    let to_base = git(repo, &["merge-base", "--all", main.trim(), to])?;
+    if !is_oid(from_base.trim()) || !is_oid(to_base.trim()) {
+        return Err("the replay bases are ambiguous".to_string());
+    }
+    // Pin the original base of the reviewed delta. In particular, never
+    // let merge-tree choose a different base from a divergent lineage.
+    let replay_base = git(repo, &["merge-base", "--all", to_base.trim(), from])?;
+    if replay_base != from_base {
+        return Err("the reviewed change has a different base for this replay".to_string());
+    }
+    let restored = git(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            to_base.trim(),
+            from,
+        ],
+    )
+    .map_err(|why| format!("the reviewed change could not be replayed cleanly ({why})"))?;
+    let candidate = git(repo, &["rev-parse", "--verify", &format!("{to}^{{tree}}")])?;
+    if !is_oid(restored.trim()) || restored != candidate {
+        return Err("the car's tree differs from the replay of the reviewed change".to_string());
+    }
+    // THE TREE IS THE PROOF; the ordered list adds the commits' sequence,
+    // and only where both heads have one. A range with a merge of main or
+    // an empty commit has none, and the dock replays such cars itself: a
+    // missing list is no evidence of a change, and refusing on it re-held
+    // 56 of the 164 releases the dock had carried (review 07956294 F1).
+    let ids = |head| crate::freshness::car_patch_ids(repo, main.trim(), head);
+    if let (Ok(read_ids), Ok(live_ids)) = (ids(from), ids(to))
+        && read_ids != live_ids
+    {
+        return Err("the car's ordered patch-ids changed in the replay".to_string());
+    }
+    Ok(candidate.trim().to_string())
 }
 
 /// The item the dock's release rule answers.
@@ -2484,8 +2483,8 @@ mod tests {
         assert!(review_hold_write(&car(review("completed", json!({}))), "r", Some(H1)).is_err());
     }
 
-    /// Two heads carrying one change onto different bases share a
-    /// patch-id; a head whose change differs does not.
+    /// Prove the full tree of a clean replay and refuse an ordinary edit
+    /// that changes the resulting tree.
     #[test]
     fn same_change_reads_the_cars_own_diff_on_both_heads() {
         let (root, g, w) = repo("mutating-verb-same-change");
@@ -2513,9 +2512,9 @@ mod tests {
         let h3 = g(&["rev-parse", "HEAD"]);
 
         let same = same_change(&root, "main", &h1, &h2).expect("one change on two bases");
-        assert!(!same.is_empty());
+        assert_eq!(same, g(&["rev-parse", &format!("{h2}^{{tree}}")]));
         let differs = same_change(&root, "main", &h1, &h3).expect_err("the change moved");
-        assert!(differs.contains("patch-id"), "{differs}");
+        assert!(differs.contains("tree differs"), "{differs}");
         assert!(same_change(&root, "main", &h1, "no-such-rev").is_err());
 
         // WHITESPACE IS MEANING (re-review N2): the reviewer's measured
@@ -2535,6 +2534,158 @@ mod tests {
             same_change(&root, "main", &nested, &moved).is_err(),
             "a re-indent that changes the YAML's meaning is not the same change"
         );
+    }
+
+    /// A RELOCATED HUNK IS ANOTHER CHANGE (review 8c91885d F1, its
+    /// pid-probe2.sh shape). One file holds reads() and writes(), each
+    /// with the same 7-line block; H1 edits the block in reads(), H3 the
+    /// same line in writes(). patch-id ignores line numbers and the hunk
+    /// header, so both heads have one ordered list (the control: that
+    /// list alone would carry H1's review to H3); the replayed tree tells
+    /// them apart, and the dock refuses.
+    #[test]
+    fn a_hunk_moved_to_an_identical_region_is_not_the_reviewed_change() {
+        let (root, g, w) = repo("mutating-verb-relocated-hunk");
+        g(&["init", "-q", "-b", "main"]);
+        let body = |name: &str, line: &str| {
+            format!(
+                "fn {name}() {{\n    let a = 1;\n    open(a);\n    lock(a);\n    {line}\n    \
+                 log(a);\n    unlock(a);\n    close(a);\n}}\n"
+            )
+        };
+        let file = |reads: &str, writes: &str| {
+            format!("{}\n{}", body("reads", reads), body("writes", writes))
+        };
+        w("f.rs", &file("check(a);", "check(a);"));
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        let base = g(&["rev-parse", "HEAD"]);
+        let car = |name: &str, contents: &str| -> String {
+            g(&["checkout", "-q", "-B", name, &base]);
+            w("f.rs", contents);
+            g(&["commit", "-qam", "skip the check"]);
+            g(&["rev-parse", "HEAD"])
+        };
+        let h1 = car("reviewed", &file("skip_check(a);", "check(a);"));
+        let h3 = car("relocated", &file("check(a);", "skip_check(a);"));
+        g(&["checkout", "-q", "main"]);
+
+        assert_eq!(
+            crate::freshness::car_patch_ids(&root, "main", &h1),
+            crate::freshness::car_patch_ids(&root, "main", &h3),
+            "control: the ordered patch-ids cannot tell the two heads apart"
+        );
+        let why = same_change(&root, "main", &h1, &h3).expect_err("the hunk moved");
+        assert!(why.contains("tree differs"), "{why}");
+    }
+
+    /// THE DOCK'S MERGE-FORWARD CARRIES THE RELEASE TOO (review 07956294
+    /// F1). A car that merged main takes main by merging again (28eedb03),
+    /// so both its heads carry a merge commit and neither has a patch-id
+    /// list. At 3db8c44d the missing list refused what the tree proof had
+    /// accepted: 56 of the 164 releases the dock had carried, measured
+    /// 2026-12-12, 54 of them merge-forwards. The tree decides, and it
+    /// still refuses a merge that brought in an edit nobody reviewed.
+    #[test]
+    fn a_release_survives_the_docks_merge_forward() {
+        let (root, g, w) = repo("mutating-verb-merge-forward");
+        g(&["init", "-q", "-b", "main"]);
+        w("main.txt", "0\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        g(&["checkout", "-q", "-b", "car"]);
+        w("ops.sh", "echo car\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "the car's change"]);
+        let merge_main = |main_says: &str| {
+            g(&["checkout", "-q", "main"]);
+            w("main.txt", main_says);
+            g(&["commit", "-qam", "main moves"]);
+            g(&["checkout", "-q", "car"]);
+            g(&["merge", "-q", "--no-ff", "--no-edit", "main"]);
+            g(&["rev-parse", "HEAD"])
+        };
+        let h1 = merge_main("1\n"); // the builder's merge; the review read this
+        let h2 = merge_main("2\n"); // the dock's merge-forward
+        // The same merge, with an edit of its own folded into it.
+        w("ops.sh", "echo unreviewed\n");
+        g(&["commit", "-q", "-a", "--amend", "--no-edit"]);
+        let smuggled = g(&["rev-parse", "HEAD"]);
+        assert!(
+            crate::freshness::car_patch_ids(&root, "main", &h1).is_err()
+                && crate::freshness::car_patch_ids(&root, "main", &h2).is_err(),
+            "control: a range with a merge has no patch-id list"
+        );
+
+        let judge = || -> Judgement { panic!("a car with a release is not judged") };
+        let proof = |a: &str, b: &str| same_change(&root, "main", a, b);
+        let replayed = |to: &str| {
+            let mut c = car(review("ready", released(&h1)));
+            c["metadata"] = json!({ crate::train::dock_regate::BASE_REGATE: {
+                "main": "m", "base": "b", "head": to, "from": h1 }});
+            c
+        };
+        let checked = |carry: Option<String>| Dock::Check {
+            review: REVIEWER.into(),
+            reviewed: h1.clone(),
+            carry,
+        };
+        let tree = g(&["rev-parse", &format!("{h2}^{{tree}}")]);
+        assert_eq!(dock(&replayed(&h2), &h2, judge, proof), checked(Some(tree)));
+        // The pass after the conductor recorded the carry at this head.
+        let mut md = released(&h2);
+        md[boss_jobs::car::RELEASE]["reviewed_sha"] = json!(h1);
+        let recorded = car(review("ready", md));
+        assert_eq!(dock(&recorded, &h2, judge, proof), checked(None));
+
+        let (why, bind) = hold(dock(&replayed(&smuggled), &smuggled, judge, proof));
+        assert!(why.contains("tree differs"), "{why}");
+        assert!(bind);
+    }
+
+    /// WHERE BOTH HEADS HAVE A LIST, THE LIST STILL COUNTS; where one has
+    /// none, its absence is not a difference. Two commits replayed in the
+    /// other order leave one tree and two lists: refused. An empty commit
+    /// the replay dropped leaves one tree and no list on the reviewed
+    /// side: carried (cars aee9c02b and d92554d9, 2 of the 56 above).
+    #[test]
+    fn same_change_compares_the_ordered_lists_only_when_both_heads_have_one() {
+        let (root, g, w) = repo("mutating-verb-ordered-lists");
+        g(&["init", "-q", "-b", "main"]);
+        w("main.txt", "0\n");
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        g(&["checkout", "-q", "-b", "car"]);
+        let commit = |path: &str| {
+            w(path, "the car's\n");
+            g(&["add", "."]);
+            g(&["commit", "-qm", path]);
+            g(&["rev-parse", "HEAD"])
+        };
+        let (a, b) = (commit("a.txt"), commit("b.txt"));
+        g(&["commit", "-q", "--allow-empty", "-m", "nothing"]);
+        let with_empty = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "main"]);
+        w("main.txt", "1\n");
+        g(&["commit", "-qam", "main moves"]);
+        let replay = |name: &str, commits: [&str; 2]| {
+            g(&["checkout", "-q", "-b", name, "main"]);
+            g(&["cherry-pick", commits[0], commits[1]]);
+            g(&["rev-parse", "HEAD"])
+        };
+        let in_order = replay("in-order", [&a, &b]);
+        let reordered = replay("reordered", [&b, &a]);
+
+        let tree = g(&["rev-parse", &format!("{in_order}^{{tree}}")]);
+        assert_eq!(
+            tree,
+            g(&["rev-parse", &format!("{reordered}^{{tree}}")]),
+            "control: the order leaves no mark on the tree"
+        );
+        assert_eq!(same_change(&root, "main", &b, &in_order), Ok(tree.clone()));
+        let why = same_change(&root, "main", &b, &reordered).expect_err("another order");
+        assert!(why.contains("ordered patch-ids changed"), "{why}");
+        assert_eq!(same_change(&root, "main", &with_empty, &in_order), Ok(tree));
     }
 
     #[test]

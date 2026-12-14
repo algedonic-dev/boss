@@ -1,0 +1,51 @@
+{
+  "about": "MUTATING — set ONE Longhorn volume's placement rule (spec.diskSelector, spec.replicaSoftAntiAffinity, spec.replicaDiskSoftAntiAffinity) under David's per-run passkey over plan-a-volume-placement. Re-renders the signed plan and refuses a stale plan or a no-op replay; one compare-and-set JSON patch tests the volume's uid, resourceVersion, replica count, node selector and three current values and sets the three requested; reads the volume back (same uid) for up to 60 s. Moves, detaches and deletes nothing: a replica the new rule does not admit stays until a replica verb retires it, and Longhorn places only NEW replicas by the rule. A failure after the send names only what it observed: REFUSED by the server with the old rule read back; outcome UNKNOWN (no definite answer, or a read of the approved rule, another rule, or nothing); or ACKNOWLEDGED but not proven. The uncertain two say to inspect the live rule before any fresh approval. Inverse: a fresh plan for the old values. Backlog e24e0dfb, David's plan A (decision_20261204).",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-volume-placement",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/forge/volume-placement.sh",
+    "{1}",
+    "{2}",
+    "{3}",
+    "{4}",
+    "{5}"
+  ],
+  "params": [
+    {
+      "name": "volume",
+      "pattern": "^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    {
+      "name": "selector",
+      "pattern": "^(none|[a-z]+(,[a-z]+)*)$"
+    },
+    {
+      "name": "node_anti_affinity",
+      "one_of": [
+        "enabled",
+        "disabled",
+        "ignored"
+      ]
+    },
+    {
+      "name": "disk_anti_affinity",
+      "one_of": [
+        "enabled",
+        "disabled",
+        "ignored"
+      ]
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 300,
+  "effect": "^set-volume-placement: pvc-[0-9a-f-]{36} reads back diskSelector \\[[a-z\",]*., replicaSoftAntiAffinity (enabled|disabled|ignored), replicaDiskSoftAntiAffinity (enabled|disabled|ignored) \\(was \\[[a-z\",]*., (enabled|disabled|ignored), (enabled|disabled|ignored)\\)$"
+}

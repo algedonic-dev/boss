@@ -141,6 +141,41 @@ required_roles = []
   description = "Terminal outcome of the spawned child Job, written back by the dispatcher on close"
 
 [[step_type]]
+kind = "at-station"
+completion = "external"
+label = "At Station"
+category = "coordination"
+ux = "inline"
+version = 1
+description = """
+The hand-off (backlog 074cb7c8, design ac03ddee, David 2026-12-05): the
+protocol names only a STATION, by its stable id, and the station handles
+the packet with its own declared protocol (`admits_with`), pinned at
+admission. When this step is Ready, `POST /api/jobs/{id}/steps/{step}/admit`
+admits the station's frame onto the same packet and makes this step
+Active; the frame's return completes this step in the same transaction,
+writing the station's outcome into `returned`, which the protocol's next
+steps branch on (`steps.<this>.metadata.returned = "done"`). Nothing else
+completes it: the step door refuses a manual completion. A station that
+cannot take the packet is recorded in `admission_refused` and the step
+stays Ready. Not the `handoff` kind, which moves a step between teams.
+"""
+typical_duration_jitter = 0.3
+required_roles = []
+
+  [[step_type.fields]]
+  name = "station"
+  field_type = "string"
+  required = true
+  description = "The stable id of the station this packet is handed to"
+
+  [[step_type.fields]]
+  name = "returned"
+  field_type = "string"
+  required = false
+  description = "The outcome the station's frame returned, written when it returns"
+
+[[step_type]]
 kind = "milestone"
 label = "Milestone"
 category = "coordination"
@@ -1436,13 +1471,19 @@ required_roles = ["platform-admin"]
   name = "old_token"
   field_type = "string"
   required = false
-  description = "The OLD token's name or numeric id at the issuer — the identifier the broker revokes after the replacement verifies. Absent = the broker leaves the revoke step to its assignee. Never the value."
+  description = "The OLD token's name or numeric id at the issuer — the identifier the broker revokes after the replacement verifies. Absent = the broker leaves the revoke step to its assignee. Never the value, nor any part of it."
+  # Refused by its shape before it is stored, at every door that writes
+  # step metadata (src/credential_shape.rs, backlog e9e1bdcb): a completed
+  # step cannot be edited, so a value pasted here stayed on the record.
+  refuses = "credential-value"
 
   [[step_type.fields]]
   name = "old_token_last_eight"
   field_type = "string"
   required = false
-  description = "The OLD token named by its last eight characters — the identifier the forge shows beside each token's name, computed on the host that holds the value so nobody has to hold the name or the value (design 1c90d183, D3). The broker resolves it against the issuer's ledger and refuses when it matches no token, several, this rotation's own replacement, or a token the rule declares to another consumer. With old_token as well, both must name the same token. Never the value."
+  description = "RETIRING (design c55a1862 D4, backlog 0d9a9b86): name the old token by old_token instead. The rotate-a-credential row offers this no longer, because these characters are part of the secret and a completed step cannot be edited; the broker reads it only for packets admitted under an earlier version. The OLD token named by its last eight characters — the identifier the forge shows beside each token's name, computed on the host that holds the value so nobody has to hold the name or the value (design 1c90d183, D3). The broker resolves it against the issuer's ledger and refuses when it matches no token, several, this rotation's own replacement, or a token the rule declares to another consumer. With old_token as well, both must name the same token. Never the value."
+  # Eight characters pass; the whole value does not.
+  refuses = "credential-value"
 
 [[step_type]]
 kind = "credential-delivery"
@@ -1450,23 +1491,43 @@ label = "Credential delivered"
 category = "admin"
 ux = "inline"
 version = 1
-description = "The `delivered` step of a rotate-a-credential packet whose credential is delivered OFF the cluster (the broker rule's delivery = \"off-host\"; design 1c90d183): the host that consumes the credential took the new value from its Secret, installed it, proved it by effect, and records here the last eight characters of what it installed. A DEDICATED kind (the `gate-verdict` and `credential-rotation` precedent) so the broker's second rule can target `step.done.credential-delivery` — that firing is what lets the revoke run, because until the host holds the new value the old one is what every consumer on it reads. Completed by the host's deposit through the API (infra/forge/credential-deposit.sh), never assigned to a person. NO FIELD EVER CARRIES A CREDENTIAL VALUE."
+description = "The `delivered` step of a rotate-a-credential packet whose credential is delivered OFF the cluster (the broker rule's delivery = \"off-host\"; design 1c90d183): the host that consumes the credential took the new value from its Secret, installed it, proved it by effect, and records here the sha256 fingerprint of what it installed. A DEDICATED kind (the `gate-verdict` and `credential-rotation` precedent) so the broker's second rule can target `step.done.credential-delivery` — that firing is what lets the revoke run, because until the host holds the new value the old one is what every consumer on it reads. Completed by the host's deposit through the API (infra/forge/credential-deposit.sh), never assigned to a person. NO FIELD EVER CARRIES A CREDENTIAL VALUE."
 decision_shaped = false
 # `typical_duration_hours` deliberately UNSET, for gate-verdict's reason:
 # the dispatcher auto-completes a kind with no roles and a duration of
 # zero the moment it goes ready, and an empty `delivered` completed that
 # way would fire the broker's revoke on a delivery nobody made. The
-# handler refuses a delivery without delivered_last_eight, but the kind
-# should not invite the attempt. Pinned by step_registry's
+# handler refuses a delivery without delivered_fingerprint, but the
+# kind should not invite the attempt.
+# Pinned by step_registry's
 # a_delivery_record_is_the_hosts_to_make_and_nobody_elses test.
 typical_duration_jitter = 0.0
 required_roles = []
 
+  # The fingerprint, not the last eight, is the required evidence
+  # (backlog 0d9a9b86 car 2, design c55a1862 D1/D3). Every writer —
+  # infra/lib/credential-delivery.sh and infra/lib/runner-delivery-ack.sh,
+  # on the forge and on boss-gcp — has written it since car 97f9697e, and
+  # it alone since the row that requires it was published (v10,
+  # 2026-12-11); the broker reads nothing else and refuses a delivery
+  # without it. The kind bundle may only loosen
+  # (infra/lint/steptype-bundle-ratchet.sh: it is unversioned, so a
+  # required field added here would retighten every in-flight step at
+  # the next restart, and a field may not be removed). So the kind
+  # requires NEITHER identifier and keeps the retired one declared, and
+  # the versioned rotate-a-credential row's `delivered` step requires
+  # the fingerprint, for the packets admitted under it.
+  [[step_type.fields]]
+  name = "delivered_fingerprint"
+  field_type = "string"
+  required = false
+  description = "The sha256 fingerprint of the value the host installed (sha256: and the first 12 hex characters of SHA-256 over its exact bytes), read off its own file after the install verified by effect. The broker compares it with the Secret's before it revokes: equal, the old token goes; different, nothing is revoked. Not a substring of the value, and never the value."
+
   [[step_type.fields]]
   name = "delivered_last_eight"
   field_type = "string"
-  required = true
-  description = "The last eight characters of the value the host installed, read off its own file after the install verified by effect. The broker compares it with the Secret's before it revokes: equal, the old token goes; different, nothing is revoked and the refusal names both. An identifier, never the value."
+  required = false
+  description = "RETIRED: the last eight characters of the installed value. No deposit in this tree writes it any more (backlog 0d9a9b86); records made before that carry it, and the broker no longer reads it: a delivery that names the value only this way is refused. Write delivered_fingerprint instead."
 
   [[step_type.fields]]
   name = "delivered_to"

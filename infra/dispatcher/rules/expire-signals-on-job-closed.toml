@@ -33,5 +33,7 @@ reached 2,058 unread sediment. (Ratchet history: 45 -> 46,
 2026-08-14, migration 128.)
 """
 on_event = "jobs.job.closed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "messages.expire_for_job"

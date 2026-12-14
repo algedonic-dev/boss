@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use boss_core::job::{Job, JobStatus, Step, StepStatus};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
@@ -28,11 +28,14 @@ use crate::step_plugins::{StepPluginError, StepPluginRegistry, StepPluginSpec};
 use crate::step_registry::StepRegistry;
 
 mod borders;
+mod car_editor;
 mod census;
 mod claims_console;
+mod delivery_evidence;
 mod externalise;
 mod file_an_ops_request;
 mod file_the_request;
+mod flags;
 mod flights;
 mod jobs;
 mod kinds;
@@ -42,6 +45,7 @@ mod operating_rules;
 mod plugins;
 mod pools;
 mod presence;
+mod priority_bands;
 mod queue_age;
 mod readiness;
 mod refusals;
@@ -59,10 +63,12 @@ mod steps;
 mod stock_return;
 pub mod tenant;
 mod terminal_report;
+mod unfold;
 mod yard;
 
 use borders::*;
 use census::*;
+use flags::*;
 use flights::*;
 use jobs::*;
 use kinds::*;
@@ -116,6 +122,9 @@ pub struct JobsApiState<R: JobsRepository, B: EventBus> {
     /// Report-only comparisons of pure direct guards. Absent preserves the
     /// original predicates; presence never changes their returned answers.
     pub role_guards: Option<Arc<boss_policy_client::role_guard::RoleGuardReporter>>,
+    /// Fresh registry roles for the write that reserves an immutable
+    /// parent routing draft version.
+    pub routing_draft_roles: Option<Arc<dyn boss_core::role_of_record::RoleOfRecord>>,
     /// Workflow registry — authored via /api/workflows. None until a
     /// caller wires the adapter in; endpoints respond with 503 in that
     /// case to keep the seam explicit.
@@ -248,6 +257,15 @@ impl<R: JobsRepository + 'static, B: EventBus> JobsApiState<R, B> {
     pub(crate) fn contracts_in_force(&self) -> crate::completion_contract::Contracts {
         let mut contracts = self.completion_contracts.clone();
         if self.kind_registry.is_some() {
+            use crate::agent_runs::evidence_only::{ACCEPTANCE_CONTRACT, EvidenceAcceptance};
+
+            // Lost, every agent-run `building` completion is refused once
+            // the row declaring it is published, not just evidence-only
+            // (review a4bd0c01 F1; pinned by
+            // tests/the_evidence_only_completion_is_refused_at_the_door.rs).
+            contracts
+                .entry(ACCEPTANCE_CONTRACT.into())
+                .or_insert_with(|| Arc::new(EvidenceAcceptance));
             contracts
                 .entry(crate::item_awaits_its_car::NAME.into())
                 .or_insert_with(|| {
@@ -303,6 +321,7 @@ impl<R: JobsRepository, B: EventBus> JobsApiState<R, B> {
             step_registry: Arc::new(crate::step_registry::StepRegistry::v1()),
             policy,
             role_guards: None,
+            routing_draft_roles: None,
             clock,
             kind_registry: None,
             publish_rules: None,
@@ -368,6 +387,7 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
     // WRITE straight through without buffering. See http/refusals.rs.
     let refusals =
         axum::middleware::from_fn_with_state(shared.clone(), record_step_write_refusals::<R, B>);
+    let tag_kinds = Extension(Arc::new(crate::tag_kinds::Registry::read()));
     Router::new()
         .route("/api/claims", get(claims_console::read::<R, B>))
         .route(
@@ -375,6 +395,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             get(claims_console::capacity::<R, B>),
         )
         .route("/api/claims/waiting", get(claims_console::waiting::<R, B>))
+        .route(
+            "/api/claims/room",
+            get(claims_console::dispatch_room::<R, B>),
+        )
         .route(
             "/api/claims/{acquisition}/return",
             post(stock_return::return_stock::<R, B>),
@@ -402,6 +426,7 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // scoped to the caller, and never a stranger's to read
         // (backlogs 112c0535, 5eacf6db).
         .route("/api/jobs/kinds", get(jobs_kinds::<R, B>))
+        .route("/api/jobs/tag-kinds", get(jobs_tag_kinds::<R, B>))
         .route("/api/jobs/sim-clock/pause", post(sim_clock_pause::<R, B>))
         .route("/api/jobs/sim-clock/resume", post(sim_clock_resume::<R, B>))
         .route(
@@ -415,6 +440,19 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // carry a `flight` block against their pinned protocol rows. A
         // code it does not list is off.
         .route("/api/flights/mine", get(flights_mine::<R, B>))
+        // A decision a job owes a person (design 59728673 car 1, backlog
+        // 274148b2): the one writer of the job's reserved `flags` list,
+        // and the read of the open ones the caller's scope reads.
+        .route("/api/jobs/{id}/flags", post(post_job_flag::<R, B>))
+        // Car 3: the person's answer, signed in as themselves (D6).
+        .route(
+            "/api/jobs/{id}/flags/{flag}/answer",
+            post(post_flag_answer::<R, B>),
+        )
+        .route("/api/flags", get(list_flags::<R, B>))
+        // Car 2: the open flags that reach one person's desk, walked up
+        // the station line to the first seated person on every read.
+        .route("/api/flags/desk/{person}", get(desk_flags::<R, B>))
         // The queue-age lens (2a0b034e): how long every outstanding
         // obligation — ready/active step on an open packet — has
         // waited. Read-only, own row shape; Job and Step untouched.
@@ -452,10 +490,21 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // may draw, derived from the protocols, the declared hand-offs
         // and the moves record — each with the sources that support it.
         .route("/api/yard/routes", get(yard_routes::<R, B>))
+        // The priority band registry (backlog 9ca42fe5, design 67f17da0
+        // D5): the rows `boss_core::priority` holds, each with its range,
+        // for the surfaces that explain a priority.
+        .route(
+            "/api/priority-bands",
+            get(priority_bands::list_priority_bands::<R, B>),
+        )
         .route("/api/jobs", get(list_jobs::<R, B>))
         .route("/api/jobs", post(create_job::<R, B>))
         .route("/api/jobs/steps/{step_id}", get(get_step_reference::<R, B>))
         .route("/api/jobs/{id}", get(get_job::<R, B>))
+        .route(
+            "/api/agent-runs/{id}/delivery-evidence",
+            get(delivery_evidence::get::<R, B>),
+        )
         .route("/api/jobs/{id}", put(update_job::<R, B>))
         // The packet's own slice of the audit log — who flipped each
         // step and when, one read from the step (c17871fe).
@@ -496,6 +545,21 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // the one door `boss release --review` and the yard's Release
         // control share (backlog ed8e5c85, `car_release`).
         .route("/api/jobs/{id}/release", post(release_car::<R, B>))
+        // Undo a car's fold into its carrier, on the record, leaving the
+        // car held — the one door `boss car fold --undo` and the yard
+        // share (backlog 6e6ab9ac, design 2f75d67d Q1, `car_fold`).
+        .route("/api/jobs/{id}/unfold", post(unfold::unfold_car::<R, B>))
+        .route(
+            "/api/jobs/{id}/review-history",
+            get(release::get_review_history::<R, B>),
+        )
+        // Supply a car's missing editor from its own gate-run's
+        // authenticated opener — the one audited door for a car filed
+        // before the auto-park recorded it (backlog fd463d62).
+        .route(
+            "/api/jobs/{id}/editor-from-gate",
+            post(car_editor::editor_from_gate::<R, B>),
+        )
         // A rendered plan files its mutating request, read off the plan
         // packet, as the caller (POST); or says what it would file (GET)
         // — backlog 7aef2405, the website's filing half of every
@@ -568,7 +632,31 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // editor surfaces the same `stations::gate_publish` the
         // publish path enforces.
         .route("/api/stations/_validate", post(validate_station::<R, B>))
+        .route(
+            "/api/stations/routing-drafts",
+            post(stage_station_routing_draft::<R, B>),
+        )
+        .route(
+            "/api/stations/routing-drafts/{parent}/{version}/hold",
+            post(hold_station_routing_publication::<R, B>),
+        )
+        .route(
+            "/api/stations/routing-drafts/{parent}/{version}/publish",
+            post(publish_station_routing::<R, B>),
+        )
+        .route(
+            "/api/stations/routing-drafts/{parent}/{version}/release",
+            post(release_station_routing_publication::<R, B>),
+        )
+        .route(
+            "/api/stations/{name}/routes",
+            get(live_station_routes::<R, B>),
+        )
         .route("/api/stations/{name}/queue", get(station_queue::<R, B>))
+        .route(
+            "/api/stations/{name}/queue/summary",
+            get(station_queue_summary::<R, B>),
+        )
         .route(
             "/api/stations/{name}/claim-next",
             post(claim_next_at_station::<R, B>),
@@ -633,6 +721,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             get(get_first_step_record::<R, B>),
         )
         .route(
+            "/api/jobs/{id}/steps/{step_id}/admit",
+            post(hand_off_to_station::<R, B>),
+        )
+        .route(
             "/api/jobs/{id}/steps/{step_id}/complete-if",
             post(complete_step_if::<R, B>)
                 .layer(axum::middleware::from_fn(without_persisted_refusal)),
@@ -684,6 +776,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         .route(
             "/api/jobs/{id}/steps/{step_id}/sign-offs",
             post(post_step_sign_off::<R, B>),
+        )
+        .route(
+            "/api/jobs/{id}/steps/{step_id}/sign-offs/withdrawals",
+            post(withdraw_step_sign_off::<R, B>),
         )
         // Workflow registry — see docs/architecture-decisions.md
         // §Jobs, Workflows, Steps
@@ -765,6 +861,7 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             get(preview_plugin_version_repair::<R, B>).post(run_plugin_version_repair::<R, B>),
         )
         .with_state(shared)
+        .layer(tag_kinds)
         .layer(refusals)
 }
 

@@ -1,0 +1,31 @@
+# The public mirror protocol belongs to Engineering (design c0ae096f).
+# Its explicit analyst checklist used to appear only in a role lens
+# that the station pull cannot take (backlog 8132a435). This child
+# queue offers that one ready step through the existing pull and claim
+# doors. The later approval retains its passkey contract. Its
+# Engineering floor placement is beside the Forge, clear of the dock.
+
+[[station]]
+name = "mirror-publish-review"
+version = 1
+status = "active"
+title = "Public mirror reviews"
+kind = "group"
+discipline = ["priority", "age"]
+id = "394ceb21-1329-4f79-a87c-cb76d95843af"
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+mode = "standing"
+placement = { x = 1080, y = 120, w = 230, h = 140 }
+
+[station.predicate]
+kind = "publish-to-github"
+status = "open"
+
+[station.predicate.step]
+slug = "review"
+kind = "checklist"
+status_in = ["ready", "active"]
+metadata_unmarked = ["human_only"]
+
+[station.predicate.step.metadata_equals]
+agent_profile = "analyst"

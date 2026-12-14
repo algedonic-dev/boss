@@ -1043,7 +1043,7 @@ async fn finish(
     )?;
     // Machine-copied, newest-verdict-at-the-head (81e5fee6) — every property
     // the by-hand transcription kept getting wrong, in one call.
-    let receipt = park::receipt_for(&gate_runs, new_branch, &head)?;
+    let (receipt, gate_run) = park::selected_receipt(&gate_runs, new_branch, &head)?;
     let holder = gate_holder(door, car, &gate_runs).await?;
     let gate_finish = gate_finish_plan(car, &receipt, holder.as_ref())?;
     // Plan the brake before opening review. This is only a planning
@@ -1113,12 +1113,21 @@ async fn finish(
     // Read before the repoint, off the car as it stood: a green with
     // park intent replaces the car's probe; a bare one keeps it, and
     // the kept probe is replayed against the head it now vouches for.
-    let proof = proof_carried(&gate_runs, new_branch, &receipt.raw);
+    let proof = park::proof_from_gate(gate_run, new_branch)?;
     // AND A BARE GREEN ON A CAR WITH NO PROBE IS REFUSED (backlog
     // 031a3ca9): this finish can complete an unfinished gate, so it is a
     // park door, and the car it would leave at the dock could never be
     // proven. Before the dry-run stop, so a rehearsal says it too.
-    if let Some(why) = boss_jobs::car::unproven_park(Some(car), &proof) {
+    // The remedy names the door that accepts THIS finish's case (backlog
+    // 6aba2abd). Having a car is not what closes the file park: a held
+    // green or a parked car closes it, a car still building on its own
+    // branch is one `boss park --park-file` finishes, and on a re-railed
+    // branch no park reaches the car at all (review b89f3d9d F1) — the
+    // one predicate `boss park` and the auto-park handler ask.
+    let held = boss_jobs::stranded::hold_reason(gate_run.get("metadata").unwrap_or(&Value::Null))
+        .is_some();
+    let proof_door = boss_jobs::car::ProofDoor::for_green(Some(car), new_branch, held);
+    if let Some(why) = boss_jobs::car::unproven_park(Some(car), &proof, proof_door) {
         bail!("boss rerail --finish: car {id} on {new_branch}: {why}");
     }
     let kept_probe = proof
@@ -1515,38 +1524,6 @@ pub(crate) async fn pay_owed_regate(
     })
 }
 
-/// PURE: the proof intent the green `--finish` copies states — the
-/// park keys of the gate-run whose step holds `receipt_raw` — read by
-/// the one function the auto-park refresh reads it with. Empty for a
-/// bare re-gate, and for a receipt no gate-run on `branch` holds.
-///
-/// WHY (backlog 79a17c7a). `--finish` wrote the receipt and never the
-/// probe, so every car it refreshed kept its FIRST gate's probe
-/// whatever the re-gate said: 11 of 11 on 2026-09-27/28, one of them
-/// (bfb219b4) proven FAILING on correct code.
-pub(crate) fn proof_carried(
-    gate_runs: &[Value],
-    branch: &str,
-    receipt_raw: &str,
-) -> serde_json::Map<String, Value> {
-    gate_runs
-        .iter()
-        .filter(|g| g.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
-        .find(|g| {
-            g.get("steps")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|s| {
-                    s.pointer("/metadata/receipt").and_then(Value::as_str) == Some(receipt_raw)
-                })
-        })
-        .and_then(|g| g.get("metadata"))
-        .and_then(Value::as_object)
-        .map(boss_jobs::car::proof_intent_of_park)
-        .unwrap_or_default()
-}
-
 /// What `--finish` says about the probe a bare green leaves on the car:
 /// its tree needles replayed against the head the car's receipt named
 /// (what the probe was written for) and the head the fresh receipt names,
@@ -1823,6 +1800,9 @@ pub async fn run(
         // any other gate and waits for the release (backlog 95401d82).
         None,
         now,
+        // Never a trial arm: an arm gates the trial's frozen head.
+        None,
+        None,
     )
     .await?;
 
@@ -2006,45 +1986,6 @@ pub(crate) mod tests {
     /// it, which is what lets the sweep delete only what the rerail
     /// actually carried away (the same head guard a car's own branch
     /// gets).
-    /// THE PROBE RIDES WITH THE GREEN THAT STATES ONE (backlog 79a17c7a).
-    /// `--finish` wrote the receipt and never the probe, so car bfb219b4
-    /// kept its first draft's probe after a review fold rewrote the line
-    /// it grepped, and was proven FAILING on correct code. The green it
-    /// copies is found by its receipt, and its park keys become the
-    /// car's proof keys — the auto-park refresh's own reading; a bare
-    /// green, or a receipt on another packet, states nothing.
-    #[test]
-    fn finish_takes_the_probe_from_the_green_it_copies_and_only_from_it() {
-        let runs = [
-            json!({ "metadata": { "branch": "fix/x", "park_probe": "echo old", "park_expect": "old" },
-                    "steps": [{ "metadata": { "verdict": "green", "receipt": "R1" } }] }),
-            json!({ "metadata": { "branch": "fix/x", "park_probe": "git show HEAD:a | grep -c 'new'",
-                                  "park_expect": "1", "park_summary": "prose" },
-                    "steps": [{ "metadata": { "verdict": "green", "receipt": "R2" } }] }),
-            json!({ "metadata": { "branch": "fix/x" },
-                    "steps": [{ "metadata": { "verdict": "green", "receipt": "R3" } }] }),
-            json!({ "metadata": { "branch": "fix/other", "park_probe": "echo no" },
-                    "steps": [{ "metadata": { "verdict": "green", "receipt": "R4" } }] }),
-        ];
-        let p = proof_carried(&runs, "fix/x", "R2");
-        assert_eq!(
-            Value::Object(p),
-            json!({ "proof_probe": "git show HEAD:a | grep -c 'new'", "proof_expect": "1" })
-        );
-        assert!(
-            proof_carried(&runs, "fix/x", "R3").is_empty(),
-            "a bare green states no probe"
-        );
-        assert!(
-            proof_carried(&runs, "fix/x", "R4").is_empty(),
-            "another branch's green"
-        );
-        assert!(
-            proof_carried(&runs, "fix/x", "R9").is_empty(),
-            "no packet holds it"
-        );
-    }
-
     #[test]
     fn a_rerail_records_the_branch_it_moved_off_with_its_head() {
         let car = json!({ "id": "car-1", "metadata": { "branch": "feat/x" } });
@@ -2324,7 +2265,107 @@ pub(crate) mod tests {
                 .expect_err("a car with no proof must not reach the dock");
             let said = format!("{refused:#}");
             assert!(said.contains(boss_jobs::car::UNPROVEN_PARK), "{said}");
+            // This car is still BUILDING on fix/x and its green is not
+            // held, so `boss park fix/x --park-file` accepts the proof and
+            // parks it (park.rs's own test says so): that door is named,
+            // and no false reason it is closed (review b89f3d9d F1).
+            assert!(said.contains(boss_jobs::car::UNPROVEN_FILE_PARK), "{said}");
+            assert!(!said.contains(boss_jobs::car::UNPROVEN_REGATE), "{said}");
             assert!(door.bodies.lock().unwrap().is_empty(), "nothing is written");
+        }
+    }
+
+    /// EACH FINISH IS TOLD THE DOOR THAT ACCEPTS ITS CASE (backlog
+    /// 6aba2abd, review b89f3d9d F1). A finish always has a car, and
+    /// that is not what closes the file park: a PARKED car or a HELD
+    /// green closes it, and a green on a re-railed branch never reaches
+    /// the car, which still names the branch it is leaving — there the
+    /// file park and a park-flagged gate of the new branch would each
+    /// file a second car. Judged off the same predicate `boss park` uses.
+    #[tokio::test]
+    async fn a_finish_names_the_proof_door_its_case_accepts() {
+        use boss_jobs::car::{UNPROVEN_FILE_PARK, UNPROVEN_REGATE, UNPROVEN_RERAILED};
+        let head = "abcdef1234567890000000000000000000000000";
+        let receipt = json!({"head": head, "mode": "auto", "verdict": "green"}).to_string();
+        let building = json!([
+            {"id": "gate", "spec_slug": "gate", "title": boss_jobs::car::GATE,
+             "status": "ready", "metadata": {"gate_run": "lost", "gated_head": head}},
+            {"id": "review", "spec_slug": "review", "title": boss_jobs::car::REVIEW,
+             "status": "pending", "metadata": {}}
+        ]);
+        let parked = json!([
+            {"id": "gate", "spec_slug": "gate", "title": boss_jobs::car::GATE,
+             "status": "completed", "metadata": {"gated_head": head}},
+            {"id": "review", "spec_slug": "review", "title": boss_jobs::car::REVIEW,
+             "status": "ready", "metadata": {}}
+        ]);
+        let cases = [
+            (
+                "building, own branch",
+                &building,
+                "fix/x",
+                false,
+                UNPROVEN_FILE_PARK,
+            ),
+            (
+                "building, held green",
+                &building,
+                "fix/x",
+                true,
+                UNPROVEN_REGATE,
+            ),
+            (
+                "parked, own branch",
+                &parked,
+                "fix/x",
+                false,
+                UNPROVEN_REGATE,
+            ),
+            (
+                "building, re-railed",
+                &building,
+                "fix/x-rerail",
+                false,
+                UNPROVEN_RERAILED,
+            ),
+            (
+                "parked, re-railed",
+                &parked,
+                "fix/x-rerail",
+                false,
+                UNPROVEN_RERAILED,
+            ),
+        ];
+        for (case, steps, to, held, line) in cases {
+            let mut green = json!({"id": "green", "metadata": {"branch": to},
+                "steps": [{"metadata": {"verdict": "green", "receipt": receipt}}]});
+            if held {
+                green["metadata"]["hold"] = json!("await the operator");
+            }
+            let door = Recording::new(
+                json!({"id": "car", "kind": "ship-a-change", "status": "open",
+                    "metadata": {"branch": "fix/x"}, "steps": steps}),
+                vec![green, lost_holder()],
+            );
+            let tree = Fixed {
+                head: head.into(),
+                judged: crate::mutating_verb::Judgement::Clear,
+            };
+            let said = format!(
+                "{:#}",
+                finish(&door, &tree, &door.car, "fix/x", to, true)
+                    .await
+                    .expect_err(case)
+            );
+            assert!(
+                said.contains(boss_jobs::car::UNPROVEN_PARK),
+                "{case}: {said}"
+            );
+            assert!(said.ends_with(line), "{case}: {said}");
+            assert!(
+                door.bodies.lock().unwrap().is_empty(),
+                "{case}: nothing is written"
+            );
         }
     }
 
@@ -2527,6 +2568,52 @@ pub(crate) mod tests {
             .await
             .expect("the fixture finishes");
         door
+    }
+
+    #[tokio::test]
+    async fn finish_uses_the_selected_gates_sample_when_receipts_match() {
+        let head = "845c5896f5b4aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let branch = "fix/x";
+        let receipt = json!({ "head": head, "mode": "auto" }).to_string();
+        let green = |id, opened_at, sample| {
+            json!({
+                "id": id, "opened_at": opened_at,
+                "metadata": {
+                    "branch": branch, "park_probe": "echo fresh", "park_expect": "fresh",
+                    "park_probe_unproduced": sample,
+                },
+                "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }],
+            })
+        };
+        let sample = json!([{ "kind": "maintenance-run", "key": "result", "sampled": 40 }]);
+        let door = Recording::new(
+            json!({
+                "id": "bb81467a-b213-4b23-92d6-4b90da170826",
+                "kind": "ship-a-change",
+                "status": "open",
+                "metadata": {"branch": branch, "proof_probe": "echo old", "proof_expect": "old"},
+                "steps": [{ "id": "step-review", "spec_slug": "review", "title": "Open for review",
+                            "status": "ready", "metadata": {} }],
+            }),
+            vec![
+                green("old-gate", "2026-12-02T10:00:00Z", json!([])),
+                green("new-gate", "2026-12-02T11:00:00Z", sample.clone()),
+            ],
+        );
+        let tree = Fixed {
+            head: head.to_string(),
+            judged: crate::mutating_verb::Judgement::Clear,
+        };
+        finish(&door, &tree, &door.car.clone(), branch, branch, false)
+            .await
+            .expect("the selected green refreshes the car");
+        let bodies = door.bodies.into_inner().unwrap();
+        let (_, patch) = bodies
+            .iter()
+            .find(|(_, body)| body.get("regate_receipt").is_some())
+            .expect("the refresh wrote the receipt");
+        assert_eq!(patch["proof_probe"], "echo fresh");
+        assert_eq!(patch["proof_probe_unproduced"], sample);
     }
 
     #[tokio::test]
@@ -3138,6 +3225,24 @@ pub(crate) mod tests {
     /// [`served_held_car`] with `car_md` merged into the car's own
     /// metadata beside its branch.
     async fn served_car(car_md: Value, review_md: Value) -> (String, String, String) {
+        let (app, car_id, step_id) = routed_car(car_md, review_md).await;
+        (served(app).await, car_id, step_id)
+    }
+
+    /// `app` on a local socket; its base.
+    pub(crate) async fn served(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// The car [`served_car`] serves, as the real router before it is put
+    /// on a socket, so a test can stand a writer in front of it.
+    pub(crate) async fn routed_car(
+        car_md: Value,
+        review_md: Value,
+    ) -> (axum::Router, String, String) {
         use boss_jobs::JobsRepository as _;
         use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
         use std::sync::Arc;
@@ -3182,10 +3287,7 @@ pub(crate) mod tests {
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (base, job.id.to_string(), step.id.to_string())
+        (app, job.id.to_string(), step.id.to_string())
     }
 
     pub(crate) fn held_review_md() -> Value {
@@ -3482,7 +3584,7 @@ pub(crate) mod tests {
     }
 
     /// THE HELPER EVERY JUDGED HOLD WRITE ADOPTS (backlog cd1f68c6) —
-    /// the strike release's `lift_struck_hold` next, with
+    /// the strike release's `lift_struck_hold` among them, with
     /// `car_release::release_write_expectation` as its judgement. Against
     /// the real merge door: a judgement the step no longer holds answers
     /// `Moved` and writes nothing; one it holds answers `Written`; and a

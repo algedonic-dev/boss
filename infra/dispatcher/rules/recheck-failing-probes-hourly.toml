@@ -102,6 +102,8 @@ events these probes wait on actually fire; daily left cars provable and
 unlooked-at for up to sixteen hours (a9dafed6, measured 2026-09-19).
 """
 schedule = { cadence = "hourly", anchor_date = "2026-09-13" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.run-car-probes"
 args = { scope = "\"failing\"" }

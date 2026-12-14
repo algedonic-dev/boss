@@ -33,6 +33,8 @@ causes and no event reports; a clock is the only honest trigger.
 """
 schedule = { cadence = "daily", anchor_date = "2026-09-17" }
 when = 'NOT open_job_exists("dns-zone-observation", "algedonic.dev")'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"dns-zone-observation\"", subject_kind = "\"custom\"", subject = "\"algedonic.dev\"", title = "\"DNS zone observation: algedonic.dev\"", "metadata.zone" = "\"algedonic.dev\"", "metadata.area" = "\"estate\"" }

@@ -13,8 +13,10 @@
 #
 # Every later write of the same step fires it again. A step someone
 # holds is left off the payload without a read, and a step this handler
-# nominated once is never nominated by it again, so its own write and a
-# stranded-review return both end here.
+# nominated once is not nominated by it again, so its own write and a
+# stranded-review return both end here — except a return for `builder`:
+# the reviewer it named has since edited the car (L10, be65f8ef), so the
+# review is a new round, nominated again at once to another seat.
 [[rule]]
 name = "a-held-car-review-is-nominated-when-its-hold-is-placed"
 why = """
@@ -29,7 +31,8 @@ admit that did not build it, through the conditional nomination door,
 writes no automatic_assignment key, and files one telemetry alarm for a
 car no row may review.
 """
-version = 1
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "jobs.step.updated"
 when = 'spec_slug = "review" AND metadata.hold_sha > ""'
 [[rule.do]]

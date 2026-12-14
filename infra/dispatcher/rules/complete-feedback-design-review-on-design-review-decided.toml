@@ -73,7 +73,8 @@ because the completion fired on `published`, one agent step later.
 The founder's decision is made at the review; the packet it answers
 says so at the same moment, not after the fold.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.review-design"
 when = 'workflow_kind = "design-doc" AND spec_slug = "review"'
 [[rule.do]]

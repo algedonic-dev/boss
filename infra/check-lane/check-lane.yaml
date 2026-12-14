@@ -1,0 +1,238 @@
+# check-lane — one builder's `cargo test -p <crates>` as a gate-shaped
+# Kubernetes Job on the host a BOSS row names (item 0ce148fc, design
+# 71deb9bf decision 1, David 2026-12-11 17:37Z: "Yes, let's use w-4").
+#
+# WHO RENDERS IT. `boss check <branch> -p <crate>...`
+# (crates/orchestrators/boss-cli/src/check.rs), never by hand. The file
+# is compiled into the `boss` binary with infra/check-lane/fetch.sh and
+# run.sh, the scripts its two stages run, so a check runs MAIN's manifest
+# and scripts, never the candidate branch's. Every placeholder (a dollar sign
+# and one of the names below; written bare here, because the verb fills
+# every one it finds and refuses a name it does not know) is filled by
+# the verb from a validated value or a BOSS row:
+#
+#   CHECK_NAME_HINT  the branch as DNS-label characters (gate.rs's name_hint)
+#   CHECK_BRANCH     the pushed branch, ref characters only
+#   CHECK_CRATES     the -p crates, identifier characters, space separated
+#   CHECK_RUN        the agent-run the receipt is recorded on, a full packet
+#                    id, or empty when the check was launched for none
+#   CHECK_NODE       the host of the `checks` station's one host:<node>
+#                    allocation (infra/platform/stations/checks.toml)
+#   CHECK_CPU        that allocation LESS every literal CPU request below
+#                    (the database sidecar's), so the POD requests exactly
+#                    what the row reserves. Request = limit on BOTH
+#                    containers, so the pod never runs wider than its
+#                    reservation, and the gate bays keep first claim on the
+#                    host's other cores
+#   CHECK_JOBS       CHECK_CPU in whole cores, at least 1
+#   CHECK_IMAGE      the gate container's image, read from
+#   CHECK_DB_IMAGE   infra/gate-runner/gate-runner.yaml (and its sidecar's)
+#                    at render time: the same image, by construction
+#   CHECK_FETCH_SCRIPT  fetch.sh, inlined as a block scalar
+#   CHECK_SCRIPT     run.sh, the same
+#
+# No capacity, host or core count is typed here (rule 33fbff95): the
+# host and the cores are the `checks` row's, read off the record.
+#
+# THE CREDENTIAL AND THE BRANCH'S CODE NEVER SHARE A CONTAINER (review
+# 5857fe89 F2, standing policy L4). The forge is not anonymously clonable,
+# so a check needs the read-only forge credential (secret forge-read) to
+# fetch, and only to fetch. `fetch` is an init container that runs main's
+# fetch.sh and nothing of the branch, and is the ONE container that mounts
+# it; it has exited before `check`, which compiles and runs the branch, is
+# started with the checkout and no credential. A gate pod still has both in
+# one container; this lane does not copy that. The rest is the gate's: the
+# same image, uid 65534 in gid 1500, no service-account token, and the
+# forge repository the gate reads (the `forge-repository` key of the
+# converged gate-runner-script ConfigMap).
+#
+# Like a gate pod it carries no egress policy of its own: the namespace
+# has none (infra/cluster/manifests/boss-dev.yaml, "NOT IN SCOPE"), and
+# boss-dev-build-egress selects only boss.dev/purpose=isolated-build,
+# the dev-build workers' label, which this Job does not borrow — that
+# label makes node-pods.sh and dev-declaration.py count a pod as a
+# worker. So a check reaches the network a gate reaches.
+#
+# THE LANE SEATS ONE CHECK. This pod takes the `checks` row's whole CPU, so
+# one running check is the row full. THE SEAT IS THE POD'S PLACE ON A NODE:
+# the required podAntiAffinity below keeps every check pod away from every
+# other, over a topology all nodes share (kubernetes.io/os), so the lane has
+# one even while the row is being moved between hosts. The scheduler binds
+# one pod at a time, so the seat is taken atomically, and the binding lives
+# on the pod: a Job that expired, a launcher that died or a create nobody
+# heard the answer to changes nothing about who holds it, and it is free
+# when its holder's pod has ended, however it ended (the 2 h deadline at the
+# latest). Until review 5857fe89 F1 the seat was the next Job name read off
+# the listed Jobs, and the last ended Job expiring between two reads gave
+# two launchers two names and so two seats.
+#
+# `boss check` also refuses (exit 75) while it can see a live check, so a
+# builder is told at once rather than left to wait. Two launchers that both
+# read the lane free both create a Job; the second's pod waits, Pending,
+# for the first's to end, inside its own deadline.
+#
+# BELOW THE GATES. priorityClassName boss-check (boss-dev.yaml) is
+# negative with preemptionPolicy Never: a gate (priority 0) may preempt
+# a check when the host is full, and a check never preempts anything.
+#
+# CAR 1 IS COLD: the workspace is this pod's own emptyDir, and nothing
+# is shared between checks. The warm seed (a claim on the host, written
+# only from a main sha) is the next car of 0ce148fc.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # A template here, for the tree's readers; `boss check` creates it as
+  # `name: check-lane-<uuid>`, a name no other check has had, so a create
+  # whose answer was lost is still found, and never found to be another's.
+  generateName: check-lane-
+  namespace: boss-dev
+  labels:
+    app: check-lane
+    boss.dev/branch: $CHECK_NAME_HINT
+  annotations:
+    boss.dev/check-branch: "$CHECK_BRANCH"
+    boss.dev/agent-run: "$CHECK_RUN"
+spec:
+  backoffLimit: 0
+  # Infrastructure disruptions may get a replacement Pod inside this
+  # Job's existing deadline. An ordinary test failure still ends the Job.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+            status: "True"
+  # 2h: a cold targeted compile and its tests. A Job still without a seat
+  # when this runs out fails, and `boss check` reports it with no receipt.
+  activeDeadlineSeconds: 7200
+  # The receipt lives in the pod log; a day to read it, as a gate's.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app: check-lane}
+    spec:
+      restartPolicy: Never
+      priorityClassName: boss-check
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+                  - {key: kubernetes.io/hostname, operator: In, values: ["$CHECK_NODE"]}
+        # THE SEAT (THE LANE SEATS ONE CHECK): never two check pods at once.
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: check-lane}
+              topologyKey: kubernetes.io/os
+      imagePullSecrets:
+        - {name: forgejo-registry}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1500
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # THE TRUSTED STAGE, and the credential's one holder. No
+        # restartPolicy of its own, so it must END before anything after it
+        # starts. It has the CPU the check container will have: the two
+        # never run together, so the pod still requests the row's amount.
+        - name: fetch
+          image: $CHECK_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "-c"]
+          args:
+            - |
+              $CHECK_FETCH_SCRIPT
+          env:
+            - {name: CHECK_BRANCH, value: "$CHECK_BRANCH"}
+            - {name: HOME, value: /tmp}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 65534
+            runAsGroup: 1500
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: "$CHECK_CPU", memory: 1Gi}
+            limits: {cpu: "$CHECK_CPU", memory: 4Gi}
+          volumeMounts:
+            - {name: work, mountPath: /check-target}
+            - {name: forge-token, mountPath: /etc/forge, readOnly: true}
+            - {name: forge-repository, mountPath: /check-config, readOnly: true}
+        # The gate's database sidecar, smaller: one check's crates, not
+        # the workspace's suites. Its data directory is memory, as the
+        # gate's (backlog 9cd74fd5). Its CPU request is its limit, unlike
+        # the gate's 250m: at 250m the pod could run 0.75 past the row.
+        - name: postgres
+          image: $CHECK_DB_IMAGE
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities: {drop: ["ALL"]}
+          args: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=100"]
+          env:
+            - {name: POSTGRES_USER, value: boss}
+            - {name: POSTGRES_PASSWORD, value: boss}
+            - {name: POSTGRES_DB, value: postgres}
+            - {name: PGDATA, value: /pgdata/data}
+          volumeMounts:
+            - {name: pgdata, mountPath: /pgdata}
+            - {name: pg-shm, mountPath: /dev/shm}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "1", memory: 6Gi}
+      containers:
+        # THE BRANCH'S CODE RUNS HERE, so this container mounts the work
+        # volume and nothing else: no secret, no config, no token.
+        - name: check
+          image: $CHECK_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "-c"]
+          args:
+            - |
+              $CHECK_SCRIPT
+          env:
+            - {name: CHECK_BRANCH, value: "$CHECK_BRANCH"}
+            - {name: CHECK_CRATES, value: "$CHECK_CRATES"}
+            - {name: CARGO_BUILD_JOBS, value: "$CHECK_JOBS"}
+            # Two threads per test binary, as the gate runs them
+            # (infra/cargo-test-wide.sh): wider contends on the database.
+            - {name: RUST_TEST_THREADS, value: "2"}
+            - {name: BOSS_TEST_POSTGRES_ADMIN_URL, value: "postgres://boss:boss@127.0.0.1:5432/postgres"}
+            - {name: HOME, value: /check-target}
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 65534
+            runAsGroup: 1500
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: "$CHECK_CPU", memory: 6Gi, ephemeral-storage: 30Gi}
+            limits: {cpu: "$CHECK_CPU", memory: 16Gi}
+          volumeMounts:
+            - {name: work, mountPath: /check-target}
+      volumes:
+        # A cold targeted test of a couple of crates left ~10-20G of
+        # target in a dev-build worker (dev-build.py's 2026-11-10
+        # measurement; e3ec2d95), so the workspace is bounded above that.
+        - name: work
+          emptyDir: {sizeLimit: 40Gi}
+        - name: pgdata
+          emptyDir: {medium: Memory, sizeLimit: 4Gi}
+        - name: pg-shm
+          emptyDir: {medium: Memory, sizeLimit: 1Gi}
+        - name: forge-token
+          # Decimal 256 is octal 0400. Use the decimal form so the budgeted
+          # YAML round trip keeps the mode an integer.
+          secret: {secretName: forge-read, defaultMode: 256}
+        - name: forge-repository
+          configMap:
+            name: gate-runner-script
+            items:
+              - {key: forge-repository, path: forge-repository}

@@ -63,6 +63,106 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+/// Codex paginated subagents preserve a copied prefix without its receipt
+/// ownership (backlog 53ffcf38). The rollout's ordinal omits its leading
+/// child metadata. Require the copied parent's metadata and the first native
+/// child task at that ordinal before excluding any records.
+fn codex_subagent_history_end(
+    records: &[Option<Value>],
+    session: Option<&Value>,
+    turn_owners: &std::collections::HashMap<&str, &str>,
+) -> Result<usize, String> {
+    let Some((session, ordinal)) = session.and_then(|session| {
+        session
+            .pointer("/payload/subagent_history_start_ordinal")
+            .filter(|ordinal| !ordinal.is_null())
+            .map(|ordinal| (session, ordinal))
+    }) else {
+        return Ok(0);
+    };
+    let invalid =
+        || "Codex subagent history boundary does not identify the first child task".to_owned();
+    let owner = session
+        .pointer("/payload/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(invalid)?;
+    let parent = session
+        .pointer("/payload/parent_thread_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && *id != owner)
+        .ok_or_else(invalid)?;
+    let first_child = ordinal
+        .as_u64()
+        .and_then(|ordinal| usize::try_from(ordinal).ok())
+        .and_then(|ordinal| ordinal.checked_add(1))
+        .filter(|index| (2..records.len()).contains(index))
+        .ok_or_else(invalid)?;
+    let parent_record = records
+        .get(1)
+        .and_then(Option::as_ref)
+        .ok_or_else(invalid)?;
+    let child_task = records[first_child].as_ref().ok_or_else(invalid)?;
+    let turn_is_owned = |row: &Value| {
+        row.pointer("/payload/turn_id")
+            .and_then(Value::as_str)
+            .and_then(|turn| turn_owners.get(turn))
+            .copied()
+            == Some(owner)
+    };
+    if records.iter().any(Option::is_none)
+        || records.first().and_then(Option::as_ref) != Some(session)
+        || session
+            .pointer("/payload/thread_source")
+            .and_then(Value::as_str)
+            != Some("subagent")
+        || session
+            .pointer("/payload/history_mode")
+            .and_then(Value::as_str)
+            != Some("paginated")
+        || session
+            .pointer("/payload/forked_from_id")
+            .and_then(Value::as_str)
+            != Some(parent)
+        || parent_record.get("type").and_then(Value::as_str) != Some("session_meta")
+        || parent_record.pointer("/payload/id").and_then(Value::as_str) != Some(parent)
+        || child_task.get("type").and_then(Value::as_str) != Some("event_msg")
+        || child_task.pointer("/payload/type").and_then(Value::as_str) != Some("task_started")
+        || !turn_is_owned(child_task)
+    {
+        return Err(invalid());
+    }
+    let is_receipt =
+        |row: &Value| row.get("type").and_then(Value::as_str) == Some("token_usage_record");
+    let receipt_is_owned =
+        |row: &Value| row.pointer("/payload/thread_id").and_then(Value::as_str) == Some(owner);
+    let owned_task_event = |row: &Value| {
+        row.get("type").and_then(Value::as_str) == Some("event_msg")
+            && matches!(
+                row.pointer("/payload/type").and_then(Value::as_str),
+                Some("task_started" | "task_complete")
+            )
+            && turn_is_owned(row)
+    };
+    if records[..first_child]
+        .iter()
+        .flatten()
+        .any(|row| (is_receipt(row) && receipt_is_owned(row)) || owned_task_event(row))
+    {
+        return Err(
+            "Codex subagent history boundary would discard child-owned task evidence".into(),
+        );
+    }
+    if records[first_child..]
+        .iter()
+        .flatten()
+        .any(|row| is_receipt(row) && !receipt_is_owned(row))
+    {
+        return Err("Codex subagent history boundary leaves a foreign or unowned receipt in the child suffix".into());
+    }
+    Ok(first_child)
+}
+
 /// Adapt Codex's per-response receipts to the same turn contract used
 /// below (backlog 2f7b8c00). The FIRST session id owns a fork's file;
 /// later metadata and receipts can be inherited from its parent.
@@ -84,11 +184,12 @@ fn transcript_turns(jsonl: &str) -> Result<std::borrow::Cow<'_, str>, String> {
     }) {
         return Ok(std::borrow::Cow::Borrowed(jsonl));
     }
-    let owner = records
+    let session = records
         .iter()
         .flatten()
-        .find(|v| kind(v) == Some("session_meta"))
-        .and_then(|v| v.pointer("/payload/id"))
+        .find(|v| kind(v) == Some("session_meta"));
+    let owner = session
+        .and_then(|session| session.pointer("/payload/id"))
         .and_then(Value::as_str);
     let forked = records.iter().flatten().any(|v| {
         kind(v) == Some("session_meta")
@@ -116,12 +217,17 @@ fn transcript_turns(jsonl: &str) -> Result<std::borrow::Cow<'_, str>, String> {
             ));
         }
     }
+    let child_history_end = codex_subagent_history_end(&records, session, &turn_owners)?;
     let mut task_turn: Option<&str> = None;
     let mut task_markers = std::collections::HashMap::<&str, Vec<String>>::new();
     let mut models = std::collections::HashMap::<&str, &str>::new();
     let mut seen = std::collections::HashMap::<String, Value>::new();
     let mut normalized = Vec::with_capacity(records.len());
-    for record in &records {
+    for (line, record) in records.iter().enumerate() {
+        if line < child_history_end {
+            normalized.push(String::new());
+            continue;
+        }
         let Some(v) = record else {
             normalized.push(String::new());
             continue;
@@ -941,7 +1047,7 @@ pub(crate) fn markers(jsonl: &str) -> Vec<Mark> {
 /// The run ids `text` marks: an id-shaped word between the marker's
 /// head and tail, so a placeholder or a phrase without the tail is not
 /// a marker.
-fn marked_runs(text: &str) -> Vec<String> {
+pub(crate) fn marked_runs(text: &str) -> Vec<String> {
     text.match_indices(MARKER_HEAD)
         .filter_map(|(at, _)| {
             let rest = &text[at + MARKER_HEAD.len()..];
@@ -1417,6 +1523,84 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let why = transcript_turns(&ambiguous).unwrap_err();
+        assert!(why.contains("arrival") && why.contains("fork"), "{why}");
+    }
+
+    fn codex_subagent_rollout(ordinal: usize) -> String {
+        let native = codex_rollout();
+        let inherited = [
+            json!({"type":"session_meta","payload":{
+                "id":"child", "forked_from_id":"parent", "parent_thread_id":"parent",
+                "thread_source":"subagent", "history_mode":"paginated",
+                "subagent_history_start_ordinal":ordinal
+            }}),
+            json!({"type":"session_meta","payload":{"id":"parent"}}),
+            json!({"type":"compacted","timestamp":"2026-10-01T09:59:59Z"}),
+            codex_task(
+                "task_started",
+                "t-inherited",
+                "2026-10-01T09:59:59Z",
+                "2026-10-01T08:00:00Z",
+            ),
+            json!({"type":"response_item","timestamp":"2026-10-01T09:59:59Z","payload":{
+                "type":"custom_tool_call_output","output":"run-marker: agent-run r-copied begins here"
+            }}),
+        ];
+        // The old fixture includes a foreign receipt in the live suffix; a
+        // native child claims the suffix is entirely its own.
+        inherited
+            .into_iter()
+            .map(|row| row.to_string())
+            .chain(
+                native
+                    .lines()
+                    .skip(2)
+                    .filter(|line| !line.contains("t-inherited"))
+                    .map(str::to_owned),
+            )
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn codex_subagent_native_history_boundary_excludes_unlinked_copied_arrivals() {
+        let text = codex_subagent_rollout(4);
+        let root = boss_testing::scratch_dir("codex-subagent-fork");
+        let path = write(&root, "rollout.jsonl", &text);
+        let metered = meter(&path, "r-1", &Slice::default()).unwrap();
+        assert_eq!(metered.models.recorded().as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(metered.usage.turns, 1);
+        assert_eq!(metered.usage.total(), 120);
+        assert_eq!(
+            markers(&text)
+                .iter()
+                .map(|mark| mark.run.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-1", "r-2"]
+        );
+    }
+
+    #[test]
+    fn codex_subagent_declared_history_cannot_discard_a_child_task_or_receipt() {
+        let first_child = codex_subagent_rollout(11);
+        let why = transcript_turns(&first_child).unwrap_err();
+        assert!(
+            why.contains("history") && why.contains("child-owned"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn codex_subagent_live_suffix_refuses_a_foreign_receipt_and_an_unowned_marker() {
+        let text = codex_subagent_rollout(4);
+        let receipt = codex_receipt("parent", "other", "2026-10-01T10:00:09Z", 100, 70, 20);
+        let why = transcript_turns(&format!("{text}\n{receipt}")).unwrap_err();
+        assert!(why.contains("foreign") && why.contains("history"), "{why}");
+
+        let marker = json!({"type":"response_item","timestamp":"2026-10-01T10:00:09Z","payload":{
+            "type":"custom_tool_call_output","output":"run-marker: agent-run r-unknown begins here"
+        }});
+        let why = transcript_turns(&format!("{text}\n{marker}")).unwrap_err();
         assert!(why.contains("arrival") && why.contains("fork"), "{why}");
     }
 

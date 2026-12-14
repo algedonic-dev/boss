@@ -309,6 +309,82 @@ pub(crate) fn fill_trailer(body: &str, supplied: Option<&str>) -> Result<String>
         .replace(TRAILER, block.trim_end()))
 }
 
+/// How a rules document declares WHEN A SPAN OF IT APPLIES (backlog
+/// f99ef3bb, design cc50af09): `{{unless:<SECTION>}}…{{end}}` is printed
+/// unless the same START prints `<SECTION>`, which states it already.
+///
+/// THE CASE. Rule 7 of the builder document explains a trust-boundary
+/// car's `--hold` in about 1,300 bytes, and every START of such a car
+/// also prints a TRUST BOUNDARY section with the exact `--hold` and the
+/// same reasons; rule 1 and the REPAIR section repeat each other the same
+/// way. The builder START stood 2,913 bytes under its bound (2026-12-11).
+///
+/// WHY ONLY "ANOTHER SECTION STATES IT". Nothing at dispatch knows which
+/// files a car will touch, so a rule bound to web work or to a probe
+/// predicate cannot be dropped safely: the run that needed it would not
+/// know it existed. A span left to a section of the SAME START loses
+/// nothing, and the pointer in its place says where it went. This is the
+/// invariants' rule (car 77d08038) for prose.
+pub(crate) const UNLESS: &str = "{{unless:";
+pub(crate) const END: &str = "{{end}}";
+
+/// The sections a span may be left to. [`crate::brief::render_for`]
+/// records each one it prints; a name not here is refused, because no
+/// renderer would ever record it.
+pub(crate) const TRUST_BOUNDARY: &str = "TRUST BOUNDARY";
+pub(crate) const REPAIR: &str = "REPAIR";
+pub(crate) const STATING: [&str; 2] = [REPAIR, TRUST_BOUNDARY];
+
+/// What stands where a span was.
+fn left_to(section: &str) -> String {
+    format!("[not repeated here: this START's {section} section states it]")
+}
+
+/// `body` with each [`UNLESS`] span printed, or replaced by its pointer
+/// when `stated` names that section. An unknown section, an unclosed or
+/// nested span and a stray [`END`] are REFUSED whatever is stated, so a
+/// bad document fails on every brief and not only on the one that would
+/// have lost a rule.
+fn leave_stated(body: &str, stated: &std::collections::BTreeSet<&str>) -> Result<String> {
+    let no_stray_end = |text: &str| -> Result<()> {
+        anyhow::ensure!(
+            !text.contains(END),
+            "a stray {END} in a rules document: no {UNLESS} opens it"
+        );
+        Ok(())
+    };
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((before, tail)) = rest.split_once(UNLESS) {
+        no_stray_end(before)?;
+        out.push_str(before);
+        let (section, tail) = tail
+            .split_once(CLOSE)
+            .with_context(|| format!("unterminated {UNLESS} in a rules document"))?;
+        anyhow::ensure!(
+            STATING.contains(&section),
+            "a rules document leaves a span to the section `{section}`, which no brief \
+             records as stating one; the sections are {STATING:?}"
+        );
+        let (span, after) = tail
+            .split_once(END)
+            .with_context(|| format!("no {END} closes {UNLESS}{section}{CLOSE}"))?;
+        anyhow::ensure!(
+            !span.contains(UNLESS),
+            "{UNLESS}{section}{CLOSE} holds another {UNLESS}; spans do not nest"
+        );
+        if stated.contains(section) {
+            out.push_str(&left_to(section));
+        } else {
+            out.push_str(span);
+        }
+        rest = after;
+    }
+    no_stray_end(rest)?;
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// The rules section of a brief: the document's body under a header
 /// that names the profile and the file, or the one line that says
 /// which file would serve a profile that has none.
@@ -328,7 +404,10 @@ pub(crate) fn section(
         Some(doc) => format!(
             "== THE RULES — profile `{profile}`, from {} ==\n\n{}",
             path_for(profile),
-            fill_trailer(&expand(&body(&doc), invariants)?, trailer)?
+            fill_trailer(
+                &expand(&leave_stated(&body(&doc), &Default::default())?, invariants)?,
+                trailer
+            )?
         ),
         None => format!(
             "== THE RULES — profile `{profile}` has no document ==\n\n\
@@ -341,12 +420,16 @@ pub(crate) fn section(
 
 /// Plan both sections together: a quoted body stays in the rules, while
 /// the invariant inventory and later quotes point to that same START.
+/// `stated` names the sections above that state a span of the rules. A
+/// span left to one is dropped BEFORE the quotes are planned, so an
+/// invariant quoted only there keeps its body in the inventory.
 pub(crate) fn sections(
     repo: &Path,
     profile: &str,
     invariants: &[crate::brief::Invariant],
     lane: &str,
     trailer: Option<&str>,
+    stated: &std::collections::BTreeSet<&str>,
 ) -> Result<(String, String)> {
     let Some(doc) = read(repo, profile)? else {
         return Ok((
@@ -359,7 +442,7 @@ pub(crate) fn sections(
             ),
         ));
     };
-    let (quoted, expanded) = plan_rules(&body(&doc), invariants)?;
+    let (quoted, expanded) = plan_rules(&leave_stated(&body(&doc), stated)?, invariants)?;
     Ok((
         crate::brief::invariant_section_with_references(invariants, lane, &quoted),
         format!(
@@ -453,6 +536,90 @@ mod tests {
                 );
             }
             assert!(!start.contains(OPEN), "unresolved invariant quote");
+        }
+    }
+
+    /// EVERY RULE STILL REACHES A START (design cc50af09's completeness
+    /// test). For every document in the bundle and every set of sections
+    /// a brief can print, the rules are the document with only the spans
+    /// left to a PRINTED section replaced by their pointer: no byte
+    /// outside a span moves, and with no such section every span is
+    /// there. The expectation is built from the raw text here, not by the
+    /// function under test.
+    #[test]
+    fn only_a_span_its_start_states_leaves_the_rules_and_every_other_byte_stays() {
+        let mut spans_seen = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(repo().join(DIR)).expect("the bundle") {
+            let path = entry.expect("an entry").path();
+            if !path.to_string_lossy().ends_with("-rules.md") {
+                continue;
+            }
+            let text = body(&std::fs::read_to_string(&path).expect("readable"));
+            for stated in [
+                vec![],
+                vec![REPAIR],
+                vec![TRUST_BOUNDARY],
+                vec![REPAIR, TRUST_BOUNDARY],
+            ] {
+                let mut want = text.clone();
+                for piece in text.split(UNLESS).skip(1) {
+                    let (section, tail) = piece.split_once(CLOSE).unwrap();
+                    let (span, _) = tail.split_once(END).unwrap();
+                    let whole = format!("{UNLESS}{section}{CLOSE}{span}{END}");
+                    assert_eq!(text.matches(&whole).count(), 1);
+                    want = if stated.contains(&section) {
+                        want.replace(&whole, &left_to(section))
+                    } else {
+                        want.replace(&whole, span)
+                    };
+                    spans_seen.insert(section.to_string());
+                }
+                let got = leave_stated(&text, &stated.iter().copied().collect()).unwrap();
+                assert_eq!(got, want, "{} under {stated:?}", path.display());
+            }
+        }
+        assert_eq!(
+            spans_seen.into_iter().collect::<Vec<_>>(),
+            STATING,
+            "each declared section has a span left to it, so this test is not vacuous"
+        );
+    }
+
+    /// THE SAVING, IN BYTES, through the planner every brief renders with
+    /// (f99ef3bb): what a START of a marked packet, and of a repair, no
+    /// longer prints twice.
+    #[test]
+    fn leaving_a_span_to_its_section_saves_the_bytes_it_repeated() {
+        let root = repo();
+        let invs = crate::brief::invariants(&root).expect("invariants");
+        let rules = |stated: &[&str]| {
+            let stated = stated.iter().copied().collect();
+            sections(&root, "builder", &invs, "car", None, &stated).expect("the builder sections")
+        };
+        let (inventory, whole) = rules(&[]);
+        for (stated, at_least) in [(TRUST_BOUNDARY, 1200), (REPAIR, 200)] {
+            let (same, left) = rules(&[stated]);
+            assert_eq!(same, inventory, "no invariant moved");
+            let saved = whole.len().saturating_sub(left.len());
+            assert!(saved >= at_least, "{stated} saves {saved} bytes");
+            println!("{stated}: the builder rules are {saved} bytes smaller");
+        }
+    }
+
+    #[test]
+    fn a_malformed_span_is_refused_whatever_the_start_states() {
+        for bad in [
+            "{{unless:WEB}}x{{end}}",
+            "{{unless:REPAIR}}x",
+            "{{unless:REPAIR",
+            "{{unless:REPAIR}}a{{unless:REPAIR}}b{{end}}c{{end}}",
+            "x{{end}}",
+            "{{unless:REPAIR}}x{{end}} y{{end}}",
+        ] {
+            for stated in [vec![], vec![REPAIR]] {
+                let stated = stated.into_iter().collect();
+                assert!(leave_stated(bad, &stated).is_err(), "{bad:?} {stated:?}");
+            }
         }
     }
 

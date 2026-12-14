@@ -29,6 +29,7 @@ fn binding_command(run: &str, packet: &str) -> Command {
         .into_iter()
         .collect(),
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: vec![],
     }
 }

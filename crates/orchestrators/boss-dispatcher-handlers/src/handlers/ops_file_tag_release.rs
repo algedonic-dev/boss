@@ -77,7 +77,7 @@ use serde_json::{Value, json};
 
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
 
-use super::common::{api_client, get_json, jobs_where, open_jobs_of_kind, post_json};
+use super::common::{api_client, get_row, jobs_where, open_jobs_of_kind, post_json};
 
 /// The allowlisted verb (infra/ops/verbs/tag-release.json) and the
 /// host that answers it.
@@ -258,7 +258,7 @@ impl Handler for OpsFileTagRelease {
         ) else {
             return Ok(());
         };
-        let job = get_json(
+        let job = get_row(
             &self.client,
             &format!("{}/api/jobs/{job_id}", self.base()),
             &ctx.rule_name,

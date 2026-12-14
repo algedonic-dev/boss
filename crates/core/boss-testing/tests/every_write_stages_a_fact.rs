@@ -71,9 +71,14 @@ use syn::visit::Visit;
 /// The one allowlist, repo-relative.
 const ALLOWLIST: &str = "crates/core/boss-events/writes-without-a-fact.txt";
 
-/// The two public forms of the same outbox staging door. The owning
+/// The public forms of the same outbox staging door. The owning
 /// source pin below verifies their shared caller-transaction contract.
-const STAGE_CALLS: &[&str] = &["record_event_in_tx", "record_event_with_budget_in_tx"];
+const STAGE_WITH_CAUSE: &str = "record_event_with_cause_in_tx";
+const STAGE_CALLS: &[&str] = &[
+    "record_event_in_tx",
+    "record_event_with_budget_in_tx",
+    STAGE_WITH_CAUSE,
+];
 
 /// The parameter types that hand a function its caller's transaction,
 /// matched as a type name's SUFFIX (sqlx's `Transaction`, its Postgres
@@ -1192,33 +1197,33 @@ const HELPER_AND_STAGING_CALLER: &str = r#"
 "#;
 
 #[test]
-fn the_budgeted_outbox_door_covers_only_the_callers_transaction() {
-    let source = HELPER_AND_STAGING_CALLER.replace(
-        "record_event_in_tx(tx, e)",
-        "record_event_with_budget_in_tx(tx, e, Some(budget))",
-    );
-    let j = judge_source(&source, "");
-    assert_eq!(j.writes, 1);
-    assert!(j.unexcused.is_empty(), "{:?}", j.unexcused);
+fn the_outbox_door_forms_cover_only_the_callers_transaction() {
+    for name in STAGE_CALLS {
+        let source = HELPER_AND_STAGING_CALLER
+            .replace("record_event_in_tx(tx, e)", &format!("{name}(tx, e)"));
+        let j = judge_source(&source, "");
+        assert_eq!(j.writes, 1);
+        assert!(j.unexcused.is_empty(), "{name}: {:?}", j.unexcused);
 
-    let nonstaging = format!(
-        "{source}\nasync fn orphan(tx: &mut Transaction<'_, Postgres>, r: &Row) -> Result<(), E> {{ insert_row(tx, r).await }}"
-    );
-    assert_eq!(
-        tables(&judge_source(&nonstaging, "")),
-        vec![("insert_row".to_string(), "widgets".to_string())],
-        "one nonstaging caller still uncovers the shared write"
-    );
+        let nonstaging = format!(
+            "{source}\nasync fn orphan(tx: &mut Transaction<'_, Postgres>, r: &Row) -> Result<(), E> {{ insert_row(tx, r).await }}"
+        );
+        assert_eq!(
+            tables(&judge_source(&nonstaging, "")),
+            vec![("insert_row".to_string(), "widgets".to_string())],
+            "{name}: one nonstaging caller still uncovers the shared write"
+        );
 
-    let separate = source.replace(
-        "async fn stage(tx: &mut Transaction<'_, Postgres>, e: &Event) -> Result<(), E> {",
-        "async fn stage(pool: &Pool, e: &Event) -> Result<(), E> { let mut tx = pool.begin().await?;",
-    );
-    assert_eq!(
-        tables(&judge_source(&separate, "")),
-        vec![("insert_row".to_string(), "widgets".to_string())],
-        "a helper staging in its own transaction cannot cover the caller"
-    );
+        let separate = source.replace(
+            "async fn stage(tx: &mut Transaction<'_, Postgres>, e: &Event) -> Result<(), E> {",
+            "async fn stage(pool: &Pool, e: &Event) -> Result<(), E> { let mut tx = pool.begin().await?;",
+        );
+        assert_eq!(
+            tables(&judge_source(&separate, "")),
+            vec![("insert_row".to_string(), "widgets".to_string())],
+            "{name}: a helper staging in its own transaction cannot cover the caller"
+        );
+    }
 }
 
 #[test]
@@ -1236,29 +1241,36 @@ fn the_recognized_outbox_doors_retain_the_actual_caller_transaction_contract() {
             "{name} must take the caller's transaction"
         );
     }
-    let budgeted = funcs
-        .iter()
-        .find(|f| f.name == "record_event_with_budget_in_tx")
-        .unwrap();
+    let typed = funcs.iter().find(|f| f.name == STAGE_WITH_CAUSE).unwrap();
     assert!(
-        budgeted.stages_directly,
-        "the budgeted owner must insert into event_outbox"
+        typed.stages_directly,
+        "the typed owner must insert into event_outbox"
     );
     assert!(
-        budgeted
+        typed
             .calls
             .iter()
             .all(|call| !STAGE_CALLS.contains(&call.as_str())),
-        "the budgeted owner stages SQL itself rather than borrowing recognized-call coverage"
+        "the typed owner stages SQL itself rather than borrowing recognized-call coverage"
     );
-    let ordinary = funcs
-        .iter()
-        .find(|f| f.name == "record_event_in_tx")
-        .unwrap();
-    assert!(ordinary.calls.contains("record_event_with_budget_in_tx"));
 
-    struct Executes(Vec<bool>);
-    impl<'ast> Visit<'ast> for Executes {
+    #[derive(Default)]
+    struct TransactionUses {
+        executes: Vec<bool>,
+        forwards: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for TransactionUses {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = call.func.as_ref()
+                && let Some(callee) = path.path.get_ident()
+                && STAGE_CALLS.contains(&callee.to_string().as_str())
+                && matches!(call.args.first(), Some(syn::Expr::Path(arg)) if arg.path.is_ident("tx"))
+            {
+                self.forwards.push(callee.to_string());
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+
         fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
             if call.method == "execute" {
                 let supplied_tx = match call.args.first() {
@@ -1279,29 +1291,38 @@ fn the_recognized_outbox_doors_retain_the_actual_caller_transaction_contract() {
                     }
                     _ => false,
                 };
-                self.0.push(supplied_tx);
+                self.executes.push(supplied_tx);
             }
             syn::visit::visit_expr_method_call(self, call);
         }
     }
     let owner = syn::parse_file(include_str!("../../boss-events/src/outbox.rs")).unwrap();
-    let function = owner
-        .items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Fn(function) if function.sig.ident == "record_event_with_budget_in_tx" => {
-                Some(function)
-            }
-            _ => None,
-        })
-        .unwrap();
-    let mut executes = Executes(Vec::new());
-    executes.visit_block(&function.block);
+    let transaction_uses = |name: &str| {
+        let function = owner
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+                _ => None,
+            })
+            .unwrap();
+        let mut uses = TransactionUses::default();
+        uses.visit_block(&function.block);
+        uses
+    };
     assert_eq!(
-        executes.0,
+        transaction_uses(STAGE_WITH_CAUSE).executes,
         [true],
         "the actual INSERT executes on the supplied tx, never a pool or separate connection"
     );
+    for (wrapper, callee) in [
+        ("record_event_in_tx", "record_event_with_budget_in_tx"),
+        ("record_event_with_budget_in_tx", STAGE_WITH_CAUSE),
+    ] {
+        let uses = transaction_uses(wrapper);
+        assert_eq!(uses.forwards, [callee], "{wrapper} must forward its tx");
+        assert!(uses.executes.is_empty(), "{wrapper} must use {callee}");
+    }
 }
 
 #[test]

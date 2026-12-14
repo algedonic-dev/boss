@@ -97,7 +97,8 @@ existed in a transcript and nowhere a rule could read its age. It adds
 no routing: one firing completes `building` with `result = died` on
 every silent run and the run's own terminal closes it.
 """
-version = 3
+version = 4
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-09-18" }
 [[rule.do]]
 handler = "jobs.age_out_step"

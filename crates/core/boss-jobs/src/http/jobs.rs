@@ -3,9 +3,13 @@
 
 use super::*;
 
+use std::collections::HashMap;
+
+use boss_core::job::JobId;
 use boss_core::partition::Partition;
 
 use crate::port::admission_differences;
+use crate::tag_kinds;
 
 use axum::extract::{Path, Query};
 
@@ -23,6 +27,37 @@ pub(super) async fn list_step_types<R: JobsRepository + 'static, B: EventBus + '
 // ---------------------------------------------------------------------------
 // Jobs
 // ---------------------------------------------------------------------------
+
+/// The admission tag-kind registry (backlog e5c3ed96, design 187ab077
+/// D3), read once per router. Its error names the file that failed.
+type TagKinds = Arc<Result<tag_kinds::Registry, String>>;
+
+/// A registry that cannot be read is an error naming its file, never an
+/// empty list (the decision record, "The tag-kind registry compiles its
+/// registries in").
+fn tag_registry_error(error: &str) -> Response {
+    tracing::error!(%error, "could not read the admission tag-kind registry");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("the admission tag-kind registry is unreadable: {error}"),
+    )
+        .into_response()
+}
+
+/// The registry names the dimensions and where a filer obtains values.
+pub(super) async fn jobs_tag_kinds<R: JobsRepository, B: EventBus>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Extension(tag_kinds): Extension<TagKinds>,
+) -> Response {
+    if let Err(refusal) = job_read_scope(&state, &user).await {
+        return refusal;
+    }
+    match tag_kinds.as_ref() {
+        Ok(registry) => Json(registry).into_response(),
+        Err(error) => tag_registry_error(error),
+    }
+}
 
 /// The listing's query — and, by `deny_unknown_fields`, the ONE list of
 /// the parameters it accepts. Anything else is a 400 whose body names
@@ -45,7 +80,7 @@ pub(super) struct ListJobsQuery {
     /// selected identities and total are read from one snapshot, before
     /// the ordinary step enrichment. Claiming uses the claim door.
     unassigned_ready_step: Option<String>,
-    /// Aggregate byte-budget counts for one authorized open-job page.
+    /// Aggregate byte-budget counts for one authorized open or closed job page.
     #[serde(default)]
     budget_cohort: bool,
     limit: Option<i64>,
@@ -380,6 +415,7 @@ fn kind_set_from_query(value: Option<&str>, name: &str) -> Result<Option<Vec<Str
 pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
+    Extension(tag_kinds): Extension<TagKinds>,
     Query(q): Query<ListJobsQuery>,
 ) -> Response {
     // Policy: compute the caller's read-scope Predicate. Denied →
@@ -398,17 +434,25 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
     // (`JobScope::from_predicate`), so every packet read surface
     // passes through one policy path.
     let scope = JobScope::from_predicate(&user, &predicate);
-    if q.budget_cohort {
+    let cohort_status = if q.budget_cohort {
         if matches!(scope, JobScope::None) {
             return (StatusCode::FORBIDDEN, "budget_cohort: job read denied").into_response();
         }
-        if !matches!(q.status, None | Some(JobStatus::Open))
-            || q.terminal == Some(true)
-            || q.closed_within.is_some()
-        {
+        let status = q.status.unwrap_or(JobStatus::Open);
+        if !matches!(status, JobStatus::Open | JobStatus::Closed) || q.closed_within.is_some() {
             return (
                 StatusCode::BAD_REQUEST,
-                "budget_cohort: use open jobs without a terminal retention window",
+                "budget_cohort: use status=open or status=closed without a retention window",
+            )
+                .into_response();
+        }
+        if matches!(
+            (status, q.terminal),
+            (JobStatus::Open, Some(true)) | (JobStatus::Closed, Some(false))
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "budget_cohort: terminal filter contradicts the selected status",
             )
                 .into_response();
         }
@@ -426,7 +470,10 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
             )
                 .into_response();
         }
-    }
+        Some(status)
+    } else {
+        None
+    };
     if let Some(slug) = q.unassigned_ready_step.as_deref() {
         if slug.is_empty() || slug.trim() != slug || slug.chars().any(char::is_control) {
             return (
@@ -508,7 +555,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         oldest_first,
         kind_prefix: q.kind_prefix,
         department,
-        status: q.budget_cohort.then_some(JobStatus::Open).or(q.status),
+        status: cohort_status.or(q.status),
         owner_id: q.owner_id,
         subject_id: q.subject_id,
         waiting_on: q.waiting_on,
@@ -544,7 +591,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
             tracing::warn!(error = %e, "packet budget page read failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "budget_cohort: open-job page could not be read",
+                "budget_cohort: selected job page could not be read",
             )
                 .into_response();
         }
@@ -553,7 +600,7 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
         }
     };
 
-    if q.budget_cohort {
+    if let Some(status) = cohort_status {
         use crate::packet_budget::{BUDGET, NEAR_BUDGET, WARN_AT, count_current_job_updates};
 
         let actor = user
@@ -568,14 +615,14 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
                 tracing::warn!(error = %e, "packet budget page measurement failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "budget_cohort: open-job page could not be measured",
+                    "budget_cohort: selected job page could not be measured",
                 )
                     .into_response();
             }
         };
         return Json(serde_json::json!({
             "event_kind": events::JOB_UPDATED,
-            "status": "open",
+            "status": status,
             "budget_bytes": BUDGET,
             "near_budget_from_bytes": NEAR_BUDGET,
             "warning_band_from_bytes": WARN_AT,
@@ -635,6 +682,12 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
                 Err(e) => return steps_unreadable(&job.id, &e),
             }
         };
+        // The band the stored word falls in rides beside the word on
+        // every row (design 67f17da0 D5, car 2a; `priority_bands`).
+        let band = match super::priority_bands::band_value(job.priority) {
+            Ok(band) => band,
+            Err(why) => return super::priority_bands::unreadable_band(why),
+        };
         if q.human_required_view {
             let mut human_steps: Vec<_> = steps.iter().filter_map(human_required_step).collect();
             // A reserved release the door would grant its actor is a
@@ -653,17 +706,24 @@ pub(super) async fn list_jobs<R: JobsRepository + 'static, B: EventBus + 'static
             enriched.push(serde_json::json!({
                 "id": job.id, "kind": job.kind, "title": job.title,
                 "status": job.status, "priority": job.priority,
+                "priority_band": band,
                 "opened_on": job.opened_on, "steps": human_steps,
             }));
             continue;
         }
         let mut j = serde_json::to_value(job).unwrap_or_default();
         j["steps"] = listed_steps(&steps, q.full, q.failed_verbs, step_pick.as_deref());
+        j["priority_band"] = band;
         // A picked row's `metadata` is REMOVED, not narrowed: a narrowed
         // one would read as a packet that recorded nothing else.
         if let (Some(paths), serde_json::Value::Object(o)) = (pick.as_deref(), &mut j) {
             o.remove("metadata");
             o.insert("picked".into(), crate::pick::picked(&job.metadata, paths));
+        } else if job.kind == "backlog-item" {
+            match tag_kinds.as_ref() {
+                Ok(registry) => j["tag_values"] = serde_json::json!(registry.values(job)),
+                Err(error) => return tag_registry_error(error),
+            }
         }
         if q.lane {
             j["lane"] =
@@ -730,9 +790,9 @@ async fn closed_since_from<R: JobsRepository, B: EventBus>(
 pub(super) struct AssignmentsQuery {
     /// Steps assigned to this employee are returned.
     assignee_id: Option<String>,
-    /// Comma-separated role slugs; unassigned steps whose
-    /// `authority_role` is one of these are returned (claimable by
-    /// role). e.g. `roles=bookkeeper,head-brewer`.
+    /// Comma-separated role slugs. Matches include unassigned steps
+    /// and active steps held by peers. A ready step assigned to a
+    /// peer is excluded. Example: `roles=bookkeeper,head-brewer`.
     roles: Option<String>,
     /// Bulk mode: when true, ignore `assignee_id`/`roles` and return the
     /// entire assigned-and-workable backlog (every open-Job Ready/Active
@@ -754,6 +814,10 @@ pub(super) struct AssignmentsQuery {
     /// every dispatch (backlog fa402f71). The echo lets a reader tell
     /// this answer from an older server's, which ignores the key.
     held: Option<String>,
+    /// Opt in to the latest-editor predicate for visible car review
+    /// rows. This observes independence only, for the viewer.
+    #[serde(default)]
+    review_independence: bool,
     limit: Option<i64>,
     /// Explicit viewer paging. Pages attest one complete, bounded,
     /// scope-filtered queue snapshot; legacy reads keep their cut flag.
@@ -767,9 +831,11 @@ const FOR_ME: &str = "me";
 const HELD_OWN: &str = "own";
 
 /// Pull surface for the "human-powered state machine" dispatcher:
-/// the open, workable steps (Ready | Active) an executor can act on
-/// right now — assigned to them, or unassigned and matching a role
-/// they hold. Consumed by the SPA My Day surface and the sim's
+/// open, workable steps (Ready | Active). The role-inclusive read
+/// includes direct assignments, unassigned role work and active
+/// peer-held role work. Use `for=me&held=own` for a personal queue.
+/// The read does not determine authority to claim or complete a step.
+/// Consumed by the SPA My Day surface and the sim's
 /// workforce loop (which queries as each simulated employee). Returns
 /// `{ data: [AssignmentRow], total, truncated }`: `total` is counted
 /// before the limit cut, and `truncated` is true whenever `data` is not
@@ -830,6 +896,13 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         }
     };
     let held_own = q.held.is_some();
+    if q.review_independence && me.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "review_independence requires for=me",
+        )
+            .into_response();
+    }
     // A limit is on the rows the caller is HANDED: a caller whose scope
     // cuts rows asks the store for the ceiling and takes its limit from
     // what survives the cut, or the limit is spent on rows it never sees
@@ -1050,10 +1123,35 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         }
         _ => None,
     };
+    // Read only the visible reviews on this page. Like the run
+    // annotation above, this is a point-in-time observation, not part
+    // of the assignment snapshot or a claim verdict.
+    let independence = match &me {
+        Some((me, _)) if q.review_independence && !cut => {
+            match review_independence_for_page(state.jobs.as_ref(), &rows, me).await {
+                Ok(readings) => readings,
+                Err(error) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("review independence could not be read: {error}"),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        _ => HashMap::new(),
+    };
     let data: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
             let mut v = assignment_row_json(r, &state.step_registry, recovery_now);
+            if q.review_independence && is_car_review(r) {
+                let reading = independence
+                    .get(&r.job_id)
+                    .copied()
+                    .unwrap_or(ReviewIndependence::Unread);
+                v["review_independence"] = serde_json::json!(reading);
+            }
             if let Some((runs, named, agents, now)) = &claims {
                 let reading = crate::outranks::claim_run(
                     &r.job_id.to_string(),
@@ -1080,6 +1178,9 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         })
         .collect();
     let mut body = serde_json::json!({ "data": data, "total": total, "truncated": truncated });
+    if q.review_independence {
+        body["review_independence"] = serde_json::json!(1);
+    }
     if let Some(serde_json::Value::Object(paging)) = paging {
         for (key, value) in paging {
             body[&key] = value;
@@ -1094,6 +1195,66 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
         }
     }
     Json(body).into_response()
+}
+
+fn is_car_review(row: &crate::port::AssignmentRow) -> bool {
+    row.workflow == crate::regions::CAR_KIND && crate::eligibility::is_review(&row.step)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+enum ReviewIndependence {
+    Independent,
+    Refused { reason: ReviewIndependenceRefusal },
+    // A scope-filtered viewer does not read other packets merely
+    // because its assignment page mentions a related car.
+    Unread,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ReviewIndependenceRefusal {
+    LatestEditor,
+    NoEditorRecorded,
+}
+
+async fn review_independence_for_page<R: JobsRepository>(
+    jobs: &R,
+    page: &[crate::port::AssignmentRow],
+    viewer: &crate::me::Me,
+) -> Result<HashMap<JobId, ReviewIndependence>, crate::JobsError> {
+    use crate::eligibility::{NotOffered, RunFact, review_refusal};
+
+    let reviews: HashMap<_, _> = page
+        .iter()
+        .filter(|row| is_car_review(row))
+        .map(|row| (row.job_id, &row.step))
+        .collect();
+    if reviews.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<_> = reviews.keys().copied().collect();
+    let cars = jobs.get_jobs(&ids).await?;
+    let run_agents = super::stations::review_run_agents(jobs, &cars).await?;
+    Ok(cars
+        .iter()
+        .filter_map(|car| {
+            let step = *reviews.get(&car.id)?;
+            let run = RunFact::Read(run_agents.get(&car.id.to_string()).map(String::as_str));
+            let reason = match review_refusal(car, step, run, |id| {
+                viewer.ids.iter().any(|alias| alias == id)
+            }) {
+                Some(NotOffered::IsLatestEditor(_)) => ReviewIndependence::Refused {
+                    reason: ReviewIndependenceRefusal::LatestEditor,
+                },
+                Some(NotOffered::NoEditorRecorded) => ReviewIndependence::Refused {
+                    reason: ReviewIndependenceRefusal::NoEditorRecorded,
+                },
+                None => ReviewIndependence::Independent,
+            };
+            Some((car.id, reason))
+        })
+        .collect())
 }
 
 /// Who `for=me` is, from the request's identity and the agents
@@ -1526,29 +1687,12 @@ pub(super) async fn jobs_live<R: JobsRepository + 'static, B: EventBus + 'static
 
     // Latest 12 open Jobs as a "what's running right now" feed.
     let filter = JobFilter {
-        step_completed_since: None,
-        unassigned_ready_step: None,
-        kind: None,
-        kind_prefix: None,
-        kinds: None,
-        excluded_kinds: None,
-        oldest_first: false,
-        department: None,
         status: Some(boss_core::job::JobStatus::Open),
-        closed_since: None,
-        terminal: None,
-        priority: None,
-        owner_id: None,
-        subject_id: None,
-        waiting_on: None,
-        metadata_contains: None,
-        metadata_has: None,
-        company_outcome: None,
         scope,
         // Every partition the scope admits. What a stranger sees of it is
         // the public-window grant's to narrow (design d9dd9123), and the
         // scope vocabulary has no word for a partition yet.
-        partition: None,
+        ..Default::default()
     };
     let jobs = match state.jobs.list_jobs(&filter, 12, 0).await {
         Ok((jobs, _total)) => jobs,
@@ -1556,21 +1700,28 @@ pub(super) async fn jobs_live<R: JobsRepository + 'static, B: EventBus + 'static
     };
     // Strip the heavy bits — the public surface only needs the
     // shape that lights up the landing's "in-flight" panel.
-    let recent: Vec<serde_json::Value> = jobs
+    let recent: Vec<serde_json::Value> = match jobs
         .into_iter()
         .map(|j| {
-            serde_json::json!({
+            Ok(serde_json::json!({
                 "id": j.id.to_string(),
                 "kind": j.kind,
                 "title": j.title,
                 "status": j.status,
                 "priority": j.priority,
+                // Beside the word, as every job read serves it (design
+                // 67f17da0 D5, car 2a).
+                "priority_band": super::priority_bands::band_value(j.priority)?,
                 "subject_kind": boss_core::primitives::Subject::kind(&j.subject),
                 "subject_id": boss_core::primitives::Subject::id(&j.subject),
                 "opened_on": j.opened_on,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<_, String>>()
+    {
+        Ok(recent) => recent,
+        Err(why) => return super::priority_bands::unreadable_band(why),
+    };
 
     Json(serde_json::json!({
         "counts": counts,
@@ -2009,7 +2160,6 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .into_response();
         }
     };
-
     // Classification provenance is written only by the authorized append
     // door, never by a creator's metadata (review 9743e81f, 40f0436c).
     // Refuse even an empty/null key rather than legitimising that writer.
@@ -2025,6 +2175,29 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 "hint": "use POST /api/jobs/{id}/input-classifications after admission; that door checks classification authority and records its event",
             })),
         ).into_response();
+    }
+
+    // Nor with a flag (design 59728673 car 1): a flag records who raised
+    // it, and its one writer is the flag door, which stamps that.
+    if job.metadata.get(crate::flags::FLAGS_KEY).is_some() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": crate::flags::CREATE_REFUSAL })),
+        )
+            .into_response();
+    }
+    // Nor with a person's decision (car 3, D6): its one writer is the
+    // answer door, which a person signs as themselves.
+    if job
+        .metadata
+        .as_object()
+        .is_some_and(|md| md.keys().any(|k| crate::flags::is_decision_key(k)))
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": crate::flags::DECISION_PATCH_REFUSAL })),
+        )
+            .into_response();
     }
 
     // NOR IS A RUN BORN HANDED TO THE GATE (backlog a99dd722). The cap
@@ -2203,6 +2376,19 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // CLI, so every filer meets it from one place.
     if let Some(body) = crate::superseded_area::refusal(&job.kind, &job.metadata) {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
+    }
+    // A replay of an older filing meets the already-admitted answer
+    // above. New values use their tag kind's declared authority.
+    if job.kind == "backlog-item" {
+        // Read here rather than taken from the router's extension: the
+        // ops-request doors call this handler directly, without one.
+        let registry = match tag_kinds::Registry::read() {
+            Ok(registry) => registry,
+            Err(error) => return tag_registry_error(&error),
+        };
+        if let Some(refusal) = registry.refusal(&job) {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(refusal)).into_response();
+        }
     }
 
     // An experiment opened onto a version never published is a publish
@@ -2536,6 +2722,23 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
         }
     }
 
+    // No step is born holding a value its kind refuses (backlog e9e1bdcb):
+    // a protocol may copy the packet's metadata onto a step. Refused with
+    // nothing written, like the filer fields above.
+    if let Some(refusal) = super::steps::refuse_values(
+        materialized_steps
+            .iter()
+            .flatten()
+            .flat_map(|step| {
+                state
+                    .step_registry
+                    .refused_values(&step.kind, &step.metadata, |_| true)
+            })
+            .collect(),
+    ) {
+        return refusal;
+    }
+
     // OUTBOX (phase 2): JOB_CREATED records on the transactional
     // outbox INSIDE the job-insert transaction — the log and the
     // projection commit or fail together, which subsumes the old
@@ -2793,7 +2996,17 @@ async fn refuse_an_occupied_subject<R: JobsRepository, B: EventBus>(
 pub(super) struct JobDetail {
     #[serde(flatten)]
     job: Job,
+    /// The band the stored word falls in, beside the unchanged word
+    /// (design 67f17da0 D5, car 2a). Computed, never stored: the job's
+    /// events carry the `Job` alone, so no derived band enters the log.
+    priority_band: super::priority_bands::BandOfWord,
     steps: Vec<StepDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag_values: Option<tag_kinds::Values>,
+    /// Authored evidence requested on a car detail. This never qualifies
+    /// publication or supplies a proof verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authored_workflow_scope: Option<serde_json::Value>,
 }
 
 /// A step as the packet read hands it out: the row, plus the entries of
@@ -2813,6 +3026,10 @@ pub(super) struct StepDetail {
     /// handed for the same reason a correction is. Omitted when unpaid.
     #[serde(skip_serializing_if = "Option::is_none")]
     owed_proof: Option<serde_json::Value>,
+    /// Lets a client recognize a live stamp without implementing the
+    /// signing format. Only open steps with stamps need the hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_off_shape: Option<String>,
 }
 
 impl StepDetail {
@@ -2820,6 +3037,9 @@ impl StepDetail {
         Self {
             corrections: crate::corrections::for_step(&job.metadata, &step.id.to_string()),
             owed_proof: crate::car::owed_proof_beside(&job.metadata, step.spec_slug.as_deref()),
+            sign_off_shape: (!step.sign_offs.is_empty()
+                && !matches!(step.status, StepStatus::Completed | StepStatus::Skipped))
+            .then(|| step.shape_hash()),
             step,
         }
     }
@@ -2831,7 +3051,18 @@ impl JobDetail {
             .into_iter()
             .map(|step| StepDetail::new(&job, step))
             .collect();
-        Self { job, steps }
+        Self {
+            priority_band: super::priority_bands::BandOfWord(job.priority),
+            job,
+            steps,
+            tag_values: None,
+            authored_workflow_scope: None,
+        }
+    }
+
+    fn with_tag_values(mut self, registry: &tag_kinds::Registry) -> Self {
+        self.tag_values = registry.values(&self.job);
+        self
     }
 }
 
@@ -2844,14 +3075,24 @@ fn is_id_prefix(s: &str) -> bool {
     (8..=36).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+#[derive(Deserialize)]
+pub(super) struct JobDetailQuery {
+    #[serde(default)]
+    include_authored_workflow_scope: bool,
+}
+
 /// `GET /api/jobs/{id}` — the packet and every step, for a caller whose
 /// read scope reaches it (backlog 046832d3; see `job_read_scope`). The
 /// scope is asked BEFORE the id is resolved, so a denied caller learns
 /// nothing about the id, not even whether a short one is ambiguous.
+/// `?include_authored_workflow_scope=true` resolves a car's authored
+/// evidence only if the same scope reaches its gate.
 pub(super) async fn get_job<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
+    Extension(tag_kinds): Extension<TagKinds>,
     Path(id): Path<String>,
+    Query(query): Query<JobDetailQuery>,
 ) -> Response {
     let scope = match job_read_scope(&state, &user).await {
         Ok(scope) => scope,
@@ -2862,12 +3103,183 @@ pub(super) async fn get_job<R: JobsRepository + 'static, B: EventBus + 'static>(
         Err(refusal) => return refusal,
     };
     let job_id = job.id;
+    let registry = match tag_kinds.as_ref() {
+        Ok(registry) => registry,
+        Err(error) => return tag_registry_error(error),
+    };
     // A packet whose steps cannot be read is not a packet with no
     // steps: the detail page would draw it empty (f6c97006).
-    match state.jobs.list_steps(&job_id).await {
-        Ok(steps) => Json(JobDetail::new(job, steps)).into_response(),
-        Err(e) => steps_unreadable(&job_id, &e),
+    let steps = match state.jobs.list_steps(&job_id).await {
+        Ok(steps) => steps,
+        Err(e) => return steps_unreadable(&job_id, &e),
+    };
+    let authored_scope =
+        if query.include_authored_workflow_scope && job.kind == crate::regions::CAR_KIND {
+            Some(read_authored_workflow_scope(&state, &user, &scope, &job, &steps).await)
+        } else {
+            None
+        };
+    let mut detail = JobDetail::new(job, steps).with_tag_values(registry);
+    detail.authored_workflow_scope = authored_scope;
+    Json(detail).into_response()
+}
+
+async fn read_authored_workflow_scope<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    car: &Job,
+    steps: &[Step],
+) -> serde_json::Value {
+    use crate::{car::parse_receipt, protocol_scope};
+
+    let Some(locator) = car.metadata.get(protocol_scope::SOURCE) else {
+        return protocol_scope::unknown("car-source-absent");
+    };
+    if locator.get("state").and_then(serde_json::Value::as_str) != Some("bound") {
+        return protocol_scope::unknown("car-source-unknown");
     }
+    let Some(gate_id) = locator
+        .get("gate_run")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_job_id)
+    else {
+        return protocol_scope::unknown("car-source-unreadable");
+    };
+    let receipt = car
+        .metadata
+        .get("regate_receipt")
+        .filter(|receipt| !receipt.is_null())
+        .or_else(|| {
+            steps
+                .iter()
+                .find(|step| {
+                    step.spec_slug.as_deref() == Some(crate::car::GATE_SLUG)
+                        && step.status == StepStatus::Completed
+                })
+                .and_then(|step| step.metadata.get("receipt"))
+        });
+    let Some(car_receipt) = receipt.and_then(parse_receipt) else {
+        return protocol_scope::unknown("car-receipt-unreadable");
+    };
+    let Ok(gate) = readable_job(state, user, scope, &gate_id).await else {
+        return protocol_scope::unknown("gate-unreadable");
+    };
+    let branch = car
+        .metadata
+        .get("branch")
+        .and_then(serde_json::Value::as_str);
+    if gate.kind != crate::regions::GATE_RUN_KIND
+        || gate.status != JobStatus::Closed
+        || branch.is_none_or(str::is_empty)
+        || branch
+            != gate
+                .metadata
+                .get("branch")
+                .and_then(serde_json::Value::as_str)
+    {
+        return protocol_scope::unknown("gate-identity-mismatch");
+    }
+    let Ok(gate_steps) = state.jobs.list_steps(&gate_id).await else {
+        return protocol_scope::unknown("gate-steps-unreadable");
+    };
+    let gate_receipt = gate_steps
+        .iter()
+        .find(|step| {
+            step.spec_slug.as_deref() == Some("record-verdict")
+                && step.status == StepStatus::Completed
+                && step
+                    .metadata
+                    .get("verdict")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("green")
+        })
+        .and_then(|step| step.metadata.get("receipt"))
+        .and_then(parse_receipt);
+    let Some(gate_receipt) = gate_receipt else {
+        return protocol_scope::unknown("gate-verdict-unreadable");
+    };
+    protocol_scope::resolve(
+        locator,
+        &car_receipt,
+        &gate_id.to_string(),
+        &gate.metadata,
+        &gate_receipt,
+    )
+}
+
+/// Refuse a current executor at the door. Admission independently judges
+/// the retained classification, including entries written before a run opens.
+async fn require_independent_classifier<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    job: &boss_core::job::JobId,
+    actor: &str,
+) -> Result<(), Response> {
+    const LIMIT: i64 = 256;
+    let filter = JobFilter {
+        kind: Some(crate::agent_budget::RUN_KIND.into()),
+        status: Some(JobStatus::Open),
+        metadata_contains: Some(serde_json::json!({"packet":job.to_string()})),
+        ..Default::default()
+    };
+    let (runs, total) = state
+        .jobs
+        .list_jobs(&filter, LIMIT, 0)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("reading open executions failed: {error}"),
+            )
+                .into_response()
+        })?;
+    let unreadable = || {
+        (
+            StatusCode::CONFLICT,
+            "the classifier and open executing principals must be established",
+        )
+            .into_response()
+    };
+    if runs.len() as u64 != total as u64 {
+        return Err(unreadable());
+    }
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let self_classification = || {
+        (
+            StatusCode::CONFLICT,
+            "the classifier holds an open run on this packet",
+        )
+            .into_response()
+    };
+    if runs
+        .iter()
+        .any(|run| run.metadata["agent"].as_str() == Some(actor))
+    {
+        return Err(self_classification());
+    }
+    let agents = state.agents.as_ref().ok_or_else(unreadable)?;
+    let rows = agents
+        .list()
+        .await
+        .map_err(|_| unreadable())?
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unreadable())?;
+    let principal =
+        crate::execution_inputs::classification_principal(&rows, actor).ok_or_else(unreadable)?;
+    for run in runs {
+        let executing = run.metadata["agent"]
+            .as_str()
+            .and_then(|agent| crate::execution_inputs::classification_principal(&rows, agent))
+            .ok_or_else(unreadable)?;
+        if principal == executing {
+            return Err(self_classification());
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/jobs/{id}/input-classifications` — classify ONE FROZEN
@@ -2896,6 +3308,7 @@ pub(super) async fn post_input_classification<
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path(id): Path<String>,
     CurrentUser(user): CurrentUser,
+    Extension(tag_kinds): Extension<TagKinds>,
     Json(req): Json<crate::execution_inputs::ClassificationRequest>,
 ) -> Response {
     let job_id = match resolve_path_job_id(&state, &id).await {
@@ -2930,19 +3343,28 @@ pub(super) async fn post_input_classification<
     if !scope_matches(&user, &scope, &job) {
         return (StatusCode::FORBIDDEN, "job is outside your scope").into_response();
     }
+    let actor = user
+        .ambient_actor()
+        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    if let Err(refusal) = require_independent_classifier(&state, &job_id, &actor.to_string()).await
+    {
+        return refusal;
+    }
     let steps = match state.jobs.list_steps(&job_id).await {
         Ok(steps) => steps,
         Err(e) => return steps_unreadable(&job_id, &e),
     };
     // The packet exactly as its GET hands it out, so the pointer is
     // judged over the same JSON the executor's START is rendered from.
-    let view = match serde_json::to_value(JobDetail::new(job.clone(), steps)) {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let registry = match tag_kinds.as_ref() {
+        Ok(registry) => registry,
+        Err(error) => return tag_registry_error(error),
     };
-    let actor = user
-        .ambient_actor()
-        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    let view =
+        match serde_json::to_value(JobDetail::new(job.clone(), steps).with_tag_values(registry)) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     let stamp = state
         .publisher
         .stamp_with_actor(actor.clone())
@@ -3181,6 +3603,7 @@ pub(super) async fn list_job_events<R: JobsRepository + 'static, B: EventBus + '
 pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
+    Extension(tag_kinds): Extension<TagKinds>,
     Path(id): Path<String>,
 ) -> Response {
     use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -3202,8 +3625,14 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
     // accept it (each `stream!` macro produces a unique type, so
     // branched-return variants don't unify).
     let parsed_id = parse_job_id(&id);
+    if let Err(error) = tag_kinds.as_ref() {
+        return tag_registry_error(error);
+    }
 
     let stream = async_stream::stream! {
+        let Ok(registry) = tag_kinds.as_ref() else {
+            return;
+        };
         let Some(job_id) = parsed_id else {
             yield Ok::<_, Infallible>(
                 SseEvent::default().event("error").data("invalid job id"),
@@ -3221,10 +3650,12 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
             Option<String>,    // closed_on as ISO string
             Vec<(boss_core::job::StepId, String, Option<String>)>,
             usize,             // corrections appended (design 4105b020)
+            Option<tag_kinds::Values>,
         );
         fn signature(
             job: &boss_core::job::Job,
             steps: &[boss_core::job::Step],
+            registry: &tag_kinds::Registry,
         ) -> JobSig {
             let mut step_sig: Vec<_> = steps
                 .iter()
@@ -3248,6 +3679,7 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
                 // A correction changes no step status, so without this
                 // an open page would never be sent the frame carrying it.
                 crate::corrections::list(&job.metadata).len(),
+                registry.values(job),
             )
         }
 
@@ -3278,8 +3710,8 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
             _ => None,
         };
         let mut last_sig: JobSig = if let Some((job, steps)) = initial {
-            let sig = signature(&job, &steps);
-            let detail = JobDetail::new(job, steps);
+            let sig = signature(&job, &steps, registry);
+            let detail = JobDetail::new(job, steps).with_tag_values(registry);
             if let Ok(json) = serde_json::to_string(&detail) {
                 yield Ok::<_, Infallible>(SseEvent::default().data(json));
             }
@@ -3324,9 +3756,9 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
                 );
                 break;
             }
-            let sig = signature(&job, &steps);
+            let sig = signature(&job, &steps, registry);
             if last_sig != sig {
-                let detail = JobDetail::new(job, steps);
+                let detail = JobDetail::new(job, steps).with_tag_values(registry);
                 if let Ok(json) = serde_json::to_string(&detail) {
                     yield Ok::<_, Infallible>(SseEvent::default().data(json));
                 }
@@ -3372,7 +3804,6 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .into_response();
         }
     };
-
     // Ensure path ID matches body ID.
     job.id = job_id;
 
@@ -3418,6 +3849,23 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         &existing.metadata,
         crate::execution_inputs::CLASSIFICATIONS_KEY,
     );
+    // And the flags a job owes a person, whose one writer is the flag
+    // door (design 59728673 car 1).
+    crate::corrections::carry_forward_key(
+        &mut job.metadata,
+        &existing.metadata,
+        crate::flags::FLAGS_KEY,
+    );
+    // And the decisions a person recorded by answering one (car 3): the
+    // stored ones survive, and none the body adds is kept.
+    crate::flags::keep_stored_decisions(&mut job.metadata, &existing.metadata);
+    if existing.kind == crate::agent_budget::RUN_KIND {
+        crate::corrections::carry_forward_key(
+            &mut job.metadata,
+            &existing.metadata,
+            crate::execution_inputs::RUN_RECORD_KEY,
+        );
+    }
     // And the record of every priority move, whose one writer is the
     // priority door (backlog eb26059d). This route still writes the
     // `priority` column itself; only the record is not its to rewrite.
@@ -3596,6 +4044,13 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .cloned()
                 .unwrap_or(serde_json::Value::Null),
         );
+        if existing.kind == crate::agent_budget::RUN_KIND {
+            let key = crate::execution_inputs::RUN_RECORD_KEY;
+            expect.insert(
+                key.to_owned(),
+                existing.metadata.get(key).cloned().unwrap_or_default(),
+            );
+        }
         expect
     };
 
@@ -4037,6 +4492,13 @@ pub(super) struct ConditionalReceiptQuery {
 /// record's `by` is who moved it); 403 without Update on this job; 409
 /// for a finished packet, naming its status. The policy and scope gate
 /// is the job PUT's Update arm, exactly.
+///
+/// A raise of a packet that waits on a bundle parent raises that parent
+/// in the same write, never lowering it (backlog 227e8b8a), and the
+/// answer's `parent` is `{id, from, priority, record}` for it (null when
+/// no parent moved). That write needs the same Update matched against
+/// the PARENT's row: without it a raise the parent would have to follow
+/// is 403, naming the parent, with nothing written.
 pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path(id): Path<String>,
@@ -4101,6 +4563,40 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
     if matches!(existing.status, JobStatus::Closed | JobStatus::Cancelled) {
         return finished(job_status_str_public(existing.status).to_string());
     }
+    // A RAISED MEMBER RAISES ITS WAITING PARENT (backlog 227e8b8a), and
+    // that second write is authorised as a write to the PARENT: the same
+    // Update decision, matched against the parent's own row. The
+    // member's scope never covers another packet. A caller who may not
+    // update the parent is refused the whole move when the parent would
+    // have to rise; when it would not, the member moves alone. The
+    // adapter re-judges under both rows' locks and refuses (409) a raise
+    // whose parent is not the one cleared here.
+    let mut authorised_parent = None;
+    if crate::priority::more_pressing(ask.priority, existing.priority)
+        && let Some(parent_id) = crate::item_bundle::waiting_parent(&existing.metadata)
+    {
+        match state.jobs.get_job(&parent_id).await {
+            Ok(Some(parent)) if scope_matches(&user, &scope, &parent) => {
+                authorised_parent = Some(parent_id);
+            }
+            Ok(Some(parent))
+                if crate::priority::parent_must_rise(&existing, ask.priority, &parent) =>
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "this raise would raise the bundle parent the packet waits on, and that parent is outside your Update scope: nothing was written",
+                        "job_id": job_id.to_string(),
+                        "parent_id": parent_id.to_string(),
+                        "parent_priority": parent.priority,
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
     let actor = user
         .ambient_actor()
         .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
@@ -4111,7 +4607,14 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
         .with_partition(existing.partition);
     let moved = match state
         .jobs
-        .set_priority_expecting_at(&job_id, ask.priority, why, ask.expected.as_ref(), &stamp)
+        .set_priority_raising_parent_at(
+            &job_id,
+            ask.priority,
+            why,
+            ask.expected.as_ref(),
+            authorised_parent.as_ref(),
+            &stamp,
+        )
         .await
     {
         Ok(moved) => moved,
@@ -4134,23 +4637,35 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
     if moved.changed && moved.job.status == JobStatus::Open {
         super::steps::reevaluate_and_persist(&state, &moved.job, &actor).await;
     }
-    let record = moved
-        .changed
-        .then(|| {
-            moved
-                .job
-                .metadata
-                .get(crate::priority::PRIORITY_CHANGES_KEY)
-                .and_then(serde_json::Value::as_array)
-                .and_then(|list| list.last().cloned())
+    // The raised parent's readiness is re-judged the same way, and the
+    // answer reports its raise, so a caller sees both writes.
+    if let Some(raised) = &moved.parent
+        && raised.job.status == JobStatus::Open
+    {
+        super::steps::reevaluate_and_persist(&state, &raised.job, &actor).await;
+    }
+    let last_record = |job: &boss_core::job::Job| {
+        job.metadata
+            .get(crate::priority::PRIORITY_CHANGES_KEY)
+            .and_then(serde_json::Value::as_array)
+            .and_then(|list| list.last().cloned())
+    };
+    let record = moved.changed.then(|| last_record(&moved.job)).flatten();
+    let parent = moved.parent.as_ref().map(|raised| {
+        serde_json::json!({
+            "id": raised.job.id.to_string(),
+            "from": raised.from,
+            "priority": raised.job.priority,
+            "record": last_record(&raised.job),
         })
-        .flatten();
+    });
     Json(serde_json::json!({
         "id": job_id.to_string(),
         "changed": moved.changed,
-        "from": crate::priority::word(moved.from),
-        "priority": crate::priority::word(moved.job.priority),
+        "from": moved.from,
+        "priority": moved.job.priority,
         "record": record,
+        "parent": parent,
     }))
     .into_response()
 }
@@ -4424,6 +4939,16 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     if patch.contains_key(crate::priority::PRIORITY_CHANGES_KEY) {
         return (StatusCode::CONFLICT, crate::priority::PATCH_REFUSAL).into_response();
     }
+    // And the flags a job owes a person: their one writer is the flag
+    // door (design 59728673 car 1).
+    if patch.contains_key(crate::flags::FLAGS_KEY) {
+        return (StatusCode::CONFLICT, crate::flags::PATCH_REFUSAL).into_response();
+    }
+    // And a person's decision on one (car 3, D6): its one writer is the
+    // answer door, which a person signs as themselves.
+    if patch.keys().any(|k| crate::flags::is_decision_key(k)) {
+        return (StatusCode::CONFLICT, crate::flags::DECISION_PATCH_REFUSAL).into_response();
+    }
 
     let existing = match state.jobs.get_job(&job_id).await {
         Ok(Some(existing)) => existing,
@@ -4446,6 +4971,40 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     };
     if !scope_matches(&user, &scope, &existing) {
         return (StatusCode::FORBIDDEN, "job is outside your scope").into_response();
+    }
+
+    // A condition on a step is also a read of the packet that exposes it.
+    if conditional
+        .as_ref()
+        .is_some_and(|command| command.expected_step.is_some())
+    {
+        let read_scope = match job_read_scope(&state, &user).await {
+            Ok(scope) => scope,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = readable_path_job(&state, &user, &read_scope, &id).await {
+            return refusal;
+        }
+    }
+
+    let mut input_first_record = false;
+    if existing.kind == crate::agent_budget::RUN_KIND
+        && let Some(sent) = patch.get(crate::execution_inputs::RUN_RECORD_KEY)
+    {
+        match existing
+            .metadata
+            .get(crate::execution_inputs::RUN_RECORD_KEY)
+        {
+            Some(stored) if stored != sent => {
+                return (
+                    StatusCode::CONFLICT,
+                    crate::execution_inputs::RUN_RECORD_REFUSAL,
+                )
+                    .into_response();
+            }
+            None => input_first_record = true,
+            Some(_) => {}
+        }
     }
 
     // A PACKET'S `profile` IS WRITTEN ONCE (backlog e9f84298): the claim
@@ -4711,7 +5270,9 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     // row that held none, and merged onto a row a second first record
     // reached in between it would replace that one (backlog e9f84298).
     // A refused merge answers 409 and the re-send is judged afresh.
-    let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND || profile_first_record)
+    let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND
+        || profile_first_record
+        || input_first_record)
         .then_some(&existing);
     let mut receipt = None;
     let mut applied = true;
@@ -4820,6 +5381,9 @@ struct JudgedMove {
     to_unpublished: Option<crate::registry::WorkflowStatus>,
     verdict: crate::protocol_conversion::Convertibility,
     plan: Result<crate::repin::RepinPlan, crate::repin::Unplannable>,
+    /// What the move would copy onto a step whose kind refuses it, by the
+    /// step's slug (backlog e9e1bdcb).
+    refused_values: Vec<(Option<String>, crate::step_registry::ValidationError)>,
 }
 
 /// Why a judged move stops before it is a plan: an answer the caller
@@ -4940,8 +5504,77 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
         .iter()
         .filter_map(|(s, _)| s.spec_slug.clone().map(|slug| (slug, s.status)))
         .collect();
-    let verdict = crate::protocol_conversion::convertibility_for_packet(&from, &to, &at);
+    // What the rows themselves prove (3b0e241a): which steps the
+    // TARGET's predicate opens on the packet as stored, read by the
+    // engine's own reader, and which of the target's required fields
+    // each completed row already satisfies, judged by the completion
+    // validator itself. Present and non-null, or it was not collected.
+    let steps: Vec<boss_core::job::Step> = rows.iter().map(|(s, _)| s.clone()).collect();
+    let stored = crate::protocol_conversion::StoredPacket {
+        target_holds: steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    crate::registry::read_step(
+                        &to,
+                        &steps,
+                        &existing.subject,
+                        &existing.metadata,
+                        &s.id
+                    ),
+                    crate::registry::ProtocolReading::Holds { .. }
+                )
+            })
+            .filter_map(|s| s.spec_slug.clone())
+            .collect(),
+        collected: steps
+            .iter()
+            .filter(|s| s.status == boss_core::job::StepStatus::Completed)
+            .filter_map(|s| {
+                let slug = s.spec_slug.clone()?;
+                let spec = to.steps.iter().find(|t| t.title == slug)?;
+                let fields = spec
+                    .fields
+                    .iter()
+                    .filter(|f| {
+                        f.required
+                            && s.metadata.get(&f.name).is_some_and(|v| !v.is_null())
+                            && crate::step_registry::StepRegistry::validate_authored_fields(
+                                std::slice::from_ref(*f),
+                                &s.metadata,
+                            )
+                            .is_ok()
+                    })
+                    .map(|f| f.name.clone())
+                    .collect();
+                Some((slug, fields))
+            })
+            .collect(),
+    };
+    let verdict =
+        crate::protocol_conversion::convertibility_for_stored_packet(&from, &to, &at, &stored);
     let plan = crate::repin::plan_read(&from, &to, &existing, &rows);
+    // Only what the move itself writes: a value a step already holds is
+    // the merge door's and the completion's to refuse.
+    let refused_values = plan
+        .iter()
+        .flat_map(|plan| {
+            plan.reprojected
+                .iter()
+                .map(|moved| &moved.step)
+                .chain(&plan.inserted)
+        })
+        .flat_map(|next| {
+            let held = steps.iter().find(|row| row.id == next.id);
+            state
+                .step_registry
+                .refused_values(&next.kind, &next.metadata, |key| {
+                    held.and_then(|row| row.metadata.get(key)) != next.metadata.get(key)
+                })
+                .into_iter()
+                .map(|error| (next.spec_slug.clone(), error))
+        })
+        .collect();
     Ok(JudgedMove {
         existing,
         from: from.version,
@@ -4949,6 +5582,7 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
         to_unpublished: (!to.status.was_published()).then_some(to.status),
         verdict,
         plan,
+        refused_values,
     })
 }
 
@@ -4989,6 +5623,12 @@ fn move_obstacles(judged: &JudgedMove) -> Vec<serde_json::Value> {
                 .obstacles()
                 .iter()
                 .map(|o| serde_json::json!({ "step": o.step, "reason": o.reason })),
+        )
+        .chain(
+            judged
+                .refused_values
+                .iter()
+                .map(|(step, why)| serde_json::json!({ "step": step, "reason": why.to_string() })),
         )
         .collect();
     match &judged.plan {

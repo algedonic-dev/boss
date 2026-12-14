@@ -440,7 +440,7 @@ export type YardState = Readonly<{
   /** The raw packets the signals panel reads its stamps from — every
    *  train in the window (open and closed, as served: newest first)
    *  and the gate-runs. Held as fetched; nothing here is derived. */
-  packets: Readonly<{ trains: readonly JobLite[]; gateRuns: readonly JobLite[] }>;
+  packets: Readonly<{ trains: readonly JobLite[]; gateRuns: readonly JobLite[]; gateRunsUnavailable: boolean }>;
 }>;
 
 /** Where an inbound branch stands, ordered by distance from the dock.
@@ -1431,7 +1431,7 @@ export function assembleYard(
   // and inserting ahead of it would silently reinterpret a timestamp as
   // a report. Additive parameters go on the end.
   report: TerminalReport | null = null,
-  gateRuns: readonly JobLite[] = [],
+  gateRuns: readonly JobLite[] | null = [],
   publishRequests: readonly JobLite[] | null = null,
   // The day's closed trains as the record served them, with the list's
   // own `total` so a cut-off page is known to be one. Last, additive.
@@ -1478,7 +1478,7 @@ export function assembleYard(
     awaitingProof: awaitingProof(ships).map(carRow),
     day: dayPage === null ? null : dayOf(dayPage, shipById, medians, nowMs),
     publishing: publishRows(publishRequests),
-    packets: { trains, gateRuns },
+    packets: { trains, gateRuns: gateRuns ?? [], gateRunsUnavailable: gateRuns === null },
     cars: ships
       .filter(j => j.status === 'open')
       .map(carRow)
@@ -1561,13 +1561,12 @@ async function fetchYardOrThrow(): Promise<YardState> {
       .then((r) => (r.ok ? (r.json() as Promise<TerminalReport>) : null))
       .catch(() => null),
     // The gate-run window, additive the same way. The approach lane no
-    // longer reads it — that is `/api/yard/status`'s four lanes — so
-    // these packets are held for the SIGNALS panel's stamps alone; 60 is
-    // two days of heavy gating, which is the window a signal reads over.
+    // longer reads it — that is `/api/yard/status`'s four lanes. Signals
+    // must distinguish an unread window from a successful empty one.
     fetch(jobsWindowUrl('/api/jobs?kind=gate-run', 60, { full: true }))
       .then((r) => (r.ok ? (r.json() as Promise<{ data?: JobLite[] }>) : null))
-      .then((b) => b?.data ?? [])
-      .catch(() => [] as JobLite[]),
+      .then((b) => (b && Array.isArray(b.data) ? b.data : null))
+      .catch(() => null),
     // The publish requests, where they live: open publish-request
     // packets (a platform workflow, so every instance publishes the
     // kind). Additive the same way — a failed read draws no rows. It was

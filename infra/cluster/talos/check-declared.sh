@@ -84,7 +84,7 @@
 #         json.loads cannot decode, say): one `UNREADABLE` line, never a
 #         traceback, and never exit 1, which callers read as findings
 #         (review be5ba8f7, finding 2);
-#       3 (--only-read-classes only) the declaration names an entry in no
+#       3 (--only-read-classes or --install-model) the declaration names an entry in no
 #         class this check reads or outside EXTRA_CONFIG_KEYS or
 #         NODE_ANNOTATION_KEYS, each
 #         printed as UNREAD, or a user volume whose diskSelector is not in
@@ -128,6 +128,7 @@ set -u
 usage() {
     echo "usage: $0 <node> [live-machineconfig.yaml]   (stdin when no file)" >&2
     echo "       $0 --only-read-classes <node>          (the declaration alone; no live input)" >&2
+    echo "       $0 --install-model <node>              (same class checks; print only the model when present)" >&2
     echo "       $0 --absent <node> [live.yaml]         (print the declaration narrowed to its entries ABSENT live)" >&2
     echo "       $0 --narrowed <any of the above>       (the file is a narrowed patch: UserVolumeConfig documents may stand alone)" >&2
     echo "  declarations: \${BOSS_TALOS_PATCHES:-<beside this script>/patches}/<node>.yaml" >&2
@@ -167,9 +168,12 @@ fi
 # cannot read is an effect nobody could prove; the verb refuses it
 # before anything is applied. The classes are READ_CLASSES below, the
 # same six the comparison walks — one definition, not two lists.
+# --install-model runs the same checks and emits the exact model, or no
+# output when the checked patch has no install selector.
 mode=compare
-if [ "${1:-}" = "--only-read-classes" ]; then
+if [ "${1:-}" = "--only-read-classes" ] || [ "${1:-}" = "--install-model" ]; then
     mode=classes
+    [ "$1" = "--install-model" ] && mode=install-model
     shift
     [ $# -eq 1 ] || usage
 elif [ "${1:-}" = "--absent" ]; then
@@ -1068,7 +1072,7 @@ def unsafe_volumes(vols):
     return out
 
 
-if mode == "classes":
+if mode in ("classes", "install-model"):
     for p in unmanaged_extra_config(dec):
         print(f"UNREAD     {p}  declared, outside the kubelet keys a declaration may carry ({', '.join(EXTRA_CONFIG_KEYS)})")
     for p in unmanaged_node_annotations(dec):
@@ -1085,7 +1089,12 @@ if mode == "classes":
     if unread:
         print(f"check-declared: {node}: {len(unread)} declared entr{'y' if len(unread) == 1 else 'ies'} a converge may not apply")
         sys.exit(3)
-    print(f"check-declared: {node}: every declared entry is in a class this check reads")
+    if mode == "install-model":
+        model = get(dec, *INSTALL_SELECTOR.split("."), "model")
+        if model is not None:
+            print(model)
+    else:
+        print(f"check-declared: {node}: every declared entry is in a class this check reads")
     sys.exit(0)
 
 try:

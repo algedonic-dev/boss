@@ -296,7 +296,7 @@ async fn handle_event(
 
     let subject = format!(
         "[Escalation] {priority} ticket on {tier} account {name}",
-        priority = priority_label(job.priority),
+        priority = job.priority,
         tier = account.tier,
         name = account.name,
     );
@@ -304,7 +304,7 @@ async fn handle_event(
         "A {priority}-priority {kind} job landed on {name} ({tier} tier).\n\n\
         Job: {title}\nJob ID: {job_id}\n\n\
         Open the Job detail to review and assign follow-up.",
-        priority = priority_label(job.priority),
+        priority = job.priority,
         kind = job.kind,
         name = account.name,
         tier = account.tier,
@@ -333,15 +333,21 @@ async fn handle_event(
     info!(
         account = %account_id,
         tier = %account.tier,
-        priority = %priority_label(job.priority),
+        priority = %job.priority,
         job = %job.id,
         "escalation: signals sent"
     );
     Ok(())
 }
 
+/// Does a packet of this priority escalate? Its band's
+/// `triggers_escalation` flag, through the one reader (car 2b-1 of
+/// design 67f17da0) — Critical, which absorbs emergency and urgent, the
+/// two words this matched before. A registry that cannot name the band
+/// (a build defect `the_tree_registry_parses` refuses) sends nothing,
+/// rather than guess a flag.
 fn priority_triggers(p: Priority) -> bool {
-    matches!(p, Priority::Emergency | Priority::Urgent)
+    boss_core::priority::band_of(p).is_ok_and(|band| band.triggers_escalation)
 }
 
 fn tier_triggers(tier: &str) -> bool {
@@ -357,15 +363,6 @@ fn account_id_for_subject(subject: &Subject) -> Option<String> {
         Some(subject.id().to_string())
     } else {
         None
-    }
-}
-
-fn priority_label(p: Priority) -> &'static str {
-    match p {
-        Priority::Emergency => "emergency",
-        Priority::Urgent => "urgent",
-        Priority::Standard => "standard",
-        Priority::Scheduled => "scheduled",
     }
 }
 

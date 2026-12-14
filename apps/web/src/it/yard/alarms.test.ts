@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { REGION_NAMES, type Region, type Regions } from './regions';
+import { REGION_NAMES, regionHref, type Region, type Regions } from './regions';
 import { alarmsOf } from './alarms';
 
 // The alarms board's rule, moved out of transit.ts when the transit map
@@ -57,6 +57,15 @@ describe('the alarms board', () => {
     const alarms = alarmsOf(read(REGION_NAMES.filter((n) => n !== 'dock').map((n) => region(n))));
     expect(alarms.map((a) => [a.name, a.state])).toEqual([['dock', 'troubled']]);
     expect(alarms[0]!.why).toContain('no reading');
+  });
+
+  it('labels the yard aggregate as station waits and keeps its existing alarm link', () => {
+    const regions = REGION_NAMES.map((name) =>
+      name === 'marshalling' ? region(name, { state: 'attention' }) : region(name),
+    );
+    const [alarm] = alarmsOf(read(regions));
+    expect(alarm?.label).toBe('station waits');
+    expect(alarm && regionHref(alarm.name)).toBe('/alarms?at=marshalling');
   });
 
   it('a region the read carries beyond the declared ones still raises its alarm', () => {

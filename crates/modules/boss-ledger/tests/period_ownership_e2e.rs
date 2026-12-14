@@ -18,7 +18,6 @@
 //! paths consult. These tests pin that, and pin the SQL copy of it
 //! against the Rust one.
 
-use boss_ledger::periods::lock_period;
 use boss_ledger::postgres::{OPEN_PERIOD_FACTS_SQL, PERIOD_CLOSED_FACT, owning_period_kind};
 use boss_ledger::{FactRef, post_fact_in_tx};
 use boss_testing::TestDb;
@@ -26,6 +25,9 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
+
+#[path = "support/locked_year.rs"]
+mod locked_year;
 
 fn dec31(year: i32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, 12, 31).expect("Dec 31")
@@ -157,14 +159,7 @@ async fn a_locked_years_close_does_not_re_project() {
     .fetch_one(&db.pool)
     .await
     .expect("year period");
-    let stamp = boss_core::publisher::EventStamp::new(
-        "ledger",
-        boss_core::actor::ActorId::Automation("test".into()),
-    )
-    .with_timestamp(chrono::Utc::now());
-    lock_period(&db.pool, year_id, "test", &stamp, "test")
-        .await
-        .expect("lock the year");
+    locked_year::lock_as_closed(&db.pool, year_id).await;
 
     let replayed: Vec<Uuid> = sqlx::query(OPEN_PERIOD_FACTS_SQL)
         .bind(PERIOD_CLOSED_FACT)

@@ -1654,6 +1654,7 @@ mod tests {
             }],
             delay: None,
             version: 2,
+            station: None,
             why: None,
         }
     }
@@ -1684,6 +1685,7 @@ mod tests {
             }],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         }
     }
@@ -2112,7 +2114,8 @@ mod tests {
             "status": "open",
             "kind": "backlog-item",
             "metadata": raised["metadata"].clone(),
-            "steps": [{"id": "s-1", "spec_slug": "triage", "metadata": {"authority_role": "platform-admin"}}],
+            "steps": [{"id": "s-1", "spec_slug": "triage", "status": "ready",
+                "metadata": {"authority_role": "platform-admin"}}],
         });
         let index = open_alarms(&[open]);
         assert!(
@@ -2143,7 +2146,8 @@ mod tests {
             "status": "open",
             "steps": [
                 {"id": "s-0", "spec_slug": "filed", "metadata": {}},
-                {"id": "s-1", "spec_slug": "triage", "metadata": {"authority_role": "platform-admin"}}
+                {"id": "s-1", "spec_slug": "triage", "status": "ready",
+                    "metadata": {"authority_role": "platform-admin"}}
             ],
         });
         let Some(Retraction::Complete { step_id, .. }) = retraction(&open) else {

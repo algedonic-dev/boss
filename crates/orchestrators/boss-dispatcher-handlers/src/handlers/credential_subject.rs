@@ -167,6 +167,27 @@ pub(super) mod stub {
         }
     }
 
+    /// What a person might paste into the scope step's `old_token` in
+    /// place of a name: shaped like a token, and synthetic. No
+    /// four-character window of it is all hex, so none can be met by
+    /// chance in an id or a fingerprint.
+    pub const PASTED: &str = "Wq8ZtRk5NvXj2HsLy9MpGu4T";
+
+    /// Backlog f63545d4: no text a handler produced repeats what was
+    /// typed as `old_token`, whole or in any run of four characters.
+    pub fn assert_unechoed(typed: &str, text: &str) {
+        let planted = format!("{text} {}", &typed[..4]);
+        assert!(
+            !boss_testing::credential_runs(typed, &planted).is_empty(),
+            "the control finds a planted fragment"
+        );
+        let runs = boss_testing::credential_runs(typed, text);
+        assert!(
+            runs.is_empty(),
+            "the typed old_token is repeated ({runs:?}): {text}"
+        );
+    }
+
     /// A credential no rule declares, for a packet steered at or from one.
     pub const ELSEWHERE: &str = "synthetic-other-token";
 

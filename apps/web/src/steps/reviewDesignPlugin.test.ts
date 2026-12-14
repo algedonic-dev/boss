@@ -203,4 +203,36 @@ describe('the review-design bundle with nothing to review', () => {
     // A Text node's content, never parsed: the tag arrives as characters.
     expect(allText(container)).toContain('Which crate moves first, and <b>why</b>?');
   });
+
+  // 94df1e06: `boss design revise` marks the review `revised`, and a
+  // reviewer mid-review is told the text changed under them, and why.
+  test('a revised design says so above the doc, and an unrevised one does not', async () => {
+    const step = (revised?: unknown) => ({
+      id: 'step-1',
+      kind: 'review-design',
+      status: 'active',
+      metadata: {
+        resolutions: [],
+        markdown: '# v2',
+        questions: [{ anchor: 'Q1', title: 'First brick?' }],
+        ...(revised ? { revised } : {}),
+      },
+    });
+    const { mount } = loadBundle(() => Promise.reject(new Error('no fetch expected')));
+    const marked = new FakeNode();
+    mount(marked, {
+      step: step({ revision: 2, at: '2026-12-05T03:00:00Z', by: 'agent-claude', why: 'fold D9' }),
+      jobId: 'job-1',
+      onUpdate() {},
+    });
+    await settled();
+    const text = allText(marked);
+    expect(text).toContain('Revised after filing: revision 2, 2026-12-05T03:00:00Z');
+    expect(text).toContain('fold D9');
+
+    const plain = new FakeNode();
+    mount(plain, { step: step(), jobId: 'job-1', onUpdate() {} });
+    await settled();
+    expect(allText(plain)).not.toContain('Revised after filing');
+  });
 });

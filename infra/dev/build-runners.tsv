@@ -1,0 +1,39 @@
+# build-runners.tsv — the dev pod's pool runners (item 1f4cccc9, design
+# 59d3cd97 D1-D3 and Q2's stopgap; David chose option (b) on 2026-12-09
+# 16:46Z, decision_20261209T1646Z_david_runner_option_b). One runner per
+# account pool keeps up to the robots the build station reserves in it
+# running (see HOW MANY ROBOTS below); a robot pulls one
+# step at the build station as the pool's own account and runs ONE
+# non-interactive CLI turn in that account's own login home. The rules
+# are crates/core/boss-jobs/src/build_pool_runner.rs, which reads this
+# file's rows with parse_rows.
+#
+# THE SWITCH. `switch` is the only activation: a runner is made only by
+# Runner::from_checkout, which reads this file and refuses every row that
+# is not `on` (review 650f860c F2). Every row ships `off`, and nothing in the boot
+# wiring (dev-session.sh, boss-dev.yaml) names this file; the boss-testing
+# pin the_pool_runners_ship_switched_off holds both. Turning a pool on is
+# David's signed act (activation was not decided on 2026-12-09): a
+# reviewed car that sets that row's switch to `on` and changes the pin.
+#
+# HOW MANY ROBOTS is not in this file (item b261d5c1, 59d3cd97 Q1: "easy
+# to change"). A runner keeps as many robots as the build station's live
+# row reserves in its pool (GET /api/stations, build's `allocation`;
+# crates/core/boss-jobs/src/build_pool_reservation.rs), read each tick,
+# so changing the count is one station-row publish and no deploy. Until
+# this car the count was a `robots` column here; a row still carrying one
+# is refused. The pool's capacity, read from the record, still bounds it.
+# A row never shares a pool, account, agent or login home with another
+# row: a robot never runs on another's account.
+#
+# Columns, whitespace-separated ('#' starts a comment):
+#   pool     the resource pool its robots count against
+#   account  the account every robot signs as (BOSS_ACTOR)
+#   agent    the canonical agent the registry gives that pool
+#   cli      codex or claude: `codex exec` or `claude -p`
+#   home     the account's own login home (CODEX_HOME / CLAUDE_CONFIG_DIR)
+#   switch   off or on
+#
+# pool        account                 agent           cli     home                  switch
+robots:sol    codex@algedonic.dev     agent-codex     codex   /work/home/.codex     off
+robots:opus   claude-b@algedonic.dev  agent-claude-b  claude  /work/home/.claude-b  off

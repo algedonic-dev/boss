@@ -103,7 +103,6 @@ jq -s -e --arg job "$JOB" --arg uid "$SECRET_UID" --arg digest "$DIGEST" --argjs
 ' "$WORK/receipt" >/dev/null 2>&1 || refuse receipt-binding
 # Use the existing Forgejo rotation's shared record door and late Secret
 # re-read. Runner-generation acknowledgment is a different protocol.
-last8() { printf '%s' "${1: -8}"; }
 delivery_proof() { return 0; } # Exact pinned-host receipt checked above.
 rc=0
 DELIVERY_STATE="not recorded"

@@ -80,10 +80,10 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Failures, Hold, Retraction, api_client, complete_step, dispatcher_actor_header,
-    empty_roster_refusal, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
-    hold_window, jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse,
-    tell_owner, told_recovered, with_lane, with_note, withdrawal_fields, write_json,
+    Failures, Hold, api_client, complete_step, dispatcher_actor_header, empty_roster_refusal,
+    get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority, hold_window,
+    jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner,
+    told_recovered, with_lane, with_note, withdrawal_fields, write_json,
 };
 use super::jobs_age_out_step::last_moved;
 
@@ -293,8 +293,11 @@ pub struct Nomination {
 pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> {
     let mut out: Vec<Nomination> = rows
         .iter()
-        .filter(|r| b.priorities.contains(text(r, "priority")))
         .filter_map(|r| {
+            // The packet's priority as served, word or number, spelt as
+            // the rule declares it (design 67f17da0 D3).
+            let priority =
+                boss_core::priority::spelt(&r["priority"]).filter(|p| b.priorities.contains(p))?;
             let step = r.get("step")?;
             let assignee = text(step, "assignee_id");
             if text(step, "status") != "ready" || !actor.spellings.contains(assignee) {
@@ -306,7 +309,7 @@ pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> 
             Some(Nomination {
                 packet: text(r, "job_id").to_string(),
                 packet_title: text(r, "job_title").to_string(),
-                priority: text(r, "priority").to_string(),
+                priority,
                 step_id: text(step, "id").to_string(),
                 slug: text(step, "spec_slug").to_string(),
                 assignee: assignee.to_string(),
@@ -627,7 +630,7 @@ impl JobsIdleActorWatch {
         rule: &str,
     ) -> Result<(), HandlerError> {
         let id = text(alarm, "id");
-        let alarm = get_json(
+        let alarm = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{id}", self.base()),
             rule,
@@ -643,26 +646,6 @@ impl JobsIdleActorWatch {
         }
         let Some(retract) = retraction(&alarm) else {
             return Ok(());
-        };
-        // The shared helper still treats an active triage as withdrawable
-        // (broader policy follow-up 88f37c52). This new caller never takes
-        // a step from its executor: only an actually READY target may end.
-        let retract = match retract {
-            Retraction::Complete { slug, step_id }
-                if !alarm
-                    .get("steps")
-                    .and_then(Json::as_array)
-                    .is_some_and(|steps| {
-                        steps.iter().any(|step| {
-                            text(step, "id") == step_id && text(step, "status") == "ready"
-                        })
-                    }) =>
-            {
-                Retraction::Annotate {
-                    why_open: format!("the `{slug}` withdrawal target is not ready"),
-                }
-            }
-            other => other,
         };
         let (queue, complete) = if working {
             (Vec::new(), true)
@@ -1782,7 +1765,15 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|(p, b)| p == "PATCH /api/jobs/idle-alarm/metadata"
-                    && b["recovery"].as_str().unwrap().contains("not ready")),
+                    && b["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("`triage` is active")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .all(|(p, _)| p != "PUT /api/jobs/idle-alarm/steps/idle-triage"),
             "{sent:?}"
         );
     }
@@ -2174,9 +2165,11 @@ mod tests {
         let held = nominations(&rows, &actor_b(), &b());
         let order: Vec<&str> = held.iter().map(|n| &n.packet[..8]).collect();
         assert_eq!(order, ["3e2c8ddc", "870dbfe4", "bbc13a4e", "f17627b6"]);
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
         assert!(
             held.iter()
-                .all(|n| n.priority == "urgent" && n.slug == "build")
+                .all(|n| n.priority == urgent && n.slug == "build")
         );
         assert_eq!(held[0].nominated_at, Some(at("2026-10-18T03:28:00Z")));
         assert_eq!(
@@ -2188,6 +2181,29 @@ mod tests {
             .filter(|r| r["priority"] == "standard")
             .collect();
         assert!(nominations(&standard_only, &actor_b(), &b()).is_empty());
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the same queue
+    /// served with each priority as its NUMBER holds the same work,
+    /// spelt the same, so the alarm's body does not change when the
+    /// wire does. As a string read, the numbers matched no watched
+    /// priority and an idle actor's urgent work went unalarmed.
+    #[test]
+    fn a_served_priority_number_holds_the_same_work_spelt_the_same() {
+        let as_numbers: Vec<Json> = measured_queue()
+            .into_iter()
+            .map(|mut r| {
+                let p: boss_core::job::Priority =
+                    serde_json::from_value(r["priority"].clone()).expect("a stored word");
+                r["priority"] = json!(p.number());
+                r
+            })
+            .collect();
+        assert!(as_numbers.iter().all(|r| r["priority"].is_u64()));
+        assert_eq!(
+            nominations(&as_numbers, &actor_b(), &b()),
+            nominations(&measured_queue(), &actor_b(), &b())
+        );
     }
 
     // -- the measured shape, replayed --------------------------------------
@@ -2652,11 +2668,9 @@ mod tests {
         record.queue.retain(|r| r["priority"] == "standard");
         assert!(tick(&record, "2026-10-19T13:40:00Z").await.is_empty());
         let mut record = Record::measured();
-        for r in record
-            .queue
-            .iter_mut()
-            .filter(|r| r["priority"] == "urgent")
-        {
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
+        for r in record.queue.iter_mut().filter(|r| r["priority"] == urgent) {
             r["step"]["status"] = json!("active");
         }
         assert!(tick(&record, "2026-10-19T13:40:00Z").await.is_empty());

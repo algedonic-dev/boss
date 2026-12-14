@@ -701,6 +701,31 @@ spec:
             secretName: ops-runner-credential
             optional: true
             defaultMode: 0400
+        # THE LIFECYCLE OBSERVERS' CREDENTIAL SLOTS (design 38d4db5b Q1,
+        # answered as proposed by David 2026-12-08; backlog 7bfa8db1):
+        # Secret lifecycle-observer-credential, one key per adapter and
+        # slot (`factory-loop.current`, `.next`, `.previous`), which only
+        # the credential broker writes (`credential.rotate.lifecycle-
+        # observer`, name-scoped in boss-credential-broker.yaml). The jobs
+        # API's observer credential door (boss_jobs::observer_credential)
+        # reads this directory on every request that presents
+        # x-boss-observer-credential, and the broker's first mint verifies
+        # by effect through it (GET /api/jobs/observer-credential). Its
+        # OWN Secret and its own directory, never the runner slots above:
+        # both doors resolve slot files by one grammar, so a shared
+        # directory would let a runner's value read as an observer's.
+        # Whole, `optional` and 0400 for the runner mount's reasons: no
+        # Secret is an empty directory, every request passes with no
+        # observer, as before this mount; the converge creates it empty
+        # from the broker rule. Pinned by crates/orchestrators/boss-
+        # dispatcher-handlers/tests/a_lifecycle_observer_credential_is_
+        # declared_once.rs. Nothing presents a value until the observer
+        # pod, a later car of 7bfa8db1.
+        - name: observer-credential
+          secret:
+            secretName: lifecycle-observer-credential
+            optional: true
+            defaultMode: 0400
         # THE ESTATE MACHINE TOKEN (design 6805c764, car 4; backlog
         # 2710c8fc): Secret boss-machine-token, slots `current`, `next`
         # and `previous`, which only the credential broker writes
@@ -1159,6 +1184,11 @@ spec:
             # DEFAULT_DIR). Whole, read-only; pinned by
             # crates/core/boss-dispatcher/tests/ops_runner_credential_rules.rs.
             - {name: runner-credential, mountPath: /etc/boss/runner-credential, readOnly: true}
+            # The lifecycle observers' credential slots (the observer-
+            # credential volume above), at the directory the observer
+            # credential door reads by default (boss_jobs::
+            # observer_credential::DEFAULT_DIR). Whole, read-only.
+            - {name: observer-credential, mountPath: /etc/boss/observer-credential, readOnly: true}
             # The machine token and the gate's mode (the two volumes
             # above), at boss-core's defaults — machine_token::
             # DEFAULT_TOKEN_DIR and machine_gate::DEFAULT_MODE_FILE — so

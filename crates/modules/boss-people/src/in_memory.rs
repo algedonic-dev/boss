@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use crate::coverage_guard::Change;
 use crate::port::{
-    PeopleError, PeopleRepository, in_read_order, refuse_another_id, refuse_malformed,
+    PeopleError, PeopleRepository, in_read_order, keeping_seats, refuse_another_id,
+    refuse_malformed,
 };
 use crate::types::Employee;
 
@@ -217,7 +218,7 @@ impl PeopleRepository for InMemoryPeople {
             refuse_another_id(id, emp)?;
             refuse_unholdable(&employees, emp)?;
             self.judge(standing.as_ref(), &employees, id, Change::Update(emp))?;
-            employees[pos] = emp.clone();
+            employees[pos] = keeping_seats(emp, Some(&employees[pos]));
         }
         self.record(stamp.event(
             crate::events::EMPLOYEE_UPDATED,
@@ -281,6 +282,7 @@ mod tests {
             status: Some("active".to_string()),
             certifications: vec![],
             annual_salary_cents: None,
+            stations: None,
         }
     }
 
@@ -316,5 +318,49 @@ mod tests {
     async fn direct_reports_empty() {
         let repo = test_roster();
         assert!(repo.direct_reports("emp-003").await.unwrap().is_empty());
+    }
+
+    // Design 59728673 D4 (backlog 274148b2 car 2): a person's seats are a
+    // `stations` list on their row. Stating them seats; an update that
+    // does not state them keeps them; `Some([])` unseats; blank or twice
+    // is refused by name.
+    #[tokio::test]
+    async fn a_person_is_seated_by_their_row_and_an_update_that_omits_seats_keeps_them() {
+        let repo = test_roster();
+        let mut seated = test_employee("emp-002", Some("emp-001"));
+        seated.stations = Some(vec!["engineering".into(), "review".into()]);
+        repo.update_employee("emp-002", &seated).await.unwrap();
+        let read = repo.employee_by_id("emp-002").await.unwrap().unwrap();
+        assert_eq!(
+            read.stations.as_deref(),
+            Some(&["engineering".to_string(), "review".to_string()][..])
+        );
+
+        // A form that predates the key sends no `stations`: nobody is unseated.
+        let mut renamed = test_employee("emp-002", Some("emp-001"));
+        renamed.name = Some("Renamed".into());
+        repo.update_employee("emp-002", &renamed).await.unwrap();
+        let read = repo.employee_by_id("emp-002").await.unwrap().unwrap();
+        assert_eq!(read.name.as_deref(), Some("Renamed"));
+        assert_eq!(read.stations.as_ref().map(Vec::len), Some(2));
+
+        let mut unseated = test_employee("emp-002", Some("emp-001"));
+        unseated.stations = Some(vec![]);
+        repo.update_employee("emp-002", &unseated).await.unwrap();
+        let read = repo.employee_by_id("emp-002").await.unwrap().unwrap();
+        assert_eq!(read.stations, Some(vec![]));
+
+        for (bad, names) in [
+            (vec!["review".to_string(), "review".to_string()], "twice"),
+            (vec![" ".to_string()], "blank"),
+        ] {
+            let mut body = test_employee("emp-002", Some("emp-001"));
+            body.stations = Some(bad);
+            let err = repo.update_employee("emp-002", &body).await.unwrap_err();
+            assert!(
+                matches!(&err, PeopleError::Conflict(m) if m.contains(names)),
+                "{err:?}"
+            );
+        }
     }
 }

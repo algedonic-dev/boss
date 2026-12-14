@@ -232,6 +232,17 @@ seat_names() {
   while IFS= read -r row; do echo "${row%% *}"; done < <(seat_rows)
 }
 
+# Keep the other name visible to exclusion checks during the
+# claude@ seat rename (821193b9). Neither name can select a row for
+# the other, and the switch and its off files are the operator's.
+seat_rename_peer() {
+  case "$1:$2" in
+    conductor:claude@algedonic.dev) echo claude-factory ;;
+    claude-factory:claude@algedonic.dev) echo conductor ;;
+    *) return 1 ;;
+  esac
+}
+
 # The interactive session a seat stands for — its identity, config and
 # login home are that session's — or the name itself.
 twin_of() {
@@ -373,13 +384,14 @@ agent_identity() {
 # with the factory's canonical id or an interactive alias. This guards
 # creation; joining an existing session keeps its original identity.
 identity_available() {
-  local name=$1 row other candidate
+  local name=$1 row other peer candidate
   local -a fields
   while IFS= read -r row; do
     read -r -a fields <<<"$row"
     other=${fields[0]}
     [ "$(jq -r --arg a "${fields[2]:-}" 'any(.[]; . == $a)' <<<"$identity_names" 2>/dev/null)" = true ] || continue
-    for candidate in "$other" "${fields[5]:--}"; do
+    peer=$(seat_rename_peer "$other" "${fields[2]:-}") || peer=-
+    for candidate in "$other" "${fields[5]:--}" "$peer"; do
       [ "$candidate" = - ] || [ "$candidate" = "$name" ] || ! running "$candidate" || {
         echo "tmux \`$candidate\` is running and signs as the same agent - nothing started for \`$name\`."
         return 1
@@ -580,14 +592,19 @@ case $boot_identity_pause in '' | *[!0-9.]*) boot_identity_pause=15 ;; esac
 # registry could not be read and `$3` (the last pass) is empty. Said
 # once, on the first pass; a later pass speaks only when it decides.
 boot_seat() {
-  local seat=$1 pass=$2 last=$3 cli out rc
+  local seat=$1 pass=$2 last=$3 cli out rc peer off
   cli=$(cli_of "$seat")
-  if [ "$seat" = "$boot_except" ]; then
-    echo "seat $seat: not started - the boot left the drain in tmux dev (--except $seat), and two drains on one agent race for one queue"
+  peer=$(seat_rename_peer "$seat" "$(seat_field "$seat" 3)") || peer=''
+  if [ "$seat" = "$boot_except" ] || { [ -n "$peer" ] && [ "$peer" = "$boot_except" ]; }; then
+    echo "seat $seat: not started - the boot left the drain in tmux dev (--except $boot_except), and two drains on one agent race for one queue"
     return 0
   fi
-  if [ -e "$seat_off/$seat" ]; then
-    echo "seat $seat: off - $seat_off/$seat exists; remove it and the next boot starts this seat"
+  off="$seat_off/$seat"
+  if [ ! -e "$off" ] && [ -n "$peer" ]; then
+    off="$seat_off/$peer"
+  fi
+  if [ -e "$off" ]; then
+    echo "seat $seat: off - $off exists; remove it and the next boot starts this seat"
     return 0
   fi
   if running "$seat"; then

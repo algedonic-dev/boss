@@ -142,10 +142,15 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
             vec!["jobs.step.updated", "step.ready.*"],
         ),
         // One fact per lapsed lease, written by the sweep door in the
-        // adapter's transaction (backlog 3aeaf08c); no rule reacts to it.
+        // adapter's transaction (backlog 3aeaf08c), or one renewal per
+        // agent-run lease its run's progress renews (design 4b7a304d D1);
+        // no rule reacts to either.
         (
             "jobs.sweep-resource-leases",
-            vec!["jobs.step.resource_lease_expired"],
+            vec![
+                "jobs.step.resource_lease_expired",
+                "jobs.step.resource_lease_renewed",
+            ],
         ),
         // A changed roster count is the pool's next version, published by
         // the people door through the pool owner (backlog a6cb448a); no
@@ -176,6 +181,19 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // backlog-item close, so it cannot re-enter its own rules.
         (
             "jobs.end_unlaunched_car",
+            vec![
+                "jobs.step.updated",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
+        // Retires a car folded into a carrier whose train arrived
+        // (2f75d67d D2): the outcome's evidence, the unfold and the hold
+        // lift are step updates, the `landed_twin` marker a job update,
+        // and the terminal's completion closes the car. None is a
+        // pr-train close, so it cannot re-enter its own rule.
+        (
+            "jobs.retire_folded_cars",
             vec![
                 "jobs.step.updated",
                 "jobs.job.updated",
@@ -448,6 +466,22 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // rule; the step is then taken by a claim, an actor's act, so the
         // loop ends at the board.
         ("jobs.reoffer_waiting", vec!["jobs.step.updated"]),
+        (
+            "jobs.dispatch_refusal_rate",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
+        (
+            "jobs.station_queue_growth",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
         // An alarm's item nominated to the seat at its owning station
         // (backlog 3eb9526b): the `nomination_requested` record merged
         // onto the step, then an assignee-only PUT — both step updates —
@@ -459,6 +493,23 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         (
             "jobs.nominate_station_seat",
             vec!["jobs.step.updated", "step.assigned.*"],
+        ),
+        // A ready at-station step handed to its station (074cb7c8 car
+        // 2): the admit door records the frame push
+        // (`jobs.job.station_frame_pushed`), one `jobs.step.created` per
+        // step of the station's admitted protocol, and the at-station
+        // step going active (`jobs.step.updated`); a refusal is only the
+        // `admission_refused` note on the step, a `jobs.step.updated`.
+        // The step leaves `ready` on admission and a refused step is
+        // answered once, so the firing does not re-enter
+        // `step.ready.at-station` for the same step.
+        (
+            "jobs.hand_off_to_station",
+            vec![
+                "jobs.job.station_frame_pushed",
+                "jobs.step.created",
+                "jobs.step.updated",
+            ],
         ),
         // A held or landed car's reviewer nominated by rule (95f660c1):
         // the same conditional nomination write (`jobs.step.updated`,
@@ -555,19 +606,26 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // an event.
         ("jobs.release_on_review", vec!["jobs.step.updated"]),
         // The same verdict's CHANGES half (c2b21676): the item's build
-        // released to its station and its `returned_for_changes` note,
-        // both `jobs.step.updated` on a backlog-item's open `build`.
-        // The rules on that topic read a `review` step's hold, a `run`
-        // step, or a step ending, so none wakes; nothing re-enters this
-        // handler, whose trigger is a reviewer run's own write.
-        ("jobs.changes_return_the_build", vec!["jobs.step.updated"]),
-        // Its hourly twin (205ce78a): the same release and note on the
-        // item's build, plus one alarm per unrepaired car
+        // released and its `returned_for_changes` note, both
+        // `jobs.step.updated` on a backlog-item's open `build`, and since
+        // be65f8ef its nomination to the car's builder seat through the
+        // conditional door, whose assignee change is the
+        // `step.assigned.<kind>` marker. The rules on `jobs.step.updated`
+        // read a `review` step's hold, a `run` step, or a step ending, and
+        // those on the marker notify the seat (a sink) or judge a review
+        // step, so none wakes on a build; nothing re-enters this handler,
+        // whose trigger is a reviewer run's own write.
+        (
+            "jobs.changes_return_the_build",
+            vec!["jobs.step.updated", "step.assigned.*"],
+        ),
+        // Its hourly twin (205ce78a): the same release, nomination and
+        // note on the item's build, plus one alarm per unrepaired car
         // (`jobs.job.created`) and the owner's direct message, a sink.
         // A clock rule, so nothing it writes re-enters it.
         (
             "jobs.changes_repair_watch",
-            vec!["jobs.step.updated", "jobs.job.created"],
+            vec!["jobs.step.updated", "step.assigned.*", "jobs.job.created"],
         ),
         // The dock-red half (8f3d731a): the same release and note on the
         // item's build. Its trigger is a CAR's own write — the conductor's
@@ -637,6 +695,18 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
+        (
+            "jobs.station_dead_end_alarm",
+            vec![
+                "jobs.job.created",
+                "jobs.job.updated",
+                "jobs.step.completed",
+            ],
+        ),
+        (
+            "jobs.station_feed_alarm",
+            vec!["jobs.job.created", "jobs.job.updated"],
+        ),
         // The credential broker (7ee101aa): fires on a rotation
         // packet's scope step, speaks to the forge admin API + the
         // k8s Secret store, and records issue/install/verify/revoke
@@ -702,6 +772,16 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         // a credential-rotation step; its clock firing (`phase =
         // "advance"`) advances the same packets and files nothing.
         ("credential.rotate.self-issued", vec!["jobs.step.completed"]),
+        // Sixth, a lifecycle observer's first credential (backlog
+        // 7bfa8db1, design 38d4db5b Q1): on the scope firing it completes
+        // the packet's `task` steps (issue, install, verify, revoke with
+        // nothing to revoke), never a credential-rotation step, so it
+        // cannot re-enter its trigger; a rotation it refuses completes
+        // nothing.
+        (
+            "credential.rotate.lifecycle-observer",
+            vec!["jobs.step.completed"],
+        ),
         // The zone observer (5e58922c): fires on a dns-zone-observation
         // packet's `observe` step, reads the zone with the broker's
         // Cloudflare root token, runs the tree's comparator, and
@@ -737,6 +817,12 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
+        // The packet-size sensor (design 6ab85352, car 77abd055): it
+        // reads up to two bounded pages per status of one Job kind
+        // through GET /api/jobs and logs the counts, and writes nothing,
+        // so it is a read-only sink. Missing until backlog 2ac54c04,
+        // which `boss tenant check` read as an unknown handler.
+        ("sensor.packet_budget.poll", vec![]),
         // The ops-runner queue watch (a45b38c1): a five-minute clock rule
         // that reads the open ops-request queue and, per host whose
         // oldest waiting request is past the bound, files
@@ -755,16 +841,19 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         ),
         // The build node's capacity alarm (2b7c78f8): a closed
         // check-pod-scheduling request files (`jobs.job.created`) or
-        // appends to (`jobs.job.updated`) its `capacity:` / `unknown:`
-        // alarm, withdraws one at its waiting step (`jobs.step.completed`,
-        // which may close the backlog-item), and notes the request
-        // (`jobs.job.updated`). A closed backlog-item is not an
-        // ops-request of its verb, so the close it causes judges nothing.
+        // appends to (`jobs.job.updated`) its `capacity:`, `placement:`
+        // or `unknown:` alarm, writes its generation on the step a clear
+        // would complete (`jobs.step.updated`, a8151276), withdraws one at
+        // its waiting step (`jobs.step.completed`, which may close the
+        // backlog-item), and notes the request (`jobs.job.updated`). A
+        // closed backlog-item is not an ops-request of its verb, so the
+        // close it causes judges nothing.
         (
             "ops.scheduling.alarm",
             vec![
                 "jobs.job.created",
                 "jobs.job.updated",
+                "jobs.step.updated",
                 "jobs.step.completed",
             ],
         ),
@@ -1176,6 +1265,166 @@ mod tests {
             "restock loop edge must be present"
         );
         assert!(emits["messages.notify"].is_empty(), "notifier is a sink");
+    }
+
+    /// The handler names the binary registers, read from its source: each
+    /// `handlers.register(<Type>::<ctor>(…))` call in
+    /// `src/bin/boss_dispatcher.rs`, resolved to the `fn name` of that
+    /// type's `impl Handler` — a literal, a const in the same file, or,
+    /// for a type that takes its name as an argument (`BillPaymentBatch`),
+    /// the literal the call passes. A call or a body this cannot read
+    /// panics naming it, so the pin goes red rather than quietly
+    /// shrinking the roster it compares.
+    fn registered_handler_names() -> BTreeSet<String> {
+        fn sources(dir: &Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            let entries =
+                std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+            for entry in entries {
+                let path = entry.expect("a dir entry").path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                    out.push((path, src));
+                }
+            }
+        }
+        let root = boss_testing::repo_root();
+        let crate_dir = root.join("crates/orchestrators/boss-dispatcher-handlers");
+        let bin_path = crate_dir.join("src/bin/boss_dispatcher.rs");
+        let bin = std::fs::read_to_string(&bin_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", bin_path.display()));
+        // Handlers live in this crate, and `jobs.spawn` in core's rules.
+        let mut files = Vec::new();
+        sources(&crate_dir.join("src/handlers"), &mut files);
+        sources(
+            &root.join("crates/core/boss-dispatcher/src/rules"),
+            &mut files,
+        );
+
+        let call = regex::Regex::new(
+            r"handlers\.register\(\s*(?:[a-z_]+::)*([A-Z][A-Za-z0-9]*)::[a-z_]+\(",
+        )
+        .expect("regex");
+        let calls: Vec<_> = call.captures_iter(&bin).collect();
+        assert_eq!(
+            calls.len(),
+            bin.matches("handlers.register(").count(),
+            "a handlers.register call in {} is not `<Type>::<ctor>(…)`, \
+             so this pin cannot name the handler it registers",
+            bin_path.display()
+        );
+        let literal = regex::Regex::new(r#"^"([^"]+)"$"#).expect("regex");
+        let dotted = regex::Regex::new(r#""([a-z_-]+(?:\.[a-z_-]+)+)""#).expect("regex");
+        calls
+            .iter()
+            .flat_map(|c| {
+                let ty = &c[1];
+                let impl_re = regex::Regex::new(&format!(
+                    r"impl (?:boss_dispatcher::rules::handler::)?Handler for {ty} \{{[\s\S]*?fn name\(&self\) -> &'static str \{{\s*([^}}]*?)\s*\}}"
+                ))
+                .expect("regex");
+                let found: Vec<_> = files
+                    .iter()
+                    .filter_map(|(path, src)| {
+                        impl_re
+                            .captures(src)
+                            .map(|m| (path, src, m[1].to_string()))
+                    })
+                    .collect();
+                let [(path, src, body)] = found.as_slice() else {
+                    panic!("expected one `impl Handler for {ty}`, found {}", found.len())
+                };
+                if let Some(m) = literal.captures(body) {
+                    return vec![m[1].to_string()];
+                }
+                let konst = regex::Regex::new(&format!(
+                    r#"const {}: &(?:'static )?str = "([^"]+)";"#,
+                    regex::escape(body)
+                ))
+                .expect("regex");
+                if let Some(m) = konst.captures(src) {
+                    return vec![m[1].to_string()];
+                }
+                // The name is an argument: read it off this call, up to the
+                // `)` that closes `handlers.register(`.
+                let start = c.get(0).expect("whole match").start();
+                let mut depth = 0usize;
+                let end = bin[start..]
+                    .char_indices()
+                    .find_map(|(i, ch)| {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' if depth == 1 => return Some(start + i),
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| panic!("unclosed handlers.register({ty}…"));
+                let passed: Vec<String> = dotted
+                    .captures_iter(&bin[start..end])
+                    .map(|m| m[1].to_string())
+                    .collect();
+                if !passed.is_empty() {
+                    return passed;
+                }
+                // The name is a variant's (`self.proof.handler_name()`,
+                // CredentialRotateForgejo): every name that method can
+                // return, in the same file. Each of the type's calls gets
+                // them all, and the set the caller builds is their union.
+                let method = regex::Regex::new(r"(\w+)\(\)$")
+                    .expect("regex")
+                    .captures(body)
+                    .map(|m| m[1].to_string());
+                let returned: Vec<String> = method
+                    .and_then(|m| {
+                        regex::Regex::new(&format!(
+                            r"fn {m}\(&?self\) -> &'static str \{{([\s\S]*?)\n    \}}"
+                        ))
+                        .expect("regex")
+                        .captures(src)
+                        .map(|f| {
+                            dotted
+                                .captures_iter(&f[1])
+                                .map(|n| n[1].to_string())
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    !returned.is_empty(),
+                    "cannot read the name {ty} registers under: its `fn name` in {} \
+                     returns `{body}`, the register call passes no name, and no \
+                     method of that name returns one",
+                    path.display()
+                );
+                returned
+            })
+            .collect()
+    }
+
+    /// Backlog 2ac54c04: car 77abd055 registered
+    /// `sensor.packet_budget.poll` and left it out of `handler_emits`,
+    /// so `boss tenant check` called a rule naming it INVALID while the
+    /// live publish door — which reads the registry itself — accepted
+    /// it. The roster the binary registers and the keys of this map are
+    /// one fact written twice (CLAUDE.md §9a), held equal here in both
+    /// directions. `cascade_handlers_match_rules` checks only the
+    /// handlers a rule already names, so it could not see a new handler
+    /// before its first rule.
+    #[test]
+    fn handler_emits_lists_exactly_the_handlers_the_binary_registers() {
+        let registered = registered_handler_names();
+        let keyed: BTreeSet<String> = handler_emits().into_keys().map(str::to_string).collect();
+        let unkeyed: Vec<_> = registered.difference(&keyed).collect();
+        let unregistered: Vec<_> = keyed.difference(&registered).collect();
+        assert!(
+            unkeyed.is_empty() && unregistered.is_empty(),
+            "registered by boss-dispatcher but missing from handler_emits(): {unkeyed:?}; \
+             in handler_emits() but registered by nothing: {unregistered:?}"
+        );
     }
 
     /// Drift guard: every handler the shipped registry references must

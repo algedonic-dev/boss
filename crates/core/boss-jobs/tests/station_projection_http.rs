@@ -23,9 +23,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
+use boss_jobs::agent_spec::{AgentSpec, Effort};
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::registry::{StepSpec, WorkflowSpec};
-use boss_jobs::station_queue::StationPredicate;
+use boss_jobs::station_queue::{StationPredicate, StepMatch};
 use boss_jobs::{
     InMemoryJobs, InMemoryStations, InMemoryWorkflows, StationKind, StationRegistry, StationSpec,
     WorkflowRegistry,
@@ -73,6 +74,13 @@ fn bill_kind() -> WorkflowSpec {
                 kind: "task".into(),
                 ready_when: "true".into(),
                 title_template: "File the bill".into(),
+                agent: Some(AgentSpec {
+                    profile: "analyst".into(),
+                    model: "opus-5-5".into(),
+                    budget_usd: 2.0,
+                    effort: Effort::Medium,
+                    executor_provenance: Default::default(),
+                }),
                 ..Default::default()
             },
             StepSpec {
@@ -151,6 +159,10 @@ async fn get_json(app: &axum::Router, path: &str) -> (StatusCode, serde_json::Va
 }
 
 async fn post_bill(app: &axum::Router, id: &str) {
+    post_bill_with_metadata(app, id, serde_json::json!({})).await;
+}
+
+async fn post_bill_with_metadata(app: &axum::Router, id: &str, metadata: serde_json::Value) {
     let body = serde_json::json!({
         "kind": "vendor-bill",
         "subject": { "subject_kind": "custom", "id": id },
@@ -159,7 +171,7 @@ async fn post_bill(app: &axum::Router, id: &str) {
         "status": "open",
         "priority": "standard",
         "opened_on": "2026-08-16",
-        "metadata": {},
+        "metadata": metadata,
         "tags": [],
     });
     let resp = app
@@ -338,4 +350,49 @@ async fn an_idle_station_is_reported_with_no_age() {
     assert_eq!(row["depth"], 0);
     assert!(row["oldest_age_days"].is_null());
     assert!(row.get("over_limit").is_none());
+}
+
+#[tokio::test]
+async fn station_watch_counts_ready_agent_work_and_excludes_human_and_blocked_work() {
+    use boss_core::job::StepStatus;
+    let mut drafting = StationSpec::draft(
+        "drafting",
+        "Drafting",
+        StationKind::Group,
+        StationPredicate {
+            kind: Some("vendor-bill".into()),
+            step: Some(StepMatch {
+                slug: Some("file".into()),
+                status_in: vec![StepStatus::Ready, StepStatus::Active],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
+    );
+    drafting.status = boss_jobs::registry::WorkflowStatus::Active;
+    let app = app(Some(drafting));
+    post_bill(&app, "available").await;
+    post_bill_with_metadata(
+        &app,
+        "blocked",
+        serde_json::json!({"waiting_on": "98feb0b5-9b8f-4180-8050-f1bcf8821c23"}),
+    )
+    .await;
+
+    let (status, load) = get_json(&app, "/api/stations/load").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = load["data"].as_array().unwrap();
+    let draft = rows.iter().find(|r| r["station"] == "drafting").unwrap();
+    let approve = rows.iter().find(|r| r["station"] == DERIVED).unwrap();
+    assert_eq!(draft["ready_steps"], 2);
+    assert_eq!(draft["work_watch"]["eligible_ready"], 1);
+    assert_eq!(draft["work_watch"]["active"], 0);
+    let since = draft["work_watch"]["oldest_eligible_since"]
+        .as_str()
+        .unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(since).is_ok());
+    assert_eq!(approve["ready_steps"], 2);
+    assert_eq!(approve["work_watch"]["eligible_ready"], 0);
+    assert!(approve["work_watch"]["oldest_eligible_since"].is_null());
 }

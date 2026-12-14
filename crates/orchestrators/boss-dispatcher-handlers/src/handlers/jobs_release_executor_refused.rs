@@ -139,7 +139,7 @@ use std::sync::Arc;
 pub const HANDLER: &str = "jobs.release_executor_refused";
 
 /// Where the release's evidence lands on the freed step.
-pub const NOTE_KEY: &str = "executor_refused";
+pub const NOTE_KEY: &str = boss_jobs::step_release::EXECUTOR_REFUSED;
 
 /// The intent `boss step nominate` records beside the assignee it PUTs
 /// (`crates/orchestrators/boss-cli/src/steps.rs`, `nominate_step`).

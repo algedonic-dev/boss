@@ -19,6 +19,21 @@ from contextlib import contextmanager
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024
+# dev-build retires a builder it could not admit after 300 s, so a
+# builder's wait is judged by this bound, never the caller's minutes when
+# those are longer (43b9e416: at ten minutes no builder was ever a
+# finding). A test holds it below dev-build's own deadline. 120 s is past
+# an ordinary placement and leaves three minutes of the wait to be read.
+WORKER_BOUND_SECONDS = 120
+# Until the scheduler answers for a pod it has no PodScheduled condition,
+# and a builder's is absent while its volume is cut: 3 s on both builders
+# read on 2026-12-13, at most 1 s on 108 gates. A pod this young cannot
+# have waited past any bound (a test holds it below the builder's and
+# below the caller's smallest, one minute), so it is listed as too new to
+# judge and the observation stands (1be120bf: four of the first five
+# unknown alarms named a pod with no condition, and the one whose
+# creation was read was seconds old). An older one is still unknown.
+NEWBORN_BOUND_SECONDS = 30
 READ_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
 
 
@@ -155,7 +170,7 @@ def observe(data, node, minutes, sampled_at, completed_at):
         with unknown_at("inventory", key):
             lists[key] = inventory(data.get(key), kind)
     pods, jobs, pvcs, pvs = (lists[key] for key in ("pods", "jobs", "pvcs", "pvs"))
-    findings, placed, waiting, retained = [], [], [], []
+    findings, placed, waiting, retained, too_new = [], [], [], [], []
     for pod in pods:
         m = pod["metadata"]
         pod_evidence = {"pod_uid": bounded_identity(m["uid"])}
@@ -218,19 +233,26 @@ def observe(data, node, minutes, sampled_at, completed_at):
         with unknown_at("node" if intent == node else "producer", "scheduling",
                         node_intent=bounded_identity(intent), **producer):
             conditions = [c for c in status.get("conditions", []) if c.get("type") == "PodScheduled"]
-            need(len(conditions) == 1, "PodScheduled condition is absent or duplicated")
-            condition = conditions[0]
             assigned = pod.get("spec", {}).get("nodeName")
-            scheduled = condition.get("status")
-            need(scheduled in ("True", "False"), "PodScheduled state is unknown")
-            need(bool(assigned) == (scheduled == "True"), "nodeName and PodScheduled contradict")
-            need(not assigned or assigned == intent, "assignment and required node disagree")
             created = instant(m.get("creationTimestamp"))
-            transitioned = instant(condition.get("lastTransitionTime"))
-            need(created <= transitioned <= start, "Pod timestamps are future or contradictory")
+            # The Pod read follows the sample's start, so a pod can be
+            # created between them; one created after the reads ended is
+            # a clock this sample cannot trust.
+            newborn = (not conditions and not assigned and phase == "Pending" and created <= end
+                       and (start - created).total_seconds() <= NEWBORN_BOUND_SECONDS)
+            need(newborn or len(conditions) == 1, "PodScheduled condition is absent or duplicated")
+            scheduled = None
+            if not newborn:
+                condition = conditions[0]
+                scheduled = condition.get("status")
+                need(scheduled in ("True", "False"), "PodScheduled state is unknown")
+                need(bool(assigned) == (scheduled == "True"), "nodeName and PodScheduled contradict")
+                need(not assigned or assigned == intent, "assignment and required node disagree")
+                transitioned = instant(condition.get("lastTransitionTime"))
+                need(created <= transitioned <= start, "Pod timestamps are future or contradictory")
             if job["metadata"].get("creationTimestamp") is not None:
                 need(instant(job["metadata"]["creationTimestamp"]) <= created, "Job and Pod creation timestamps contradict")
-            if not assigned:
+            if not assigned and not newborn:
                 need(phase == "Pending", "unscheduled Pod is not Pending")
                 message = text(condition.get("message"), "scheduler message")
                 reason = text(condition.get("reason"), "scheduler reason")
@@ -248,23 +270,30 @@ def observe(data, node, minutes, sampled_at, completed_at):
                              "job_deletion_timestamp": job["metadata"].get("deletionTimestamp"),
                              "pod_deletion_timestamp": m.get("deletionTimestamp")})
             continue
+        if newborn:
+            too_new.append({**identity, "created_at": m["creationTimestamp"],
+                            "age_seconds": max(0, int((start - created).total_seconds())),
+                            "bound_seconds": NEWBORN_BOUND_SECONDS})
+            continue
         if assigned:
             placed.append(identity)
             continue
         age = int((start - transitioned).total_seconds())
+        bound = min(minutes * 60, WORKER_BOUND_SECONDS) if category == "worker" else minutes * 60
         capacity = reason == "Unschedulable" and bool(re.search(r"\bInsufficient (cpu|memory)\b", message))
         wait = {**identity, "unscheduled_since": condition["lastTransitionTime"],
-                "unscheduled_seconds": age, "reason": reason, "message": message,
+                "unscheduled_seconds": age, "bound_seconds": bound, "reason": reason, "message": message,
                 "capacity_cause": capacity,
                 "message_scope": "scheduler aggregate refusal; not a per-node resource diagnosis"}
         waiting.append(wait)
-        if capacity and age > minutes * 60:
+        if capacity and age > bound:
             findings.append(wait)
     result = {"schema": 1, "status": "observed", "node": node, "node_uid": node_uid, "threshold_minutes": minutes,
               "sampled_at": sampled_at, "completed_at": completed_at, "clock_source": "forge-host-wall-clock",
               "snapshot": "sequential Kubernetes GET read window; not atomic",
               "resource_versions": {k: data[k]["metadata"]["resourceVersion"] for k in ("pods", "jobs", "pvcs", "pvs")},
-              "placed": placed, "waiting": waiting, "retained": retained, "findings": findings,
+              "placed": placed, "waiting": waiting, "retained": retained, "too_new": too_new,
+              "findings": findings,
               "qualification": "read-only source observation; no alarm or authoritative freshness judgement"}
     encoded = json.dumps(result, sort_keys=True)
     with unknown_at("sample", "output"):

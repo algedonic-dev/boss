@@ -33,10 +33,179 @@ mod legacy_pool_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod account_claim_tests {
+    use super::{Effect, ReplayEvent, Step, StepStatus, flow, reconstruct};
+    use boss_core::job::JobId;
+    use serde_json::{Value, json};
+
+    fn slot_ledger(mut token: Value, pool: &str, pool_shape: &str) -> Vec<ReplayEvent> {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let publication = json!({
+            "name": pool, "version": 1, "status": "active", "unit": "slot",
+            "kind": "flow", "shape": pool_shape,
+            "capacity": {"state": "configured", "amount": "4"}
+        });
+        let observed = [flow::Demand::flow(
+            pool,
+            1,
+            flow::Amount::parse("1").unwrap(),
+            flow::Capacity::Known(flow::Amount::parse("4").unwrap()),
+            flow::Amount::zero(),
+        )];
+        let mut step = Step::new(JobId::new(), "task", "Building", 0).with_assignee("agent-test");
+        step.status = StepStatus::Active;
+        let facts = json!({
+            "id": uuid::Uuid::new_v4(), "step_id": step.id, "job_id": step.job_id,
+            "generation": 1, "holder": "agent-test",
+            "workflow_kind": "agent-run", "workflow_version": 1,
+            "allocations": flow::plan(&observed).unwrap(), "observed": observed,
+            "claimed_at": at, "resolved_duration_ms": 1_000,
+            "lease_until": at + chrono::Duration::milliseconds(2_000)
+        });
+        token
+            .as_object_mut()
+            .unwrap()
+            .extend(facts.as_object().unwrap().clone());
+        step.metadata[flow::TOKEN_KEY] = token.clone();
+        let active = json!(step);
+        step.status = StepStatus::Ready;
+        step.assignee_id = None;
+        let ready = json!(step);
+        let event = |kind: &str, payload: Value, audit_id| ReplayEvent {
+            raw_payload: None,
+            audit_id,
+            event_id: uuid::Uuid::new_v4(),
+            kind: kind.into(),
+            ts: at,
+            payload,
+        };
+        let reserve = event(
+            flow::RESERVED,
+            json!({
+                "_actor": "agent-test", "job_id": step.job_id, "step_id": step.id,
+                "step": active, "claim": token
+            }),
+            3,
+        );
+        let mut cause = ready.clone();
+        cause["_actor"] = "agent-test".into();
+        let exit = event(crate::events::STEP_UPDATED, cause, 4);
+        let release = event(
+            flow::RELEASED,
+            json!({
+                "_actor": "agent-test", "job_id": step.job_id, "step_id": step.id,
+                "step": ready, "claim": token, "cause_event_id": exit.event_id, "reason": "released"
+            }),
+            5,
+        );
+        vec![
+            event(crate::pools::PUBLISHED, publication, 1),
+            event(crate::events::STEP_UPDATED, active, 2),
+            reserve,
+            exit,
+            release,
+        ]
+    }
+
+    #[test]
+    fn an_account_token_replays_its_exact_slot_then_releases_it() {
+        let events = slot_ledger(
+            json!({"version": 4, "account_pool": "account:test:one", "bill": {}}),
+            "account:test:one",
+            "capacity",
+        );
+        let rebuilt = reconstruct(&events).unwrap();
+        for (event, active) in [(&events[2], true), (&events[4], false)] {
+            let Effect::Claim(entry) = &rebuilt[&event.event_id] else {
+                panic!("expected an acquisition effect");
+            };
+            assert_eq!(entry.active, active);
+            assert_eq!(json!(entry.claim), event.payload["claim"]);
+            assert_eq!(entry.claim.allocations[0].pool, "account:test:one");
+            assert!(entry.obligations.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_legacy_token_replays_with_the_same_canonical_bytes() {
+        let events = slot_ledger(
+            json!({"version": 3, "bill": {"model": "sol"}}),
+            "robots:sol",
+            "capacity",
+        );
+        let rebuilt = reconstruct(&events).unwrap();
+        for event in [&events[2], &events[4]] {
+            let Effect::Claim(entry) = &rebuilt[&event.event_id] else {
+                panic!("expected a legacy acquisition effect");
+            };
+            let read = serde_json::to_value(&entry.claim).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&read).unwrap(),
+                serde_json::to_vec(&event.payload["claim"]).unwrap()
+            );
+            assert!(read.get("account_pool").is_none());
+        }
+    }
+
+    #[test]
+    fn account_token_refuses_missing_wrong_dual_legacy_and_non_capacity_edges() {
+        for (token, pool, shape) in [
+            (
+                json!({"version": 4, "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:two", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:one", "bill": {"model": "sol"}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 3, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+            (
+                json!({"version": 3, "account_pool": null, "bill": {"model": "sol"}}),
+                "robots:sol",
+                "capacity",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "rate",
+            ),
+            (
+                json!({"version": 4, "account_pool": "account::one", "bill": {}}),
+                "account::one",
+                "capacity",
+            ),
+            (
+                json!({"version": 5, "account_pool": "account:test:one", "bill": {}}),
+                "account:test:one",
+                "capacity",
+            ),
+        ] {
+            assert!(
+                reconstruct(&slot_ledger(token.clone(), pool, shape)).is_err(),
+                "{token} {shape}"
+            );
+        }
+    }
+}
 use serde_json::Value;
 
 use crate::flow_resources::{self as flow, Amount, Capacity, Claim};
-use crate::pools::{PoolCapacity, PoolKind, PoolSpec};
+use crate::pools::{PoolCapacity, PoolKind, PoolShape, PoolSpec};
 use crate::resource_leases::{self as leases, IdentityBinding, StockObligation};
 
 #[derive(Clone)]
@@ -44,6 +213,11 @@ pub(crate) struct Entry {
     pub claim: Claim,
     pub active: bool,
     pub obligations: Vec<StockObligation>,
+    /// The row's `lease_until` as live leaves it: a reservation's frozen
+    /// deadline, and on a release or expiry the LIVE one, because the live
+    /// exit and expiry set only `active=false` and keep a renewed deadline
+    /// (review 7d105f3f F2).
+    pub lease_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone)]
@@ -51,6 +225,8 @@ pub(crate) enum Effect {
     Claim(Entry),
     Binding(IdentityBinding, uuid::Uuid),
     Returned(StockObligation),
+    /// A live lease's deadline moved by its run's progress (4b7a304d D1).
+    Renewed(uuid::Uuid, chrono::DateTime<chrono::Utc>),
 }
 
 fn held(
@@ -82,6 +258,9 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
     let mut identities: BTreeMap<uuid::Uuid, IdentityBinding> = BTreeMap::new();
     let mut obligations: BTreeMap<(uuid::Uuid, String), StockObligation> = BTreeMap::new();
     let mut returned_evidence = std::collections::BTreeSet::new();
+    // Each active lease's live deadline, where a renewal moved it past the
+    // claim's frozen one (design 4b7a304d D1).
+    let mut renewed: BTreeMap<uuid::Uuid, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
     let mut states: BTreeMap<uuid::Uuid, Step> = BTreeMap::new();
     let mut checked = HashMap::new();
     for event in events {
@@ -118,7 +297,10 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
         }
         if matches!(
             event.kind.as_str(),
-            leases::IDENTITY_BOUND | leases::LEASE_EXPIRED | leases::STOCK_RETURNED
+            leases::IDENTITY_BOUND
+                | leases::LEASE_EXPIRED
+                | leases::LEASE_RENEWED
+                | leases::STOCK_RETURNED
         ) {
             if event
                 .payload
@@ -195,10 +377,30 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
             let observed: chrono::DateTime<chrono::Utc> =
                 serde_json::from_value(event.payload["observed_at"].clone())
                     .map_err(|e| e.to_string())?;
-            if claim.lease_until.is_none_or(|until| until > observed)
+            let step = *claim.step_id.inner().as_uuid();
+            if event.kind == leases::LEASE_RENEWED {
+                let progress_at: chrono::DateTime<chrono::Utc> =
+                    serde_json::from_value(event.payload["progress_at"].clone())
+                        .map_err(|e| e.to_string())?;
+                let until: chrono::DateTime<chrono::Utc> =
+                    serde_json::from_value(event.payload["lease_until"].clone())
+                        .map_err(|e| e.to_string())?;
+                if observed.timestamp_micros() != event.ts.timestamp_micros()
+                    || leases::live_deadline(&claim, renewed.get(&step).copied())
+                        .is_none_or(|live| live > observed)
+                {
+                    return Err("resource renewal precedes its live deadline".into());
+                }
+                leases::validate_renewal(&claim, progress_at, until, observed)?;
+                renewed.insert(step, until);
+                checked.insert(event.event_id, Effect::Renewed(step, until));
+                continue;
+            }
+            if leases::live_deadline(&claim, renewed.get(&step).copied())
+                .is_none_or(|until| until > observed)
                 || observed.timestamp_micros() != event.ts.timestamp_micros()
             {
-                return Err("resource expiry predates its frozen deadline".into());
+                return Err("resource expiry predates its live deadline".into());
             }
             let expected = leases::obligations_for(
                 &claim,
@@ -221,6 +423,7 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
                 }
             }
             let entry = Entry {
+                lease_until: leases::live_deadline(&claim, renewed.remove(&step)),
                 claim,
                 active: false,
                 obligations: recorded,
@@ -294,6 +497,13 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
                 let pool = pools
                     .get(&observed.pool)
                     .ok_or("resource reservation lacks its published pool fact")?;
+                if claim.account_pool.as_deref() == Some(observed.pool.as_str())
+                    && (pool.kind != PoolKind::Flow
+                        || pool.shape != Some(PoolShape::Capacity)
+                        || pool.unit != "slot")
+                {
+                    return Err("account slot requires its published capacity pool".into());
+                }
                 let capacity = match &pool.capacity {
                     PoolCapacity::Unknown {} => Capacity::Unknown,
                     PoolCapacity::Configured { amount } => Capacity::Known(amount.amount()?),
@@ -369,7 +579,16 @@ pub(crate) fn reconstruct(events: &[ReplayEvent]) -> Result<HashMap<uuid::Uuid, 
                 }
             }
         }
+        // A new generation starts from its own frozen lease: an earlier
+        // claim's renewal is not this one's. A release keeps the deadline
+        // its claim held when it ended, as the live exit leaves the row.
+        let renewal = renewed.remove(step.id.inner().as_uuid());
         let entry = Entry {
+            lease_until: if active {
+                claim.lease_until
+            } else {
+                leases::live_deadline(&claim, renewal)
+            },
             claim,
             active,
             obligations: new_obligations,
@@ -402,10 +621,21 @@ pub(crate) async fn restore_flow_ledger_in_tx(
             sqlx::query("UPDATE resource_stock_obligations SET returned_by=$3,body=$4 WHERE acquisition=$1 AND pool=$2").bind(o.claim.id).bind(&o.allocation.pool).bind(o.returned_by).bind(serde_json::json!(o)).execute(&mut *conn).await.map_err(|e|e.to_string())?;
             return Ok(());
         }
+        Effect::Renewed(step, until) => {
+            sqlx::query(
+                "UPDATE step_resource_claims SET lease_until=$2 WHERE step_id=$1 AND active",
+            )
+            .bind(step)
+            .bind(until)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
     };
     let claim = &entry.claim;
     sqlx::query("INSERT INTO step_resource_claims(step_id,job_id,generation,holder,active,body,lease_until) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(step_id) DO UPDATE SET job_id=EXCLUDED.job_id,generation=EXCLUDED.generation,holder=EXCLUDED.holder,active=EXCLUDED.active,body=EXCLUDED.body,lease_until=EXCLUDED.lease_until")
-        .bind(*claim.step_id.inner().as_uuid()).bind(*claim.job_id.inner().as_uuid()).bind(claim.generation).bind(&claim.holder).bind(entry.active).bind(serde_json::json!(claim)).bind(claim.lease_until).execute(&mut *conn).await.map_err(|error|error.to_string())?;
+        .bind(*claim.step_id.inner().as_uuid()).bind(*claim.job_id.inner().as_uuid()).bind(claim.generation).bind(&claim.holder).bind(entry.active).bind(serde_json::json!(claim)).bind(entry.lease_until).execute(&mut *conn).await.map_err(|error|error.to_string())?;
     sqlx::query("DELETE FROM step_resource_allocations WHERE step_id=$1")
         .bind(*claim.step_id.inner().as_uuid())
         .execute(&mut *conn)

@@ -27,8 +27,9 @@
 //! the step merge door clearing a review step's `hold`, the bare `boss
 //! release`, the strike release — and the yard's Release control is drawn
 //! only where that judgement says releasable. The road back is explicit
-//! and recorded: [`unfold_body`] (`boss car fold <car> --undo --why`)
-//! clears the marker with a reason and leaves the car at the dock,
+//! and recorded: [`undo_writes`], sent by the one unfold door (`POST
+//! /api/jobs/{car}/unfold`, which `boss car fold <car> --undo --why`
+//! asks), clears the marker with a reason and leaves the car at the dock,
 //! STILL HELD, and then it releases as any held car does.
 //!
 //! WHY THE HOLD AND NOT A NEW DOCK TERM. "Not boardable" already has one
@@ -342,6 +343,19 @@ fn review_md(car: &Value) -> &Value {
 /// are no fold).
 pub fn folded_into(car: &Value) -> Option<String> {
     crate::stranded::marked(review_md(car), FOLDED_INTO)
+}
+
+/// PURE: how a carrier was SPENT without landing — closed or cancelled
+/// and not landed ([`crate::car::is_landed`]) — in the words a spent
+/// boarding predecessor gets ([`crate::car::spent_as`]), or `None` for a
+/// carrier still in flight or one that landed. Design 2f75d67d D2: "an
+/// abandoned carrier leaves the folded car closed by nothing and drawn
+/// as orphaned" — no rule retires it ([`carried_home`] needs a landing),
+/// so until this the yard's fold line said it lands when that car lands
+/// for a carrier that never will (backlog 6e6ab9ac).
+pub fn carrier_spent(carrier: &Value) -> Option<String> {
+    (!crate::car::is_open(carrier) && !crate::car::is_landed(carrier))
+        .then(|| crate::car::spent_as(carrier))
 }
 
 /// The cars a carrier's review step claims ([`CARRIES`]), by id, sorted.
@@ -807,10 +821,7 @@ pub fn fold_writes(
 /// held, and then it releases as any held car does.
 pub fn unfold_body(car: &Value, by: &str, at: &str, why: &str) -> Result<Value, String> {
     let Some(into) = folded_into(car) else {
-        return Err(format!(
-            "car {} carries no fold — there is nothing to undo",
-            short(car)
-        ));
+        return Err(no_fold(car));
     };
     if why.trim().is_empty() {
         return Err(
@@ -838,6 +849,180 @@ pub fn unfold_body(car: &Value, by: &str, at: &str, why: &str) -> Result<Value, 
     }))
 }
 
+/// What an undo of a car's fold has left to do ([`undo_owed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOwed {
+    /// The carrier the fold names, by full id.
+    pub carrier: String,
+    /// The claim token to withdraw from that carrier, blank for a mark
+    /// that recorded none.
+    pub claim: String,
+    /// The mark still stands. `false` finishes an undo that cleared it
+    /// and stopped before its claim was withdrawn.
+    pub marked: bool,
+}
+
+/// PURE: the undo `car` is owed, asked about the fold into `asked` (the
+/// carrier the asker read), or the refusal naming the fact. The car's own
+/// half of the judgement `POST /api/jobs/{id}/unfold` makes; the
+/// carrier's is [`may_undo`].
+///
+/// The asker names the carrier for the reason a release names its hold
+/// (review 792b871a N1): a car undone and folded into another since the
+/// page was read keeps the newer fold.
+pub fn undo_owed(car: &Value, asked: &str) -> Result<UndoOwed, String> {
+    let id = short(car);
+    if !is_open(car) {
+        return Err(format!(
+            "car {id} {} is {} — a finished car's fold is its record, and nothing undoes it",
+            target(car),
+            str_at(car, "/status")
+        ));
+    }
+    let owed = if let Some(carrier) = folded_into(car) {
+        crate::car_release::holdable(car)?;
+        UndoOwed {
+            carrier,
+            claim: fold_claim(car).unwrap_or_default(),
+            marked: true,
+        }
+    } else if let Some(from) = stopped_retirement(car) {
+        return Err(format!(
+            "car {id} {} is being retired: its fold into car {} ended when that car landed, and \
+             the retirement stopped part-way. A later arrival finishes it, or a person does: \
+             `boss car retire {} --carried-by <the carrier's branch>`",
+            target(car),
+            first8(&from),
+            target(car)
+        ));
+    } else {
+        let md = review_md(car);
+        let left = |key: &str| str_at(md, &format!("/{UNFOLDED}/{key}")).to_string();
+        UndoOwed {
+            carrier: left("from"),
+            claim: left("claim"),
+            marked: false,
+        }
+    };
+    if !owed.marked && (owed.carrier.is_empty() || owed.claim.is_empty()) {
+        return Err(no_fold(car));
+    }
+    if asked.trim() != owed.carrier {
+        return Err(format!(
+            "this undo was asked about a fold into car {}, and car {id}'s fold is into car {} — \
+             the fold changed after the asker read the car. Read it again",
+            first8(asked.trim()),
+            first8(&owed.carrier)
+        ));
+    }
+    Ok(owed)
+}
+
+/// The first eight characters of an id as given. By character, because a
+/// caller's text is not known to be an id.
+fn first8(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// The refusal for a car with no fold and no undo to finish.
+pub fn no_fold(car: &Value) -> String {
+    format!(
+        "car {} carries no fold — there is nothing to undo",
+        short(car)
+    )
+}
+
+/// PURE: may `car`'s standing fold into `carrier` be undone, as far as
+/// the carrier is concerned?
+///
+/// Refused once the carrier LANDED the head the fold proved: the car's
+/// commits are on main, so it is retired, and put back at the dock it
+/// would board on an empty diff. A landing that records no head is
+/// refused too, because it does not show the car was left out. Refused
+/// while the carrier RIDES a train, which is about to land it; the train
+/// arrives or lets it go, and both answer the question.
+///
+/// ALLOWED for a carrier that closed without landing, whose landing main
+/// lost ([`crate::car::is_landed`] reads both as not landed), or that
+/// landed ANOTHER head: there the commits are not shown to be on main,
+/// [`carried_home`] retires nothing, and no release lifts a folded car,
+/// so the undo is the only road back.
+///
+/// The carrier's landing is on another row than the mark, so the mark's
+/// write cannot be judged on it. A carrier that boards between this read
+/// and that write leaves a car unfolded and HELD, never one that boards.
+pub fn may_undo(car: &Value, carrier: &Value) -> Result<(), String> {
+    let (id, c8) = (short(car), short(carrier));
+    let boarded = str_at(carrier, "/metadata/boarded_head");
+    let proved = str_at(review_md(car), &format!("/{FOLD_HEADS}/carrier"));
+    if crate::car::is_landed(carrier) {
+        if boarded.is_empty() || proved.is_empty() || boarded == proved {
+            return Err(format!(
+                "carrier car {c8} has landed, and car {id}'s commits with it — a car whose work \
+                 is on main is retired, not put back at the dock. The carrier's arrival retires \
+                 it, or by hand: `boss car retire {} --carried-by {}`",
+                target(car),
+                target(carrier)
+            ));
+        }
+        return Ok(());
+    }
+    let train = str_at(carrier, "/metadata/train");
+    if is_open(carrier) && str_at(carrier, "/metadata/merged") != "true" && !train.is_empty() {
+        return Err(format!(
+            "carrier car {c8} is aboard train {} with car {id}'s commits — wait for it to arrive, \
+             which retires car {id}, or to be let go, and then undo the fold",
+            &train[..8.min(train.len())]
+        ));
+    }
+    Ok(())
+}
+
+/// PURE: the judged merge that undoes `car`'s fold — [`unfold_body`],
+/// landing only while the review step still reads as `car` did on the
+/// fold's own keys, the record it replaces, and the release door's
+/// ([`crate::car_release::release_write_expectation`]: the hold, and the
+/// reservation and stop the actor was judged on).
+///
+/// A folded car that reads UNHELD is refused: the undo writes no hold, so
+/// ending that fold would leave a car that boards on its own.
+pub fn undo_writes(car: &Value, by: &str, at: &str, why: &str) -> Result<FoldWrites, String> {
+    let body = unfold_body(car, by, at, why)?;
+    let (review_step, md) = review_step_id(car)?;
+    if crate::stranded::marked(md, "hold").is_none() {
+        return Err(format!(
+            "car {} reads folded but NOT HELD, and an undone fold leaves the car as held as it \
+             found it — hold it first (`boss hold {} --reason <reason>`), then undo the fold",
+            short(car),
+            target(car)
+        ));
+    }
+    let mut expect = crate::car_release::release_write_expectation(car);
+    for key in FOLD_KEYS.into_iter().chain([UNFOLDED]) {
+        expect.insert(key.into(), as_read(md, key));
+    }
+    Ok(FoldWrites {
+        review_step,
+        body,
+        expect,
+    })
+}
+
+/// PURE: why a claim on `carrier` bars nothing and cannot be withdrawn —
+/// the carrier, or its review step, is finished — or `None` while it can.
+/// A finished step's metadata is immutable, and a claim only stops its
+/// carrier being folded, which no finished car is ([`may_fold`]).
+pub fn claim_is_spent(carrier: &Value) -> Option<String> {
+    let review = find_step(carrier, REVIEW_SLUG, REVIEW).map_or("", |s| str_at(s, "/status"));
+    if !is_open(carrier) {
+        Some(format!("car {} is closed", short(carrier)))
+    } else if matches!(review, "completed" | "skipped") {
+        Some(format!("car {}'s review is {review}", short(carrier)))
+    } else {
+        None
+    }
+}
+
 /// The review-step keys a live fold writes on the folded car — every one
 /// an end of the fold clears, and every one it is judged on.
 pub const FOLD_KEYS: [&str; 4] = [FOLDED_INTO, FOLD_EVIDENCE, FOLD_CLAIM, FOLD_HEADS];
@@ -863,19 +1048,415 @@ pub fn retire_unfold(car: &Value, slug: &str) -> Option<FoldWrites> {
         body.insert(key.into(), Value::Null);
         expect.insert(key.into(), as_read(md, key));
     }
-    body.insert(
-        UNFOLDED.into(),
-        json!({
-            "from": into,
-            "evidence": as_read(md, FOLD_EVIDENCE),
-            "claim": as_read(md, FOLD_CLAIM),
-            "heads": as_read(md, FOLD_HEADS),
-            "why": format!("retired through `{slug}`"),
-        }),
-    );
+    let mut unfolded = json!({
+        "from": into,
+        "evidence": as_read(md, FOLD_EVIDENCE),
+        "claim": as_read(md, FOLD_CLAIM),
+        "heads": as_read(md, FOLD_HEADS),
+        "why": retired_through(slug),
+    });
+    // THE MARK RIDES WITH ITS HOLD (review 71ad5a3d F2, 2026-12-11). A
+    // car held again and then folded again keeps that hold and its marked
+    // record beside the new fold. A fresh record here dropped the mark
+    // while the hold stood, so a put-back after a failed marker restored
+    // the held-again hold unmarked, and a person's release of it — final,
+    // its own reason says — was held over by the next arrival that could
+    // not judge the carrier. Carried, the machine's lift takes it off with
+    // the hold ([`retirement_hold_lift`]) and the put-back restores both.
+    if let Some(mark) = held_again_guarding_the_hold(md) {
+        unfolded[HELD_AGAIN] = mark;
+    }
+    body.insert(UNFOLDED.into(), unfolded);
     Some(FoldWrites {
         review_step,
         body: Value::Object(body),
+        expect,
+    })
+}
+
+/// The `why` a retirement's unfold records ([`retire_unfold`]) — ONE
+/// spelling, read back by [`carried_home`] to tell a retirement stopped
+/// after its unfold from a person's undo (CLAUDE.md §9a).
+fn retired_through(slug: &str) -> String {
+    format!("retired through `{slug}`")
+}
+
+/// PURE: the retirement `car` is owed now that `carrier` — the car it is
+/// folded into — has landed, or why it is left alone (design 2f75d67d D2,
+/// car 2 of the plan; backlog 6e6ab9ac).
+///
+/// WHY. Car 1 built the fold and left its end to a person: a folded car
+/// stood held at the dock after its carrier landed until someone ran
+/// `boss car retire --carried-by`. The decision was that the carrier's
+/// landing retires it `landed-twin`, because the retirement `boss car
+/// retire` writes already covers the terminal — so this answers the same
+/// [`crate::car_retire::Retirement`] that verb builds, and the writes are
+/// [`crate::car_retire::retire_writes`]'s.
+///
+/// NO NEW GIT PROOF. The fold proved by patch-id that the carrier head
+/// [`FOLD_HEADS`] names holds every commit of the car, and the conductor
+/// refuses to board a carrier landing any other head
+/// ([`unproven_carriage`]). So the carriage is proven when the carrier
+/// BOARDED that head (`boarded_head`, the conductor's write) and merged,
+/// and was not unlanded since. Anything short of that is refused by name,
+/// and the car stays folded and held: no evidence is not a pass.
+///
+/// RESUMABLE. A retirement's first review-step write ends the fold
+/// ([`retire_unfold`]), so a retirement stopped after it reads unfolded.
+/// The [`UNFOLDED`] record that write left — this carrier, the
+/// retirement's own `why` — carries the proof and heads, and answers the
+/// same retirement again. A person's undo records a reason of their own
+/// and is never finished as a retirement.
+///
+/// A PERSON'S BRAKE STAYS A PERSON'S. An operator stop or a reserved
+/// release ([`crate::car::RELEASER`]) on the review step is lifted by no
+/// automation ([`crate::car_release::may_release_as`]), so the car is
+/// left for a person rather than half retired.
+pub fn carried_home(car: &Value, carrier: &Value) -> Result<crate::car_retire::Retirement, String> {
+    let carrier_id = str_at(carrier, "/id");
+    let c8 = short(carrier);
+    let md = review_md(car);
+    let resumed = (retiring_from(md) == Some(carrier_id))
+        .then(|| md.get(UNFOLDED).cloned())
+        .flatten();
+    let (evidence, heads) = match (folded_into(car), resumed) {
+        (Some(into), _) if into == carrier_id => {
+            (as_read(md, FOLD_EVIDENCE), as_read(md, FOLD_HEADS))
+        }
+        (_, Some(u)) => (
+            u.get("evidence").cloned().unwrap_or(Value::Null),
+            u.get("heads").cloned().unwrap_or(Value::Null),
+        ),
+        _ => {
+            return Err(format!(
+                "car {} is not folded into carrier car {c8}, and no retirement through it was \
+                 stopped part-way — nothing to carry home",
+                short(car)
+            ));
+        }
+    };
+    for key in [crate::car::OPERATOR_STOP, crate::car::RELEASER] {
+        if md.get(key).is_some() {
+            return Err(format!(
+                "car {} carries {key} on its review step, which no automation lifts — it is a \
+                 person's to retire: `boss car retire {} --carried-by {}`",
+                short(car),
+                target(car),
+                target(carrier)
+            ));
+        }
+    }
+    if str_at(carrier, "/metadata/merged") != "true" {
+        return Err(format!(
+            "carrier car {c8} has not landed (no merged marker) — car {} waits folded",
+            short(car)
+        ));
+    }
+    if str_at(carrier, "/metadata/unlanded") == "true" {
+        return Err(format!(
+            "carrier car {c8} was unlanded after its merge — car {} waits folded",
+            short(car)
+        ));
+    }
+    let proved = heads
+        .get("carrier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            format!(
+                "car {}'s fold records no full head for carrier car {c8} — no landing can be \
+                 matched to a proof that binds nothing; retire it by hand",
+                short(car)
+            )
+        })?;
+    let boarded = str_at(carrier, "/metadata/boarded_head");
+    if boarded != proved {
+        return Err(format!(
+            "carrier car {c8} landed {} but car {}'s fold proved its commits on {proved} — the \
+             landing does not prove the carriage; retire it by hand once measured",
+            if boarded.is_empty() {
+                "no recorded head"
+            } else {
+                boarded
+            },
+            short(car)
+        ));
+    }
+    let evidence = evidence
+        .as_str()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| format!("car {}'s fold records no evidence", short(car)))?;
+    let train = str_at(carrier, "/metadata/train");
+    Ok(crate::car_retire::Retirement::CarriedBy {
+        by: target(carrier).to_string(),
+        evidence: format!(
+            "{evidence}; folded into carrier car {c8}, which landed {proved} on train {} \
+             (design 2f75d67d D2)",
+            &train[..8.min(train.len())]
+        ),
+    })
+}
+
+/// The carrier an [`UNFOLDED`] record on `review_md` names when a
+/// retirement through `landed-twin` wrote it ([`retire_unfold`]) — never
+/// a person's undo, which records a reason of its own. ONE reading, for
+/// [`carried_home`]'s resume and [`stopped_retirement`] (CLAUDE.md §9a).
+fn retiring_from(review_md: &Value) -> Option<&str> {
+    let u = review_md.get(UNFOLDED)?;
+    if u.get("why").and_then(Value::as_str)
+        != Some(retired_through(crate::car_retire::LANDED_TWIN_SLUG).as_str())
+    {
+        return None;
+    }
+    u.get("from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+}
+
+/// PURE: the carrier a retirement through `landed-twin` was retiring `car`
+/// through when it STOPPED PART-WAY — its unfold landed, its terminal did
+/// not — or `None`. Only an open car at the dock (review step open) with
+/// no fold standing answers: a live fold is its carrier's arrival's to
+/// retire, and a closed car is retired already.
+///
+/// WHY (landed review 2e45592d F1/F2 on car 8b0ba597, 2026-12-03). The
+/// arrival pass visits only carriers aboard the ARRIVING train, listed
+/// OPEN. A pass killed after the hold lift and before the marker (kill
+/// -9, OOM, node loss — no in-process restore runs) left the car unfolded
+/// and UNHELD, and only a redelivery of that same arrival could find it —
+/// none once the event was acked or dead-lettered, or once
+/// `jobs.run-car-probes` closed the carrier on the same arrival. The
+/// record the unfold left names the carrier by id, so every arrival can
+/// find the car on its own and read its carrier whatever its status.
+pub fn stopped_retirement(car: &Value) -> Option<String> {
+    if !is_open(car) || folded_into(car).is_some() {
+        return None;
+    }
+    let review = find_step(car, REVIEW_SLUG, REVIEW)?;
+    if !matches!(str_at(review, "/status"), "pending" | "ready" | "active") {
+        return None;
+    }
+    retiring_from(review_md(car)).map(str::to_string)
+}
+
+/// The key [`stopped_retirement_hold`] sets inside the [`UNFOLDED`]
+/// record when it puts the brake back: that stopped retirement has been
+/// held again ONCE, and is never held again by an arrival (review
+/// 0700203c B1). Inside the record, not beside it, so it belongs to that
+/// one retirement: a later retirement writes a fresh record without it —
+/// unless the hold it guards still stands, which the mark names by its
+/// reason ([`retire_unfold`], review 71ad5a3d F2).
+pub const HELD_AGAIN: &str = "held_again";
+
+/// PURE: the hold that puts the brake back on a [`stopped_retirement`]
+/// left UNHELD that cannot be finished now — `why` is the judgement that
+/// refused it ([`carried_home`] or [`crate::car_retire::retire_writes`])
+/// — or `None` when nothing is owed: the car is not a stopped retirement,
+/// it is held already, a person has stopped or reserved it (their brake,
+/// their call — [`crate::car::OPERATOR_STOP`], [`crate::car::RELEASER`]),
+/// it is aboard a train, which is the train's, or this retirement was
+/// held again once already ([`HELD_AGAIN`]).
+///
+/// WHY (landed review 2e45592d F1). Unheld, unfolded and open, a car whose
+/// commits are already on main boards the next train on an empty diff.
+/// Held, it waits for a person or for a later pass that can judge the
+/// carriage again, which lifts this hold as it lifts any other. Judged on
+/// the release door's own keys as read
+/// ([`crate::car_release::release_write_expectation`]) and on the
+/// [`UNFOLDED`] record as read, so a hold, a release, a fold or another
+/// retirement landing since the read refuses the write whole.
+///
+/// ONCE (review 0700203c B1, 2026-12-04). The release door writes `{hold:
+/// null, operator_stop: null, release: {...}}` and keeps no releaser, so
+/// a car held again because its carrier was unlanded — its commits NOT on
+/// main, to board on their own — and then released by a person was held
+/// again by every arrival before a departure, with no door to end it.
+/// The write marks the record [`HELD_AGAIN`], and a marked record is never
+/// held again: a person's lift of this hold is final. The machine's own
+/// lift, finishing the retirement, re-arms the mark
+/// ([`retirement_hold_lift`], review 36e38740 M1). A PERSON'S
+/// BRAKE STAYS A PERSON'S, and so does a person's release.
+pub fn stopped_retirement_hold(car: &Value, why: &str) -> Option<FoldWrites> {
+    let from = stopped_retirement(car)?;
+    if crate::stranded::marked(car.get("metadata").unwrap_or(&Value::Null), "train").is_some() {
+        return None;
+    }
+    let (review_step, md) = review_step_id(car).ok()?;
+    let unfolded = md.get(UNFOLDED)?;
+    if crate::stranded::marked(md, "hold").is_some()
+        || [crate::car::OPERATOR_STOP, crate::car::RELEASER]
+            .into_iter()
+            .any(|key| md.get(key).is_some())
+        || unfolded.get(HELD_AGAIN).is_some()
+    {
+        return None;
+    }
+    let target = target(car);
+    let reason = format!(
+        "a retirement through `{slug}` stopped part-way: it ended this car's fold into car {f8} \
+         and lifted its hold, and its marker never landed. It cannot be finished now: {why}. \
+         Held again, once, so it does not board on its own (landed review 2e45592d F1); a \
+         later arrival finishes it once the carriage judges, or by hand once measured: `boss \
+         car retire {target} --carried-by <the carrier's branch>`. If its commits are NOT on \
+         main, `boss release {target}` lets it board on its own; no arrival holds it again.",
+        slug = crate::car_retire::LANDED_TWIN_SLUG,
+        f8 = &from[..8.min(from.len())],
+        why = why.trim().trim_end_matches('.'),
+    );
+    // The mark names the hold it guards, so a later retirement carries it
+    // only while THAT hold stands ([`held_again_guarding_the_hold`]).
+    let mut marked = unfolded.as_object()?.clone();
+    marked.insert(HELD_AGAIN.into(), Value::String(reason.trim().to_string()));
+    let mut body = hold_body(md, &reason);
+    body[UNFOLDED] = Value::Object(marked);
+    let mut expect = crate::car_release::release_write_expectation(car);
+    expect.insert(UNFOLDED.into(), unfolded.clone());
+    Some(FoldWrites {
+        review_step,
+        body,
+        expect,
+    })
+}
+
+/// The [`HELD_AGAIN`] mark on review metadata `md`'s [`UNFOLDED`] record
+/// when the hold it guards still stands there — `None` once that hold
+/// was lifted (a person's release spends the mark for the retirement it
+/// belonged to, and a hold written since is not the one it guards).
+///
+/// The mark carries the held-again hold's own reason
+/// ([`stopped_retirement_hold`]), so it is matched to the standing hold
+/// by that text. A mark written before it named its hold (`true`, review
+/// 0700203c B1) guards whatever hold stands: carried too far, it keeps a
+/// person's release final; dropped, it lets an arrival hold over one
+/// (review 71ad5a3d F2).
+fn held_again_guarding_the_hold(md: &Value) -> Option<Value> {
+    let hold = crate::stranded::marked(md, "hold")?;
+    let mark = md.get(UNFOLDED)?.get(HELD_AGAIN)?;
+    match mark {
+        Value::String(guards) if guards.trim() != hold => None,
+        _ => Some(mark.clone()),
+    }
+}
+
+/// PURE: the judged write with which a retirement sent by `by` lifts the
+/// hold on `car`'s review step `review_step`: `hold` cleared, judged on
+/// the release door's keys as read
+/// ([`crate::car_release::release_write_expectation`]) and on NO fold
+/// standing — the one its unfold just ended, or none — so a fold
+/// committed since keeps its hold (review 8d84d014 F2). Callers take it
+/// through [`crate::car_retire::RetireWrites::hold_lift`], which judges it
+/// on the car as the retirement's unfold left it.
+///
+/// A PERSON'S lift (`boss car retire`) also takes the operator's STOP off,
+/// as the release door's body does; the machine's never writes that key
+/// ([`crate::car_retire::Retirer`], backlog 6e6ab9ac (c)).
+///
+/// THE MACHINE'S RE-ARMS THE ONCE-MARK (review 36e38740 M1, 2026-12-10). A
+/// [`stopped_retirement_hold`] marks the record [`HELD_AGAIN`] so a
+/// PERSON'S release of that hold is final. The pass that later finishes
+/// the retirement lifts the same hold itself, and killed before its
+/// marker it left the mark spent with no person releasing: when the next
+/// arrival could not judge the carriage, no arrival held the car again
+/// and it stood unheld at the dock for good. So the machine's own lift
+/// takes [`HELD_AGAIN`] off the record, judged on the record as read —
+/// the mark ends only with a person's release, and a person's lift (the
+/// release door, `boss car retire`) never sends this write.
+pub fn retirement_hold_lift(
+    car: &Value,
+    review_step: &str,
+    by: crate::car_retire::Retirer,
+) -> FoldWrites {
+    let mut body = json!({ "hold": Value::Null });
+    let mut expect = crate::car_release::release_write_expectation(car);
+    expect.insert(FOLDED_INTO.into(), Value::Null);
+    if by == crate::car_retire::Retirer::Person {
+        body[crate::car::OPERATOR_STOP] = Value::Null;
+    } else if let Some(unfolded) = review_md(car)
+        .get(UNFOLDED)
+        .filter(|u| u.get(HELD_AGAIN).is_some())
+        && let Some(mut rearmed) = unfolded.as_object().cloned()
+    {
+        rearmed.remove(HELD_AGAIN);
+        body[UNFOLDED] = Value::Object(rearmed);
+        expect.insert(UNFOLDED.into(), unfolded.clone());
+    }
+    FoldWrites {
+        review_step: review_step.to_string(),
+        body,
+        expect,
+    }
+}
+
+/// PURE: `car` as the judged merge `w` leaves it: `w`'s body merged into
+/// the metadata of the step `w` names, the way the step merge door merges
+/// it — a key sent `null` is deleted, a key left out is kept. `car`
+/// unchanged when it has no such step.
+///
+/// WHY (review 9f330d3b F1, 2026-12-11). A retirement's hold lift and its
+/// put-back are judged on the review step, and the same pass has just
+/// written that step: its unfold replaces the [`UNFOLDED`] record. Judged
+/// on the pass's FIRST read, a car folded again after it was held again —
+/// the fold writes only its own keys, so the old record and its
+/// [`HELD_AGAIN`] mark stand beside the new fold — sent a lift expecting
+/// the old record, which its own unfold had replaced: `step_changed`, and
+/// the car stayed unretired with no other writer. The follow-on writes are
+/// judged on the step as the pass left it, which still refuses a hold or
+/// fold anyone else changed since.
+pub fn as_left_by(car: &Value, w: &FoldWrites) -> Value {
+    let mut out = car.clone();
+    let step = out
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .and_then(|steps| {
+            steps
+                .iter_mut()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(w.review_step.as_str()))
+        })
+        .and_then(Value::as_object_mut);
+    if let Some(step) = step {
+        let md = step.entry("metadata").or_insert_with(|| json!({}));
+        if !md.is_object() {
+            *md = json!({});
+        }
+        if let (Some(md), Some(body)) = (md.as_object_mut(), w.body.as_object()) {
+            for (key, value) in body {
+                if value.is_null() {
+                    md.remove(key);
+                } else {
+                    md.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// PURE: the judged write that puts back what `lift` (a
+/// [`retirement_hold_lift`] of `car` as read) took off, when the marker
+/// after it RETURNED an error: the hold `car` read, and every other key
+/// the lift wrote as `car` read it — so a re-armed once-mark is spent
+/// again under the hold it guards, and a person's later release of that
+/// hold stays final (review 36e38740 M1). Judged on the step as the lift
+/// left it, so anything written since stands. `None` when `car` read no
+/// hold.
+pub fn retirement_hold_put_back(car: &Value, lift: &FoldWrites) -> Option<FoldWrites> {
+    let md = review_md(car);
+    let reason = crate::stranded::marked(md, "hold")?;
+    let mut body = json!({ "hold": reason });
+    let mut expect = serde_json::Map::from_iter([
+        ("hold".to_string(), Value::Null),
+        (FOLDED_INTO.to_string(), Value::Null),
+    ]);
+    for (key, left) in lift.body.as_object()?.iter().filter(|(k, _)| *k != "hold") {
+        body[key] = md.get(key).cloned().unwrap_or(Value::Null);
+        expect.insert(key.clone(), left.clone());
+    }
+    Some(FoldWrites {
+        review_step: lift.review_step.clone(),
+        body,
         expect,
     })
 }
@@ -886,6 +1467,8 @@ mod tests {
 
     const CAR: &str = "ade746a1-772c-4699-a52e-e6a8152c0c08";
     const CARRIER: &str = "a4d3f84e-0000-4000-8000-000000000000";
+    /// The retirer these tests' lifts are sent by: `jobs.retire_folded_cars`.
+    const MACHINE: crate::car_retire::Retirer = crate::car_retire::Retirer::Machine;
 
     fn parked(id: &str, branch: &str, review_md: Value) -> Value {
         json!({"id": id, "kind": "ship-a-change", "status": "open",
@@ -1462,5 +2045,475 @@ mod tests {
         );
         assert!(unfold_body(&c, "emp-david", "t", " ").is_err());
         assert!(unfold_body(&car(), "emp-david", "t", "why").is_err());
+    }
+
+    const TRAIN: &str = "7a1e0000-0000-4000-8000-000000000000";
+
+    /// A car folded into CARRIER the way `boss car fold` leaves it: held,
+    /// marked, with the proof bound to the carrier head [`H1`].
+    fn proved_fold() -> Value {
+        let mut c = folded();
+        let md = &mut c["steps"][0]["metadata"];
+        md["hold"] = json!("folded into car a4d3f84e");
+        md[FOLD_EVIDENCE] = json!("1 commit(s) carried by car a4d3f84e");
+        md[FOLD_CLAIM] = json!("t1");
+        md[FOLD_HEADS] = json!({"source": SRC, "carrier": H1});
+        c
+    }
+
+    /// The carrier once its train merged it at `head`, as the conductor
+    /// leaves it: `merged`, the train it rode and the head it boarded.
+    fn landed(head: &str) -> Value {
+        let mut c = carrier();
+        c["metadata"]["merged"] = json!("true");
+        c["metadata"]["train"] = json!(TRAIN);
+        c["metadata"]["boarded_head"] = json!(head);
+        c
+    }
+
+    /// DESIGN 2f75d67d D2, car 2: the carrier's landing retires the car
+    /// folded into it `landed-twin`. The carrier the retirement names is
+    /// its branch, and the evidence carries the fold's own proof plus the
+    /// head the carrier landed — the head that proof was bound to.
+    #[test]
+    fn a_folded_car_is_carried_home_when_its_carrier_lands_the_proved_head() {
+        let r = carried_home(&proved_fold(), &landed(H1)).unwrap();
+        let crate::car_retire::Retirement::CarriedBy { by, evidence } = r else {
+            panic!("a landed carrier retires its folded car as carried: {r:?}");
+        };
+        assert_eq!(by, "fix/bun-cache-on-the-seed-volume");
+        for needle in ["1 commit(s) carried by car a4d3f84e", H1, "7a1e0000"] {
+            assert!(evidence.contains(needle), "{needle}: {evidence}");
+        }
+    }
+
+    /// Everything short of "the carrier landed the head the fold proved"
+    /// leaves the car folded and held, and says which fact is missing.
+    #[test]
+    fn a_folded_car_waits_while_its_carrier_has_not_landed_the_proved_head() {
+        let unmerged = carried_home(&proved_fold(), &carrier()).unwrap_err();
+        assert!(unmerged.contains("has not landed"), "{unmerged}");
+
+        let elsewhere = carried_home(&proved_fold(), &landed(H2)).unwrap_err();
+        assert!(
+            elsewhere.contains(H2) && elsewhere.contains(H1),
+            "{elsewhere}"
+        );
+
+        let mut unlanded = landed(H1);
+        unlanded["metadata"]["unlanded"] = json!("true");
+        let lost = carried_home(&proved_fold(), &unlanded).unwrap_err();
+        assert!(lost.contains("unlanded"), "{lost}");
+
+        let mut headless = proved_fold();
+        headless["steps"][0]["metadata"][FOLD_HEADS] = Value::Null;
+        let unbound = carried_home(&headless, &landed(H1)).unwrap_err();
+        assert!(unbound.contains("no full head"), "{unbound}");
+
+        let other = folded_on(car(), json!("b0b0b0b0-0000-4000-8000-000000000000"));
+        let not_this = carried_home(&other, &landed(H1)).unwrap_err();
+        assert!(not_this.contains("is not folded into"), "{not_this}");
+        assert!(carried_home(&car(), &landed(H1)).is_err());
+    }
+
+    /// DESIGN 2f75d67d D2 (backlog 6e6ab9ac): "an abandoned carrier leaves
+    /// the folded car closed by nothing and drawn as orphaned". The yard's
+    /// fold line said "it lands when that car lands" whatever the carrier
+    /// had become. A carrier still open, or one that landed (whose arrival
+    /// retires the car), says nothing here; one spent without landing is
+    /// named the way a spent predecessor is (`car::spent_as`).
+    #[test]
+    fn a_carrier_spent_without_landing_is_named_and_a_live_or_landed_one_is_not() {
+        assert_eq!(carrier_spent(&carrier()), None, "an open carrier");
+        let mut home = landed(H1);
+        home["status"] = json!("closed");
+        home["metadata"]["outcome"] = json!("merged");
+        assert_eq!(carrier_spent(&home), None, "a landed carrier");
+
+        let mut abandoned = carrier();
+        abandoned["status"] = json!("closed");
+        abandoned["metadata"]["outcome"] = json!("abandoned");
+        assert_eq!(
+            carrier_spent(&abandoned).as_deref(),
+            Some("closed, outcome 'abandoned'")
+        );
+
+        let mut cancelled = carrier();
+        cancelled["status"] = json!("cancelled");
+        assert_eq!(
+            carrier_spent(&cancelled).as_deref(),
+            Some("cancelled, no landing recorded")
+        );
+
+        // Merged once, then lost by main: not landed, so not a carrier
+        // that will bring the car home either.
+        let mut lost = home.clone();
+        lost["metadata"]["outcome"] = json!("unlanded");
+        lost["metadata"]["unlanded"] = json!("true");
+        assert_eq!(
+            carrier_spent(&lost).as_deref(),
+            Some("closed, outcome 'unlanded'")
+        );
+    }
+
+    /// RESUMABLE: a retirement stopped after its unfold (the car no longer
+    /// reads folded) is still carried home by the record that unfold left;
+    /// a PERSON's undo is not a retirement, and is never finished as one.
+    #[test]
+    fn a_retirement_stopped_after_its_unfold_is_carried_home_again() {
+        let c = proved_fold();
+        let stopped = merged(
+            c.clone(),
+            &retire_unfold(&c, crate::car_retire::LANDED_TWIN_SLUG).unwrap(),
+        );
+        assert!(folded_into(&stopped).is_none());
+        assert!(carried_home(&stopped, &landed(H1)).is_ok());
+
+        let mut undone = c.clone();
+        let body = unfold_body(&c, "emp-david", "t", "no longer paired").unwrap();
+        for (k, v) in body.as_object().unwrap() {
+            undone["steps"][0]["metadata"][k] = v.clone();
+        }
+        assert!(carried_home(&undone, &landed(H1)).is_err());
+    }
+
+    /// A folded car a person has stopped or reserved is a person's to
+    /// retire: no rule lifts an operator stop or a reserved release.
+    #[test]
+    fn a_folded_car_a_person_stopped_or_reserved_is_left_for_a_person() {
+        for (key, value) in [
+            (crate::car::OPERATOR_STOP, json!({"by": "emp-david"})),
+            (crate::car::RELEASER, json!("emp-david")),
+        ] {
+            let mut c = proved_fold();
+            c["steps"][0]["metadata"][key] = value;
+            let why = carried_home(&c, &landed(H1)).unwrap_err();
+            assert!(why.contains(key), "{key}: {why}");
+        }
+    }
+
+    /// `c` as a retirement through `landed-twin` leaves it when it stops
+    /// after its unfold: unfolded, the record naming CARRIER — and, when
+    /// `lifted`, after the hold lift too (landed review 2e45592d F1).
+    fn stopped(lifted: bool) -> Value {
+        let c = proved_fold();
+        let mut s = merged(
+            c.clone(),
+            &retire_unfold(&c, crate::car_retire::LANDED_TWIN_SLUG).unwrap(),
+        );
+        if lifted {
+            s["steps"][0]["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("hold");
+        }
+        s
+    }
+
+    /// LANDED REVIEW 2e45592d F1/F2: a retirement stopped part-way names
+    /// the carrier it was retiring through, held or not — and only a
+    /// retirement does: a live fold, a person's undo and a car never
+    /// folded name none, and a closed car is no one's to finish.
+    #[test]
+    fn a_retirement_stopped_part_way_names_its_carrier() {
+        assert_eq!(
+            stopped_retirement(&stopped(false)).as_deref(),
+            Some(CARRIER)
+        );
+        assert_eq!(stopped_retirement(&stopped(true)).as_deref(), Some(CARRIER));
+
+        assert_eq!(stopped_retirement(&proved_fold()), None, "a live fold");
+        assert_eq!(stopped_retirement(&car()), None, "never folded");
+        let c = proved_fold();
+        let mut undone = c.clone();
+        let body = unfold_body(&c, "emp-david", "t", "no longer paired").unwrap();
+        for (k, v) in body.as_object().unwrap() {
+            undone["steps"][0]["metadata"][k] = v.clone();
+        }
+        assert_eq!(stopped_retirement(&undone), None, "a person's undo");
+        let mut closed = stopped(true);
+        closed["status"] = json!("closed");
+        assert_eq!(stopped_retirement(&closed), None, "a closed car");
+    }
+
+    /// LANDED REVIEW 2e45592d F1: a retirement killed between its hold
+    /// lift and its marker leaves an open car UNHELD at the dock. When it
+    /// cannot be finished, the brake goes back on — judged on the step as
+    /// read, so a hold, release or fold landing since refuses it — naming
+    /// why and the road that finishes it by hand. A car still held, a car
+    /// a person stopped or reserved, and a car aboard a train (the
+    /// train's) are not written.
+    #[test]
+    fn a_stopped_retirement_left_unheld_is_held_again() {
+        let s = stopped(true);
+        let w = stopped_retirement_hold(&s, "carrier car a4d3f84e was unlanded").unwrap();
+        assert_eq!(w.review_step, format!("{CAR}-review"));
+        let reason = w.body["hold"].as_str().unwrap();
+        for needle in [
+            "a4d3f84e",
+            "was unlanded",
+            "boss car retire fix/the-gate-builds-the-web-app-once --carried-by",
+        ] {
+            assert!(reason.contains(needle), "{needle}: {reason}");
+        }
+        assert_eq!(w.expect["hold"], Value::Null, "{:?}", w.expect);
+        assert_eq!(w.expect[FOLDED_INTO], Value::Null, "{:?}", w.expect);
+        for key in [crate::car::RELEASER, crate::car::OPERATOR_STOP] {
+            assert!(w.expect.contains_key(key), "{key}: {:?}", w.expect);
+        }
+
+        assert!(
+            stopped_retirement_hold(&stopped(false), "x").is_none(),
+            "held"
+        );
+        assert!(
+            stopped_retirement_hold(&proved_fold(), "x").is_none(),
+            "folded"
+        );
+        for (key, value) in [
+            (crate::car::OPERATOR_STOP, json!(true)),
+            (crate::car::RELEASER, json!("emp-david")),
+        ] {
+            let mut p = stopped(true);
+            p["steps"][0]["metadata"][key] = value;
+            assert!(stopped_retirement_hold(&p, "x").is_none(), "{key}");
+        }
+        let mut aboard = stopped(true);
+        aboard["metadata"]["train"] = json!(TRAIN);
+        assert!(stopped_retirement_hold(&aboard, "x").is_none(), "aboard");
+    }
+
+    /// REVIEW 0700203c B1: the brake goes back on ONCE per stopped
+    /// retirement, so a person's release of it is final. The release
+    /// door writes `{hold: null, operator_stop: null, release: {...}}`
+    /// and keeps no releaser, so a car whose carrier was unlanded — its
+    /// commits not on main, its road to board on its own — was held
+    /// again by every arrival before a departure, over David's release,
+    /// with no door to end it. The hold's reason names that road.
+    #[test]
+    fn a_persons_release_of_a_stopped_retirements_hold_is_final() {
+        let s = stopped(true);
+        let w = stopped_retirement_hold(&s, "carrier car a4d3f84e was unlanded").unwrap();
+        let reason = w.body["hold"].as_str().unwrap();
+        assert!(
+            reason.contains("boss release fix/the-gate-builds-the-web-app-once"),
+            "the board-alone road: {reason}"
+        );
+        assert_eq!(
+            w.expect.get(UNFOLDED),
+            Some(&s["steps"][0]["metadata"][UNFOLDED]),
+            "the mark is judged on the unfold record as read"
+        );
+        let held = merged(s, &w);
+        assert_eq!(stopped_retirement(&held).as_deref(), Some(CARRIER));
+        assert!(stopped_retirement_hold(&held, "x").is_none(), "held");
+
+        let released = merged(
+            held,
+            &FoldWrites {
+                review_step: format!("{CAR}-review"),
+                body: json!({"hold": null, (crate::car::OPERATOR_STOP): null,
+                    (crate::car::RELEASE): {"by": "emp-david", "sha": H1}}),
+                expect: serde_json::Map::new(),
+            },
+        );
+        assert!(
+            stopped_retirement_hold(&released, "carrier car a4d3f84e was unlanded").is_none(),
+            "a person's release is held again"
+        );
+    }
+
+    /// REVIEW 36e38740 M1: the machine's own lift of a held-again hold
+    /// re-arms the once-mark, judged on the record as read, so a pass
+    /// killed after it leaves a car the next arrival can hold again; a
+    /// lift of a hold that was never held again writes only the hold. The
+    /// put-back after a failed marker spends the mark again under the hold
+    /// it restores, judged on what the lift left.
+    #[test]
+    fn the_machines_own_hold_lift_re_arms_the_once_mark() {
+        let s = stopped(true);
+        let held = merged(s, &stopped_retirement_hold(&stopped(true), "x").unwrap());
+        let review = format!("{CAR}-review");
+        let lift = retirement_hold_lift(&held, &review, MACHINE);
+        assert_eq!(lift.review_step, review);
+        assert_eq!(lift.body["hold"], Value::Null);
+        assert!(
+            lift.body[UNFOLDED].get(HELD_AGAIN).is_none(),
+            "{}",
+            lift.body
+        );
+        assert_eq!(lift.body[UNFOLDED]["from"], CARRIER, "{}", lift.body);
+        assert_eq!(
+            lift.expect.get(UNFOLDED),
+            Some(&held["steps"][0]["metadata"][UNFOLDED]),
+            "judged on the record as read"
+        );
+        assert_eq!(lift.expect[FOLDED_INTO], Value::Null);
+        assert!(lift.expect["hold"].is_string(), "{:?}", lift.expect);
+
+        let lifted = merged(held.clone(), &lift);
+        assert!(
+            stopped_retirement_hold(&lifted, "x").is_some(),
+            "killed after the lift, the next arrival holds it again"
+        );
+
+        let back = retirement_hold_put_back(&held, &lift).unwrap();
+        assert_eq!(back.review_step, review);
+        assert_eq!(back.body["hold"], held["steps"][0]["metadata"]["hold"]);
+        assert_eq!(
+            back.body[UNFOLDED], held["steps"][0]["metadata"][UNFOLDED],
+            "the mark is spent again under the hold"
+        );
+        assert_eq!(back.expect.get(UNFOLDED), Some(&lift.body[UNFOLDED]));
+        assert_eq!(back.expect["hold"], Value::Null);
+        assert_eq!(merged(lifted, &back), held, "put back exactly as read");
+
+        let plain = proved_fold();
+        let lift = retirement_hold_lift(&plain, &review, MACHINE);
+        assert_eq!(lift.body, json!({"hold": null}), "never held again");
+        assert!(!lift.expect.contains_key(UNFOLDED));
+        assert_eq!(
+            retirement_hold_put_back(&plain, &lift).unwrap().body,
+            json!({"hold": plain["steps"][0]["metadata"]["hold"]})
+        );
+        assert!(retirement_hold_put_back(&stopped(true), &lift).is_none());
+    }
+
+    /// Every key `w` was judged on reads on `c`'s review step as expected
+    /// (absent reads as `null`) — the compare the step merge door makes.
+    fn judged_true(c: &Value, w: &FoldWrites) -> bool {
+        let md = &c["steps"][0]["metadata"];
+        w.expect
+            .iter()
+            .all(|(k, v)| md.get(k).unwrap_or(&Value::Null) == v)
+    }
+
+    /// REVIEW 9f330d3b F1: held again once, then folded again through the
+    /// ordinary fold writes, which keep the old unfold record and its
+    /// held-again mark. The retirement's unfold replaces that record, so
+    /// a hold lift judged on the record the pass first read expects what
+    /// its own unfold replaced. Judged on the step as the unfold left it
+    /// ([`as_left_by`]), the lift and its put-back both hold.
+    #[test]
+    fn a_retirements_hold_lift_is_judged_on_the_step_its_unfold_left() {
+        let held = merged(
+            stopped(true),
+            &stopped_retirement_hold(&stopped(true), "x").unwrap(),
+        );
+        // Folded again under a claim of its own, so the record the unfold
+        // writes differs from the one it replaces — since the held-again
+        // mark rides into it with its hold (review 71ad5a3d F2), the same
+        // claim would rewrite an identical record and prove nothing here.
+        let fold = fold_writes(
+            &held,
+            &claimed_as(&held, carrier(), "t2"),
+            &proof_at(H1),
+            "t2",
+        )
+        .unwrap();
+        let refolded = merged(held, &fold);
+        assert!(
+            refolded["steps"][0]["metadata"][UNFOLDED]
+                .get(HELD_AGAIN)
+                .is_some(),
+            "the fold keeps the old record: {refolded}"
+        );
+
+        let unfold = retire_unfold(&refolded, crate::car_retire::LANDED_TWIN_SLUG).unwrap();
+        assert!(judged_true(&refolded, &unfold));
+        let left = as_left_by(&refolded, &unfold);
+        assert_eq!(
+            left,
+            merged(refolded.clone(), &unfold),
+            "as the door merges"
+        );
+
+        let review = format!("{CAR}-review");
+        assert!(
+            !judged_true(&left, &retirement_hold_lift(&refolded, &review, MACHINE)),
+            "judged on the first read, the lift expects the record its unfold replaced"
+        );
+        let lift = retirement_hold_lift(&left, &review, MACHINE);
+        assert!(judged_true(&left, &lift), "{:?}", lift.expect);
+        let lifted = merged(left.clone(), &lift);
+        assert!(lifted["steps"][0]["metadata"].get("hold").is_none());
+
+        let back = retirement_hold_put_back(&left, &lift).unwrap();
+        assert!(judged_true(&lifted, &back), "{:?}", back.expect);
+        assert_eq!(
+            merged(lifted, &back),
+            left,
+            "put back as the unfold left it"
+        );
+
+        assert_eq!(
+            as_left_by(
+                &refolded,
+                &FoldWrites {
+                    review_step: "no-such-step".into(),
+                    ..unfold
+                }
+            ),
+            refolded,
+            "no such step, nothing merged"
+        );
+    }
+
+    /// REVIEW 71ad5a3d F2: the held-again mark rides into a retirement's
+    /// fresh record only while the hold it guards stands — so the lift
+    /// takes both and the put-back restores both — and never once a
+    /// person's release spent it and a new hold (the new fold's) stands.
+    #[test]
+    fn a_retirements_unfold_carries_the_mark_only_with_its_hold() {
+        let mark_of = |c: &Value| {
+            retire_unfold(c, crate::car_retire::LANDED_TWIN_SLUG)
+                .unwrap()
+                .body[UNFOLDED]
+                .get(HELD_AGAIN)
+                .cloned()
+        };
+        let refold = |c: Value| {
+            let fold = fold_writes(&c, &claimed(&c, carrier()), &proof_at(H1), "t1").unwrap();
+            merged(c, &fold)
+        };
+        let held = merged(
+            stopped(true),
+            &stopped_retirement_hold(&stopped(true), "x").unwrap(),
+        );
+        let hold = held["steps"][0]["metadata"]["hold"].clone();
+
+        let refolded = refold(held.clone());
+        assert_eq!(mark_of(&refolded), Some(hold), "carried with its hold");
+        let review = format!("{CAR}-review");
+        let unfold = retire_unfold(&refolded, crate::car_retire::LANDED_TWIN_SLUG).unwrap();
+        let left = as_left_by(&refolded, &unfold);
+        let lift = retirement_hold_lift(&left, &review, MACHINE);
+        let lifted = merged(left.clone(), &lift);
+        assert!(
+            lifted["steps"][0]["metadata"][UNFOLDED]
+                .get(HELD_AGAIN)
+                .is_none(),
+            "the machine's lift takes it off: {lifted}"
+        );
+        let back = retirement_hold_put_back(&left, &lift).unwrap();
+        assert_eq!(
+            merged(lifted, &back),
+            left,
+            "and the put-back restores both"
+        );
+
+        let released = merged(
+            held.clone(),
+            &FoldWrites {
+                review_step: review.clone(),
+                body: json!({"hold": null, "release": {"by": "emp-david"}}),
+                expect: serde_json::Map::new(),
+            },
+        );
+        assert_eq!(mark_of(&refold(released)), None, "spent by a person");
+
+        let mut legacy = refolded;
+        legacy["steps"][0]["metadata"][UNFOLDED][HELD_AGAIN] = json!(true);
+        assert_eq!(mark_of(&legacy), Some(json!(true)), "an unnamed mark");
     }
 }

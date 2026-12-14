@@ -75,8 +75,16 @@ fn authored_copy(tmp: &tempfile::TempDir) -> PathBuf {
 /// to the `[[rule]]` table, which the `[[rule.do]]` sub-table ends, so
 /// the key is replaced in place (or inserted right after `name`) rather
 /// than appended at the end of the file.
+///
+/// Whether the file already HAS a `version` line is decided before the
+/// walk, not on reaching `name`: a file whose `version` sits further
+/// down the table (converge-on-merge.toml carries it after `when`, since
+/// design 3d91184f's station key bumped it to v2) otherwise got a second
+/// `version` inserted after `name` and the original replaced in place, a
+/// duplicate key the seed refused (gate 98993acf, 2026-12-10).
 fn bump_version(file: &Path, to: u32) -> String {
     let src = std::fs::read_to_string(file).expect("read the rule file");
+    let has_version = src.lines().any(|line| line.starts_with("version = "));
     let mut out = String::with_capacity(src.len() + 16);
     let mut written = false;
     for line in src.lines() {
@@ -87,7 +95,7 @@ fn bump_version(file: &Path, to: u32) -> String {
         }
         out.push_str(line);
         out.push('\n');
-        if !written && line.starts_with("name = ") {
+        if !has_version && line.starts_with("name = ") {
             out.push_str(&format!("version = {to}\n"));
             written = true;
         }
@@ -733,6 +741,7 @@ async fn a_name_the_seed_retired_is_free_for_a_tenant_to_take_over() {
         }],
         delay: None,
         version: product_version as u32,
+        station: None,
         why: Some("a cross-protocol reactor".into()),
     };
     let draft = create_draft(

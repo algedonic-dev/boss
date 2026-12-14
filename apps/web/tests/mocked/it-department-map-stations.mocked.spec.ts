@@ -14,8 +14,9 @@
 // router names for it.
 
 import { expect, test, type Page, type Route } from './_test';
+import { nextFrame, openedRequests, recordPageRequests } from './_helpers';
 import { RETIRED_ROUTES } from './_routes';
-import { YARD_REGIONS, YARD_STATUS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
+import { EMPLOYEE_DETAIL, YARD_REGIONS, YARD_STATUS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { notFoundBack } from '../../src/router';
 import { HELD_CARS_HREF, needHref } from '../../src/it/yard/human-needs';
 
@@ -191,6 +192,7 @@ test.describe('the boards that hold the release and cancel controls', () => {
   for (const response of ['refused', 'empty'] as const) {
     test(`the signals panel distinguishes an ops request read that is ${response}`, async ({ page }) => {
       await mocks(page);
+      await page.route(/\/api\/jobs\?kind=gate-run(?:&|$)/, (r) => json(r, { data: [], total: 0 }));
       await page.route(/\/api\/jobs\?kind=ops-request(?:&|$)/, (r) =>
         response === 'refused' ? json(r, { error: 'read refused' }, 403) : json(r, { data: [], total: 0 }));
       await page.goto('/alarms?at=track');
@@ -207,6 +209,34 @@ test.describe('the boards that hold the release and cancel controls', () => {
       }
     });
   }
+
+  test('a refused gate read shows unavailable while ops request signals remain visible', async ({ page }) => {
+    await mocks(page);
+    await page.route(/\/api\/jobs\?kind=gate-run(?:&|$)/, (r) => json(r, { error: 'read refused' }, 403));
+    await page.route(/\/api\/jobs\?kind=ops-request(?:&|$)/, (r) => json(r, {
+      data: [{
+        id: 'ops-signal-1', kind: 'ops-request', status: 'open', title: 'Measure host',
+        metadata: { verb: 'measure-host', host: 'worker', opened_at: '2026-09-19T04:00:00Z' },
+        steps: [],
+      }],
+      total: 1,
+    }));
+    await page.goto('/alarms?at=track');
+    const deck = board(page, 'deck');
+    await expect(deck.getByText('Gate signals unavailable')).toBeVisible();
+    await expect(deck.getByRole('button', { name: /measure-host requested on worker/ })).toBeVisible();
+    await expect(deck.getByText('quiet — no stamped step in the window')).toHaveCount(0);
+  });
+
+  test('a refused gate read cannot make a panel with no other signals look quiet', async ({ page }) => {
+    await mocks(page);
+    await page.route(/\/api\/jobs\?kind=gate-run(?:&|$)/, (r) => json(r, { error: 'read refused' }, 403));
+    await page.route(/\/api\/jobs\?kind=ops-request(?:&|$)/, (r) => json(r, { data: [], total: 0 }));
+    await page.goto('/alarms?at=track');
+    const deck = board(page, 'deck');
+    await expect(deck.getByText('Gate signals unavailable')).toBeVisible();
+    await expect(deck.getByText('quiet — no stamped step in the window')).toHaveCount(0);
+  });
 
   test('the track carries its deck and the trains in flight and the recent trains', async ({ page }) => {
     await mocks(page);
@@ -285,6 +315,210 @@ test.describe('the boards that hold the release and cancel controls', () => {
     await expect(row).toBeFocused();
     await expect(row).toBeInViewport();
     await expect(status.getByRole('row').filter({ hasText: 'fix/held-for-reds' })).not.toBeFocused();
+  });
+
+  // UNDO A FOLD FROM ITS ROW (design 2f75d67d Q1: "`boss car fold <car>
+  // --undo` (also a yard control)", backlog 6e6ab9ac). The control asks
+  // for the reason, calls the one door, shows the door's own words, and
+  // then says what the car reads as NOW: backlog d2940c88 measured that
+  // door answering "Nothing was written" after it had cleared the mark.
+  test.describe('a folded car is undone from its row', () => {
+    const CARRIER = 'a4d3f84e-0000-4000-8000-000000000000';
+    const FOLDED = {
+      id: 'c0ffee00-0000-4000-8000-000000000000', title: 'Warm the cache', branch: 'fix/folded',
+      reason: 'waiting on a node', red_trains: 0, parked_since: '2026-09-18T20:00:00Z', folded_into: CARRIER,
+    };
+    const UNFOLDED = {
+      ...FOLDED, folded_into: null,
+      release: { review: 'run-1', verdict: 'RELEASE', reviewed_sha: 'abc', head: 'abc', head_matches: true, releasable: true },
+    };
+    const WHY = 'the two changes no longer land together';
+
+    async function signedInAs(page: Page, role: string): Promise<void> {
+      await page.route(/\/api\/session$/, (r) => json(r, {
+        username: 'a@demo', employee_id: 'emp-001', role, policy_user: { id: 'emp-001', role },
+      }));
+      await page.route(EMPLOYEE_DETAIL, (r) => json(r, {
+        id: 'emp-001', name: 'A', email: 'a@demo', role, department: 'exec', hire_date: '2020-01-01',
+        status: 'active', location: 'HQ', employment_type: 'full-time', skills: [], certifications: [],
+      }));
+    }
+
+    /** The dock with FOLDED on it. `answer` is the door's, and the car
+     *  reads as `after` once it has been asked. Returns what was posted. */
+    async function dock(
+      page: Page,
+      role: string,
+      answer: Readonly<{ status: number; body: string }>,
+      after: unknown,
+    ): Promise<unknown[]> {
+      await mocks(page);
+      await signedInAs(page, role);
+      const asked: unknown[] = [];
+      await page.route(YARD_STATUS, (r) => json(r, { ...STATUS, held_cars: [asked.length > 0 ? after : FOLDED] }));
+      await page.route(/\/api\/jobs\/[^/]+\/unfold$/, (r) => {
+        expect(r.request().method()).toBe('POST');
+        expect(r.request().url()).toContain(`/api/jobs/${FOLDED.id}/unfold`);
+        asked.push(JSON.parse(r.request().postData() ?? 'null'));
+        return r.fulfill({ status: answer.status, body: answer.body });
+      });
+      await page.goto('/alarms?at=dock');
+      await expect(board(page, 'yard-status').getByRole('row').filter({ hasText: FOLDED.branch })).toBeVisible();
+      return asked;
+    }
+    const rowOf = (page: Page) => board(page, 'yard-status').getByRole('row').filter({ hasText: FOLDED.branch });
+
+    test('the reason is asked for, the door is asked once, and the row reads unfolded and releasable', async ({ page }) => {
+      const asked = await dock(page, 'platform-admin',
+        { status: 200, body: JSON.stringify({ car: FOLDED.id, carrier: CARRIER, claim: 'withdrawn', hold: FOLDED.reason }) }, UNFOLDED);
+      const row = rowOf(page);
+      await row.getByRole('button', { name: 'Undo fold' }).click();
+      const go = row.getByRole('button', { name: 'Undo this fold' });
+      await expect(go).toBeDisabled();
+      await row.getByRole('textbox').fill('   ');
+      await expect(go).toBeDisabled();
+      await row.getByRole('textbox').fill(WHY);
+      await go.click();
+      await expect(row).toContainText('fold into car a4d3f84e undone; its claim on that car: withdrawn');
+      await expect(row).toContainText('the car now reads: not folded, and held (waiting on a node)');
+      await expect(row.locator('.ys-fold')).toHaveCount(0);
+      await expect(row.getByRole('button', { name: /undo/i })).toHaveCount(0);
+      await expect(row.getByRole('button', { name: 'Release' })).toBeVisible();
+      expect(asked).toEqual([{ why: WHY, folded_into: CARRIER }]);
+    });
+
+    test('a refusal is the door’s words, and the fold that still stands can be asked about again', async ({ page }) => {
+      const refusal = 'boss car fold --undo: REFUSED — carrier car a4d3f84e is aboard train 11111111 with car c0ffee00\'s commits. Nothing was written.';
+      await dock(page, 'platform-admin', { status: 409, body: refusal }, FOLDED);
+      const row = rowOf(page);
+      await row.getByRole('button', { name: 'Undo fold' }).click();
+      await row.getByRole('textbox').fill(WHY);
+      await row.getByRole('button', { name: 'Undo this fold' }).click();
+      await expect(row).toContainText(`HTTP 409 — ${refusal}`);
+      await expect(row).toContainText('the car now reads: folded into car a4d3f84e');
+      await row.getByRole('button', { name: 'Undo fold' }).click();
+      // The reason already typed is not typed twice.
+      await expect(row.getByRole('textbox')).toHaveValue(WHY);
+    });
+
+    // Backlog d2940c88: the mark was cleared, and the answer says nothing
+    // was written. The row states both, and the same ask can be sent
+    // again, which is how the door finishes a stopped undo.
+    test('an answer that nothing was written is shown beside a car that reads unfolded', async ({ page }) => {
+      const asked = await dock(page, 'platform-admin', { status: 409, body: 'Nothing was written.' }, UNFOLDED);
+      const row = rowOf(page);
+      await row.getByRole('button', { name: 'Undo fold' }).click();
+      await row.getByRole('textbox').fill(WHY);
+      await row.getByRole('button', { name: 'Undo this fold' }).click();
+      await expect(row).toContainText('HTTP 409 — Nothing was written.');
+      await expect(row).toContainText('the car now reads: not folded, and held (waiting on a node)');
+      await row.getByRole('button', { name: 'Send the same undo again' }).click();
+      await expect.poll(() => asked).toEqual([
+        { why: WHY, folded_into: CARRIER },
+        { why: WHY, folded_into: CARRIER },
+      ]);
+    });
+
+    test('the door’s answer outlives the row when the car leaves the held lane', async ({ page }) => {
+      await dock(page, 'platform-admin', { status: 500, body: 'the undo was answered, but the car could not be read back' },
+        { ...FOLDED, id: 'other-car', branch: 'fix/other', folded_into: null });
+      await rowOf(page).getByRole('button', { name: 'Undo fold' }).click();
+      await rowOf(page).getByRole('textbox').fill(WHY);
+      await rowOf(page).getByRole('button', { name: 'Undo this fold' }).click();
+      const status = board(page, 'yard-status');
+      await expect(status).toContainText('HTTP 500 — the undo was answered, but the car could not be read back');
+      await expect(status).toContainText('not among the held cars');
+      await expect(rowOf(page)).toHaveCount(0);
+    });
+
+    test('a session without the release role is offered no undo, and still reads the fold', async ({ page }) => {
+      await dock(page, 'ceo', { status: 500, body: '' }, FOLDED);
+      await expect(rowOf(page).locator('.ys-fold')).toContainText('folded into car a4d3f84e');
+      await expect(rowOf(page).getByRole('button')).toHaveCount(0);
+    });
+
+    test('only a folded car offers an undo', async ({ page }) => {
+      await mocks(page);
+      await signedInAs(page, 'platform-admin');
+      await page.route(YARD_STATUS, (r) => json(r, { ...STATUS, held_cars: [FOLDED, { ...UNFOLDED, id: 'b', branch: 'fix/plain' }] }));
+      await page.goto('/alarms?at=dock');
+      await expect(rowOf(page).getByRole('button', { name: 'Undo fold' })).toBeVisible();
+      const plain = board(page, 'yard-status').getByRole('row').filter({ hasText: 'fix/plain' });
+      await expect(plain.getByRole('button', { name: 'Release' })).toBeVisible();
+      await expect(plain.getByRole('button', { name: /undo/i })).toHaveCount(0);
+    });
+
+    // A poll begun before the undo can answer after the read that follows
+    // it. Drawn last, it would put the fold back on a row that has none.
+    test('a yard read begun before the undo does not draw over the one after it', async ({ page }) => {
+      await recordPageRequests(page);
+      await page.clock.install();
+      const asked = await dock(page, 'platform-admin', { status: 200, body: JSON.stringify({ carrier: CARRIER, claim: 'withdrawn' }) }, UNFOLDED);
+      let answerOld!: () => void;
+      const old = new Promise<void>((resolve) => { answerOld = resolve; });
+      let polled = false;
+      await page.route(YARD_STATUS, async (r) => {
+        if (polled) return json(r, { ...STATUS, held_cars: [asked.length > 0 ? UNFOLDED : FOLDED] });
+        polled = true;
+        await old;
+        return json(r, { ...STATUS, held_cars: [FOLDED] });
+      });
+      await page.clock.runFor(15_001);
+      await expect.poll(() => polled).toBe(true);
+      await rowOf(page).getByRole('button', { name: 'Undo fold' }).click();
+      await rowOf(page).getByRole('textbox').fill(WHY);
+      await rowOf(page).getByRole('button', { name: 'Undo this fold' }).click();
+      await expect(rowOf(page)).toContainText('the car now reads: not folded');
+      answerOld();
+      // The late answer's body has been read and a frame painted since.
+      await expect.poll(async () =>
+        (await openedRequests(page)).filter((e) => YARD_STATUS.test(e.path)).every((e) => e.read),
+      ).toBe(true);
+      await nextFrame(page);
+      // One look, not a retried one: the next poll would repair the row
+      // before a retrying expectation gave up.
+      const now = await rowOf(page).innerText();
+      expect(now).toContain('the car now reads: not folded');
+      expect(now).not.toContain('folded into car');
+    });
+
+    // A held-car link focuses its row (focusHeldRow). The 15 s poll must
+    // not take the focus back out of the reason being typed.
+    test('a poll leaves the focus in the reason of a deep-linked car', async ({ page }) => {
+      await page.clock.install();
+      await dock(page, 'platform-admin', { status: 409, body: '' }, FOLDED);
+      let reads = 0;
+      await page.route(YARD_STATUS, (r) => { reads += 1; return json(r, { ...STATUS, held_cars: [FOLDED] }); });
+      await page.goto(needHref(FOLDED, { id: 'review', act: 'release' }));
+      await expect(rowOf(page)).toBeFocused();
+      await rowOf(page).getByRole('button', { name: 'Undo fold' }).click();
+      await rowOf(page).getByRole('textbox').fill(WHY);
+      for (const n of [2, 3]) {
+        await page.clock.runFor(15_001);
+        await expect.poll(() => reads).toBeGreaterThanOrEqual(n);
+      }
+      await expect(rowOf(page).getByRole('textbox')).toBeFocused();
+      await expect(rowOf(page).getByRole('textbox')).toHaveValue(WHY);
+    });
+
+    for (const width of [390, 1280]) {
+      test(`the reason and both buttons can be used at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await dock(page, 'platform-admin', { status: 409, body: 'Nothing was written.' }, FOLDED);
+        const row = rowOf(page);
+        await row.getByRole('button', { name: 'Undo fold' }).click();
+        const box = row.getByRole('textbox');
+        await expect(box).toBeFocused();
+        for (const el of [box, row.getByRole('button', { name: 'Undo this fold' }), row.getByRole('button', { name: 'Cancel' })]) {
+          const at = (await el.boundingBox())!;
+          expect(at.x).toBeGreaterThanOrEqual(0);
+          expect(at.x + at.width).toBeLessThanOrEqual(width);
+        }
+        expect((await box.boundingBox())!.width).toBeGreaterThanOrEqual(200);
+        await row.getByRole('button', { name: 'Cancel' }).click();
+        await expect(box).toHaveCount(0);
+      });
+    }
   });
 
   for (const station of ['gates', 'shed', 'arrivals', 'receiving', 'marshalling', 'shop-floor', 'sensors']) {

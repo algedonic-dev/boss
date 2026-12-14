@@ -8,7 +8,8 @@
 # `step.ready.*` is a NATS single-token wildcard for every step kind.
 [[rule]]
 name = "notify-assignee-on-step-ready"
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A CROSS-DOMAIN reaction: a step becoming ready must reach a human's
 inbox, and the inbox is the messages domain, not part of any

@@ -118,6 +118,7 @@ pub(super) fn shed(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     let mut unobserved_now = Vec::new();
     let mut overdue_now = Vec::new();
     let mut seen_now = Vec::new();
+    let mut probe_advisories = Vec::new();
     let mut recorded_waits = Vec::new();
     let mut unqualified_waits = Vec::new();
     for (job, steps) in &awaiting {
@@ -134,6 +135,12 @@ pub(super) fn shed(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
             .and_then(Value::as_str)
             .unwrap_or(j.title.as_str());
         let age_seconds = proof_opened_at(j).map(|opened| (inputs.now - opened).num_seconds());
+        if let Some(why) = super::stale_proof::probe_key_advisory(&j.metadata) {
+            probe_advisories.push(format!("{branch} — {why}"));
+        }
+        if let Some(why) = super::stale_proof::probe_path_advisory(&j.metadata) {
+            probe_advisories.push(format!("{branch} — {why}"));
+        }
         match proof_fault(&j.metadata, age_seconds) {
             Some(ProofFault::Unproven) => unproven.push(branch),
             Some(ProofFault::Unread) => unread.push(branch),
@@ -503,7 +510,7 @@ pub(super) fn shed(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     } else {
         why
     };
-    let settled = match decided_by {
+    let mut settled = match decided_by {
         Some((band, since, measured)) => settle(
             vec![Finding::new(band, since, measured, why)],
             String::new(),
@@ -511,6 +518,12 @@ pub(super) fn shed(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
         ),
         None => settle(Vec::new(), why, inputs.now),
     };
+    // The scan can name keys the probe builds itself. Show the reading
+    // alongside the settled explanation and keep the decision above.
+    if !probe_advisories.is_empty() {
+        settled.why.push_str("; ");
+        settled.why.push_str(&probe_advisories.join("; "));
+    }
     // THE SHED'S THREE PLACES (the rest of decision 5), disjoint and
     // summing to the head: the review drew five wagons under SHED 11,
     // and with these the region map can say which place its slice

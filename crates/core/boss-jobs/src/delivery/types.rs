@@ -58,6 +58,14 @@ pub struct DeliveryPolicyRow {
     /// so a row served before the column existed reads the same bound.
     #[serde(default = "default_held_review_bound")]
     pub held_review_bound: i32,
+    /// Cars waiting for a gate bay under which the gates' buffer is short
+    /// (backlog 9dbac3e7; fb016721, David 2026-12-03: "we like to have at
+    /// least a few cars always waiting", 3 to start, his to tune). The yard
+    /// serves it beside the cars waiting as `gates.floor`; the conductor
+    /// does not read it. Defaults to the column's own DEFAULT, so a row
+    /// served before the column existed reads the same floor.
+    #[serde(default = "default_gate_queue_floor")]
+    pub gate_queue_floor: i32,
     // NO GATE CAPACITY HERE. `gate_max_concurrent` was this row's until
     // policy v11; since item 0a78f8f8 (factory taxonomy M2) the capacity
     // is the `bays` of the `gates` equipment station
@@ -101,6 +109,18 @@ pub fn default_held_review_bound() -> i32 {
     DEFAULT_HELD_REVIEW_BOUND
 }
 
+/// The gates' queue floor a row that does not state one carries — the
+/// migration's column DEFAULT
+/// (`20261203230000-the-gates-keep-a-queue-floor.sql`), one constant
+/// (CLAUDE.md §9a). Three is the start David agreed on 2026-12-03 (one per
+/// gate bay): read at 20:17Z that day, 2 of 3 bays ran with 0 queued and
+/// 2 of 4 builder slots in use while about 1,300 build steps were ready.
+pub const DEFAULT_GATE_QUEUE_FLOOR: i32 = 3;
+
+pub fn default_gate_queue_floor() -> i32 {
+    DEFAULT_GATE_QUEUE_FLOOR
+}
+
 pub fn resident_gate_queue(raw: &str) -> Result<bool, String> {
     match raw {
         "legacy" => Ok(false),
@@ -112,9 +132,9 @@ pub fn resident_gate_queue(raw: &str) -> Result<bool, String> {
 }
 
 impl DeliveryPolicyRow {
-    /// Every budget, named as its column is — the ten values the table
+    /// Every budget, named as its column is — the eleven values the table
     /// CHECKs above 0.
-    pub fn budgets(&self) -> [(&'static str, i32); 10] {
+    pub fn budgets(&self) -> [(&'static str, i32); 11] {
         [
             ("max_red_trains", self.max_red_trains),
             ("stall_hours", self.stall_hours),
@@ -126,6 +146,7 @@ impl DeliveryPolicyRow {
             ("ci_host_floor_gb", self.ci_host_floor_gb),
             ("car_gate_age_bound_mins", self.car_gate_age_bound_mins),
             ("held_review_bound", self.held_review_bound),
+            ("gate_queue_floor", self.gate_queue_floor),
         ]
     }
 }

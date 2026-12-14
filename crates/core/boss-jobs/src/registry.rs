@@ -10,13 +10,13 @@
 //! `status = Active` at a time, enforced by a partial unique index
 //! on the Postgres side and by an invariant in the in-memory adapter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::step_registry::{Completion, StepRegistry};
 use async_trait::async_trait;
 use boss_core::actor::ActorId;
-use boss_core::job::{Assurance, JobId, Step, StepId, StepStatus, Subject};
+use boss_core::job::{Assurance, Job, JobId, Step, StepId, StepStatus, Subject};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -240,6 +240,9 @@ pub struct StepSpec {
     /// editable live like `claimable`: declaring it is a Workflow edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_class: Option<ExecutorClass>,
+    /// Record predicates carried by steps admitted under this version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eligibility: Vec<crate::eligibility::Predicate>,
     #[serde(default)]
     pub metadata_defaults: serde_json::Value,
 }
@@ -1709,6 +1712,70 @@ pub fn reevaluate(
     advance(spec, steps, &pairing, subject, job_metadata)
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum FrameReadinessError {
+    #[error("station frame is pinned to another packet")]
+    PacketMismatch,
+    #[error("station frame has already returned")]
+    ReturnedFrame,
+    #[error("station frame is pinned to {kind}@v{version}")]
+    WorkflowMismatch { kind: String, version: i32 },
+    #[error("station frame must admit exactly the steps of its pinned workflow")]
+    StepCount,
+    #[error("station frame step {0} is missing, duplicated, or does not match its pinned spec")]
+    StepIdentity(StepId),
+}
+
+/// Run the readiness fixpoint for the current frame from audit replay (ac03ddee).
+/// The caller supplies the exact pinned workflow, even if it has since retired.
+/// Only admitted step IDs participate. The returned indices refer to the input
+/// packet rows, and all identity checks happen before any status changes.
+pub fn reevaluate_station_frame(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &mut [Step],
+) -> Result<Vec<usize>, FrameReadinessError> {
+    let admitted = &frame.admitted;
+    if admitted.job_id != job.id {
+        return Err(FrameReadinessError::PacketMismatch);
+    }
+    if frame.returned.is_some() {
+        return Err(FrameReadinessError::ReturnedFrame);
+    }
+    if spec.kind != admitted.workflow_kind || spec.version != admitted.workflow_version {
+        return Err(FrameReadinessError::WorkflowMismatch {
+            kind: admitted.workflow_kind.clone(),
+            version: admitted.workflow_version,
+        });
+    }
+    if admitted.step_ids.is_empty() || admitted.step_ids.len() != spec.steps.len() {
+        return Err(FrameReadinessError::StepCount);
+    }
+    let mut by_id = HashMap::with_capacity(admitted.step_ids.len());
+    for (index, &id) in admitted.step_ids.iter().enumerate() {
+        if id.inner().as_uuid().is_nil() || by_id.insert(id, index).is_some() {
+            return Err(FrameReadinessError::StepIdentity(id));
+        }
+    }
+    let mut pairing = vec![None; spec.steps.len()];
+    for (index, step) in steps.iter().enumerate() {
+        let Some(&spec_index) = by_id.get(&step.id) else {
+            continue;
+        };
+        if step.job_id != job.id
+            || step.spec_slug.as_deref() != Some(spec.steps[spec_index].title.as_str())
+            || pairing[spec_index].replace(index).is_some()
+        {
+            return Err(FrameReadinessError::StepIdentity(step.id));
+        }
+    }
+    if let Some(index) = pairing.iter().position(Option::is_none) {
+        return Err(FrameReadinessError::StepIdentity(admitted.step_ids[index]));
+    }
+    Ok(advance(spec, steps, &pairing, &job.subject, &job.metadata))
+}
+
 /// The engine's own fixpoint, with no report of the shape it ran over:
 /// [`reevaluate`] warns about a diverged shape once per write and then
 /// calls this; [`moves_owed`] calls it every few minutes over every open
@@ -1849,6 +1916,13 @@ pub(crate) fn merge_metadata(defaults: &serde_json::Value, step: &StepSpec) -> s
     if let serde_json::Value::Object(m) = &mut merged {
         // The declaration comes from the schema, never metadata_defaults.
         m.remove(crate::credential_executor::KEY);
+        m.remove(crate::eligibility::WORKFLOW_KEY);
+        if !step.eligibility.is_empty() {
+            m.insert(
+                crate::eligibility::WORKFLOW_KEY.into(),
+                serde_json::json!(step.eligibility),
+            );
+        }
         // Only a PRINCIPAL is the credential door's (design f623e425): an
         // executor KIND (`role:`/`model:`/`equipment:`, factory taxonomy
         // M3) projected here would admit no caller at all.
@@ -2439,6 +2513,215 @@ impl StationRoster {
         crate::workflow_lint::gate_viability_at(spec, self.for_spec(spec)?)
             .map_err(WorkflowError::Unviable)
     }
+
+    /// The parents of the active stations admitting with `kind`, each with
+    /// those children's stable ids: who must accept a changed contract.
+    fn admitting_parents(&self, kind: &str) -> BTreeMap<String, Vec<String>> {
+        let mut parents = BTreeMap::<String, Vec<String>>::new();
+        if let Self::Rows(rows) = self {
+            for row in crate::station_tree::tree_rows(rows)
+                .into_iter()
+                .filter(|row| row.admits_with.as_deref() == Some(kind))
+            {
+                if let (Some(parent), Some(child)) = (row.parent.as_deref(), row.id.as_deref()) {
+                    parents
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .push(child.to_owned());
+                }
+            }
+        }
+        parents
+    }
+
+    /// The parent whose live routes a publication of `kind` reads: the
+    /// roster's one admitting parent, the one case a changed contract can
+    /// be accepted in. Two or more admitting parents stay refused.
+    fn parent_to_read(&self, kind: &str) -> Option<String> {
+        let parents = self.admitting_parents(kind);
+        match parents.len() {
+            1 => parents.into_keys().next(),
+            _ => None,
+        }
+    }
+
+    /// A publication may change the station's internals while the parent
+    /// still sees the same versioned interface (ac03ddee D9).
+    /// These baselines have already been read under the publication fence,
+    /// and `routes` holds the admitting parents' live route sets read
+    /// under it too: a changed interface is accepted when its parent's
+    /// live routes route every outcome of the new contract from the child
+    /// (aae79d4d, build point 4). An accepted change answers which
+    /// parent, route set version and publication accepted it, for the
+    /// publication's record (review 154383f8 F2).
+    fn gate_return_transition(
+        &self,
+        baselines: &[WorkflowSpec],
+        candidate: &WorkflowSpec,
+        routes: &ParentRoutes,
+    ) -> Result<Option<ContractAcceptance>, WorkflowError> {
+        use crate::station_returns::ReturnContract;
+
+        let kind = &candidate.kind;
+        let Some(baseline) = baselines.iter().find(|row| &row.kind == kind) else {
+            return Ok(None);
+        };
+        let Some(previous) = ReturnContract::read(baseline).map_err(|why| {
+            WorkflowError::Conflict(format!(
+                "{kind} has an unreadable published return contract: {why}"
+            ))
+        })?
+        else {
+            return Ok(None);
+        };
+        let Some(next) = ReturnContract::read(candidate).map_err(WorkflowError::Invalid)? else {
+            return Err(WorkflowError::Conflict(format!(
+                "{kind} cannot remove the published return contract v{}",
+                previous.version
+            )));
+        };
+        if next.version == previous.version && next.same_interface(&previous) {
+            return Ok(None);
+        }
+        if next.version <= previous.version {
+            return Err(WorkflowError::Conflict(format!(
+                "{kind} requires a return contract version greater than {} for this change",
+                previous.version
+            )));
+        }
+
+        let parents = self.admitting_parents(kind);
+
+        // A live route set accepts outcome NAMES; the fields each outcome
+        // guarantees are the rest of the contract the parent agreed to (D9
+        // of design ac03ddee: "its outcomes and their required fields").
+        // So a raise that keeps an outcome and drops one of its required
+        // fields is not the parent's to accept by routes it published
+        // before that contract existed, and stays refused as main refused
+        // every raise (review 154383f8 F1). The road to withdraw a field
+        // is a new outcome name, which the parent must then route. Added
+        // fields and dropped outcomes weaken no guarantee.
+        for prior in &previous.outcomes {
+            let Some(kept) = next.outcomes.iter().find(|o| o.outcome == prior.outcome) else {
+                continue;
+            };
+            if let Some(field) = prior
+                .required_fields
+                .iter()
+                .find(|field| !kept.required_fields.contains(field))
+            {
+                let parent = match parents.first_key_value() {
+                    Some((parent, _)) => format!("parent station `{parent}`"),
+                    None => "its parent".to_owned(),
+                };
+                return Err(WorkflowError::Conflict(format!(
+                    "{kind} return contract v{} withdraws required field `{field}` from \
+                     outcome `{}`, which {parent} routes on; withdraw it under a new \
+                     outcome name the parent routes",
+                    next.version, prior.outcome
+                )));
+            }
+        }
+
+        // A changed interface waits for the parent's recorded routing
+        // decision: its live route set, which may route a forthcoming
+        // contract's outcomes before that contract is published
+        // (`StationRouteSet::validate`).
+        let reason = match (parents.first_key_value(), parents.len()) {
+            (Some((parent, children)), 1) => {
+                match parent_accepts(parent, children, &next, routes.get(parent)) {
+                    Ok(accepted) => return Ok(Some(accepted)),
+                    Err(why) => format!(
+                        "{kind} return contract v{} awaits acceptance by parent station \
+                         `{parent}`: {why}",
+                        next.version
+                    ),
+                }
+            }
+            (None, _) => format!(
+                "{kind} return contract v{} requires parent acceptance and no admitting parent could be read",
+                next.version
+            ),
+            (Some(_), count) => format!(
+                "{kind} return contract v{} requires acceptance by {count} admitting parents",
+                next.version
+            ),
+        };
+        Err(WorkflowError::Conflict(reason))
+    }
+}
+
+/// Each admitting parent's live route set as a publication read it, or
+/// why it could not be read (aae79d4d). A publication reads at most one:
+/// see [`StationRoster::parent_to_read`].
+pub(crate) type ParentRoutes = BTreeMap<String, Result<Option<LiveRoutes>, String>>;
+
+/// A live route set with the id of the publication event that made it
+/// live, as `StationRegistry::live_routing` serves it.
+pub(crate) type LiveRoutes = (uuid::Uuid, crate::station_routes::StationRouteSet);
+
+/// Which parent's live routes accepted a raised return contract: the
+/// parent, the admitting children, the route set version and the
+/// publication event that made it live. Recorded as `_accepted_by` on the
+/// `jobs.kind.published` event, as the frame pop pins `parent_route`
+/// (review 154383f8 F2). Bounded: one parent, its admitting children.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct ContractAcceptance {
+    parent: String,
+    children: Vec<String>,
+    routes_version: i32,
+    publication: uuid::Uuid,
+}
+
+/// The publication event of a contract raise names what accepted it; a
+/// publication that raised none is left as it was. `_accepted_by` rides
+/// beside `_actor`: WorkflowSpec readers ignore unknown keys.
+fn record_acceptance(
+    mut event: boss_core::event::Event,
+    accepted: Option<&ContractAcceptance>,
+) -> boss_core::event::Event {
+    if let (Some(accepted), Some(payload)) = (accepted, event.payload.as_object_mut()) {
+        payload.insert(
+            "_accepted_by".into(),
+            serde_json::to_value(accepted).unwrap_or_default(),
+        );
+    }
+    event
+}
+
+/// Whether `parent`'s live routes accept contract `next` from each of
+/// `children`: every outcome of the new contract has a route. A route set
+/// that cannot be read, or none published, accepts nothing.
+fn parent_accepts(
+    parent: &str,
+    children: &[String],
+    next: &crate::station_returns::ReturnContract,
+    live: Option<&Result<Option<LiveRoutes>, String>>,
+) -> Result<ContractAcceptance, String> {
+    use crate::station_routes::ReturnRoute;
+
+    let (publication, live) = match live {
+        None => return Err("its live route set was not read".into()),
+        Some(Err(why)) => return Err(format!("its live route set could not be read: {why}")),
+        Some(Ok(None)) => return Err("it has no live route set".into()),
+        Some(Ok(Some((publication, live)))) => (*publication, live),
+    };
+    for child in children {
+        for outcome in &next.outcomes {
+            if live.resolve_return(parent, child, &outcome.outcome)? == ReturnRoute::Unrouted {
+                return Err(format!(
+                    "its live route set v{} does not route outcome `{}` from child `{child}`",
+                    live.version, outcome.outcome
+                ));
+            }
+        }
+    }
+    Ok(ContractAcceptance {
+        parent: parent.to_owned(),
+        children: children.to_vec(),
+        routes_version: live.version,
+        publication,
+    })
 }
 
 fn gate_new_durable_declarations(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
@@ -2640,8 +2923,8 @@ impl InMemoryWorkflows {
         self
     }
 
-    /// Judge every publish's station references — a `station` audience,
-    /// an `owner` — against `stations`' active rows, as the Pg adapter
+    /// Judge every publish's station references — a `station` audience, a
+    /// step's `at`, an `owner` — against `stations`' active rows, as the Pg adapter
     /// judges them against its own `stations` table (backlog e9bb77b3).
     /// Unwired, a runtime registry refuses a spec that names a station
     /// (`StationsUnavailable`) and a fixture leaves it unjudged.
@@ -2661,6 +2944,20 @@ impl InMemoryWorkflows {
             ),
             None => StationRoster::Unjudged,
         }
+    }
+
+    /// The live route set of `kind`'s one admitting parent, read through
+    /// the wired station registry (aae79d4d).
+    async fn parent_routes(&self, roster: &StationRoster, kind: &str) -> ParentRoutes {
+        let mut routes = ParentRoutes::new();
+        if let (Some(parent), Some(registry)) = (roster.parent_to_read(kind), &self.stations) {
+            let live = registry
+                .live_routing(&parent)
+                .await
+                .map_err(|error| error.to_string());
+            routes.insert(parent, live);
+        }
+        routes
     }
 
     /// Every event a write method recorded, in write order — the
@@ -2939,6 +3236,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
         // Read before the row lock: the roster read is async, and the
         // lock below is a std mutex held across no await.
         let stations = self.station_roster().await;
+        let routes = self.parent_routes(&stations, kind).await;
         let _publishing = self.publishing.lock().await;
         let latest = |rows: &HashMap<(String, i32), WorkflowSpec>| {
             rows.values()
@@ -2946,7 +3244,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
                 .max_by_key(|r| r.version)
                 .cloned()
         };
-        let (latest_draft, judged) = {
+        let (latest_draft, judged, accepted) = {
             let rows = self.rows.lock().unwrap();
 
             // Find the latest draft for this kind.
@@ -2963,10 +3261,9 @@ impl WorkflowRegistry for InMemoryWorkflows {
                 .cloned()
                 .collect::<Vec<_>>();
             judge_publication(snapshot.as_ref(), &active, &latest_draft)?;
-            (
-                latest_draft,
-                crate::publish_passkey::baselines(rows.values()),
-            )
+            let baselines = crate::publish_passkey::baselines(rows.values());
+            let accepted = stations.gate_return_transition(&baselines, &latest_draft, &routes)?;
+            (latest_draft, baselines, accepted)
         };
         // The guard is async (it may read), so it runs with the row lock
         // released — and the flip below goes ahead only over exactly the
@@ -2995,10 +3292,13 @@ impl WorkflowRegistry for InMemoryWorkflows {
         row.status = WorkflowStatus::Active;
         let promoted = row.clone();
         drop(rows);
-        self.record(crate::events::workflow_registry_event(
-            crate::events::WORKFLOW_PUBLISHED,
-            actor,
-            &promoted,
+        self.record(record_acceptance(
+            crate::events::workflow_registry_event(
+                crate::events::WORKFLOW_PUBLISHED,
+                actor,
+                &promoted,
+            ),
+            accepted.as_ref(),
         ));
         Ok(promoted)
     }
@@ -3178,10 +3478,12 @@ impl WorkflowRegistry for InMemoryWorkflows {
         let snapshot = self.publication_coverage.read().await?;
         // Same gate as `publish` — this path writes an active row
         // with no draft ever existing, so it needs its own check.
-        self.station_roster().await.gate(&spec)?;
+        let stations = self.station_roster().await;
+        stations.gate(&spec)?;
+        let routes = self.parent_routes(&stations, &spec.kind).await;
 
         let _publishing = self.publishing.lock().await;
-        let judged = {
+        let (judged, accepted) = {
             let rows = self.rows.lock().unwrap();
             let active = rows
                 .values()
@@ -3189,7 +3491,9 @@ impl WorkflowRegistry for InMemoryWorkflows {
                 .cloned()
                 .collect::<Vec<_>>();
             judge_publication(snapshot.as_ref(), &active, &spec)?;
-            crate::publish_passkey::baselines(rows.values())
+            let baselines = crate::publish_passkey::baselines(rows.values());
+            let accepted = stations.gate_return_transition(&baselines, &spec, &routes)?;
+            (baselines, accepted)
         };
         // As `publish_guarded`: the async guard runs unlocked, and the
         // write goes ahead only over the rows it judged.
@@ -3225,10 +3529,9 @@ impl WorkflowRegistry for InMemoryWorkflows {
         owned.remove(&key);
         drop(owned);
 
-        self.record(crate::events::workflow_registry_event(
-            crate::events::WORKFLOW_PUBLISHED,
-            actor,
-            &spec,
+        self.record(record_acceptance(
+            crate::events::workflow_registry_event(crate::events::WORKFLOW_PUBLISHED, actor, &spec),
+            accepted.as_ref(),
         ));
         Ok(spec)
     }
@@ -3375,6 +3678,47 @@ mod pg {
         publication_coverage: PublicationCoverage,
     }
 
+    pub(crate) async fn active_workflow_in<'e>(
+        exec: impl sqlx::PgExecutor<'e>,
+        kind: &str,
+        lock: bool,
+    ) -> Result<Option<WorkflowSpec>, WorkflowError> {
+        let suffix = if lock { " FOR SHARE" } else { "" };
+        let row: Option<Row> = sqlx::query_as(&format!(
+            "SELECT kind, version, status, label, description, category,
+                    subject_kinds, steps, metadata_schema, entitlements, metadata,
+                    on_complete_create, owning_team, authoring_job_id, created_at
+             FROM workflows WHERE kind = $1 AND status = 'active'{suffix}",
+        ))
+        .bind(kind)
+        .fetch_optional(exec)
+        .await
+        .map_err(|error| WorkflowError::Storage(error.to_string()))?;
+        row.map(row_to_spec).transpose()
+    }
+
+    /// The exact version a packet or frame is pinned to, whatever its
+    /// status now: a station frame returns on the protocol it was admitted
+    /// on, not on today's active row (ac03ddee D9).
+    pub(crate) async fn workflow_version_in<'e>(
+        exec: impl sqlx::PgExecutor<'e>,
+        kind: &str,
+        version: i32,
+    ) -> Result<Option<WorkflowSpec>, WorkflowError> {
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT kind, version, status, label, description, category,
+                    subject_kinds, steps, metadata_schema, entitlements, metadata,
+                    on_complete_create, owning_team, authoring_job_id, created_at
+             FROM workflows WHERE kind = $1 AND version = $2 FOR SHARE",
+        )
+        .bind(kind)
+        .bind(version)
+        .fetch_optional(exec)
+        .await
+        .map_err(|error| WorkflowError::Storage(error.to_string()))?;
+        row.map(row_to_spec).transpose()
+    }
+
     pub(crate) async fn active_rows_in<'e, E>(
         exec: E,
         category: Option<&str>,
@@ -3457,16 +3801,16 @@ mod pg {
 
         /// The roster `spec`'s station references are judged against: the
         /// active rows of the `stations` table in this registry's own
-        /// database, read through `exec` (backlog e9bb77b3). Read only when
-        /// the spec names a station and the mode judges one, so every
-        /// other publish costs no query.
+        /// database, read through `exec` (backlog e9bb77b3). A return
+        /// declaration also needs this read to name its admitting parent
+        /// if the proposed contract version changes.
         async fn station_roster<'e, E>(&self, exec: E, spec: &WorkflowSpec) -> StationRoster
         where
             E: sqlx::Executor<'e, Database = sqlx::Postgres>,
         {
-            if !self.publication_coverage.requires_stations()
-                || !crate::workflow_lint::names_a_station(spec)
-            {
+            let names_station_or_contract = crate::workflow_lint::names_a_station(spec)
+                || spec.metadata.get("returns").is_some();
+            if !self.publication_coverage.requires_stations() || !names_station_or_contract {
                 return StationRoster::Unjudged;
             }
             match crate::stations::active_station_rows_in(exec).await {
@@ -3474,6 +3818,47 @@ mod pg {
                 Err(e) => StationRoster::Unavailable(e.to_string()),
             }
         }
+    }
+
+    /// The live route set of `spec`'s one admitting parent, read in the
+    /// publication's transaction under its fence, when `spec` raises its
+    /// return contract's version over `baselines` (aae79d4d); no other
+    /// publication reads one, so a failed read cannot abort its
+    /// transaction. A route set goes live only behind the same fence
+    /// (`PgStations::publish_routing`), so a contract change and a route
+    /// set judged against each other's old versions cannot both commit.
+    async fn parent_routes_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        stations: &StationRoster,
+        baselines: &[WorkflowSpec],
+        spec: &WorkflowSpec,
+    ) -> ParentRoutes {
+        let mut routes = ParentRoutes::new();
+        if !raises_return_contract(baselines, spec) {
+            return routes;
+        }
+        if let Some(parent) = stations.parent_to_read(&spec.kind) {
+            let live = crate::stations::live_routing_in(tx, &parent)
+                .await
+                .map_err(|error| error.to_string());
+            routes.insert(parent, live);
+        }
+        routes
+    }
+
+    /// Whether publishing `candidate` over `baselines` raises its return
+    /// contract's version: the one transition that needs its parent's
+    /// acceptance (`StationRoster::gate_return_transition`).
+    fn raises_return_contract(baselines: &[WorkflowSpec], candidate: &WorkflowSpec) -> bool {
+        use crate::station_returns::ReturnContract;
+
+        let Some(baseline) = baselines.iter().find(|row| row.kind == candidate.kind) else {
+            return false;
+        };
+        matches!(
+            (ReturnContract::read(baseline), ReturnContract::read(candidate)),
+            (Ok(Some(previous)), Ok(Some(next))) if next.version > previous.version
+        )
     }
 
     async fn publication_fence(
@@ -3749,19 +4134,8 @@ mod pg {
         }
 
         async fn get_active(&self, kind: &str) -> Result<WorkflowSpec, WorkflowError> {
-            let row: Option<Row> = sqlx::query_as(
-                "SELECT kind, version, status, label, description, category,
-                        subject_kinds, steps, metadata_schema, entitlements, metadata,
-                        on_complete_create, owning_team, authoring_job_id, created_at
-                 FROM workflows
-                 WHERE kind = $1 AND status = 'active'",
-            )
-            .bind(kind)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-            row.map(row_to_spec)
-                .transpose()?
+            active_workflow_in(&self.pool, kind, false)
+                .await?
                 .ok_or_else(|| WorkflowError::NotFound(format!("no active kind: {kind}")))
         }
 
@@ -3971,9 +4345,8 @@ mod pg {
             // The publish gate, inside the transaction and against
             // the row we are about to promote — not against whatever
             // a caller happened to hand us.
-            self.station_roster(&mut *tx, &promoted)
-                .await
-                .gate(&promoted)?;
+            let stations = self.station_roster(&mut *tx, &promoted).await;
+            stations.gate(&promoted)?;
 
             // The guard reads the same rows, under the same table lock
             // (`publication_fence`), so no publish can move the live row
@@ -3981,6 +4354,8 @@ mod pg {
             let active = active_in_tx(&mut tx).await?;
             judge_publication(snapshot.as_ref(), &active, &promoted)?;
             let baselines = passkey_baselines(&mut tx).await?;
+            let routes = parent_routes_in(&mut tx, &stations, &baselines, &promoted).await;
+            let accepted = stations.gate_return_transition(&baselines, &promoted, &routes)?;
             passkey_edges_fence(&mut tx).await?;
             guard(baselines, promoted.clone()).await?;
 
@@ -4018,10 +4393,13 @@ mod pg {
             }
             promoted.status = WorkflowStatus::Active;
 
-            let event = crate::events::workflow_registry_event(
-                crate::events::WORKFLOW_PUBLISHED,
-                actor,
-                &promoted,
+            let event = record_acceptance(
+                crate::events::workflow_registry_event(
+                    crate::events::WORKFLOW_PUBLISHED,
+                    actor,
+                    &promoted,
+                ),
+                accepted.as_ref(),
             );
             boss_events::outbox::record_event_in_tx(&mut tx, &event)
                 .await
@@ -4323,11 +4701,6 @@ mod pg {
             now: DateTime<Utc>,
         ) -> Result<WorkflowSpec, WorkflowError> {
             let snapshot = self.publication_coverage.read().await?;
-            // Same gate as `publish` — refuse before opening the
-            // transaction, since nothing here can rescue an unviable
-            // spec.
-            self.station_roster(&self.pool, &spec).await.gate(&spec)?;
-
             let mut tx = self
                 .pool
                 .begin()
@@ -4335,9 +4708,20 @@ mod pg {
                 .map_err(|e| WorkflowError::Storage(e.to_string()))?;
             publication_fence(&mut tx).await?;
 
+            // Same gate as `publish`, read as it reads it: through the
+            // transaction, after the fence. The roster names the parent
+            // whose live routes accept a raised return contract, so one
+            // read before the fence could accept a child on the routes
+            // of a parent it had left while this publication waited
+            // (review 154383f8 F3).
+            let stations = self.station_roster(&mut *tx, &spec).await;
+            stations.gate(&spec)?;
+
             let active = active_in_tx(&mut tx).await?;
             judge_publication(snapshot.as_ref(), &active, &spec)?;
             let baselines = passkey_baselines(&mut tx).await?;
+            let routes = parent_routes_in(&mut tx, &stations, &baselines, &spec).await;
+            let accepted = stations.gate_return_transition(&baselines, &spec, &routes)?;
             passkey_edges_fence(&mut tx).await?;
             guard(baselines, spec.clone()).await?;
 
@@ -4361,10 +4745,13 @@ mod pg {
             .await
             .map_err(|e| WorkflowError::Storage(e.to_string()))?;
 
-            let event = crate::events::workflow_registry_event(
-                crate::events::WORKFLOW_PUBLISHED,
-                actor,
-                &spec,
+            let event = record_acceptance(
+                crate::events::workflow_registry_event(
+                    crate::events::WORKFLOW_PUBLISHED,
+                    actor,
+                    &spec,
+                ),
+                accepted.as_ref(),
             );
             insert_authored(&mut tx, &spec, authoring_job_id, &event).await?;
 
@@ -4632,6 +5019,10 @@ mod pg {
 
 #[cfg(feature = "postgres")]
 pub(crate) use pg::active_rows_in as active_workflow_rows_in;
+#[cfg(feature = "postgres")]
+pub(crate) use pg::active_workflow_in;
+#[cfg(feature = "postgres")]
+pub(crate) use pg::workflow_version_in;
 #[cfg(feature = "postgres")]
 pub use pg::{PgWorkflows, passkey_baselines, passkey_edges_fence};
 
@@ -5015,14 +5406,26 @@ mod tests {
             // hand-off, tenant facts the replaced literal never carried,
             // judged by station_tree::validate_protocol_subtree and pinned
             // in tests/station_tree.rs. Every other default matches.
+            //
+            // A step whose ONLY default is its placement had none in the
+            // literal, so taking the placement out leaves `{}` where the
+            // spec says null. That emptiness is this removal's own, and
+            // only that is read as absent: a step naming no placement
+            // keeps whatever it says, an authored `{}` included. Seven
+            // regenerate-deployment steps stand at estate this way, and
+            // gates 19dd0f21 and e4fdea5a went red on it (2026-12-12).
             let mut got_steps = serde_json::to_value(&got.steps).expect("bundle steps serialize");
             for step in got_steps.as_array_mut().into_iter().flatten() {
-                if let Some(defaults) = step
+                let Some(defaults) = step
                     .get_mut("metadata_defaults")
                     .and_then(|d| d.as_object_mut())
-                {
-                    defaults.remove(crate::station_tree::AT_KEY);
-                    defaults.remove(crate::station_tree::FULFILLED_BY_KEY);
+                else {
+                    continue;
+                };
+                let at = defaults.remove(crate::station_tree::AT_KEY);
+                let hand_off = defaults.remove(crate::station_tree::FULFILLED_BY_KEY);
+                if (at.is_some() || hand_off.is_some()) && defaults.is_empty() {
+                    step["metadata_defaults"] = serde_json::Value::Null;
                 }
             }
             let want_steps = serde_json::to_value(&want.steps).expect("spec steps serialize");
@@ -5549,6 +5952,148 @@ mod tests {
         assert_eq!(v1.status, WorkflowStatus::Retired);
         let current = reg.get_active("repair").await.unwrap();
         assert_eq!(current.version, 2);
+    }
+
+    fn return_contract_workflow(version: u32, extra_outcome: &str) -> WorkflowSpec {
+        let mut spec = seed_spec("station-return-test");
+        spec.metadata = serde_json::json!({
+            "returns": {
+                "version": version,
+                "outcomes": [{ "outcome": "done" }, { "outcome": extra_outcome }]
+            }
+        });
+        spec
+    }
+
+    #[tokio::test]
+    async fn station_return_publish_keeps_same_interface_and_refuses_an_unversioned_change() {
+        let registry = InMemoryWorkflows::for_fixture();
+        let actor = test_actor();
+        let mut spec = return_contract_workflow(1, "held");
+        registry
+            .create_draft(seed_spec(&spec.kind), &actor, Utc::now())
+            .await
+            .unwrap();
+        registry
+            .publish(&spec.kind, &actor, Utc::now())
+            .await
+            .unwrap();
+        registry
+            .create_draft(spec.clone(), &actor, Utc::now())
+            .await
+            .unwrap();
+        registry
+            .publish(&spec.kind, &actor, Utc::now())
+            .await
+            .unwrap();
+
+        spec.metadata["returns"]["outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        registry
+            .create_draft(spec.clone(), &actor, Utc::now())
+            .await
+            .unwrap();
+        let current = registry
+            .publish(&spec.kind, &actor, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(current.version, 3);
+
+        let changed = return_contract_workflow(1, "refused");
+        let draft = registry
+            .create_draft(changed, &actor, Utc::now())
+            .await
+            .unwrap();
+        let events_before = registry.recorded_events().len();
+        let refusal = registry
+            .publish(&spec.kind, &actor, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal, WorkflowError::Conflict(why) if why.contains("requires a return contract version greater than 1"))
+        );
+        assert_eq!(registry.get_active(&spec.kind).await.unwrap(), current);
+        assert_eq!(
+            registry
+                .get_version(&spec.kind, draft.version)
+                .await
+                .unwrap(),
+            draft
+        );
+        assert_eq!(registry.recorded_events().len(), events_before);
+    }
+
+    #[tokio::test]
+    async fn station_return_publish_authored_keeps_the_retired_contract_until_parent_accepts() {
+        use crate::station_queue::StationPredicate;
+        use crate::stations::{InMemoryStations, StationKind, StationMode, StationSpec};
+
+        let stations = Arc::new(InMemoryStations::new());
+        let mut child = StationSpec::draft(
+            "return-station",
+            "Return station",
+            StationKind::Group,
+            StationPredicate::default(),
+            Utc::now(),
+        );
+        child.status = WorkflowStatus::Active;
+        child.id = Some("return-station".into());
+        child.parent = Some("parent-station".into());
+        child.mode = Some(StationMode::Standing);
+        child.admits_with = Some("station-return-test".into());
+        stations.seed(child.clone()).unwrap();
+        let registry = InMemoryWorkflows::for_fixture().with_stations(stations.clone());
+        let actor = test_actor();
+        let spec = return_contract_workflow(1, "held");
+        registry
+            .publish_authored(spec.clone(), JobId::new(), &actor, Utc::now())
+            .await
+            .unwrap();
+        registry
+            .retire(&spec.kind, &actor, Utc::now())
+            .await
+            .unwrap();
+        let events_before = registry.recorded_events().len();
+
+        let bumped = return_contract_workflow(2, "refused");
+        let refusal = registry
+            .publish_authored(bumped, JobId::new(), &actor, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal, WorkflowError::Conflict(why) if why.contains("parent-station") && why.contains("accept"))
+        );
+        child.name = "second-return-station".into();
+        child.id = Some("second-return-station".into());
+        child.parent = Some("second-parent".into());
+        stations.seed(child).unwrap();
+        let refusal = registry
+            .publish_authored(
+                return_contract_workflow(2, "refused"),
+                JobId::new(),
+                &actor,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refusal, WorkflowError::Conflict(why)
+                if why.contains("2 admitting parents") && !why.contains("parent-station")));
+        let legacy = seed_spec(&spec.kind);
+        let refusal = registry
+            .publish_authored(legacy, JobId::new(), &actor, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal, WorkflowError::Conflict(why) if why.contains("cannot remove the published return contract"))
+        );
+        assert!(registry.get_active(&spec.kind).await.is_err());
+        assert_eq!(
+            registry.get_version(&spec.kind, 1).await.unwrap().status,
+            WorkflowStatus::Retired
+        );
+        assert_eq!(registry.recorded_events().len(), events_before);
     }
 
     #[tokio::test]
@@ -6459,6 +7004,130 @@ mod tests {
         let changed = reevaluate(&spec, &mut steps, &subject, &job_metadata);
         assert_eq!(changed, vec![1]);
         assert_eq!(steps[1].status, StepStatus::Ready);
+    }
+
+    fn frame_fixture() -> (
+        boss_core::job::Job,
+        WorkflowSpec,
+        crate::station_frames::StationFrame,
+        Vec<Step>,
+    ) {
+        use crate::station_frames::{FramePushed, StationFrame};
+        use boss_core::job::{Job, Priority};
+
+        let now = Utc::now();
+        let job = Job::new(
+            "parent",
+            Subject::new("account", "a-1"),
+            "One packet",
+            "agent",
+            Priority::Standard,
+            now.date_naive(),
+        );
+        let mut spec = fork_spec();
+        spec.version = 2;
+        spec.status = WorkflowStatus::Retired;
+        let materialize =
+            || materialize_steps(&spec, &job.subject, job.id, &job.metadata, StepId::new);
+        let mut other_steps = materialize();
+        let mut frame_steps = materialize();
+        let frame = StationFrame {
+            id: Uuid::new_v4(),
+            pushed_at: now,
+            admitted: FramePushed {
+                job_id: job.id,
+                station: "build".into(),
+                workflow_kind: spec.kind.clone(),
+                workflow_version: spec.version,
+                step_ids: frame_steps.iter().map(|step| step.id).collect(),
+            },
+            returned: None,
+        };
+        other_steps[0].status = StepStatus::Completed;
+        other_steps[0].metadata = serde_json::json!({ "outcome": "rejected" });
+        other_steps.append(&mut frame_steps);
+        (job, spec, frame, other_steps)
+    }
+
+    #[test]
+    fn station_frame_readiness_uses_only_its_admitted_step_ids() {
+        let (job, spec, frame, mut steps) = frame_fixture();
+        assert!(
+            reevaluate_station_frame(&job, &frame, &spec, &mut steps)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(steps[4].status, StepStatus::Pending);
+        assert_eq!(steps[5].status, StepStatus::Pending);
+
+        steps[3].status = StepStatus::Completed;
+        steps[3].metadata = serde_json::json!({ "outcome": "approved" });
+        // Stored packet iteration order need not match admission order.
+        steps.swap(0, 4);
+        let moved = reevaluate_station_frame(&job, &frame, &spec, &mut steps).unwrap();
+        assert_eq!(moved, [0, 5]);
+        assert_eq!(steps[0].status, StepStatus::Ready);
+        assert_eq!(steps[5].status, StepStatus::Skipped);
+        assert_eq!(steps[1].status, StepStatus::Pending);
+        assert_eq!(steps[2].status, StepStatus::Pending);
+        assert!(
+            reevaluate_station_frame(&job, &frame, &spec, &mut steps)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn station_frame_readiness_refuses_a_different_packet_workflow_or_returned_frame() {
+        use crate::station_frames::{FramePopped, RecordedReturn};
+
+        let (job, mut spec, mut frame, mut steps) = frame_fixture();
+        frame.admitted.job_id = JobId::new();
+        assert!(reevaluate_station_frame(&job, &frame, &spec, &mut steps).is_err());
+        frame.admitted.job_id = job.id;
+
+        spec.version += 1;
+        assert!(reevaluate_station_frame(&job, &frame, &spec, &mut steps).is_err());
+        spec.version -= 1;
+        spec.kind = "other".into();
+        assert!(reevaluate_station_frame(&job, &frame, &spec, &mut steps).is_err());
+        spec.kind.clone_from(&frame.admitted.workflow_kind);
+
+        frame.returned = Some(RecordedReturn {
+            event_id: Uuid::new_v4(),
+            at: frame.pushed_at,
+            returned: FramePopped {
+                job_id: job.id,
+                frame_id: frame.id,
+                terminal_step_id: steps[4].id,
+                outcome: "shipped".into(),
+                parent_route: None,
+            },
+        });
+        assert!(reevaluate_station_frame(&job, &frame, &spec, &mut steps).is_err());
+    }
+
+    #[test]
+    fn station_frame_readiness_refuses_uncertain_step_identity_before_changing_status() {
+        let (job, spec, frame, mut steps) = frame_fixture();
+        steps[3].status = StepStatus::Completed;
+        steps[3].metadata = serde_json::json!({ "outcome": "approved" });
+        let mut missing = steps.clone();
+        missing.pop();
+        let mut foreign = steps.clone();
+        foreign[5].job_id = JobId::new();
+        let mut slugless = steps.clone();
+        slugless[5].spec_slug = None;
+        let mut duplicate = steps.clone();
+        duplicate.push(steps[5].clone());
+        for rows in [&mut missing, &mut foreign, &mut slugless, &mut duplicate] {
+            assert!(reevaluate_station_frame(&job, &frame, &spec, rows).is_err());
+            assert_eq!(rows[4].status, StepStatus::Pending);
+        }
+        let mut malformed_frame = frame;
+        malformed_frame.admitted.step_ids[2] = malformed_frame.admitted.step_ids[1];
+        assert!(reevaluate_station_frame(&job, &malformed_frame, &spec, &mut steps).is_err());
+        assert_eq!(steps[4].status, StepStatus::Pending);
     }
 
     // ---- an absent metadata key in a `ready_when`, re-derived
@@ -8666,6 +9335,61 @@ mod title_expansion_tests {
         assert_eq!(
             expand_title("Inspect: {{ job.metadata.target }}", &subject(), &meta),
             "Inspect: {{ job.metadata.target }}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod done_flag_tests {
+    use super::*;
+
+    /// `protocol_conversion::cannot_fail` proves an inserted OR arm
+    /// harmless by reading `steps.<slug>.done` as a bool or absent on
+    /// every packet (3b0e241a). That is this context's shape, so it is
+    /// pinned here, where the shape is written: whatever a row's status
+    /// or metadata, its `done` is a JSON bool, and a step the packet
+    /// does not carry has no entry at all.
+    #[test]
+    fn a_done_flag_is_a_bool_on_every_packet() {
+        let spec = crate::seed_loader::load_workflows(platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .find(|w| w.kind == "backlog-item")
+            .expect("backlog-item is in the platform bundle");
+        let subject = Subject::new("custom", "x");
+        let mut steps = materialize_steps(
+            &spec,
+            &subject,
+            JobId::new(),
+            &serde_json::json!({}),
+            StepId::new,
+        );
+        let statuses = [
+            StepStatus::Pending,
+            StepStatus::Ready,
+            StepStatus::Active,
+            StepStatus::Completed,
+            StepStatus::Skipped,
+        ];
+        for (i, step) in steps.iter_mut().enumerate() {
+            step.status = statuses[i % statuses.len()];
+            // A row whose own metadata claims a `done` cannot change it.
+            step.metadata = serde_json::json!({ "done": "no" });
+        }
+        let dropped = steps.remove(1);
+        let pairing = pair_steps(&spec, &steps);
+        let ctx = build_context(&spec, &steps, &pairing, &subject, &serde_json::json!({}));
+        let carried = ctx["steps"].as_object().expect("steps is an object");
+        assert_eq!(carried.len(), steps.len());
+        for (slug, entry) in carried {
+            assert!(entry["done"].is_boolean(), "{slug}: {entry}");
+        }
+        let dropped_slug = dropped
+            .spec_slug
+            .expect("a materialized step names its slug");
+        assert!(
+            !carried.contains_key(&dropped_slug),
+            "a step the packet does not carry ({dropped_slug}) has no entry"
         );
     }
 }

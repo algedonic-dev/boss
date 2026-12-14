@@ -289,7 +289,9 @@ pub fn successor_body(decl: &Declaration, stale: &Json, id: &str, ctx: &Invocati
         "subject": {"subject_kind": subject_kind, "id": decl.subject},
         "title": title,
         "owner_id": format!("rule:{}", ctx.rule_name),
-        "priority": stale.get("priority").and_then(Json::as_str).unwrap_or("standard"),
+        // Word or number, as the read served it (design 67f17da0 D3).
+        "priority": boss_core::priority::on_wire(&stale["priority"])
+            .unwrap_or(boss_core::job::Priority::Standard),
         "status": "open",
         "metadata": metadata,
         "tags": ["dispatcher-spawned"],
@@ -656,6 +658,22 @@ mod tests {
         assert_eq!(body["metadata"][SUPERSEDES_KEY], STALE);
         assert!(body["metadata"].get("decided_2026_11_10").is_none());
         assert!(body["metadata"].get("drift_refresh").is_none());
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the successor
+    /// keeps the stale packet's priority whether the read served it as
+    /// the stored word or as the number; one it cannot read is standard.
+    #[test]
+    fn the_successor_keeps_a_served_priority_number_or_word() {
+        let with = |p: Json| {
+            let mut stale = held();
+            stale["priority"] = p;
+            successor_body(&decl(), &stale, "new-id", &ctx())["priority"].clone()
+        };
+        assert_eq!(with(json!("urgent")), json!("urgent"));
+        assert_eq!(with(json!(800)), json!("urgent"));
+        assert_eq!(with(json!(650)), json!(650));
+        assert_eq!(with(Json::Null), json!("standard"));
     }
 
     #[test]

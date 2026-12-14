@@ -11,8 +11,8 @@
 # ACTIVE row in the registry (boss-cli `urgent_first`), and the handler
 # reads the rest, so the conditions and the bound are one publish of one
 # row (`POST /api/dispatcher/rules`), with no deploy. The operating-rules
-# registry of design e41d96c6 is not built yet (269ef05b); when it is,
-# this row is its `urgent-first-exit`.
+# registry (design e41d96c6) serves the factory loop's seat-limit
+# wordings. Backlog 269ef05b tracks moving urgent-first exits there.
 #
 # THE ARGS ARE THE DECLARATION:
 #   - yields: the conditions urgent-first yields past, from a closed
@@ -26,7 +26,10 @@
 #     What another door refuses anyway (an open run, a car carrying the
 #     item, a landed answer, a packet wait) was never startable and is not
 #     a word here. An empty list opens no exit.
-#   - kinds, priorities: the packets whose ready steps are watched.
+#   - kinds, priorities: the packets whose ready steps are watched: a
+#     step an agent holds, and since backlog 8756ed61 (design 374a5dac,
+#     2026-12-12) a step of agent work nobody holds, named unowned, which
+#     is where the 6 h release below leaves an unrun claim.
 #   - pinned_hours, 6: the stall above was seven hours, and six is when an
 #     unrun urgent claim is already released (9788e22d). Counted from the
 #     later of the step's ready flip and its holder's nomination.
@@ -53,7 +56,8 @@ RECOVERED for the default window when none is left. The same row carries
 `yields`, the exits boss dispatch reads, so the skip and its alarm are
 one declaration.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-30" }
 [[rule.do]]
 handler = "jobs.urgent_pin_watch"

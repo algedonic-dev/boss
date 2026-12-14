@@ -68,7 +68,8 @@ const CP3_DISK: &str = "9430cd68-91a7-41e9-9bfb-7bcb98bc8cb1";
 /// more `get replicas` before it is gone, as a finalizer holds it.
 /// STUB_FORBIDDEN=1 answers every read as RBAC does; STUB_PATCH_FAIL=1
 /// refuses every patch; STUB_EMPTY=<resource> answers its get with exit 0
-/// and no bytes.
+/// and no bytes. STUB_CHANGE_SELECTOR=1 changes the volume's disk
+/// selector after the raise, while the new copy is becoming healthy.
 const STUB: &str = r#"#!/bin/sh
 case "$*" in
 '-n docker image inspect '*|'-n docker create '*|'-n docker rm '*) exit 0 ;;
@@ -129,6 +130,10 @@ case "$1 $2" in
     new=$(printf '%s' "$p" | jq -c '.[] | select(.op == "replace" and .path == "/spec/numberOfReplicas") | .value')
     cur=$(jq -c '.spec.numberOfReplicas' "$f")
     [ -n "$want" ] && [ "$want" = "$cur" ] || { echo "The request is invalid: the test operation failed" >&2; exit 1; }
+    jq -e --argjson patch "$p" '
+        . as $volume | all($patch[] | select(.op == "test"); . as $test |
+          $test.value == ($volume | getpath(($test.path | split("/") | .[1:]))))
+    ' "$f" >/dev/null || { echo "The request is invalid: a signed volume field changed" >&2; exit 1; }
     size=$(jq -r '.spec.size' "$f")
     jq --argjson n "$new" '.spec.numberOfReplicas = $n' "$f" > "$f.new" && mv "$f.new" "$f"
     if [ "$new" -gt "$cur" ]; then
@@ -138,6 +143,9 @@ case "$1 $2" in
         [ "${STUB_REBUILD:-}" = never ] && h=""
         add_replica "$v" "$v-r-e0e0e0e1" "$node" "$disk" "$h"
         charge "$disk" "$size"
+        if [ -n "${STUB_CHANGE_SELECTOR:-}" ]; then
+            jq '.spec.diskSelector = ["other-tag"]' "$f" > "$f.new" && mv "$f.new" "$f"
+        fi
     elif [ -n "${STUB_TRIM:-}" ]; then
         d=$(jq -r --arg r "$STUB_TRIM" '.[] | select(.metadata.name == $r) | .spec.diskID' "$S/replicas.json")
         remove_replica "$STUB_TRIM"
@@ -183,7 +191,7 @@ fn needs_tools() {
 fn volume(replicas: u64) -> Value {
     json!({
         "apiVersion": "longhorn.io/v1beta2", "kind": "Volume",
-        "metadata": {"name": VOL, "namespace": "longhorn-system"},
+        "metadata": {"name": VOL, "namespace": "longhorn-system", "uid": VOL},
         "spec": {"numberOfReplicas": replicas, "size": SIZE.to_string(),
                  "dataLocality": "disabled", "replicaSoftAntiAffinity": "ignored",
                  "replicaAutoBalance": "ignored", "dataEngine": "v1", "nodeID": "cp-1"},
@@ -308,6 +316,9 @@ impl Longhorn {
         l.setting("storage-over-provisioning-percentage", "100");
         l.setting("storage-minimal-available-percentage", "25");
         l.setting("replica-soft-anti-affinity", "false");
+        l.setting("replica-disk-soft-anti-affinity", "false");
+        l.setting("allow-empty-disk-selector-volume", "true");
+        l.setting("allow-empty-node-selector-volume", "true");
         l.setting("replica-auto-balance", "disabled");
         l
     }
@@ -815,8 +826,22 @@ fn a_volume_that_is_not_healthy_moves_nothing() {
     assert!(l.refused(&plan, &[]).contains("robustness degraded"));
     let mut v = volume(4);
     v["status"]["state"] = json!("detached");
-    l.volume(v);
+    l.volume(v.clone());
     assert!(l.refused(&plan, &[]).contains("not attached"));
+    // Every reason in one read, not the first (backlog c9cd261b): a
+    // detached volume whose targets are also short hears both.
+    v["status"]["robustness"] = json!("unknown");
+    v["spec"]["size"] = json!((1000 * GIB).to_string());
+    l.volume(v);
+    let out = l.refused(&plan, &[]);
+    assert!(
+        out.contains("reason 1 of 2 — ")
+            && out.contains("not attached")
+            && out.contains("reason 2 of 2 — ")
+            && out.contains("can take a")
+            && !out.contains("plan-sha256"),
+        "{out}"
+    );
     l.volume(volume(4));
 
     // A replica still rebuilding, a failed one, one being deleted.
@@ -1144,24 +1169,95 @@ fn a_volume_longhorn_would_trim_on_its_own_is_refused() {
 }
 
 #[test]
-fn a_volume_that_may_put_two_replicas_on_one_node_is_refused() {
-    let l = Longhorn::new("mvr-soft");
-    let plan = ["--plan", VOL, REP];
-    l.setting("replica-soft-anti-affinity", "true");
-    assert!(
-        l.refused(&plan, &[])
-            .contains("may place two replicas on one node")
+fn node_move_counts_two_selected_disks_on_one_node_as_two_places() {
+    let l = Longhorn::new("mvr-disk-places");
+    let mut nodes = l.read_state("lhnodes.json");
+    let target = disk(
+        "second",
+        "00000000-0000-0000-0000-000000000001",
+        800 * GIB,
+        0,
+        0,
     );
-    // The volume's own word wins over the setting, both ways.
+    let other = disk(
+        "other",
+        "00000000-0000-0000-0000-000000000002",
+        800 * GIB,
+        0,
+        0,
+    );
+    nodes[1] = lh_node(
+        "cp-2",
+        &[cp_disk("default-disk-cp2", CP2_DISK), target, other],
+    );
+    for (index, disk_name) in [
+        (0, "default-disk-cp1"),
+        (1, "default-disk-cp2"),
+        (1, "second"),
+        (2, "default-disk-cp3"),
+    ] {
+        nodes[index]["spec"]["disks"][disk_name]["tags"] = json!(["durable", "fast"]);
+    }
+    nodes[1]["spec"]["disks"]["other"]["tags"] = json!(["durable"]);
+    l.nodes(nodes);
     let mut v = volume(4);
-    v["spec"]["replicaSoftAntiAffinity"] = json!("disabled");
+    v["spec"]["diskSelector"] = json!(["durable", "fast"]);
+    // The volume's own values take precedence over the settings.
+    v["spec"]["replicaSoftAntiAffinity"] = json!("enabled");
+    v["spec"]["replicaDiskSoftAntiAffinity"] = json!("disabled");
     l.volume(v);
-    l.plan();
-    l.setting("replica-soft-anti-affinity", "false");
+    let (plan, hash) = l.plan();
+    let target_line = plan
+        .lines()
+        .find(|line| line.starts_with("targets:"))
+        .expect("the plan names its target");
+    assert!(
+        target_line.ends_with("00000000-0000-0000-0000-000000000001"),
+        "{plan}"
+    );
+    let out = l.run(
+        &[VOL, REP, &hash],
+        &[
+            ("STUB_NEW_NODE", "cp-2"),
+            ("STUB_NEW_DISK", "00000000-0000-0000-0000-000000000001"),
+        ],
+    );
+    let out_text = text(&out);
+    assert!(out.status.success(), "{out_text}");
+    let hits = effect_lines(&out_text);
+    assert_eq!(hits.len(), 1, "{out_text}");
+    assert!(hits[0].contains("4 distinct disks"), "{hits:?}");
+    assert_eq!(l.writes().len(), 3);
+}
+
+#[test]
+fn node_move_refuses_a_volume_that_allows_two_copies_on_one_disk() {
+    let l = Longhorn::new("mvr-same-disk");
     let mut v = volume(4);
     v["spec"]["replicaSoftAntiAffinity"] = json!("enabled");
+    v["spec"]["replicaDiskSoftAntiAffinity"] = json!("enabled");
     l.volume(v);
-    l.refused(&plan, &[]);
+    let out = l.refused(&["--plan", VOL, REP], &[]);
+    assert!(out.contains("same disk"), "{out}");
+}
+
+#[test]
+fn changed_placement_after_raise_keeps_the_extra_replica_and_deletes_nothing() {
+    let l = Longhorn::new("mvr-rule-drift");
+    let (_, hash) = l.plan();
+    let out = l.run(&[VOL, REP, &hash], &[("STUB_CHANGE_SELECTOR", "1")]);
+    let words = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{words}");
+    assert!(words.contains("signed move changed"), "{words}");
+    let writes = l.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(
+        writes[0].contains(r#"{"op":"test","path":"/spec/diskSelector","value":null}"#),
+        "{writes:?}"
+    );
+    assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 5);
+    assert!(l.replicas_now().iter().any(|copy| copy.starts_with(REP)));
+    assert!(effect_lines(&words).is_empty(), "{words}");
 }
 
 #[test]

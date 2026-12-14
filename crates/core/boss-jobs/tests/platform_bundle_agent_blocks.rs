@@ -83,6 +83,7 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "backlog-item/prove-delivery analyst $2.00 medium",
         "user-feedback/build builder $5.00 high",
         "user-feedback/draft-design analyst $2.00 medium",
+        "user-feedback/triage analyst $2.00 medium",
         "protocol-retro/collect analyst $2.00 medium",
         "protocol-retro/analyze analyst $2.00 medium",
         "protocol-retro/gaps analyst $2.00 medium",
@@ -184,6 +185,20 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "capacity-review/propose analyst $2.00 high",
         "capacity-review/place-and-bring-up analyst $2.00 high",
         "capacity-review/prove analyst $2.00 high",
+        // The weekly agent CLI version review (backlog be33c405): reads
+        // one pin, one release and the installed versions, and files an
+        // item when the pin is behind, no car, so the analyst setting at
+        // the lowest budget; medium, because "behind" is a judgement on
+        // what the pod and the image each run.
+        "agent-cli-version-review/compare analyst $1.00 medium",
+        // Marshalling (00fa31bf, design ac03ddee): the admission station's
+        // protocol sorts an admitted item into a car, data or a refusal;
+        // each step is an analyst's judgement over the items admitted.
+        "marshal-a-car/sort analyst $2.00 medium",
+        "marshal-a-car/assemble analyst $2.00 medium",
+        "marshal-a-car/form analyst $2.00 medium",
+        "marshal-a-car/route-data analyst $2.00 medium",
+        "marshal-a-car/refuse analyst $2.00 medium",
     ]
     .into_iter()
     .map(str::to_string)

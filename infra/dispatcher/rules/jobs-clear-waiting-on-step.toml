@@ -22,5 +22,7 @@ wake cannot live in either protocol row; it lives beside the close wake
 that does the same for a whole packet.
 """
 on_event = "step.done.*"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.clear_waiting"

@@ -40,5 +40,7 @@ naming the error, withdrawn by the next whole read. A tally in mode
 `off` watched nothing, so it neither raises nor withdraws.
 """
 schedule = { cadence = "hourly", anchor_date = "2026-10-01" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "policy.check.refusals.alarm"

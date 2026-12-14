@@ -29,7 +29,7 @@ const yardOf = (over: Partial<YardState> = {}): YardState => ({
   awaitingProof: [],
   publishing: [],
   cars: [],
-  packets: { trains: [], gateRuns: [] },
+  packets: { trains: [], gateRuns: [], gateRunsUnavailable: false },
   day: null,
   ...over,
 });
@@ -46,6 +46,7 @@ const statusOf = (over: Partial<YardStatus> = {}): YardStatus => ({
     threshold_met: false,
     summary: '',
     held_because: null,
+    board_in_progress: false,
     cooldown_remaining_minutes: null,
     last_board_at: null,
     last_board_reading: 'read',

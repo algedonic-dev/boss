@@ -22,10 +22,12 @@ history beside it rather than inlined. It stays hand-maintained
 because merging prose has nuance a generator cannot judge — but the
 `fold` step of the `design-doc` workflow makes updating it an
 obligation the protocol enforces rather than an intention somebody
-holds. Files under `docs/design/` are the legacy corpus, being
-translated into packets; a generated tree at release keeps `git grep`
-and the OSS install honest, and because it is generated nobody
-hand-edits it and it cannot drift.
+holds. Under `CLAUDE.md` §Design docs and design-doc Q6, living reading
+frames, contracts and governance rules under `docs/design/` stay
+hand-edited at their linked paths. Settled discussion residue folds into
+this decision record before the source file is retired. A new fold cites
+the deciding packet, a commit, or a legacy ID with its historical path
+and commit. (decided: f60d96e8)
 
 ---
 
@@ -499,6 +501,21 @@ re-evaluation is incremental. The predicate DSL is a tiny custom
 language shared verbatim with the dispatcher's `when` clauses and
 handler args.
 
+**Withdrawal is an explicit, guarded terminal.** Design `38c476bb`
+requires a protocol to declare its any-state `withdrawn` outcome and
+order its prerequisites. The server binds the decision to the pinned
+protocol and current row versions. It records the terminal, remaining
+step skips, closure and audit evidence atomically. A failed guard leaves
+the packet untouched, and replay of the same decision is idempotent.
+Active claims, holds and outstanding human obligations block the
+transition. David approved an exception for obligations directly
+assigned to the person withdrawing the packet. Fresh passkey presence
+must bind that exact withdrawal and the obligation versions it satisfies.
+Role-assigned obligations and another person's obligations still block
+the transition. The audit record links the presence evidence. Abort has
+its own contract. Decided, with implementation open on 2026-12-09 in
+`95278f6a` ahead of enabling the any-state terminal in `4e6db83b`.
+
 **A closed record on another packet is checked by the actor that
 relies on it, not by `ready_when`** (design-doc *Make closed native
 evidence a Workflow readiness condition*, `69c0ace7`, David
@@ -740,6 +757,20 @@ patches the source as two writes. The live caller waits on `64af6113`,
 because replay re-judges a stored receipt with today's `decide`; design
 `5159fa71` settles that replay, and `f375ae85` stays open.
 
+Decision `5159fa71` versions the pure historical interpretation of a
+translation separately from the receipt wire version and pinned
+protocol. That interpretation includes validation, command equality,
+digests and codecs. Receipt v1 keeps its shape and selects decision v1.
+Receipt v2 and its reciprocal link require a matching explicit version.
+Qualified readers precede any v2 writer. The server chooses the version
+for new writes and uses the recorded one to reconcile an exact retry.
+Replay checks the complete source and step preimage at the first source
+sibling, ordered state facts and original provenance. Unsupported or
+contradictory versions stop the rebuild and preserve the prior
+projection. As of 2026-12-03, receipt validation still uses the current
+`decide` and the receipt carries only its wire version. Backlog
+`64af6113` owns the historical interpretation.
+
 The brewery's `wholesale-keg-order` is the worked example of
 agent-gated fulfillment: an `availability-gate` reads finished-goods
 for the order's lines and forks fulfill|backorder — an order the cooler
@@ -945,6 +976,25 @@ that helper, and the scratch area (`boss_jobs::scratch`, pinned by
 `files.ref.pinned` fact and its GC skip, the repair door, the sensor, and
 the two specimen runs — backlog `4f8783fb` holds them. As of 2026-11-27,
 budget refusals name the reviewed migration tracked in that backlog.
+
+**Run the first live externalisation on one packet.** David approved
+design `e63fd428` on 2026-12-08. Land `065b9d3c` first so replay
+checks that the evidence artifact exists. Then run the dry run and the
+live externalisation on `6cd6c935` alone. Read the resulting record
+back, verify the hash, and retain the original pin before handling the
+other packets at or above half the bound. Each packet keeps its original
+pinned. Backlog `4f8783fb` tracks live acceptance and the per-packet
+evidence.
+
+**Both events of a conditional metadata write meet the event bound.**
+Design `cb6acfcc` (backlog `4d0c2935`). The row still determines growth.
+The receipt carries its own copy of the row and the command, so the
+adapters also check its encoded size against the hard bound. A receipt
+over the bound returns the existing budget refusal before the row,
+receipt, or events are written. Accepted commands still replay their
+original receipt. The externalisation door can move eligible evidence
+but cannot move metadata declared by the pinned workflow, including
+guarded or immutable bindings.
 
 **A step may name a list of people as its audience.** Design `a00427ab`
 (backlog 4c550a4a): the ops runner can assign a rendered approval only when
@@ -1246,7 +1296,11 @@ Not built when decided: the projection repair the stale queues need
 builder-distinct refusal in the claim, review steps at the review
 stations, and the loop. This is the pull half of M above (who acts next),
 answered by the station's discipline at the claim rather than by the
-dispatcher's reflex on `step.ready`.
+dispatcher's reflex on `step.ready`. The line that release re-offers
+holds only a step claimed directly: a printed dispatch waits for room
+before it claims and holds no place (design `3425caf6`, David
+2026-11-30: rank decides, not arrival), so a named one reads room first,
+and `--wait` reads it again for at most 20 minutes.
 
 **The queue coordinator's cycle is a rules document; choosing each
 executor's work has since moved to the station** (design-doc `8cc2c71f`,
@@ -1551,6 +1605,36 @@ registry is dark — and is now held equal to the bundle with no
 database (`the_bundle_equals_the_compiled_fallback`), closing a
 triangle the migration-side pin had left open on one edge.
 
+**A car that changes what the image takes re-pins the Dockerfile guard
+in the same car, as a policy version bump, and never changes the
+check** (design-doc `a1ccfebb`, 2026-12-04, answering backlog
+`6986138a`; no founder question, because the guard is none of the five
+areas in `infra/platform/trust-areas.toml` and the re-pin grants and
+narrows nothing). The delivery policy's one channel guard pins the
+sha256 of `infra/oss-quickstart/Dockerfile`, so a lighter channel may
+skip the image only while the image's layout is the one a review saw;
+`test_authored_image_input_guards_equal_the_actual_reviewed_files`
+(`infra/forge/test_delivery_plan.py`, run in every gate by boss-testing
+`lighter_ci.rs`) is red on any Dockerfile edit the policy does not
+re-pin, and that red is intended. The remedy, taken in v14 (`8d35c4e2`,
+review `8284af23`) and v15 (`5c58d393`), is one car: bump `version` to
+the next number the LIVE row leaves unoccupied (read off
+`/api/delivery/policy/train-conductor` with a control, because the seed
+refuses a changed row at an occupied version), set the guard to the
+hash of the car's own final Dockerfile, write a header note naming each
+added COPY and the file that reads it and stating that no new path sits
+under a lighter rule's prefix, move the version pin in
+`platform_delivery_policy_bundle.rs`, and leave the test, the planner
+and the guard mechanism alone. The car's review is distinct from its
+builder and checks three things against the tree: the sha equals the
+Dockerfile, every added COPY is a build input under no lighter prefix,
+and no other column moved. Avoiding the re-pin is no reason to choose a
+code path: the re-pin is the review the guard exists to force. Each
+such car edits the same two lines (the integer and the sha), a
+contended pair of the §9a kind should two ride one train; as of
+2026-12-04 no such collision has been measured, so it is named, not
+filed. The guard's red naming this remedy is `85b2dbb7`.
+
 **Priority is a number on the packet, and the words are bands in a
 registry.** David decided on 2026-10-31 (backlog 9ca42fe5) that priority is
 a number each station queue orders by, that labels are bands over it held
@@ -1832,6 +1916,19 @@ as a Class, the widened predicate, and a server-side partition — the
 rest of the sections are the client code named in the dispatcher/
 station boundary (§Dispatcher).
 
+Decision `9b381927` gives personal assignments and shared role work
+separate labels. The paged `/api/jobs/assignments?for=me&held=own`
+read resolves the viewer and registered aliases. Personal headings,
+counts, urgency and stalled claims use that scope. Shared work retains
+unassigned role matches and ACTIVE peer claims, with the peer assignee
+shown separately. Both reads verify scope and paging snapshot. A failed
+shared read leaves the personal view available and names the failure.
+The claim and completion doors retain their authority. As of
+2026-12-03, source has the strict read and My Day separation, and
+urgent-first admission reads its own scope. NEEDS YOU and MY WORK in
+`boss orient` still use the broad read. Backlog `7c71fdfc` owns the
+CLI and contract-comment work and the installed, authenticated comparison.
+
 **The founder's watch list is his own assigned queue, aged, on the
 surface he already reads** (design `5877860d`, David 2026-09-21, all
 four questions accepted as proposed; built as backlog `3bc896be`).
@@ -1925,6 +2022,51 @@ behind X)" — busy, or troubled when the edge can never clear. Built
 (6) too: `GET /api/yard/regions` carries the `stuck` block
 (`boss_jobs::regions::stuck`, `ThirdStuck`), and the HUD frame below and
 `boss orient` read it through the `thirds` rows.
+
+### One urgent-first predicate for station pull and dispatch
+
+Decision [9115467d](/jobs/9115467d-370a-4af6-8d32-6504fac341e2)
+(2026-12-11) puts the dispatch door's urgent-first judgment in the station
+selector before a claim. A seat with startable urgent work is offered no
+standard step. The selector and the CLI call the same predicate in
+`boss-jobs`, including the target's effective rank, repair precedence,
+and exclusion of the target from the competing work. Pull scope still
+comes from the station. The shared check prevents a standard step from
+being claimed and returned each time dispatch refuses it for urgent work.
+As of 2026-12-11, the predicate remains in the CLI. Backlog `68d70af5`
+tracks the shared predicate and its use before the claim.
+
+**Urgent work drains before standard repairs.** Design
+[374a5dac](/jobs/374a5dac-3d15-4bdf-ae68-569ae838cf92) revisits rule 3
+of `3f6b579f` D1 after the 2026-12-12 queue read found 37 standard
+repairs ahead of 14 fresh urgent builds. As of 2026-12-13, main
+implements option A in car `4d24eb21` for backlog `8756ed61`: a CHANGES
+repair keeps its item's priority. Within a band, repairs drain first,
+then owed reviews, approved bundles and fresh work. The served queue,
+station pull and named dispatch use the same repair rank. A served-queue
+test pins the measured ordering. The urgent pin watch also counts ready
+unowned agent work past its bound, so releasing an unrun urgent claim
+keeps it visible to the alarm. The cross-station urgent-first check
+still applies. The design asks for separate measurements of the stalled
+repair lane and the urgent `aae79d4d` classification anomaly.
+
+### Critical has a band limit and a reaffirmation window
+
+Design `fe4a08fc` sets Critical's `max_open` to 10 open backlog
+items and `expires_after_hours` to 72. High and Standard have no
+limit or expiry. Filing and the priority door refuse a new raise
+past the limit and identify existing items whose demotion would make
+room. Automated alarms can enter above the limit and record the
+excess. Counting alone never demotes an item.
+
+The urgent-item watch demotes an expired item to High through the same
+priority door, skipping items with a car in flight. Until numeric
+priority lands, the equivalent move is urgent or emergency to standard.
+A same-band write with a reason records a reaffirmation and restarts
+the clock. Age starts at the latest priority write or the item's opening
+when none exists. **As of 2026-12-09**, the band registry exists, while
+its Critical row lacks both fields and the watch does not demote.
+Backlog `0e13e3b4` tracks the bound and expiry.
 
 ### The company station hosts the company's decisions
 
@@ -2025,6 +2167,58 @@ chose a trigger-maintained, insert-time index of each packet's latest
 snapshot. It was never built, and it is superseded by `7b8ed079`: a read
 that replays nothing needs no census.
 
+### Job flags reach a person's desk through the station line
+
+Design [59728673](/jobs/59728673-0e97-48fe-b76f-4ecf8c77efee) answers
+backlog `274148b2`. An actor who can act on a job can raise a decision
+flag with `boss flag`. The job retains each open flag with its id,
+question, context, proposal, actor, reason, time and the station where
+it was raised. The raise door names any missing question, context or
+proposal. Raises and clears emit `job.flag.raised` and `job.flag.cleared`
+through the outbox so subscribers can react and a reader can recover
+the open question from the job.
+`GET /api/flags?open=true` lists the open flags.
+
+The desk projects each open flag from the live step's `metadata.at`, or
+from the protocol owner when the job has no live step. `line_of` follows
+that station to `algedonic`. The first station with a seated person
+determines whose desk shows the flag. A person's `stations` list lives in
+boss-people. If the line has no seated person, the flag resolves to
+everyone holding the root's authority role, currently `platform-admin`.
+The read computes the recipient each time so a seat change also routes
+open flags. `GET /api/flags/desk/<person>` returns that person's open
+flags oldest first with their ages. It sits under the flags prefix
+rather than the design's `/api/people/<id>/desk/flags`, because the
+gateway's people catch-all leaves matchit no room for a parameter
+segment beside it (measured 2026-12-13: the router panicked at
+construction). The step desk of `d0a8ab3f`, not
+built as of 2026-12-12, stays a separate read with a separate meaning
+when it is built. My Day shows flags with their ages, and orient shows
+the open count, oldest age and count routed by the no-seat fallback.
+
+The person's own sign-in can approve the proposal, choose another with
+text, or reply with text. The answer is recorded on the job under
+`decision_<at>_<person>` and clears the flag. The actor that raised the
+flag reads the answer and proceeds through the ordinary job steps.
+The answering door refuses agent or machine authority that names a
+person. The web app's signed-in session serves that door until native
+sign-in exists.
+
+Decided as of 2026-12-09 on `a468862afa`. The station traversal and
+protocol-owner lookup are built. As of 2026-12-13 the flag (car 1, landed
+in train `8fc1a1b65d`) is on main, and car 2 carries the people seat
+roster (`stations` on the employee row; an update that does not state it
+keeps the seats held) and the desk projection (`boss_jobs::flag_desk`).
+Car 3 carries the answer door, `POST /api/jobs/<id>/flags/<flag>/answer`
+(`approve`, `choose` or `reply`). It asks the human-only steps' person
+test, so the pod door's agent and every automation are refused; like
+file-an-ops-request it cannot tell a forged person on the machine door.
+The metadata PATCH and a create refuse a `decision_` key, and the job
+PUT keeps the stored ones. As of 2026-12-13 the orient summary awaits
+delivery under `274148b2`.
+Its final car carries the one-time move of `a4f981e4`, `bf04cfca`,
+`aeadabe5` and `2ae53ee2` from evidence text into flags.
+
 ### Every protocol names the station that owns it
 
 **A protocol belongs to the station whose work it is, and its row names
@@ -2088,6 +2282,465 @@ cohort convert moves them (car `d59e29b5`, backlog `56b81861`); (d)
 (e) the Finance page reading the balance and the budget from the ledger,
 with the deposit step, is backlog `9d284874`, sharing the capacity
 review's purchase step (`eea00a8b`) and balance read (`b77c52c1`).
+
+**Engineering's design stage is Architecture; the name Design is left
+for graphical design** (design-doc "The Design station words get a
+recorded review by David, and an approval a car claims names its
+record", `ecea7948`, David 2026-12-03, Q1 answered otherwise than it
+proposed; answers backlog `5d698dea`). The design asked whether the
+shipped words stand — the eyebrow "Design station" on the
+`design-review` and `design-decided` queues, from item `928a69ea`, whose
+own text reserved the words for David and whose triage routed `build`,
+so no review of them was recorded. David's answer, recorded on the
+design's `review` step: "Let’s have Engineering have ‘Architecture’ as
+the name of the station in Engineering and we will let Marketing and/or
+Product host the “Design” station where graphical design and the like
+live. Architecture will be about the technical functioning and
+characteristics, so we can still do the same jobs". Decided: the
+Engineering stage station `design` (id `cc856b32`, today
+`/algedonic/engineering/design`) becomes `architecture`, titled for the
+technical functioning and characteristics of the system, and the lenses
+of the queues under it name the Architecture station. Its `id` does not
+change, so its children (`design-review`, `design-decided`, `drafting`,
+`folding`), the steps placed at it and the jobs they hold stay where
+they stand; only the station's name, title and the address derived from
+it move. **Design** names a station for graphical design that Marketing
+and/or Product will host; this decision draws none. The protocol and job
+words stay: `design-doc`, its `review` step and the backlog item's
+`design-review` keep their names, read as Engineering, Architecture,
+design review. This answer is the review item `928a69ea` asked for. Not
+built as of 2026-12-03 (main `c7cebd5af`): `design.toml` v2 still
+declares `name = "design"` and the title "Design — drafting and
+deciding designs and protocols", and `design-review` v9 and
+`design-decided` v7 still carry the eyebrow "Design station"; the
+rename is the build of backlog `5d698dea`, which opens when this
+design's fold completes. How the seed retires the old name and admits
+the new one under the same `id` in one pass (the tree refuses an id
+declared by two active rows) is that build's to measure.
+
+### Remaining station placements
+
+Decision [4c92860f](/jobs/4c92860f-b0dd-4bac-8306-d002ed3d1d8a)
+(2026-12-10) completes the placement choices for the remaining work in
+`baac0b65`:
+
+- `estate` hosts capacity review, DNS zone observation, factory seat alarms,
+  GitHub installation inspection, deployment regeneration, dev pod rolls,
+  runtime roster capture, and maintenance sweeps.
+- `admission` hosts `marshal-a-car`. Root-owned work stays at `algedonic`.
+
+David replaced the incident and ledger answers on 2026-12-13 in
+[1cf24eb4](/jobs/1cf24eb4-b050-46f8-a77e-8b36f1634f54), ratifying the
+placements in [e7da3143](/jobs/e7da3143-0442-44bf-b918-02b384508f2d).
+Operations owns `incident` and hosts all eight work steps. It restores
+the live service and sends code fixes to Engineering as their own
+packets. Engineering's `repair` station serves red trains. Finance keeps
+`maintenance-ledger-recognize` and `maintenance-ledger-replay`. Their
+`run` steps declare no station and the station-tree pin records why the
+automaton is hosted outside Finance. `fulfilled_by` names a protocol.
+Car `f82fb82e` landed both changes in `be9bb85ea7`. As of 2026-12-13,
+active `incident` v11 serves the eight Operations placements. Existing
+incident packets keep their pinned version.
+
+As of 2026-12-11, the earlier sweeps place 28 maintenance runs and the
+join-a-node, node-maintenance-window, and replace-a-disk work at `estate`.
+The source already gives `marshal-a-car` to the admission station as its
+owner, and as of 2026-12-12 its five work steps name admission as their
+`at` too. The remaining explicit placements belong to `baac0b65`.
+The existing held kinds and signed-publication requirements
+continue to govern their rows.
+
+### Packets run a stack of station protocols
+
+**A station owns the protocol it runs on what it admits, and its parent
+station owns the route** (design-doc "Packets run a stack of station
+protocols", `ac03ddee`, David 2026-12-03, answering backlog `074cb7c8`).
+Protocols were flat and long: `ship-a-change` carried the build, gate,
+review, proof and train procedures in one row, so how a station handles
+work was written into every protocol that sends work there, and a
+station could not change its handling without editing them all. The
+same shape left stations that allocate nothing holding queues
+(converge, and repair duplicating forge-ci's queue: backlog `71074784`)
+and work that spends real resources with no station (the ops runner,
+`f103b4e8`; the platform's own services, `ef0c2ab9`).
+
+**A packet travels the station tree like a call stack.** Admission at
+a station pushes a FRAME onto the packet: the station, its protocol
+pinned at acceptance (`kind@version`), the steps that version appends,
+and, on completion, its outcome. Finishing the station's protocol pops
+the frame, and the parent station routes the packet onward. Frames live
+inside the one packet, so the packet is the work asset: one subject and
+one append-only record of the evidence every station left (D5). A child
+packet (`Step.embedded_job`) is used only for a real fork, which
+amends `074cb7c8`'s first want of an embedded child per station.
+
+- **D1. A protocol is namespaced to its station**: "stations are
+  resource boundaries". Its steps claim executors and pools only from
+  that station's subtree (`engineering/admission:marshal-a-car`).
+- **D2. The station attaches its own protocol on admission.** The
+  sender names only the station; the station's row declares
+  `admits_with`, pinned at acceptance. A row that declares none runs
+  the default admission protocol, and a declared one extends it
+  (`187ab077`, below).
+- **D3. The parent station routes.** No protocol owns an itinerary:
+  routing rules are the parent's registry data (given a returned
+  outcome, the next station). A department routes among its stations
+  as the company routes among departments, so the stack depth is the
+  tree depth. Engineering takes the routing inside its own frame, and
+  Algedonic routes after Engineering returns, as `d3870570` specifies
+  below.
+- **D4. Completion is validated on return.** On pop the parent checks
+  every step of the frame completed and the return contract's fields
+  present before it routes; a frame that fails is refused back to its
+  station, not routed.
+  [6faf5509](/jobs/6faf5509-3c1e-40ce-9b91-7befa4056043) gives each
+  return one continuation. When a parent outcome route and an explicit
+  hand-off both claim it, retain the terminal outcome and hold the frame
+  until an authorized decision selects one continuation. Publication
+  rejects conflicts it can establish, and the return transaction checks
+  for existing or later overlaps. The held frame stays open. Its
+  selected continuation still needs its existing approvals. Delivery
+  is tracked on `e9f31d01`.
+- **D6. Failure is a return value.** A frame pops `refused`, `held` or
+  red, and the parent routes it (a red gate to repair, a car too big
+  back to Engineering's admission station). Nothing hangs inside a
+  station.
+- **D7. Ad hoc stations run their standing parent's protocols**
+  (`build/<ws>`, `ops/<run>`). Retiring a station retires its
+  protocols; packets pinned to a version finish on it.
+- **D8. A station that allocates nothing is not a station.** Such rows
+  retire or become views (converge, repair, the empty placeholders);
+  work that spends resources gets one (the ops runner; Serving for the
+  platform's services).
+- **D9. A station changes how it works without touching its parent, as
+  long as its return contract holds.** It publishes new versions of
+  its admission protocol at will: new arrivals take the new version,
+  admitted packets finish on theirs, and no sender or parent changes.
+  The return contract (its outcomes and their required fields) is the
+  station's fixed interface: a new internal version is **refused at
+  publish** unless every terminal it can reach returns only the
+  contract's outcomes with the contract's fields, a machine check and
+  not a review. Changing the contract is the expensive change:
+  versioned, and agreed with the parent that routes on it.
+
+**Who changes what** (Q2 and D9). A station's internal versions are its
+own. Routing rules may be published by any seat holding
+`platform-admin`: David, "me plus all 3 of our current Agent Seats can
+all update routing rules now". A route that sends work across a trust
+boundary (credentials, policy, money) is held for David.
+The station version can declare `trust_boundary` with one of those
+three values. An absent declaration leaves the station unclassified
+and supplies no authority to route or release work there.
+
+**Pace** (Q1): "push the migration as fast as we can". The proposal of
+one station a week is not the plan; each position is built as soon as
+its predecessor lands, with no cut-over. Packets already open stay
+pinned to their flat versions and finish on them, and `ship-a-change`
+shrinks to Engineering's frame as each station moves out.
+
+**What the substrate already had, on 2026-12-03 (origin/main
+`9ce255afe`).** Every workflow row names its owner station
+(`metadata.owner`, the section above), which is the first half of the
+design's "measure first". `station_tree::validate_protocol_subtree`
+refuses a step whose declared `at` stands outside its owner's subtree,
+but only 9 of the 86 workflow files declare any `at` and no check reads
+the pools a step draws. `ship-a-change`'s gate step is already a
+hand-off (`fulfilled_by = "gate-run"`) answered through the R8 `fulfils`
+edge, and `delegate-subjob` (live in `approval`) resumes a parent when
+its child closes. `repin.rs` already inserts steps into a live packet
+for `boss job convert`. Frames, `admits_with`, return contracts and
+routing rules did not exist. The word `marshalling` already names the
+yard region of `crates/core/boss-jobs/src/regions/marshalling.rs`, which
+the car for Engineering's admission station (named marshalling until
+`187ab077`) settles before its row lands.
+
+**The build order.** Each item carries the fixed metadata key
+`station_stack_migration` (`{position, predecessor}`), so `boss job list
+--kind backlog-item --has station_stack_migration` reads the recorded
+order. The scopes for positions 5 through 8 reflect David's 18:29Z
+decision on 2026-12-03 (`d3870570` below). The predecessor column reads
+the edges filed by the original fold.
+
+| position | item | what it builds | predecessor |
+|---|---|---|---|
+| 0 | `0255baba` | the leak list: each step whose claim or pool lies outside its owner's subtree, the migration worklist | none; blocks nothing |
+| 1 | `074cb7c8` | frames pushed on admission, and `admits_with` on the station row | none |
+| 2 | `dbcc0fed` | return contracts, refused at publish (D9) and checked on pop (D4) | `074cb7c8` |
+| 3 | `aae79d4d` | the parent's routing rules, published by platform-admin, trust-boundary routes held | `dbcc0fed` |
+| 4 | `00fa31bf` | Engineering's admission station (named marshalling until `187ab077`), the first station protocol: the default admission protocol plus `marshal-a-car`, which is `5dd77f43`'s bundling | `aae79d4d` |
+| 5 | `4d416279` | Testing: one station with lanes for single changes and assembled trains, including forge CI | `00fa31bf` |
+| 6 | `9555b9cf` | Review as a zone in Development, with the comparison formerly done in landed review in Assembly | `4d416279` |
+| 7 | `c0da4441` | Operations runs active proofs, and Algedonic's Waiting for Proof zone holds jobs awaiting passive proof | `9555b9cf` |
+| 8 | `58be2e28` | Assembly: wait for a window, assemble the train and compare its diff with the reviewed changes | `c0da4441` |
+| 9 | `71074784` | converge retires into deploy's protocol | `58be2e28` |
+
+### Engineering returns tested changes and Operations merges on proof
+
+David decided the Engineering station layout and the boundary between
+Engineering and Delivery on 2026-12-03 at 18:29Z in
+[design d3870570](/jobs/d3870570-ab6d-4c37-b97f-7d1309368918). It extends
+the station stack (`ac03ddee`) and admission zones (`187ab077`).
+
+Start with the zone where work happens. A zone becomes a station when
+work needs to wait there under its own protocol, whether for a slot, a
+bay, a schedule or its own procedure. The station admits and queues
+jobs and pushes a frame. Other zones are steps inside their station's
+protocol. Each Engineering station has an admission zone at its head.
+
+| Station | Work it owns |
+|---|---|
+| Admission | Sort incoming Engineering work and assemble build bundles. `00fa31bf` builds the standing station once called marshalling. |
+| Architecture | Draft, review and fold designs. `design-decided` becomes a view. |
+| Development | Build and repair in a workspace. Review is a zone of Development's protocol. The separate repair station retires into Development. |
+| Testing | Test single changes and assembled trains in separate lanes of the same station, including the work of gates and forge CI. |
+| Assembly | Wait for the assembly window, collect changes, assemble the train and open its PR. The assembly check compares the train's diff with the reviewed changes, taking the role of landed review. |
+
+The forge station retires. Its machines belong to physical plant under
+Operations' estate. Engineering returns to its parent when a change
+has been built, reviewed, loaded on a train and tested in its
+deployment configuration. `ship-a-change` shrinks to this frame, and
+its `proven` and `landed-review` steps move out.
+
+Algedonic's admission zone turns input from the company Torii into
+jobs under Algedonic's own protocol. A seat or David performs that
+work when filing for now. Most jobs first route to Engineering, and a
+parent job closes once proven. Waiting for Proof is a zone at Algedonic
+for jobs accruing passive evidence. Operations performs active proofs.
+A broken job routes back to Engineering and enters with a repair
+frame. In `backlog-item` one route to Engineering replaces its measure,
+draft-design, design-review and build steps. Waiting for Proof takes
+the place of `prove-delivery`.
+
+The train carries changes whose next Algedonic step is delivery.
+`pr-train` splits into Assembly's work and Operations' delivery frame.
+Operations deploys the assembled branch, converges, probes, then merges on proof.
+Main represents changes proven in service. Delivery operates one train
+at a time unless the next train is rebased onto it. David accepted that
+constraint at two delivery windows a day.
+
+### Engineering shares build services and keeps delivery checks
+
+David approved three changes to Engineering's development protocol in
+[design 71deb9bf](/jobs/71deb9bf-aaad-459c-9632-f4c555a84129) on
+2026-12-11 at 17:37:57Z.
+
+- **Shared build services on w-4.** Compile, test and pre-flight will run
+  in shared, centrally managed lanes on w-4 with warm caches. Gate bays
+  will have first claim on the host's cores. Robots will use light
+  authoring workspaces. Per-run worker volumes and the eight-worker cap
+  (`WORKER_VOLUME_LIMIT`) retire once no run needs a volume. As of
+  2026-12-12, `f2fccdee` carries the first shared check lane under
+  `0ce148fc`. The move of pre-flight and the worker retirement are
+  approved directions.
+  [b1559f5f](/jobs/b1559f5f-2556-49fd-a9ea-88e503de6a43) seats the
+  check lane on w-2 with 3 vCPU, 7 GiB of memory and 30–60 GiB of
+  scratch. The launcher uses the station's per-host budget and makes
+  the check's memory request equal its limit. Gates keep first claim
+  on w-4. Compile and pre-flight placement follow their existing
+  decisions. Preemption, eviction, OOM kill and node loss have distinct
+  unjudged receipts. The Job retries preemption through its pod failure
+  policy. As of 2026-12-14 the declared checks row still places the lane
+  on w-4. Placement, budget rendering, failure receipts and five judged
+  acceptance runs are tracked on `9161d217`.
+- **Reviewed changes to typed operations rows.** An existing row can
+  change through a data door that validates the change, requires one
+  independent review, and records the application. This covers pool
+  capacity, bays on an existing host, feed floors, turn bounds and bundle
+  size. Those edits need no gate. Schema changes go through cars. The data
+  door is an approved direction as of 2026-12-12.
+- **Re-gate when a released car touches files main changed.** A released
+  car with a green can board on that receipt when main moved none of its
+  files and the trial merge is clean. Train CI and merge-on-proof still
+  guard the assembled change. As of 2026-12-12, the dock implements the
+  gate-stale exception (`95db8917`, main `1fe4a907`). An owed re-gate from
+  a red train, an overlapping file change, or a trial merge that fails or
+  cannot be read leaves the existing re-gate judgment in force.
+
+### A station is drawn where execution differs, not where the step differs
+
+**Steps that need the same execution address the same station, and a
+packet whose next step is ready re-enters that station's admission
+queue** (design-doc "A station per execution, not per step: Design as
+one station whose steps re-enter its admission queue", `47d4762f`,
+David 2026-12-03: "a station protocol that needs to execute multiple
+steps, and therefore needs a place to queue jobs, should be allowed to
+return them to the station's admission queue to let the station router
+handle it"; "Yes, let's try this approach for Design and I suspect we
+may want to replicate in a few other places if it works"; no open
+questions). It is the converse of `771f83ca`'s "a protocol that needs
+different execution addresses a different station service", and the
+same reading as D8 above: a child station that allocates nothing of its
+own and differs from its siblings only by which step it holds is a
+view, not a station. A step that needs its own pool, bay or machinery
+(gates, deploy, the probe shed, the dock, forge CI) keeps its own
+station.
+
+- **Re-entry is readiness, not a new verb.** When a step completes and
+  the next becomes `ready`, the packet stands in the queue of the
+  station that step addresses; when that is the same station, its
+  router (discipline, priority, age) places it again, with no handler
+  of its own. Build already works this way: a CHANGES verdict releases
+  the build to `ready` and nobody's.
+- **Authority stays on the step.** One station may admit robots and
+  persons; the claim door still checks each step's own
+  `authority_role`, so review stays the operator's, posed through its
+  `human_presentation`, because its step says so.
+- **Waits are shown by step.** Merging stations must not hide which
+  step binds: the station's queue read and its page group by step, with
+  each step's count and oldest dwell.
+- **Order on re-entry is the packet's age.** `discipline = ["priority",
+  "age"]` reads the packet's age, not the step's ready time, so a design
+  back from review is placed ahead of a fresh draft at equal priority:
+  finish before start. The measure that would reverse it is drafts
+  starving behind folds.
+- **History keeps its stations.** Retired station versions stay in the
+  registry, and claims and moves recorded against them keep theirs.
+
+**Design is the first.** `draft-design` (backlog-item), `review` and
+`fold` (design-doc) each declare `at = design` (`cc856b32`), and
+`design` holds the steps addressed to it (`station_queue::addressed_here`)
+instead of being a container; this is also how one station holds two
+packet kinds, which a station predicate cannot (it matches exactly one).
+`drafting`, `design-review` and `folding` retire by a version bump each,
+and every reader naming them reads `design` grouped by step.
+`design-decided` becomes a panel on `design`, the decided-and-folding
+week, keeping its retention rule. The review stage's children
+(landed-review, repair, review) and executive's queues are the
+candidates to measure the same way once Design has run.
+
+As of 2026-12-03 (origin/main `4a82ec8f8`; the live registry agrees)
+none of it is built: `design` v2 is a group whose `tags_any` predicate
+holds no packet, `drafting` v1, `design-review` v9, `folding` v1 and
+`design-decided` v7 stand beneath it, `review` declares `at` the
+`design-review` row, `fold` already declares `at = design`, and
+`draft-design` declares no `at`. The build is backlog
+[f15627cf](/jobs/f15627cf-127c-4d49-a038-804c31928dcb).
+
+### Every station's admission zone sorts and manages its own queue
+
+**A station's admission zone is the only place a job may sit, so it
+comes with the machinery to sort and manage its queue** (design-doc
+"Every station's admission zone sorts and manages its own queue;
+Engineering's is the first", `187ab077`, extending `ac03ddee` above;
+David 2026-12-03 15:41Z, approving the cockpit's proposal; no open
+questions). The standing Engineering station that `00fa31bf` builds,
+until then called marshalling, is recast as **Engineering's admission
+station**. Its protocol is the model every station's admission zone
+starts from, and a station declares bespoke steps on top when it needs
+them.
+
+Why: the backlog could not be read or sorted on the record. Read at
+15:35Z that day, priority barely discriminated (of 1,431 open items,
+1,278 standard, 138 scheduled, 15 urgent), one open item carried a tag,
+the only sort key in practice was the free-text `metadata.area`, and an
+owner's named "next" had no rank (one waited 3.5 h, evidence on
+`9ca42fe5`). Sorting and tidying fell to seats and the owner, by memory
+and by order, and `c9627354` says a routine duty is machinery instead.
+
+- **D1. Every station has a default admission protocol.** It is
+  `ac03ddee` D2's `admits_with`, given a default: a row that declares
+  nothing runs it, and a row that declares its own protocol extends it
+  rather than replacing it, so every zone keeps the duties of D4.
+- **D2. Engineering's admission station.** The standing row `00fa31bf`
+  builds is `admission` under engineering (it was `marshalling`).
+  `marshal-a-car` (`5dd77f43`'s bundling, multi-item cars `c6e4d75e`)
+  is its bespoke step on top of the default. The slices already landed
+  stand: the yard alarm reads `station waits` for the marshalling
+  region (`apps/web/src/it/yard/alarms.ts`), and the marshalling
+  proposal planner.
+- **D3. Every sort dimension is recorded at admission.** How a queue is
+  shown is the client's choice: each reader picks its sort queue by
+  queue, and a client may hold a default. BOSS guarantees only that
+  every dimension is on the record and served. **Priority** is
+  `9ca42fe5`'s numeric rank with named bands (the priority decision
+  above), set by the owner, and the dispatch pull serves by rank before
+  age. **Protocol and protocol step** are read from the job's frame
+  (`ac03ddee` D5), never inferred. **Tags** come from a registry of tag
+  kinds, registry rows and not free text, and all six kinds are
+  recorded from the start so no dimension is missing when a sort is
+  wanted: area (promoted from `metadata.area`), company outcome (what
+  makes "Qualifying protocol mapping" answerable), defect class, trust
+  area, size, and source lane (`--channel`). **Age** is time in the
+  zone.
+- **D4. The default admission duties.** Each is a step of the default
+  protocol, and its decision is recorded on the frame: (1) belongs
+  here? if not, return the job to the parent station to route
+  (`ac03ddee` D3); (2) duplicate? fold it into the open item it
+  matches, as evidence on that item; (3) priority and tags present?
+  require them, or return the job with what is missing; (4) bundle?
+  group related ready jobs; (5) return a refused or data-only job with
+  its reason (`ac03ddee` D6).
+- **D5. A zone notices its own pile.** The station row carries two
+  thresholds, a queue size and an oldest-ready age, defaulting to 50
+  jobs and 7 days and overridable per row. Crossing either dispatches
+  an analyst robot to look for bundles and duplicates in that zone, so
+  no seat and no owner has to notice (`c9627354`).
+- **D6. The existing backlog is the migration.** The open backlog is
+  re-admitted once through Engineering's admission station; the sort
+  is done in BOSS and leaves a frame on every item.
+
+**What the record held when it folded** (2026-12-03 ~16:20Z, the 1,434
+open backlog items read in two pages against their total): 1,280
+standard, 138 scheduled, 16 urgent; one item carried a job tag;
+`metadata.area` held 155 distinct values and was absent on 22;
+`defect_class` was free text on 437; `company_outcome` was the bounded
+slug `boss_jobs::company_outcome` reads, 1,066 recording `upkeep`;
+trust area was a registry (`infra/platform/trust-areas.toml`) recorded
+only on marked items, 516 of them, as `metadata.trust_boundary` in three
+shapes (501 objects with an area, 12 booleans, 3 strings); size was
+recorded nowhere; `input_channel` was on 1,429. The rank bands of
+`9ca42fe5` are decided and not built: origin/main `91c8f8632` has no
+`infra/platform/priority-bands/` and no `boss_core::priority`.
+
+**The build order.** `00fa31bf` builds D2, and its next slice builds
+the station row, so the id becomes `admission`. `ac03ddee` positions
+1 to 3 (`074cb7c8`, `dbcc0fed`, `aae79d4d`), `5dd77f43` and `c6e4d75e`
+are unchanged, and `9ca42fe5` (rank) is D3's priority dimension. The
+fold filed four items, each carrying the fixed metadata key
+`admission_zone` (`{position, predecessor}`), so `boss job list --kind
+backlog-item --has admission_zone` reads the order from the record. As
+of 2026-12-03 none of the four is built.
+
+| position | item | what it builds | predecessor |
+|---|---|---|---|
+| 1 | [e5c3ed96](/jobs/e5c3ed96-8fb0-4ee0-910e-1555f43cfb9e) | the tag-kind registry: six kinds, each served on every job read (D3) | none |
+| 2 | [631e65d8](/jobs/631e65d8-8948-4ee5-b06d-89556d1b5ee4) | the default admission protocol and its five duties, extended by a declared `admits_with` (D1, D4) | `aae79d4d`, `e5c3ed96` |
+| 3 | [3caac797](/jobs/3caac797-7a8a-48b0-8613-22f55d1c5569) | the zone triggers: queue size and oldest-ready age per row, dispatching an analyst robot (D5) | none |
+| 4 | [fd7540e6](/jobs/fd7540e6-313c-42a0-848d-e69085a63cce) | the open backlog re-admitted once through Engineering's admission station (D6) | `00fa31bf`, `631e65d8`, `e5c3ed96`, `9ca42fe5` |
+
+**The tag-kind registry compiles its registries in, the trust-area list
+among them** (design-doc `a1ccfebb`, 2026-12-04, answering backlog
+`6986138a`, which blocked position 1). `boss-jobs` `include_str!`s
+`admission-areas.toml`, `admission-sizes.toml`,
+`admission-tag-kinds.toml`, `company-outcomes.toml` (moved from
+`boss-cli/data/`) and `trust-areas.toml`, all under `infra/platform/`,
+each through a named Rust-build-stage COPY, the shape
+`superseded_area.rs` and `routes.rs` already use and
+`infra/lint/the-image-carries-what-build-scripts-read.sh` enforces. No
+runtime loader: it would be the crate's first run-time platform-file
+read, and it would move a malformed registry's failure from the car's
+gate to pod start, where it either darks the system of record or serves
+an empty list. The authority is still one file: the compiled copy and
+the image's `/opt/boss/infra/platform/trust-areas.toml` come from one
+build, no lighter rule's prefix covers the five paths so they cannot
+drift between deliveries, and `boss-cli`'s `trust_boundary.rs` reads
+the worktree copy of the same file. The registry's read stays fallible
+and `GET /api/jobs/tag-kinds` answers a parse failure as an error
+naming the file, never an empty list. The registry admits nothing and
+refuses at filing only: `create_job` answers 422, naming the kind, the
+refused value and the authority, for a new backlog item whose recorded
+tag value is outside its kind's registry. A value written later through
+PATCH metadata, `boss mark` or `boss triage` is not checked and is
+served as recorded (review `b7479adf`, findings F1 and F5; design
+`a1ccfebb` D3 had called it a read model that refuses nothing, which
+the item's finish line never allowed). Because the five COPYs change the Dockerfile, the same
+car re-pins the delivery policy's image guard (the rule on the
+Dockerfile guard under §The network substrate) and is reviewed for it. As of 2026-12-04 the
+packaging rode as two cars, not one: `6986138a`'s car (train #2155)
+compiled `trust-areas.toml` in as `boss_jobs::trust_areas::compiled()`
+with its COPY and policy v18, and `e5c3ed96`'s car adds the other four
+COPYs, reads the trust-area values through that one parser, and
+re-pins the guard at v19; `e5c3ed96` holds its status.
 
 ### Claims stand at the station the tree resolves
 
@@ -2220,6 +2873,32 @@ found a head answered 409 "native selection store is not configured"
 (`crates/core/boss-jobs/src/postgres.rs`). The pulls this section and
 `506e0a1c` build on (`df5c2ee6`, `dbb9c722`) are closed items, read
 2026-11-16.
+
+**Claims distinguish a qualified slice from remaining work.**
+Design `9a9166de` (2026-11-23, decided by agent-codex under David's
+delegation) gives each independently buildable slice its own protocol
+step or child packet. A recorded relationship binds the slice to its
+qualifying car so a slice awaiting review or delivery stays with that
+car. A separately ready slice remains claimable. The `partial_item`
+and `superseded_by_item` links carry provenance only. Native automatic
+pull and named dispatch share the same readiness judgment at the
+claim door.
+
+David approved `qualified-slice-v1` in design `c519f736` on 2026-11-23.
+A pinned protocol opts the identified step into the contract. Its
+reserved writer binds the exact car, source head, gate and qualification
+generation. A current repair return stays on that same car and
+generation. Incomplete, stale or moved observations return UNKNOWN
+with their cause. Legacy steps keep their existing claim behavior.
+Activation and migration require separate authorization.
+
+As of 2026-12-08, car `10aac464` (train #1937) has shipped the reader,
+the reserved fields and the declaration lint. The named claim path
+and the native selector use the reader at the write boundary. Its
+production calls supply no current source witness, so a bound slice
+returns UNKNOWN. The trusted observer and reserved writer remain
+work under `ddd4d03c`. Backlog `96d3dd84` tracks the separate station
+pull work, and `3e9d896a` tracks the other carried-work edges.
 
 **The caller's identity and the machine mode are fixed at ingress and
 last until COMMIT dispatch, inside that one five-second budget**
@@ -2556,6 +3235,26 @@ stay. Until then the comparator above is the live mechanism (item
 
 ### Claims and reservations are the factory's state
 
+Decision `11c82c25` makes deliberate work-taking during an alarm's
+recovery window an explicit, typed claim intent. Ordinary pulls skip
+waiting and unknown windows. An eligible actor can name the recovered
+packet and use the supported resume option. The claim transaction
+judges and records that choice under the parent and step locks, using
+the exact server expiry and existing claim authority. As of 2026-12-03,
+the typed intent, ordinary-pull filtering and claim checks are present
+in source.
+
+Design [337d1bdf](/jobs/337d1bdf-2cde-4c91-b9d8-010ce652f19e)
+records David's 2026-12-11 acceptance of the evidence for `85940e9c`.
+The completion writers on main refuse hand completion during a recovery
+hold, including a hold placed after the caller's initial read. The
+accepted evidence is the source enforcement, the native tests including
+the PostgreSQL late-hold race, and the dated live sample, in which each
+held alarm in the newest 600 closed items closed after its window.
+The operator records delivery on the item. A premature production close
+is forbidden as a proof. The design lists a playground negative probe
+as an alternative.
+
 **The factory at any instant is its table of open claims.** Design
 `a236103a` (David, 2026-10-31; all six questions accepted as proposed)
 reframes the operations console: an actor holding a step of a packet,
@@ -2603,10 +3302,10 @@ a reservation carries a **lease** (`claimed_at + duration_hours × 2`);
   2026-11-08):* there is no separate IT landing beside a `CompanyMap`
   factory view; the landing is the algedonic station page (design
   `c4854fd4` car 2).
-- **The transit map retires behind its flight** only once the floor draws
-  every station and route it draws today, keeping live motion's real-moves
-  layer. The station tree's T7 sharpens the condition: not until the new
-  floor shows jobs moving.
+- **The transit map retired on 2026-11-09** with R3 of backlog
+  `23a4b4d7` (trains #1638 and #1639, see design `d4dada70`). The
+  station tree's T7 carried forward the requirement to show real job
+  movement.
 
 Superseded by the station tree (design 4b27a65a, 2026-11-06; decided
 for this design by `a3c5e58a`, 2026-11-08): pools were "factory-level
@@ -3073,6 +3772,56 @@ read. A new version of a rule a file does name is still accepted,
 since the seed never walks a live version back — so "live authoring is
 untouched" above now holds for rules that exist, not for new ones.
 
+### A dispatcher firing names its station's machine
+
+Design `3d91184f` assigns each rule a standing station in its
+declaration. Seed and authoring validate the station. The firing's
+`_executed_by` names the nearest dispatcher row found by walking from
+that station up its ancestors, including the root if the walk reaches
+it. An unresolved walk leaves the attribution empty. The initial
+backfill uses a workflow's owner when a rule names one kind, and the
+root otherwise. Stored rules then own the
+assignment independently of the triggering packet.
+
+David amended D2 on 2026-12-11 in design
+[9385be5b](/jobs/9385be5b-908c-484c-8c14-f5a3afec0052). Executor
+attribution lives on the firing record alone. Handler writes keep
+their `rule:<name>` actor, which identifies the rule for matching to
+its firing. Policy still evaluates the rule through the root dispatcher
+family. A station row becomes a signing identity only under a separately
+reviewed deployment with its own process and credential.
+**Built on main as of 2026-12-13** for `096a4354`: station declaration
+and validation, firing attribution and the per-rule read at
+`GET /api/yard/rule-firings` (cars `7fe3f9dd`, `748c47bb`, `7403c0e9`
+and `a691706f`).
+
+### Protocol configuration is authored in the database
+
+Design [2a5a8bdb](/jobs/2a5a8bdb-377e-4ed4-b5e2-f6410b96d7db),
+approved by David on 2026-12-05, extends `e187198f` and reverses the
+September product-rule authoring decision. Protocols, stations, dispatcher
+rules, automations, cadences, pools, workflow holds, step plugins, bundles
+and delivery policy are to be authored in their registries through a
+`config-change` packet. Each publish requires a reason and the same lint
+for every client. Fields declared low-risk may publish after lint with
+review afterwards. Other fields require independent review before publish,
+and trust-boundary changes remain David's. The typed API checks the expected
+version and makes retries idempotent. A dry run shows the draft's effect
+against recent recorded events, and a revert republishes a prior version
+through the same door. The target is to apply an approved change within
+one minute of review, by transaction and registry read.
+
+Generated exports serve as backup and as pinned fresh-instance bundles.
+A cadence writes the export to a dedicated backup branch. After a kind
+migrates, boot seeds only an empty registry, and importing into a populated
+instance requires an explicit audited import. Step types, infrastructure,
+docs, invariants and fixtures stay in the source tree. The first delivery
+proves export, backup and round-trip restore before moving dispatcher rule
+authoring and then the remaining kinds. **Decided, unbuilt as of
+2026-12-07.** Tenant export exists. Product rule names still come from
+`infra/dispatcher/rules`, and platform seeds can still publish higher
+versions from files.
+
 **The dispatcher owns reactions; stations own holding; matchmaking is
 station discipline — data, never dispatcher code** (decided by David in
 packet `194db591`, 2026-08-19; `docs/design/dispatcher-station-boundary.md`
@@ -3343,6 +4092,103 @@ of them and activates no rule, credential, grant or tenant publication.
 
 ## Executors, runs and seats
 
+Decision `d0c1d10f` keeps review independence at the registered actor
+and alias boundary. Runs and seats for the same actor supply no
+independent reviewer. The review brief and refusal diagnostic should
+identify the canonical and asserted actors, builder and reviewer runs,
+and any verified native invocation binding, using the existing
+eligibility readers. An unavailable authenticated principal reads as
+unknown. The view is bounded and explanatory. As of 2026-12-03, actor
+and alias checks exist at claim and release. Backlog `6faa8274` owns
+the provenance view and review-capacity outcome. Authenticated agent
+identity and contributor eligibility remain separate decisions.
+
+### Steps declare eligibility and stale assignments lapse
+
+Design [efb0e44d](/jobs/efb0e44d-928c-4201-a376-984bbc6cc5a2)
+(`74515a2c`, Q1–Q3 resolved 2026-12-07) puts record-based eligibility in
+the pinned workflow version. The claim, nomination and release doors judge
+the same predicates that the assignment read uses to explain offers and
+refusals. Review independence is measured by registered seat and its aliases.
+Review excludes the latest recorded editor, with earlier editors eligible
+under `197882a9`. The signed run records each editor whose green moved the
+car's head. Legacy cars use their recorded run actor, then original builder.
+If the editor cannot be established, the door refuses and names the gap.
+Trust-boundary cars keep the adversarial hold and pinned executor-provenance
+check. Removing or replacing an eligibility predicate requires David's
+passkey at publish. Adding a predicate follows the ordinary publish path.
+
+One reactor records a lapse and returns the assignment to its own station
+when eligibility fails, the active step's run closes, or the car moves past
+the step. It lets an open run finish and the door enforces eligibility on
+report. A passing review opens a separate release step that excludes the
+latest editor and reviewer. Boarding skips the open pre-board review and
+leaves landed review owing.
+
+The later approved delivery design `077a05c6` governs the CHANGES target.
+The builder receives the repair immediately, and the existing reviewer
+keeps the re-review while eligible under L10. As of 2026-12-13, main has
+the shared latest-editor predicate, its workflow declaration, the lapse
+for a stranded review without a verdict, and the caller's assignment
+explanation. The reviewer half of the CHANGES transition is on main
+(`d57e980d`), and its builder-return half remains in car `9da59064`.
+The release door still reads the review step's run to judge a RELEASE.
+
+**D4 carries 077a05c6's CHANGES rule, and the release step lands after
+the builder-return car.** Design
+[3f853e64](/jobs/3f853e64-8546-405f-a0bf-e15e4e499299) recorded both
+decisions on 2026-12-13 (fold run `03804018`). Its author decided them
+because neither is a trust, money or strategy question.
+
+- A CHANGES verdict returns the build to the car's builder at once. The
+  reviewer of record keeps `review` for the re-review while L10 still
+  offers it to them. efb0e44d's "ready and unassigned, nominated to a
+  peer" is superseded. The claim door still judges eligibility. An eligible
+  reviewer keeps the claim after closing a run with CHANGES at the held head
+  while repair and re-review are owed. Under D3, a review returns to its
+  station when a closed run leaves the holder ineligible or when there is a
+  closed run with no verdict for the car. The station routes it through the
+  normal claim door (20dc4b03). `verdict_stands` already judges CHANGES on
+  the run of record. The phase lapse for a recorded RELEASE is separate.
+  802e207d's acceptance is re-measured against this rule.
+- efb0e44d's car 4 (the new ship-a-change version, the release step and
+  phase lapse) is not dispatched while car `9da59064` is open. Car 4 pins
+  a version over the same CHANGES transition that car is changing. In
+  car 4, the release step and a `verdict_stands` that reads a RELEASE
+  from it come first. Phase lapse ships with them or after, never
+  before, so no lapse throws away a RELEASE (`b09cabc8`).
+- **Decided, not built, as of 2026-12-13** (origin/main `a7014b1035`).
+  Car `9da59064` is held for its adversarial review. Buildable now,
+  independent of it: the editors list (D2), the `not-the-reviewer`
+  predicate, the success probe (car 6), and the rest of car 5 through
+  its own items `f1e06d91` and `d2f33deb`. Backlog `74515a2c` tracks the
+  remaining work.
+
+David answered [20dc4b03](/jobs/20dc4b03-51dd-4129-86ba-972564e68592)
+on 2026-12-13. The existing rules return a stranded review nomination
+or an abandoned claim to its station, where an eligible reviewer
+can pull it under L10. Seats have no standing permission to take each
+other's reviews by hand. An uncovered case is a change to the rule
+through ordinary review. Authority widens only through a decision on
+a packet David answers or a policy row changed through the privilege
+protocol. A relay is a reason to ask for that record. An instruction
+can narrow work or order work the seat already has authority to do.
+
+Decision `3f6b579f` puts repeatable factory work in doors, dispatcher
+rules or workflow steps. A free seat takes urgent builds, owed
+pre-board and landed reviews, standard builds, then scheduled work.
+Review nominations use independent eligibility and raise a named alarm
+if no reviewer qualifies. David's directions belong on order packets
+with acknowledgment, evidence and a terminal, recording any agent
+relay until native sign-in is available. Reviewed seat rows name
+coordinator and standby duties. Rules route alarms to their reader,
+recurring triage to an analyst, and growing packet evidence through
+bounded storage. Design and scope judgments, CHANGES verdicts and
+human-only or passkey actions retain their existing owners. As of
+2026-12-03, source includes the seated pull loop and review nomination
+rules. The design tracks remaining delivery through items including
+`35f828cf`, `5c58d393` and `4f8783fb`.
+
 An executor is a CPU of the machine, and a run is the record of one
 executor doing one step: claimed, briefed, worked, reported, ended on a
 terminal. This section holds the decisions about that record, the seat a
@@ -3374,6 +4220,18 @@ review of a trust boundary) and apply to every executor; wording that
 names one harness's tools belongs to that harness's adapter. Built: the
 nomination verb, `boss step nominate`. The launcher and the remaining
 metering ride item `2f7b8c00`.
+
+**Human-only nominations use the existing assignment door** (folded
+design `1255223d`, 2026-12-07, backlog `e8f9e47f`). For a READY
+`human_only` step, `boss step nominate` records the reason under the
+packet's `step_nominations.<slug>` and sends a step PUT containing only
+`assignee_id`. A later nomination replaces that step's entry, and the
+conditional metadata merge protects other entries from concurrent
+writes. The entry records intent even if the assignment is refused.
+`nomination_requested` remains a step metadata record for ordinary
+steps and stays outside the human-only context carve-out. The CLI
+checks both the intent and the assignee on readback. Design `6e884db1`
+covers assignment at admission for credential remedies.
 
 **A dispatch refused after its claim, on the hook path, denies the call
 first, then ends its run and releases the step** (design `11b9d856`,
@@ -3425,6 +4283,104 @@ reads only the `handed` hand-off, on open runs). Decided, not built as
 of 2026-11-25: the tree-wide pin naming
 any other reader of `building`'s `result`, which stays on item
 `c1d9eacf`.
+
+**A run stopped by its model service ends refused with a named reason,
+and its work goes back through dispatch** (design `5c50b254`, David,
+2026-12-02, answering backlog `ff7688a6`; Q1 decided as proposed). What
+is built, as of 2026-12-05, is the return and nothing else: a run that
+stops is ended `refused` by `boss dispatch <run> --report`, and the rule
+`a-refused-run-returns-its-step-to-its-station` gives its step back ready
+and nobody's, recording the run, its actor and its bounded report as
+`returned_refused`, which the next brief prints with the step's metadata
+(backlog `dd49f300`). The report is the only record of why the run
+stopped. A returned step is work offered again through the ordinary
+pull, not a permission: it grants no one leave to retry, reword or route
+around a policy 403 or a permission refusal, and it lifts no hold and no
+safety stop on its packet. The rules a run and a drain read carry the
+decision's text (item `dd8d04d3`): the D1 rule in each executor
+profile's document under `infra/platform/documents/`, the D4 rule in
+`reviewer-rules.md`, and the D3 exception in `infra/dev/drain.md` §7 and
+`infra/dev/factory-drain.md` §Never, where every other refusal is still
+filed as a backlog item. The decision
+itself: a model service that stops a run is a door the run does not
+own, so the stop is an answer: the run ends `refused` and never
+continues. It does not rephrase, retry inside the run or hand-finish the
+stopped output, and its refusal text, receipts and unpublished tree stay
+readable as evidence (D1). When item `8b28908d` lands, the reason will
+be data: `refusal_reason = model-service-stop` on the run's `building`
+step, written by `boss dispatch <run> --report` through a
+`--refused-reason` flag, one value of the reason enum that item
+proposes, so stops are counted rather than read out of prose (D2); as of
+2026-12-05 neither the field nor the flag exists, and the rules name the
+flag only as arriving with that item. A stop files no backlog item: the
+fact is on the run, and the work stays on the packet it was on, whose
+step goes back to the next pull (D3). Six one-item-per-stop packets in
+ten days were the pile that exception closes.
+The next pull may be served by a different model or provider, through
+the ordinary pull only: the run gets the step's standard brief,
+unchanged and not reworded, and no run is launched because of a stop.
+When item `18fca8fa` lands, that run's START will show the earlier stop
+(run id, `refusal_reason`), and if the next seat is stopped too, the
+packet will be held for David with both refusals on it and no third seat
+tried, so rerouting cannot turn into shopping for a model that will say
+yes (Q1). As of 2026-12-05 nothing counts the stops on a packet and no
+second-stop hold exists. An adversarial review of an input scanner
+states its method in its brief: bypass candidates are string literals in
+a test that calls the scanner function, a candidate's effect is checked
+with an inert marker in a throwaway shell, and no candidate is run
+through a door that writes. That is the honest shape of a defensive
+review of our own code, and every candidate becomes a regression test;
+it is not a rewording meant to get past a model service, and if a
+service still stops the run, D1 applies unchanged (D4). The scanner gaps
+the stopped review was probing stay on item `93d21bdb`, whose builder
+first runs the six admitted shapes against main as test cases.
+
+**A safety stop is a deferral that urgency cannot end, and only its
+named lifter ends it** (design `edea3c00`, David, 2026-12-03, answering
+backlog `4c68e41e`; Q1 decided as proposed). A stop written for a safety
+reason, by a model service's content review or by a coordinator who
+judges a retry unsafe, was prose under a key its writer chose, and no
+door read it. On 2026-11-27 the rule
+`an-urgent-item-is-released-when-unrun-and-rescoped-when-long` returned
+item `c3e83668`'s build step to ready under its `safety_stop`, and a
+fresh builder was dispatched into the retry the stop forbade. Six open
+items carried such a stop, no two under the same key. (D1) A stop is the
+deferral record design `d77b448d` decided on 2026-11-30: the one
+`waiting_until` key with `stop: true` and a `lifter`, written by
+`boss block <item> --until '<condition>' --why '<reason>' --stop
+[--lifter <actor>]` and read by the same `block::withheld` predicate.
+Both station pulls, the claim door, named dispatch and the ready-batch
+offer refuse a stopped item, and MY WORK labels it STOPPED. (D2) Urgency
+does not end a stop: `d77b448d`'s rule that a deferral has no effect on
+an urgent item does not apply when `stop: true`, and a stop may be
+written on an urgent item. (D3) `--force` does not pass a stop; only
+`boss unblock` ends it, as one recorded write. (D4) Anyone may write a
+stop. It records `by`, `at` and `said_in`, and the refusal's evidence
+rides in files referenced by id and hash, never in the key. (Q1) Only
+the lifter the stop names may lift it, and a stop that names none is
+David's to lift. Any actor may record the lift, but `boss unblock`
+refuses it unless `--said-in` cites the packet holding the lifter's own
+words; an answer an agent gave under David's standing design-review
+delegation does not count. So a stopped agent cannot clear its own
+stop. (D5) The release-when-unrun rule does not change: it frees only an
+agent's claim, the doors keep the released step from being offered, and
+its notice names the stop. (D6) Nothing is converted: the six prose
+stops were all lifted on 2026-12-01 by `david_order_20261201T223000Z`,
+each recorded as `stop_lifted` beside its original key, which stays as
+evidence. The build adds a `boss orient` line for an open item whose
+metadata holds a key matching `stop` with neither a `waiting_until` stop
+nor a `stop_lifted`, so a new prose stop is seen the day it is written.
+(D7) Decided, not built as of 2026-12-03: on origin/main `1d79e410a`
+nothing under `crates/` or `infra/` reads `waiting_until` or a safety
+stop, because `d77b448d`'s own build, item
+[f1e06d91](/jobs/f1e06d91-a1fa-435b-bb2f-a45f682a5d54), has not landed.
+This build is item
+[4c68e41e](/jobs/4c68e41e-a63b-4178-9775-5efcc026ecc7), and it follows
+that car, adding `stop`, `lifter`, the urgency exemption and the lifter
+check to the record and verb that car introduces. Closing `4c68e41e`
+clears `c3e83668`'s block on it and offers that item again, which is
+intended now its stop is lifted; whoever closes it reads `c3e83668`
+first.
 
 **A run is watched through an outbound stream, the remote-control shape**
 (design `5763e2ca`, David, 2026-10-22, answering feedback `a4e440f3`).
@@ -3534,6 +4490,92 @@ resolved from the authenticated caller (`e34b1ca75`). Not built: the app
 and CLI lifecycle adapters, the admission guards and the bound handoff
 writer (`7bfa8db1`, open).
 
+**A native executor's lifecycle is attested by a BOSS-managed observer,
+never by the executor or its caller** (design `89530c55`, Q1 answered as
+proposed by David 2026-12-04; answers backlog `7bfa8db1`). Run
+`514650c8` stopped that build on 2026-12-04 at this question: every
+implementation of the `NativeRootLifecycle` port
+(`crates/core/boss-jobs/src/root_invocation/mod.rs`) was a test double,
+and the production admission service had no authority it could ask for
+evidence about the actual app conversation or factory loop. Decided: the
+jobs API trusts a lifecycle observer whose identity is isolated from the
+root executor and whose scope is limited to observing registered
+harnesses. Each installed adapter reads state directly from the harness
+for the particular app conversation or factory loop, and the jobs API
+authenticates the observer and checks it is authorized for that adapter.
+An observation binds the canonical actor, work-session, invocation,
+harness incarnation, state and observation time; a change of ownership
+still goes through the existing generation compare-and-set and audited
+repository transaction. An unreadable or unsupported adapter, a
+mismatched binding, stale evidence or an unseen stop leaves ownership
+unresolved, and expiry still cannot release the prior owner. The
+caller's assertion, a supervisor heartbeat, a daemon PID and pane text
+cannot supply Running or Stopped, so an adapter that cannot tell
+conversations apart or attest a stop keeps its automatic admission
+unavailable. A new observer principal or credential is approved under
+the existing credential boundary before it is installed. Acceptance is
+two concurrent attempts for one actor with one winner, in both
+interactive-first and factory-first order; mismatched and replayed
+observations refused; and evidence that a refused invocation made no
+queue or handoff write. Source review and live acceptance stay separate,
+and the decision confers no authority to launch, stop, transfer or
+release a live executor. Not built as of 2026-12-04 (main `a22a92d5b`):
+no observer, no observer principal and no production implementation of
+the port; the build is backlog `7bfa8db1`, open.
+
+**Lifecycle observer credentials and grants are scoped to one adapter.**
+David answered design `38d4db5b` on 2026-12-08 for backlog `7bfa8db1`.
+The broker mints and rotates an `observer:<adapter>` slot credential
+through `credential.rotate.lifecycle-observer`. Only the observer pod
+mounts its Secret. The jobs API resolves this credential as a distinct
+principal alongside `runner:ops`. Rotation revokes the old generation
+after a day without use. The platform-admin `boss observer grant` verb
+records each grant as a jobs event and refuses a registered executor of
+the adapter it would grant. David approves the first grant requests
+with his passkey. As of 2026-12-09, main resolves only `runner:ops` as
+a credentialed principal. Backlog `7bfa8db1` tracks implementation and
+installed acceptance.
+
+**A factory seat runs in its own pod for lifecycle observation.**
+David answered design `a9365399` Q1 on 2026-12-11. The launcher writes
+the canonical actor, work-session and invocation as pod annotations.
+Only the launcher may write this binding. The launcher and observer
+run separately in `boss` under their own ServiceAccounts. David chose
+option A in [b1a57de0](/jobs/b1a57de0-9a74-4df9-b9dc-fa18ee20a6a3)
+on 2026-12-13. A launcher with its own broker-minted credential records
+the binding and the UID returned by the pod create once per invocation.
+Seats run in `boss-dev` to use the work volume. The observer needs only
+`get` in `boss-dev` to read the pod by its recorded name. It requires
+the recorded UID before attesting that pod. An unrecorded launch
+establishes no ownership and the launcher cannot adopt it. Any deletion
+authority in this design is limited to the launcher's unrecorded pod.
+Evidence of Stopped is a terminated container or a pod deletion
+reported by the Kubernetes API server. Pod status cannot distinguish
+conversations sharing an app server. Automatic admission requires a
+separate pod for each conversation.
+As of 2026-12-13, `8643d6b1` carries the source-only launch-record
+judgment and storage and has a RELEASE verdict. The launch route,
+observer loop wiring, launcher Role, and installed acceptance are
+separate work under `7bfa8db1`. The first credential mint and any
+grant require David's passkey. The factory-loop refusal and native
+exclusion continue to guard the live seats.
+
+[1bd241ef](/jobs/1bd241ef-dfef-4935-bd22-ddd216244155) puts factory
+supervision settings in a versioned registry under existing scoped
+platform publication authority. An immutable seat ID references its
+registered executor. The revision holds the CLI and drain document,
+turn interval, pull mode, interactive twin and explicit default.
+Stations and capacity come from the executor and resource registries.
+Boot, the loop and recovery use one validated revision, and the
+launcher records it at start. A running loop keeps its admitted
+revision until a supported transition. Off switches and exclusion follow the
+immutable seat ID. Activating changes to an executor binding, launch
+namespace, controller set or credential boundary requires separate
+recorded David approval. The credentialed launcher and independent
+observer keep their authorities. As of 2026-12-14, boot and the loop
+still read the source table. Delivery is tracked on `37e71bb1`. The
+privacy refusal and rename decision remain on `62f5c5ae`.
+
 **A dev-build worker starts from a warm target built from origin/main**
 (design `12559782`, 2026-11-13, answering backlog `db949aee`). This is
 D5 of §Dev isolation activation follows main from the /work PVC. The
@@ -3571,7 +4613,11 @@ intersect, still does. The report lists the declarations each pass
 relied on, by pid and row, and a pin plants both refusing cases.
 Directories even root cannot read are reported as a named `unreadable`
 family with paths and count, never left uncounted. The policy still
-grants NOACTION. Decided, not built.
+grants NOACTION. As of 2026-12-08 the rows, the per-family judgement, the
+report's relied-on list and the pin are built, with `pod-pause` and
+`dev-postgres` declared; the act pass and release check still refuse on
+any unreadable process, and the named `unreadable` family is still owed
+on backlog `f715ff7d`.
 
 **The admission step gets a seat, and reviews and repairs route by
 station** (design `d32b58b7`, filed 2026-11-17 by the drain session at
@@ -3617,6 +4663,223 @@ weekly report comes last. Decided, not built: on origin/main `24d3c02d5`
 there is no triage seat, no `product` or `factory` class, no share in
 station ordering, no station routing for reviews or repairs, and no
 weekly report.
+
+**Routine duties are machinery; seats keep judgment, and an order is
+never the standing fix** (design `c9627354`, drafted by the cockpit at
+David's request on 2026-12-02 ~18:37Z, its four questions answered by
+David at 18:41Z as proposed; it extends `59d3cd97`, `83bdb7e8` and
+`c342b76e`). Every stall of 2026-12-02 was a seat failing a routine duty
+and each was answered by an order, not a mechanism: six FACTORY IDLE
+alarms while bays idled under 1,300 ready build steps, a seat holding
+new builds while it waited on its own gates (four orders corrected it),
+a conversation 900 turns past its renewal bound, review claims standing
+on closed runs for up to nine days, landed cars waiting at `proven`, and
+about ten correcting orders in one day. The gate line is the model: a
+bay frees and the next gate launches with no seat involved, so each
+routine duty gets a sensor on the record and an automaton that acts on
+it, and the owner is told only what the automaton could not do. (Q1)
+**The duties move in this order, each already an item**, status as of
+2026-12-03: (1) builds start when builder capacity frees, the pool runner
+([1f4cccc9](/jobs/1f4cccc9-7a87-4246-b0de-98393512a076), open at build;
+§A launched agent runs as its own Job, `59d3cd97` D1–D3) fed by a working
+`boss dispatch --next` (`19e89ebe`, closed 2026-12-03); (2) the idle
+watch acts before it alarms
+([c1d45104](/jobs/c1d45104-5677-4bae-ab5f-fc57a70facd9), open at
+triage); (3) a closed run releases its claims (car `7e853e59`, merged
+2026-12-02; its item `740b25b2` stays open for the rest of design
+`834c9d5e`); (4) a gate awaiting its verdict never holds a builder,
+judged by the served slot rule at the dispatch door rather than a seat
+prompt ([8edfe21c](/jobs/8edfe21c-ae56-4572-9a54-a68facde5cb7), open);
+(5) a seat's conversation renews itself at its bounds
+([774cc869](/jobs/774cc869-73ca-4739-8cd4-f8905fe4a1ad), open at build);
+(6) a landed car leaves the probe shed within a bound (design `c342b76e`,
+at its fold, and [0445b33b](/jobs/0445b33b-d981-4b26-a8e9-aeb7a9097c2c),
+open at triage). (Q2) **A seat keeps judgment only**: reviews, design
+decisions, triage dispositions, the repairs a review asks for, and
+human_only hand-offs. No seat starts, waits on or reconciles routine
+builds and gates, and no seat is the only thing that notices a stall.
+This widens `59d3cd97` Q3's seat-kept list, and its seat-rules car
+([297cec41](/jobs/297cec41-0384-4a3d-ae3b-d429ba4ee5bb), open) carries
+both. (Q3) **An order that corrects the same behaviour twice files a
+backlog item** to make that behaviour machinery or a served rule, and
+names it; the order then points at the item and expires when the item
+lands. Orders (`david_order_*`, `conductor_order_*`) stay for one-off
+direction, never as standing rules. The order packet that would carry
+the pointer and the expiry is
+[50789b0f](/jobs/50789b0f-e125-4028-8d21-e6be8d6bcff4) (open as of
+2026-12-03); until it lands the pointer is written on the order key
+itself. (Q4) **It worked when the owner hears only what machinery could
+not do**, read as three numbers against the 2026-12-02 baseline: FACTORY
+IDLE alarms per day (6; target 0), the share of the day builder slots
+stand full (the cockpit's "stalled since" clock), and orders sent per day
+to correct behaviour (about 10; target: orders only for direction).
+
+**An admitted builder holds one Build slot from its reservation until its
+execution authority ends** (design `50f73175`, David, 2026-12-03,
+answering backlog `8b841a11`; Q1 and Q2 decided as proposed). Build on
+host:w-1 runs four builder slots, and only the dispatcher's pull counted
+them, so a seat that opened a run any other way was admitted past them:
+five open builder runs on four slots, six at the peak, on 2026-12-02.
+Those are packet counts; with host claims read separately on 2026-12-03,
+they do not say how many workers ran at the peak. The slot budget is
+logical and declared at the station, beside controls that stay as they
+are: `dispatch.rs` files a run after its source check, `agent-run`
+charges the model and host on the `building` claim, and
+`dispatch_started.rs` checks the vCPU host draw before it asks for a
+worker. (Q1) A run holds a Build slot before it is admitted to execute.
+A run that only prepares a brief may wait pending, with no slot and no
+right to execute. One admission operation serves every door (dispatch
+pull, direct run creation, coordinator submission): it reads the
+station's policy and reserves the slot in the same server transaction as
+admission, recording the slot, the owning run, the source step and the
+actor once. A pending run passes through it before it claims `building`
+or starts a worker, and worker start verifies the stored reservation.
+The reservation stays with the same run through worker binding, and a
+replayed request returns the same admission or queue result. Before
+binding, a cancellation frees the slot only in the transition that
+revokes the right to bind; after binding, the slot is released on the
+controller's evidence that execution authority has ended, and lost
+acknowledgments or overlapping releases reconcile against the stored run
+and slot. A run stays open for its gate verdict or report after its slot
+is released, and a protocol that cannot establish release shows that
+state and keeps the slot held. A full station answers with its ordinary
+queue result and position, distinct from a policy refusal, and the
+station read shows occupied slots, pending admissions and gate-bound
+reports from their source rows. (Q2) The limit is hard in the first
+delivery. An overflow exception exists only after a later, explicit
+owner decision that sets who signs, how many slots and for how long;
+such an exception names its human signer, run, station, scope and expiry
+in the audit record and stops authorizing new execution when it expires,
+and host, role, review and placement constraints still apply to every
+request. Delivery is proven first on an isolated one-slot fixture,
+through every door and worker start: simultaneous admissions give exactly
+one owner, a retry gives the same reservation, and release before
+binding, a lost binding acknowledgment, a report or gate after
+retirement and replayed terminal events leave no second reservation; the
+live follow-through is a read-only comparison of station occupancy
+against worker records. Decided, not built as of 2026-12-03: on
+origin/main `b37cfd11c` the Build station row
+(`infra/platform/stations/build.toml` v6) declares no builder-slot budget
+(its `capacity = 10` counts the robot pools' seats) and no door reserves
+one; the build is item `8b841a11`, whose `build` step is ready.
+
+### Active turns and claims
+
+Decision [82a8be02](/jobs/82a8be02-5ad3-4def-ae21-ec84c3cc372c)
+(2026-12-10) keeps supervised seats looping and orders the changes:
+
+1. Bind active seat claims to live runs. Extend reclaim to older claims
+   without a run edge and to review claims made after nomination. A
+   nomination orders the queue without holding a claim. After its bound the
+   station may offer the step to another eligible executor. Backlog
+   `70192032` tracks the claim work.
+2. Keep one replaceable `factory_turn` record for start, each unit of work,
+   and end. The unit identifies the packet, step, and run. The end records
+   what closed. A station-declared bound governs the silence alarm when
+   eligible work is ready. The coordinator gets the alarm. It reaches
+   David's Desk if the seat is the sole eligible executor on the path to a
+   Desk item or if the alarm stands past a second bound.
+3. Order work by numeric priority, then by whether it blocks a person's
+   step, then by sole eligibility, then by age. Read the queue again after
+   each unit of work so newly ready work enters this order.
+4. Bound each turn's work through station data after the progress record
+   measures actual turn lengths. The conversation bounds stay at 48 hours
+   and 300 turns.
+
+As of 2026-12-11, the supervisor records turn boundaries, and a separate
+silence alarm covers a factory holding claimed work. Run-close reclamation
+and aged review nominations have existing guarded returns. Numeric
+priorities are in use. The per-unit supervisor record, the broader claim
+contract, the added queue tie-breakers, and the station turn bound remain
+design work.
+
+David's 2026-12-07 decision on `740b25b2` makes a claim hold a lease
+renewed by work. If work ceases, the units return and the step is
+flagged to its seat by name. As of 2026-12-13, run-close release,
+`run_open` and `held_for` are built. An agent-run's resource lease
+still has a fixed deadline of its claim time plus twice its resolved
+duration. The sweep retires the allocation at expiry.
+
+**A lease is renewed by the run-died rule's own progress, and a lapse
+returns the step through the run's death and close** (design
+[4b7a304d](/jobs/4b7a304d-6f68-4e5d-8d6f-c0c5359ab344)). Its author,
+agent-claude, filed it on 2026-12-13 with both choices open. The author
+decided both at the design's fold the same day, because they are the
+mechanism of David's policy, not a frame question. (Renewal, option D)
+**The newest work recorded against the run renews its lease**, read
+through the one progress judgement `agent-run-dies-when-building-is-silent`
+already uses: a step of the run completed, or a gate born linked to the
+run in flight. The renewed `lease_until` is that instant plus twice the
+claim's `resolved_duration_ms`, so the lease lapses exactly when the
+died rule judges the run silent, and a pin holds the two equal. The
+sweep renews: before it expires an agent-run's lease, under the same
+row lock and with the server's clock, it reads the run's newest
+progress, and while that plus twice the duration is ahead it writes the
+later `lease_until` and a `jobs.step.resource_lease_renewed` fact
+instead of the expiry. No worker, gate or batch writer gains a write on
+claim rows. Worker execs and `boss check` batch receipts join the
+judgement once each is recorded under the run by a door of its own.
+Today dev-build records only the `--started` receipt, and `boss check`
+records its receipt by a metadata PATCH on the run. A run's own metadata
+write is not movement (backlog `aaf5cafa`), so a holder cannot renew its
+own hold. (Lapse, option 1) **The sweep only retires the units.** The
+died rule closes the silent run on its next hourly tick, and
+`a-closed-run-releases-its-unfinished-claims` returns the step `ready`
+to its nominee by name (`released_on_run_close.returned_to`). That is
+David's "flagged to its seat by name". The sweep does not ready the step
+itself, because a release is the one move that can put two executors on
+one step. It must be readable on the record before it acts, which is the
+reason the died rule is split from its release, and it must pass the
+close rule's guards. Also decided: `LEASES_UNAVAILABLE` will say that a
+claim with no resource acquisition holds no units and has no lease. The
+two runless conductor claims (688b4f42 and 28e96fbc, holding no units)
+end through their own protocol's outcome. Decided, not built as of
+2026-12-13: on origin/main `a7014b103` the lease is fixed at claim time
+plus twice the duration, nothing renews it, and `claims_console.rs`
+still reads "leases arrive with car 2b". The build is `740b25b2`, a
+trust-boundary item whose car waits held for review.
+
+### The Algedonic seat holds the recovery grant
+
+Decision [cde37662](/jobs/cde37662-039d-403c-b2e6-db8f4e811609)
+(2026-12-11) ties the standing recovery grant to the executor seated at
+`algedonic` in the agents registry. The grant covers three acts on lower
+stations through their own doors: start an inactive seat, restart an
+eligible seat between turns, and end a dead run on the record. The
+2026-11-25 order's "no restart" means "no restart beyond the recovery
+grant". Each act retains its original scope and exclusions. The separate
+turn-boundary restart verb belongs to design `d7d6420a` and item
+`318bd6d1`.
+
+As of 2026-12-13, section 7 of [the drain rules](../infra/dev/drain.md)
+names the station as the holder, a role and not a model, and cites the
+agents registry row that decides it (backlog `de37ea3d`).
+`the_dev_pod_resumes_the_drain_on_boot.rs` pins that wording and the
+exclusions. Authority remains scoped to the three recorded acts.
+
+### Delivery evidence classifies a builder report
+
+Design [e1f267d2](/jobs/e1f267d2-74bd-4020-a924-9aeabc40ecfa) answers
+backlog `dd49f300`. When an open builder run reports, the jobs service
+looks for delivery records that name the full run id or a branch it
+pushed. The sources are open and closed `ship-a-change` cars through
+`agent_run` or builder history, open and closed `gate-run` packets
+through their run reference, and a delivery receipt on the run for a
+forge-confirmed pushed head. A matching record gives `Present`.
+`Absent` requires a complete read of every source with no match. If no
+match was found and a source errors, times out or returns a partial page
+or inconsistent total, the result is `Unread`. The ordinary report path
+then carries `delivery lookup unread: <source>` and skips evidence-only
+classification. The classifier bases its answer on the records above
+regardless of what the report says.
+
+`GET /api/agent-runs/{id}/delivery-evidence` exposes the classification,
+the sources with their counts and any unread source without writing.
+The later authenticated report issuer uses this same classifier before
+its receipt transaction. As of 2026-12-09 on `a468862afa`, receipt
+preparation and completion validation are built. The classifier, read
+route and authenticated issuer await delivery, and David's publish of
+the held `agent-run` workflow row follows the served acceptance door.
 
 ## Correctness protocol & the audit log
 
@@ -3995,6 +5258,37 @@ on registry tables after the cutover as it refuses UPDATE and DELETE, and
 the emitted-kinds lint reads `AuthAudit::emit` call sites. When the last
 gap closes, `writes-without-a-fact.txt` is deleted.
 
+### Audit projections reference payloads and metadata merges record deltas
+
+Design `fc3b2692` keeps the full audit history in the live log.
+`event_facts` will look up the original payload by `audit_id` for
+display and filtering. The Job metadata merge will emit a delta that
+contains the existing consumer envelope, the changed keys and null
+deletions, and the resulting row's digest and size. The rebuilder
+applies each delta in log order and reports a digest mismatch by
+name. Readers learn the event before writers emit it. Historical
+events, step updates and non-metadata Job changes keep their full rows.
+
+Archive approval is deferred. After both changes land, measure 14
+nightly relation samples. Reopen the decision only if audit growth
+still exceeds 0.3 GB/day or projected disk usage would cross its floor
+within 60 days after the ceiling decision in `ac19d2e1`.
+
+A reopened decision starts from the shape `fc3b2692` fixed, so that it
+is not reinvented. `audit_log` becomes range-partitioned by month. A
+month older than the horizon is exported to the file store and to GCS as
+a compressed file carrying the hash-chain head and the Merkle anchor of
+its range, and a re-import into a scratch database verifies that file
+byte for byte before the partition is detached. Every rebuilder streams
+archived months before live ones, and one verb restores a month. No row
+is ever deleted: the append-only trigger is narrowed only to allow
+`DETACH` of a verified partition, and every detach is an evented,
+passkey-approved ops act.
+
+**As of 2026-12-09**, the projection still stores whole payloads and
+Job metadata writes still carry full rows. Backlog `8cc35437`
+tracks both reductions.
+
 ## Finance & ledger
 
 The ledger is a dedicated crate consuming `financial_facts` via a
@@ -4038,11 +5332,14 @@ reference is unassigned. A nonempty reference that matches no vendor ID
 is unresolved and shown as unresolved, never assigned by name; any
 mapping from a legacy name to an ID is explicit and evidenced, and
 recorded data is preserved — no automatic migration, no financial
-write. The write side already holds the rule: the purchase-order door
-accepts a registered vendor ID, null or empty and refuses a display
-name 404 with no event, and the PostgreSQL adapter validates a
-nonempty reference against the vendor Subject ID (its documented
-import escape does not). **Left open**, because the answer accepted the
+write. The purchase-order door enforces the vendor-ID rule. It accepts
+a registered vendor ID, null or empty, and refuses an unregistered
+reference with 404 and no event. The PostgreSQL adapter validates
+nonempty references against the vendor Subject ID in ordinary writes,
+with an explicit import exception. As of 2026-12-08, the bill door
+checks that its purchase order exists and stores the supplied vendor
+as text, checking that field only for NUL bytes. It accepts names and
+IDs alike. **Left open**, because the answer accepted the
 proposal's own deferral: whether a unique-name fallback is ever
 permitted, and how unresolved records count toward the dashboard's
 totals and outstanding amounts — both to be answered before the UI
@@ -4167,17 +5464,26 @@ and advances these packets and shows their state. It never writes
 because a button was enabled, and a caller-provided packet id is not
 proof of approval at the write boundary. The policy grants on
 `ledger-period` (backlog `25a4f7f9`) say who may write; they are not
-that approval. Two questions remain open, because both decisions
-accepted their "confirm whether" clause as written: whether the
-original Close requirement includes the fiscal-year protocol now or
-stays an explicit outstanding obligation, and whether reopening a year
-is needed now and under which reversal policy. Item `e536e91a` stays
-open until both are answered and built. Not built, measured on main
-2026-11-13: `TrialBalanceTab.svelte` still calls `lockPeriod` and
-`unlockPeriod` directly, with Unlock behind a `window.confirm`; the
-unlock event records the actor, the time and the period but no reason;
-and this tree holds neither a reopening protocol nor a fiscal-year
-close protocol.
+that approval. The two "confirm whether" clauses both decisions
+accepted were answered on design `c2820008` (David, 2026-10-31, its Q1
+as proposed): the first fiscal year closes through a reviewed
+`close-a-fiscal-year` protocol before 2026-12-31, which previews the
+retained-earnings and WIP entries on its packet before they post, and
+year reopening stays refused, a correction riding a reversal-entry
+protocol of its own when one is needed. As of 2026-12-03 the monthly
+half is built in BOSS and not yet live. Car `ab273923` (landed
+2026-11-26) took the direct Lock and Unlock off
+`TrialBalanceTab.svelte`: the page files a reopening request carrying a
+reason and the exact lock, and the unlock door clears only that exact
+locked month after reading the founder's live sign-off on the reopening
+packet, recording the reason, the approval and the approver on
+`ledger.period.unlocked`. The `reopen-a-period` row and the
+`close-a-period` version that names its lock action are tenant rows,
+waiting on the tenant merge and publication David signs (design
+`fcd30538` Q1); until they are live the page reports that no unique
+close and reopening protocol is published. `close-a-fiscal-year` is car
+4 of `c2820008`, filed as open item `d1ba720a`. Item `e536e91a` stays open
+until those rows are live and that protocol is built.
 
 **The tax regime is tenant data; the migration's kinds and rates are
 the brewery's.** (Backlog `7f163e58`; design `e187198f`, 2026-09-18.)
@@ -4368,7 +5674,7 @@ www landing page as the primary marketing vehicle. Product owns
 Operations, and Finance own `wired-and-measured`, the work of connecting
 the other outcomes to compliance and ongoing empirical improvement.
 Their ranks and owners are recorded in
-`crates/orchestrators/boss-cli/data/company-outcomes.toml`, which
+`infra/platform/company-outcomes.toml`, which
 `boss orient` reads.
 
 Q3 sets the backlog classification at triage in `metadata.company_outcome`,
@@ -4385,9 +5691,11 @@ station views disclose their boundary" (`6ec8f538`, review by emp-david
 `Predicate::None`, or a grant that translates to `JobScope::None` such as
 another department's — is refused 403 by `GET /api/jobs`, naming the
 caller and the action and nothing about the packets hidden, as the
-station reads already do through `readable_predicate`. No endpoint
-answers that caller an empty 200; an allowed scope that matches nothing
-still does. `/api/jobs/live` keeps its declared public window at the
+station reads already do through `readable_predicate`. For `GET /api/jobs`,
+the decision reserves an empty 200 for an allowed scope with no matches.
+`GET /api/yard/status` returns an empty yard with 200 for `JobScope::None`
+as of 2026-12-08 (`yard_status_http.rs`, backlog `f5350556`).
+`/api/jobs/live` keeps its declared public window at the
 gateway, where a tenant opens it to a stranger, and the service asks
 policy like any packet read: the gateway signs that stranger as
 `public:visitor`, role `public-window`, which core grants nothing and the
@@ -4409,6 +5717,58 @@ Readers word a 401/403 as a refusal and show the server's reason (item
 `7abb184f`): `fetchRemote` keeps the body and marks the read `refused`,
 and the tree floor and station page say the load read "was refused";
 a list's empty line (`emptyLine`) says the server refused this session.
+
+### Asset reads are granted at `all`, and a refused one reads as a refusal
+
+Decided on design-doc "Asset reads need grants" (`6e362f99`, review by
+emp-david 2026-12-03, Q1 answered as proposed; answers backlog
+`b423ee7f`). Since car `e1dcb45b` (#1943) every asset data read asks
+Read on `asset` and admits only scope `all`
+(`boss-assets/src/http.rs`, `require_asset_read_on`): no asset handler
+carries a row predicate, so a narrower grant is refused 403. **Who reads
+every asset is the grant set, and it is the tenant's data.** On our
+instance it is platform-admin, audit-readonly and smoke-tester, all at
+`all`, and no row changes. The brewery demo tenant, whose seed every OSS
+install copies, grants it (Q1) to ceo, coo, cfo and cto (added to the
+read-all block that already holds account, part and ledger), and to
+head-of-sales, maintenance-mgr, mechanic and electrician — the last two
+work the Inspection and Repair steps — and to nobody else. (D1)
+break-glass gets no asset read: it is a recovery role holding no
+domain-record grant, and recovery that needs one writes itself a
+recorded rule. (D2) visitor and guest stay closed, as §Guest access
+already says. (D3) The territory roles, sales-rep and account-manager,
+get nothing until a row predicate exists: `all` would widen a role
+scoped to its own customers to every customer's devices, and
+`territory` would be a row that reads as access and gives none, since
+every asset door refuses it.
+
+**A permission fact never reads as an outage, and an empty surface says
+why it is empty.** (D4) The account and catalog-model delete guards
+answer the assets service's 403 with 403, naming that the delete could
+not be verified because the caller may not read assets; 503 stays for
+an unreachable service and 500 for anything else, so both still fail
+closed; account delete already asks Delete on `account` before its
+guard (#2073), so it owes nothing more. (D5) The Inspection and Repair step surfaces render a one-line
+refusal on 401/403 and a separate line on any other failed read, rather
+than an asset with no data. **Catalog-model writes ask policy on
+`asset`.** (D6) Create, update and delete on `/api/catalog/models` ask
+Create, Update and Delete on `asset` at `all`, with the caller, before
+the class check, the asset guard or the store. A catalog model is the
+class of an asset, so it takes the asset resource rather than one of its
+own: our instance needs no new row and keeps one writer, platform-admin.
+This narrows a door any signed-in caller could write through; a tenant
+that needs a cataloguer who may not touch assets splits the resource
+then.
+
+Not built as of 2026-12-03, measured on main at `b37cfd11c`: the brewery
+seed (`examples/brewery/seeds/policy_rules.toml`) names no `asset`
+grant, both delete guards answer the 403 with 500, both surfaces return
+silently on a non-OK answer, and the three catalog-model handlers ask
+policy nothing (create and update take no caller). (D7) Two cars, each
+held for adversarial review (trust area policy) and neither waiting on
+the other: the code (D4 to D6, no grant) is item `e1b24428`, and the
+seed grants, pinned by a brewery-engine test that a named role reads an
+asset and a territory role is refused, are item `b423ee7f`'s own car.
 
 ### Policy decisions and authority
 
@@ -4483,10 +5843,10 @@ bring-your-own-keys with the SSH-CA flow parked as an opt-in
 blueprint.
 
 **The front door for real people is Kanidm** (living contract:
-`docs/design/idm-kanidm.md`), on the GCP box rather than in the
-cluster — stable public IP, and rebuilding the cluster must not lose
-the company's logins. Two invariants make it BOSS-shaped rather than
-bolted on. **Kanidm authenticates; it never provisions**: a login
+`docs/design/idm-kanidm.md`). Its StatefulSet runs in the cluster in
+namespace `kanidm`, and its hourly backup copy is on `boss-gcp`.
+Rebuilding the cluster must preserve the company's logins. Kanidm
+authenticates existing employees. A login
 maps to an *existing* employee Subject, joined on email, or it
 **fails closed with an audit event** — people enter the company
 through the People domain, where hiring is a Workflow with a trail,
@@ -4506,12 +5866,12 @@ bearer validation waits for service-to-service auth to actually need
 it. Agents get Kanidm service accounts in **phase 2**: humans first,
 agents while the forged-claim header path still works, then that path
 dies. Kanidm's own state is the second member of the
-outside-git-and-Postgres class (with `credentials.toml`) and its
-online backup rides the existing `backup.sh` timer. It terminates its
+outside-git-and-Postgres class (with `credentials.toml`). It terminates its
 own TLS at `id.algedonic.dev`, DNS-only, with the gateway's OIDC
 callback staying behind the existing front. **Local auth survives as
 break-glass** — an IdP outage must not lock operators out of the
-system that runs the company.
+system that runs the company. The estate's [Kanidm adoption and signed
+changes](#kanidm-adoption-and-signed-changes) are recorded below.
 
 **The gateway joins the log.** Auth denials were structured warn
 lines; with a real front door they are security telemetry, and "who
@@ -4555,9 +5915,11 @@ standing constraint rather than a deferral.
 
 **A refusing gate's would-refuse is a first-sighting fact, inside that
 constraint** (design `21946380`, David 2026-10-01, Q2; backlog
-`b0787727`). The machine gate and the policy check's mode earn
-`enforce` on a 72-hour clean window, and their tallies lived in process
-memory, which every train restarts — so each now states, through its
+`b0787727`). The design set a 72-hour clean window for enforcement.
+David later set a 26-hour window for the machine gate's row C alone
+(`row_c_bar_20261007` on `2710c8fc`, car `10f1b77a`, see design
+`09618594`). The tallies lived in process memory, which every train
+restarts, so each gate now states through its
 service's outbox, one fact per new tally KEY per process
 (`<gate>.would_refuse` / `.refused`), one per overflow and one per
 recording start or mode move (`<gate>.recording_began`), never one per
@@ -4624,9 +5986,10 @@ The self-issued rotation's revoke, the refusals and asked alarms
 (`infra/ops/gate-window-is-clean.sh`, which requires exactly one
 stated generation) read that one answer. Read live 2026-11-13T04:40Z:
 21 services required, the six excused with their recorded reasons and
-none listening, one generation, `not_clean` empty, and the 72 hours
-not yet covered (clean since 2026-11-10T15:01Z). The design authorized
-no enforcement flip, rotation or grant, and those stay on their rows.
+none listening, one generation, `not_clean` empty, and a clean window
+since 2026-11-10T15:01Z. That span covered the 26-hour row C bar.
+Design `3cc6152a` settled the roster and its provenance. Enforcement,
+rotation and grants each keep their own authorization.
 
 **A profile adoption and a machine-token mutation are to reserve
 through one owner outside the jobs API; none of it is built**
@@ -4819,6 +6182,39 @@ key family; and row H cannot refuse (`role_reader.rs` maps the
 is item `8460533e`, and row H's enforce car on `ddf0773e`
 waits on it.
 
+**A standing security policy may decide a risk question, and as of
+2026-12-03 it decides none: it runs beside David first** (design-doc
+*The standing security policy: seven clauses that may decide a risk
+question, nine limits each must keep, and what stays yours*,
+`e66050b2`, David 2026-12-03, all three questions accepted as proposed,
+Q1 with words of his own; answers backlog `bde10e36`, from design
+`2399a2c7` Q3). The policy is `docs/design/security-policy.md`, and it
+changes only by a design David answers. Seven clauses (D1 to D7) may
+let a risk question's proposal stand; none can refuse one. Nine limits
+(L1 to L9) — least privilege, destruction, control planes, secrets, own
+identity, privilege, independence, the outside, break-glass — send any
+question that would breach one to David, and ten lines (E1 to E10:
+credentials, authority, destruction, money, departures, roads in and
+out, signatures and holds, delegation, outbound, the policy itself) are
+never decided by it. Tested on the 81 risk questions David answered
+from 2026-11-22 to 2026-11-30, the clauses decide 13, none differently
+from him, and six of those are evidence. (Q2) The five phrases of
+`2399a2c7` Q3 are limits, not rules: read as rules, "a passkey for
+anything destructive", "no standing grant" and the agent account rules
+would have answered against him, and the exceptions he made stand as
+made and are precedent for nothing else. (Q1, his words) Each citing
+asks whether the clause needs to change; and tidying — removing scratch
+files and residue like them that the work left — is not destructive,
+and protocols should tidy as a declared step of their own (none does as
+of 2026-12-03). (Q3) It starts to decide only after ten recorded
+would-be answers in a row match his, the reviewer step (`8d1ae07b`) and
+the decided-for-you drawer with its 48-hour veto (`d66bbe3b`) are live,
+and he says so once; a clause that differs from him once is struck, and
+ten is looked at again on 2027-01-31. Both builds are open as of
+2026-12-03, so every risk question still goes to David. Delegation
+itself is `697e9443`'s, unchanged here: a risk question with no
+published clause never goes to an agent.
+
 **An automation reads at a tier only when its own row records one, and
 reading a draft is a grant of its own** (design-doc *Qualify the
 movement observer with explicit read-only authority*, `600c07d7`,
@@ -4924,15 +6320,24 @@ a reference to the manifest. Chunks without a verified manifest are no
 evidence and no recovery is claimed before it closes; an identical
 retry writes nothing and a conflicting one refuses; reconstruction
 reproduces the exact bytes or refuses a missing, reordered, duplicate,
-foreign or truncated chunk. The design found today's content
-attachments are not that contract (finalize trusts the supplied hash, a
-detached object is collected after 30 days, a signed PUT can
-overwrite), so the train diagnostics' chunked content transport
-(`boss-cli/src/train/diagnostic_adapter/artifacts.rs`) is not the reuse.
-It granted no writer, reader, event kind or endpoint; those are
-established with the build. Not built, measured on origin/main
-`2dbd868b` 2026-11-13: no chunk or manifest event kind, and no
-reference on any alarm. The build is item `702c8851`; the runtime
+foreign or truncated chunk. The station-claim receipt in
+`boss_jobs::selection_evidence` provides the existing chunk-fact
+precedent. It emits ordered `jobs.station.selection_evidence` events,
+checks the encoded event bound, and binds the exact bytes and SHA-256
+and each chunk's ID, length and hash in the owning event's
+`receipt_manifest`. Its `reconstruct` checks the complete batch before
+replay. Reuse or generalize that mechanism for gate observations.
+
+The decision also permits a protected immutable content class with
+write-once integrity, digest verification, historical retention and
+readability, and scoped target authority. The existing train diagnostics
+transport supplies a useful comparison. Its content finalize trusts the
+supplied hash, detached objects expire after 30 days, and signed PUTs
+can overwrite. A protected content class must establish each guarantee
+before it can carry the observation. Scoped writer and reader authority
+require a separate decision. As of 2026-12-08, gate
+observations still await their own manifest and alarm or recovery
+reference. The build is item `702c8851`. The runtime
 listener inventory (item `3ff7b8eb`, design `2afd8e21`) needs it for
 its capture retention.
 
@@ -5208,6 +6613,19 @@ open: the approve step's runner-written keys
 anyone who can write the step — the runner's re-render and the ceremony
 binding refuse a swap, but do not prevent one.
 
+**The passkey route above is a limit on deciding, and seven acts David
+decided stand outside it** (design `e66050b2` Q2, David 2026-12-03). The
+standing security policy (`docs/design/security-policy.md`) carries this
+decision as its limit L2: a new destructive act without a declared verb,
+a rendered plan, his passkey, one use, minutes and a fresh judgement at
+the write goes to David, and is never decided by a clause. It is not a
+rule that every destructive act takes a passkey: he authorised such acts
+without one in `97add747` Q1, `0e0e2e8c` Q3, `66217dd8` Q2, `f4cf4915`
+Q1, `aef3c466` Q1 and Q3, and `89ffbed5` Q8, and those stand as made and
+are precedent for nothing else. Tidying (removing scratch files and
+residue like them that the work left, holding no record's only copy) is
+not destructive in this sense (Q1, his words).
+
 **A tenant merge's passkey is asked only over an independent review of
 the same plan** (design `9de0cd1c`, David 2026-10-04, its one question
 accepted as proposed; answers backlog `84e7c3e4`). This narrows the
@@ -5253,6 +6671,22 @@ independence is per RUN, not per agent, because every agent signs as
 a shared actor id, so two runs of one agent can author and review the
 same merge; and nothing verifies which model reviewed, which backlog
 `ff17de8f` owns.
+
+**The passkey ask follows the exact plan it signs.** Design `e08fc1d7`
+orders approval after the runner records the plan and its digest on the
+approve step. The runner can render while approval is pending and reads
+the resulting step before nominating the approver. An empty plan exits
+through `nothing-to-do` before the approve step opens. Verbs declaring
+`requires_review` additionally need a released review of the same plan.
+The surface is to say that the passkey authorizes this exact operation
+and its bound plan, and to call it reviewed only when the request carries
+a released review; as of 2026-12-12 the live row (v19) still says "the
+reviewed operation" on every request. The daily reap retains its
+exact-match check at execution and carries no review requirement. The v19
+approval step was observed opening before the plan on 2026-12-08.
+Implementation was open on 2026-12-09 in `1bf5f3fe`, with the surface work in `78a1cc32`. Existing
+requests retain their pinned protocol. The held workflow version
+requires David's publication.
 
 **A key a human signs has one declared writer, and the server knows
 who that writer is** (design `f623e425`, David 2026-09-25, Q1 answered
@@ -5312,9 +6746,8 @@ The writer rule is built at the merge door and the step PUT
 (`StepField::writer`, `boss_jobs::field_writer`, 2026-09-26): a
 declared writer is satisfied only by a `CredentialedCaller` request
 extension, which no client can set, so until the resolve step inserts
-one nothing satisfies it — which is why no live protocol declares a
-writer yet; ops-request's row declares `runner:ops` in the same car
-that delivers the credential. The resolve step is built
+one nothing satisfies it. The first live use was deferred until the
+credential could be delivered. The resolve step is built
 (`boss_jobs::runner_credential`, 2026-09-29): a runner presents its
 credential as `x-boss-runner-credential` (a header file, never argv —
 `ops-runner.sh` reads it from `/etc/boss/ops-runner.credential`), and
@@ -5338,10 +6771,11 @@ the forge's converge (`runner-credential-deposit.sh`) proves the staged
 value through that door, installs it root:root 0600 and records
 delivery; and the promotion writes `current`, blanks `next` and
 `previous`, and confirms the old value resolves to nothing. `previous`
-is never filled, because delivery is recorded before promotion. Not yet
-built: delivery to boss-gcp (the remote deposit, `7336cb5f`), `runner:ops`
-in `RESOLVABLE_PRINCIPALS` (which waits for both hosts), the `signer`
-and `executor` rules, and the declaration on ops-request. The
+is never filled, because delivery is recorded before promotion. As of
+2026-10-11, the runner delivery door serves boss-gcp, `runner:ops` is
+in `RESOLVABLE_PRINCIPALS`, and ops-request declares its writers and
+execute-step executor (see designs `104a93d5` and `ae1e2aff`, and
+trains #957, #960 and #1067). The
 write strip below never drops the declared writer's own re-send — its
 write is the record (follow-up of car `f3365343`). What the
 adversarial review of the writer rule required BEFORE that declaration
@@ -5662,13 +7096,13 @@ Limits, stated: a policy write reads the roster before its transaction
 and a people write reads policy before its own, so two writes each safe
 alone can together orphan a control — the backstop sees it on its next
 tick, and one lock spanning two services is not worth building for a
-roster this small; coverage says someone can act, not that two can;
-controls data defines outside workflows (view and search resources,
-tenant crates) and the readers of `/api/credentials` entries are not
-enumerated yet — named as unmeasured, not covered. **The emergency
-delegate** (DR readiness `62dac114` item 4: a phone passkey handed to a
-named second person, scoped for emergency use only) is a real person by
-(1) the moment their key is bound, and counts as a holder of exactly
+roster this small; coverage says someone can act, not that two can.
+The built-in View sources use declared read controls, pinned by the
+`boss-views` source coverage test. Search resources, controls from tenant
+crates, and readers of `/api/credentials` entries remain unmeasured.
+**The emergency delegate** (DR readiness `62dac114` item 4: a phone passkey
+handed to a named second person, scoped for emergency use only) is a real
+person by (1) the moment their key is bound, and counts as a holder of exactly
 what their standing grants hold — no more, because coverage reads rules,
 not intentions. So an emergency-only delegate who holds nothing at rest
 leaves David the sole holder and every refusal above binds exactly as
@@ -6171,7 +7605,7 @@ consumer is pending; publishing the row and starting its first rotation
 wait for the transport car, so no credential is minted without a reader.
 
 **The forge host's checkout token is a broker credential delivered to a
-file, and the old one is revoked by its last eight** (design-doc
+file, and the old one is revoked once the host holds it** (design-doc
 *Rotating the forge-host checkout token: register it, deliver it through
 the broker to a file, revoke by its last eight*, `1c90d183`, David
 2026-09-26, both questions accepted as proposed; answers backlog
@@ -6196,18 +7630,55 @@ off-host delivery. (D2) The value lives in
 credential helper in the owner's global git config, and the remote URL
 carries no userinfo, stripped only after the helper was proven:
 forge-converge, publish-to-GitHub's forge push and the tenant-source check
-all read through it. (D3) The old token is named by its last eight
-characters, computed on the host and written onto the item, and the broker
-resolves the name itself, refusing zero matches, several, or its own
-replacement. (Q2) A leaked token that matches no declared holder is
-revoked even while other forge tokens have no known consumer, because an
-unknown consumer that fails loudly gets its own registered credential; a
-token declared to another consumer is not revoked here and gets its own
-rotation first. Built: the deposit, the rules
+all read through it. (D3) The scope step may name the old token by its
+last eight characters, the identifier the forge lists beside it, and the
+broker resolves that itself, refusing zero matches, several, or its own
+replacement; design `c55a1862` (next entry) supersedes this naming, and
+says what of it is left. (Q2) A leaked token
+that matches no declared holder is revoked even while other forge tokens
+have no known consumer, because an unknown consumer that fails loudly
+gets its own registered credential; a token declared to another consumer
+is not revoked here and gets its own rotation first. Built: the deposit, the rules
 `broker-rotates-the-forge-host-checkout-token` and
 `broker-revokes-the-forge-host-checkout-token-on-delivery`, and
 `old_token_last_eight` in the rotation handlers. Design `0af333ee`
 (below) moves this token off user david.
+
+**A credential is named in a record by its fingerprint, never by its last
+eight characters** (design-doc *A credential is named by a fingerprint,
+never by its last eight characters*, `c55a1862`, which asked no question;
+David confirmed its reversal of `1c90d183` D3 on 2026-11-30; backlog
+`0d9a9b86`). The last eight were the name every rotation used, so step
+metadata and events nobody can edit held part of live secrets, and the
+forge converge added a copy every ten minutes. (D1) The name is `sha256:`
+and the first 12 hex characters of SHA-256 over the value's exact bytes,
+used only for minted or issued values, never for one a person chose. (D2)
+There is one definition per language, `credential_fingerprint` in
+`boss-jobs` and `infra/lib/credential-fingerprint.sh`, pinned equal. (D3)
+The design renamed the fields in one car; the review found that one train
+does not move the hosts and the broker together, so readers landed first,
+then writers. Both hosts converged on the stopped writers on 2026-12-12,
+and the broker's read of the old delivery name was retired after that: a
+delivery is judged by `delivered_fingerprint` alone, and one that carries
+only the last eight is refused, with the old value still valid. A runner
+credential's recovery witness is still read by either name, because one
+stored before the change stays in the Secret until its value is rotated.
+(D4) [aa8eea32](/jobs/aa8eea32-1e54-4ffc-9861-6de49241add2) amends
+the Forgejo rotation scope. The passkey-signed scope identifies the old
+token by its Forgejo name and numeric ID. The broker verifies both
+against the live token before creating a replacement and stops on a
+mismatch. The broker's saved ID leaves the authority path.
+`6e28ed42` retains its existing scope. The protocol and broker repair
+are tracked on `0d9a9b86`. (D5)
+`no_host_script_names_a_credential_by_its_last_eight.rs` refuses a new
+name under `infra/` or `crates/`, and any new reader of the delivery's
+old name. (D6) Fragments already recorded stay,
+because the log is not rewritten; (D7) the remedy is to rotate each live
+value that has one. As of 2026-12-13 the
+rotate-a-credential row in the tree asks for no last eight on any step,
+and publishing it is the platform owner's act. Until it is live, the
+handlers still read `old_token_last_eight` off the scope step; the car
+that retires that read is owed on `0d9a9b86`, and D7 on `3b52ef2f`.
 
 **The GitHub verbs act with a token minted per act, never a standing
 admin token** (design-doc *The credential the GitHub verbs act with on
@@ -6419,6 +7890,37 @@ third such act shows whether a shared shape has earned its place. Not
 built, measured on origin/main `b0aa242e2` 2026-11-17: no verb under
 `infra/ops/verbs/` names the revoke or its plan, and item `77dc1579` is
 open.
+
+### Kanidm adoption and signed changes
+
+David approved design
+[df1a1f58](/jobs/df1a1f58-804b-440c-9992-e48e33ac6c3e) on 2026-12-13.
+`infra/cluster/kanidm/` will declare the running StatefulSet and its
+backup sidecar outside the directory trains apply. A bounded read on the
+forge supplies the declaration, naming Secret keys and hashing fields
+outside its allowlist. Adoption writes only to the tree. A matching
+comparison and unchanged pod identity, restart count and StatefulSet
+generation prove that adoption left the workload running as it was.
+Daily comparisons file drift for review. The exposure and backup check
+also runs daily, with an alarm for a failed or missing answer.
+
+Every routine apply requires David's passkey on the rendered plan once.
+The forge verb refuses stale plans, concurrent trains or converges, a
+backup older than two hours, and StatefulSet deletion or changes to
+volume claims. It saves the live objects and restores them if readiness
+or OIDC discovery fails, independently of Kanidm and the jobs API. A
+version change stays within the approved patch or next-minor path, and
+restoring a backup requires the version that wrote it. If Kanidm is down,
+David uses the root-only rebuild mode from the forge recovery sheet.
+
+The declared receiver stays on `boss-gcp`, retaining the newest 14 files
+plus one daily copy for 30 days. The approved monthly restore test uses
+the newest local copy in memory with the network off, reports only load
+success and entry count, and discards the restored contents. Cars 2–7
+require independent review. As of 2026-12-13, main has the read-only
+`check-kanidm-exposure` verb. The declaration, automatic checks, signed
+apply and restore test are decided work under `0851289d`. The connector
+certificate check remains separate under `310872af`.
 
 ## Calendar
 
@@ -6674,6 +8176,23 @@ than name-lookup-first — the join on system-issued identity is the
 point, not a later feature.
 
 ## Step UX & frontend
+
+**The native client separates the SDK from the customizable app.**
+Design `3afe0f95` starts with a Swift core extracted from the macOS
+Cockpit. Its portable ports cover connectivity, sign-in, identity and
+API access using generated, pinned API types. The core belongs in this
+repository and ships with the open-source release, under the repository's
+licence. The first slice adds no server surface; a gap found while
+building it is a backlog item, not an SDK workaround. The server retains
+authority. Each app is its own row in `native-auth-clients`, added by an
+operator of that instance through the passkey-held path of `30e19fe0`,
+never by the SDK at runtime. A local agent proposes work for the person to
+sign and receives no copy of the person's credentials or session. A
+future narrower agent principal needs its own authority. The core waits
+for `949e6a0b` and is the operator app's first car; `702eb491`'s live
+round trip, run through the package, is what proves it. Implementation
+was open on 2026-12-09 in `13020cf2`. The desktop devkit follows the
+core, and mobile is deferred until a mobile consumer exists.
 
 ### Department tabs fold to the available width
 
@@ -7581,9 +9100,9 @@ station's ring or words. A train with a dot in flight is not also drawn
 standing, because a train in two places is a picture of something that did
 not happen. A click selects the station (one tap, one target) and the
 title names the train, its cars and its phase. Only trains stand; cars,
-gate-runs and other packets keep their counts. This is current activity,
-so it carries onto the station-tree floor (T7) when the transit map
-retires.
+gate-runs and other packets keep their counts. The station-tree floor
+(T7) carries the current train activity. The transit map retired on
+2026-11-09 (backlog `23a4b4d7`, see design `d4dada70`).
 
 **Every absolute time on the station tree reads local and UTC side by
 side.** Design-doc "The station tree shows UTC beside local time"
@@ -7872,6 +9391,20 @@ instance that declares no level enforces nothing. The shell and Rust
 readers are held equal by `tiers_sh.rs`, and `infra/platform/tiers.md`
 beside the file says why each row is drawn where it is.
 
+**The native train gate owns the edit-level judgement for lighter Forge
+delivery** (design `426abc93`, Q1, David, 2026-12-04). The native verdict
+recorder uses the frozen base and head from the train and its guarded
+Job launch. It reads the handed tenant answer from the admitted gate
+container's Job spec and applies the conductor's embedded tier map to
+the exact Git diff. The receipt binds the judgement to the train, PR,
+repository and tenant endpoint, with digests for the answer, tier map
+and paths. A crossing names its path and tier. Missing or conflicting
+inputs record an infrastructure refusal. The first car records this
+evidence. Before merge, the remaining enforcement work must read the
+current policy, match the live PR identities and preserve every other
+Forge obligation. The Forge route changes after that requirement lands.
+[Track the merge-side enforcement](/ux/jobs/4c53ea43-9d7e-4779-a2f7-38d2a4e17f2e).
+
 **Four languages: Rust for systems, Svelte for the frontend, Python for
 scripting, containers for deployment — and a fence around the third**
 (design `9b4d8ccd`, David 2026-09-20, all four questions accepted as
@@ -8051,6 +9584,23 @@ money-adjacent scope: purchase-order and vendor-invoice detail shared
 the Vendors entry, so the gate would have removed them too. They do
 not follow the register. Each is its own unlisted Finance entry with no
 module, so both stay reachable and add no sidebar row.
+
+### Lighter-path merge binds the native verdict to policy and PR head
+
+Design `ef1fb93a` requires the conductor to compare the receipt's
+policy digest with the tenant's live answer immediately before merge.
+The digest covers the edit level, including an explicit null, and
+the compiled tier-map hash. A changed, missing or unreadable answer
+is an infrastructure refusal that owes a re-gate and carries no
+branch strike. A matching policy has no expiry clock.
+
+The receipt must match the train, PR, base and head, and its base
+must remain an ancestor of the target branch. The forge checks the
+expected PR head within the merge, so a head move refuses the merge
+and requires a fresh judgment. Other required Forge checks still
+must pass. **As of 2026-12-09**, main records the native observation.
+The tenant answer lacks the policy digest and the forge merge port
+lacks an expected head. Backlog `4c53ea43` tracks the enforcement.
 
 ### Tenant delivery and export
 
@@ -8733,6 +10283,60 @@ read, the selector and the dispatcher fallback, pinned by
 closed that day. The verb contract is in `infra/ops/verbs/README.md`,
 "When no growth fits".
 
+**The system of record's database claim gets a reviewed ceiling of its
+own, 135Gi, and a bounded read of what fills it** (design `ac19d2e1`,
+"Restore Postgres volume headroom through the reviewed expansion door",
+both questions decided as proposed by David on 2026-12-03; it answers
+the urgent estate alarm `70feebed`, `disk_tight:boss/pgdata-postgres-0`).
+Measured on 2026-12-03: the claim stood at the 100Gi `CEILING_GIB` of
+`infra/forge/expand-instance-volume.sh`, its filesystem 98.25 GiB with
+19.50 GiB free against a 19.6 GiB floor, growing about 1.69 GiB a day
+with an hourly transient near 1.1 GiB, so about eleven days to full; the
+discovery ops-request `63adc7df` had refused with exit 78, because no
+size above the ceiling could be chosen. Decided: (Q1) 100Gi stays the
+default for every claim, and only namespace `boss`, claim
+`pgdata-postgres-0`, bound volume
+`pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56` gets an explicitly reviewed
+ceiling of 135Gi, resolved from one reviewed declaration that discovery
+and execution both read. It is a planning cap, not a size: the size
+planned is the lowest of that ceiling, the live fit on every replica
+disk against the replica ledger and its physical headroom, and the
+existing 2x bound. The plan binds the exact volume, the requested size
+and where its ceiling came from; missing placement or capacity evidence,
+an unhealthy replica, or a changed claim or ceiling refuses, naming the
+reason. The disk floor, the admission checks, the plan-hash binding and
+David's separate passkey approval of a concrete expansion all stay, and
+approving this design never stands in for that approval. The
+desired-capacity declaration in `infra/estate/estate.toml` (40 GiB as of
+2026-12-03, while the claim requests 100Gi) moves only from a proven
+resize and its approval record, read back through the existing PVC,
+Longhorn and filesystem readers; if the live fit yields no useful
+growth, the alarm stays open naming the binding constraint. Raising the
+cap for every claim was rejected as authority beyond the alarm's
+subject. (Q2) The existing reviewed jobs-database observation
+(`infra/forge/jobs-database-observation.sql`, which as of 2026-12-03
+reads `pg_stat_wal` counters and no sizes) gains a bounded aggregate:
+database and relation storage, and WAL and temporary storage only where
+its present role and timeout can measure them, every other class
+recorded as explicitly unavailable, with the observation time and units,
+and a bounded relation ranking that carries no row contents, queries,
+credentials or filenames. WAL bytes written stay distinct from WAL bytes
+held on the volume, and successive samples are compared with the
+filesystem's change over the same interval. Authority the read would
+need beyond the observer's own is a review of its own; the readings
+authorize no deletion or retention change, and backlog `aeadabe5` (the
+nightly dump's growth) may consume them under its own scope. Proof: the
+expansion car shows the default, scoped and changed-evidence cases
+resolving alike in planner and executor, and a recorded plan for this
+claim either shows the supported growth with its ceiling source or names
+the blocking fact; the diagnostic car shows bounded output, a report
+even with classes unavailable, and successive readings tied to the same
+volume; the alarm closes on observed recovery above its floor and the
+normal estate comparison. Not built as of 2026-12-03: both cars ride the
+build step of item `70feebed`, which is marked trust-boundary
+`mutating-verb`, so the expansion car waits held for its adversarial
+review before it boards.
+
 **Retiring a unit will mean masking it, because disabling is not
 retiring** (design `7b230ddf`, David 2026-09-23, accepted as proposed;
 answers backlog `9599babc`). Measured through `boss ops boss-gcp
@@ -9311,6 +10915,17 @@ f371c749): the `[ops_credentials.<host>]` tables of
 `estate.compare`, whose alarm names David only for root material and
 names the broker delivery for a scoped credential.
 
+**This derivability line is the security policy's limit L4, and choosing
+a credential stays David's** (design `e66050b2`, David 2026-12-03). The
+standing security policy (`docs/design/security-policy.md`) keeps the
+rule above as a limit: no secret value in a packet, journal, transcript
+or branch-code container, what the estate can mint the broker delivers,
+and root material is placed by David alone. It does not make the
+long-lived, broker-placed form a rule that picks between credentials:
+a clause drafted from `43dae74a` Q4 would have chosen the API key David
+declined in `d4d29cf4` Q1, so every new, changed or chosen credential is
+his (line E1), and `43dae74a` Q5's login renewed by hand stands as made.
+
 **Agent B's mailbox: BOSS holds the operational pair, the founder holds
 the account** (design `0ec5e1d2`, David 2026-09-21, all three questions
 accepted as proposed). The keyvault already exists — the credentials
@@ -9524,6 +11139,20 @@ value in full; a shell read declares the tools it runs as data, compared
 with the forge's tool roster rather than its prose. The text judge, its
 clauses, lints and spelling pin are deleted in the third of three cars.
 
+**Recorded shell probes carry advisory diagnostics from their own
+reads.** Design `04cc6bab` (2026-11-28, no open questions, backlog
+`10caa64b`) keeps probe verdicts independent of these observations. A
+literal job-list read samples up to 40 records of its kind at park and
+on an unattended not-yet attempt. The shed can name keys absent from
+that sample. An unread sample contributes no absence finding. On an
+unattended failed or not-yet attempt, a short observation under the
+same verified probe account classifies supported literal file operands
+outside the checkout. The attempt stores at most eight path, presence
+and class records. A small executable with a script header is reported
+as a wrapper. The shed names confirmed missing paths and wrappers for
+the current attempt. Ambiguous operands, unreadable paths and paths
+resolved through symlinks are skipped.
+
 **Whether a car landed is written once, by the train, at the merge.**
 Design `98f35ac2` (2026-10-31, no questions: every input is already on
 the record) ends eleven readers re-deriving "did this change land" from
@@ -9613,6 +11242,89 @@ actor gains authority. Not built as of 2026-11-28 (main `54d97acff`):
 only a relaunched lost gate takes over its car's step by edge
 (`746d8b650`), and auto-park's `Refresh` and `rerail --finish` stay until
 the renewal is built, reviewed and qualified (`37111b65`, open).
+
+**A bundle's car accounts for every member; a parent's close delivers
+none of them.** Design-doc *A bundle car accounts for every member, and
+a member its parent close did not answer says so*
+([8d6eff86](https://boss.algedonic.dev/ux/jobs/8d6eff86-8769-49cb-a179-1e5b862daaac),
+2026-12-03, filed with no questions; backlog `1674441a`). `boss bundle`
+(backlog `5dd77f43`) writes the parent's `bundle` record, stamps
+`bundled_into` on each member and blocks it on the parent, and prints the
+`--park-also-answers` flags the parent's car should carry — but nothing
+read the record back against the car, so a car naming only the parent
+parked clean, and on merge the parent closed, each member's wait lifted,
+and an unnamed member returned to build-ready with `blocked_why` still
+reading "built and closed with it". Measured: bundle `2ac825b9`'s member
+`a4710bb8` after car `98c4dd89` (train #2096); 13 such members open on
+2026-12-02, of which 9 were retired stale by hand, one at a time, after
+reading each parent's merged diff, and two held. Decided: **a member is
+closed only by a car edge** (`backlog_item` or `also_answers`) on a
+merged car — the arrival rule `complete-feedback-branch-on-car-merged`
+v5 is unchanged — and **never by its parent's terminal** (D5: that would
+have closed the two that hold, and turns an approval into a delivery
+claim). (D1) The gate refuses a car whose item carries a `bundle` record
+unless every member appears on it exactly once, in `also_answers` or in
+a new repeatable `--park-bundle-leaves '<member>|<reason>'`, and refuses
+a leave naming a non-member; `boss bundle` prints both flags and `boss
+brief` renders the obligation. (D2) On arrival each left member gets
+`bundle_left = {parent, car, merge_ref, reason}` and returns to its own
+triage as live work. (D3) The wait-clear stops asserting delivery: for a
+bundle parent it writes a note naming the parent and its closing car, and
+stamps `bundle_parent_closed_unanswered = {parent, car, at}` on a member
+no merged car names — the path D1 cannot cover, a parent closed by hand,
+by `boss retire` or by a design — and the orient sweep lists every open
+item carrying it. (D4) The residue is judged member by member from the
+parent car's merged diff, through `boss retire` or a `bundle_left`
+written by `boss job patch`, never in bulk by parent status. Per-member
+proof stays David's open choice on `c6e4d75e`; the size cap and
+trust-area rule are unchanged. As of 2026-12-03 (main `7fed71422`) none
+of it is built: two cars (D1; D2 with D3) and the D4 analyst pass, all
+on `1674441a`. Until car 1 lands, the coordinator-rules instruction to
+put every member on `--park-also-answers` is the only thing that closes
+a member, and a member left off is open work whatever its `blocked_why`
+says.
+
+**One trust classification is read by car planning and the gate; each
+decides its own admission from it.** Design-doc *One trust
+classification for car planning and the gate*
+([543c7ee1](https://boss.algedonic.dev/ux/jobs/543c7ee1-87de-4afd-be7f-f013c90921c1),
+Q1 answered as proposed by David on 2026-12-03; backlog `a3ecca05`,
+from the landed review of car `9a651c8e` on run `15cfaf19`). The rule
+lived twice and disagreed: the marshalling planner
+(`marshalling_trust_area` in `boss-jobs/src/item_bundle.rs`) refuses
+any marked item whose mark names no area, while the gate's
+`bundle_area_refusal` (`boss-cli/src/trust_boundary.rs`) judges areas
+only for a car of two or more items and leaves a one-item car to the
+marked-item hold, so a one-item car with an arealess mark is refused
+by one and admitted to its held review by the other. The mark itself
+is stored in three shapes (501 objects with an area, 12 booleans, 3
+strings, measured 2026-12-03 ~16:20Z). Decided: **one BOSS domain
+definition of the trust classification**, read by both callers, with
+the classification kept apart from each context's admission decision.
+A marked record with insufficient area evidence stays marked and
+records the missing classification; its original representation stays
+readable and any later classification keeps its source; an unknown,
+unreadable or conflicting classification never counts as an
+independently reviewed area. (Q1) A legacy marked single item with no
+recorded area needs a named area, through supported classification or
+review, before the shared admission policy applies to it; insufficient
+evidence stays stopped, and the independent review and the existing
+hold stay in force either way. Every bundle keeps strict
+classification: an incomplete or mixed-trust bundle stays refused. The
+order: (1) the shared reader with characterization tests that keep both
+current decision paths, the planner fail closed; (2) once reviewing
+seats have that reader, a read-only comparison of the old and new
+classification across legacy records and current callers, differences
+summarized with record references; (3) the agreed policy activated only
+by a separately reviewed change after that comparison, historical
+decisions and audit evidence preserved. The tests cover complete
+classification, incomplete legacy evidence, incompatible bundle
+classifications and missing review; both callers show the same
+classification for the same recorded evidence, and the single-item
+test is pinned to Q1. As of 2026-12-03 (main `a73b845b4`) none of it
+is built and nothing outside its own module calls `plan_marshalling`;
+all three steps are on `a3ecca05`, the first two as partial cars or
+passes of it and the activation as the car that closes it.
 
 **A publication executes once, as an Operations child fulfilling the
 publication step.** Design-doc *Five further collapses of duplicated
@@ -9886,6 +11598,72 @@ The unattended probe door, the equipment rule on `proven` and the held
 ship-a-change row are unchanged, and a car with a registered probe is
 untouched.
 
+**A car's proof is one of three kinds, chosen when it is built, and no
+car waits for proof more than three days after it lands.** Design
+`c342b76e`, asked for by David on 2026-12-02 ("jobs sit in the probe
+shed for too long") and its four questions accepted as proposed that
+evening. Measured that afternoon: seven landed cars stood at `proven`,
+the oldest since 2026-09-28: three waiting on an event nobody causes or
+the change itself prevents (a dead host, a timed-out web spec, a full
+converge), three on a nonauthor's probe, one whose live configuration a
+reconciliation had already read. The proven step's procedure named the
+trap ("a car whose proof requires the failure it prevents may never be
+provable by waiting") and said nothing about what follows. Decided: (1)
+**the builder declares the proof kind at build; it is recorded on the
+car and checked at review.** *Probe now*: the deployed build shows the
+behaviour at once (today's `boss prove`). *Cause the event*: the car
+ships a safe, recorded way to cause the rare event (a canary host taken
+down, a fixture spec that times out, a forced converge), and the probe
+runs after it. *Watch*: the event cannot safely be caused, so the car
+closes on its deployed lineage plus its tests, and a standing watch
+records the first real occurrence as its proof, or as disproved with a
+follow-up filed. The kind says when the evidence arrives; `ada8715e`'s
+class above still says what the proof reads, and `0fe4c35e`'s probe
+object what it executes. (2) **The bound is three days from landing**,
+a served fact that orient and the probe-shed reader show. Past it the
+car moves to cause-the-event or watch, or is disproved: the shed is a
+queue with a time limit, not a parking lot. Where this and `ada8715e`
+disagree, this is the later decision: one fixed bound from landing
+replaces the per-car lease (`duration_hours × k`) and its expiry onto
+`unproven` with the item reopened, and a declared wait on an outside
+owner no longer keeps a car "waiting, not stuck" past the bound. The
+24-hour stale band and the 72-hour not-yet streak (`PROOF_STALE_HOURS`,
+`NOT_YET_STARVED_HOURS`) stay as alarms inside it. (3) **Leaving without
+a proof is its own terminal**, distinct from `proven` and named
+`landed-under-watch` in the decision, written only with its reason
+(rare event, bound reached, attempt failed) and the watch's identity if
+one stands. `proven` is never written without a passing probe. When the
+probe shed becomes its own protocol (`c0da4441`, position 7 of
+`ac03ddee`), this is a fourth outcome of its return contract beside
+proven, disproved and did-not-run, and a frame told not yet stays open
+only inside the bound. (4) **Every proof attempt names who ran it.** The
+attempt's `actor` is the identity a `boss` verb inside the probe would
+sign as (backlog `371b0443`), which on the unattended door is none by
+design, so every shed attempt reads `operator:unidentified` (four cars
+on 2026-12-02, car `3a3cdfcc` again at 02:04Z on 12-03), and nothing in
+the attempt names the prover.
+
+Not built as of 2026-12-03 (main `1cc90f5db`): the kind
+([17f43f58](/jobs/17f43f58-ab78-4ac8-a23d-7f1bc907cdea)), the bound
+([a730b892](/jobs/a730b892-ea42-4d88-a258-ae051b9df29c)), the terminal
+([0445b33b](/jobs/0445b33b-d981-4b26-a8e9-aeb7a9097c2c), filed when
+David's same-day order to close the unprovable cars "with proof waived"
+found no recorded door, so they still stand at `proven`) and the prover
+on the attempt ([38414a29](/jobs/38414a29-95be-4d32-befa-8e422f88e615)).
+
+**A car records progress against its declared proof requirements.**
+Design `c00d0103` puts `proof_requires` in the build's park intent and
+bounds it at four requirements, each with
+a `what` and a `count` from one to ten. A car without a declaration uses
+one successful receipt derived from its recorded probe. `proof_receipts`
+accumulates bounded successful observations, deduplicated by `(what, ref)`
+within each requirement. Attempts remain in the audit record. The prove
+transition and the proof surface use the same pure progress calculation.
+Only authorized attempt writers add receipts alongside their originating
+attempt. The receipt contract was open for implementation on 2026-12-09
+in `d2aeaf9d` and composes with the proof kind and expiry decisions in
+`c342b76e` (`17f43f58` and `a730b892`).
+
 **An attended browser observation is evidence, and it qualifies a claim
 only through an independent typed judgment, never as a `boss prove`
 receipt.** Design `ec6fc29a`, its one question accepted on 2026-10-15,
@@ -10068,6 +11846,17 @@ an automatic pass can release plaintext. Interim weekly compression is
 still a separately registered protocol obligation; this source does not
 publish a schedule or claim it ran.
 
+Decision `dd10cef9` requires the interim weekly job to retain its
+bounded input manifest, cutoff, before/after free bytes and inodes,
+archive checksum and per-phase outcome. Membership and bytes must
+verify before release. Identity and build eligibility are checked
+again under writer exclusion. Restore must reproduce original bytes
+and paths. An early warning routes measured `/work` space and inodes
+through the existing floor owner and keeps missing observations unknown.
+As of 2026-12-03, the source classifier and archive-copy fixtures are
+present. Backlog `ca0349c1` owns scheduled execution, restoration and
+native acceptance.
+
 **The estate registry is the hardware inventory, and hardware operations
 are protocols, not runbooks.** Design `60a8c155` (David, 2026-10-24: "I
 don't think we have an accurate understanding of all the physical
@@ -10098,6 +11887,80 @@ a lifecycle rule deleting noncurrent versions after **30 days**, through a
 passkey-gated verb that reads back the state, so a buggy prune or a
 compromised writer key makes noncurrent versions instead of destroying
 every offsite copy at once.
+
+**Plan A backs up boss-auth to GCS and keeps Kanidm's hourly copy on
+boss-gcp.** David approved design `c950d7ca` on 2026-12-08 for backlog
+`c8dd1293`. The nightly backup reads the boss-auth volume and uploads
+an age-encrypted archive. The upload refuses if the public recipient
+is absent. David keeps the private key only in the recovery kit.
+The watcher checks that the matching encrypted archive exists, and
+the re-entry protocol restores it before boss-auth is used. Retiring
+`credentials.toml` also retires this backup leg. Amend plan A on
+`e24e0dfb` to name Kanidm's hourly boss-gcp copy, add its restore line
+to `re-entry.toml`, and keep the 26-hour staleness check. As of
+2026-12-09, the nightly backup manifest has no boss-auth leg.
+
+### A worker's owning run establishes its outcome and receipt archive
+
+Design `bb3b00c6` reads the owning run and its car to qualify a
+session. A routine successful observation requires a closed delivering
+run and a merged car. Red and disputed evidence, the latest
+observation, and records with incomplete ownership, ordering or reads
+stay at their original paths. A known successful run must read back
+correctly before the observer uses the classification.
+
+Exec receipts of any outcome may be consolidated once their owning
+run has been closed for seven days. The per-run archive and manifest
+must be fsynced and read back byte-for-byte, readers must reproduce
+the same records from the archive, and the writer exclusion protects
+the final check of each original before release. A partial or oversized
+archive keeps its original files. The archives never expire.
+[c70e1f02](/jobs/c70e1f02-438d-4ffd-87a4-92dc882de445) makes
+the server-recorded UTC transition into the run's current closed
+interval the authority for the seven full days. The read-only evidence
+identifies that transition and the run version it describes. Replay
+preserves the same interval, and a later annotation leaves it intact.
+The roll-up checks the same closure again before releasing the flat
+receipts. Missing, unreadable, changed or ambiguous evidence keeps the
+originals in place. The service receipt ships before its consumers.
+Delivery is tracked on `76754cd7` and the held roll-up on `ca0349c1`.
+**As of 2026-12-09**, main has source classifier and archive tools
+with explicit execution paths. The authoritative outcome adapter,
+archive reader fallback and scheduled roll-up remain `ca0349c1`.
+
+### Backup volume retention and growth measurement
+
+Design `494c442d` (David, 2026-12-06, its three
+questions accepted as proposed; answers urgent backlog `fdde3291`, the
+fourth `disk_tight` alarm on `boss/boss-backups`). The claim already stood
+at 100Gi, the instance-volume door's `CEILING_GIB`, and that day it held
+80.34 GiB, growing 2.2-2.6 GiB a day, so it would be full about
+2026-12-13. Train #2194 shipped the per-class log tally of `/backup`
+(counts and bytes), one retained local file-store archive pruned by name
+after its replacement verifies, and the sweep of stale partial dumps. It
+also aligned the PVC declaration with the live 100Gi claim (`f4f6576b`).
+The scoped-ceiling alternative was declined. Any expansion through that
+door still requires a passkey. The first nightly run under #2194 on
+2026-12-07 recorded 17.89 GiB free at start and 45.70 GiB at completion,
+about 27.8 GiB recovered in aggregate. The run packet records the volume
+samples and a 25G dump. The split by file class is in the job log, and
+the packet reading on `78b7bfd4` leaves that attribution open.
+
+David reopened the dump count in design `4432148f` on 2026-12-07.
+Nightly dump sizes rose from 17G on 2026-11-25 to 24G on 2026-12-06.
+Q1 cuts local dump retention from three to two, keeping the verified
+`.latest` before writing the next dump so one verified local copy is always
+available. Offsite retention is 21 dumps and three archives. Train #2203
+shipped the two-dump policy, base-ten tally arithmetic and the archive
+guard. With a prior verified count, an archive below half that count is
+refused before updating the markers or pruning the last good archive.
+The 2026-12-07 run started before the two-dump policy applied.
+
+Q2 raised the dump-growth investigation `aeadabe5` to urgent with a
+2026-12-20 deadline. As of 2026-12-07, train #2208 shipped the nightly
+relation-size sample on the backup packet. The item tracks attribution
+of the growth and the fix it informs. The backup manifest changes went
+through the trust-boundary review hold.
 
 **At most one LIVE worker per run, with a bounded, recorded chain of
 re-admissions.** Design `4e79c324` (backlog d26832f7), its one question
@@ -10557,9 +12420,34 @@ predicates (the same functions, no second copy) and prints each refused
 car that carries no correction naming the predicate; it writes nothing,
 because a correction needs a fresh measurement. A car that changes a
 probe-shape predicate runs the sweep before it parks and puts the count
-and the cars in its park text. Not built: `prove.rs` has no `--sweep`;
-the one sweep so far was by hand, for item `002f5f31` (1,855 cars, 14
-found, three corrected through `boss correct` on 2026-11-14).
+and the cars in its park text. Built as of 2026-12-02 (backlog
+`a8f353fd`): the verb is `crates/orchestrators/boss-cli/src/prove_sweep.rs`,
+which refuses a read of zero cars rather than report it clean, and
+builder rule 23 asks for it. As of 2026-12-03 (review `b515302c`) it
+judges a reproof with the reproof's own claim and date, counts no
+withdrawn correction as clearing a car, and names each completed proof
+it cannot read as NOT JUDGED. A pin fails by name when `boss_jobs::probe`
+declares a refusing rule the sweep does not judge. The one sweep before
+it was by hand, for item `002f5f31` (1,855 cars, 14 found, three
+corrected through `boss correct` on 2026-11-14).
+
+**Proof durability is measured by replaying the recorded probe.** Design
+`dee8a3cd` uses the supported source-probe grammar on the converged tree
+where that grammar can execute the recorded probe faithfully. For other
+probes, David authorized a durability mode in `run-car-probe` for closed,
+landed, proven cars. It runs the original probe as `boss-probe` in the
+converged read-only view under the existing 180-second bound, reports
+the exit on the ops request and writes nothing on the car. A recorded
+probe is the proof's evidence, so durability work never rewrites one. A
+probe that could not be evaluated remains UNKNOWN, tracked separately from
+passed and failed observations: `boss prove --recheck` is to exit 3 for
+it, distinct from a proof that no longer holds, under a first line of
+`UNKNOWN (did not run)` naming the car and the cause. The sample reports
+how many probes were eligible and how many ran. The existing host check
+and grammar stay in force. Park warns when a source-only probe falls
+outside that grammar.
+The durability path and that exit were open for implementation on
+2026-12-12 in `5c248aa0`.
 
 **A forge fake refuses a wrong credential** (design `ef6394c8`, David
 2026-09-26, no questions; backlog `016f5a71`, the blind spot of
@@ -10579,10 +12467,114 @@ shrink; (D3) the fifteen existing sites migrate in three cars. Not
 built: there is no `forge` module in boss-testing, no lint and no
 self-test.
 
+**A fake of an agent CLI replays the real CLI's recorded answer, pinned
+to the version it was recorded from** (design `81c6705c`, 2026-12-03,
+decided from the frame, no questions; backlog `81520dbf`, found by
+review `ce517607` of car `bab5a69c`). That car's fake `codex` printed
+JSON for an offline daemon, where codex-cli 0.167.1 exits 1 with a
+connection error and no JSON, so its offline contracts passed only
+against the fake; the car repairs that one literal by hand, and
+nothing ties any literal to the real CLI or fails when the weekly bump
+of `required_binary_version` in
+`infra/platform/agent-controllers/codex-exec.toml` changes an answer.
+The only guard was a person's read (ship-a-change's "A TEST STUB of an
+external tool answers as the tool does"). Decided: (D1) one transcript
+per faked state, `infra/testing/cli-transcripts/<tool>/<version>/<state>.toml`,
+holding argv, exit, stdout, stderr, when and by whom it was measured
+and how, with varying paths as named placeholders, because the gate
+has no network or agent credential and a literal in a fixture is a
+retyped receipt; (D2) one replay stub per tool in boss-testing, which
+answers only from a matching transcript and fails loudly, naming the
+argv and the directory, on any argv it has none for; a fake that
+asserts no CLI state declares `# cli-fake: holds-no-state <reason>`;
+(D3) the stub reads the version from the pin row the pod installs from,
+a pin is red when that version has no transcript directory, and
+`infra/testing/record-cli-transcript.sh` records a state from the
+freshly pinned CLI in a throwaway HOME, the bump job re-recording every
+state and copying forward a state that needs a credential or network
+to reach, marked `carried_from`, never as fresh; (D4) a tree pin refuses
+any test that writes an executable named for a transcript directory's
+tool unless it installs the stub or carries that declaration, the tool list being the
+directories (CLAUDE.md 9a); (D5) the build covers codex, claude and gemini, and
+kubectl, curl and the forge keep their own items (`48eff81b`,
+`9b81b4bd`, and `ef6394c8` above), joining by adding a directory; (D6)
+the recorder refuses output of a token shape, naming the field, and a
+state that needs a credential is recorded by hand,
+with the value redacted to a placeholder before it is written,
+so no credential enters the tree. Not built as of 2026-12-03 (main
+`b37cfd11c`): no `infra/testing/` exists and
+`infra/dev/agent_cli_pin_test.py` lives only on car `bab5a69c`, which
+the build follows ([81520dbf](/jobs/81520dbf-2e96-4cf3-9886-a1be9ccd3b5b)).
+
+### Gate bays belong to their declared hosts
+
+Design `f0a10a23` derives total station capacity from declared host
+bays. A launcher claims a node's bay atomically, binds the gate's
+placement and volumes to that node, and records the node on the
+receipt. The dedicated disk on w-1 offers three bays first. One
+overflow bay on w-4 shares that node's existing scratch filesystem
+with builders, with the seed and workspace on the same filesystem.
+Its admission floor accounts for gate space, Longhorn and kubelet
+headroom. A gate without a valid bay still counts against every host.
+
+Engineering's reservation on w-4 becomes 15 vCPU, with five for the
+bay and ten for builders. Five remain available for the node's
+services. Node preparation still requires David's signed converge
+and a measured mount and reflink acceptance. **As of 2026-12-09**,
+main's gate station specifies three bays on w-1 with a single
+capacity value. Backlog `739d417d` tracks the host rows, placement,
+disk checks and activation.
+
+### Delivery path simplification targets
+
+David approved the ranked work and targets in design
+[077a05c6](/jobs/077a05c6-5709-4668-af42-509ef546b0c0) on 2026-12-12
+at 20:08Z. The sample covered 230 landed cars from 2026-12-05 to
+2026-12-12. Claim to merge took 4.9 hours at the median and 23.2 hours
+at p90. Review and repair took 32.7% of delivery-path time, red gates
+before green 22.8%, and review wait 11.8%. Backlog wait accounted for
+86.6% of item-to-merge time. The milestone tracks the delivery path
+from claim to merge separately from that backlog wait.
+
+The build order and the implementation observed on main as of 2026-12-13:
+
+1. Return CHANGES to the car's builder immediately and keep the eligible
+   reviewer for re-review. The reviewer half landed in `d57e980d`, and
+   the builder return had a green gate `136f186b` at the read.
+2. Use one car and train gate queue with host binding at launch. Car
+   `6dd75044` landed the resident train queue's full-bay recovery under
+   `bb8354b1`. That slice keeps the train's gate queued when a bay is full.
+   The launcher still binds requests at submission at the read.
+3. Use the train gate to judge the assembled tree and remove dock
+   re-gates, including lint-delta re-gates. Car `8a0cbc48` landed this
+   under `40776aa6`.
+4. Delete train-gate reuse. It fired on none of the 127 observed trains,
+   and the reuse code was still on main at the read.
+5. Return a red gate directly to its builder. Main's rule returns the
+   build to its station at the read.
+6. Re-run a red gate once on the same SHA before counting the failure,
+   to measure flakes. The sample had no same-SHA retry.
+7. Send a train when the line is free. As of the read, the timetable
+   still controls departure.
+
+| Measure | Baseline | Target |
+| --- | ---: | ---: |
+| Lost gates per week | 15 | 0 |
+| Train arrival rate | 94.5% | ≥ 98% |
+| Cars bounced by cancelled trains per week | 21 | ≤ 3 |
+| Claim to merge, median / p90 | 4.9 h / 23.2 h | ≤ 3.5 h / ≤ 12 h |
+| CHANGES to repair start, p90 | 8.8 h | ≤ 1 h |
+| Dock wait, median | 43 min | ≤ 30 min |
+| Re-gates per landed car | 0.82 | ≤ 0.5 |
+| Mechanisms removed from steps 1–4 | — | ≥ 3 |
+| Gate share on w-4 | 2 of 143 | ≥ 25% |
+
 ### The dock and the trains
 
-**The dock refreshes between departures** (design `42279fb2`, David
-2026-09-25, no questions; backlog `4890165b`). Re-gates launched only
+The first four entries record the pre-`40776aa6` dock re-gate history.
+
+**The dock formerly refreshed between departures** (design `42279fb2`,
+David 2026-09-25, no questions; backlog `4890165b`). Re-gates launched only
 inside `board`, once a window, against the main the departing train was
 about to replace, while builder gates re-polled every 30 s and took
 every bay that freed: 42 of 58 left-behind rows read "waiting for a
@@ -10694,6 +12686,51 @@ passkey session. Built: the conductor re-judge, `hold_sha`,
 design `7fc4fb2e`, a registry of reserved keys refused on every
 metadata door.
 
+**A dispatched reviewer records its own verdict without a findings
+file, and the record names who recorded it**
+(design `f081a172`, 2026-12-03; D1-D4 decided from the company frame,
+Q1 resolved by David in its proposal's words; answers backlog
+`d971f15c`, a trust-boundary item in the policy area). On 2026-11-30
+reviewer run `3c9988ae` reached RELEASE on car `b09cabc8` and could not
+record it: `boss review` took findings only through `--findings-file
+<PATH>`, and the Claude Code harness refused the run's write of its
+findings file as a report file, a classifier judgement on a file's name
+and prose that earlier reviewers had passed and that we do not own. Its
+parent seat recorded the verdict on the run instead, and the review
+record `{car, branch, reviewed_sha, verdict, findings, at}` could not
+tell that relay from the reviewer's own act; only the audit event's
+actor could. Decided: (D1) `prose::text_or_file` reads standard input
+when the file argument is exactly `-`, once, under the same trim and
+empty-refusal rules a file gets, so every `-file` twin gains it from one
+definition. A reviewer records with `--findings-file -` fed by a quoted
+heredoc whose delimiter carries its run id: the quoting expands nothing,
+so backticks arrive intact (`2376b89e`), and no findings line can close
+it early (`ef646681`). The record is the `review` key on the run, never
+the file, so file and stdin reach the same reader. (D2) Reviewer rules 4
+and 7 and the analyst and builder report rules name both transports; a
+harness refusal of the file write is recorded once in the report and
+the stdin path taken, never retried under another file name, and the
+dispatch brief test pins the stdin form beside the file form. (D3) The
+review record gains `recorded_by`, the actor the verb signed as, beside
+`at`; it adds a fact and changes no decision any door makes. (D4) One
+car carries D1-D3 with three tests (stdin recorded, empty stdin
+refused, `recorded_by` on the record) and is gated HELD for its
+adversarial review. Q1: once the stdin door lands a parent seat no
+longer relays a verdict its subagent returned as text; a reviewer whose
+verdict cannot be recorded ends its run refused, and the seat
+dispatches a fresh review rather than sign a verdict on a run it did
+not execute. Until that car lands a relay is allowed only with
+`recorded_by` naming the seat and a line in the run report saying the
+text was relayed verbatim, and the release door treats it as any other
+verdict, because distinctness is judged against the builder run and the
+seat is not the builder. The record can carry `recorded_by` only once
+D3 is built, and D3 rides the same car as the stdin door, so in practice
+the report line, beside the audit event's actor, is the only mark an
+interim relay can carry. Not built as of 2026-12-03 (main `f4148f93d`):
+`text_or_file` reads only a path, `review_record` names no recorder and
+reviewer rule 4 names only a findings file; the build is backlog
+`d971f15c`, open.
+
 **Two changes that must land together ride as one car** (design
 `2f75d67d`, David 2026-11-13, Q1 accepted as proposed; backlog
 `6e6ab9ac`). On 2026-10-16 a pairing recorded as a note was released
@@ -10707,9 +12744,33 @@ boarding and out of the yard's release control; the carrier's merge
 retires it `landed-twin` through a dispatcher rule, and an abandoned
 carrier leaves it drawn as orphaned. Q1: a folded car shows no Release
 control to anyone, David included; the road back is `boss car fold
---undo` with a reason, which returns it to the dock held. Not built on
-origin/main: nothing but the fold step reads `folded_into`; the branch
-`feat/a-car-folds-into-its-carrier` carries the door unlanded.
+--undo` with a reason, which returns it to the dock held. As of
+2026-12-03 the door is built (car `f82e386f`, `boss car fold`), and the
+dispatcher rule `a-folded-car-retires-when-its-carrier-arrives` retires
+a folded car `landed-twin` when its carrier's train arrives at the head
+the fold proved (`boss_jobs::car_fold::carried_home`), and as of
+2026-12-04 a later arrival also finishes a retirement killed part-way,
+or holds its car again once when it cannot (`stopped_retirement`,
+landed review `2e45592d` F1, review `0700203c`) — unless a departure
+boarded the unheld car first, which only a redelivery of the same
+arrival forestalls. As of 2026-12-09, D3's procedure sentence is
+built (car `5dfe9f36`), the yard's held row names the carrier and the
+undo (car `63a52eb6`), and a folded car whose carrier was spent without
+landing is drawn so (`boss_jobs::car_fold::carrier_spent`). As of
+2026-12-13 D4's first live use remains on backlog `6e6ab9ac`. As
+of 2026-12-12 the undo is one server door, `POST /api/jobs/{id}/unfold`,
+which `boss car fold --undo` asks and, as of 2026-12-13, so does the
+Undo control on a folded car's yard row; it refuses a fold whose carrier has
+landed the proved head, or is aboard a train with it. As
+of 2026-12-11 an arrival also retires a folded car whose carrier was
+closed before the pass listed it, or whose own arrival was never
+answered, by reading that carrier by id and its train's arrival off the
+record. As of 2026-12-12 `boss car retire` and that rule take a
+retirement's hold lift and its put-back from one plan
+(`boss_jobs::car_retire::RetireWrites::hold_lift` and `put_back`), and
+what a person's retirement does differently from the machine's is one
+named input, `Retirer`; both walk the retirement's writes in that plan's
+one order (`RetireWrites::in_order`).
 
 **A declared boarding edge holds its car when the predecessor cannot
 be read** (design `87c7a624`, 2026-11-13, decided from the frame;
@@ -10813,7 +12874,118 @@ there is no `infra/gcp/forge-backup-recv.sh` or
 `infra/forge/offsite-recipient.txt`, and `forge-backup.sh` still
 records `offsite: none`.
 
+**A decision to delete forge branches names each branch at its head**
+(design `04fa0678`, David 2026-12-02, Q1 accepted as proposed; backlog
+`02706bde`). `infra/forge/sweep-archive-branches.sh` is the one verb
+that deletes forge branches. It plans a delete on three kinds of
+evidence: an archive car naming the branch at its head, the head being
+an ancestor of a merged train PR's head, or a decision packet. The
+decision was all or nothing: one completed, worded review licensed
+every `moved`, `no head` and `unrecorded` head on the forge, about 148
+by `boss orient` on 2026-12-02 and most of them never measured, so an
+answer about two branches would have deleted them all. Decided: a
+decision plans only the branches its answer names, as a list of
+`{branch, head}` pairs, each leased to the head it names; a head that
+has moved since the decision is kept and named; a decision that names
+no branch is refused, because a population nobody measured is not a
+licence. No compatibility shim: the one caller of the wide form, the
+2026-09-18 "Delete them all" sweep (design `7fc3970b`), is done. Every
+protection stays: a live car's branch, an open train's `train/` branch
+and `main` are never candidates. Where the record already proves a
+landing, no decision is asked: `feat/station-tree-part-b`,
+`feat/station-tree-part-c` and `feat/station-tree-t2-t5` are ancestors
+of train #1598's PR head and come off on that evidence alone.
+`feat/retire-the-department-floor-and-claim-lamps` (`8367175a`) and
+`docs/fold-pass-retirements` (`8bc5e7be`), whose work landed under other
+branch names in trains #1647, #1620 and #1621 and which no record
+claims, come off on this decision once the door is narrowed. The same
+narrowing lets item `e74a1e9f`'s sweep of landed-twin and September car
+branches name its own heads instead of licensing the whole yard, and
+design `84781d6d` (David 2026-12-02, Q1 accepted as proposed) decided
+which heads those are; design `b8c083c2` (David 2026-12-04) re-decided
+its Q1 on corrected facts. Measured on 2026-12-02, 51 car branches the
+record says landed still stand on the forge, each at the head triage
+read on 2026-11-29. 20 are landed-twin cars retired before
+`retired_head` was recorded, and the machine proved the landing of 14
+of them. For 12 (`d475d27e`, `a55a5e6d`, `449c469b`, `be5e059e`,
+`7ac82514`, `04a83508`, `79efc01b`, `b22af742`, `4745ef77`, `10cb67a3`,
+`3a9a78a2`, `9c05b726`), `retire_evidence` matches by patch-id every
+non-merge commit up to and including the live head; 2 (`363c2d7d`,
+`faa27ef3`) are in main's tree, which `machine_proven` in
+`car_retire.rs` counts as proof on the same footing. The other 6
+(`2678aca7`, `7dbe505d`, `64a4b9ea`, `28af3c6a`, `8df80582`,
+`0de91f68`) were retired on an operator's accepted judgement, a replay
+whose patch differs or a net diff, so 84781d6d's premise that all 20
+match by patch-id was false for them (review `14da7037`). 21
+are merged cars standing at their `boarded_head` again, although their
+train's `sweep_report` recorded each one `deleted`. That resurrection is
+confined to cars closed from 2026-09-21 to 2026-09-26 and appears in
+none of the 2,103 merged cars closed since 2026-10-01, so no item is
+filed for its cause: a fix would have no failing case to prove against.
+10 are merged cars whose head differs from `boarded_head`, eight of them
+September rerails whose train recorded the origin's head; their content
+is on main, or was on main and deleted later on purpose. No new pass is
+built for them. The no-decision run `04fa0678` already files plans
+every head that is an ancestor of a merged train PR's head, whatever
+outcome its car recorded, so it takes the merged heads it can prove and
+some landed-twin heads too, and no second run is filed. So the 14
+machine-proven landed-twin heads are the eligible set across both
+passes, not the second pass's list: measured on 2026-12-10 (review
+`e14120a2`), 5 of them are ancestors of a merged train PR's head and
+fall to the first pass (`79efc01b` and `b22af742` in #1245, `04a83508`
+in #1190, `7ac82514` in #951, `d475d27e` in #690), and none of the 6
+accepted retirements is. The decision's exact list is built only after
+that run, from its for-real read-back and a fresh read of the forge:
+one `{branch, head}` pair for each of the 14 landed-twin and 31 merged
+heads still standing at the head this record approved, and none for
+the 6 accepted retirements. The narrowed door deletes exactly those,
+each leased to its named head. A list written before the first pass
+would name heads it had already deleted, and holding its dry run to all
+14 would refuse a correct one. The narrowing car settled where that
+decision is written: on the decision packet's JOB metadata, as
+`forge_branches_to_delete`, a list of `{branch, head}` pairs (full
+40-character heads, each branch once, at most 200), because
+`e74a1e9f`'s design-review step is complete and a completed step takes
+no metadata, while the job's metadata takes a merge after the review.
+The verb reads that key off the packet the fourth argument names,
+refuses the whole decision on a missing, empty or malformed list, and
+names a pair whose branch moved (`named moved`) or left the forge
+(`named absent`) rather than deleting it. The 6 accepted retirements keep
+their branches (`b8c083c2`): main's retire policy keeps every accepted
+retirement's branch as the only copy of that car's version of the files
+that differ, and a deleted branch cannot be restored while a kept one
+can still be deleted later. The verb gains no evidence source for
+landed-twin cars: car `c9b54b60` (`retired_release.rs`) already
+releases a landed-twin branch whose `retired_head` is recorded, and the
+20 retired before it are a one-time residue that the named decision and
+this keep settle.
+The cars without a `retired_head` are not a closed set, though: every
+accepted retirement records no `retired_head` by design
+(`car_retire.rs`, `machine_proven`), so every later one keeps its
+branch too. Abandoned, disproved, superseded and unlanded heads stay
+out, because releasing work the record does not show as landed is a
+separate decision. The narrowing car, with its fixture tests first,
+landed with this paragraph (the script's header, "A DECISION NAMES EACH
+BRANCH AT ITS HEAD"); the two sweeps still ride item `02706bde`'s
+`build` step, neither run as of 2026-12-12, and the item closes on the
+read-back. Item `e74a1e9f`'s named sweep rides its own `build`
+step after that car, not started as of 2026-12-08, and the item closes
+when the for-real read-back shows each of the 51 branches `deleted` or
+named as kept with its reason, the 6 accepted retirements among the
+kept.
+
 ### The estate and its operations
+
+**Operations models its runner as one station with a bay per host.**
+Design `4b9bf589` derives the serial bays from estate hosts declaring the
+`ops-runner` role. An unreadable roster makes capacity unavailable. Each
+request's execution claims the bay for its named host, with one vCPU per
+host aligned with the runner unit. Each run's queue wait, wall time and
+CPU time are recorded on its own request. A run is a claim on a bay of
+this standing station, never a station row of its own. Review and
+approval sit outside the execution queue depth. Implementation was open
+on 2026-12-09 in `f103b4e8`.
+Retirement of the probe-shed view follows `71074784` and `ac03ddee`.
 
 **w-1's second NVMe carries all of the gate's disk I/O** (design
 `8457c07b`, David 2026-09-29, both questions accepted as proposed;
@@ -10929,6 +13101,16 @@ output bound, so it has attributed nothing yet. Not built as of
 `node-disk-usage` is unchanged, its replica total still counting a
 missing volume size as zero, and there is no reclaim door (`7aeae95b`,
 open; design `e4b0442f` applies the same contract to cp-2).
+
+Decision `e4b0442f` applies the common bounded attribution reader to
+cp-2. The 2026-11-24 observation in `b1bd1b24` reported 76.4 GiB
+free against the 83 GiB floor. Its zero live replica count and
+overlapping filesystem totals leave unattributed usage unknown. Once
+the common reader is installed, the cp-2 request must retain complete
+evidence, object identity and units. Backlog `f012d2bb` holds the alarm
+until a fresh estate comparison measures restored headroom under the
+existing floor and records the qualifying remedy. The existing
+control-plane scope and passkey restrictions govern destructive proposals.
 
 ## Consolidation toward 1.0.0
 
@@ -11325,13 +13507,14 @@ were independent bugs — they were the cost of keeping an authored file
 and a projection of it in agreement when the decisions already lived
 somewhere else.
 
-**Generation runs from the packet outward.** Previously a human
+**The packet records the discussion and decision.** Previously a human
 authored `docs/design/x.md`, an indexer parsed it into rows, decisions
 were recorded against those rows, and a flush job tried to write them
-back — the file was the source and the database the projection. Now
-the packet is authored and the file, where one exists, is a generated
-artifact. This is the rule the rest of the system already lives by;
-design docs were the one place it was inverted.
+back. The packet is now authored directly. A car writes settled prose
+after the decision and edits living contracts at their existing paths,
+under `CLAUDE.md` §Design docs and design-doc Q6.
+(decided: legacy 87f5bc84, docs/architecture-decisions.md@29f5b9530b411a9c14958f938287f111983f1aca)
+(decided: f60d96e8)
 
 **A proposal whose substance is visual rides inside the packet as an
 exhibit, not behind a link** (design `26a89f11`, David 2026-09-23, all
@@ -11385,14 +13568,13 @@ computed), and handed to the same sandboxed frame. Not yet proven:
 both rounds of theme boards (`dea94998`, `a4df741a`) were decided from
 a linked Artifact.
 
-**The legacy corpus is translated once, not indexed forever.** All 52
-markdown docs become packets and the directory stops being read;
-leaving it as a parallel source recreates the two-sources problem the
-change removes. The 49 legacy `design-doc-review` packets are archived
-as they are, and their stranded decisions are **not** flushed — the
-answers are already on the packets, which is where the fold reads
-them, so writing them into files is work in the direction being
-abandoned.
+**The fold reads recorded decisions and keeps linked living contracts.**
+The 49 legacy `design-doc-review` packets are archived as filed. The fold
+reads their recorded answers as evidence. The corpus is surveyed for
+settled residue to fold and retire, and the paths that `CLAUDE.md`, a
+lint or a pin links as current stay in place under design-doc Q6.
+(decided: legacy f5da586c, docs/architecture-decisions.md@01240ef24d0a8268cb1a4fb55a342ad34da582f9)
+(decided: f60d96e8)
 
 What this deletes, and the deletion is the point: the pending-decision
 table and the whole flush pipeline (including a service that ran `git
@@ -11495,6 +13677,79 @@ went ready with no design filed — an empty decision, 4f6019d7 again) —
 `boss design --answers <packet>` files the design, writes the review's
 question, and completes the draft with the `design_id`, and the publish
 rule closes the review exactly as before.
+
+**A design's frame-decided choices are recorded on the item it answers,
+by the verb that files it**
+(design `484bd1ed`, 2026-12-03, filed with no questions; answers backlog
+`61a0e7e0` and covers its near-twin `472f3c7c`). The draft-design
+procedure on the `backlog-item` and `user-feedback` rows (backlog
+`4f71e608`) has the drafter decide in the markdown every choice the
+company frame answers, and record them on the item as ONE
+`decided_<date>_<source>` key whose source is the first eight
+characters of the design's id, so two designs on one item on one day
+cannot overwrite each other (`46b55136`). The key has readers: the job
+page lists every `decided_` key as an annotation
+(`apps/web/src/jobs/annotations.ts`) and the page-audit review lists
+them for David to overturn by name. Until now the write was a second,
+general-purpose act — `boss job patch` with a date and an id copied by
+hand — and the session permission classifier refused it at least four
+times between 2026-11-30 and 2026-12-03 while passing it five others,
+each refusal leaving an item whose decisions lived only in its
+design's markdown. Decided: `boss design --answers` gains
+`--decided-file <PATH>`, one decision per line ("<the decision> —
+because <the reason>"), refused without `--answers` or when empty and
+allowed beside `--question` as well as `--no-questions`. In the run
+that completes the item's draft-design step it merges that one key,
+named from the server's UTC date and the id it has just created rather
+than from values retyped, then reads the item back and fails, naming
+the key, unless it holds the value sent; a key of the same name holding
+a different value is refused naming both, and the same value is a
+no-op. Both draft-design procedures name the flag and drop the `boss
+job patch` instruction, as new published versions; in-flight items stay
+pinned and may use the flag anyway, since it lives in the CLI and not in
+the row. Not chosen: allowlisting `boss job patch`, a merge-or-delete
+over every key of every packet, whose permission settings are not an
+agent's to change; and dropping the key, which would leave its two
+readers with nothing. Page-audit's `file` step keeps its rare `boss job
+patch` for an item that already exists until refusals appear there.
+Not built as of 2026-12-03 (main `ce89a263b`): `design.rs` has no
+`--decided-file` and both procedures still name `boss job patch`; the
+build is backlog `61a0e7e0`, open. Out of scope and recorded so it is
+not lost: that day 1,015 of 1,424 open backlog items were pinned at
+v22, whose draft-design step cannot take `stale`; the cohort verb `boss
+job convert --cohort backlog-item@22 --to 23` exists
+(`crates/orchestrators/boss-cli/src/convert_cohort.rs`), and running it
+is an operational act for an actor holding `publish` on `workflow`, not
+a design.
+
+**An approval a car claims names its record, and an item that reserves
+a choice for David routes to `design`** (design `ecea7948`,
+2026-12-03; these three were decided from the company frame, not asked;
+answers backlog `5d698dea`, a finding of landed-review run `8876551d` on
+car `8b6929e2`). Measured at main `b37cfd11c` that day: car `8b6929e2`'s
+title said "the approved Design station eyebrow" and its branch ended
+`-approved`, while no step, answer or `decided_` key on the car or on its
+item `928a69ea` named an approval; that item's text said David reviews
+the words, and its triage chose `build`, which skips `design-review` by
+construction. Decided: (1) the reviewer's rule 3
+(`infra/platform/documents/reviewer-rules.md`) gains one sentence: when
+a car's title, branch or summary says its content was approved, reviewed
+or chosen by a person, the reviewer finds the record — a completed
+`design-review` or answer step, a `decided_` key, a design id — and names
+it in the findings; with none, that is a CHANGES finding, or on a landed
+review a filed follow-up, not a pass. Not a lint on titles: one matching
+"approved" fires on honest uses (15 of 1,422 open item titles carried the
+word that morning) and misses the same claim written "signed off" or "as
+David chose". (2) The `backlog-item` `triage` procedure gains one line:
+an item whose own text reserves a choice for David (he reviews, decides
+or picks the words) routes `design`, so the review it asked for is a step
+that exists; a new version, published through `boss workflow publish`.
+(3) The landed car's title is history and is not renamed; this design
+and its review are the record it lacked. Not built as of 2026-12-03
+(main `c7cebd5af`): rule 3 says nothing of a claimed approval and the
+triage procedure has no such line; both are the build of backlog
+`5d698dea`, with the station rename above in §Every protocol names the
+station that owns it.
 
 **Design error gets two instruments: the brief carries prior art, and a
 packet's proposed FIX is verified, not only its claim** (design
@@ -11817,19 +14072,17 @@ should refuse runner rows by default rather than record the typed label.
 
 ## A run survives silence only on progress the server can attribute
 
-Settled by design-doc "Bind native-run survival to authenticated
-substantive progress evidence" (`afddd915`), its one question
-(`progress-authority`) approved by David on 2026-10-06; it answered
-backlog `d4c0cd2d`. An executor's own checkpoint may postpone its run's
-`died` only when the jobs API can bind the caller to the run's assignee
-through a protected credential, and the checkpoint is an immutable,
-server-stamped record of new work (a committed source hash, a check with
-its exit status and log hash, a bound artifact). It proves an authorised
-submission, never continuous execution. The four-hour bound does not
-change. A metadata write, a summary, the `--started` worker receipt, a
-session heartbeat, a live host or a typed `x-boss-user` renews nothing,
-and until such a credential exists the checkpoint door refuses rather
-than trust an asserted actor.
+Settled by design `afddd915`, approved by David on 2026-10-06 for
+backlog `d4c0cd2d`. Qualifying progress is a checkpoint: an immutable,
+server-stamped record of new work, such as a committed source hash,
+a check with its exit status and log hash, or a bound artifact.
+The checkpoint door is the jobs API write that will record one and so
+postpone the run's `died`. It is to refuse any caller a protected
+credential does not identify; the subsection below names the caller it
+accepts and says what the door waits for. Whoever submits it, a
+checkpoint proves an authorised submission, never continuous execution.
+The four-hour bound stays. Metadata, summaries, worker receipts,
+heartbeats, host presence and asserted actors renew nothing.
 
 **Built** — the refusing half. `agent-run-dies-when-building-is-silent`
 reads completed-step stamps and a linked gate alone: the gate's launch
@@ -11840,12 +14093,22 @@ alive. The silent-session watch and the overdue-receipt rule
 (`a-declared-worker-receipt-is-observed-every-five-minutes`) file
 alarms; neither postpones a death.
 
-**Not built** — the checkpoint door. The only principals the server
-resolves today are `runner:ops` and `signer`
-(`boss_jobs::field_writer::RESOLVABLE_PRINCIPALS`); an agent signs with
-`BOSS_ACTOR` behind the shared estate token, so the precondition is
-unmet. Backlog `56cfa6b5` holds the car until an executor credential
-exists.
+### An isolated lifecycle observer attests substantive run progress
+
+Design `f951d33e` selects the independently authenticated observer
+from `afddd915` after `21062f95` settled that launched agents carry
+no system-of-record credential. The isolated per-adapter lifecycle
+observer may submit a progress attestation under a separate grant
+for the exact run, invocation and harness incarnation it observes.
+The platform-admin grant uses the evented door, with David's
+passkey on the first grant. The claim revision serialises the
+evidence with run expiry. A receipt carries a sequence and
+predecessor, replays exactly, and only renews on substantive progress.
+
+**As of 2026-12-09**, the checkpoint door remains unbuilt. Main's
+write-principal resolver still lists only `runner:ops`, alongside
+the gateway signer session. Backlog `56cfa6b5` waits on the
+observer runtime, grant and harness evidence in `7bfa8db1`.
 
 ## A bounded START prints the current contract and lists the history
 
@@ -11883,13 +14146,18 @@ superseded or green.
   value's sha256 with a purpose and a reason. It goes through an audited
   door that asks `publish` on `workflow`, so no new role is granted. A
   changed value, a new correction or a copy onto another packet returns
-  the value to REQUIRED, and the old packet is never rewritten.
+  the value to REQUIRED. Operator classification of a job metadata key
+  requires a prefix listed in the pinned row's
+  `operator_classifiable_job_prefixes`. The publisher's diff shows
+  those prefixes. A classification applies only when the signer and
+  executor resolve to distinct principals.
 - **Some facts cannot be demoted at all:** target and scope, the pinned
   protocol and the step's specification, authority and assignee, the
   executor's rules and derived invariants, the own-run declaration,
   holds and prerequisites, decisions and their resolutions, corrections
   including withdrawals, the findings the assignment must resolve, and
-  any evidence a current step, predicate or proof requires.
+  any evidence a current step, predicate or proof requires. This includes
+  the transitive prerequisites of every ready or active step.
 - **The bound refuses rather than clips.** The START is at most 128 KiB
   of UTF-8, rules, own-run and manifest included, and names at most 256
   originals; past that it names one verified inventory, which is itself
@@ -11916,9 +14184,11 @@ operator's door is `POST /api/jobs/{id}/input-classifications`, behind
 `boss classify`, and it appends to the packet's reserved
 `input_classifications` list. `boss dispatch` renders the bounded START
 through the one brief renderer (`start_inputs.rs`) and admits it only
-after its record round-trips. `boss dispatch <run> --original
-<n|snapshot|legacy>` prints an original once it has been verified
-against the manifest. The native acceptance, which replays the actual
+  after its record round-trips. Design `80895f1d` binds the retained
+  run manifest to the building step's write-once schema-3 expectation
+  and preserves the run's first record across generic metadata writes.
+  Both `--started` and `--original <n|snapshot|legacy>` verify the
+  recomputed digest against the record and expectation. The native acceptance, which replays the actual
 retained packet, is an ignored test that FAILS without its private
 input (`the_actual_native_packet_replays_bounded_and_conserved`).
 
@@ -11929,6 +14199,17 @@ therefore the legacy complete one; this fold's own START was 82,526
 bytes. The design put the backlog workflow's opt-in after tests and a
 distinct review, and no packet yet records either that opt-in or an
 authorized native acceptance run.
+
+Decision `cc50af09` places each invariant body once inside the START,
+with internal references for later quotes. The same section plan must
+report exact UTF-8 bytes and signed headroom under the 128 KiB bound.
+A read-only check with normal and large fixed fixtures uses the real
+renderer and counts the complete emitted START, including own-run
+guidance and originals manifest. Targeted preflight uses that check
+when execution inputs change; its missing or stale result is unread.
+As of 2026-12-03, source renders the shared placement plan. Backlog
+`f99ef3bb` tracks exact size diagnostics, preflight and native
+acceptance.
 
 ## Open findings — where two live decisions disagree
 
@@ -12125,6 +14406,195 @@ time is not proof of restoration. Built as of 2026-11-28 (main
 (`efa92c43b`), in `boss_jobs::backend_condition`. Not built: trusted
 observers, durable storage, the pool and seat readers, and every native
 acceptance run (`2ae53ee2`, open).
+
+**A build is a robot an account's pool starts, not a process inside a
+seat's turn** (design `59d3cd97`, the build-runner, drafted by the
+cockpit at David's request on 2026-12-02 and its three questions
+answered by David at 14:51Z; it extends `83bdb7e8`). Measured the night
+before, 04:55Z to 14:18Z: the gate bays were full at 7 of 19 reads and
+idle only for want of a car, while builder runs never exceeded 3 with 20
+or more nominated builds waiting, because a build died with the CLI turn
+that started it and so every building seat held its turn open (one held
+the coordinator seat two hours on its own three builds; another
+serialised seven turns behind one gate). The only agents are
+subscription sessions, so a runner is no new actor: it is an agent's own
+CLI on its own account, never lent to another agent. Decided: (D1) one
+build is one detached session that pulls its work with `boss dispatch
+--next` at a station, under the station's discipline and the claim's
+role and model checks, builds, gates and reports, and lives until it
+reports whatever any seat does; (D2) the dispatcher reacts and does not
+match: freed capacity (`83bdb7e8`'s event) and a short cadence start one
+robot per free unit while the station has an admissible head, and the
+robot's own pull is the matchmaking, so the rule names no packet; by
+David's amendment of 18:33Z the factory-idle watch (`5627a4e1`) starts
+robots first and alarms the owner only when no start succeeds or no pool
+can take work, saying which, once per episode; (D3) the account's pool
+is the limit, and an account at its limit rests its own pool until the
+limit lifts, never another's; (D4) the pipeline back-pressure is a
+served read, not a line each seat re-derives; (D5) seats keep judgment
+work, and a repair a review asks for becomes a nomination a robot takes;
+(D6) the station serves its robots as the yard serves gates: running,
+free units per pool, and what holds the head. (Q1) **Start with 2 Codex
+and 2 Claude robots, reserved from the pools attached to their seats,
+and keep the number easy to change.** (Q2) **Robots run as Kubernetes
+Jobs on the build node, like the gate-runner, own clone and disk, the
+agent's CLI and login mounted from its own home**; a supervised process
+on the dev pod is the stopgap until the Job image carries the CLIs, and
+David's order of 16:02Z made that stopgap the first cut (`1f4cccc9`,
+one runner per account pool). (Q3) **A seat keeps an urgent repair a
+review asked for in the same turn, human-only work, and decision-shaped
+steps**; everything else at the station is the runner's. Built as of
+2026-12-02 (origin/main `ea3908d5c`), called by nothing until the
+runner wiring lands (`1f4cccc9`): the pull policy
+(`build_pool_plan::decide`, car `3cc93942`) and the pull journal that
+reconciles one outstanding pull (`build_pool_supervisor`, car
+`245480f9`). Built and already served at that same commit: the feed
+count D4 reads (`station_feed`, `f8ae2894`), which the station load
+read, `GET /api/stations/load`, serves on each row that declares a
+`feed_limit` (the gates row, as of 2026-12-05) and `boss orient` renders
+as its FEED lines (backlog b5cb0b5f; the fold had listed it as
+uncalled). Not built as of 2026-12-02: the runner process
+and its boot wiring (`1f4cccc9`), the account pools it draws
+(`e97cb864`), and the cars this fold filed: the per-account count read
+from a station reservation ([b261d5c1](/jobs/b261d5c1-3079-4979-ad73-c18b052813a6)),
+pulls at drafting and folding
+([ec6440a5](/jobs/ec6440a5-f584-4f35-92e9-57cd197cec50), whose delivery
+ends David's stopgap order of 22:59Z), the idle watch that wakes the
+runner before it alarms
+([c1d45104](/jobs/c1d45104-5677-4bae-ab5f-fc57a70facd9)), the served
+runner state ([b9b1c469](/jobs/b9b1c469-f400-4189-8fb8-46663366a423)),
+and the seat rules that keep only Q3's work
+([297cec41](/jobs/297cec41-0384-4a3d-ae3b-d429ba4ee5bb)). The Job cut
+of Q2 and the dispatcher rule of D2 that launches it ride the parked
+launcher program above (`3869107c`), whose activation stays parked as
+of 2026-12-02.
+
+As of 2026-12-13, main has the pool runner's observation and admission
+source, pull policy, journal and tick interfaces. Both configured
+runner rows are off. [ecc45bb1](/jobs/ecc45bb1-8c5f-4a7a-a50d-3234ea73fdbf)
+records two gaps in the Settle implementation under `2ae53ee2`. A
+native request that finds no ready work left no durable Empty receipt
+then; the next decision says which stations store one since 2026-12-14.
+A claimed receipt needs a separate accounted-claim input before it can
+settle. Journal compare-and-set,
+settlement, launch and tick wiring, and the reservation read in
+`b261d5c1` remain separate. Enabling a runner row requires David's
+signed act under `1f4cccc9`.
+
+**An empty pull settles on a recorded Empty receipt, and a claim is
+accounted by its agent-run** (design `ecc45bb1`). Its author,
+agent-claude, filed it on 2026-12-13 with neither question decided. The
+author decided both at the design's fold the same day, because neither
+is a frame question. (Q1) **The station records the empty pull.** A
+native pull under a request that finds no ready step stores a
+version-2 receipt with outcome `empty` under that request. The receipt
+carries the request, actor, station and event, and names no packet. The
+pull still answers 204, and replaying the request returns the same
+receipt. Its `check_at` comes from the station's served Empty interval
+(`cccd9440`), not from a runner constant. Readers ship before the
+writer: `SelectionReceipt::from_json`, the receipt door, and
+`PullReceipt::from_native` mapping `empty` to `PullOutcome::Empty`. The
+door serves a receipt that names no packet only to the actor that
+requested it. Settling locally without a receipt was refused because
+`cccd9440` already holds a pull's reservation until a recorded outcome
+for its exact request exists. (Q2) **The agent-run vouches for the
+claim.** Settle builds `AccountedClaim` only from served reads. It
+reads the claimed job and step named by the receipt, then the step's
+`agent_run` edge, then that run. The run's `claim_receipt` must name
+the same job and step, and its agent must be the receipt's actor. An
+open run or closed run identifies the claim's work. Any missing,
+refused or disagreeing read leaves the pull unsettled and the hold
+visible. The feed (`dbe69786`) and the Build slot (`50f73175`)
+already count runs. Main has no capacity ledger, and a field added to
+the receipt would rewrite an original that is fixed at claim, before any
+run exists. A claim handed back before its run was filed settles through
+the terminal fence (`73e6ed27`). Q1 is built as of 2026-12-14, in three
+cars under `2ae53ee2`: the readers (`82ff8819`), the replay (`1625cb57`),
+and the writer (`aedbd745`), which lands with this sentence. The served
+interval is the station row's `empty_recheck_minutes`. A station that
+declares it stores the receipt beside one `jobs.station.pull_empty` fact,
+from which a rebuild restores it. A station that declares none stores
+nothing and answers 204 alone; as of 2026-12-14 only `build` declares
+one. Q2 is decided, not built as of 2026-12-14: no served read supplies
+the accounted claim, so a claimed pull does not settle. The build is
+`2ae53ee2`.
+
+[fb2ae493](/jobs/fb2ae493-88ff-4798-985f-767812289f5e) narrows Q2.
+The owning run binds the original station receipt to the exact
+acquisition. Settle releases the pending reservation once the server
+confirms that acquisition is accounted for or has ended. Run status
+alone supplies neither fact. The observation distinguishes an active
+builder from its handed-off car gate across the accounting cut.
+Incomplete evidence keeps the reservation pending. The Empty receipt
+contract and separate signed activation stay in force. Delivery is
+tracked on `83dcf972` under `2ae53ee2`.
+
+**The builder feed counts car gates and active builds.** David answered
+design `dbe69786` on 2026-12-08, tracked on `6e5570d0`. The `gates`
+feed in `GET /api/stations/load`, also printed by `boss orient`, counts
+running and waiting car gates plus active builder runs. Train and main
+gates still consume bays. Owed repairs are listed beside the count and
+enter it when worked. Under David's 04:50Z order of 2026-12-01,
+operators stop new builds and repairs at or above the served limit.
+An unread part withholds the verdict. The unread verdict also stops new starts.
+Running builds and downstream work continue.
+
+`judge_feed_claim` supplies the ordinary served verdict and, with car
+`a73a9817` (`22d20e93`), the claim door's. A new builder's `building`
+claim at a station that feeds a limited constraint is judged inside the
+claim transaction under one feed lock. A full feed refuses a standard
+build and a repair, and leaves the step ready. An urgent new build
+passes a full, readable feed when no other pass is in hand, as `09bf454d`
+Q3 decided. Urgency is read from the run's source packet. The claim
+records the pass as `feed_pass` on its `building` step. The pass is in
+hand while that step is active, or while the run's `verdict` is open
+after a handoff. A limit of 0 passes nothing. An unread feed refuses
+new builder claims and names the part it could not read. This follows
+the 2026-12-08 sentence above, which replaces `09bf454d` D2's "an
+unreadable count refuses nothing" (review `a60f68f4` F3). Reviewers,
+running builds and downstream work are never limited by the feed.
+
+The gates' stall watch runs every 15 minutes (09bf454d D7). At or above
+the served limit it checks for a car departure in the preceding two hours.
+It uses terminal closure stamps and the exact audit transition for a
+cancellation. Train and main departures are excluded. Unread evidence
+fails the observation. A qualifying observation files one open Telemetry
+item per station for the rule, deduplicated against its own open item.
+The item records the feed reading, window and terminal evidence counts.
+The watch has no effect on admission.
+
+**The Claude robot backend uses its own seat's account.** David
+approved design `45bbf4f3` on 2026-12-07. The backend runs
+version-pinned headless Claude Code as a cluster Job with stream-json
+output and image-carried settings. The initial two Claude robots
+reserve units from the six `robots:opus` slots, each on its own
+seat's subscription. Each account uses one setup token from an
+enrollment David signs. The managed issuer holds the input and leases
+generations. Jobs run as uid 65534 with a read-only root, a bounded
+deadline and a fixed tool list per profile. They receive no seat home,
+ServiceAccount, machine or forge token. Push and gate follow the Codex
+option A handoff without additional credentials. Each run uses its profile
+budget. Stream result metering is unverified until acceptance, and
+activation requires David to record the account price or an hourly
+budget. Rollback disables the controller, retires its Jobs and
+revokes the token. As of 2026-12-09, both Claude harnesses still declare
+`host-tool` on main. Backlog `de6334d5` records the backend decision;
+`3869107c` tracks launch and activation.
+
+**A build-pool pull settles on a recorded outcome.** Design `cccd9440`
+keeps a resource refusal as a reconciled state with zero account or feed
+reservations. Its retry time or the Empty interval schedules an ordinary
+rejudgment at the station door. A third consecutive refusal of the same
+resource files one alarm. An unresolved `Pending` pull can settle on an
+authoritative outcome for its exact request. A committed native claim
+settles to its original outcome. If no pull committed, proof
+comes from an explicit station precommit refusal for that request or the
+server-owned terminal fence in design `73e6ed27` Q1 and Q2, keyed by
+request ID and shared by both journals. A timeout, missing receipt or
+repeated negative read leaves the hold visible. An overdue reservation
+files one alarm. Replaying a settled receipt is a no-op. Each new pull
+reserves by request ID. Implementation was open on 2026-12-09 in
+`6175feff` and depends on the terminal fence.
 
 **So today** (origin/main `5f3cd40d0`, 2026-11-13): a launched agent
 runs in the dev pod as the session's Unix account. A `process` launch is
@@ -12324,7 +14794,8 @@ needs its own explicit decision.
 This amendment proves no installed grant, producer, TLS endpoint,
 credential/provider effect, enrollment or native READ/USE acceptance.
 The work belongs to [3869107c](/jobs/3869107c-1ff5-462e-ae24-9b11dfc37d97),
-whose record carries its status. The existing isolation hold remains in force.
+whose record carries its status. Builder command isolation has been
+active since 2026-10-21 (`b3071bf4`, see design `c395e62c`).
 
 ### Retirement proves accepted authority, not issuance — bb59ee3d
 
@@ -12538,6 +15009,16 @@ item `3869107c` under the existing runtime and activation holds.
 
 ## Dev builds run in an uncredentialed worker
 
+**Scratch relief follows the measured location of the held bytes.**
+Design `3036504a` keeps the dev pod's 30% scratch floor as the trigger
+for its reclaim pass and keeps scratch on `emptyDir`. When the pass
+leaves the floor unmet and even all of the pod's remaining scratch bytes
+are below the gap, it records `scratch-floor-held-by-node`. The node
+alarm carries the partition shortage and avoids a second alarm against
+the pod for the same shortage. Implementation was open on 2026-12-09 in
+`84c10165`. The largest other holder measured in the design is tracked
+by `8373da81`.
+
 Design-doc "Dev builds cannot read or use trusted session credentials"
 (`c395e62c-5658-4588-a3cb-6ccd9e78d360`, 2026-10-05, no open
 questions) is the dev half of David's isolation decision on backlog
@@ -12585,6 +15066,24 @@ assertion the trusted session makes. Later refinements live elsewhere:
 activation and its gaps in design `a68fc42a` (its own fold), the
 re-admission chain in `4e79c324` above, and the committed-head binding
 in `ac162341` below.
+
+### Whole-crate tests reclaim each worker chunk
+
+Design [831a2f20](/jobs/831a2f20-8fb7-4900-81ad-34706926174d)
+(`e9e9c2b6`) uses `cargo metadata` to list the test targets before linking.
+`wt-cargo suite <crate>` links and runs one chunk at a time, then removes
+the executables Cargo named and the chunk's integration-test incremental
+caches. It retains shared dependencies and records resumable test progress.
+Before each chunk it reads the target volume and stops with exit 75 below
+the 2 GiB free-space floor. The disk-full note explains that `stop-run`
+retires the worker without allocating a replacement. Builders can run a
+targeted test or the chunked suite. The gate supplies the whole-suite
+verdict.
+
+As of 2026-12-07, train #2205 shipped the suite and the diagnostic.
+Car `aefc3243` records a 12.81 GiB peak for `boss-jobs` in a 40 GiB
+worker. The volume stays at 40 GiB, with the design's 80 GiB fallback
+conditional on a measurement that leaves less than the required margin.
 
 ## The matrix's live target runs on the forge executor
 
@@ -12686,9 +15185,9 @@ operation and the re-sync in `exec-auto`, test first, which flips the
 "stale is named" to "the second build after a commit passes", with a
 test for each refusal above and for receipt-before-advance; then the
 brief's invariant lines and builder rule 4, pinned by the brief tests.
-This fold builds none of them and activates nothing. Backlog `ceea10b8`
-and `b3071bf4` stay open, and the existing isolation hold remains in
-force until isolation is activated through its own receipt.
+Backlog `ceea10b8` tracks the worktree-following changes. The separate
+activation on `b3071bf4` switched on builder command isolation on
+2026-10-21, as recorded in the next section (design `c395e62c`).
 
 ## Dev isolation activation follows main from the /work PVC
 
@@ -12726,6 +15225,24 @@ on its recommended reading. Measured against origin/main on 2026-11-13:
 Gap (e), a cold worker per commit, was answered by `ac162341` above. The
 USE row the fence exists for is still unproven: the deployed READ/USE
 matrix is `86d93e12`.
+
+### Dev-pod doors follow the newest converged train
+
+Design `f2efc784` puts the activation trigger on a train's
+recorded convergence. A separate activator in the reclaim
+container polls the existing jobs API once a minute and offers
+the newest converged descendant to the existing verified, locked
+installer. It coalesces multiple heads, and the hourly installer
+remains a backstop. The atomic selector flip lets an already
+running invocation finish on its retained generation.
+
+The activator records the existing `dev-control-behind` problem
+when the active generation trails a converged head by ten minutes.
+`boss orient` shows the active and converged heads and the lag.
+Acceptance is activation within two minutes or a named reason
+within ten. **As of 2026-12-09**, the manifest's sole installer
+wake remains the hourly reclaim pass. Backlog `092a89f4`
+tracks the lag reader and convergence activator.
 
 ## After the shop floor, the machine carries the work (393bdef6, 2026-10-16)
 
@@ -12855,8 +15372,11 @@ release rule does not change. Q1 approves building one fenced, one-use correctio
 only the reserved owner, and applying it to car `909a8593` needs its own
 exact approval. Not built as of 2026-11-28 (main `54d97acff`): the
 reservation write judges no identity and there is no correction door.
-The build is under a recorded safety stop on `c3e83668` (2026-11-23),
-which only the founder lifts, and the car is still held.
+The build was under a recorded safety stop on `c3e83668` from
+2026-11-23 until 2026-12-01, when David's order lifted it (recorded on
+the item as `stop_lifted`; how a stop is to be written and lifted is
+design `edea3c00`, under §Executors, runs and seats). The car is still
+held as of 2026-12-03.
 
 ## Both review holds stay; the cost is the wait after a verdict (e2f42de3, 2026-11-15)
 

@@ -51,6 +51,23 @@ machine:
           - bind
           - rshared
           - rw
+      # Longhorn's data path, bound into the kubelet's mount namespace
+      # with shared propagation (backlog 1d3d97f6). Live on w-1 and
+      # load-bearing — Longhorn's default disk here is /var/lib/longhorn —
+      # but undeclared until 2026-12-06: every read since 2026-11-12
+      # (node-converge 39d5861c, plan 07d12a49 on 2026-11-28) said
+      # UNDECLARED, and a node rebuilt from the tree would have come up
+      # without it. The plan withholds live values, so this tuple is
+      # w-4's (patches/w-4.yaml, as its join applied it); the first plan
+      # at this commit reads it MATCH, and a DRIFT there is a stop, never
+      # a converge. It is live, so the narrowed patch never re-applies it.
+      - destination: /var/lib/longhorn
+        type: bind
+        source: /var/lib/longhorn
+        options:
+          - bind
+          - rshared
+          - rw
       # NO entry for the gate volume (/var/mnt/gate), on purpose (review
       # a79746c6, finding 1). Talos's kubelet runs MkdirAll on every
       # extraMounts SOURCE each time it starts, so an entry here would

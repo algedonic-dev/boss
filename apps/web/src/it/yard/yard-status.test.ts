@@ -10,7 +10,10 @@ import {
   clockText,
   conductorReading,
   elapsedText,
+  foldNow,
   gateSlots,
+  heldCarFold,
+  heldCarReasonCell,
   heldCarOwed,
   heldCarOwedSummary,
   journeyText,
@@ -27,6 +30,8 @@ import {
   etaDetail,
   etaReading,
   trainTone,
+  unfoldAsk,
+  unfoldSaid,
   type BoardingPredicate,
   type ConductorHealth,
   type TrainEta,
@@ -174,6 +179,10 @@ describe('parseYardStatus', () => {
         release: null,
         // ...and no release-rule record: nobody tried, not "it failed".
         auto_release: null,
+        // ...and no carrier: an unfolded car (review b639b5cf F1).
+        folded_into: null,
+        // ...so no spent carrier either (design 2f75d67d D2).
+        carrier_spent: null,
       },
     ]);
     expect(parseYardStatus({}).held_cars).toEqual([]);
@@ -277,6 +286,28 @@ describe('parseYardStatus', () => {
     expect(s.held_cars[0]!.auto_release).toEqual(rec);
     expect(s.held_cars[1]!.auto_release!.why).toBe('an unreadable release-rule record');
     expect(s.held_cars[2]!.auto_release).toBeNull();
+  });
+
+  // A FOLDED CAR'S CARRIER SURVIVES THE PARSE (review b639b5cf F1, design
+  // 2f75d67d Q1). The panel reads held rows only through parseYardStatus,
+  // and parseHeldCar builds each row from a fixed key list — so a field it
+  // does not copy never reaches heldCarFold, and the fold line could not
+  // render whatever the server sent. Blank and non-string read unfolded.
+  test('a held row carries the carrier it is folded into through the parse', () => {
+    const row = { id: 'c', title: 'T', branch: 'fix/folded', parked_since: '2026-12-08', reason: 'waiting on a node' };
+    const carrier = 'a4d3f84e-0000-4000-8000-000000000000';
+    const s = parseYardStatus({
+      held_cars: [
+        { ...row, id: 'a', folded_into: carrier },
+        { ...row, id: 'b', folded_into: '  ' },
+        { ...row, id: 'c', folded_into: 7 },
+        { ...row, id: 'd' },
+      ],
+    });
+    expect(s.held_cars[0]!.folded_into).toBe(carrier);
+    expect(heldCarFold(s.held_cars[0]!)).toContain('folded into car a4d3f84e');
+    expect(s.held_cars.slice(1).map((h) => h.folded_into)).toEqual([null, null, null]);
+    expect(s.held_cars.slice(1).map((h) => heldCarFold(h))).toEqual([null, null, null]);
   });
 
   // Review 4822764d N1: the Release-all confirmation lists every car's
@@ -479,6 +510,7 @@ describe('parseYardStatus', () => {
       threshold_met: null,
       summary: 'x',
       held_because: null,
+      board_in_progress: false,
       cooldown_remaining_minutes: null,
       last_board_at: null,
       last_board_reading: 'read',
@@ -581,6 +613,7 @@ describe('parseYardStatus', () => {
       threshold_met: true,
       summary: 'Boards at 4 parked cars; 5 car(s) parked now.',
       held_because: null,
+      board_in_progress: false,
       cooldown_remaining_minutes: null,
       last_board_at: null,
       last_board_reading: null,
@@ -788,6 +821,7 @@ describe('boardHold', () => {
     threshold_met: true,
     summary: 'x',
     held_because: null,
+    board_in_progress: false,
     cooldown_remaining_minutes: null,
     last_board_at: null,
     last_board_reading: 'read',
@@ -808,6 +842,28 @@ describe('boardHold', () => {
       primary: { tone: null, text: 'held: cooldown — 12 min left' },
       next: 'boards on the next tick once the cooldown clears (12 min)',
       lastBoard: '20:41 UTC',
+    });
+  });
+
+  // 5b392fd4: for the minute a board assembles its train, the row read
+  // "held: cooldown — 30 min left" beside no train — a board that left
+  // nothing. The server names the board instead, and it is not a hold.
+  test('a board in progress is the primary line, without the held word', () => {
+    const { boarding } = parseYardStatus({
+      boarding: {
+        ...predicate(),
+        board_in_progress: true,
+        held_because: 'boarding in progress since 19:42Z (no outcome recorded yet)',
+        cooldown_remaining_minutes: 30,
+        last_board_at: '2026-09-26T19:42:02Z',
+        next_board: 'when the board in progress records its outcome',
+      },
+    });
+    expect(boarding.board_in_progress).toBe(true);
+    expect(boardHold(boarding)).toEqual({
+      primary: { tone: null, text: 'boarding in progress since 19:42Z (no outcome recorded yet)' },
+      next: 'when the board in progress records its outcome',
+      lastBoard: '19:42 UTC',
     });
   });
 
@@ -904,6 +960,11 @@ describe('the readings on the wire', () => {
     const older = parseYardStatus({ boarding: { dock_depth: 0, at_times: [], summary: 'x' } }).boarding;
     expect(older.cadence_reading).toBeNull();
     expect(older.last_board_reading).toBeNull();
+    // Nor does it say a board is running (5b392fd4): absent is false,
+    // and so is anything but a literal true.
+    expect(older.board_in_progress).toBe(false);
+    const truthy = parseYardStatus({ boarding: { dock_depth: 0, at_times: [], summary: 'x', board_in_progress: 'yes' } }).boarding;
+    expect(truthy.board_in_progress).toBe(false);
     const junk = parseYardStatus({
       boarding: { dock_depth: 0, at_times: [], summary: 'x', cadence_reading: 'yes' },
     }).boarding;
@@ -987,6 +1048,15 @@ describe('phaseLabel', () => {
     expect(phaseLabel('converging')).toBe('awaiting cluster convergence');
     expect(phaseLabel('deploying')).toBe('deploying');
   });
+});
+
+test('a boarding stall survives the yard wire format and names the PR', () => {
+  const since = '2026-10-09T09:21:24.500Z';
+  const { trains } = parseYardStatus({
+    trains: [{ id: 'train', phase: 'boarding', block: { kind: 'pre-pr-stalled', since } }],
+  });
+  expect(trains[0]?.block).toEqual({ kind: 'pre-pr-stalled', since });
+  expect(blockLabel(trains[0]?.block ?? null)).toContain('STALLED BEFORE PR');
 });
 
 describe('blockLabel', () => {
@@ -1388,4 +1458,317 @@ test('historical successful supervision stays visibly historical during an outag
       detail: { observations: { gate_queue: { observed_at: '2026-10-16T00:00:01Z' } } } } },
   } }).gate_queue_supervision;
   expect(gateSupervisionLabel(reading)).toBe('supervision unknown: latest firing failed · last observed 2026-10-16T00:00:01Z');
+});
+
+// A FOLDED CAR SAYS SO (design 2f75d67d Q1, backlog 6e6ab9ac): a held
+// car folded into its carrier names that carrier, says no Release lifts
+// it, and names the road back; every other held car says nothing.
+describe('heldCarFold', () => {
+  const row = {
+    id: 'c0ffee00-0000-4000-8000-000000000000',
+    title: 't',
+    branch: 'fix/folded',
+    parked_since: '2026-12-08',
+    reason: 'waiting on a node',
+  };
+
+  test('names the carrier, the missing Release and the undo', () => {
+    const said = heldCarFold({ ...row, folded_into: 'a4d3f84e-0000-4000-8000-000000000000' });
+    expect(said).toContain('folded into car a4d3f84e');
+    expect(said).toContain('lands when that car lands');
+    expect(said).toContain('boss car fold c0ffee00-0000-4000-8000-000000000000 --undo --why');
+  });
+
+  // Review b639b5cf F2: a car that was UNHELD when it was folded gets
+  // the fold's own hold reason ('folded into car X (branch) — it lands
+  // when that car lands', car_fold.rs), so the line does not name the
+  // carrier a second time; it keeps only what the reason does not say.
+  test('does not repeat the carrier when the hold reason already names the fold', () => {
+    const said = heldCarFold({
+      ...row,
+      reason: 'folded into car a4d3f84e (fix/carrier) — it lands when that car lands',
+      folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+    });
+    expect(said).not.toContain('folded into car');
+    expect(said).toContain('no Release lifts it');
+    expect(said).toContain('boss car fold c0ffee00-0000-4000-8000-000000000000 --undo --why');
+  });
+
+  // Review 1fd1b257 F1: the fold door keeps a hold reason that was already
+  // there, so a preserved note may begin with the same words and name no
+  // carrier, or name a carrier the car is no longer folded into. The
+  // structured folded_into is the truth: only a reason naming THAT car
+  // lets the line skip it.
+  test('names the carrier when a preserved note begins the same way but names no car', () => {
+    const s = parseYardStatus({
+      held_cars: [
+        {
+          ...row,
+          reason: 'folded into the backlog plan earlier, awaiting the next carrier',
+          folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+        },
+      ],
+    });
+    const said = heldCarFold(s.held_cars[0]!);
+    expect(s.held_cars[0]!.release ?? null).toBeNull();
+    expect(said).toContain('folded into car a4d3f84e');
+    expect(said).toContain('lands when that car lands');
+    expect(said).toContain('no Release lifts it');
+  });
+
+  // Design 2f75d67d D2: "an abandoned carrier leaves the folded car closed
+  // by nothing and drawn as orphaned". The server carries how the carrier
+  // was spent; the line must then never say it lands when that car lands,
+  // not even when the hold reason is the fold door's own sentence saying so.
+  test('says a carrier spent without landing will not carry the car', () => {
+    const s = parseYardStatus({
+      held_cars: [
+        {
+          ...row,
+          reason: 'folded into car a4d3f84e (fix/carrier) — it lands when that car lands',
+          folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+          carrier_spent: "closed, outcome 'abandoned'",
+        },
+        { ...row, folded_into: 'a4d3f84e-0000-4000-8000-000000000000', carrier_spent: 7 },
+      ],
+    });
+    expect(s.held_cars[0]!.carrier_spent).toBe("closed, outcome 'abandoned'");
+    const said = heldCarFold(s.held_cars[0]!);
+    expect(said).toContain('folded into car a4d3f84e');
+    expect(said).toContain("closed, outcome 'abandoned'");
+    expect(said).toContain('will not land with it');
+    expect(said).not.toContain('lands when that car lands');
+    expect(said).toContain('boss car fold c0ffee00-0000-4000-8000-000000000000 --undo --why');
+    expect(s.held_cars[1]!.carrier_spent).toBeNull();
+    expect(heldCarFold(s.held_cars[1]!)).toContain('lands when that car lands');
+  });
+
+  // Review 0ff9804f F1: the REASON CELL printed the stored hold reason
+  // above the fold line, so a car the fold door held carried both "it
+  // lands when that car lands" and "this car will not land with it". The
+  // cell is what the operator reads, so it is asserted whole: the fold
+  // door's own sentence gives way to the orphaned-carrier line, while an
+  // operator's own reason stays beside it and nothing is rewritten on the
+  // record (the cell is a view of the row, never a write).
+  test('the reason cell replaces the fold door sentence when the carrier is spent', () => {
+    const canonical = 'folded into car a4d3f84e (fix/carrier) — it lands when that car lands';
+    const s = parseYardStatus({
+      held_cars: [
+        {
+          ...row,
+          reason: canonical,
+          folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+          carrier_spent: "closed, outcome 'abandoned'",
+        },
+        {
+          ...row,
+          reason: 'waiting on a node',
+          folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+          carrier_spent: "closed, outcome 'abandoned'",
+        },
+        { ...row, reason: canonical, folded_into: 'a4d3f84e-0000-4000-8000-000000000000' },
+      ],
+    });
+    const cellText = (c: ReturnType<typeof heldCarReasonCell>) => [c.reason, c.fold].filter((x) => x !== null).join(' ');
+
+    const orphan = heldCarReasonCell(s.held_cars[0]!);
+    expect(orphan.reason).toBeNull();
+    expect(cellText(orphan)).not.toContain('lands when that car lands');
+    expect(cellText(orphan)).toContain('folded into car a4d3f84e');
+    expect(cellText(orphan)).toContain('will not land with it');
+    // The record keeps the fold door's sentence; only the cell drops it.
+    expect(s.held_cars[0]!.reason).toBe(canonical);
+
+    const operator = heldCarReasonCell(s.held_cars[1]!);
+    expect(operator.reason).toBe('waiting on a node');
+    expect(operator.fold).toContain('will not land with it');
+
+    const live = heldCarReasonCell(s.held_cars[2]!);
+    expect(live.reason).toBe(canonical);
+    expect(live.fold).toContain('no Release lifts it');
+
+    const unfolded = heldCarReasonCell({ ...row });
+    expect(unfolded).toEqual({ reason: 'waiting on a node', fold: null });
+  });
+
+  // Review 6537c8a9 F1: the fold door prints the carrier's branch verbatim
+  // inside the parentheses (car_fold.rs), and Git accepts a branch such as
+  // feat/carrier(v2) (git check-ref-format exits 0). The matcher refused
+  // any parenthesis in the target, so for such a spent carrier the cell
+  // kept the door's promise beside the line saying the car will not land.
+  // Every Git-valid branch is the door's own sentence; an operator's
+  // reason, and a target no Git branch could be, still are not.
+  test('the reason cell drops the fold door sentence for a parenthesized carrier branch', () => {
+    const into = 'a4d3f84e-0000-4000-8000-000000000000';
+    const spent = "closed, outcome 'abandoned'";
+    const door = (branch: string) => `folded into car a4d3f84e (${branch}) — it lands when that car lands`;
+    const cell = (reason: string, carrier_spent?: string) =>
+      heldCarReasonCell({ ...row, reason, folded_into: into, ...(carrier_spent ? { carrier_spent } : {}) });
+
+    // Review c75b2bff F1: `@` alone is a branch too (git check-ref-format
+    // --branch '@' and refs/heads/@ both exit 0); only `@{` is refused.
+    for (const branch of ['feat/carrier(v2)', 'fix/carrier', 'a4d3f84e', 'feat/(x)', 'feat/x)(y', '@', 'x@y', '@/a']) {
+      const c = cell(door(branch), spent);
+      expect(c.reason).toBeNull();
+      expect(c.fold).toContain('will not land with it');
+    }
+    // A live carrier: the door's sentence stays, and the fold line does
+    // not name the carrier a second time.
+    const live = cell(door('feat/carrier(v2)'));
+    expect(live.reason).toBe(door('feat/carrier(v2)'));
+    expect(live.fold).not.toContain('folded into car');
+
+    // An operator's own reason is never read as the door's sentence.
+    expect(cell('waiting on a node', spent).reason).toBe('waiting on a node');
+    // Nor is a target no Git branch can be: whitespace, `..`, `@{`, or the
+    // two names git check-ref-format --branch refuses though refs/heads/
+    // would take them, HEAD and a leading `-` (each verdict measured with
+    // git 2.39.5).
+    for (const target of ['feat/x) (y', 'feat/a..b', 'feat/x lock', '@{', 'feat/a@{b', 'HEAD', '-foo']) {
+      expect(cell(door(target), spent).reason).toBe(door(target));
+    }
+  });
+
+  // Review 0c449202 F1: the fold door writes ONLY the carrier's
+  // eight-character id in its sentence (car_fold.rs, fold_writes:
+  // short(carrier)), and it keeps a hold reason already on the review
+  // step. A note spelling the carrier's FULL UUID in the door's shape was
+  // therefore written by a person, never by the door, and the cell hid it
+  // for a spent carrier. It stays, beside the spent-carrier line.
+  test('the reason cell keeps a full-UUID note beside the spent-carrier line', () => {
+    const into = 'a4d3f84e-0000-4000-8000-000000000000';
+    const note = `folded into car ${into} (fix/carrier) — it lands when that car lands`;
+    const c = heldCarReasonCell({ ...row, reason: note, folded_into: into, carrier_spent: 'closed, no landing recorded' });
+    expect(c.reason).toBe(note);
+    expect(c.fold).toContain('which was spent without landing');
+    expect(c.fold).toContain('will not land with it');
+    // The door's own sentence for the same carrier is still replaced.
+    const door = 'folded into car a4d3f84e (fix/carrier) — it lands when that car lands';
+    expect(heldCarReasonCell({ ...row, reason: door, folded_into: into, carrier_spent: 'closed, no landing recorded' }).reason).toBeNull();
+    // A live carrier: the full-UUID note is not the door's sentence either,
+    // so the fold line states the landing dependency from the structured
+    // field itself.
+    const live = heldCarReasonCell({ ...row, reason: note, folded_into: into });
+    expect(live.reason).toBe(note);
+    expect(live.fold).toContain('folded into car a4d3f84e — it lands when that car lands');
+  });
+
+  test('names the carrier when the hold reason names a different car', () => {
+    const said = heldCarFold({
+      ...row,
+      reason: 'folded into car 11111111 (fix/old-carrier) — it lands when that car lands',
+      folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+    });
+    expect(said).toContain('folded into car a4d3f84e');
+    expect(said).toContain('lands when that car lands');
+  });
+
+  // Review e1460c8d F1: a preserved note can OPEN with this very carrier
+  // and go on to deny the fold, and one that only names the car states no
+  // landing dependency at all. Only the fold door's own sentence states
+  // it, so only that sentence lets the line leave the dependency out.
+  test('states the landing dependency when a preserved note names the carrier but denies the fold', () => {
+    const s = parseYardStatus({
+      held_cars: [
+        {
+          ...row,
+          reason: 'folded into car a4d3f84e was ruled out at the earlier review',
+          folded_into: 'a4d3f84e-0000-4000-8000-000000000000',
+        },
+      ],
+    });
+    const said = heldCarFold(s.held_cars[0]!);
+    expect(said).toContain('folded into car a4d3f84e');
+    expect(said).toContain('lands when that car lands');
+    expect(said).toContain('no Release lifts it');
+  });
+
+  test('states the landing dependency when the note names the carrier and nothing more', () => {
+    for (const reason of ['folded into car a4d3f84e', 'folded into car a4d3f84e (fix/carrier) — awaiting a node']) {
+      const said = heldCarFold({ ...row, reason, folded_into: 'a4d3f84e-0000-4000-8000-000000000000' });
+      expect(said).toContain('lands when that car lands');
+    }
+  });
+
+  // Review e0b47ac9 F1: a legal Git branch such as feat/example(v2) is
+  // not a legal bare shell word, so the copied undo broke the shell before
+  // the door could read it. The undo names the folded packet's UUID, which
+  // the door resolves (rerail::select_car) and which is always one word.
+  test('names the folded packet UUID in the undo, never the branch', () => {
+    const s = parseYardStatus({
+      held_cars: [
+        { ...row, branch: 'feat/example(v2)', folded_into: 'a4d3f84e-0000-4000-8000-000000000000' },
+      ],
+    });
+    const said = heldCarFold(s.held_cars[0]!);
+    expect(said).toContain('`boss car fold c0ffee00-0000-4000-8000-000000000000 --undo --why <reason>`');
+    expect(said).not.toContain('feat/example(v2)');
+  });
+
+  test('says nothing for a car that is not folded', () => {
+    expect(heldCarFold(row)).toBeNull();
+    expect(heldCarFold({ ...row, folded_into: null })).toBeNull();
+    expect(heldCarFold({ ...row, folded_into: '  ' })).toBeNull();
+  });
+});
+
+// THE YARD'S UNDO CONTROL (design 2f75d67d Q1, backlog 6e6ab9ac): what it
+// posts to POST /api/jobs/{car}/unfold, how the door's answer is said, and
+// what the yard reads of the car afterwards.
+describe('undoing a fold from the yard', () => {
+  const into = 'a4d3f84e-0000-4000-8000-000000000000';
+  const id = 'c0ffee00-0000-4000-8000-000000000000';
+  const held = { id, title: 't', branch: 'fix/folded', parked_since: '2026-12-08', reason: 'waiting on a node' };
+  const ready = (...held_cars: readonly unknown[]) =>
+    ({ kind: 'ready', data: parseYardStatus({ held_cars }) }) as const;
+
+  test('asks with the reason and the FULL id of the carrier the row showed', () => {
+    expect(unfoldAsk(into, '  they no longer pair  ')).toEqual({ why: 'they no longer pair', folded_into: into });
+  });
+
+  test('a blank reason asks nothing', () => {
+    expect(unfoldAsk(into, '')).toBeNull();
+    expect(unfoldAsk(into, ' \n ')).toBeNull();
+  });
+
+  // The door answers {car, branch, carrier, unfolded, claim, hold}: what
+  // became of the claim is part of the answer, because a claim can be left
+  // standing on a finished carrier (http/unfold.rs `withdraw`).
+  test('an answered undo says what became of the claim on the carrier', () => {
+    const said = unfoldSaid(true, 200, JSON.stringify({ car: id, carrier: into, claim: 'withdrawn', hold: 'x' }));
+    expect(said).toBe('fold into car a4d3f84e undone; its claim on that car: withdrawn');
+    const spent = 'left standing: car a4d3f84e is closed, so it bars nothing and cannot be written';
+    expect(unfoldSaid(true, 200, JSON.stringify({ carrier: into, claim: spent }))).toContain(spent);
+  });
+
+  test('an OK whose body is not the door’s is shown as it came, never as an undo', () => {
+    for (const body of ['<html>', '', '[]', 'null', '{"carrier":7}']) {
+      const said = unfoldSaid(true, 200, body);
+      expect(said).not.toContain('undone;');
+      expect(said).toContain('HTTP 200');
+      expect(said).toContain(body);
+    }
+  });
+
+  test('a refusal and a part-way stop are the door’s own words, whole', () => {
+    const partial =
+      'boss car fold --undo: car c0ffee00 is unfolded and still held — read back — but its claim on carrier car a4d3f84e STILL STANDS (no grant)';
+    expect(unfoldSaid(false, 403, `${partial}\n`)).toBe(`HTTP 403 — ${partial}`);
+    expect(unfoldSaid(false, 502, '')).toBe('HTTP 502');
+  });
+
+  // Backlog d2940c88: the door can answer 409 'Nothing was written' after
+  // it cleared the mark. So what the car says now is READ, never taken
+  // from the answer — and a read that failed or does not list the car is
+  // not a car whose fold is gone.
+  test('what the car says now comes from the yard read, not from the answer', () => {
+    expect(foldNow(ready({ ...held, folded_into: into }), id)).toBe('the car now reads: folded into car a4d3f84e');
+    expect(foldNow(ready(held), id)).toBe('the car now reads: not folded, and held (waiting on a node)');
+    const gone = foldNow(ready({ ...held, id: 'other' }), id);
+    expect(gone).toContain('not among the held cars');
+    expect(gone).not.toContain('not folded');
+    const unread = foldNow({ kind: 'failed', error: '/api/yard/status: HTTP 503' }, id);
+    expect(unread).toContain('HTTP 503');
+    expect(unread).toContain('not known');
+  });
 });

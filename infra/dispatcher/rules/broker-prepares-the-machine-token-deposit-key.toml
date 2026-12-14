@@ -66,6 +66,8 @@ broker-rotates-the-machine-token and is not touched here.
 """
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "machine-token-deposit-key"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "credential.prepare.ssh-deposit"
 args = { secret_namespace = "\"boss\"", secret_name = "\"machine-token-deposit-key\"", credential_id = "\"machine-token-deposit-key\"", protocol_kind = "\"prepare-the-machine-token-deposit-key\"", receiver_host = "\"boss-gcp\"", purpose = "\"estate machine token deposit\"", forced_command = "\"exec sudo -n /usr/local/libexec/boss/ops-credential-recv machine-token\"" }

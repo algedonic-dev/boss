@@ -57,8 +57,9 @@
 #     the claim, read again immediately before the approved patch (0dd921b4);
 #   * the size is whole GiB, LARGER than the capacity now (grows only —
 #     Kubernetes refuses a shrink, and this verb never asks), at most
-#     twice it, and at most CEILING_GIB below. Raising the ceiling is a
-#     reviewed change to this file;
+#     twice it, and at most CEILING_GIB below — or, for the one claim and
+#     bound volume SCOPED_CEILING_* names, its reviewed scoped ceiling
+#     (design ac19d2e1). Raising either is a reviewed change to this file;
 #   * for EVERY disk holding a replica of the volume, Longhorn's own
 #     admission check as v1.11.3 runs it (the version the estate runs,
 #     longhorn-drain-policy.sh): the PVC validator calls
@@ -141,6 +142,21 @@ LH=longhorn-system
 # replica disk in the estate (StorageMaximum 117656518656 on 2026-10-01):
 # a claim past it outgrows a disk, and that is a decision, not a run.
 CEILING_GIB=100
+# THE ONE REVIEWED EXCEPTION (design ac19d2e1 Q1, backlog 70feebed,
+# decided 2026-12-03). The SoR's database claim reached 100Gi with about
+# eleven days of headroom left at ~1.7 GiB/day, and discovery refused at
+# the ceiling (ops-request 63adc7df, exit 78). The decision was a planning
+# cap for THIS namespace, claim and bound volume only — every other claim
+# keeps CEILING_GIB. 135 covers fourteen days at that rate with 20% free.
+# It is a cap, not a size: 2x, every replica disk's ledger and physical
+# fit, the signed plan hash and David's passkey still bound a run. The
+# plan's bytes name it with the volume, so a changed declaration voids
+# a signed plan; a claim bound to any other volume is refused, never read
+# against it. Changing any of these four is a reviewed change to this file.
+SCOPED_CEILING_NS=boss
+SCOPED_CEILING_PVC=pgdata-postgres-0
+SCOPED_CEILING_VOL=pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56
+SCOPED_CEILING_GIB=135
 GIB=1073741824
 LABEL='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 SIZE_RE='^[1-9][0-9]{0,3}Gi$'
@@ -216,8 +232,18 @@ WANT_GIB="${SIZE%Gi}"
 # a size. It never becomes an argument to the mutation or its signed plan.
 [ "$DISCOVERY" -eq 0 ] || WANT_GIB=0
 WANT_B=$((WANT_GIB * GIB))
+# The ceiling and where it comes from, resolved once for the plan,
+# discovery and the write alike. The default's words are the words the
+# plan always signed, so no default plan's hash moves.
+CEILING_SOURCE="CEILING_GIB in infra/forge/expand-instance-volume.sh"
+SCOPED_VOL=""
+if [ "$NS" = "$SCOPED_CEILING_NS" ] && [ "$PVC" = "$SCOPED_CEILING_PVC" ]; then
+    CEILING_GIB="$SCOPED_CEILING_GIB"
+    SCOPED_VOL="$SCOPED_CEILING_VOL"
+    CEILING_SOURCE="SCOPED_CEILING_GIB in infra/forge/expand-instance-volume.sh, reviewed for $NS/$PVC bound to $SCOPED_VOL only; design ac19d2e1"
+fi
 [ "$WANT_GIB" -le "$CEILING_GIB" ] \
-    || refuse "$SIZE is over the ceiling ${CEILING_GIB}Gi (CEILING_GIB in infra/forge/expand-instance-volume.sh) — a claim past it outgrows a replica disk, and raising it is a reviewed change to that file"
+    || refuse "$SIZE is over the ceiling ${CEILING_GIB}Gi ($CEILING_SOURCE) — a claim past it outgrows a replica disk, and raising it is a reviewed change to that file"
 
 # --- the namespace, against instances.toml through the renderer ------------
 INSTANCES="$("$REPO/infra/cluster/render-instance.sh" --instances)" \
@@ -500,6 +526,12 @@ render() {
     [[ "$sc" =~ $LABEL ]] || refuse "$NS/$PVC names the storage class '$sc', which is not one DNS label"
     [ -n "$VOL" ] || refuse "$NS/$PVC is bound to no volume (phase $(jq -r '.status.phase // "unreported"' "$WORK/pvc.json")) — only a Bound claim grows"
     [[ "$VOL" =~ $VOL_RE ]] || refuse "$NS/$PVC is bound to '$VOL', which is not the pvc-<uuid> name Longhorn provisions"
+    # A scoped ceiling was reviewed for one volume. A claim rebound since
+    # (a restore, a recreated StatefulSet) is not what was reviewed, so it
+    # is refused at any size rather than read against the default or the
+    # scoped bound (design ac19d2e1: a changed claim stays refused).
+    [ -z "$SCOPED_VOL" ] || [ "$VOL" = "$SCOPED_VOL" ] \
+        || refuse "$NS/$PVC is bound to $VOL, but its reviewed ceiling ${CEILING_GIB}Gi names $SCOPED_VOL (SCOPED_CEILING_VOL in infra/forge/expand-instance-volume.sh, design ac19d2e1) — the claim changed since that review; correct the declaration in a reviewed change before this claim grows"
     read_obj refuse sc.json storageclass "$sc"
     read_obj refuse vol.json volumes.longhorn.io "$VOL" -n "$LH"
     read_list replicas.longhorn.io replicas.json
@@ -569,7 +601,7 @@ render() {
             # (design ada8f698: "Growth blocked only by the 100Gi ceiling
             # or another non-placement bound must refuse without movement").
             [ "$((CEILING_GIB * GIB))" -gt "$cap_b" ] \
-                || refuse "no whole-GiB growth fits $NS/$PVC at $CUR_CAP: it is at the ceiling ${CEILING_GIB}Gi (CEILING_GIB in infra/forge/expand-instance-volume.sh), and no replica move would change that — no replica is selected or moved by discovery"
+                || refuse "no whole-GiB growth fits $NS/$PVC at $CUR_CAP: it is at the ceiling ${CEILING_GIB}Gi ($CEILING_SOURCE), and no replica move would change that — no replica is selected or moved by discovery"
             # Otherwise a replica disk is what binds, and the one further
             # question discovery may ask is whether EXACTLY ONE replica
             # move would free the volume (option A, David 2026-10-07).
@@ -616,7 +648,7 @@ render() {
                     '"standalone declaration already covers this growth: \(.file):\(.line) declares \(.declared); no smaller tree write-back is owed"'
             fi
         fi
-        echo "bounds: grows only; at most 2x the size now (${twice}Gi); the ceiling ${CEILING_GIB}Gi (CEILING_GIB in infra/forge/expand-instance-volume.sh)"
+        echo "bounds: grows only; at most 2x the size now (${twice}Gi); the ceiling ${CEILING_GIB}Gi (${CEILING_SOURCE})"
         echo "longhorn settings: storage-over-provisioning-percentage $(q .opct), storage-minimal-available-percentage $(q .mpct) (each disk's live storageAvailable is held to it on stderr, not signed)"
         echo "the largest size the replica disks' ledgers admit is ${fit_gib}Gi; physical space is re-checked before any write"
         echo "the largest size one run grants is ${grant}Gi"

@@ -3349,15 +3349,25 @@ reclaim_launch_refs() {
 # runs in the CURRENT pod of the same Deployment, which is `replicas: 1`
 # and `Recreate` on a ReadWriteOnce workspace (boss-dev.yaml, pinned by
 # dev_scratch_reclaim_sh.rs): another pod name of this Deployment is a
-# pod that no longer exists, so every process that could use that worker
-# is gone. Its worker is retired at the first pass after the roll (five
-# minutes in). The RUN stays open: whether it died is the silence rule's
-# judgement, which knows a gate still in flight, and that gate needs no
-# worker. A host this pass cannot place (no Deployment-shaped name of its
-# own, a workstation, another Deployment) keeps the worker, as before.
+# pod that no longer exists, so every process that ran there is gone.
+# Its worker is retired at the first pass after the roll (five minutes
+# in), UNLESS THE RUN RESUMED HERE (run_resumed_here, below; backlog
+# bdc1ae74): `host` is written once, at dispatch. The RUN stays open:
+# whether it died is the silence rule's judgement, which knows a gate
+# still in flight, and that gate needs no worker. A host this pass
+# cannot place (no Deployment-shaped name of its own, a workstation,
+# another Deployment) keeps the worker, as before.
 WORKERS_RETIRED=0; WORKERS_KEPT_OPEN=0; WORKERS_KEPT_UNREAD=0; WORKER_PUBLICATIONS=0
 WORKERS_OBSERVED=0; WORKER_RETIREMENT_FAILED=0; WORKER_PUBLICATION_PENDING=0
 WORKERS_HOST_GONE=0
+# The agent-run terminals a closed run's worker is retired on. Any other
+# outcome keeps the worker as worker-terminal-invalid, which is right for
+# a record this pass cannot judge and a leak for a terminal the protocol
+# merely added. `evidence-recorded` is the evidence-only terminal design
+# a0951d90 decided (backlog dd49f300), known here before an agent-run
+# version writes it. Held to infra/platform/workflows/agent-run.toml by
+# the_worker_reclaim_knows_every_run_terminal (CLAUDE.md 9a).
+RUN_TERMINALS='["landed","unreported","died","refused","evidence-recorded"]'
 DEV_POD_NAME="${HOSTNAME:-}"
 # 0 when $1 names another pod of the Deployment this pod belongs to: a
 # Deployment's pod is <deployment>-<template hash>-<5-character suffix>.
@@ -3366,6 +3376,36 @@ host_is_a_gone_dev_pod() {
     [[ "$DEV_POD_NAME" =~ ^([a-z0-9-]+)-[a-z0-9]{6,10}-[a-z0-9]{5}$ ]] || return 1
     deployment=${BASH_REMATCH[1]}
     [ "$1" != "$DEV_POD_NAME" ] && [[ "$1" =~ ^${deployment}-[a-z0-9]{6,10}-[a-z0-9]{5}$ ]]
+}
+# Did this pod ask for an exec in run $1's worker? 0 yes, 1 no, 2 unread
+# (the reason in RESUMED_UNREAD). `host` is the pod the run was
+# DISPATCHED from and nothing moves it: run 7be3b3be's session resumed on
+# the pod that replaced its own, without a second --started, and this
+# pass retired its worker at 16:55:09Z on 2026-12-13, four minutes into
+# the pre-flight it was running there (backlog bdc1ae74). The
+# controller's record did move: every exec receipt names the pod whose
+# process asked for it (`controller.host`), written as the exec starts
+# and never by a step the resuming session has to remember. A name, not
+# an age, so no clock is compared. `receipt` lists a run's records and
+# refuses rather than shorten the list; a run with none never used its
+# worker.
+run_resumed_here() {
+    local receipts rc hosts
+    local -a records=()
+    RESUMED_UNREAD=""
+    receipts=$(timeout 60 "$controller" receipt --run "$1" 2>&1) && rc=0 || rc=$?
+    if [ "$rc" != 0 ] || ! jq_doc_text "$receipts" || ! jq -e --arg run "$1" '.run == $run and (.receipts | type == "array") and all(.receipts[]; (.started_record // .terminal_record) | type == "string")' <<<"$receipts" >/dev/null 2>&1; then
+        RESUMED_UNREAD="exec receipts unread (exit $rc): ${receipts:0:500}"; return 2
+    fi
+    mapfile -t records < <(jq -r '.receipts[] | .started_record // .terminal_record' <<<"$receipts")
+    [ "${#records[@]}" -gt 0 ] || return 1
+    # The count leads, so a record that names no pod is missed out loud.
+    hosts=$(jq -rn '[inputs | .controller.host | strings | select(length > 0)] | length, unique[]' "${records[@]}" 2>&1) && rc=0 || rc=$?
+    if grep -qxF -- "$DEV_POD_NAME" <<<"$hosts"; then return 0; fi
+    if [ "$rc" != 0 ] || [ "${hosts%%$'\n'*}" != "${#records[@]}" ]; then
+        RESUMED_UNREAD="not every exec receipt names its pod (exit $rc): ${hosts:0:500}"; return 2
+    fi
+    return 1
 }
 worker_problem() {
     # problem() stores a bounded line; retain the whole diagnosis first.
@@ -3412,8 +3452,16 @@ reclaim_terminal_workers() {
             if ! host_is_a_gone_dev_pod "$host"; then
                 WORKERS_KEPT_OPEN=$((WORKERS_KEPT_OPEN + 1)); continue
             fi
+            run_resumed_here "$run" && rc=0 || rc=$?
+            if [ "$rc" = 0 ]; then
+                WORKERS_KEPT_OPEN=$((WORKERS_KEPT_OPEN + 1))
+                log "worker $run kept: its dispatching pod $host is gone, and an exec in it was asked for from this pod $DEV_POD_NAME"; continue
+            elif [ "$rc" != 1 ]; then
+                WORKERS_KEPT_UNREAD=$((WORKERS_KEPT_UNREAD + 1))
+                worker_problem worker-resume-unread "run $run kept: its dev pod $host is gone and whether it resumed here is unread: $RESUMED_UNREAD"; continue
+            fi
             WORKERS_HOST_GONE=$((WORKERS_HOST_GONE + 1))
-        elif ! jq_doc_text "$reply" || ! jq -e '.metadata | (.outcome as $o | ["landed","unreported","died","refused"] | index($o) != null) and (.closed_at | type == "string" and length > 0)' <<<"$reply" >/dev/null 2>&1; then
+        elif ! jq_doc_text "$reply" || ! jq -e --argjson terminals "$RUN_TERMINALS" '.metadata | (.outcome as $o | $terminals | index($o) != null) and (.closed_at | type == "string" and length > 0)' <<<"$reply" >/dev/null 2>&1; then
             WORKERS_KEPT_UNREAD=$((WORKERS_KEPT_UNREAD + 1))
             worker_problem worker-terminal-invalid "run $run kept: closure lacks a known terminal outcome and stamp"; continue
         fi

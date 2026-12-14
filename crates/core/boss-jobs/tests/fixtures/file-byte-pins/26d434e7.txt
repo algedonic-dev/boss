@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+notyet() { echo "not yet: $*"; exit 75; }
+false_claim() { echo "claim false: $*"; exit 1; }
+car_merge=4668f6def9d005873d5548b38699c6148026c110
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+boss-sor-read /api/jobs/health > "$work/health-before.json" || notyet 'serving health unread'
+jq -e '.status=="ok" and (.capabilities.commit|type=="string" and test("^[0-9a-f]{40}$"))' "$work/health-before.json" >/dev/null || notyet 'serving build commit unread'
+build=$(jq -r '.capabilities.commit' "$work/health-before.json")
+git cat-file -e "$build^{commit}" 2>/dev/null || notyet 'serving build object unavailable here'
+git cat-file -e "$car_merge^{commit}" 2>/dev/null || notyet 'car merge object unavailable here'
+git merge-base --is-ancestor "$car_merge" "$build" || notyet 'serving build does not yet carry the car merge'
+git show "$build:crates/core/boss-jobs/src/http/yard.rs" > "$work/yard.rs" 2>/dev/null || false_claim 'serving yard handler source absent'
+awk '/^pub\(super\) async fn read_yard[<(]/{on=1;print;next} on&&/^(pub(\([a-z]+\))? )?(async )?fn /{exit} on{print}' "$work/yard.rs" > "$work/read_yard.rs"
+test -s "$work/read_yard.rs" || false_claim 'read_yard absent from serving source'
+grep -F 'state.jobs.list_steps_for_jobs(&ids).await' "$work/read_yard.rs" >/dev/null || false_claim 'serving read_yard has no batch train-step read'
+grep -F 'open_rows.iter().chain(&recent_rows).map(|j| j.id).collect()' "$work/read_yard.rs" >/dev/null || false_claim 'batch does not cover open and recent trains'
+if grep -E 'for job in (open_rows|recent_rows)' "$work/read_yard.rs" >/dev/null; then false_claim 'serving read_yard still loops per train'; fi
+git show "$build:crates/core/boss-jobs/src/postgres.rs" > "$work/postgres.rs" 2>/dev/null || false_claim 'serving PostgreSQL adapter absent'
+grep -F 'async fn list_steps_for_jobs(&self, job_ids: &[JobId])' "$work/postgres.rs" >/dev/null || false_claim 'PostgreSQL adapter does not override the batch port'
+grep -F 'WHERE job_id = ANY($1) ORDER BY job_id, sort_order' "$work/postgres.rs" >/dev/null || false_claim 'PostgreSQL batch is not one ANY statement'
+boss-sor-read /api/yard/status > "$work/yard.json" || notyet 'live yard status unread'
+jq -e '(.trains|type=="array") and (.recent|type=="array") and (.now|type=="string")' "$work/yard.json" >/dev/null || notyet 'live yard status lacks trains/recent'
+boss-sor-read /api/jobs/health > "$work/health-after.json" || notyet 'serving health unread after yard read'
+after=$(jq -r '.capabilities.commit // empty' "$work/health-after.json")
+test "$after" = "$build" || notyet 'serving build changed during the probe'
+jq -cn --arg build "$build" --arg merge "$car_merge" --argjson trains "$(jq '.trains|length' "$work/yard.json")" --argjson recent "$(jq '.recent|length' "$work/yard.json")" '{serving_build:$build,carries:$merge,live_open_trains:$trains,live_recent_trains:$recent,claim:"batched train step reads serving; no latency, query-count-in-production or D9 claim"}'
+echo 'batched train step reads serving'

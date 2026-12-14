@@ -28,7 +28,8 @@ whose reader (car 75dc7942) does not file, clear or route anything by
 design. Redelivery-safe: the request carries `scheduling_judged` once
 read, and an open alarm for the same node takes the reading.
 """
-version = 1
+version = 2
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.closed"
 when = 'kind = "ops-request" AND (outcome = "answered" OR outcome = "failed" OR outcome = "indeterminate" OR outcome = "refused")'
 [[rule.do]]

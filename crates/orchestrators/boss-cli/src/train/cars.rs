@@ -463,7 +463,11 @@ pub(crate) fn parked_ready(job: &Value) -> bool {
     // car is parked but must not ride.
     let md = job.get("metadata").cloned().unwrap_or(Value::Null);
     let branch = md.get("branch").and_then(Value::as_str).unwrap_or_default();
-    if branch.starts_with("train/") || !boss_jobs::car::is_parked(job) {
+    if branch.starts_with("train/")
+        || !boss_jobs::car::is_parked(job)
+        || boss_jobs::car::is_marked(job, boss_jobs::car_retire::ABANDONED_MARKER)
+        || boss_jobs::car_retire::withdrawal_recorded(job)
+    {
         return false;
     }
     // A CARRIER LANDS ONLY A HEAD ITS FOLDS WERE PROVED ON (review
@@ -532,8 +536,9 @@ pub(crate) fn priority_item(j: &Value) -> Option<&str> {
 }
 
 /// The order the dock walk visits its cars in: the carried item's
-/// priority first (`top_board::priority_rank`, the drain order — a car
-/// with no item, or one whose item could not be read, ranks standard),
+/// priority first (`top_board::priority_rank`, the drain order: the
+/// number, higher first, since backlog 9ca42fe5's readers-first car — a
+/// car with no item, or one whose item could not be read, ranks standard),
 /// then parked longest first, by the car's own `gate` completion (the
 /// dock region's "parked"), else its admission instant; a car with
 /// neither stamp goes last of its rank. Ties keep the list's order.
@@ -547,7 +552,7 @@ pub(crate) fn priority_item(j: &Value) -> Option<&str> {
 /// `item_rank` maps an item id to its rank; reading it is the caller's.
 pub(crate) fn launch_order(
     cars: Vec<(String, Value)>,
-    item_rank: &HashMap<String, u8>,
+    item_rank: &HashMap<String, std::cmp::Reverse<u16>>,
 ) -> Vec<(String, Value)> {
     // What the drain order gives a packet that names no priority.
     let unranked = crate::top_board::priority_rank(&Value::Null);
@@ -891,9 +896,14 @@ mod tests {
             }
             json!({"metadata": {car::BACKLOG_ITEM: item}, "steps": steps, "opened_at": opened_at})
         };
-        let ranks: HashMap<String, u8> = [("emergency", 0), ("urgent", 1), ("standard", 2)]
+        // Each item named for its priority, ranked as the conductor ranks
+        // it: through the drain rank's reader.
+        let ranks: HashMap<String, std::cmp::Reverse<u16>> = ["emergency", "urgent", "standard"]
             .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
+            .map(|p| {
+                let rank = crate::top_board::priority_rank(&json!({ "priority": p }));
+                (p.to_string(), rank)
+            })
             .collect();
         let dock = vec![
             (
@@ -942,6 +952,34 @@ mod tests {
                 "standard-unstamped",
             ]
         );
+    }
+
+    /// Readers before writers (backlog 9ca42fe5, note_rank_readers_left):
+    /// the dock walks by the item's priority NUMBER, as the station
+    /// drains since car b1a0a277. On the old four-step rank the car of a
+    /// 650 item walked level with a 200 item's and so after the older one.
+    #[test]
+    fn the_dock_walks_a_raised_items_car_before_an_older_standard_one() {
+        let car = |item: &str, gate_done: &str| {
+            json!({"metadata": {car::BACKLOG_ITEM: item},
+                "steps": [{"spec_slug": "gate", "completed_at": gate_done}]})
+        };
+        let ranks: HashMap<String, _> = [("raised", json!(650)), ("standard", json!(200))]
+            .into_iter()
+            .map(|(item, p)| {
+                let rank = crate::top_board::priority_rank(&json!({ "priority": p }));
+                (item.to_string(), rank)
+            })
+            .collect();
+        let dock = vec![
+            ("old".to_string(), car("standard", "2026-10-19T00:00:00Z")),
+            ("new".to_string(), car("raised", "2026-10-21T00:00:00Z")),
+        ];
+        let order: Vec<String> = launch_order(dock, &ranks)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(order, vec!["new", "old"]);
     }
 
     // ---------------------------------------------------------------

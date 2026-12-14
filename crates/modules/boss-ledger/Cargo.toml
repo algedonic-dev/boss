@@ -182,3 +182,7 @@ required-features = ["postgres"]
 [[test]]
 name = "a_ledger_write_and_its_fact_commit_together"
 required-features = ["postgres"]
+
+[[test]]
+name = "a_year_close_reads_its_reviewed_packet"
+required-features = ["postgres"]

@@ -740,7 +740,7 @@ fn live_reasons(
     if tally.recording_since > now {
         why.push("the tally begins after this observation".into());
     }
-    if tally.overflow != 0 {
+    if !previous && tally.overflow != 0 {
         why.push(format!("tally overflow {} names no caller", tally.overflow));
     }
     match gate {
@@ -804,7 +804,7 @@ fn live_reasons(
             {
                 why.push("machine tally holds a source past its share of asks".into());
             }
-            if previous {
+            if let Some(slot) = drained {
                 if misses.source_overflow.iter().any(|row| {
                     row.source.is_empty()
                         || match (row.first_seen, row.last_seen) {
@@ -826,8 +826,8 @@ fn live_reasons(
                     why.push("previous drain has no durable recorder identity".into());
                 }
                 why.extend(misses.evidence.not_clean());
-                if misses.recording_since > now || misses.overflow != 0 {
-                    why.push("previous drain has future recording or unattributed overflow".into());
+                if misses.recording_since > now {
+                    why.push("previous drain has future recording".into());
                 }
                 if misses
                     .rows
@@ -839,8 +839,16 @@ fn live_reasons(
                 {
                     why.push(format!(
                         "live tally still holds a {} presentation",
-                        drained.map_or("previous", Presented::name)
+                        slot.name()
                     ));
+                }
+                match misses.overflow_for(slot) {
+                    None => why.push("previous drain has unattributed tally overflow".into()),
+                    Some(0) => {}
+                    Some(count) => why.push(format!(
+                        "tally overflow includes {count} {} presentation(s)",
+                        slot.name()
+                    )),
                 }
             }
         }
@@ -1738,6 +1746,116 @@ mod tests {
             !joined.covers_requested_window,
             "an absent named source is not an attributed overflow: {joined:?}"
         );
+    }
+
+    #[test]
+    fn attributed_tally_overflow_holds_only_the_matching_drain() {
+        let gate = Gate::MachineGate;
+        for (slot, matching, other) in [
+            (DrainedSlot::Estate, "previous", "reader.previous"),
+            (DrainedSlot::Reader, "reader.previous", "previous"),
+        ] {
+            for (presented, expected) in [
+                (json!(matching), false),
+                (json!(other), true),
+                (json!("asked"), true),
+                (json!("unrecognized"), false),
+                (Value::Null, false),
+            ] {
+                let mut input = facts(gate);
+                let mut overflow = event(
+                    gate,
+                    Fact::TallyOverflowed,
+                    74,
+                    json!({
+                        "service":"policy","instance":"current","mode":"report",
+                        "recording_since":at(74),"scope":"tally","presented":presented,
+                    }),
+                );
+                if presented.is_null() {
+                    overflow
+                        .payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("presented");
+                }
+                overflow.timestamp += chrono::Duration::minutes(1);
+                input.push(overflow);
+                let mut body = snapshot(gate);
+                body["overflow"] = json!(1);
+                body["overflow_by_presented"] = json!([{"presented":"asked","count":1}]);
+                let mut misses: Misses = serde_json::from_value(body).unwrap();
+                misses.judge();
+                let body = serde_json::to_value(misses).unwrap();
+                let joined = join_drain_window(
+                    slot,
+                    &["policy".into()],
+                    at(51),
+                    at(75),
+                    Ok(input.clone()),
+                    vec![read(body.clone())],
+                );
+                assert_eq!(joined.covers_requested_window, expected, "{joined:?}");
+                refuses(&judge(gate, input, body));
+            }
+        }
+    }
+
+    #[test]
+    fn tally_overflow_already_stated_before_the_drain_remains_live() {
+        let gate = Gate::MachineGate;
+        for (presented, buckets, expected) in [
+            ("asked", json!([{"presented":"asked","count":2}]), true),
+            (
+                "previous",
+                json!([{"presented":"previous","count":2}]),
+                false,
+            ),
+            (
+                "reader.previous",
+                json!([{"presented":"reader.previous","count":2}]),
+                true,
+            ),
+            ("asked", json!([{"presented":"asked","count":1}]), false),
+            (
+                "asked",
+                json!([{"presented":"asked","count":1},{"presented":"asked","count":1}]),
+                false,
+            ),
+            ("asked", Value::Null, false),
+        ] {
+            let input = vec![
+                event(
+                    gate,
+                    Fact::RecordingBegan,
+                    0,
+                    json!({"service":"policy","mode":"report","since":at(0),"instance":"current"}),
+                ),
+                event(
+                    gate,
+                    Fact::TallyOverflowed,
+                    1,
+                    json!({"service":"policy","instance":"current","mode":"report",
+                        "recording_since":at(0),"scope":"tally","presented":presented}),
+                ),
+            ];
+            let mut body = snapshot(gate);
+            body["recording_since"] = json!(at(0));
+            body["overflow"] = json!(2);
+            body["overflow_by_presented"] = buckets;
+            let mut misses: Misses = serde_json::from_value(body).unwrap();
+            misses.judge();
+            let body = serde_json::to_value(misses).unwrap();
+            let joined = join_previous_window(
+                &["policy".into()],
+                at(51),
+                at(75),
+                Ok(input.clone()),
+                vec![read(body.clone())],
+            );
+            assert_eq!(joined.covers_requested_window, expected, "{joined:?}");
+            refuses(&judge(gate, input, body));
+        }
     }
 
     #[test]

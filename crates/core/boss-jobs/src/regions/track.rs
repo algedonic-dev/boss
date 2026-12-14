@@ -171,7 +171,10 @@ pub(super) fn train_findings(
                 Some(crate::yard::TrainBlock::DeployBlocked { since, .. }) => {
                     since.as_deref().and_then(stamp_instant)
                 }
-                Some(crate::yard::TrainBlock::Stalled { since }) => stamp_instant(since),
+                Some(
+                    crate::yard::TrainBlock::Stalled { since }
+                    | crate::yard::TrainBlock::PrePrStalled { since },
+                ) => stamp_instant(since),
                 _ => None,
             })
             .min();

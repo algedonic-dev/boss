@@ -477,9 +477,9 @@ pub(crate) fn forge_culprit_cancel_reason(
         .collect();
     Some(format!(
         "judged red on forge CI: {} failed and names its culprit ({}) — cancelled on the \
-         reconcile that named it, without waiting for the train gate (a train judged on CI \
-         alone launches none) or the {stall_hours}h stall rule (b4a95f47); the conductor holds \
-         the culprit if it is still open for this train (its review step records whether the \
+         reconcile that named it. The reconcile found the train gate had not finished \
+         and did not wait for the gate or the {stall_hours}h stall rule (b4a95f47). The conductor \
+         holds the culprit if it is still open for this train (its review step records whether the \
          hold was written) and releases every other car to board a later train",
         named.join(", "),
         who.join("; ")
@@ -1224,6 +1224,7 @@ error: test failed, to rerun pass `-p boss-testing --test the_sim_bypass_has_one
             "CI / web (pull_request)",
             "10cb67a3",
             "only car aboard",
+            "the train gate had not finished",
             "b4a95f47",
             "6h",
         ] {

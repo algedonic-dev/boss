@@ -16,6 +16,7 @@
 pub use boss_expr as expr;
 
 pub mod actor;
+pub mod attribution;
 pub mod authoring;
 pub mod dead_letter;
 pub mod delayed;

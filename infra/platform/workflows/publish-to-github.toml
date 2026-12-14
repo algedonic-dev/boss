@@ -300,6 +300,33 @@
 # promotion to open. Until this row is published the daily rule and
 # `boss job early` still ask the fence for themselves.
 #
+# v20 (backlog 44db84f6; design 9370a31d Q1, decided 2026-11-26).
+# Publish packet fbe2e977 measured source 1d371be5 at 04:16Z on
+# 2026-11-19; our own full main gate on that same sha, 3a625365, closed
+# FAILED at 04:52Z in a named gateway route test, and approve went ready
+# and was signed at 14:43Z with nothing on it saying so. The publication
+# edge refuses such a tree since car 3286fee3; this is the half before
+# the passkey.
+#
+#  28. `measure` requires `source_gate_check` — `known_failure` or
+#      `no_known_failure`, the word `boss job read-publish-source-gate`
+#      answers for the measured source; `unavailable` completes nothing.
+#      `publish-github-pr --measure` reads it and the measure-landing
+#      rule copies it, with the observation itself (`source_gate`) onto
+#      approve, a filer object beside the two shas, which the sign-off
+#      surface draws above what the passkey signs.
+#  29. A known failure closes the packet `source-gate-failed` before
+#      review (`review` reads `!= "known_failure"` over a field measure
+#      requires at done, the idiom judge-checks uses), and `approve`
+#      goes ready only on `= "no_known_failure"` — `=`, never `!=`, so
+#      even a measurement that somehow recorded no check reaches no
+#      approve. The next daily packet measures a newer source.
+#
+# A packet pinned to an earlier version declares neither key, and the
+# rule copies only what the step it lands on declares, so those packets
+# measure exactly as before. `approve` declares presence, so this entry
+# goes live through David's passkey publish.
+#
 # Cadence: the daily `publish-to-github-daily` rule (129/149) spawns one
 # packet per day, guarded to one open packet per mirror; most days land
 # on `nothing-to-publish`, which is the measurement that the mirror is
@@ -342,7 +369,7 @@ duration_hours = 2.0
 # (7) An agent's step now: the analyst block judge-checks carries.
 # (20) Landed by machine first; the agent measures what the rule declines.
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
-metadata_defaults = { human_only = false, completed_from = "drift_refresh, by the dispatcher rule publish-measure-lands-the-drift-reading", procedure = "THE MACHINE MEASURES FIRST. The daily `publish-github-pr --measure` writes `drift_refresh` onto this packet in this step's own field names, and the dispatcher rule publish-measure-lands-the-drift-reading completes this step from it, copied field for field, after putting its two shas on the approve step — as soon as a reading lands that is CLEAN, carries an empty `blocking`, was taken after this packet opened, and holds every field. If this step is still open for you, one of those did not hold (read `drift_refresh` to see which: a FAILED scan, foreign mirror content, a stale or partial reading), and the measurement is yours.\n\nRE-MEASURE; DO NOT TRANSCRIBE a reading the machine declined: `has_drift` = false closes this packet nothing-to-publish, so the value recorded here must be the instrument's own. From the dev pod: `git fetch origin`, then `infra/prep-github-publish.sh --json` (SOURCE_REF defaults to origin/main, the tree the forge publishes; the mirror is read through a read-only anonymous remote named `github`, and when that remote is missing the script refuses and prints the `git remote add` that configures it).\n\nRecord the script's JSON as this step's fields, copied, never retyped from memory: `commits_ahead`, `files_changed`, `secrets_scan` (clean or FAILED, as the script said), `newly_public` (its count of newly public files under docs/runbooks/ or infra/cluster|caddy|forge/ — the review list's length; in `drift_refresh` that count is `newly_public_sensitive`, and `drift_refresh`'s own `newly_public` is the total of every added file, a different number, never this field), `has_drift` (its own true or false, never inferred), and the two shas that name what was measured — `source_sha` (the commit whose drift was counted) and `scanned_sha` (the commit whose tree the secrets scan read; the string none when nothing was scanned). Record its `newly_public_files` list on this step too, as `newly_public_files`: the review step reads each file it names.\n\nTHEN PUT THE SAME TWO SHAS ON THE APPROVE STEP, before you complete this one: PATCH /api/jobs/{id}/steps/{the approve step's id}/metadata with `source_sha` and `scanned_sha`, the same values, copied from the same JSON. David's passkey signs the approve step's own keys, so this is what makes his approval an approval of THIS tree; the forge publishes exactly that commit and refuses an approval that names none, or names one this step did not record.\n\nEXIT 2 means a ref did not resolve and NOTHING was measured: complete nothing, and say why on this packet (PATCH /api/jobs/{id}/metadata). EXIT 1 is a BLOCKING finding (a secrets hit, or mirror content the source lacks): record the numbers anyway, with the script's `blocking` text as `blocking` on this step, so the review and David's approve both see it — the script prints the lint's own report of which file hit on stderr; quote it in `blocking`. A tree whose scan FAILED is never published by machine, approved or not." }
+metadata_defaults = { human_only = false, completed_from = "drift_refresh, by the dispatcher rule publish-measure-lands-the-drift-reading", procedure = "THE MACHINE MEASURES FIRST. The daily `publish-github-pr --measure` writes `drift_refresh` onto this packet in this step's own field names, and the dispatcher rule publish-measure-lands-the-drift-reading completes this step from it, copied field for field, after putting its two shas on the approve step — as soon as a reading lands that is CLEAN, carries an empty `blocking`, was taken after this packet opened, and holds every field. If this step is still open for you, one of those did not hold (read `drift_refresh` to see which: a FAILED scan, foreign mirror content, a stale or partial reading), and the measurement is yours.\n\nRE-MEASURE; DO NOT TRANSCRIBE a reading the machine declined: `has_drift` = false closes this packet nothing-to-publish, so the value recorded here must be the instrument's own. From the dev pod: `git fetch origin`, then `infra/prep-github-publish.sh --json` (SOURCE_REF defaults to origin/main, the tree the forge publishes; the mirror is read through a read-only anonymous remote named `github`, and when that remote is missing the script refuses and prints the `git remote add` that configures it).\n\nRecord the script's JSON as this step's fields, copied, never retyped from memory: `commits_ahead`, `files_changed`, `secrets_scan` (clean or FAILED, as the script said), `newly_public` (its count of newly public files under docs/runbooks/ or infra/cluster|caddy|forge/ — the review list's length; in `drift_refresh` that count is `newly_public_sensitive`, and `drift_refresh`'s own `newly_public` is the total of every added file, a different number, never this field), `has_drift` (its own true or false, never inferred), and the two shas that name what was measured — `source_sha` (the commit whose drift was counted) and `scanned_sha` (the commit whose tree the secrets scan read; the string none when nothing was scanned). Record its `newly_public_files` list on this step too, as `newly_public_files`: the review step reads each file it names.\n\nTHEN PUT THE SAME TWO SHAS ON THE APPROVE STEP, before you complete this one: PATCH /api/jobs/{id}/steps/{the approve step's id}/metadata with `source_sha` and `scanned_sha`, the same values, copied from the same JSON. David's passkey signs the approve step's own keys, so this is what makes his approval an approval of THIS tree; the forge publishes exactly that commit and refuses an approval that names none, or names one this step did not record.\n\nAND THE SOURCE'S OWN FULL MAIN GATE (backlog 44db84f6): run `boss job read-publish-source-gate <source_sha> --control-sha 1d371be53b8cccb1a001d07b8b376dadfcb6a1c9 --control-gate 3a625365-ac4b-44d1-ae97-0185b2e2e55b` and record its `source_gate_check` here, copied: `known_failure` closes this packet source-gate-failed before review, and only `no_known_failure` lets review and approve go ready. PATCH its `source_gate` object onto the approve step beside the two shas, exactly as printed: it is what the sign-off draws above what the passkey signs. An answer of `unavailable`, or no single JSON answer, is no measurement: complete nothing, and say why on this packet. `drift_refresh.blocking` names `source-gate-unread` when the machine could not read it.\n\nEXIT 2 means a ref did not resolve and NOTHING was measured: complete nothing, and say why on this packet (PATCH /api/jobs/{id}/metadata). EXIT 1 is a BLOCKING finding (a secrets hit, or mirror content the source lacks): record the numbers anyway, with the script's `blocking` text as `blocking` on this step, so the review and David's approve both see it — the script prints the lint's own report of which file hit on stderr; quote it in `blocking`. A tree whose scan FAILED is never published by machine, approved or not." }
 [[workflow.step.fields]]
 name = "commits_ahead"
 field_type = "string"
@@ -379,6 +406,12 @@ required = true
 name = "scanned_sha"
 field_type = "string"
 required = true
+# (28) The source's own full main gate, as the reader worded it. No
+# `unavailable`: an unread verdict is no measurement (44db84f6).
+[[workflow.step.fields]]
+name = "source_gate_check"
+field_type = "known_failure|no_known_failure"
+required = true
 # The `checklist` kind's required field ("Checklist items [{label,
 # checked, checked_by, checked_at}]"). Every measure so far wrote it,
 # after a completion refused for it; declared so an agent's brief names
@@ -397,10 +430,23 @@ title_template = "Mirror is current"
 authority_role = "platform-admin"
 terminal = { outcome = "nothing-to-publish" }
 
+# (29) The close for a tree our own full main gate judged red: nothing
+# is reviewed or asked of a passkey, and tomorrow's packet measures a
+# newer source. `has_drift` and the check are both required at done, so
+# neither comparison reads over an absent field.
+[[workflow.step]]
+title = "source-gate-failed"
+kind = "outcome"
+ready_when = "steps.measure.done AND steps.measure.metadata.has_drift != \"false\" AND steps.measure.metadata.source_gate_check = \"known_failure\""
+title_template = "Not published: the measured source's own full main gate failed"
+authority_role = "platform-admin"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "source-gate-failed" }
+
 [[workflow.step]]
 title = "review"
 kind = "checklist"
-ready_when = "steps.measure.done AND steps.measure.metadata.has_drift != \"false\""
+ready_when = "steps.measure.done AND steps.measure.metadata.has_drift != \"false\" AND steps.measure.metadata.source_gate_check != \"known_failure\""
 title_template = "Review the newly-public surface"
 authority_role = "platform-admin"
 # (24) A bound, under a day on purpose (see the v15 note above).
@@ -430,12 +476,14 @@ required = true
 [[workflow.step]]
 title = "approve"
 kind = "sign-off"
-ready_when = "steps.review.done"
+# (29) Guarded on the check itself, not only on review: a review
+# completed anyway still reaches no approve over a red or unread gate.
+ready_when = "steps.review.done AND steps.measure.metadata.source_gate_check = \"no_known_failure\""
 title_template = "Approve publishing to the public mirror"
 authority_role = "platform-admin"
 assurance_required = "presence"
 sign_offs_required = ["platform-admin"]
-metadata_defaults = { human_presentation = { ask = "Decide whether this exact tree may be published publicly", why_person = "Your passkey must authorize the reviewed source tree and its clean secrets scan.", action = "Read the review and approve, reject, or request changes", after = "Approval allows publication of that exact tree only. Missing or unequal source and scanned identities are a reason not to approve.", evidence = "current-step" }, human_only = true, procedure = "YOUR PASSKEY SIGNS THIS STEP'S OWN KEYS, and two of them name the tree: `source_sha` is the commit the measurement counted and the review read, and `scanned_sha` the commit whose tree the secrets scan passed. They must be the same sha. The forge publishes exactly that commit's tree — not whatever forge main has become since — and refuses an approval without a passkey, one whose two shas differ, one naming a tree the measure step did not record, and one whose scan did not come back clean.\n\nRead the review step's `newly_public_review` first; it is written so you can decide without opening anything else. If either sha is missing, do not approve: the measurement did not put them here, and the forge would refuse the publish anyway. Reject, or request changes, when the review says do not publish." }
+metadata_defaults = { human_presentation = { ask = "Decide whether this exact tree may be published publicly", why_person = "Your passkey must authorize the reviewed source tree and its clean secrets scan.", action = "Read the review and approve, reject, or request changes", after = "Approval allows publication of that exact tree only. Missing or unequal source and scanned identities are a reason not to approve, and so is a failed or unreadable full main gate for that source; a source no full main gate has run on is said so, never a pass.", evidence = "current-step" }, human_only = true, procedure = "YOUR PASSKEY SIGNS THIS STEP'S OWN KEYS, and two of them name the tree: `source_sha` is the commit the measurement counted and the review read, and `scanned_sha` the commit whose tree the secrets scan passed. They must be the same sha. The forge publishes exactly that commit's tree — not whatever forge main has become since — and refuses an approval without a passkey, one whose two shas differ, one naming a tree the measure step did not record, and one whose scan did not come back clean.\n\nRead the review step's `newly_public_review` first; it is written so you can decide without opening anything else. If either sha is missing, do not approve: the measurement did not put them here, and the forge would refuse the publish anyway. Reject, or request changes, when the review says do not publish.\n\nABOVE THE SIGNED KEYS the surface draws `source_gate`: this source's own full main gate, as the measurement read it (backlog 44db84f6). This step goes ready only when that reading named no known failure, and the forge reads it again before anything leaves. `No full main gate has run on this exact source` and `Pending` are said, never a pass: approve knowing no gate has judged this tree. `Evidence unavailable` means the observation does not match this step's source; do not approve." }
 [[workflow.step.fields]]
 name = "decision"
 field_type = "pending|approved|rejected|changes-requested"
@@ -455,6 +503,15 @@ filled_by = "filer"
 [[workflow.step.fields]]
 name = "scanned_sha"
 field_type = "string"
+required = false
+filled_by = "filer"
+# (28) The exact-source full main gate as the measurement read it: one
+# bounded observation (boss_jobs::publish_source_gate), drawn by
+# sign-off.js. Filer context like the two shas, and not required for the
+# same reason.
+[[workflow.step.fields]]
+name = "source_gate"
+field_type = "object"
 required = false
 filled_by = "filer"
 

@@ -208,6 +208,7 @@ fn emp(id: &str, name: Option<&str>, manager: Option<&str>) -> Employee {
         status: None,
         certifications: vec![],
         annual_salary_cents: None,
+        stations: None,
     }
 }
 

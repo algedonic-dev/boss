@@ -1205,6 +1205,41 @@ pub(crate) async fn waits_on(
     Ok(())
 }
 
+/// `boss car editor-from-gate <car>` — ask the server to supply the car's
+/// missing editor from its own gate-run (backlog fd463d62). Thin by
+/// design: the rule, the reads and the write are the server's
+/// (`POST /api/jobs/{car}/editor-from-gate`, `boss_jobs::car_editor`), so
+/// the write is judged where it lands; this resolves the car and prints
+/// the answer, or the door's refusal as it came. It names no gate-run:
+/// the server reads only the one the car records (review a8abd76a F1).
+pub(crate) async fn editor_from_gate(given: &str, dry_run: bool) -> Result<()> {
+    let http = crate::sor_client::machine_client()?;
+    let (found, branch) = crate::rerail::find_car(&http, given).await?;
+    let id = found
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("car {branch} carries no id"))?;
+    let body = json!({});
+    let path = format!("/api/jobs/{id}/editor-from-gate");
+    if dry_run {
+        println!("boss car editor-from-gate: DRY — would POST {path} with {body}");
+        return Ok(());
+    }
+    let answer = crate::sor_client::api(&http, reqwest::Method::POST, &path, Some(body))
+        .await?
+        .unwrap_or_default();
+    println!(
+        "boss car editor-from-gate: {branch} ({id}) now records built_by {} from gate-run {} (event {})",
+        answer["built_by"],
+        answer
+            .pointer("/built_by_source/gate_run")
+            .cloned()
+            .unwrap_or_default(),
+        answer["event_id"],
+    );
+    Ok(())
+}
+
 /// The fields of a declared wait as a writer was GIVEN them — by `boss
 /// car waits-on`'s flags, by `boss gate --park-waits-on*`, or by the
 /// `[waits_on]` table of a park file. Each is the `boss_jobs::car` key

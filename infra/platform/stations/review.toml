@@ -19,19 +19,63 @@
 # `placement`, where Review stands on Engineering's floor, {x, y, w, h} in
 # floor units, as David's Plan artboard draws it (2026-11-19). Nothing
 # else changed.
+#
+# Version 3 (backlog 98a38ff6, David's decision of 2026-12-05 00:11Z on the
+# cockpit proposal engineering-flow-in-data; bumped from the LIVE newest,
+# v2, read 2026-12-05 11:45Z on GET /api/stations): the station declares
+# its capacity, so "review is the constraint" is read from data rather
+# than inferred. Read at the same time, GET /api/stations/review/queue held
+# 20 cars, the dock 1, and the load served this row a depth of 0, because
+# its tagged predicate holds no packet: a car stands here by its step's
+# address, which only the queue counted.
+#
+#   - `capacity`, its SEATS: the three agents rows that take a review, one
+#     review each at a time — agent-claude, whose row seats it HERE
+#     (`stations = ["review"]`), and agent-codex and agent-claude-b, who
+#     review each other's cars (David's order of 2026-11-25). Measured on
+#     the 85 reviewer runs opened 2026-12-04 16:42Z..12-05 11:43Z: 75 by
+#     agent-claude and 10 by agent-codex; the 51 that landed took 8.8 min
+#     on average (median 6.8, p90 16.8), 7.5 busy hours in 17.8, so one
+#     review at a time per seat is what the seats did. No reviewer claim
+#     stands here yet (a reviewer's `building` claim is drawn at build,
+#     station_feed.rs), so this is declared and drawn, never enforced.
+#   - `feed_limit`, its WIP TARGET: SIX, two per seat, one under review and
+#     one waiting, as the gates' feed holds two per bay. At the 2.9 landed
+#     reviews an hour measured above, six clear in about two hours. The
+#     load counts this row's members as its queue does (a row that declares
+#     a feed limit is judged on its queue, backlog 98a38ff6) and serves the
+#     verdict on GET /api/stations/load and orient's FEED line. No station
+#     feeds this one, so no builder's run counts here and no claim is
+#     refused by it. Re-check it 2026-12-19 against the review rate and the
+#     held cars' waits. It is data: another target is another number here
+#     and a version.
+#
+# Nothing else changed.
+#
+# Version 4 (backlog b6c74d34, design d3870570 E2 and E7; bumped from the
+# LIVE newest, v3, read 2026-12-09 on GET /api/stations): review is a ZONE
+# of Development (development.toml), not a station of Engineering's own
+# (David: "let's start with Review as a Zone in Development"). One
+# `parent` edit, and `placement` on Development's floor. Its name, `id`,
+# capacity, feed limit and queue stay, so the steps addressed to it, the
+# seats naming it, the load and orient's FEED line read it as before. The
+# zone's protocol, its verdict-and-findings contract, is backlog
+# 9555b9cf's. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "review"
-version = 2
+version = 4
 status = "active"
 title = "Review — landed and held cars under review"
 kind = "group"
 discipline = ["priority", "age"]
 id = "9deb0155-9804-4488-a043-14add3a8c5be"
-parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+parent = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
 mode = "standing"
-placement = { x = 590, y = 590, w = 230, h = 190 }
+placement = { x = 780, y = 120, w = 540, h = 380 }
+capacity = 3
+feed_limit = 6
 
 [station.predicate]
 tags_any = ["station:review"]

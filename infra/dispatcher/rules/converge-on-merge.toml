@@ -22,6 +22,8 @@ the cluster-watchdog remain the independent floor. (Ratchet history:
 """
 on_event = "step.done.task"
 when = 'spec_slug = "merged"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"forge\"", title = "\"converge on forge — a train merged to main\"", "metadata.host" = "\"forge\"", "metadata.verb" = "\"converge\"" }

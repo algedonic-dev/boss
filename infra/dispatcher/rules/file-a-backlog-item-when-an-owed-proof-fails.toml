@@ -49,6 +49,8 @@ subject, and triage decides the remedy.
 """
 on_event = "jobs.job.updated"
 when = 'kind = "ship-a-change" AND status = "closed" AND metadata.proof_owed = "true" AND metadata.proof_attempt.not_yet = false AND NOT (metadata.disproved = "true") AND NOT (metadata.unlanded = "true") AND NOT open_job_exists("backlog-item", subject.id)'
+version = 2
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"backlog-item\"", subject_kind = "\"custom\"", subject = "subject.id", title = "\"A landed car's owed proof ran on its event and did not prove it\"", "metadata.input_channel" = "\"telemetry/monitoring\"", "metadata.area" = "\"platform\"", "metadata.car" = "id", "metadata.branch" = "metadata.branch", "metadata.why" = "metadata.proof_attempt.why", "metadata.probe" = "metadata.proof_attempt.probe", "metadata.exit" = "metadata.proof_attempt.exit", "metadata.attempt_at" = "metadata.proof_attempt.at", "metadata.description" = "\"A ship-a-change car closed landed with its proof owed (proof_owed = true): its recorded probe was waiting on a rare event, so the car left the shed and the proof became an obligation keyed to that event. The event fired, the forge ran the probe, and it did not prove the claim: the car named in car records the run under proof_attempt, with what the probe said in why, the probe itself in probe and its exit code in exit (null when it could not run). The car is closed, so no surface that reads open cars shows this. Decide at triage whether the change or its probe is wrong; either way the remedy is new work that names this car.\"" }

@@ -22,7 +22,7 @@
 #     see each other's workspace AT ALL — the 2026-08-24 crossed-receipts
 #     incident was structurally impossible, not merely guarded against,
 #     which is what let gates run in parallel (bounded by `boss gate`,
-#     BOSS_GATE_MAX_CONCURRENT, default 3).
+#     at the gates station's bays, the sum of its gate_hosts).
 #     Since backlog 52ea56ac (2026-09-30) it is the pod's OWN directory
 #     of the gate claim on w-1's second NVMe — `runs/<pod name>`,
 #     mounted by subPathExpr — because the kubelet puts every emptyDir
@@ -332,17 +332,20 @@ spec:
           # 9cd74fd5). Both volumes above are tmpfs, and a tmpfs page is
           # charged to the cgroup that wrote it and is never reclaimed
           # (no swap). So the LIMIT is the two volumes' sizeLimits plus
-          # the server's own processes — 6Gi (pgdata) + 1Gi (pg-shm) + 2Gi
+          # the server's own processes — 8Gi (pgdata) + 1Gi (pg-shm) + 2Gi
           # (128 MB of shared buffers, up to 100 backends) — and must stay
           # at or above that sum: under it the kernel OOM-kills the
           # database BELOW the volume's size, where the gate container
           # cannot see why, and the run reads as tests failing on a
-          # correct branch. The REQUEST is the measured data directory
-          # (1.93 GiB, see the `pgdata` volume) plus the 512Mi this
-          # container asked before, rounded up, so the scheduler reserves
-          # what a gate really takes and an ordinary gate is not in the
-          # kubelet's "usage exceeds request" class under memory
-          # pressure. It was 512Mi / 4Gi while the data was on disk and
+          # correct branch. It was 9Gi over a 6Gi volume until backlog
+          # 7423e9d8 (David, 89ffbed5 Q5, 2026-11-30). The REQUEST is the
+          # ORDINARY gate's data directory (the median receipt, 2.46 GiB,
+          # see the `pgdata` volume) plus the 512Mi this container asked
+          # before, rounded up, so the scheduler reserves what an
+          # ordinary gate really takes and it is not in the kubelet's
+          # "usage exceeds request" class under memory pressure; a
+          # full-scope gate (5-6 GiB) runs over it, as it did before the
+          # volume grew. It was 512Mi / 4Gi while the data was on disk and
           # most of the 4Gi was reclaimable page cache. Pinned by
           # the_gate_postgres_data_lives_in_memory.rs, with the bays'
           # arithmetic.
@@ -364,7 +367,7 @@ spec:
           #
           # WHAT A GATE DOES WHEN MEMORY RUNS OUT, AND THE BLIND SPOT
           # (review bc011e92, F2 and F3). Nothing here rewrites a verdict.
-          #   - The data volume fills (6Gi): Postgres answers `No space
+          #   - The data volume fills (8Gi): Postgres answers `No space
           #     left on device`, DB tests fail, the run is `failed`, and
           #     the receipt shows runtime_evidence.pgdata.full beside it.
           #   - The GATE container is OOM-killed: the kubelet sets
@@ -384,7 +387,7 @@ spec:
           #     pod's `restartCount` for `postgres`, while the Job lives.
           resources:
             requests: {cpu: 250m, memory: 3Gi}
-            limits: {cpu: "2", memory: 9Gi}
+            limits: {cpu: "2", memory: 11Gi}
         # THE GATE IS A ONE-SHOT INIT CONTAINER (backlog 3e2c8ddc; design
         # b4bf8bba - see the layout label on the Job). It starts once the
         # postgres sidecar above has started, exactly as it did as a
@@ -910,9 +913,27 @@ spec:
         # gate, the first ten minutes of two of the three, and anything
         # between two reads.
         #
-        # 6Gi IS THAT PEAK TIMES THREE (3.1), the factor standing in for
-        # what was not measured. Since Kubernetes 1.22 a memory emptyDir
-        # with a sizeLimit is a tmpfs OF that size, so at the limit
+        # 6Gi WAS THAT PEAK TIMES THREE (3.1), the factor standing in for
+        # what was not measured.
+        #
+        # 8Gi IS SIZED FROM THE RECEIPTS (backlog 7423e9d8; David,
+        # 89ffbed5 Q5, 2026-11-30: the one named exception to "raise no
+        # bound", NOT 12Gi, 15Gi or a 4Gi request). Read 2026-12-10
+        # 08:08Z: of the 200 newest closed gate-runs, 199 carry
+        # runtime_evidence.pgdata at the 6Gi capacity, with the peak's
+        # median 2.46 GiB, p90 5.21, p95 5.55, max 6.00; 24 over half, 4
+        # FULL. Main's full gate ee119546 (ab6a50b9) filled it at
+        # 6,440,263,680 bytes and went red with four boss-views Pg test
+        # binaries on `No space left on device`. Two modes, not a tail:
+        # ordinary gates at 2-3 GiB, full-scope and wide gates at 5-6.
+        # 8Gi holds three ordinary peaks (7.4 GiB) and the largest, which
+        # the old volume capped, at 75% - under the 90% the landed probe
+        # holds every receipt to. Under half is not reachable at 8Gi; the
+        # composition (scratch databases, templates, pg_wal) is the
+        # sibling item, and it raises nothing.
+        #
+        # Since Kubernetes 1.22 a memory emptyDir with a sizeLimit is a
+        # tmpfs OF that size, so at the limit
         # Postgres gets `No space left on device` and the DB-backed tests
         # after it fail; the kubelet evicts the pod only if use ever reads
         # ABOVE the limit. A run that fails that way is recorded
@@ -924,23 +945,24 @@ spec:
         # bc011e92, F1). An evicted pod leaves no receipt, which the
         # conductor settles `lost`. Every receipt carries the peak
         # (runtime_evidence.pgdata), so this number is re-read on every
-        # gate: raise it, with the postgres container's limit, when a
-        # receipt shows a peak over half of it.
+        # gate. A receipt over 90% of it is the next measurement, not a
+        # licence to raise it again: read what fills it first.
         #
         # WHAT IT COSTS w-1 (62.7 GiB; MemTotal 65,735,920 kB). By
-        # request: three bays plus the train gate (delivery policy v7) at
-        # 8Gi + 3Gi each, beside the dev pod's 8.6Gi, is 52.6 GiB. THAT IS
-        # FOUR GATES, AND IT IS THE CEILING: a FIFTH concurrent gate (a
-        # dock re-gate beside three bays and a train gate) asks 63.6 GiB,
-        # over the node's whole 62.7, and would sit Pending until one
-        # finishes. Five ran together on 2026-10-06/07 at the old 8.5 GiB
-        # a pod (51.1). The pin holds four against nine tenths of
-        # MemTotal - the node's allocatable is not readable from the dev
-        # session, and the pin counts only this namespace's pods. By use:
-        # MemAvailable read 44 GB (41 GiB) with FIVE gates running, their
-        # builds' memory included (17f6170c); four gates at the measured
-        # peak take 7.7 GiB of it, and four gates each FILLING this volume
-        # take 24 GiB and leave 17. The gate container's own memory.peak
+        # request: the three bays of infra/platform/stations/gates.toml,
+        # the train gate counted INSIDE them (design 1e787fc2), at 8Gi +
+        # 3Gi each, beside the dev pod's 8.6Gi, is 41.6 GiB. The request
+        # did not grow with the volume. Five gate pods at once -
+        # a FIFTH concurrent gate - ask 63.6 GiB, over the node's whole
+        # 62.7, and the fifth would sit Pending until one finishes. Five ran together on 2026-10-06/07 at the
+        # old 8.5 GiB a pod (51.1). The pin holds the bays against nine
+        # tenths of MemTotal - the node's allocatable is not readable from
+        # the dev session, and the pin counts only this namespace's pods.
+        # By use: MemAvailable read 44 GB (41 GiB) with FIVE gates
+        # running, their builds' memory included (17f6170c); three gates
+        # each FILLING this volume take 24 GiB and leave 17, over the
+        # quarter of the node the pin keeps free; the ceiling that keeps
+        # it is 8.4 GiB a gate. The gate container's own memory.peak
         # read 11.7 to 14.7 GiB on four gates that day, file cache
         # included, against its 32Gi limit.
         #
@@ -949,7 +971,7 @@ spec:
         # subPath of the `gate-disk` claim, emptied by run.sh like the
         # workspace) — never EPHEMERAL again. Not built: memory fits.
         - name: pgdata
-          emptyDir: {medium: Memory, sizeLimit: 6Gi}
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}
         - name: pg-shm
           emptyDir: {medium: Memory, sizeLimit: 1Gi}
         # run.sh ships in the repo and reaches the pod through this

@@ -12,7 +12,8 @@ it neither enrolls the key nor delivers a credential nor revokes one.
 """
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "root-tree-deposit-key"'
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "credential.prepare.ssh-deposit"
 args = { secret_namespace = "\"boss\"", secret_name = "\"root-tree-deposit-key\"", credential_id = "\"root-tree-deposit-key\"", protocol_kind = "\"prepare-the-root-tree-deposit-key\"", receiver_host = "\"boss-gcp\"", purpose = "\"root-tree credential deposit\"", forced_command = "\"exec sudo -n /usr/local/libexec/boss/root-tree-delivery/infra/gcp/root-tree-token-recv.sh\"" }

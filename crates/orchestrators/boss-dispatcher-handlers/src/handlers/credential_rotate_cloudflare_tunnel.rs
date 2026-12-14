@@ -62,7 +62,10 @@
 //!
 //! Before any of that: a DECLARED connector Deployment that does not
 //! exist is a permanent refusal (nothing minted) — the install would
-//! point the public hostnames at a tunnel nobody serves.
+//! point the public hostnames at a tunnel nobody serves. So is an
+//! `old_token` no tunnel answers to while this packet's replacement is
+//! not installed: no firing of it can have revoked anything yet, and a
+//! typo must not read as a revocation (f696aeef).
 //!
 //! Each phase lands a `credential.*` event through the registry's
 //! rotation door and completes the packet's own step; THE SECRET
@@ -105,6 +108,9 @@ use super::credential_issuer::{
     installed_tunnel_id, tunnel_credentials_json,
 };
 use super::credential_subject::{is_about_credential, judge_event, judge_packet};
+use super::credential_verification::{
+    VerifyMethod, mark_verified_recorded, verification_event, verified_recorded, verify_fields,
+};
 
 /// The public path verified through the edge: the gateway's
 /// unauthenticated health route (`boss-gateway` `is_public_path`).
@@ -215,6 +221,9 @@ pub struct RevokePlan {
     pub candidates: Vec<RevokeCandidate>,
     /// Things the packet named that the account no longer lists —
     /// already revoked (by an earlier pass, or by hand), not an error.
+    /// Recorded on the revoke step and its event, so `old_token` is named
+    /// here by its field and not repeated: an absent name is whatever was
+    /// typed, which may be a pasted value (backlog f63545d4).
     pub already_absent: Vec<String>,
 }
 
@@ -260,7 +269,7 @@ pub fn plan_revoke(
     if let Some(name) = old_name
         && !account.iter().any(|t| t.name == name)
     {
-        already_absent.push(format!("tunnel {name} (named old_token on the scope step)"));
+        already_absent.push("the tunnel the scope step's old_token names".to_string());
     }
     RevokePlan {
         candidates,
@@ -540,18 +549,33 @@ impl CredentialRotateCloudflareTunnel {
         self.jobs_base.trim_end_matches('/')
     }
 
-    /// The packet's steps keyed by spec slug, of a packet that is this
-    /// credential's ([`judge_packet`]). One read serves every completion
-    /// below.
-    async fn fetch_steps(
+    /// The packet's steps keyed by spec slug, and its own metadata, of a
+    /// packet that is this credential's ([`judge_packet`]). One read
+    /// serves every completion below.
+    async fn fetch_packet(
         &self,
         job_id: &str,
         credential_id: &str,
-    ) -> Result<HashMap<String, StepView>, HandlerError> {
+    ) -> Result<
+        (
+            HashMap<String, StepView>,
+            serde_json::Map<String, JsonValue>,
+        ),
+        HandlerError,
+    > {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let packet = get_json(&self.client, &url).await?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let packet = super::common::row_or_refuse(packet, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&packet, credential_id)?;
-        Ok(steps_of(&packet))
+        let metadata = packet
+            .get("metadata")
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default();
+        Ok((steps_of(&packet), metadata))
     }
 
     async fn open_rotations(&self) -> Result<Vec<JsonValue>, HandlerError> {
@@ -1010,8 +1034,11 @@ impl CredentialRotateCloudflareTunnel {
 
         // One read serves the event-emission guards AND the step
         // completions: a completed step means its event already
-        // landed (events land before steps), so do not re-emit.
-        let steps = self.fetch_steps(ev.job_id, decl.credential_id).await?;
+        // landed (events land before steps), so do not re-emit. The
+        // converse does not hold: an open step may sit behind a flip the
+        // jobs API refused, so `verified` also reads the packet's own
+        // mark (`credential_verification::verified_recorded`, f82a6534).
+        let (steps, packet_meta) = self.fetch_packet(ev.job_id, decl.credential_id).await?;
         let step_done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
 
         let (zone_id, account_id) = self.account_id(decl).await?;
@@ -1049,6 +1076,35 @@ impl CredentialRotateCloudflareTunnel {
             .map_err(HandlerError::Downstream)?;
         let installed_id = installed.as_deref().and_then(installed_tunnel_id);
         let plan = plan_rotation(existing.as_ref(), installed_id.as_deref());
+
+        // An old_token the account does not list reads as "already revoked"
+        // only once this packet's replacement is installed, which takes a
+        // firing that passed here. On any other plan nothing of this
+        // packet's has reached the revoke, so the absence is a typo, a
+        // stale name or a tunnel deleted before the scope. One reading
+        // cannot tell those apart, so all are refused before anything is
+        // minted, as the forge handler does (95dc0521): until f696aeef a
+        // typo was recorded as a revocation while the tunnel the scoper
+        // meant stayed live. It is the revoke phase's own listing, and the
+        // refusal names the field, since the text may be a pasted value.
+        if let Some(name) = old_tunnel
+            && !matches!(plan, RotationPlan::AlreadyInstalled { .. })
+            && !self
+                .cloudflare
+                .list_tunnels(account_id)
+                .await
+                .map_err(HandlerError::Downstream)?
+                .iter()
+                .any(|t| t.name == name)
+        {
+            return Err(HandlerError::Permanent(format!(
+                "the scope step's old_token names no live tunnel in account {account_id}; this \
+                 packet has not installed its replacement, so none of its firings can have \
+                 revoked that tunnel, and nothing is minted or revoked. Open a fresh \
+                 {ROTATION_KIND} packet that names the old tunnel as Cloudflare lists it (its \
+                 name, not its id), or, if it was deleted by hand, that leaves old_token empty"
+            )));
+        }
 
         // issue + install (or converge if a prior run already did).
         // `fresh_creds` is Some only when this invocation minted: the
@@ -1290,20 +1346,30 @@ impl CredentialRotateCloudflareTunnel {
                  and https://{verify_hostname}{VERIFY_PATH} answered {edge_text}; old tunnel NOT revoked"
             )));
         }
-        if !step_done("verify") {
+        if !verified_recorded(step_done("verify"), &packet_meta) {
             self.record_phase(
                 rule,
                 decl.credential_id,
                 RotationPhase::Verified,
-                json!({
-                    "job_id": ev.job_id,
-                    "tunnel_name": tunnel_name,
-                    "tunnel_id": tunnel_id,
-                    "connections": connections,
-                    "verify_hostname": verify_hostname,
-                    "edge_status": edge_text,
-                    "method": "api",
-                }),
+                verification_event(
+                    VerifyMethod::Api,
+                    json!({
+                        "job_id": ev.job_id,
+                        "tunnel_name": tunnel_name,
+                        "tunnel_id": tunnel_id,
+                        "connections": connections,
+                        "verify_hostname": verify_hostname,
+                        "edge_status": edge_text,
+                    }),
+                ),
+            )
+            .await?;
+            mark_verified_recorded(
+                &self.client,
+                self.jobs(),
+                ev.job_id,
+                VerifyMethod::Api,
+                rule,
             )
             .await?;
         }
@@ -1312,17 +1378,14 @@ impl CredentialRotateCloudflareTunnel {
             ev.job_id,
             &steps,
             "verify",
-            &[
-                (
-                    "verified",
-                    format!(
-                        "GET /accounts/{account_id}/cfd_tunnel/{tunnel_id}/connections reports \
-                         {connections} live connection(s); https://{verify_hostname}{VERIFY_PATH} \
-                         answered {edge_text} through the edge"
-                    ),
+            &verify_fields(
+                format!(
+                    "GET /accounts/{account_id}/cfd_tunnel/{tunnel_id}/connections reports \
+                     {connections} live connection(s); https://{verify_hostname}{VERIFY_PATH} \
+                     answered {edge_text} through the edge"
                 ),
-                ("method", "api".to_string()),
-            ],
+                VerifyMethod::Api,
+            ),
         )
         .await?;
 
@@ -1387,7 +1450,9 @@ impl Handler for CredentialRotateCloudflareTunnel {
 mod tests {
     use super::*;
     use crate::handlers::credential_issuer::{DnsRecord, ZoneInfo};
-    use crate::handlers::credential_subject::stub::{About, ELSEWHERE, steerings};
+    use crate::handlers::credential_subject::stub::{
+        About, ELSEWHERE, PASTED, assert_unechoed, steerings,
+    };
     use std::sync::Mutex;
 
     // ----- pure planning -----
@@ -1525,7 +1590,7 @@ mod tests {
             plan.already_absent,
             vec![
                 "tunnel id t-prev (the previous CNAME target)".to_string(),
-                "tunnel boss-gcp-tunnel (named old_token on the scope step)".to_string(),
+                "the tunnel the scope step's old_token names".to_string(),
             ]
         );
     }
@@ -1869,8 +1934,10 @@ mod tests {
     /// `cap`: the step PUT as (step_id, body) and the step merge door as
     /// ("{step_id}/metadata", body). The PUT answers as the decided end
     /// state of design 93d2bddb does (e39a9d2a): a body carrying
-    /// metadata is refused 409 and routed to the merge door.
-    fn step_routes(cap: Captured) -> axum::Router {
+    /// metadata is refused 409 and routed to the merge door. A step id
+    /// in `refuse_once` has its next PUT refused 503: a flip the jobs
+    /// API turned down.
+    fn step_routes(cap: Captured, refuse_once: Arc<Mutex<Vec<String>>>) -> axum::Router {
         use axum::extract::Path;
         use axum::response::IntoResponse;
         use axum::{Json, Router, routing::patch, routing::put};
@@ -1880,12 +1947,18 @@ mod tests {
                 "/api/jobs/{id}/steps/{step_id}",
                 put(
                     move |Path((id, sid)): Path<(String, String)>, Json(body): Json<JsonValue>| {
-                        let cap = cap.clone();
+                        let (cap, refuse) = (cap.clone(), refuse_once.clone());
                         async move {
                             if let Some(refused) =
                                 super::super::listing_stub::end_state_step_put(&id, &sid, &body)
                             {
                                 return refused;
+                            }
+                            let mut refuse = refuse.lock().unwrap();
+                            if let Some(i) = refuse.iter().position(|s| *s == sid) {
+                                refuse.remove(i);
+                                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "refused")
+                                    .into_response();
                             }
                             cap.lock().unwrap().push((sid, body));
                             Json(json!({ "ok": true })).into_response()
@@ -1921,18 +1994,54 @@ mod tests {
         about: About,
         step_statuses: &'static [(&'static str, &'static str)],
     ) -> (String, Captured, Captured) {
+        stub_jobs_api_packet(about, step_statuses, PacketState::default()).await
+    }
+
+    /// What a test reaches into the stub's packet through between
+    /// firings: the step PUTs it refuses once (by step id), and the
+    /// packet's own metadata, which the GET serves and the job merge
+    /// door merges into (top-level keys; `null` deletes).
+    #[derive(Clone, Default)]
+    struct PacketState {
+        refuse_once: Arc<Mutex<Vec<String>>>,
+        metadata: Arc<Mutex<serde_json::Map<String, JsonValue>>>,
+    }
+
+    async fn stub_jobs_api_packet(
+        about: About,
+        step_statuses: &'static [(&'static str, &'static str)],
+        packet: PacketState,
+    ) -> (String, Captured, Captured) {
         use axum::extract::Path;
-        use axum::{Json, Router, routing::get, routing::post};
+        use axum::{Json, Router, routing::get, routing::patch, routing::post};
 
         let captured: Captured = Default::default();
         let cap = captured.clone();
         let rotations: Captured = Default::default();
         let rot = rotations.clone();
+        let (served, merged) = (packet.metadata.clone(), packet.metadata.clone());
         let jobs = Router::new()
+            .route(
+                "/api/jobs/{id}/metadata",
+                patch(move |Json(body): Json<JsonValue>| {
+                    let merged = merged.clone();
+                    async move {
+                        let mut m = merged.lock().unwrap();
+                        for (k, v) in body.as_object().cloned().unwrap_or_default() {
+                            if v.is_null() {
+                                m.remove(&k);
+                            } else {
+                                m.insert(k, v);
+                            }
+                        }
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            )
             .route(
                 "/api/jobs/{id}",
                 get(move |Path(id): Path<String>| {
-                    let about = about.clone();
+                    let (about, served) = (about.clone(), served.clone());
                     async move {
                         let steps: Vec<JsonValue> = step_statuses
                             .iter()
@@ -1945,11 +2054,12 @@ mod tests {
                                 })
                             })
                             .collect();
-                        Json(about.stamp(json!({ "id": id, "steps": steps })))
+                        let metadata = JsonValue::Object(served.lock().unwrap().clone());
+                        Json(about.stamp(json!({ "id": id, "metadata": metadata, "steps": steps })))
                     }
                 }),
             )
-            .merge(step_routes(cap.clone()))
+            .merge(step_routes(cap.clone(), packet.refuse_once.clone()))
             .route(
                 "/api/credentials/{id}/rotation/{phase}",
                 post(
@@ -2348,6 +2458,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_verify_flip_records_credential_verified_once() {
+        // Backlog f82a6534 (review 16374d06 of car 2efc70d1): the guard
+        // keyed on the verify STEP, which a refused flip leaves open, so
+        // every redelivery recorded another `credential.verified`.
+        let cf = FakeCloudflare::with_tunnels(vec![tun("t-old", "boss-gcp-tunnel", 0)]);
+        let secrets = Arc::new(FakeSecrets::default());
+        let restarter = FakeRestarter::live(cf.clone());
+        let packet = PacketState::default();
+        let (jobs_url, _captured, rotations) =
+            stub_jobs_api_packet(About::of(CREDENTIAL), PENDING_PHASES, packet.clone()).await;
+        let h = handler(jobs_url, cf.clone(), secrets, restarter);
+
+        packet
+            .refuse_once
+            .lock()
+            .unwrap()
+            .push("step-verify".into());
+        let err = h
+            .invoke(&rotation_args(), &scope_done_ctx(None))
+            .await
+            .expect_err("the refused flip fails this firing");
+        assert!(!err.is_permanent(), "retryable: {err:?}");
+        // The redelivery: the stub's verify step still reads open.
+        h.invoke(&rotation_args(), &scope_done_ctx(None))
+            .await
+            .expect("the redelivery lands");
+        let verified = rotations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "cloudflare-tunnel-credentials/verified")
+            .count();
+        assert_eq!(
+            verified, 1,
+            "one rotation records one credential.verified, however many firings it \
+             takes to flip its steps"
+        );
+    }
+
+    #[tokio::test]
     async fn redelivery_after_a_finished_rotation_mints_nothing() {
         // The account already holds this packet's tunnel, the Secret
         // names it, DNS already points at it, and every step is done.
@@ -2518,6 +2668,112 @@ mod tests {
         assert!(rotations.lock().unwrap().is_empty());
     }
 
+    /// Backlog f696aeef. An `old_token` the account does not list was
+    /// recorded as "already revoked", so a mistyped name closed the packet
+    /// while the tunnel the scoper meant stayed live. Before this packet's
+    /// replacement is installed no firing can have revoked anything, so
+    /// the absence is refused, by field, with nothing minted: on a clean
+    /// account, and where a prior firing minted and died before the install.
+    #[tokio::test]
+    async fn an_old_token_no_tunnel_answers_to_is_refused_before_any_mint() {
+        // Synthetic, shaped like a value pasted in place of a name.
+        let pasted = "Kv7TbQz3WnYx9GfRj5LsHd2M";
+        for typed in ["boss-gcp-tunel", pasted] {
+            for orphaned in [false, true] {
+                let mut account = vec![tun("t-old", "boss-gcp-tunnel", 0)];
+                if orphaned {
+                    account.push(tun("t-orphan", NEW_NAME, 0));
+                }
+                let cf = FakeCloudflare::with_tunnels(account);
+                let secrets = Arc::new(FakeSecrets::default());
+                let restarter = FakeRestarter::live(cf.clone());
+                let packet = PacketState::default();
+                let (jobs_url, captured, rotations) =
+                    stub_jobs_api_packet(About::of(CREDENTIAL), PENDING_PHASES, packet.clone())
+                        .await;
+                let err = handler(jobs_url, cf.clone(), secrets.clone(), restarter.clone())
+                    .invoke(&rotation_args(), &scope_done_ctx(Some(typed)))
+                    .await
+                    .expect_err("a name no tunnel answers to is not a revocation");
+                assert!(err.is_permanent(), "orphaned={orphaned}: {err:?}");
+                let said = format!("{err} {err:?}");
+                assert!(
+                    said.contains("the scope step's old_token names no live tunnel"),
+                    "the refusal names the field and the reason: {said}"
+                );
+                assert!(!said.contains(typed), "{said}");
+                // The control: a planted fragment of the value is found.
+                let planted = format!("{said} {}", &pasted[..4]);
+                assert!(!boss_testing::credential_runs(pasted, &planted).is_empty());
+                assert!(
+                    boss_testing::credential_runs(pasted, &said).is_empty(),
+                    "the typed text is repeated: {said}"
+                );
+
+                assert!(cf.created.lock().unwrap().is_empty(), "nothing minted");
+                assert!(cf.deleted.lock().unwrap().is_empty(), "nothing revoked");
+                assert!(cf.dns_writes.lock().unwrap().is_empty());
+                assert!(secrets.map.lock().unwrap().is_empty());
+                assert!(restarter.restarts.lock().unwrap().is_empty());
+                assert!(captured.lock().unwrap().is_empty(), "no step written");
+                assert!(rotations.lock().unwrap().is_empty(), "no event");
+                assert!(packet.metadata.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    /// The other half of f696aeef: absence is the truth on a later firing.
+    /// The first firing finds the old tunnel, mints and installs, and waits
+    /// for the connector; the tunnel is then deleted by hand. The
+    /// redelivery finds this packet's replacement installed, which only a
+    /// firing that saw the old tunnel does, so it records it already
+    /// revoked and completes.
+    #[tokio::test]
+    async fn an_old_tunnel_deleted_by_hand_after_the_install_is_already_revoked_on_the_retry() {
+        let cf = FakeCloudflare::with_tunnels(vec![tun("t-old", "boss-gcp-tunnel", 0)]);
+        let secrets = Arc::new(FakeSecrets::default());
+        let restarter = FakeRestarter::dead(cf.clone());
+        let (jobs_url, captured, rotations) = stub_jobs_api(PENDING_PHASES).await;
+        let h = handler(jobs_url, cf.clone(), secrets, restarter);
+        let ctx = scope_done_ctx(Some("boss-gcp-tunnel"));
+        let err = h
+            .invoke(&rotation_args(), &ctx)
+            .await
+            .expect_err("no connector yet");
+        assert!(err.to_string().contains("not yet:"), "{err:?}");
+
+        cf.tunnels.lock().unwrap().retain(|t| t.id != "t-old");
+        let new_id = cf.newest_id().expect("the first firing minted");
+        cf.connections.lock().unwrap().insert(new_id, 2);
+        h.invoke(&rotation_args(), &ctx)
+            .await
+            .expect("gone since the first firing is already revoked, not a refusal");
+
+        assert_eq!(cf.created.lock().unwrap().len(), 1, "one mint in all");
+        assert!(
+            cf.deleted.lock().unwrap().is_empty(),
+            "nothing left to act on"
+        );
+        let events = rotations.lock().unwrap().clone();
+        let (path, revoked) = events.last().expect("the event lands");
+        assert_eq!(path, "cloudflare-tunnel-credentials/revoked");
+        assert_eq!(revoked["complete"], true);
+        assert_eq!(revoked["deleted"], json!([]));
+        let absent = revoked["already_absent"].as_array().expect("a list");
+        assert_eq!(absent.len(), 1, "{absent:?}");
+        assert!(absent[0].as_str().is_some_and(|a| a.contains("old_token")));
+        let puts = super::super::listing_stub::fold_step_writes(&captured.lock().unwrap());
+        let (sid, revoke) = puts.last().expect("the revoke step is written");
+        assert_eq!(sid, "step-revoke");
+        assert_eq!(revoke["status"], "completed");
+        assert!(
+            revoke["metadata"]["revoked"]
+                .as_str()
+                .is_some_and(|r| r.contains("already absent from the account")),
+            "{revoke}"
+        );
+    }
+
     #[tokio::test]
     async fn missing_declaration_arg_is_reported() {
         let cf = FakeCloudflare::with_tunnels(vec![]);
@@ -2560,7 +2816,7 @@ mod tests {
                     }
                 }),
             )
-            .merge(step_routes(cap.clone()))
+            .merge(step_routes(cap.clone(), Default::default()))
             .route(
                 "/api/credentials/{id}/rotation/{phase}",
                 post(
@@ -2951,9 +3207,7 @@ mod tests {
         assert_eq!(revoke["status"], "completed");
         let revoked = revoke["metadata"]["revoked"].as_str().unwrap();
         assert!(
-            revoked.contains(
-                "tunnel boss-gcp-tunnel (named old_token on the scope step) — already absent"
-            ),
+            revoked.contains("the tunnel the scope step's old_token names — already absent"),
             "{revoked}"
         );
         assert!(
@@ -2965,6 +3219,40 @@ mod tests {
         assert_eq!(events[0].1["complete"], true);
         assert_eq!(events[0].1["already_absent"].as_array().unwrap().len(), 2);
         assert_eq!(events[0].1["deleted"], json!([]));
+    }
+
+    /// Backlog f63545d4. Here an `old_token` no tunnel answers to is not
+    /// refused: it is recorded as already absent, so what was typed was
+    /// copied into the revoke step and the `revoked` event. Both passes
+    /// that record it are searched, the deferred one and the final one.
+    #[tokio::test]
+    async fn an_old_token_no_tunnel_answers_to_is_recorded_without_repeating_it() {
+        for live_sibling in [true, false] {
+            let mut account = vec![tun("t-new", NEW_NAME, 2)];
+            if live_sibling {
+                account.push(tun("t-live", "boss-cluster-e202c7c3", 1));
+            }
+            let cf = FakeCloudflare::with_tunnels(account);
+            let restarter = FakeRestarter::live(cf.clone());
+            let scope = json!({"credential": CREDENTIAL, "old_token": PASTED});
+            let packet = packet_at_revoke(JOB, CREDENTIAL, scope, "", "ready");
+            let (jobs_url, captured, rotations) = stub_sweep_api(vec![packet]).await;
+            handler(jobs_url, cf, installed_secret("t-new"), restarter)
+                .invoke(&sweep_args(), &clock_ctx())
+                .await
+                .expect("an absent tunnel is not an error");
+
+            let steps = format!("{:?}", captured.lock().unwrap());
+            let events = format!("{:?}", rotations.lock().unwrap());
+            assert_unechoed(PASTED, &format!("{steps} {events}"));
+            let said = "the tunnel the scope step's old_token names";
+            assert!(steps.contains(said), "live={live_sibling}: {steps}");
+            assert_eq!(
+                events.contains(said),
+                !live_sibling,
+                "the final pass records the event: {events}"
+            );
+        }
     }
 
     #[tokio::test]

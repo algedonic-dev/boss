@@ -14,5 +14,7 @@ declare its own steps and never another packet's, so the waiter-wake
 cannot live in either protocol row.
 """
 on_event = "jobs.job.closed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.clear_waiting"

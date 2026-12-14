@@ -109,24 +109,7 @@ impl ReopenRequest {
         if lock_time != Some(self.locked_at) {
             return Err(refused());
         }
-        let completed = step.completed_at.ok_or_else(refused)?;
-        // The stamp itself, not a role string or completed_by supplied
-        // by a caller, proves that the company's owner approved it.
-        let approved = step.live_stamps().any(|stamp| {
-            stamp.authority_id == owner
-                && stamp.role == boss_core::roles::PLATFORM_ADMIN_ROLE
-                && stamp.assurance == Assurance::Presence
-                && stamp
-                    .presence_nonce
-                    .as_deref()
-                    .is_some_and(|nonce| !nonce.is_empty())
-                && stamp.stamped_at <= completed
-                && self.locked_at <= stamp.stamped_at
-                && completed <= now
-                && now.signed_duration_since(stamp.stamped_at).num_seconds()
-                    <= boss_core::job::PRESENCE_STAMP_COMPLETES_FOR_HOURS * 3600
-        });
-        if !approved {
+        if !owner_signed_in_presence(step, owner, self.locked_at, now) {
             return Err(refused());
         }
         Ok(ReviewedReopening {
@@ -135,6 +118,37 @@ impl ReopenRequest {
             approver: owner.into(),
         })
     }
+}
+
+/// The stamp itself, not a role string or completed_by supplied by a
+/// caller, proves that the company's owner approved the step: a live
+/// presence stamp of `owner` as platform-admin, made no earlier than
+/// `not_before`, before the step completed, and young enough to complete
+/// it now. The month reopening and the fiscal-year close
+/// ([`crate::year_close`], backlog d1ba720a) read the same proof.
+pub(crate) fn owner_signed_in_presence(
+    step: &Step,
+    owner: &str,
+    not_before: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(completed) = step.completed_at else {
+        return false;
+    };
+    step.live_stamps().any(|stamp| {
+        stamp.authority_id == owner
+            && stamp.role == boss_core::roles::PLATFORM_ADMIN_ROLE
+            && stamp.assurance == Assurance::Presence
+            && stamp
+                .presence_nonce
+                .as_deref()
+                .is_some_and(|nonce| !nonce.is_empty())
+            && stamp.stamped_at <= completed
+            && not_before <= stamp.stamped_at
+            && completed <= now
+            && now.signed_duration_since(stamp.stamped_at).num_seconds()
+                <= boss_core::job::PRESENCE_STAMP_COMPLETES_FOR_HOURS * 3600
+    })
 }
 
 /// The jobs and people HTTP adapters share the estate machine credential

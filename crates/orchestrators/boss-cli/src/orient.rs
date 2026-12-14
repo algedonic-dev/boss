@@ -292,23 +292,42 @@ fn past_bound_for(
 /// wrote it on the packet (backlog 9f510bcf): on 2026-11-08 four gates
 /// waited 1.7-2.7 h behind a free bay while this lane printed only how
 /// long. Empty when the packet carries no reason.
-fn retained_for(run: &Value) -> String {
-    let Some(retained) = run
-        .get("metadata")
-        .and_then(|m| m.get(crate::gate::QUEUE_RETAINED))
-    else {
-        return String::new();
+fn retained_for(run: &Value, now: chrono::DateTime<chrono::Utc>) -> String {
+    run.get("metadata")
+        .and_then(|md| crate::gate::retained_line(md, now))
+        .map(|line| format!(" — {line}"))
+        .unwrap_or_default()
+}
+
+fn gate_queue_pressure_line(reading: crate::gate::GateQueueAge<'_>) -> String {
+    use crate::gate::GateQueueAge;
+    let detail = match reading {
+        GateQueueAge::Empty => "no queued gate-runs".to_string(),
+        GateQueueAge::Unread => "oldest wait or policy bound unread".to_string(),
+        GateQueueAge::Measured {
+            packet,
+            seconds,
+            bound_mins,
+            at_or_past_bound,
+        } => {
+            let standing = if at_or_past_bound {
+                "AT OR PAST"
+            } else {
+                "under"
+            };
+            format!(
+                "oldest waiter {packet} at {seconds}s · {standing} the {bound_mins}-minute bound"
+            )
+        }
     };
-    match retained.get("reason").and_then(Value::as_str) {
-        Some(reason) if !reason.is_empty() => format!(
-            " — RETAINED since {}: {reason}",
-            retained
-                .get("since")
-                .and_then(Value::as_str)
-                .unwrap_or("an unrecorded time")
-        ),
-        _ => String::new(),
-    }
+    format!("  GATE QUEUE PRESSURE — {detail}")
+}
+
+fn whole_gate_queue(yard: &Value) -> bool {
+    yard.get(boss_jobs::yard::READ_SCOPE_KEY)
+        .and_then(Value::as_str)
+        == Some(boss_jobs::yard::READ_SCOPE_ALL)
+        && yard.pointer("/gates/queued").is_some_and(Value::is_array)
 }
 
 /// THE QUEUED FOR A SLOT LANE LISTS GATE-RUN PACKETS, NOT PROCESSES
@@ -333,6 +352,7 @@ fn queued_lane(
     trains: &[Value],
     now: chrono::DateTime<chrono::Utc>,
     bound_mins: Option<i64>,
+    whole_yard: bool,
 ) -> Vec<String> {
     let id = |g: &Value| {
         g.get("id")
@@ -368,14 +388,36 @@ fn queued_lane(
                 .unwrap_or(usize::MAX),
         )
     });
+    // The all-open gate and yard reads can straddle a queue move. Classify
+    // only when every live row has a yard age and every yard row has an
+    // open gate to account for. The excluded legacy places are the same
+    // abandoned places that the lane already leaves out.
+    let age_queue = yard
+        .filter(|yard| {
+            whole_yard
+                && yard.iter().all(|q| {
+                    waiting.iter().any(|gate| {
+                        gate.get("id").and_then(Value::as_str) == Some(q.packet_id.as_str())
+                    })
+                })
+        })
+        .and_then(|_| {
+            rows.iter()
+                .map(|(_, place)| *place)
+                .collect::<Option<Vec<_>>>()
+        });
+    let mut out = vec![gate_queue_pressure_line(crate::gate::gate_queue_age(
+        age_queue.as_deref(),
+        bound_mins,
+    ))];
     if rows.is_empty() {
-        return Vec::new();
+        return out;
     }
-    let mut out = vec![format!(
+    out.push(format!(
         "\n  QUEUED FOR A SLOT — {} gate-run packet(s), in line order; a waiter only reads: \
          re-attach any of them with `boss gate <packet> --wait`",
         rows.len()
-    )];
+    ));
     for (g, q) in rows {
         let place = placed(q).map_or_else(|| "#?".to_string(), |p| format!("#{p}"));
         let owner = match (durable(g), placed(q)) {
@@ -391,7 +433,7 @@ fn queued_lane(
             id(g),
             queued_for(g, now),
             past_bound_for(g, now, bound_mins),
-            retained_for(g)
+            retained_for(g, now)
         ));
     }
     out
@@ -438,6 +480,83 @@ fn residue_cars<'a>(
         })
         .map(|(branch, _)| branch.as_str())
         .collect()
+}
+
+fn unanswered_bundle_line(job: &Value, id: &str) -> String {
+    use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+    let marker = &job["picked"][PARENT_CLOSED_UNANSWERED];
+    let parent = marker["parent"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+    let title = job["title"].as_str().unwrap_or("Untitled backlog item");
+    let Some(parent) = parent else {
+        return format!("    {id} {title} — bundle closure record is unreadable");
+    };
+    let unverified = marker.get("coverage").is_some();
+    let closing = match marker.get("car") {
+        Some(Value::String(car)) if uuid::Uuid::parse_str(car).is_ok() => {
+            format!("closed by car {car}")
+        }
+        Some(Value::Null) if unverified => "closed".to_string(),
+        Some(Value::Null) => "closed with no car recorded".to_string(),
+        _ => "closed with unreadable car evidence".to_string(),
+    };
+    let at = marker["at"].as_str().unwrap_or("unknown time");
+    let coverage = match marker.get("coverage") {
+        None => "no delivery edge recorded at close".to_string(),
+        Some(state) if state == "unverified" => {
+            let why = marker["why"].as_str().unwrap_or("reason unavailable");
+            format!("coverage unread — {why}")
+        }
+        Some(_) => "coverage record is unreadable".to_string(),
+    };
+    format!("    {id} {title} — parent {parent} {closing} at {at} · {coverage}")
+}
+
+async fn unanswered_bundle_members(
+    fetch: impl AsyncFn(&str) -> Result<Option<Value>>,
+) -> Result<Vec<String>> {
+    use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+    let mut lines = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut expected = None;
+    loop {
+        let offset = lines.len();
+        let limit = crate::train::PAGE_LIMIT;
+        let body = fetch(&format!("/api/jobs?kind=backlog-item&status=open&metadata_has={PARENT_CLOSED_UNANSWERED}&pick={PARENT_CLOSED_UNANSWERED}&limit={limit}&offset={offset}"))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unanswered bundle member listing returned no body"))?;
+        let total = crate::train::list_total(&body)?;
+        let page = rows(Some(body))?;
+        if expected.is_some_and(|expected| expected != total)
+            || total
+                .checked_sub(offset)
+                .map(|remaining| remaining.min(limit))
+                != Some(page.len())
+        {
+            anyhow::bail!("unanswered bundle member listing changed or was truncated");
+        }
+        expected = Some(total);
+        for row in &page {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .ok_or_else(|| anyhow::anyhow!("unanswered bundle member row has no valid id"))?;
+            let valid = row["kind"] == "backlog-item"
+                && row["status"] == "open"
+                && row["picked"].get(PARENT_CLOSED_UNANSWERED).is_some()
+                && ids.insert(id.to_owned());
+            if !valid {
+                anyhow::bail!(
+                    "unanswered bundle member listing returned a repeated or unfiltered row"
+                );
+            }
+            lines.push(unanswered_bundle_line(row, id));
+        }
+        if lines.len() == total {
+            return Ok(lines);
+        }
+    }
 }
 
 /// Cars HELD on the dock, each with the reason an operator wrote —
@@ -1249,6 +1368,98 @@ pub(crate) const ORPHANS_SHOWN: usize = 12;
 /// station, and the tail names `--all` (backlog c851ed24).
 pub(crate) const LANDED_REVIEWS_SHOWN: usize = 12;
 
+const OPEN_FLAGS_SHOWN: usize = 12;
+
+/// The flags read applies the caller's job-read scope and sorts by the
+/// time each flag was raised. Show the job and age without copying the
+/// question, context or proposed decision into the terminal.
+fn open_flag_lines(body: &Value, now: chrono::DateTime<chrono::Utc>, all: bool) -> Vec<String> {
+    let unread = "  OPEN FLAGS — unread: incomplete open flag list";
+    let Some(rows) = body["flags"].as_array() else {
+        return vec![unread.into()];
+    };
+    if body["open_only"].as_bool() != Some(true)
+        || body["count"].as_u64() != Some(rows.len() as u64)
+        || !body["unreadable_jobs"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return vec![unread.into()];
+    }
+    if rows.is_empty() {
+        return vec!["  OPEN FLAGS — none".into()];
+    }
+    let mut lines = vec![format!("  OPEN FLAGS — {} awaiting a decision", rows.len())];
+    let shown = if all { rows.len() } else { OPEN_FLAGS_SHOWN };
+    for row in rows.iter().take(shown) {
+        let id = row["job_id"]
+            .as_str()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok());
+        let Some(id) = id.filter(|_| row["open"].as_bool() == Some(true)) else {
+            return vec![unread.into()];
+        };
+        let title = clipped(row["job_title"].as_str().unwrap_or("Untitled job"));
+        let age = row["flag"]["at"]
+            .as_str()
+            .and_then(|at| boss_jobs::flag_desk::age_seconds(at, now))
+            .map(|seconds| crate::top_board::span(seconds / 60))
+            .unwrap_or_else(|| "age unknown".into());
+        lines.push(format!("    {:.8}  {title} · {age}", id.to_string()));
+    }
+    if rows.len() > shown {
+        lines.push(format!(
+            "    …and {} more — boss orient --all",
+            rows.len() - shown
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod open_flag_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn open_flags_show_job_and_age_from_the_flag_timestamp() {
+        let now = "2026-12-14T04:00:00Z".parse().unwrap();
+        let payload = json!({
+            "open_only": true, "count": 2, "unreadable_jobs": [],
+            "flags": [
+                {"job_id": "aabbccdd-eeff-4000-8000-001122334455",
+                 "job_title": "A decision about the proposal", "open": true,
+                 "flag": {"at": "2026-12-14T02:35:00Z"}},
+                {"job_id": "11223344-5566-4000-8000-001122334455",
+                 "job_title": "Unknown age", "open": true,
+                 "flag": {"at": "unreadable"}}
+            ]
+        });
+        assert_eq!(
+            open_flag_lines(&payload, now, true),
+            [
+                "  OPEN FLAGS — 2 awaiting a decision",
+                "    aabbccdd  A decision about the proposal · 1h25m",
+                "    11223344  Unknown age · age unknown",
+            ]
+        );
+    }
+
+    #[test]
+    fn unconfirmed_flag_reads_do_not_display_an_empty_list() {
+        let now = chrono::Utc::now();
+        for payload in [
+            json!({}),
+            json!({"open_only": false, "count": 0, "flags": [], "unreadable_jobs": []}),
+            json!({"open_only": true, "count": 1, "flags": [], "unreadable_jobs": []}),
+            json!({"open_only": true, "count": 0, "flags": [], "unreadable_jobs": ["aabbccdd"]}),
+        ] {
+            assert!(open_flag_lines(&payload, now, false)[0].contains("unread"));
+        }
+        let empty = json!({"open_only": true, "count": 0, "flags": [], "unreadable_jobs": []});
+        assert_eq!(open_flag_lines(&empty, now, false), ["  OPEN FLAGS — none"]);
+    }
+}
+
 /// Where a landed, unproven car stands — `boss_jobs::regions::ShedPlace`,
 /// the ONE classification the yard's regions read and this verb share
 /// (design 0524fc95). Until 2026-09-19 it lived here alone; the read
@@ -1333,6 +1544,38 @@ fn landed_review_dispatch(id8: &str) -> String {
     )
 }
 
+/// A READY landed review can already have an assignee and no run.
+/// Both orient views use the holder on the car step and the caller
+/// identities attested by the assignment read (backlog 91a141f0).
+fn landed_review_action(step: &Value, id8: &str, caller_ids: &[String]) -> String {
+    let holder = step
+        .get("assignee_id")
+        .and_then(Value::as_str)
+        .filter(|holder| !holder.is_empty());
+    let active = step["status"] == "active";
+    let run = md_str(step, crate::gate::AGENT_RUN_KEY);
+    if active && !run.is_empty() {
+        let run: String = run.chars().take(8).collect();
+        let action = format!("under review by run {run}");
+        return match holder {
+            Some(holder) => format!("{action} (assigned to {})", holder.escape_default()),
+            None => action,
+        };
+    }
+    match holder {
+        Some(holder) if active || !caller_ids.iter().any(|id| id == holder) => {
+            format!("assigned to {}", holder.escape_default())
+        }
+        Some(holder) => format!(
+            "assigned to {} ({})",
+            holder.escape_default(),
+            landed_review_dispatch(id8)
+        ),
+        None if active => "review active (run unread)".to_string(),
+        None => landed_review_dispatch(id8),
+    }
+}
+
 /// Whole hours since the car BOARDED — its `review` step's completion,
 /// which the conductor stamps at boarding. A car lands after it boards,
 /// so this reads the owed review's age high, never low; the line says
@@ -1365,6 +1608,7 @@ fn boarded_hours(car: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<i64>
 pub(crate) fn landed_review_lines(
     queue: &Value,
     cars: &[Value],
+    caller_ids: &[String],
     now: chrono::DateTime<chrono::Utc>,
     shown: usize,
     all: bool,
@@ -1393,13 +1637,7 @@ pub(crate) fn landed_review_lines(
                 .iter()
                 .find(|c| c.get("id").and_then(Value::as_str) == Some(*id));
             let Some(car) = car else {
-                return (
-                    None,
-                    format!(
-                        "    {id8} — not among the cars read ({})",
-                        landed_review_dispatch(id8)
-                    ),
-                );
+                return (None, format!("    {id8} — car record unread"));
             };
             let branch = md_str(car, "branch");
             let holds = match md_str(car, boss_jobs::car::BACKLOG_ITEM) {
@@ -1408,14 +1646,10 @@ pub(crate) fn landed_review_lines(
             };
             let age = boarded_hours(car, now);
             let boarded = age.map_or("boarded ?".to_string(), |h| format!("boarded {h}h ago"));
-            let reviewer = owed_landed_review(car)
-                .filter(|s| s.get("status").and_then(Value::as_str) == Some("active"))
-                .map(|s| md_str(s, crate::gate::AGENT_RUN_KEY))
-                .filter(|run| !run.is_empty());
-            let next = match reviewer {
-                Some(run) => format!("under review by run {}", &run[..run.len().min(8)]),
-                None => landed_review_dispatch(id8),
-            };
+            let next = owed_landed_review(car).map_or_else(
+                || "review step unread".to_string(),
+                |step| landed_review_action(step, id8, caller_ids),
+            );
             (
                 age,
                 format!("    {id8} {branch}{holds} — {boarded} — {next}"),
@@ -1433,9 +1667,7 @@ pub(crate) fn landed_review_lines(
         });
     let mut out = vec![format!(
         "  LANDED REVIEWS — {total} landed car(s) owe an independent review; each holds its \
-         item open until a reviewer reads it ({oldest}). Dispatch oldest first, one reviewer \
-         run each, never the car's builder: boss dispatch <car> --step {}",
-        boss_jobs::car::LANDED_REVIEW_SLUG
+         item open until a reviewer reads it ({oldest}). Take available reviews oldest first."
     )];
     let cap = if all { rows.len() } else { shown };
     out.extend(rows.iter().take(cap).map(|(_, line)| line.clone()));
@@ -1558,6 +1790,7 @@ fn actor_wait(md: &Value) -> Option<String> {
 pub(crate) fn carried_items(
     cars: &[Value],
     gates: &car_gate::GateReads,
+    caller_ids: &[String],
 ) -> crate::top_board::Carried {
     let mut out = crate::top_board::Carried::default();
     for c in cars
@@ -1566,17 +1799,21 @@ pub(crate) fn carried_items(
     {
         let item = md_str(c, boss_jobs::car::BACKLOG_ITEM);
         let partial = md_str(c, boss_jobs::car::PARTIAL_ITEM);
-        if item.is_empty() && partial.is_empty() {
+        let mut whole_items = std::iter::once(item)
+            .chain(boss_jobs::car::additional_answers(c))
+            .filter(|id| !id.is_empty())
+            .peekable();
+        if whole_items.peek().is_none() && partial.is_empty() {
             continue;
         }
         let branch = md_str(c, "branch");
         let step = at_step(c);
         // The item closes only once the car's landed review completes
-        // too (option A, bd331d38), so a car that owes one says so and
-        // names the dispatch (backlog c851ed24).
-        let owed = owed_landed_review(c).map(|_| {
+        // too (option A, bd331d38), so a car that owes one gives the
+        // same next action as the landed-review queue (backlog c851ed24).
+        let owed = owed_landed_review(c).map(|review| {
             let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
-            landed_review_dispatch(&id[..id.len().min(8)])
+            landed_review_action(review, &id[..id.len().min(8)], caller_ids)
         });
         let landed = step == "Proven in prod" || owed.is_some();
         let state = if step == "Proven in prod" {
@@ -1609,11 +1846,13 @@ pub(crate) fn carried_items(
                 .or_default()
                 .insert(id.to_string(), state.clone());
         }
-        if !item.is_empty() {
+        for item in whole_items {
             if landed {
-                out.whole.insert(item.to_string(), state);
+                out.whole.insert(item.to_string(), state.clone());
             } else {
-                out.whole.entry(item.to_string()).or_insert(state);
+                out.whole
+                    .entry(item.to_string())
+                    .or_insert_with(|| state.clone());
             }
         }
     }
@@ -1735,43 +1974,9 @@ pub(crate) fn half_done_rerail(
 // ALIAS while a box may be named by the agent's id (25 on the alias, 0
 // on `agent-claude`, the same morning).
 //
-// Since design ea906603 (Q2, 2026-09-27) the expansion is the SERVER's:
-// `GET /api/jobs/assignments?for=me` reads for the caller, every alias
-// the agents registry ties to it, and the roles they hold, and names
-// them in its `for` block. This verb read the registry and expanded the
-// aliases itself until then — the same rule in two places, which the
-// page's NEEDS YOU row would have made three.
-
-/// The `for=me` rows that are the caller's (design 6e42c6de car 1): a
-/// step handed to one of its `ids`, or one nobody holds whose audience
-/// is a role in `roles`. MY WORK is this filter on open steps' audience
-/// and assignee — not a station read. The answer also carries steps the
-/// caller's role reaches that another actor already holds (nine under
-/// agent-claude-b in agent-claude's answer, 2026-11-10), and those are
-/// that actor's to move, not the caller's.
-pub(crate) fn callers_steps(rows: &[Value], ids: &[String], roles: &[String]) -> Vec<Value> {
-    rows.iter()
-        .filter(|r| {
-            let step = r.get("step");
-            match step
-                .and_then(|s| s.get("assignee_id"))
-                .and_then(Value::as_str)
-            {
-                Some(holder) => ids.iter().any(|id| id == holder),
-                None => step
-                    .and_then(|s| {
-                        s.pointer(&format!(
-                            "/metadata/{}",
-                            boss_jobs::audience::AUTHORITY_ROLE_KEY
-                        ))
-                    })
-                    .and_then(Value::as_str)
-                    .is_some_and(|role| roles.iter().any(|held| held == role)),
-            }
-        })
-        .cloned()
-        .collect()
-}
+// The server attests the viewer and aliases. The strict `held=own`
+// answer feeds NEEDS YOU and MY WORK. The broader role read feeds its
+// own section (9b381927).
 
 /// How many characters of a title a MY WORK line shows.
 pub(crate) const MY_WORK_TITLE_CHARS: usize = 60;
@@ -1991,14 +2196,18 @@ pub(crate) fn my_work_lines(
             if !slugs.contains(&slug) {
                 slugs.push(slug);
             }
-            // A rank other than standard is named before the title, the
-            // word the sort above ranked it by (2026-10-18).
-            let priority = match crate::top_board::priority_rank(r) {
-                2 => String::new(),
-                _ => format!(
+            // A priority that drains ahead of standard is named before
+            // the title, the number the sort above ranked it by
+            // (2026-10-18; the number since backlog 9ca42fe5's
+            // readers-first car, so a 650 is named as urgent is).
+            let priority = if crate::top_board::drains_ahead_of_standard(r) {
+                // Word or number, as served (design 67f17da0 D3).
+                format!(
                     "{} ",
-                    r.get("priority").and_then(Value::as_str).unwrap_or("")
-                ),
+                    boss_core::priority::spelt(&r["priority"]).unwrap_or_default()
+                )
+            } else {
+                String::new()
             };
             out.push(format!(
                 "      {id8} {kind} {slug} {priority}{}{outcome} {}{observation}",
@@ -2240,6 +2449,15 @@ pub(crate) fn claims_lines(map: &Value) -> Vec<String> {
     if let Some(at) = reading.projection.source_unavailable_at {
         out.push(format!(
             "  CLAIMS source unavailable at{at}; historical basis only"
+        ));
+    }
+    // Retention refused for hours in silence once (backlog b8622460).
+    let retention = &reading.projection.retention;
+    if let Some(since) = retention.refused_since {
+        out.push(format!(
+            "  CLAIMS ATTENTION — history retention refused {} time(s) since {since}: {}",
+            retention.refusals,
+            retention.refusal.as_deref().unwrap_or("no reason recorded")
         ));
     }
     for unknown in &reading.projection.unknown_kinds {
@@ -2893,6 +3111,73 @@ fn backlog_flow_lines(
     lines
 }
 
+async fn read_personal_assignments<F, Fut>(get: F, caller: &str) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    crate::top_board::read_display_queue(get, caller, true).await
+}
+
+fn shared_role_lines(read: &Result<Value, String>, all: bool) -> Vec<String> {
+    let body = match read {
+        Ok(body) => body,
+        Err(why) => return vec![format!("  SHARED ROLE WORK — unread: {why}")],
+    };
+    let ids = crate::top_board::for_ids(body);
+    let mut rows: Vec<_> = body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| !crate::top_board::personal_assignment(row, &ids))
+        .collect();
+    rows.sort_by_key(|row| crate::top_board::priority_rank(row));
+    let (unassigned, peer): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row["step"]["assignee_id"].is_null());
+    let mut lines = vec![format!(
+        "  SHARED ROLE WORK — {} unassigned role step(s), {} active step(s) held by peers",
+        unassigned.len(),
+        peer.len(),
+    )];
+    for (label, rows) in [("Unassigned", unassigned), ("Held by peers", peer)] {
+        if rows.is_empty() {
+            continue;
+        }
+        lines.push(format!("    {label}"));
+        let shown = if all { rows.len() } else { rows.len().min(12) };
+        for row in rows.iter().take(shown) {
+            let packet = row["job_id"].as_str().unwrap_or("");
+            let title = row["job_title"]
+                .as_str()
+                .unwrap_or("?")
+                .chars()
+                .take(MY_WORK_TITLE_CHARS)
+                .collect::<String>();
+            let slug = row["step"]["spec_slug"].as_str().unwrap_or("?");
+            let holder = row["step"]["assignee_id"].as_str();
+            let role = row["step"]["metadata"][boss_jobs::audience::AUTHORITY_ROLE_KEY]
+                .as_str()
+                .unwrap_or("?");
+            let owner = holder.map_or_else(
+                || format!("unassigned ({role})"),
+                |holder| format!("active with {}", holder.escape_default()),
+            );
+            lines.push(format!(
+                "      {} {slug} {title} — {owner}",
+                &packet[..8.min(packet.len())],
+            ));
+        }
+        if shown < rows.len() {
+            lines.push(format!(
+                "      … {} more — use boss orient --all",
+                rows.len() - shown
+            ));
+        }
+    }
+    lines
+}
+
 pub async fn run(all: bool) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
 
@@ -3045,22 +3330,24 @@ pub async fn run(all: bool) -> Result<()> {
     // THE TOP BOARD (backlog 74569e94, design ea906603): what outranks
     // regular order and what happens next, off the same regions payload
     // the page's top board reads, and what needs the actor running this
-    // — `assignments?for=me`, the one read that expands the caller
-    // through the agents registry and the roles they hold on the server
-    // (Q2), which MY WORK below lists in full. A caller nobody named is
-    // not read: an unidentified read answers 0, not an error.
-    let for_me: Option<Result<Value, String>> = match crate::identity::caller() {
-        Some(_) => Some(crate::top_board::for_me_answer(
-            api(
-                &http,
-                reqwest::Method::GET,
-                &crate::top_board::for_me_path(),
-                None,
+    // — the strict assignment read MY WORK below lists in full.
+    let caller = crate::identity::caller();
+    let personal = match &caller {
+        Some(caller) => {
+            let http = &http;
+            Some(
+                read_personal_assignments(
+                    |path| async move { api(http, reqwest::Method::GET, &path, None).await },
+                    &caller.id,
+                )
+                .await,
             )
-            .await,
-        )),
+        }
         None => None,
     };
+    let personal_body = personal.as_ref().and_then(|read| read.as_ref().ok());
+    let identities = personal_body.map(crate::top_board::for_ids);
+    let caller_ids = identities.as_deref().unwrap_or_default();
     // Every car, read ONCE and HERE, before the board (backlog e7f3ed8c):
     // OUTRANKS and NEEDS YOU print a claim a car carries as that car, in
     // MY WORK's words, rather than as STALLED — on 2026-10-10 most urgent
@@ -3075,7 +3362,7 @@ pub async fn run(all: bool) -> Result<()> {
                 async move { api(http, reqwest::Method::GET, &path, None).await }
             })
             .await;
-            carried_items(cars, &gates)
+            carried_items(cars, &gates, caller_ids)
         }
         Err(e) => {
             println!(
@@ -3101,7 +3388,7 @@ pub async fn run(all: bool) -> Result<()> {
         }
         _ => println!("{}", unread_map("OUTRANKS REGULAR ORDER")),
     }
-    match &for_me {
+    match &personal {
         Some(read) => {
             for line in crate::top_board::needs_you_lines(read, &carried) {
                 println!("{line}");
@@ -3110,6 +3397,15 @@ pub async fn run(all: bool) -> Result<()> {
         None => println!(
             "  NEEDS YOU — REFUSED: nothing names the actor running this command (see MY WORK)"
         ),
+    }
+    match api(&http, reqwest::Method::GET, "/api/flags?open=true", None).await {
+        Ok(Some(body)) => {
+            for line in open_flag_lines(&body, boss_clock_client::wall_now(), all) {
+                println!("{line}");
+            }
+        }
+        Ok(None) => println!("  OPEN FLAGS — unread: the flags read answered nothing"),
+        Err(error) => println!("  OPEN FLAGS — unread: {error}"),
     }
     match &regions {
         Ok(Some(map)) => {
@@ -3194,23 +3490,23 @@ pub async fn run(all: bool) -> Result<()> {
             || !md_str(g, boss_jobs::yard::QUEUED_AT).is_empty()
     });
     // The yard's reading of the bays: each run's queued and running ages
-    // and the median running time (backlog 4d088a7e). Read only when
-    // something is gating; a failed read is printed beside each line.
-    let bays: Result<boss_jobs::yard::Gates, String> = if gating.is_empty() {
-        Err("no run".into())
-    } else {
+    // and the median running time (backlog 4d088a7e). A whole yard read
+    // establishes an empty gate line. The older wire default of an
+    // absent queue deserializing as empty cannot establish it.
+    let (bays, whole_yard): (Result<boss_jobs::yard::Gates, String>, bool) =
         match api(&http, reqwest::Method::GET, "/api/yard/status", None).await {
-            Ok(Some(v)) => v
-                .get("data")
-                .unwrap_or(&v)
-                .get("gates")
-                .cloned()
-                .ok_or_else(|| "the yard status carries no gates".to_string())
-                .and_then(|g| serde_json::from_value(g).map_err(|e| e.to_string())),
-            Ok(None) => Err("the yard status answered nothing".into()),
-            Err(e) => Err(format!("{e:#}")),
-        }
-    };
+            Ok(Some(v)) => {
+                let yard = v.get("data").unwrap_or(&v);
+                let bays = yard
+                    .get("gates")
+                    .cloned()
+                    .ok_or_else(|| "the yard status carries no gates".to_string())
+                    .and_then(|g| serde_json::from_value(g).map_err(|e| e.to_string()));
+                (bays, whole_gate_queue(yard))
+            }
+            Ok(None) => (Err("the yard status answered nothing".into()), false),
+            Err(e) => (Err(format!("{e:#}")), false),
+        };
     println!("\n  GATING — {} run(s)", running.len());
     // THE GATES HOLD, first in the lane (backlog 95401d82): whether the
     // automata may launch at all is the first thing the lane answers.
@@ -3269,6 +3565,7 @@ pub async fn run(all: bool) -> Result<()> {
         &trains,
         now,
         bound_mins,
+        whole_yard,
     ) {
         println!("{line}");
     }
@@ -3566,6 +3863,21 @@ pub async fn run(all: bool) -> Result<()> {
     // Read once, and refused if it is not a list: "0 car(s) parked"
     // from a dark door is the empty-yard answer (7b7e0529).
     let dock = rows(dock)?;
+    match unanswered_bundle_members(async |path| api(&http, reqwest::Method::GET, path, None).await)
+        .await
+    {
+        Ok(lines) if !lines.is_empty() => {
+            println!(
+                "\n  BUNDLE MEMBER COVERAGE AT PARENT CLOSE — {} open:",
+                lines.len()
+            );
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => println!("\n  BUNDLE MEMBER COVERAGE AT PARENT CLOSE — unread: {error}"),
+    }
     println!("\n  DOCK — {dock_total} car(s) parked");
     for c in &dock {
         println!(
@@ -3677,32 +3989,10 @@ pub async fn run(all: bool) -> Result<()> {
         }
     }
 
-    // MY WORK — the actor's own queue, after the dock (65a89769): the
-    // `for=me` answer the top board read, whose server expanded the
-    // caller through the agents registry and the roles they hold
-    // (design ea906603 Q2 — this verb expanded the aliases itself until
-    // then, a second copy of the rule). A caller nobody named is refused
-    // here and the rest of the approach still prints (identity's
-    // read/write split); a read that failed says so and prints nothing
-    // in its place.
-    let (identities, read_rows, my_rows): (Option<Vec<String>>, usize, Vec<Value>) = match &for_me {
-        Some(Ok(body)) => {
-            let ids = crate::top_board::for_ids(body);
-            let rows = body
-                .get("data")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mine = callers_steps(&rows, &ids, &crate::top_board::for_roles(body));
-            (Some(ids), rows.len(), mine)
-        }
-        _ => (None, 0, Vec::new()),
-    };
-    // The read's ceiling is the jobs API's page bound; a queue that
-    // fills it is SAID to be a floor (a limit is not a filter).
-    if read_rows >= 1000 {
-        println!("  (MY WORK: read {read_rows} rows, the page bound — the queue may be longer)");
-    }
+    // MY WORK reuses the qualified personal read from the top board.
+    let my_rows = personal_body
+        .and_then(|body| body["data"].as_array())
+        .map_or(&[][..], Vec::as_slice);
     // The open overdue-real-work alarms (078ddcb0), which MY WORK leads
     // with. Read whenever an identity is, and narrowed on the key the
     // handler writes — a handful at most, so a page that does not hold
@@ -3730,23 +4020,14 @@ pub async fn run(all: bool) -> Result<()> {
         }
     }
     println!();
-    match &for_me {
+    match &personal {
         // The read failed: say so, and print no queue in its place —
         // an empty section would read as "nothing is yours".
         Some(Err(why)) => println!("  MY WORK — unread: {why}"),
         _ => {
-            // A cut queue is named above the list it cut (backlog
-            // 09074ada): MY WORK's count is the rows read, not the queue.
-            if let Some(why) = for_me
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(crate::top_board::for_me_cut)
-            {
-                println!("  (MY WORK is CUT: {why} — the list below is not your whole queue)");
-            }
             for line in my_work_section(
                 identities.as_deref(),
-                &my_rows,
+                my_rows,
                 &carried,
                 &overdue_alarms,
                 now,
@@ -3871,7 +4152,9 @@ pub async fn run(all: bool) -> Result<()> {
     {
         Ok(Some(queue)) if queue.get("data").is_some_and(Value::is_array) => {
             println!();
-            for line in landed_review_lines(&queue, &cars, now, LANDED_REVIEWS_SHOWN, all) {
+            for line in
+                landed_review_lines(&queue, &cars, caller_ids, now, LANDED_REVIEWS_SHOWN, all)
+            {
                 println!("{line}");
             }
         }
@@ -3882,10 +4165,26 @@ pub async fn run(all: bool) -> Result<()> {
         Err(e) => println!("\n  LANDED REVIEWS — unread: {e:#}"),
     }
 
-    // No TASK QUEUE line (design 6e42c6de car 1). It printed the size of
-    // `q.platform-admin.task`, a role's view of the company's open task
-    // steps — the role half of MY WORK's filter above, counted a second
-    // way, and a generated-family station read this design retires.
+    // The wider read can drift or fail independently. Print personal
+    // work and owed reviews before asking for it.
+    println!();
+    match &caller {
+        Some(caller) => {
+            let http = &http;
+            let shared = crate::top_board::read_display_queue(
+                |path| async move { api(http, reqwest::Method::GET, &path, None).await },
+                &caller.id,
+                false,
+            )
+            .await;
+            for line in shared_role_lines(&shared, all) {
+                println!("{line}");
+            }
+        }
+        None => {
+            println!("  SHARED ROLE WORK — REFUSED: nothing names the actor running this command")
+        }
+    }
 
     // The checklist this verb exists to make cheap — the load-bearing
     // lines of CLAUDE.md §Engineering Session Startup.
@@ -3904,6 +4203,69 @@ pub async fn run(all: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unanswered_bundle_member_names_the_parent_and_closing_car() {
+        use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
+
+        let member = "65d083da-0000-4000-8000-000000000001";
+        let parent = "35f828cf-0000-4000-8000-000000000001";
+        let car = "98c4dd89-0000-4000-8000-000000000001";
+        let at = "2026-12-02T03:58:33+00:00";
+        let mut row = serde_json::json!({"title": "Check the remaining rule",
+            "picked": {PARENT_CLOSED_UNANSWERED: {"parent": parent, "car": car, "at": at}}});
+        assert_eq!(
+            super::unanswered_bundle_line(&row, member),
+            format!(
+                "    {member} Check the remaining rule — parent {parent} closed by car {car} at {at} · no delivery edge recorded at close"
+            )
+        );
+        row["picked"][PARENT_CLOSED_UNANSWERED] = serde_json::json!({
+            "parent": parent, "car": null, "at": null, "coverage": "unverified",
+            "why": "parent close event has no timestamp"
+        });
+        assert_eq!(
+            super::unanswered_bundle_line(&row, member),
+            format!(
+                "    {member} Check the remaining rule — parent {parent} closed at unknown time · coverage unread — parent close event has no timestamp"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_bundle_member_listing_checks_for_a_short_page() {
+        use crate::sor_client::{api_at, machine_client, stub::one_request};
+
+        let (base, request) = one_request(r#"{"data":[],"total":1}"#).await;
+        let http = machine_client().unwrap();
+        let error = super::unanswered_bundle_members(async |path| {
+            api_at(&http, &base, reqwest::Method::GET, path, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("changed or was truncated"));
+        let request = request.await.unwrap().unwrap();
+        assert!(request.starts_with("GET /api/jobs?kind=backlog-item&status=open&"));
+        assert!(request.contains("pick=bundle_parent_closed_unanswered"));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_bundle_member_listing_requires_the_picked_marker() {
+        use crate::sor_client::{api_at, machine_client, stub::one_request};
+
+        let (base, request) = one_request(
+            r#"{"data":[{"id":"65d083da-0000-4000-8000-000000000001","kind":"backlog-item","status":"open"}],"total":1}"#,
+        )
+        .await;
+        let http = machine_client().unwrap();
+        let error = super::unanswered_bundle_members(async |path| {
+            api_at(&http, &base, reqwest::Method::GET, path, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("repeated or unfiltered row"));
+        assert!(request.await.unwrap().is_some());
+    }
+
     /// A week of daily flow ending `through`, as the jobs API answers it.
     fn flow_report(through: chrono::NaiveDate) -> boss_jobs::port::JobFlowReport {
         let days: Vec<_> = (0..7)
@@ -4021,6 +4383,23 @@ mod tests {
         assert!(
             !text.contains("999"),
             "the verb renders binding; it never recomputes it from other pools"
+        );
+    }
+    /// Backlog b8622460: a retention pass refused every few seconds for an
+    /// unknown time, and only the pod's log said so.
+    #[test]
+    fn claims_console_orientation_names_a_refused_retention_until_it_drains() {
+        let mut payload = serde_json::json!({"projection":{"generation":1,"through":8,"observed_audit_head":8,"source_observed_at":null,"sequence_distance":0,"source_unavailable_at":null,"retention":{"drained_at":"2026-12-14T15:00:00Z","refused_since":"2026-12-14T16:00:00Z","refusals":80,"refusal":"finished jobs: statement timeout"}},"as_of":8,"as_of_at":"2026-11-01T00:00:00Z","retained_from":"2026-10-25T00:00:00Z","retention_hours":168,"window_hours":24,"claims":[],"waiting_on":[],"pools":[],"binding":null});
+        let text = super::claims_lines(&payload).join("\n");
+        assert!(
+            text.contains("CLAIMS ATTENTION — history retention refused 80 time(s) since 2026-12-14 16:00:00 UTC: finished jobs: statement timeout"),
+            "{text}"
+        );
+        payload["projection"]["retention"] = serde_json::json!({"drained_at":"2026-12-14T17:00:00Z","refused_since":null,"refusals":0,"refusal":null});
+        assert!(
+            !super::claims_lines(&payload)
+                .join("\n")
+                .contains("ATTENTION")
         );
     }
     #[test]
@@ -4223,6 +4602,7 @@ mod tests {
             active: vec![bay],
             queued: vec![],
             typical_seconds: Some(18 * 60),
+            floor: None,
         };
         assert_eq!(
             super::gate_times(id, &Ok(gates(bay.clone()))),
@@ -4388,10 +4768,12 @@ mod tests {
             &[],
             now,
             None,
+            true,
         );
         assert_eq!(
             lines,
             vec![
+                "  GATE QUEUE PRESSURE — oldest wait or policy bound unread".to_string(),
                 "\n  QUEUED FOR A SLOT — 3 gate-run packet(s), in line order; a waiter only \
                  reads: re-attach any of them with `boss gate <packet> --wait`"
                     .to_string(),
@@ -4423,16 +4805,20 @@ mod tests {
             &[],
             now,
             None,
+            false,
         );
-        assert_eq!(unread.len(), 3);
+        assert_eq!(unread.len(), 4);
         assert!(
-            unread[1].starts_with("    #?  fix/legacy-held"),
+            unread[2].starts_with("    #?  fix/legacy-held"),
             "{unread:?}"
         );
-        assert!(unread[2].starts_with("    #?  fix/resident"), "{unread:?}");
-        // Nothing in line: no lane at all (a dead legacy place is the
-        // ABANDONED lane's).
-        assert!(super::queued_lane(&[&legacy_dead], &[], Some(&yard), &[], now, None).is_empty());
+        assert!(unread[3].starts_with("    #?  fix/resident"), "{unread:?}");
+        // A lone dead legacy place belongs only to the ABANDONED lane.
+        let dead = [place(DEAD, "fix/legacy-dead", 1)];
+        assert_eq!(
+            super::queued_lane(&[&legacy_dead], &[], Some(&dead), &[], now, None, true),
+            ["  GATE QUEUE PRESSURE — no queued gate-runs"]
+        );
     }
 
     /// Backlog 9f510bcf: a queued run the resident supervisor keeps in
@@ -4462,15 +4848,145 @@ mod tests {
             estimated_wait_seconds: None,
             train: None,
         }];
-        let lines = super::queued_lane(&[&run], &[], Some(&yard), &[], now, None);
+        let lines = super::queued_lane(&[&run], &[], Some(&yard), &[], now, None, true);
         assert_eq!(
-            lines[1],
+            lines[2],
             format!(
                 "    #1  fix/older-run  since 2026-11-08T00:00:00Z  packet {RETAINED}  \
-                 (waiting 2h) — RETAINED since 2026-11-08T00:01:00Z: original parent \
+                 (waiting 2h) — RETAINED since 2026-11-08T00:01:00Z (2h): original parent \
                  step no longer links this source run"
             )
         );
+    }
+
+    #[test]
+    fn gate_queue_pressure_names_the_oldest_waiter_instead_of_the_front() {
+        use boss_jobs::yard::QueuedGate;
+        use serde_json::json;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-29T03:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let front = json!({"id": "front", "metadata": {
+            "branch": "fix/front", "gate_submission": {"contract_version": 1}}});
+        let older = json!({"id": "older", "metadata": {
+            "branch": "fix/older", "gate_submission": {"contract_version": 1}}});
+        let place = |packet: &str, position, age| QueuedGate {
+            branch: format!("fix/{packet}"),
+            packet_id: packet.into(),
+            next_owner: None,
+            queued_at: String::new(),
+            position,
+            waiting_seconds: Some(age),
+            estimated_wait_seconds: None,
+            train: None,
+        };
+        let yard = [place("front", 1, 3600), place("older", 2, 7200)];
+        let lines = super::queued_lane(
+            &[&front, &older],
+            &[],
+            Some(&yard),
+            &[],
+            now,
+            Some(120),
+            true,
+        );
+        let pressure = lines
+            .iter()
+            .find(|line| line.contains("GATE QUEUE PRESSURE"))
+            .expect("gate queue pressure must be visible");
+        assert!(pressure.contains("older"), "{pressure}");
+        assert!(
+            pressure.contains("AT OR PAST the 120-minute bound"),
+            "{pressure}"
+        );
+    }
+
+    #[test]
+    fn gate_queue_pressure_distinguishes_empty_scoped_and_incomplete_reads() {
+        use boss_jobs::yard::QueuedGate;
+        use serde_json::json;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-29T03:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let waiting = json!({"id": "first", "metadata": {
+            "branch": "fix/first", "gate_submission": {"contract_version": 1}}});
+        let missing = json!({"id": "second", "metadata": {
+            "branch": "fix/second", "gate_submission": {"contract_version": 1}}});
+        let place = QueuedGate {
+            branch: "fix/first".into(),
+            packet_id: "first".into(),
+            next_owner: None,
+            queued_at: String::new(),
+            position: 1,
+            waiting_seconds: Some(3600),
+            estimated_wait_seconds: None,
+            train: None,
+        };
+        let yard = [place];
+        let unread = "  GATE QUEUE PRESSURE — oldest wait or policy bound unread";
+        for (jobs, yard, whole) in [
+            (vec![&waiting], Some(yard.as_slice()), false),
+            (vec![&waiting, &missing], Some(yard.as_slice()), true),
+            (vec![], Some(yard.as_slice()), true),
+            (vec![], None, true),
+        ] {
+            assert_eq!(
+                super::queued_lane(&jobs, &[], yard, &[], now, Some(120), whole)[0],
+                unread
+            );
+        }
+        assert_eq!(
+            super::queued_lane(&[], &[], Some(&[]), &[], now, None, true)[0],
+            "  GATE QUEUE PRESSURE — no queued gate-runs"
+        );
+        assert!(!super::whole_gate_queue(&json!({"gates": {"queued": []}})));
+        assert!(!super::whole_gate_queue(
+            &json!({"read_scope": "scoped", "gates": {"queued": []}})
+        ));
+        assert!(!super::whole_gate_queue(
+            &json!({"read_scope": "all", "gates": {}})
+        ));
+        assert!(super::whole_gate_queue(
+            &json!({"read_scope": "all", "gates": {"queued": []}})
+        ));
+    }
+
+    #[test]
+    fn gate_queue_pressure_uses_the_policy_boundary_and_rejects_unread_ages() {
+        use crate::gate::{GateQueueAge, gate_queue_age};
+        use boss_jobs::yard::QueuedGate;
+
+        let mut gate = QueuedGate {
+            branch: "fix/gate".into(),
+            packet_id: "gate".into(),
+            next_owner: None,
+            queued_at: String::new(),
+            position: 1,
+            waiting_seconds: None,
+            estimated_wait_seconds: None,
+            train: None,
+        };
+        for (seconds, at_or_past_bound) in [(7199, false), (7200, true), (7201, true)] {
+            gate.waiting_seconds = Some(seconds);
+            assert_eq!(
+                gate_queue_age(Some(&[&gate]), Some(120)),
+                GateQueueAge::Measured {
+                    packet: "gate",
+                    seconds,
+                    bound_mins: 120,
+                    at_or_past_bound,
+                }
+            );
+        }
+        assert_eq!(gate_queue_age(Some(&[&gate]), None), GateQueueAge::Unread);
+        let aged = gate.clone();
+        for seconds in [None, Some(-1)] {
+            gate.waiting_seconds = seconds;
+            assert_eq!(
+                gate_queue_age(Some(&[&aged, &gate]), Some(120)),
+                GateQueueAge::Unread
+            );
+        }
     }
 
     /// Backlog 7c2ad89b: a car gate that has waited past the delivery
@@ -4647,7 +5163,7 @@ mod tests {
     /// [`super::carried_items`] for cars none of which stands at its gate,
     /// so no gate-run is read. `car_gate`'s own tests cover those.
     fn carried_items(cars: &[Value]) -> crate::top_board::Carried {
-        super::carried_items(cars, &car_gate::GateReads::new())
+        super::carried_items(cars, &car_gate::GateReads::new(), &[])
     }
 
     /// [`super::my_work_section`] over the same reading of `cars`.
@@ -6556,57 +7072,243 @@ mod tests {
         assert!(!render(&generic).contains("[upkeep]"));
     }
 
-    // WHOM MY WORK READS FOR — the caller and every alias the agents
-    // registry ties to it, from either end — is the server's answer now
-    // (`assignments?for=me`, design ea906603 Q2), pinned where it is
-    // computed: `boss_jobs::me`'s tests. This verb reads `for.ids` off
-    // the answer (`top_board::for_ids`) rather than keep a second copy.
-
-    /// MY WORK IS A FILTER ON AUDIENCE AND ASSIGNEE (design 6e42c6de car
-    /// 1). The `for=me` answer also carries steps the caller's ROLE
-    /// reaches that another actor already holds — measured 2026-11-10,
-    /// nine steps active under agent-claude-b in agent-claude's answer,
-    /// printed as "yours to move". A step is the caller's when it is
-    /// handed to one of its ids, or nobody holds it and its audience is
-    /// a role the caller holds; nothing else is.
+    /// Readers first (design 67f17da0 D3, 2026-12-08): MY WORK names a
+    /// row served with its priority as the NUMBER as with the word. A
+    /// string read ranked the row urgent and printed no word for it.
     #[test]
-    fn my_work_keeps_only_the_steps_that_are_the_callers() {
-        let row = |step: &str, holder: Option<&str>, role: Option<&str>| {
-            let mut r = asg(
-                "j-1",
+    fn my_work_names_a_served_priority_number_as_its_word() {
+        let now = "2026-11-29T23:00:00Z".parse().expect("instant");
+        let render = |p: Value| {
+            let mut row = asg(
+                "11111111-0000-4000-8000-000000000000",
                 "backlog-item",
                 "build",
-                "A build",
-                "2026-11-10",
-                step,
+                "An item",
+                "2026-11-29",
+                "s",
             );
-            r["step"]["assignee_id"] = json!(holder);
-            r["step"]["metadata"] = json!({ "authority_role": role });
-            r
+            row["priority"] = p;
+            my_work_lines(std::slice::from_ref(&row), &Default::default(), now).join("\n")
         };
-        let rows = vec![
-            row(
-                "by-alias",
-                Some("claude@algedonic.dev"),
-                Some("platform-admin"),
-            ),
-            row("by-id", Some("agent-claude"), None),
-            row("theirs", Some("agent-claude-b"), Some("platform-admin")),
-            row("unheld-my-role", None, Some("platform-admin")),
-            row("unheld-other-role", None, Some("bookkeeper")),
-            row("unheld-no-audience", None, None),
-        ];
-        let ids = vec![
-            "agent-claude".to_string(),
-            "claude@algedonic.dev".to_string(),
-        ];
-        let roles = vec!["platform-admin".to_string()];
-        let kept: Vec<String> = callers_steps(&rows, &ids, &roles)
-            .iter()
-            .filter_map(|r| r.pointer("/step/id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        assert_eq!(kept, ["by-alias", "by-id", "unheld-my-role"]);
+        let word = render(json!("urgent"));
+        assert!(word.contains(" build urgent An item"), "{word}");
+        assert_eq!(render(json!(800)), word);
+    }
+
+    /// Readers before writers (backlog 9ca42fe5, note_rank_readers_left):
+    /// MY WORK ranks by the NUMBER, as `dispatch --next` takes work since
+    /// car b1a0a277, and names any priority that drains ahead of
+    /// standard. On the old four-step rank a 650 sorted by age among the
+    /// 200s and printed no priority at all.
+    #[test]
+    fn my_work_ranks_and_names_a_priority_between_the_legacy_numbers() {
+        let now = "2026-11-29T23:00:00Z".parse().expect("instant");
+        let row = |job: &str, title: &str, opened: &str, p: Value| {
+            let mut row = asg(job, "backlog-item", "build", title, opened, job);
+            row["priority"] = p;
+            row
+        };
+        let older = row(
+            "11111111-0000-4000-8000-000000000000",
+            "Older standard",
+            "2026-11-20",
+            json!(200),
+        );
+        let raised = row(
+            "22222222-0000-4000-8000-000000000000",
+            "Raised item",
+            "2026-11-28",
+            json!(650),
+        );
+        let lines = my_work_lines(&[older.clone(), raised.clone()], &Default::default(), now);
+        let all = lines.join("\n");
+        let at = |t: &str| lines.iter().position(|l| l.contains(t)).expect(t);
+        assert!(at("Raised item") < at("Older standard"), "{all}");
+        assert!(all.contains(" build 650 Raised item"), "{all}");
+        let later = row(
+            "33333333-0000-4000-8000-000000000000",
+            "Scheduled chore",
+            "2026-11-01",
+            json!("scheduled"),
+        );
+        let lines = my_work_lines(&[later, older], &Default::default(), now);
+        let all = lines.join("\n");
+        let at = |t: &str| lines.iter().position(|l| l.contains(t)).expect(t);
+        assert!(at("Older standard") < at("Scheduled chore"), "{all}");
+        assert!(all.contains(" build Scheduled chore"), "{all}");
+    }
+
+    /// The order is the live one: the jobs API's login door rewrites an
+    /// alias the actor_aliases table maps to the registered agent's id
+    /// BEFORE resolve_me runs, so `for.ids` leads with the REGISTERED id
+    /// and the alias the CLI asserted follows it. Measured 2026-12-03 as
+    /// `claude@algedonic.dev`: ids ["agent-claude","claude@algedonic.dev"]
+    /// on both reads. Binding the caller to `ids[0]` printed NEEDS YOU,
+    /// MY WORK and SHARED ROLE WORK "unread" for that session (review
+    /// accec8a8 on car 03df1d61); the caller is bound as a MEMBER of the
+    /// attested set, which still refuses another viewer's answer.
+    #[tokio::test]
+    async fn orient_uses_the_strict_personal_scope() {
+        let paths = std::sync::Mutex::new(Vec::new());
+        let read = read_personal_assignments(
+            |path| {
+                paths.lock().unwrap().push(path);
+                async {
+                    Ok(Some(json!({
+                    "for": {"ids": ["registered", "actor-alias"], "roles": [], "held": "own"},
+                        "data": [], "total": 0, "truncated": false, "offset": 0, "limit": 1000,
+                        "has_more": false, "snapshot": "a".repeat(64),
+                    })))
+                }
+            },
+            "actor-alias",
+        )
+        .await;
+        assert!(read.is_ok(), "{read:?}");
+        assert_eq!(
+            *paths.lock().unwrap(),
+            ["/api/jobs/assignments?for=me&held=own&limit=1000&offset=0"]
+        );
+
+        // The role-inclusive read the SHARED ROLE WORK section prints is
+        // bound the same way, and a viewer outside the set is refused.
+        let role_page = json!({
+            "for": {"ids": ["registered", "actor-alias"], "roles": ["platform-admin"]},
+            "data": [], "total": 0, "truncated": false, "offset": 0, "limit": 1000,
+            "has_more": false, "snapshot": "a".repeat(64),
+        });
+        let role = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "actor-alias",
+            false,
+        )
+        .await;
+        assert!(role.is_ok(), "{role:?}");
+        let other = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "agent-different",
+            false,
+        )
+        .await;
+        assert!(other.is_err(), "{other:?}");
+    }
+
+    #[tokio::test]
+    async fn orient_assignment_views_keep_their_own_counts() {
+        fn row(id: &str, name: &str, holder: Option<&str>, status: &str) -> Value {
+            let mut row = asg(id, "backlog-item", "build", name, "2026-11-10", id);
+            row["step"]["job_id"] = json!(id);
+            row["step"]["assignee_id"] = json!(holder);
+            row["step"]["status"] = json!(status);
+            row["step"]["metadata"] = json!({"authority_role": "platform-admin"});
+            row
+        }
+
+        fn page(rows: &[Value], own: bool) -> Value {
+            let mut body = json!({
+                "for": {"ids": ["agent-current", "actor-alias"], "roles": []},
+                "data": rows, "total": rows.len(), "truncated": false, "offset": 0, "limit": 1000,
+                "has_more": false, "snapshot": "a".repeat(64),
+            });
+            if own {
+                body["for"]["held"] = json!("own");
+            } else {
+                body["for"]["roles"] = json!(["platform-admin"]);
+            }
+            body
+        }
+
+        let mine = row("j-1", "Direct work", Some("agent-current"), "ready");
+        let alias = row("j-2", "Alias work", Some("actor-alias"), "ready");
+        let unassigned = row("j-3", "Available role work", None, "ready");
+        let mut peer = row("j-4", "Peer work", Some("agent-peer"), "active");
+        peer["run"] = json!({"state": "no-run"});
+        peer["priority"] = json!("urgent");
+        let own_page = page(&[mine.clone(), alias.clone()], true);
+        let personal = read_personal_assignments(
+            |_| std::future::ready(Ok(Some(own_page.clone()))),
+            "agent-current",
+        )
+        .await;
+        let needs = crate::top_board::needs_you_lines(&personal, &Default::default()).join("\n");
+        let body = personal.expect("the own read is valid");
+        let ids = crate::top_board::for_ids(&body);
+        let work = super::my_work_section(
+            Some(&ids),
+            body["data"].as_array().unwrap(),
+            &Default::default(),
+            &[],
+            chrono::DateTime::parse_from_rfc3339("2026-11-11T00:00:00Z")
+                .unwrap()
+                .to_utc(),
+        )
+        .join("\n");
+        for output in [needs, work] {
+            assert!(output.contains("2 ready/active step(s)"), "{output}");
+            assert!(
+                output.contains("Direct work") && output.contains("Alias work"),
+                "{output}"
+            );
+            assert!(
+                !output.contains("STALLED") && !output.contains("Peer work"),
+                "{output}"
+            );
+            assert!(!output.contains("outranking regular order"), "{output}");
+        }
+
+        let role_page = page(&[mine, alias, unassigned, peer], false);
+        let role = crate::top_board::read_display_queue(
+            |_| std::future::ready(Ok(Some(role_page.clone()))),
+            "agent-current",
+            false,
+        )
+        .await;
+        let shared = shared_role_lines(&role, false).join("\n");
+        assert!(
+            shared.contains("1 unassigned role step(s), 1 active step(s) held by peers"),
+            "{shared}"
+        );
+        assert!(
+            shared.contains("Available role work") && shared.contains("active with agent-peer"),
+            "{shared}"
+        );
+        assert!(
+            !shared.contains("Direct work") && !shared.contains("Alias work"),
+            "{shared}"
+        );
+
+        let failed = crate::top_board::read_display_queue(
+            |_| std::future::ready(Err(anyhow::anyhow!("HTTP 503"))),
+            "agent-current",
+            false,
+        )
+        .await;
+        assert!(shared_role_lines(&failed, false)[0].contains("SHARED ROLE WORK — unread"));
+        for bad in [
+            ("agent-different", own_page.clone()),
+            ("agent-current", role_page),
+            ("agent-current", {
+                let mut unread = own_page.clone();
+                unread["snapshot"] = Value::Null;
+                unread
+            }),
+            ("agent-current", {
+                let mut cut = own_page.clone();
+                cut["total"] = json!(3);
+                cut["has_more"] = json!(true);
+                cut["truncated"] = json!(true);
+                cut
+            }),
+        ] {
+            let read =
+                read_personal_assignments(|_| std::future::ready(Ok(Some(bad.1.clone()))), bad.0)
+                    .await;
+            assert!(read.is_err(), "{read:?}");
+            assert!(
+                crate::top_board::needs_you_lines(&read, &Default::default())[0]
+                    .starts_with("  NEEDS YOU — unread:")
+            );
+        }
     }
 
     #[test]
@@ -6867,6 +7569,71 @@ mod tests {
         let l = my_work_lines(&[bare], &carried_items(&[]), now).join("\n");
         assert!(l.contains("(age ?)"), "{l}");
         assert!(l.contains("--answers"), "{l}");
+    }
+
+    #[test]
+    fn my_work_carries_an_answered_bundle_member_without_a_live_run() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let primary = "11111111-0000-4000-8000-000000000000";
+        let member = "22222222-0000-4000-8000-000000000000";
+        let unrelated = "33333333-0000-4000-8000-000000000000";
+        let only_member = "44444444-0000-4000-8000-000000000000";
+        let rows = [primary, member, unrelated, only_member].map(|job| {
+            let mut row = asg(job, "backlog-item", "build", "A build", "2026-12-10", job);
+            row["step"]["status"] = json!("active");
+            row["run"] = json!({"state": "no-run"});
+            row
+        });
+        let cars = [
+            json!({
+                "id": "bbbbbbbb-0000-4000-8000-000000000000",
+                "status": "open",
+                "metadata": {
+                    "branch": "fix/bundle",
+                    "backlog_item": primary,
+                    "also_answers": [member],
+                },
+                "steps": [{"title": "Ready to board", "status": "ready", "sort_order": 1}],
+            }),
+            json!({
+                "id": "cccccccc-0000-4000-8000-000000000000",
+                "status": "open",
+                "metadata": {"branch": "fix/member-only", "also_answers": [only_member]},
+                "steps": [{"title": "Ready to board", "status": "ready", "sort_order": 1}],
+            }),
+        ];
+        let ids = ["agent-codex".to_string()];
+        let section = my_work_section(Some(&ids), &rows, &cars, &[], now);
+        let report = section.join("\n");
+        let row = |id: &str| {
+            section
+                .iter()
+                .find(|line| line.trim_start().starts_with(id))
+                .unwrap()
+        };
+        assert!(
+            row("11111111").contains("IN FLIGHT (car fix/bundle"),
+            "{report}"
+        );
+        assert!(
+            row("22222222").contains("IN FLIGHT (car fix/bundle"),
+            "{report}"
+        );
+        assert!(
+            row("33333333").contains("STALLED: claimed, no open run"),
+            "{report}"
+        );
+        assert!(
+            row("44444444").contains("IN FLIGHT (car fix/member-only"),
+            "{report}"
+        );
+        assert!(section[0].contains("1 STALLED:"), "{report}");
+        assert!(
+            section[0].contains("3 already carried by a car"),
+            "{report}"
+        );
     }
 
     /// MY WORK SAYS WHETHER ANYONE IS ON A CLAIM (backlog e2519eca item
@@ -7881,7 +8648,7 @@ mod tests {
         );
         let cars = vec![fresh.clone(), taken.clone(), old.clone()];
         let ids: Vec<&str> = cars.iter().map(|c| c["id"].as_str().unwrap()).collect();
-        let lines = landed_review_lines(&station(&ids, 3), &cars, now, 10, false);
+        let lines = landed_review_lines(&station(&ids, 3), &cars, &[], now, 10, false);
         assert!(
             lines[0].starts_with("  LANDED REVIEWS — 3 landed car(s) owe an independent review")
                 && lines[0].contains("oldest boarded 30h ago"),
@@ -7889,8 +8656,8 @@ mod tests {
             lines[0]
         );
         assert!(
-            lines[0].contains("boss dispatch <car> --step landed-review"),
-            "the dispatch line rides the heading: {}",
+            lines[0].contains("Take available reviews oldest first"),
+            "the heading should direct readers to available reviews: {}",
             lines[0]
         );
         assert_eq!(
@@ -7910,7 +8677,7 @@ mod tests {
         assert_eq!(lines.len(), 4, "{lines:?}");
 
         // Nothing owed is SAID, never an absent section.
-        let none = landed_review_lines(&station(&[], 0), &[], now, 10, false);
+        let none = landed_review_lines(&station(&[], 0), &[], &[], now, 10, false);
         assert_eq!(
             none,
             vec![
@@ -7921,7 +8688,7 @@ mod tests {
 
         // A long list is bounded, and the tail says how to read the rest;
         // a page shorter than the station's total says it is a floor.
-        let short = landed_review_lines(&station(&ids, 5), &cars, now, 2, false);
+        let short = landed_review_lines(&station(&ids, 5), &cars, &[], now, 2, false);
         assert!(
             short
                 .iter()
@@ -7930,17 +8697,60 @@ mod tests {
         );
         assert!(short.iter().any(|l| l.contains("read 3 of 5")), "{short:?}");
         // A member the car read did not return is still listed by id.
+        // Without the car read, its assignment cannot be judged.
         let lost = landed_review_lines(
             &station(&["dddddddd-0000-4000-8000-000000000004"], 1),
+            &[],
             &[],
             now,
             10,
             false,
         );
-        assert_eq!(
-            lost[1],
-            "    dddddddd — not among the cars read (boss dispatch dddddddd --step landed-review)"
+        assert_eq!(lost[1], "    dddddddd — car record unread");
+    }
+
+    #[test]
+    fn a_ready_landed_review_names_its_other_holder_without_offering_dispatch() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let item = "c851ed24-494e-45a8-ba78-d5417ec18e8f";
+        let mut car = owing(
+            id,
+            "fix/held",
+            "2026-10-08T06:00:00Z",
+            "completed",
+            "ready",
+            json!({}),
         );
+        car["steps"][2]["assignee_id"] = json!("agent-claude");
+        car["metadata"]["backlog_item"] = json!(item);
+        let cars = [car];
+        let queue = station(&[id], 1);
+        let caller_ids = crate::top_board::for_ids(&json!({
+            "for": { "ids": ["agent-codex", "codex@algedonic.dev"] }
+        }));
+        let lines = landed_review_lines(&queue, &cars, &caller_ids, now, 10, false);
+        let carried = super::carried_items(&cars, &car_gate::GateReads::new(), &caller_ids);
+        for line in [&lines[1], &carried.whole[item]] {
+            assert!(line.contains("assigned to agent-claude"), "{line}");
+            assert!(!line.contains("boss dispatch"), "{line}");
+        }
+
+        // The server lists both spellings when the caller signs as an alias.
+        let holder_ids = crate::top_board::for_ids(&json!({
+            "for": { "ids": ["claude@algedonic.dev", "agent-claude"] }
+        }));
+        let lines = landed_review_lines(&queue, &cars, &holder_ids, now, 10, false);
+        let carried = super::carried_items(&cars, &car_gate::GateReads::new(), &holder_ids);
+        for line in [&lines[1], &carried.whole[item]] {
+            assert!(line.contains("assigned to agent-claude"), "{line}");
+            assert!(
+                line.contains("boss dispatch aaaaaaaa --step landed-review"),
+                "{line}"
+            );
+        }
     }
 
     /// A LANDED CAR AT ITS REVIEW IS NOT RESIDUE. The train sweeps a

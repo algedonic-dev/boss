@@ -372,9 +372,12 @@ main_unread() {
 }
 main_still() { REFUSED_EXIT=2 FAILED_EXIT=1 MOVED_NOTE=""; }
 main_moved() {
-    REFUSED_EXIT=3 FAILED_EXIT=3
+    REFUSED_EXIT=3 FAILED_EXIT=3 MAIN_CARRIES_SNAPSHOT=1
     MOVED_NOTE=" (exit 3: $MIRROR_SLUG main reads the approved snapshot, so packet ${job_id:0:8} stays open until its record follows — a merge-publish-pr request with for_publish=$job_id pushes nothing and proves it again)"
 }
+# Set only by main_moved: the publication already happened, so the
+# source-gate edge (1b) has nothing left to stop.
+MAIN_CARRIES_SNAPSHOT=0
 # From here on refuse and fail give 4 too, until main is read (C1).
 [ "$MODE" != merge ] || main_unread
 
@@ -672,6 +675,79 @@ check_inputs() {
     return $rc
 }
 
+# THE SOURCE'S OWN FULL MAIN GATE, through the one classifier the tree's
+# CLI carries (`boss job read-publish-source-gate`,
+# boss_jobs::publish_source_gate) — never a second copy of it here
+# (backlog 44db84f6; design 9370a31d Q1, decided 2026-11-26). Two
+# readers, one read: --measure records it, so the approve step shows it
+# and the row holds approve back over a known failure before any passkey
+# is asked; the publication edge (1b) reads it again and refuses.
+#
+# It reads as this verb's own actor (BOSS_ACTOR), the viewer every other
+# read here carries. An empty cohort is trusted only beside a same-door
+# positive control — the same list door, viewer and filters finding a
+# gate known to exist — and the control is the incident's own gate,
+# 3a625365 at 1d371be5, a closed full main gate history does not move.
+# Should it ever stop answering, every absence reads unavailable, which
+# is the safe way for it to fail.
+SOURCE_GATE_CONTROL_SHA=1d371be53b8cccb1a001d07b8b376dadfcb6a1c9
+SOURCE_GATE_CONTROL_GATE=3a625365-ac4b-44d1-ae97-0185b2e2e55b
+# The observation is bounded by construction (eight failures of 192
+# bytes); an answer past this is not that observation, and is never
+# carried onto a packet.
+SOURCE_GATE_MAX_BYTES=16384
+
+# read_source_gate <sha> — leaves the reader's answer in
+# $workdir/source-gate and sets gate_rc (its exit), gate_check (its word)
+# and gate_line (word, state, reason, gate and failures, for a person).
+# Returns 1, with gate_why saying why, when there is no ONE bounded JSON
+# answer to read: no CLI, nothing printed, garbage, two answers, or too
+# much. Whether the exit and the word agree is each caller's to judge.
+read_source_gate() {
+    local bytes
+    gate_rc=0 gate_check="" gate_line="" gate_why=""
+    if ! command -v boss >/dev/null 2>&1; then
+        gate_why="the boss CLI is not on PATH"
+        return 1
+    fi
+    BOSS_ACTOR="$ACTOR" boss job read-publish-source-gate "$1" \
+        --control-sha "$SOURCE_GATE_CONTROL_SHA" --control-gate "$SOURCE_GATE_CONTROL_GATE" \
+        > "$workdir/source-gate" 2> "$workdir/source-gate-err" || gate_rc=$?
+    bytes=$(wc -c < "$workdir/source-gate") || {
+        gate_why="the answer of boss job read-publish-source-gate could not be read"
+        return 1
+    }
+    case "${bytes:-empty}" in
+        empty | *[!0-9]*)
+            gate_why="the answer of boss job read-publish-source-gate could not be measured"
+            return 1 ;;
+    esac
+    if [ "$bytes" -gt "$SOURCE_GATE_MAX_BYTES" ]; then
+        gate_why="boss job read-publish-source-gate answered $bytes bytes, more than the $SOURCE_GATE_MAX_BYTES its observation is bounded to"
+        return 1
+    fi
+    gate_line=$(jq -r -s '
+        if length == 1 then .[0] else empty end
+        | select(type == "object")
+        | .source_gate_check as $c | .source_gate as $g
+        | select(($c | type) == "string" and ($g | type) == "object")
+        | "\($c) — state \($g.state // "none"), \($g.reason // "no reason")"
+          + (if ($g.gate_run // null) != null then ", gate-run \($g.gate_run)" else "" end)
+          + (if (($g.named_failures // []) | length) > 0
+             then ", failed: \($g.named_failures | map(tostring) | join("; "))" else "" end)
+          + (if ($g.read_error // null) != null then ", read error: \($g.read_error)" else "" end)
+        ' "$workdir/source-gate" 2>/dev/null) || gate_line=""
+    if [ -z "$gate_line" ]; then
+        gate_why="boss job read-publish-source-gate exited $gate_rc without its one JSON answer ($(head -c 300 "$workdir/source-gate-err" | tr '\n' ' '))"
+        return 1
+    fi
+    if ! gate_check=$(jq -r -s '.[0].source_gate_check' "$workdir/source-gate"); then
+        gate_why="its answer could not be read twice the same way"
+        return 1
+    fi
+    return 0
+}
+
 if [ "${1:-}" = "--check" ]; then
     # No network, no push, no packet: does this host hold what a run
     # needs, and where does it read each thing from?
@@ -843,6 +919,38 @@ if [ "${1:-}" = "--measure" ]; then
     # The instrument's own word for a scan that found something.
     [ "$secrets" = clean ] || blocking="${blocking:+$blocking }secrets-lint-failed"
 
+    # 3b. THE SOURCE'S OWN FULL MAIN GATE, over the tree this reading
+    #     counted (backlog 44db84f6; design 9370a31d Q1). Publish packet
+    #     fbe2e977's approve went ready, and was signed, ten hours after
+    #     our own full gate had failed on its exact source, because no
+    #     reading carried the verdict. It rides the reading in the words
+    #     the measure-landing rule copies: `source_gate_check` onto
+    #     measure, where the row's ready_when reads it, and the
+    #     observation `source_gate` onto approve, where the sign-off draws
+    #     it. A verdict is the reader's word AND exit agreeing, as the
+    #     publication edge reads it: no known failure with 0, a known
+    #     failure with non-zero. A known failure is a reading, not a
+    #     finding — the row closes the packet on it. Anything else is
+    #     `unavailable` with a blocking note the rule never copies, so no
+    #     machine completes a measurement over an unread verdict; the
+    #     numbers still land, as for a mirror the classifier cannot tell.
+    source_gate_check=unavailable
+    if read_source_gate "$forge_head"; then
+        if [ "$gate_check" = no_known_failure ] && [ "$gate_rc" -eq 0 ]; then
+            source_gate_check=no_known_failure
+        elif [ "$gate_check" = known_failure ] && [ "$gate_rc" -ne 0 ]; then
+            source_gate_check=known_failure
+        else
+            gate_why="the reader answered $gate_line with exit $gate_rc"
+        fi
+        jq -c -s '.[0].source_gate' "$workdir/source-gate" > "$workdir/source-gate-observation" \
+            || fail "the source gate answer for $forge_head was read once and could not be read again"
+    else
+        echo null > "$workdir/source-gate-observation"
+    fi
+    [ "$source_gate_check" != unavailable ] \
+        || blocking="${blocking:+$blocking }source-gate-unread: $gate_why"
+
     # 4. The annotation. PATCH /api/jobs/{id}/metadata MERGES top-level
     #    keys, so the refresh lands beside everything the packet already
     #    carries; the job PUT would replace them.
@@ -862,6 +970,8 @@ if [ "${1:-}" = "--measure" ]; then
           --arg has_drift "$has_drift" --arg ts "$ts" \
           --arg forge_head "$forge_head" --arg mirror_head "$mirror_head" \
           --arg foreign "$foreign_count" --arg blocking "$blocking" --arg excluded "$excluded" \
+          --arg gate_check "$source_gate_check" \
+          --slurpfile gate "$workdir/source-gate-observation" \
           --rawfile sensitive "$workdir/sensitive" '
         ($sensitive | split("\n") | map(select(. != ""))) as $review |
         {drift_refresh: {
@@ -872,6 +982,7 @@ if [ "${1:-}" = "--measure" ]; then
             secrets_scan: $secrets, has_drift: $has_drift, blocking: $blocking,
             forge_head: $forge_head, mirror_head: $mirror_head,
             source_sha: $forge_head, scanned_sha: $forge_head,
+            source_gate_check: $gate_check, source_gate: $gate[0],
             measured_at: $ts, measured_by: "publish-github-pr --measure"},
          drift_refreshed_at: $ts}' > "$workdir/refresh" \
         || fail "the refresh could not be rendered as JSON"
@@ -906,7 +1017,7 @@ if [ "${1:-}" = "--measure" ]; then
         "$workdir/readback" > /dev/null \
         || fail "the jobs API accepted the refresh for ${job_id:0:8} but the packet does not carry $ts — the measurement is not on the packet"
 
-    say "--measure: refreshed ${job_id:0:8} — $ahead commit(s) ahead, $files file(s), $new_count newly public ($sens_count under runbooks/infra), $excluded under $PUBLIC_TREE_EXCLUDES/ not published, secrets $secrets; forge ${forge_head:0:8} over mirror ${mirror_head:0:8} at $ts"
+    say "--measure: refreshed ${job_id:0:8} — $ahead commit(s) ahead, $files file(s), $new_count newly public ($sens_count under runbooks/infra), $excluded under $PUBLIC_TREE_EXCLUDES/ not published, secrets $secrets, source gate $source_gate_check; forge ${forge_head:0:8} over mirror ${mirror_head:0:8} at $ts"
     exit 0
 fi
 
@@ -1165,6 +1276,47 @@ if [ "$MODE" = merge ]; then
     say "approved by $approved_by with a passkey at $approved_at, over the measured tree $source_sha; merging the PR that carries it — the same signature, over the same tree"
 else
     say "approved by $approved_by with a passkey at $approved_at, over the measured tree $source_sha; publishing it as publish/$DATE-<snapshot>"
+fi
+
+# 1b. THE SOURCE'S OWN FULL MAIN GATE, read again at the publication
+#     edge (backlog 44db84f6; design 9370a31d Q1, decided 2026-11-26).
+#     Publish packet fbe2e977 measured source 1d371be5 at 04:16Z on
+#     2026-11-19. The conductor's full gate on main at that same sha,
+#     3a625365, closed FAILED at 04:52Z in a named gateway route test,
+#     and David's passkey approved the tree at 14:43Z with nothing on the
+#     packet saying so; the mirror's own full gate then failed on the PR.
+#     A passkey binds the tree a person saw, not the verdict our own gate
+#     had already recorded on it, so this edge asks the record itself,
+#     through the one classifier the tree's CLI carries (`boss job
+#     read-publish-source-gate`, boss_jobs::publish_source_gate) — never
+#     a second copy of it here:
+#
+#       - a KNOWN FAILURE (a recorded red no newer judged attempt has
+#         superseded) refuses: a tree our own full gate judged red never
+#         leaves by machine, approved or not;
+#       - UNAVAILABLE evidence (a denied, unreachable, malformed or
+#         uncontrolled read) refuses too: an unread verdict is not a pass;
+#       - green, a pending attempt, an infrastructure refusal and a
+#         controlled absence are no known failure, and go on, named.
+#
+#     The reader's exit AND its one JSON answer must both say no known
+#     failure; either alone refuses (read_source_gate, above, holds the
+#     reader, its actor and its same-door control). Should the control
+#     ever stop answering, every publish is refused naming it.
+#
+#     --merge reads it again before main moves, so a red recorded after
+#     the PR opened still stops the fast-forward (exit 2, merge-refused).
+#     Once main already carries the snapshot nothing is left to stop and
+#     the settlement is not held on it. The completed approval is never
+#     touched: a refused tree takes the ordinary road, a fresh packet
+#     measured on a newer source.
+if [ "$MAIN_CARRIES_SNAPSHOT" = 0 ]; then
+    read_source_gate "$source_sha" \
+        || refuse "the full main gate of source $source_sha could not be read: $gate_why, and an unread verdict is not a pass; nothing was pushed"
+    if [ "$gate_rc" -ne 0 ] || [ "$gate_check" != no_known_failure ]; then
+        refuse "the full main gate of source $source_sha does not clear it for publication (reader exit $gate_rc): $gate_line. A tree our own full gate judged red, or whose verdict could not be read, never leaves by machine, approved or not; the approval stands as signed, and a fresh packet measures a newer source. Nothing was pushed"
+    fi
+    say "the source's own full main gate: $gate_line"
 fi
 
 # THE TOKEN, as functions (backlog 602fe95f): a publish renders it at

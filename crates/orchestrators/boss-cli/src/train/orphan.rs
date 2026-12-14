@@ -26,67 +26,39 @@
 
 use super::*;
 
-/// How long an open train may stand before its PR step completes
-/// before the conductor calls it orphaned and cancels it.
-///
-/// Measured 2026-10-09 over the 59 newest pr-trains carrying a PR: from
-/// the packet's `opened_at` to the `pr` step's `completed_at` took 0 s
-/// at the median and 27 s at the worst — boarding opens the packet,
-/// creates the PR and completes three steps in one pass. Ten minutes is
-/// twenty times that worst case and five reconcile passes (the
-/// `train-reconcile` cadence rule fires every two minutes), so an
-/// orphan clears within about twelve minutes instead of never.
-///
-/// A compiled bound and not a delivery-policy row, like
-/// `ORPHAN_GATE_RUN_MINUTES`: it is not an operating-model choice but
-/// a bound on the conductor's own code path, and it only has to be
-/// longer than that path. Within one conductor the lock already
-/// serializes boarding and reconcile, so a reconcile can never see a
-/// board in progress; the bound is what keeps an overlapping pod roll —
-/// the old pod's lock is on its own disk — from cancelling a train a
-/// live pass is still opening.
-pub(crate) const PRE_PR_ORPHAN_MINUTES: i64 = 10;
+pub(crate) use boss_jobs::train_stall::PRE_PR_ORPHAN_MINUTES;
 
-// Far shorter than the stall rule it stands in front of — the whole
-// point (238d70c3 asked for exactly that) — held at compile time.
+// Far shorter than the stall rule it stands in front of (238d70c3).
 const _: () =
     assert!(PRE_PR_ORPHAN_MINUTES < crate::delivery_policy::COMPILED_STALL_HOURS * 60 / 6);
 
-/// The instant the packet opened: the job's own `opened_at` column,
-/// falling back to the `metadata.opened_at` stamp older readers use.
-/// None when neither parses — no basis, never a guess.
-fn opened_at(train: &Value) -> Option<DateTime<Utc>> {
-    ["/opened_at", "/metadata/opened_at"]
-        .iter()
-        .find_map(|p| {
-            train
-                .pointer(p)
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        })
-        .map(|t| t.with_timezone(&Utc))
+pub(super) fn pre_pr_stall_since(
+    train: &Value,
+    now: DateTime<Utc>,
+    bound_minutes: i64,
+) -> Option<DateTime<Utc>> {
+    let opened_at = train["opened_at"]
+        .as_str()
+        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|instant| instant.with_timezone(&Utc));
+    boss_jobs::train_stall::pre_pr_stall_since(
+        step_done(find_step(train, "pr", "Open the batched PR")),
+        opened_at,
+        train["metadata"]["opened_at"].as_str(),
+        now,
+        bound_minutes,
+    )
 }
 
-/// Whole minutes an open train has stood before its PR, when that is at
-/// least `bound_minutes`: the train is orphaned. None when its `pr`
-/// step is done (the train left boarding; the red and stall rules own
-/// it from there), when it is younger than the bound, or when no
-/// opening instant can be read.
-///
-/// ONE predicate for the conductor that cancels and the orient line
-/// that names it troubled, so the two cannot disagree about which
-/// train is stuck (CLAUDE.md §Diagnosis: a troubled packet must look
-/// troubled).
+/// Whole minutes an open train has stood before its PR, once it has
+/// reached the shared boarding stall bound.
 pub(crate) fn orphaned_before_pr(
     train: &Value,
     now: DateTime<Utc>,
     bound_minutes: i64,
 ) -> Option<i64> {
-    if step_done(find_step(train, "pr", "Open the batched PR")) {
-        return None;
-    }
-    let age = now.signed_duration_since(opened_at(train)?).num_minutes();
-    (age >= bound_minutes).then_some(age)
+    let opened = pre_pr_stall_since(train, now, bound_minutes)?;
+    Some(now.signed_duration_since(opened).num_minutes())
 }
 
 /// The reason the conductor records on the orphan's `cancelled`

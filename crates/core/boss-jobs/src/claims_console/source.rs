@@ -9,6 +9,7 @@ pub(super) fn selected_kinds() -> Vec<&'static str> {
         .chain([
             crate::events::JOB_CREATED,
             crate::events::JOB_UPDATED,
+            crate::events::JOB_CLOSED_OVER_BOUND,
             crate::events::STEP_CREATED,
             crate::events::STEP_UPDATED,
             crate::events::STATION_CLAIMED,
@@ -89,7 +90,52 @@ pub(super) const PAYLOAD_KEYS: &[&str] = &[
     // claim read `derived-from-id` on the console though its fact said
     // which kind it was.
     crate::events::EXECUTOR_KIND_KEY,
+    crate::events::BUILDING_CLAIM_RUN_KEY,
+    // A lease renewed by its run's progress (design 4b7a304d D1): the fold
+    // reads both as required instants. Absent here, the first renewal
+    // folded as nulls and stopped the console for good (review 7d105f3f
+    // F1); the pin below holds every key the renewal fact writes.
+    "progress_at",
+    "lease_until",
 ];
+
+/// How many retention passes one turn of the updater runs before it reads its
+/// source again. A pass deletes at most 1,024 rows, so a standing backlog
+/// drains at up to 8,192 rows a turn — a turn is 5 s once caught up, so
+/// about 5.9 million rows an hour — while `/api/claims` stays current.
+const PASSES_A_TURN: usize = 8;
+const TURN: std::time::Duration = std::time::Duration::from_secs(5);
+/// Two minutes, no longer: a refused pass still runs every other rule, and
+/// 1,024 rows in two minutes is more than the estate records in them (about
+/// one fact a second on 2026-12-14), so one refused rule cannot let the rest
+/// pile up behind its pause.
+const LONGEST_RETENTION_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// When the updater may try retention again. A refused pass was retried 5 s
+/// later for good (backlog b8622460: 80 refusals in ten minutes, each
+/// spending up to its whole 2 s budget), so each refusal in a row doubles
+/// the pause, to two minutes. One pass that is not refused ends it.
+#[derive(Default)]
+struct RetentionPace {
+    refusals: u32,
+    not_before: Option<tokio::time::Instant>,
+}
+impl RetentionPace {
+    fn due(&self, now: tokio::time::Instant) -> bool {
+        self.not_before.is_none_or(|at| now >= at)
+    }
+    fn held(&mut self) {
+        *self = Self::default();
+    }
+    fn refused(&mut self, now: tokio::time::Instant) -> std::time::Duration {
+        self.refusals = self.refusals.saturating_add(1);
+        let pause = TURN
+            .saturating_mul(1 << self.refusals.min(10))
+            .min(LONGEST_RETENTION_PAUSE);
+        self.not_before = Some(now + pause);
+        pause
+    }
+}
 
 pub async fn run(
     history: std::sync::Arc<dyn ClaimsHistory>,
@@ -97,6 +143,7 @@ pub async fn run(
     clock: std::sync::Arc<dyn boss_clock_client::ClockClient>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut pace = RetentionPace::default();
     loop {
         if *cancel.borrow() {
             break;
@@ -110,14 +157,20 @@ pub async fn run(
         .await
         {
             Ok((through, head)) => {
-                match maintain(history.as_ref(), clock.as_ref(), Some(&cancel)).await {
-                    Ok(true) => through != head,
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::warn!(%error,"claims history retention pass refused");
-                        false
+                if pace.due(tokio::time::Instant::now()) {
+                    let passes = Some(PASSES_A_TURN);
+                    match maintain(history.as_ref(), clock.as_ref(), Some(&cancel), passes).await {
+                        Ok(true) => pace.held(),
+                        Ok(false) => break,
+                        Err(error) => {
+                            let pause = pace.refused(tokio::time::Instant::now());
+                            tracing::warn!(%error,refusals=pace.refusals,retry_in_s=pause.as_secs(),"claims history retention pass refused");
+                        }
                     }
                 }
+                // Retention answers for itself above and on the head row;
+                // a source that is behind goes on catching up either way.
+                through != head
             }
             Err(error) => {
                 tracing::warn!(%error,"claims history source prefix unavailable");
@@ -130,25 +183,33 @@ pub async fn run(
         }
         tokio::select! {
             changed=cancel.changed()=>{if changed.is_err() || *cancel.borrow() {break}},
-            _=tokio::time::sleep(std::time::Duration::from_secs(5))=>{},
+            _=tokio::time::sleep(TURN)=>{},
         }
     }
 }
 
 // Catch-up and rebuild share the SAME maintenance boundary. Expired derived
 // prefixes cannot accumulate until the end of a long initial replay. Every
-// pass keeps its own1024-row/2s bound; shutdown is checked between passes.
+// pass keeps its own1024-row bound and each rule in it its own 2s; shutdown
+// is checked between passes. `passes` ends a turn with a backlog standing;
+// a rebuild passes none and drains it. False means the caller was canceled.
 async fn maintain(
     history: &dyn ClaimsHistory,
     clock: &dyn boss_clock_client::ClockClient,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    passes: Option<usize>,
 ) -> Result<bool, ClaimsError> {
+    let mut ran = 0;
     loop {
         if cancel.is_some_and(|c| *c.borrow()) {
             return Ok(false);
         }
         let cursor = history.cursor().await?;
         if history.prune(cursor, clock.now().await.now, 1024).await? < 1024 {
+            return Ok(true);
+        }
+        ran += 1;
+        if passes.is_some_and(|most| ran >= most) {
             return Ok(true);
         }
         tokio::task::yield_now().await;
@@ -200,7 +261,7 @@ async fn rebuild(history: &PgClaimsHistory, pool: &sqlx::PgPool) -> Result<(), C
                 &clock,
             )
             .await?;
-            maintain(history, &clock, None).await?;
+            maintain(history, &clock, None, None).await?;
             let target = *target.get_or_insert(head);
             if through >= target {
                 break;
@@ -348,8 +409,29 @@ async fn advance_native(
 
 #[cfg(test)]
 mod tests {
-    use super::PAYLOAD_KEYS;
+    use super::{PAYLOAD_KEYS, RetentionPace};
     use crate::pools::{PoolCapacity, PoolKind, PoolSpec, RosterDeclaration};
+
+    /// Backlog b8622460: refusals in a row wait longer each time, to two
+    /// minutes, and one pass that holds ends the wait.
+    #[test]
+    fn a_refused_retention_pass_waits_longer_each_time_until_one_holds() {
+        let now = tokio::time::Instant::now();
+        let mut pace = RetentionPace::default();
+        assert!(pace.due(now), "the first pass runs at once");
+        let mut pauses = Vec::new();
+        for _ in 0..40 {
+            let pause = pace.refused(now);
+            assert!(!pace.due(now + pause - std::time::Duration::from_millis(1)));
+            assert!(pace.due(now + pause));
+            pauses.push(pause.as_secs());
+        }
+        assert_eq!(pauses[..8], [10, 20, 40, 80, 120, 120, 120, 120]);
+        assert_eq!(pauses.last(), Some(&120));
+        pace.held();
+        assert!(pace.due(now));
+        assert_eq!(pace.refused(now).as_secs(), 10);
+    }
 
     /// Backlog 6a146fbf: every key a published pool can carry survives the
     /// selection, so the console serves the declaration that was published.
@@ -408,6 +490,7 @@ mod tests {
     fn every_key_the_claim_door_adds_to_its_fact_survives_the_projection() {
         let dropped: Vec<&str> = [
             crate::events::EXECUTOR_KIND_KEY,
+            crate::events::BUILDING_CLAIM_RUN_KEY,
             crate::events::CLAIM_STATION_KEY,
             crate::events::CLAIM_STATION_ID_KEY,
             crate::events::STATION_RESOLUTION_KEY,
@@ -419,6 +502,22 @@ mod tests {
         assert!(
             dropped.is_empty(),
             "the claims projection cuts these keys the claim door records: {dropped:?}"
+        );
+    }
+
+    /// Review 7d105f3f F1: every key the lease sweep writes on a
+    /// `jobs.step.resource_lease_renewed` fact survives the projection.
+    /// The list is the sweep's own, so a key added there answers here.
+    #[test]
+    fn every_key_a_lease_renewal_writes_survives_the_projection() {
+        let dropped: Vec<&str> = crate::resource_leases::RENEWAL_KEYS
+            .iter()
+            .copied()
+            .filter(|key| !PAYLOAD_KEYS.contains(key))
+            .collect();
+        assert!(
+            dropped.is_empty(),
+            "the claims projection cuts these keys a lease renewal records: {dropped:?}"
         );
     }
 }

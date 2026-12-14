@@ -15,6 +15,8 @@ cannot measure this observer cadence. The firing record retains its execution.
 The existing four-hour running-work silence bound is unchanged.
 """
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-03" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.receipt_overdue"
 args = { kind = '"agent-run"', step = '"building"', dispatched_step = '"briefed"', expectation_key = '"worker_start_expectation"', receipt_key = '"worker_started"' }

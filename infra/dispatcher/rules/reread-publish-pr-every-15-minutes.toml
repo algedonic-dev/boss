@@ -62,7 +62,8 @@
 # `answered`, with nothing on the step and no alert filed.
 [[rule]]
 name = "reread-publish-pr-every-15-minutes"
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A TIMER, the standing exemption: "fifteen minutes passed" is no
 packet's event, and what this re-reads sits outside BOSS — a publish

@@ -1253,6 +1253,25 @@ fn the_rollback_proves_the_stamp_the_move_recorded() {
         plan["registry_record"]["file"],
         c.marker().display().to_string()
     );
+    // A converge since the move built an image only the moved copy holds:
+    // the running image — the one cluster-watchdog rolls back to by name
+    // — is lost by putting the pre-move copy back, and the signed plan
+    // says so (backlog a4710bb8). The current stamp itself stays out of
+    // the bytes, so a later train does not void the signature; a flip
+    // from kept to lost does.
+    assert_eq!(plan["loses"]["running_image"], "lost", "{}", p.out);
+    assert!(
+        plan["effect"]
+            .as_str()
+            .is_some_and(|s| s.contains("including the image the cluster runs")),
+        "{}",
+        p.out
+    );
+    assert!(
+        !p.out.contains(later),
+        "the current stamp is in the plan bytes:\n{}",
+        p.out
+    );
     std::fs::remove_file(&c.calls).unwrap();
     let r = c.run(&["--rollback", &p.plan_sha()]);
     let text = r.text();
@@ -1270,6 +1289,35 @@ fn the_rollback_proves_the_stamp_the_move_recorded() {
         !calls.iter().any(|l| l.contains(later)),
         "the rollback read the current stamp:\n{}",
         calls.join("\n")
+    );
+}
+
+/// The rollback used to print main and compare it with nothing (backlog
+/// a4710bb8). Main after the start must be the pre-move copy's own, read
+/// off its disk when the plan was rendered and signed with it; a Forgejo
+/// answering any other main is not serving the copy put back, and the
+/// proof stops it like every other failed leg.
+#[test]
+fn the_rollback_proves_main_is_the_pre_move_copy_s() {
+    let c = Case::new("rb-main");
+    let hash = c.run(&["--plan"]).plan_sha();
+    assert_eq!(c.run(&[&hash]).code, 0);
+    let other = "1111111111111111111111111111111111111111";
+    let bare = c.pre().join("git/repositories/david/boss.git");
+    write_file(&bare.join("refs/heads/main"), &format!("{other}\n"));
+    let p = c.run(&["--plan-rollback"]);
+    assert_eq!(p.code, 0, "{}", p.text());
+    let plan: serde_json::Value = serde_json::from_str(&p.out).unwrap();
+    assert_eq!(plan["loses"]["main_reverts_to"], other, "{}", p.out);
+    let r = c.run(&["--rollback", &p.plan_sha()]);
+    let text = r.text();
+    assert_eq!(r.code, 1, "{text}");
+    assert!(text.contains("refs/heads/main"), "{text}");
+    assert!(text.contains(other), "{text}");
+    assert_eq!(
+        c.running(),
+        "false",
+        "a failed proof leaves Forgejo running:\n{text}"
     );
 }
 
@@ -2017,6 +2065,12 @@ fn the_rollback_puts_a_finished_move_back_exactly() {
         plan["act"]
     );
     assert!(plan["effect"].as_str().unwrap().contains("NOT copied back"));
+    // What the approver loses, named (backlog a4710bb8): main goes back
+    // to the pre-move copy's, read off its disk, and with no converge
+    // since the move the running image is in the copy put back.
+    assert_eq!(plan["loses"]["main_reverts_to"], MAIN, "{}", p.out);
+    assert_eq!(plan["loses"]["running_image"], "kept", "{}", p.out);
+    assert_eq!(plan["loses"]["registry_as_of_stamp"], STAMP, "{}", p.out);
 
     let r = c.run(&["--rollback", &p.plan_sha()]);
     let text = r.text();
@@ -2163,6 +2217,9 @@ fn the_rollback_proceeds_when_the_drive_is_gone() {
         "{}",
         plan["proof"]
     );
+    // With no record of the move's stamp, whether the running image
+    // survives cannot be said — and the plan says that, not "kept".
+    assert_eq!(plan["loses"]["running_image"], "unjudged", "{}", p.out);
     std::fs::remove_file(&c.calls).unwrap();
     let r = c.run(&["--rollback", &p.plan_sha()]);
     let text = r.text();
@@ -2571,9 +2628,12 @@ fn the_plan_verbs_are_read_only_and_the_writes_need_david_s_passkey() {
 /// either name of the pre-move copy stands, and the base plus
 /// `STUB_FREED` once neither does — so the free-space proof reads a
 /// number the deletion itself moved, and `STUB_FREED=0` is space that
-/// never came back.
+/// never came back. Each call records what holds the converge as it
+/// runs, so the log says whether the delete held it across the act.
 const STUB_DF_AFTER_DELETE: &str = r#"#!/bin/sh
-echo "df $*" >> "$STUB_CALLS"
+held=none
+[ -f "$BOSS_CONVERGE_HOLD" ] && held=$(cat "$BOSS_CONVERGE_HOLD")
+echo "df $* held=$held" >> "$STUB_CALLS"
 echo Avail
 base="${STUB_AVAIL:-1000000000000}"
 if [ -e "$STUB_PRE" ] || [ -e "$STUB_DOOMED" ]; then echo "$base"
@@ -2599,6 +2659,20 @@ impl Case {
         assert!(ok, "touch -d {when} {}", self.marker().display());
     }
 
+    /// Set the running Forgejo's StartedAt, as the docker stub answers
+    /// it, to `when` — in docker's own shape, nanoseconds and a Z.
+    fn started_at(&self, when: &str) {
+        let out = Command::new("date")
+            .args(["-u", "-d", when, "+%Y-%m-%dT%H:%M:%S.%NZ"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "date -d {when}");
+        write_file(
+            &self.root.join("started"),
+            &String::from_utf8_lossy(&out.stdout),
+        );
+    }
+
     /// The state a finished move leaves — made by RUNNING the move here,
     /// never typed — with its marker two days old, so the 24 h soak has
     /// passed. The slack floor is 0, so the free-space proof holds the
@@ -2616,6 +2690,7 @@ impl Case {
             r.text()
         );
         c.age_marker("2 days ago");
+        c.started_at("2 days ago");
         write_exec(&c.bin.join("df"), STUB_DF_AFTER_DELETE);
         std::fs::remove_file(&c.calls).unwrap();
         let pre = c.pre().display().to_string();
@@ -2712,8 +2787,21 @@ fn the_signed_delete_removes_only_the_pre_move_copy_and_proves_the_space_came_ba
     assert_eq!(std::fs::read_to_string(&c.mounts).unwrap(), mounts);
     assert!(c.src.is_dir(), "{text}");
     assert_eq!(c.running(), "true", "{text}");
-    assert!(!c.hold.exists(), "the delete held the converge:\n{text}");
+    // The converge is held across the act and the proof read after it
+    // (review of 192a9003, finding 3) — a converge restarting Forgejo
+    // mid-delete would red that proof once the copy is gone — and the
+    // hold is released when the run ends.
+    assert!(
+        !c.hold.exists(),
+        "the delete left the converge held:\n{text}"
+    );
     let calls = c.calls();
+    let held = format!("held=forgejo-data-delete-{}", &p.plan_sha()[..12]);
+    assert!(
+        calls[c.call_last("df ")].ends_with(&held),
+        "the free-space proof after the delete ran with the converge not held by it:\n{}",
+        calls.join("\n")
+    );
     assert!(
         !calls.iter().any(|l| l.starts_with("docker compose -f")
             && (l.contains(" stop ") || l.contains(" start "))),
@@ -2763,6 +2851,88 @@ fn the_delete_waits_out_the_soak() {
     let (c, _) = Case::moved("del-soak");
     c.age_marker("23 hours ago");
     c.refused(&["--plan-delete"], "soak");
+}
+
+/// The soak counts from SERVING, not from the marker alone (review of
+/// 192a9003, finding 6). The marker is written before the rename, so a
+/// move whose proof stopped Forgejo, started again by restart-forgejo
+/// days later, would have had its soak counted from a copy not yet
+/// served. The running Forgejo's StartedAt dates the serving; the later
+/// of the two is what the 24 h run from, and the plan names both.
+#[test]
+fn the_soak_counts_from_when_forgejo_began_serving_the_moved_copy() {
+    let (c, _) = Case::moved("del-soak-serving");
+    c.started_at("1 hour ago");
+    c.refused(&["--plan-delete"], "soak");
+
+    let (c, _) = Case::moved("del-soak-served");
+    c.started_at("30 hours ago");
+    let p = c.run(&["--plan-delete"]);
+    assert_eq!(p.code, 0, "{}", p.text());
+    let plan: serde_json::Value = serde_json::from_str(&p.out).unwrap();
+    let started = plan["served_marker"]["forgejo_started_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the plan does not name when Forgejo started:\n{}", p.out));
+    assert_eq!(
+        plan["served_marker"]["soak_counts_from"], started,
+        "the later of the marker and the start is the start here:\n{}",
+        p.out
+    );
+
+    // A StartedAt that does not read as a time is a refusal, never a
+    // soak passed.
+    let (c, _) = Case::moved("del-soak-unreadable");
+    write_file(&c.root.join("started"), "yesterday-ish\n");
+    c.refused(&["--plan-delete"], "StartedAt");
+}
+
+/// The mount table is read once at startup, and the write's du and find
+/// walk the whole copy (~25 GB) before the rename. A mount that appears
+/// beneath the copy meanwhile is caught by reading the table AGAIN, just
+/// before the rename, and the delete refuses with nothing renamed or
+/// deleted (review of 192a9003, finding 1).
+#[test]
+fn the_delete_reads_the_mount_table_again_before_the_rename() {
+    let (c, _) = Case::moved("del-mount-meanwhile");
+    let hash = c.run(&["--plan-delete"]).plan_sha();
+    // du runs inside the write's observation, after the table was read.
+    write_exec(
+        &c.bin.join("du"),
+        "#!/bin/sh\n[ -n \"${STUB_MOUNT_DURING_DU:-}\" ] && echo \"$STUB_MOUNT_DURING_DU\" >> \"$STUB_MOUNTS\"\nPATH=\"${PATH#*:}\" exec du \"$@\"\n",
+    );
+    let beneath = format!("{}/gitea/packages", c.pre().display());
+    let c = c.with("STUB_MOUNT_DURING_DU", &beneath);
+    std::fs::remove_file(&c.calls).unwrap();
+    c.refused(&["--delete", &hash], "changed since");
+    assert!(c.pre().join("gitea/packages/ab/cd/blob").is_file());
+    assert!(!c.doomed().exists());
+}
+
+/// The environment may lower the slack floor (the fake's few kilobytes
+/// need it) but never raise it: a floor from the runner's environment
+/// larger than the copy made the growth proof require nothing (review
+/// of 192a9003, finding 4). And whatever the floor, the growth required
+/// is at least half the copy.
+#[test]
+fn the_slack_floor_cannot_excuse_the_growth_proof() {
+    let (c, _) = Case::moved("del-slack-raised");
+    let c = c.with("BOSS_MOVE_DELETE_SLACK_FLOOR", "1000000000000000");
+    c.refused(&["--plan-delete"], "slack floor");
+
+    let (c, _) = Case::moved("del-slack-default");
+    let c = c.with("BOSS_MOVE_DELETE_SLACK_FLOOR", "2147483648");
+    let p = c.run(&["--plan-delete"]);
+    assert_eq!(p.code, 0, "{}", p.text());
+    let plan: serde_json::Value = serde_json::from_str(&p.out).unwrap();
+    let bytes = plan["delete"]["allocated_bytes"].as_u64().unwrap();
+    let need = plan["free_space"]["must_grow_by_at_least_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        bytes > 0 && need * 2 >= bytes,
+        "a 2 GiB floor over a {bytes}-byte copy requires only {need} bytes of growth:\n{}",
+        p.out
+    );
 }
 
 #[test]
@@ -2878,6 +3048,28 @@ fn the_delete_refuses_every_state_it_cannot_vouch_for() {
                 vec![]
             },
             "is not mounted",
+        ),
+        // A mount stacked on the bind: only the first findmnt line at
+        // $SRC used to be judged (review of 192a9003, finding 2).
+        (
+            "stacked-on-the-bind",
+            |c| {
+                let mut m = std::fs::read_to_string(&c.mounts).unwrap();
+                m.push_str(&format!("{}\n", c.src.display()));
+                write_file(&c.mounts, &m);
+                vec![]
+            },
+            "not exactly one",
+        ),
+        // A top-level name the listing cannot carry: it used to be
+        // dropped from the signed plan in silence (finding 5).
+        (
+            "a-name-with-a-newline",
+            |c| {
+                put(&c.pre().join("odd\nname"), "x\n");
+                vec![]
+            },
+            "listing",
         ),
         (
             "no-bind-line",
@@ -2998,9 +3190,9 @@ fn the_delete_refuses_every_state_it_cannot_vouch_for() {
 }
 
 /// THE DELETE, read off the file: the one `rm -rf` of data is the plan's
-/// own array, it follows the rename, and from the first mutation on no
-/// failure claims "nothing was changed" — and nothing in it stops,
-/// starts or holds anything.
+/// own array, it follows the hold, the second read of the mount table
+/// and the rename, and from the first mutation on no failure claims
+/// "nothing was changed" — and nothing in it stops or starts Forgejo.
 #[test]
 fn the_delete_renames_then_removes_and_never_touches_forgejo() {
     let lines = code_lines(SCRIPT);
@@ -3018,13 +3210,19 @@ fn the_delete_renames_then_removes_and_never_touches_forgejo() {
             .find(|&i| is_code(&lines[i]) && lines[i].contains(needle))
             .unwrap_or_else(|| panic!("delete_write has no code line with {needle:?}"))
     };
+    // The hold, then the mount table read again, both before the first
+    // mutation; the hold released only after the proof read after it
+    // (review of 192a9003, findings 1 and 3).
     let order = [
         at("[[ \"$ROOT_BEFORE\" =~ ^[0-9]+$ ]]"),
+        at("place_hold"),
+        at("mounts_unmoved"),
         at("STAGE=deleting"),
         at("\"${RENAME[@]}\""),
         at("\"${REMOVE[@]}\""),
         at("root_avail"),
         at("delete_legs"),
+        at("release_own_hold"),
         at("STAGE=done"),
     ];
     assert!(
@@ -3037,7 +3235,6 @@ fn the_delete_renames_then_removes_and_never_touches_forgejo() {
         for banned in [
             "stop -t",
             "start \"$SERVICE\"",
-            "place_hold",
             "stop_then_fail",
             "proof_fail",
         ] {

@@ -28,6 +28,8 @@
     etaDetail,
     etaReading,
     fetchYardStatus,
+    foldNow,
+    heldCarReasonCell,
     heldCarOwed,
     heldCarOwedSummary,
     journeyText,
@@ -38,7 +40,10 @@
     safeSaysNo,
     shortSha,
     trainTone,
+    unfoldAsk,
+    unfoldSaid,
     type HeldCar,
+    type UnfoldAsk,
     type YardStatus,
   } from './yard-status';
   import { safeLinkHref } from '@boss/web-kit/links';
@@ -50,7 +55,9 @@
   // existing row, so focus follows the link without resetting on each read.
   function focusHeldRow(row: HTMLTableRowElement, selected: boolean) {
     function show(targeted: boolean) {
-      if (!targeted) return;
+      // Focus already inside the row is someone using it: the first poll
+      // after the link took it out of the undo's reason mid-sentence.
+      if (!targeted || row.contains(document.activeElement)) return;
       row.focus({ preventScroll: true });
       row.scrollIntoView({ block: 'nearest' });
     }
@@ -63,8 +70,17 @@
   // arrived — formatRelative takes `now` explicitly, no hidden wallclock.
   let loadedAt = $state<Date>(new Date());
 
+  // A read started before a write must not land over one started after it:
+  // the row would go back to saying what the write changed.
+  let begun = 0;
+  let drawn = 0;
+
   async function refresh(): Promise<void> {
-    status = await fetchYardStatus();
+    const mine = ++begun;
+    const read = await fetchYardStatus();
+    if (mine < drawn) return;
+    drawn = mine;
+    status = read;
     loadedAt = new Date();
   }
 
@@ -127,9 +143,72 @@
     confirming = null;
     await refresh();
   }
+
+  // UNDO A FOLD, FROM THE ROW (design 2f75d67d Q1, backlog 6e6ab9ac).
+  // The one door `boss car fold --undo` also calls, offered where the row
+  // says the car is folded and, as Release is, to a platform-admin
+  // session. The page judges nothing else: the carrier's landing and the
+  // car's reservation are the door's to refuse.
+  /** The fold whose reason is being asked for. The carrier is the one the
+   *  row showed when it was opened, so the form closes when that fold is
+   *  no longer the one standing. */
+  let undoing = $state<Readonly<{ id: string; into: string }> | null>(null);
+  let undoWhy = $state('');
+  /** The car whose undo is in flight, through the read that follows it. */
+  let undoBusy = $state<string | null>(null);
+  type UndoAnswer = Readonly<{ car: string; ask: UnfoldAsk; ok: boolean; text: string }>;
+  let undone = $state<Readonly<Record<string, UndoAnswer>>>({});
+
+  async function undoFold(h: HeldCar, ask: UnfoldAsk): Promise<void> {
+    undoBusy = h.id;
+    // A release refused because the car was folded is not this row's news
+    // once the fold is undone, and it would keep Release off the row.
+    const { [h.id]: _refused, ...others } = released;
+    released = others;
+    const asked = { car: h.branch ?? h.id, ask };
+    try {
+      const r = await fetch(`/api/jobs/${encodeURIComponent(h.id)}/unfold`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(ask),
+      });
+      undone = { ...undone, [h.id]: { ...asked, ok: r.ok, text: unfoldSaid(r.ok, r.status, await r.text()) } };
+    } catch (e) {
+      // No answer is not a refusal: the read below says what the car is.
+      const why = e instanceof Error ? e.message : String(e);
+      undone = { ...undone, [h.id]: { ...asked, ok: false, text: `no answer from the door: ${why}` } };
+    }
+    undoing = null;
+    await refresh();
+    undoBusy = null;
+  }
+
+  function askWhy(h: HeldCar, into: string): void {
+    undoWhy = undone[h.id]?.ask.why ?? '';
+    undoing = { id: h.id, into };
+  }
+
+  const takeFocus = (el: HTMLElement): void => el.focus();
 </script>
 
+{#snippet undoAnswer(id: string, a: UndoAnswer)}
+  <div class="ys-undo-answer">
+    <div class={a.ok ? 'ys-match' : 'ys-mismatch'}>{a.text}</div>
+    <div class="ys-dim">{undoBusy === id ? 'reading the car again…' : foldNow(status, id)}</div>
+  </div>
+{/snippet}
+
 <div class="ys-root" data-yard-status={part}>
+  <!-- An undo's answer whose row is not drawn: the car left the held lane,
+       or the read after it failed. It is said here rather than lost. -->
+  {#if part === 'dock'}
+    {#each Object.entries(undone) as [id, a] (id)}
+      {#if status.kind !== 'ready' || !status.data.held_cars.some((h) => h.id === id)}
+        <div class="ys-mono">{a.car}</div>
+        {@render undoAnswer(id, a)}
+      {/if}
+    {/each}
+  {/if}
   {#if status.kind === 'loading'}
     <p class="ys-quiet">Reading the yard status…</p>
   {:else if status.kind === 'failed'}
@@ -190,7 +269,7 @@
                   blocked since {formatRelative(t.block.since, loadedAt)}
                 </div>
               {/if}
-              {#if t.block.kind === 'stalled'}
+              {#if t.block.kind === 'stalled' || t.block.kind === 'pre-pr-stalled'}
                 <div class="ys-block-since">
                   stalled since {formatRelative(t.block.since, loadedAt)}
                 </div>
@@ -287,13 +366,48 @@
           {#each s.held_cars as h (h.id)}
             {@const d = h.release ?? null}
             {@const owed = heldCarOwed(h)}
+            {@const cell = heldCarReasonCell(h)}
             {@const answer = released[h.id]}
+            {@const undo = undone[h.id]}
+            {@const into = h.folded_into ?? null}
             <tr tabindex={h.id === heldCar ? -1 : undefined} use:focusHeldRow={h.id === heldCar}>
               <td>
                 <div>{h.title}</div>
                 {#if h.branch}<div class="ys-mono ys-dim">{h.branch}</div>{/if}
               </td>
-              <td>{h.reason}</td>
+              <td>
+                <!-- Review 0ff9804f F1: the fold door's own reason gives way to the
+                     orphaned-carrier line when its carrier was spent. -->
+                {#if cell.reason !== null}{cell.reason}{/if}
+                {#if cell.fold}<div class="ys-mismatch ys-fold">{cell.fold}</div>{/if}
+                <!-- Under the line that names the road back, and in this column
+                     rather than the last one: at a phone's width the table
+                     runs past the screen and the last column with it. -->
+                {#if undo}{@render undoAnswer(h.id, undo)}{/if}
+                {#if privileged && into}
+                  {#if undoing?.id === h.id && undoing.into === into}
+                    {@const ask = unfoldAsk(into, undoWhy)}
+                    <div class="ys-undo">
+                      <label>
+                        Why these two changes no longer land together
+                        <textarea rows="3" bind:value={undoWhy} disabled={undoBusy !== null} use:takeFocus></textarea>
+                      </label>
+                      <div class="ys-dim">The car stays held at the dock.</div>
+                      <button type="button" class="ys-btn ys-btn-go" disabled={ask === null || undoBusy !== null} onclick={() => ask && void undoFold(h, ask)}>
+                        {undoBusy === h.id ? 'Undoing…' : 'Undo this fold'}
+                      </button>
+                      <button type="button" class="ys-btn" disabled={undoBusy !== null} onclick={() => (undoing = null)}>Cancel</button>
+                    </div>
+                  {:else}
+                    <button type="button" class="ys-btn" disabled={undoBusy !== null} onclick={() => askWhy(h, into)}>Undo fold</button>
+                  {/if}
+                {:else if privileged && undo && !undo.ok}
+                  <!-- The door finishes an undo it stopped part-way when it is
+                       sent the same ask again (http/unfold.rs), and the row no
+                       longer names the carrier to ask about. -->
+                  <button type="button" class="ys-btn" disabled={undoBusy !== null} onclick={() => void undoFold(h, undo.ask)}>Send the same undo again</button>
+                {/if}
+              </td>
               <td class="ys-review">
                 {#if owed}<div>{owed}</div>{/if}
                 {#if d === null}
@@ -495,6 +609,8 @@
   .ys-match { color: var(--ok); font-size: 12px; }
   .ys-mismatch { color: var(--warn); font-size: 12px; }
   .ys-act { white-space: nowrap; }
+  .ys-undo, .ys-undo-answer { white-space: normal; max-width: 48ch; font-size: 12px; overflow-wrap: anywhere; }
+  .ys-undo textarea { display: block; width: 100%; min-width: 200px; box-sizing: border-box; margin: 4px 0; font: inherit; }
   .ys-release-all { margin: 8px 0 12px; font-size: 13px; }
   .ys-release-list { margin: 4px 0 8px; padding-left: 18px; }
   .ys-release-list li { margin-bottom: 6px; }

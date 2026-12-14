@@ -97,7 +97,7 @@ def shared_checkout_refusal(tool, inherited, cwd=None):
     """wt-cargo's own shared-checkout guard (backlog 916fe290), at this door.
 
     Backlog c02f30c5: with isolation on, wt-cargo forwards here BEFORE its
-    guard runs, the worker plan carries no BOSS_AGENT_RUN, and the
+    guard runs, the worker environment carries no BOSS_AGENT_RUN, and the
     worker's source is not the shared shape — so the guard never fires.
     The controller's cwd binding does not cover it: the shared checkout is
     itself bound (the doors run from it, 7dd185c6), so a builder whose cd
@@ -199,16 +199,13 @@ def tool_plan(generation, tool, args, inherited):
     for key in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "KUBERNETES_SERVICE_PORT_HTTPS"):
         if key in inherited:
             env[key] = inherited[key]
+    # The trusted controller checks the named run against its worker
+    # ownership records. This is routing input and stays off the worker.
+    if tool in ("wt-cargo", "wt-web", "dev-build") and "BOSS_AGENT_RUN" in inherited:
+        env["BOSS_AGENT_RUN"] = inherited["BOSS_AGENT_RUN"]
     if tool in ("wt-cargo", "wt-web"):
         return [*controller, "exec-auto", "--", "/workspace/source/infra/dev/" + tool, *args], env
     if tool == "dev-build":
-        # Backlog 14849e85: the run the caller names on the line is the
-        # controller's ownership claim on the worker a hand exec, put or
-        # exec-auto moves (a seat's cwd is not state it holds between
-        # calls). It is a claim the controller checks against its own
-        # run-owner records, never a signer, and it reaches no worker.
-        if "BOSS_AGENT_RUN" in inherited:
-            env["BOSS_AGENT_RUN"] = inherited["BOSS_AGENT_RUN"]
         return [*controller, *args], env
     if tool == "boss" and (args[:1] == ["--built"] or inherited.get("BOSS_SHIM_BUILT")):
         candidate_args = args[1:] if args[:1] == ["--built"] else args

@@ -32,5 +32,7 @@ lenses read instead of recomputing (packet-loss.md, decided 9fb9904f).
 (Ratchet history: 50 -> 51, 2026-08-20, migration 152.)
 """
 schedule = { cadence = "daily", anchor_date = "2026-08-21" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "network.census"

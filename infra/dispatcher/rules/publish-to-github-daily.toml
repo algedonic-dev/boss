@@ -43,7 +43,8 @@ rather than derived.)
 # firing suppressed, as the guard would have suppressed it. The guard
 # stays: it is the cheap answer on the ordinary day, and the
 # cadence-silence sweep reads it (cadence_roster::parse_guard).
-version = 3
+version = 4
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 when = 'NOT open_publish_exists("github-mirror")'
 schedule = { cadence = "daily", anchor_date = "2026-08-15" }
 [[rule.do]]

@@ -583,6 +583,7 @@ async fn run_server<R: JobsRepository + 'static>(
                 role_mode.clone(),
             ),
         )),
+        routing_draft_roles: Some(role_source.clone()),
     };
     let state = Arc::new(state);
     // The mover loop beside the routes: one per replica, reading the
@@ -717,6 +718,47 @@ async fn run_server<R: JobsRepository + 'static>(
             stations,
         },
     ));
+    // The observer grant door (design 38d4db5b Q2, backlog 7bfa8db1): one
+    // adapter's lifecycle observer is granted on the platform owner's
+    // passkey approval of exactly that grant — a `grant-lifecycle-observer`
+    // ops-request, read under lock, judged and spent once in the grant's
+    // own transaction — never on the caller's asserted name. The runner
+    // files it (infra/ops/verbs/grant-lifecycle-observer.json); the
+    // executors are read from the same agents registry the login door
+    // resolves through. It moves no live executor. Mounted here once, and
+    // only beside that verb (the_observer_grant_door_waits_for_its_ingress).
+    info!(
+        path = boss_jobs::root_invocation::observer::http::GRANTS_PATH,
+        "observer grant door mounted (the owner's passkey approval is the grantor)"
+    );
+    app = app.merge(boss_jobs::root_invocation::observer::http::router(
+        boss_jobs::root_invocation::observer::http::ObserverGrantsApiState {
+            writer: boss_jobs::root_invocation::observer::postgres::PgObserverGrantWriter::new(
+                role_pool.clone(),
+            ),
+            executors: Arc::new(
+                boss_jobs::root_invocation::observer::EveryRegisteredAgent::new(agents.clone()),
+            ),
+        },
+    ));
+    // The launch route (design b1a57de0, option A, David 2026-12-13;
+    // backlog 7bfa8db1): a factory seat's launcher files the launch it
+    // saw the API server answer, as the launcher the launcher credential
+    // door below authenticated and as nobody else. Until the broker's
+    // launcher Secret exists that door resolves no one, so every filing
+    // is refused before the store is touched.
+    info!(
+        path =
+            boss_jobs::root_invocation::observer::factory_pod::launch_record::route::LAUNCHES_PATH,
+        "launch route mounted (only a presented launcher credential files a launch)"
+    );
+    app = app.merge(
+        boss_jobs::root_invocation::observer::factory_pod::launch_record::route::router(
+            boss_jobs::root_invocation::observer::factory_pod::launch_record::route::LaunchRecordsApiState {
+                pool: role_pool.clone(),
+            },
+        ),
+    );
     // The departments the departments registry holds (the table, not
     // the employee Class drawer — backlog 80a77466), and which of the
     // six template parts each has (design 3613f0af, backlog 1dffde5d) —
@@ -789,6 +831,39 @@ async fn run_server<R: JobsRepository + 'static>(
         boss_jobs::runner_credential::WHOAMI_PATH,
     );
     let app = boss_jobs::runner_credential::mount(app, runner_slots);
+    // The observer credential door (design 38d4db5b Q1, David 2026-12-08;
+    // backlog 7bfa8db1): a lifecycle observer that PRESENTS its adapter's
+    // credential is known as observer:<adapter>. It refuses nothing and
+    // confers no writer, role or grant; with no observer Secret mounted
+    // every request passes with no observer, as before.
+    let observer_slots = boss_jobs::observer_credential::dir();
+    info!(
+        dir = %observer_slots.display(),
+        "observer credential door mounted: {} resolves to observer:<adapter> (+ GET {})",
+        boss_jobs::observer_credential::HEADER,
+        boss_jobs::observer_credential::WHOAMI_PATH,
+    );
+    let observer_gate_door = boss_jobs::observer_credential::gate_door(observer_slots.clone());
+    let app = boss_jobs::observer_credential::mount(app, observer_slots);
+    // The launcher credential door (design b1a57de0, option A, David
+    // 2026-12-13; backlog 7bfa8db1): a factory seat's launcher that
+    // PRESENTS its adapter's credential is known as launcher:<adapter>,
+    // read only by the launch route. It refuses nothing and confers no
+    // writer, role or grant; with no launcher Secret mounted every request
+    // passes with no launcher, as before.
+    let launcher_slots = boss_jobs::launcher_credential::dir();
+    info!(
+        dir = %launcher_slots.display(),
+        "launcher credential door mounted: {} resolves to launcher:<adapter> (+ GET {})",
+        boss_jobs::launcher_credential::HEADER,
+        boss_jobs::launcher_credential::WHOAMI_PATH,
+    );
+    // The same slot directory is the machine gate's launcher door below:
+    // the launcher's credential, presented alone, passes the gate on the
+    // launch route and its whoami read and nowhere else (review f8d0b4f7
+    // F1), so the launcher never needs the estate token every seat holds.
+    let launcher_gate_door = boss_jobs::launcher_credential::gate_door(launcher_slots.clone());
+    let app = boss_jobs::launcher_credential::mount(app, launcher_slots);
     info!(
         "broker-stage door mounted: {} is taken off every request; {}",
         boss_jobs::credentials::broker_stage::HEADER,
@@ -834,6 +909,7 @@ async fn run_server<R: JobsRepository + 'static>(
         &["/api/jobs/health"],
         Some(gate_recorder),
         timing,
+        vec![launcher_gate_door, observer_gate_door],
     );
 
     let role_refresh = tokio::spawn(roles.run_refresh_loop(

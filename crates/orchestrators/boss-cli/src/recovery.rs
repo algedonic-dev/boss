@@ -2244,15 +2244,12 @@ mod tests {
             fact(backups, "Offsite dumps kept"),
             &Value::Text("21".into())
         );
-        // 06fea058 retains the verified anchor independently of this
-        // count of OTHER candidates. The sheet must not call it days
-        // or count the protected copy twice.
+        // Design 4432148f Q1 (2026-12-07): the volume keeps two dumps,
+        // the verified .latest and tonight's. The sheet must not call
+        // it days (06fea058), and it reads the count the prune uses.
         assert_eq!(
-            fact(
-                backups,
-                "Other existing dump candidates retained beside verified .latest"
-            ),
-            &Value::Text("1".into())
+            fact(backups, "Dumps kept on the volume after each nightly run"),
+            &Value::Text("2".into())
         );
         let text = r.facts_text();
         assert!(text.contains("protected until the new dump verifies and is published"));
@@ -2307,6 +2304,44 @@ mod tests {
         }
     }
 
+    /// Backlog c8dd1293, design c950d7ca: "a copy nobody can restore from
+    /// is not a backup". The nightly ships the boss-auth volume's archive,
+    /// encrypted with age, beside the dump; the backups road prints how
+    /// many the bucket keeps, how to fetch one (read from the kit README's
+    /// step 6), and the recipient file it is encrypted to — never which
+    /// device holds the identity that opens it (Q3).
+    #[test]
+    fn the_backups_road_restores_the_encrypted_break_glass_archive() {
+        let r = tree_sheet();
+        let backups = road(&r, "restore-the-record");
+        assert_eq!(
+            fact(
+                backups,
+                "Encrypted break-glass credential archives kept in the bucket"
+            ),
+            &Value::Text("3".into())
+        );
+        assert_eq!(
+            fact(
+                backups,
+                "Fetch the encrypted break-glass credential archive"
+            ),
+            &Value::Text(
+                "gcloud storage cp \"gs://$(cat gcs/bucket)/boss-auth-<stamp>.tar.gz.age\" ."
+                    .into()
+            )
+        );
+        assert_eq!(
+            fact(backups, "The public age recipient"),
+            &Value::Text("infra/cluster/backup-recipient.txt".into())
+        );
+        let text = r.facts_text();
+        assert!(
+            text.contains("untar it into the boss-auth volume"),
+            "the road says where the decrypted archive goes"
+        );
+    }
+
     #[test]
     fn the_backup_retention_read_follows_the_count_and_refuses_a_moved_line() {
         let root = boss_testing::repo_root();
@@ -2320,19 +2355,19 @@ mod tests {
             .iter()
             .find(|line| {
                 line.label.as_deref()
-                    == Some("Other existing dump candidates retained beside verified .latest before next dump (maximum count)")
+                    == Some("Dumps kept on the volume after each nightly run (the verified .latest and tonight's among them)")
             })
             .expect("the recovery fact names the count's protected-anchor semantics");
         let pattern = line.pattern.as_deref().unwrap();
         let manifest = std::fs::read_to_string(root.join(line.file.as_ref().unwrap())).unwrap();
-        assert_eq!(capture(&manifest, pattern).unwrap(), "1");
+        assert_eq!(capture(&manifest, pattern).unwrap(), "2");
         let counting_line = manifest
             .lines()
-            .find(|line| line.contains("if [ \"$kept\" -lt 1 ]; then"))
+            .find(|line| line.trim() == "KEEP_DUMPS=2")
             .unwrap();
         assert_eq!(
             capture(
-                &manifest.replace(counting_line, &counting_line.replace("-lt 1", "-lt 3")),
+                &manifest.replace(counting_line, &counting_line.replace("=2", "=3")),
                 pattern
             )
             .unwrap(),

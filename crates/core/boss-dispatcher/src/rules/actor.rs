@@ -2,8 +2,11 @@
 //!
 //! ONE DEFINITION, in core. Per the rule-as-actor model in the
 //! dispatcher design doc: every dispatcher-fired write names the RULE
-//! as actor, with `executed_by = automation:dispatcher` distinct from
-//! `actor`, so the audit log says which registry row caused the write.
+//! as actor, so the audit log says which registry row caused the write.
+//! Which station's dispatcher row executed it is attribution, recorded
+//! on the firing record ([`super::attribution`]), and never reaches this
+//! header (design 3d91184f D3): the id stays `rule:<name>`, answered
+//! through the root row's family.
 //!
 //! This lived in `boss-dispatcher-handlers::handlers::common` until the
 //! rules runner itself needed to write (the dead-letter annotation in

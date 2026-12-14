@@ -54,6 +54,7 @@ title_template = "Crawl the playground"
 # dispatcher's executes-lane never nominates it to the agent and no
 # role queue lists it.
 audience = { individual = "automation:boss-step" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 fields = [{ name = "result", field_type = "string", required = true }]
 
 [[workflow.step]]

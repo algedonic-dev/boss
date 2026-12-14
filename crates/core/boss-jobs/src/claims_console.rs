@@ -8,6 +8,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 mod memory;
 pub use memory::InMemoryClaimsHistory;
@@ -16,9 +17,16 @@ mod postgres;
 #[cfg(feature = "postgres")]
 pub use postgres::PgClaimsHistory;
 #[cfg(feature = "postgres")]
+mod retention;
+#[cfg(feature = "postgres")]
 pub mod source;
 
-pub const LEASES_UNAVAILABLE: &str = "leases arrive with car 2b";
+/// Why a claim serves no `lease_remaining`: it records no resource
+/// acquisition, so it holds no pool units and no lease applies to it
+/// (design 4b7a304d, 2026-12-13). It said "leases arrive with car 2b"
+/// long after car 2b landed, which read as a lease still owed.
+pub const LEASES_UNAVAILABLE: &str =
+    "a claim with no resource acquisition holds no units and has no lease";
 
 /// The pre-commit statement budget every operation of the Postgres history
 /// spends across ALL its statements, measured from just before it opens its
@@ -47,6 +55,7 @@ mod roster_tests {
         let generic: BTreeSet<_> = [
             crate::events::JOB_CREATED,
             crate::events::JOB_UPDATED,
+            crate::events::JOB_CLOSED_OVER_BOUND,
             crate::events::STEP_CREATED,
             crate::events::STEP_UPDATED,
             crate::events::STATION_CLAIMED,
@@ -54,6 +63,14 @@ mod roster_tests {
         ]
         .into_iter()
         .collect();
+        // The filter below drops these from the comparison, so a state kind
+        // the source does not select is named here (backlog 0dae5378).
+        let read: BTreeSet<_> = super::source::selected_kinds().into_iter().collect();
+        assert_eq!(
+            generic.difference(&read).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "state kinds the native selection never reads"
+        );
         let selected: BTreeSet<_> = super::source::selected_kinds()
             .into_iter()
             .filter(|kind| !generic.contains(kind))
@@ -88,7 +105,7 @@ mod roster_tests {
                 original_group: None,
             };
             assert!(
-                !matches!(super::memory::projected_rows(&fact,None,None,None,None),Ok(rows) if rows.is_empty()),
+                !matches!(super::memory::projected_rows(&fact,None,None,None,None,None),Ok(rows) if rows.is_empty()),
                 "declared resource kind silently skipped by fold: {kind}"
             );
         }
@@ -147,11 +164,27 @@ pub struct ProjectionBasis {
     pub sequence_distance: Option<i64>,
     pub source_unavailable_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub retention: RetentionReading,
+    #[serde(default)]
     pub unknown_kinds: Vec<UnknownKind>,
     #[serde(default)]
     pub other_waits: Vec<OtherWait>,
     #[serde(default)]
     pub wait_attention: Vec<WaitAttention>,
+}
+/// Whether the projection still lets go of what its retention has expired
+/// (backlog b8622460: it did not, for an unknown time, and only a log line
+/// said so). Two instants and not one verdict: a pass that has never run is
+/// neither drained nor refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionReading {
+    /// When a pass last ran every rule and left nothing expired.
+    pub drained_at: Option<DateTime<Utc>>,
+    /// The first refused pass since then, how many there have been, and
+    /// what the newest one said. Null and zero once a pass drains again.
+    pub refused_since: Option<DateTime<Utc>>,
+    pub refusals: i64,
+    pub refusal: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OtherWait {
@@ -175,6 +208,7 @@ pub(super) fn projection_basis(
     cursor: ProjectionCursor,
     source: Option<SourceObservation>,
     failed: Option<DateTime<Utc>>,
+    retention: RetentionReading,
 ) -> ProjectionBasis {
     ProjectionBasis {
         generation: cursor.generation,
@@ -185,6 +219,7 @@ pub(super) fn projection_basis(
             .and_then(|s| s.audit_head.checked_sub(cursor.through))
             .filter(|d| *d >= 0),
         source_unavailable_at: failed,
+        retention,
         unknown_kinds: Vec::new(),
         other_waits: Vec::new(),
         wait_attention: Vec::new(),
@@ -210,6 +245,46 @@ pub struct HistoryBatch {
     pub through_at: DateTime<Utc>,
     pub facts: Vec<SequencedFact>,
 }
+
+/// D2 of design 834c9d5e (item 740b25b2). Timing evidence at the claims
+/// projection's cut. A resource lease bounds the reservation, and the
+/// fallback measures the age of the activation. Both are diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "basis", content = "deadline_at", rename_all = "kebab-case")]
+pub enum RunlessClaimTiming {
+    ResourceLease(DateTime<Utc>),
+    ClaimAgeFallback(DateTime<Utc>),
+}
+
+/// The exact activation whose recorded deadline elapsed at the claims
+/// reading's audit cut. This is observational evidence (834c9d5e D2).
+/// A release still needs current workflow authorization and a live fence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunlessClaimExpiry {
+    pub activation_seq: i64,
+    pub station_id: String,
+}
+
+/// WHY A CLAIM ITS CLOSED RUN LEFT STILL STANDS — the three holds the
+/// run-close release (`jobs.reclaim_abandoned_step`, closed mode) keeps
+/// by design, named so no reader re-derives them (item 740b25b2), in
+/// the order the release judges them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "kebab-case")]
+pub enum HeldFor {
+    /// A car's review step: the dock reads its edge to know whose
+    /// exact-head verdict stands (review d5811799).
+    ReviewEdge,
+    /// A packet the open car `car` carries ([`crate::car::carries`]):
+    /// the dock's rules move its step, not the release.
+    CarriedByCar { car: String },
+    /// A re-dispatch: the open run `run` names the same packet and step
+    /// while the edge still names the closed one
+    /// ([`crate::step_release::replaces_run`]; review f0961f0e F1). The
+    /// release leaves it to that run; its edge follows when it writes it.
+    ReplacedByRun { run: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenClaim {
     pub step_id: String,
@@ -222,9 +297,40 @@ pub struct OpenClaim {
     /// claim's fact, or `derived-from-id` for a claim recorded before it
     /// did — the backfill, which is this fold and never a hand row.
     pub executor_kind_basis: Option<String>,
-    /// Executing run edge recorded on the step at this cut, never actor inference.
+    /// Executing run recorded by the building activation or the step's
+    /// run edge at this cut, never inferred from its holder.
     pub run: Option<String>,
     pub run_unavailable: Option<String>,
+    /// Whether the run `run` names is still OPEN (design 834c9d5e D3,
+    /// item 740b25b2): `true` is work in progress, `false` a claim its
+    /// run left behind when it closed. `null` when the claim has no run
+    /// reference or its reference does not resolve to an agent-run packet.
+    /// The fold does not know it; the `GET /api/claims`
+    /// read fills it from the run packets themselves, so every reader
+    /// tells work from leftovers the same way instead of joining claims
+    /// to open runs on its own (measured 2026-12-01: about 50 of 56
+    /// claims named a closed run and every reader drew them as work).
+    #[serde(default)]
+    pub run_open: Option<bool>,
+    /// What holds a claim whose run has CLOSED (`run_open: false`), when
+    /// something does (item 740b25b2, evidence 20261207T2155Z): the
+    /// run-close release keeps a car's review edge, a step a newer open
+    /// run names, and a packet an open car carries on purpose, and
+    /// without this every reader drew those as leftovers. Absent on a
+    /// closed-run claim nothing holds — a leftover the release has yet to
+    /// reach — and on every claim whose run is open or unanswered. The
+    /// read judges a closed-run claim against the WHOLE open board or
+    /// fails, named (review f0961f0e F2), so an absent hold is never an
+    /// unread one. Filled by `GET /api/claims`, not the fold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_for: Option<HeldFor>,
+    /// Present for a runless robot claim whose activation, station and
+    /// timing basis are recorded, with no recorded native identity binding.
+    /// Workflow ownership and release authorization are judged separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runless_claim_timing: Option<RunlessClaimTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runless_claim_expiry: Option<RunlessClaimExpiry>,
     /// Original station-claim receipt provenance, never current membership.
     pub station: Option<String>,
     #[serde(default)]
@@ -267,6 +373,9 @@ pub struct PoolReading {
     pub pool: Option<PoolSpec>,
     pub reserved: Amount,
     pub failed_reservations: u64,
+    /// Attempt counts in the same window, split by the recorded refusal reason.
+    #[serde(default)]
+    pub refusals_by_reason: BTreeMap<String, u64>,
     pub releases: u64,
     pub state: RegionState,
     pub band: Option<String>,

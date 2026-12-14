@@ -3,6 +3,7 @@
 //! HTTP reads may prepare authorization, but only the repository transaction
 //! decides whether that prepared packet is still the eligible head.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use boss_core::job::{Job, JobStatus, Step, StepStatus};
@@ -11,6 +12,8 @@ use serde_json::Value;
 use crate::{
     port::{JobScope, JobsError},
     registry::WorkflowSpec,
+    selection_phases::{Phase, SelectionPhases},
+    selection_population::Packet,
     stations::StationSpec,
 };
 
@@ -216,6 +219,15 @@ pub enum SelectionResult {
     },
     Replayed(SelectionReceipt),
 }
+impl SelectionResult {
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Claimed { .. } => "claimed",
+            Self::Refused { .. } => "resource-refused",
+            Self::Replayed(_) => "replayed",
+        }
+    }
+}
 
 /// Only a server credential resolver constructs this identity. A mode
 /// observation by itself authenticates nobody, and no header deserializes it.
@@ -240,6 +252,9 @@ pub struct AuthenticatedSelectionIngress {
     /// judges a request that has already lost it, rather than the test
     /// waiting for a stall or a stalled drive deciding it (backlog d7e5b016).
     spent: std::time::Duration,
+    /// Where that budget went, for the refusal and the log (312c9917).
+    /// Every clone of this ingress writes the one account.
+    phases: SelectionPhases,
 }
 impl AuthenticatedSelectionIngress {
     pub(crate) fn from_credential(
@@ -253,6 +268,7 @@ impl AuthenticatedSelectionIngress {
             mode,
             budget: SELECTION_PRE_COMMIT_BUDGET,
             spent: std::time::Duration::ZERO,
+            phases: SelectionPhases::default(),
         }
     }
     /// Robot claims use the estate door and their own named identity (1f04d9c6,
@@ -275,6 +291,7 @@ impl AuthenticatedSelectionIngress {
             mode,
             budget: SELECTION_PRE_COMMIT_BUDGET,
             spent: std::time::Duration::ZERO,
+            phases: SelectionPhases::default(),
         })
     }
     /// A fixture's ingress clock: the admitted request reports `spent`
@@ -311,22 +328,38 @@ impl AuthenticatedSelectionIngress {
     pub fn deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::from_std(self.started()) + self.budget
     }
+    /// The pull is now in `phase`; the one before it has finished.
+    pub(crate) fn enter(&self, phase: Phase) {
+        self.phases.enter(self.started(), phase);
+    }
+    /// `error`, also naming where the budget went when the budget is what
+    /// ran out. Called once, by the door that answers the refusal.
+    pub(crate) fn name_phases(&self, error: JobsError) -> JobsError {
+        self.phases.named(self.started(), error)
+    }
+    /// The one server log line an answered pull leaves. Names and
+    /// milliseconds only: no packet, station or caller text.
+    pub(crate) fn log_answered(&self, request_id: uuid::Uuid, outcome: &'static str) {
+        let (total_ms, phases) = self.phases.answered();
+        tracing::info!(%request_id, outcome, total_ms, %phases, "station pull answered");
+    }
     /// Cancel only read-only HTTP preparation, never mutation or COMMIT.
     pub(crate) async fn prepare<T>(
         &self,
         read: impl std::future::Future<Output = T>,
     ) -> Result<T, JobsError> {
         let deadline = self.deadline();
+        let expired = || {
+            self.name_phases(JobsError::SelectionConflict(
+                "selection ingress deadline expired during preparation".into(),
+            ))
+        };
         if tokio::time::Instant::now() >= deadline {
-            return Err(JobsError::SelectionConflict(
-                "selection ingress deadline expired during preparation".into(),
-            ));
+            return Err(expired());
         }
-        tokio::time::timeout_at(deadline, read).await.map_err(|_| {
-            JobsError::SelectionConflict(
-                "selection ingress deadline expired during preparation".into(),
-            )
-        })
+        tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| expired())
     }
     pub fn observation(&self) -> Value {
         serde_json::json!({"actor_id": self.actor_id, "principal": self.principal, "host": self.host,
@@ -369,6 +402,20 @@ impl SelectionReceipt {
     }
     pub fn into_json(self) -> String {
         self.json
+    }
+
+    /// Whether this is the original of a pull that found the station
+    /// empty (design ecc45bb1 Q1, item 2ae53ee2): a version-2 receipt
+    /// whose outcome is `empty` and that names no packet, no claimed or
+    /// refused step and no refusal. It is the only original that may name
+    /// no packet, so the receipt door serves it to its actor without a
+    /// packet's read scope. Any other receipt naming none is broken.
+    pub fn is_empty_pull(&self) -> bool {
+        self.value["version"] == 2
+            && self.value["outcome"] == "empty"
+            && ["selected", "claimed_step", "refused_step", "refusal"]
+                .into_iter()
+                .all(|key| self.value.get(key).is_none())
     }
 
     /// Return the ORIGINAL artifact only when current policy reaches every
@@ -425,11 +472,20 @@ impl SelectionReceipt {
                 let count = digest.get("count").and_then(Value::as_u64).ok_or_else(|| {
                     JobsError::Storage("competitor digest lacks its count".into())
                 })?;
-                // The head always competes. Beyond it, every competitor
-                // passed `admitted_by` when it was read; a reader whose
-                // scope does not cover that one could be shown a packet it
-                // cannot read, so the replay refuses rather than redacts.
-                if count > 1 {
+                let named_beyond_head = self
+                    .pointer("/owner_consumption/population_read")
+                    .is_some_and(|read| {
+                        read.get("withheld_for_urgent").is_some()
+                            || read.get("unavailable_pins").is_some()
+                            || read["skipped_unavailable_pin"]
+                                .as_u64()
+                                .is_some_and(|count| count > 0)
+                    });
+                // Every competitor beyond the head, every counted skip and
+                // the urgent step that withheld standard work was read
+                // under `admitted_by`. Replay those counts and names only
+                // to a scope covering that population.
+                if count > 1 || named_beyond_head {
                     let admitted_by: JobScope =
                         serde_json::from_value(digest.get("admitted_by").cloned().ok_or_else(
                             || JobsError::Storage("competitor digest lacks its admission".into()),
@@ -437,7 +493,7 @@ impl SelectionReceipt {
                         .map_err(|error| JobsError::Storage(error.to_string()))?;
                     if !scope.covers(&admitted_by) {
                         return Err(JobsError::SelectionConflict(
-                            "original competitors were admitted under a read scope the current one does not cover".into(),
+                            "original selection population was read under a scope the current one does not cover".into(),
                         ));
                     }
                 }
@@ -553,6 +609,10 @@ pub struct NativeAuthorityObservation {
     pub(crate) observed_at: chrono::DateTime<chrono::Utc>,
     pub(crate) scope: JobScope,
     pub(crate) budget_hour: Option<Value>,
+    /// The open packets preparation read, for the claim to check by row
+    /// version under its locks instead of loading them all again. Never an
+    /// authority: without it the claim loads the whole population.
+    pub(crate) population: Option<std::sync::Arc<crate::selection_population::PreparedPopulation>>,
 }
 impl NativeAuthorityObservation {
     pub(crate) fn pull_executor(&self) -> PullExecutor {
@@ -1321,12 +1381,34 @@ pub struct TreeSelection {
     pub executor: PullExecutor,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PullExecutor {
     pub ids: Vec<String>,
     pub roles: Vec<String>,
     pub model: Option<String>,
     pub model_class: Option<String>,
+    /// The agent of the run each car's `agent_run` names, by car id, when
+    /// the selector read them (backlog 74515a2c, design efb0e44d car 1):
+    /// `Some` judges a review by the car's latest editor, as the claim door
+    /// does, so the pull never offers a step its door refuses. `None` for a
+    /// reader that did not read the runs: `built_by` alone, as before.
+    /// Not serialized: a fact the selector read, not part of who pulls.
+    #[serde(skip)]
+    pub run_agents: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Two executors are the same PULLER when they name the same actor:
+/// ids, roles and model. `run_agents` is a fact the selector read about
+/// the candidates, not who pulls, so the native and policy commits that
+/// compare the selection's executor with the one they re-derive from the
+/// actor (which reads no runs) judge identity alone.
+impl PartialEq for PullExecutor {
+    fn eq(&self, other: &Self) -> bool {
+        self.ids == other.ids
+            && self.roles == other.roles
+            && self.model == other.model
+            && self.model_class == other.model_class
+    }
 }
 
 impl PullExecutor {
@@ -1353,6 +1435,7 @@ impl PullExecutor {
             roles,
             model: agent.map(|row| row.default_model.clone()),
             model_class: agent.and_then(|row| row.model_class.clone()),
+            run_agents: None,
         }
     }
     pub fn is(&self, holder: &str) -> bool {
@@ -1442,7 +1525,15 @@ impl PullExecutor {
         {
             return false;
         }
-        if reviews_its_own_build(job, step, |id| self.is(id)).is_some() {
+        // The claim door's own judgement (design efb0e44d car 1): with the
+        // runs read, the car's latest editor; without, `built_by` alone.
+        let run = match &self.run_agents {
+            Some(agents) => crate::eligibility::RunFact::Read(
+                agents.get(&job.id.to_string()).map(String::as_str),
+            ),
+            None => crate::eligibility::RunFact::NotRead,
+        };
+        if crate::eligibility::review_refusal(job, step, run, |id| self.is(id)).is_some() {
             return false;
         }
         self.refusal(
@@ -1472,52 +1563,126 @@ impl PullExecutor {
 ///
 /// `step` is read as resolved ([`crate::agent_spec::resolved`]): the
 /// queue and the door agree on which steps are reviews.
+///
+/// Since design efb0e44d car 1 this is [`crate::eligibility::review_refusal`]
+/// for a reader that holds only the car ([`RunFact::NotRead`]): `built_by`
+/// alone. The claim door and the station pull read the car's run and judge
+/// its latest editor.
+///
+/// [`RunFact::NotRead`]: crate::eligibility::RunFact::NotRead
 pub fn reviews_its_own_build<'a>(
     job: &'a Job,
     step: &Step,
     is: impl Fn(&str) -> bool,
 ) -> Option<&'a str> {
-    let reviewer = step
-        .metadata
-        .get(crate::agent_spec::PROFILE_KEY)
-        .and_then(Value::as_str)
-        == Some("reviewer");
-    if !reviewer {
-        return None;
+    match crate::eligibility::review_refusal(job, step, crate::eligibility::RunFact::NotRead, is) {
+        Some(crate::eligibility::NotOffered::IsLatestEditor(editor)) => Some(editor.actor),
+        _ => None,
     }
-    job.metadata
-        .get(crate::car::BUILT_BY)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|builder| !builder.is_empty() && is(builder))
+}
+
+/// The packets of a population however its reader holds them: its own, or
+/// preparation's beside the few the claim loaded again (312c9917).
+fn whole<'a, P: Borrow<Packet> + 'a>(packets: &'a [P]) -> impl Iterator<Item = &'a Packet> {
+    packets.iter().map(Borrow::borrow)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn head_in_tree(
+pub(crate) fn head_in_tree<P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
-    packets: &[(Job, Vec<Step>)],
+    packets: &[P],
     inputs: &TreePullInputs,
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    competitors_in_tree(station, scope, active, packets, inputs, executor, now)
-        .map(|competitors| competitors.into_iter().next())
+    let population = competitors_in_tree(station, scope, active, packets, inputs, executor, now)?;
+    // Judged before the unavailable pins: this queue is known not to be
+    // empty, so nothing is left for them to put in doubt.
+    if population.eligible.is_empty()
+        && let Some(work) = population.withheld
+    {
+        return Err(JobsError::WithheldForUrgent(
+            crate::urgent_first::WithheldPull {
+                station: station.name.clone(),
+                work,
+            },
+        ));
+    }
+    let skipped = &population.unavailable_pins;
+    if population.eligible.is_empty() && skipped.count > 0 {
+        let omission = if skipped.names_omitted {
+            " (some names omitted)"
+        } else {
+            ""
+        };
+        return Err(JobsError::SelectionConflict(format!(
+            "no eligible packet at {}; cannot establish an empty queue: {} scoped packets have unavailable exact protocol pins {:?}{omission}",
+            station.name,
+            skipped.count,
+            skipped.names(),
+        )));
+    }
+    Ok(population.eligible.into_iter().next())
+}
+
+struct SelectionPopulation<'a> {
+    eligible: Vec<(Job, Step)>,
+    unavailable_pins: UnavailablePins<'a>,
+    /// What urgent-first took out of `eligible` ([`urgent_first`]).
+    withheld: Option<crate::urgent_first::Withheld>,
+}
+
+// Bound both the sample and the bytes copied per name. An omitted name
+// still counts toward the total, and the receipt says the sample is partial.
+const MAX_UNAVAILABLE_PIN_NAMES: usize = 8;
+const MAX_UNAVAILABLE_PIN_KIND_BYTES: usize = 128;
+
+#[derive(Default)]
+struct UnavailablePins<'a> {
+    count: usize,
+    sample: BTreeSet<(&'a str, i32)>,
+    names_omitted: bool,
+}
+
+impl<'a> UnavailablePins<'a> {
+    fn record(&mut self, job: &'a Job) {
+        self.count += 1;
+        if job.kind.len() > MAX_UNAVAILABLE_PIN_KIND_BYTES {
+            self.names_omitted = true;
+            return;
+        }
+        self.sample
+            .insert((job.kind.as_str(), job.workflow_version));
+        if self.sample.len() > MAX_UNAVAILABLE_PIN_NAMES {
+            // Keep the same sample regardless of the packet read order.
+            self.sample.pop_last();
+            self.names_omitted = true;
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.sample
+            .iter()
+            .map(|(kind, version)| format!("{kind}@v{version}"))
+            .collect()
+    }
 }
 
 /// Every packet that competed for the head of a tree pull, in queue
-/// order, each with the step it would have claimed. A packet absent from
-/// this list yielded no candidate, so it cannot change which one heads it.
-fn competitors_in_tree(
+/// order, each with the step it would have claimed. Capture scoped packets
+/// whose exact pins are unavailable and whose routing therefore cannot be
+/// judged.
+fn competitors_in_tree<'a, P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
-    packets: &[(Job, Vec<Step>)],
+    packets: &'a [P],
     inputs: &TreePullInputs,
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(Job, Step)>, JobsError> {
+) -> Result<SelectionPopulation<'a>, JobsError> {
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
     })?;
@@ -1528,8 +1693,9 @@ fn competitors_in_tree(
         .flat_map(|node| node.station.id.into_iter().chain([node.station.name]))
         .collect();
     let mut candidates = Vec::new();
+    let mut unavailable_pins = UnavailablePins::default();
     let mut seen = std::collections::BTreeSet::new();
-    for (job, steps) in packets {
+    for (job, steps) in whole(packets) {
         if !seen.insert(job.id.to_string()) {
             return Err(JobsError::SelectionConflict(
                 "duplicate selection packet".into(),
@@ -1547,16 +1713,17 @@ fn competitors_in_tree(
         if inputs.declined.contains(job.id.inner().as_uuid()) {
             continue;
         }
-        let protocol = inputs
+        let Some(protocol) = inputs
             .protocols
             .iter()
             .find(|row| row.kind == job.kind && row.version == job.workflow_version)
-            .ok_or_else(|| {
-                JobsError::SelectionConflict(format!(
-                    "pinned protocol {}@v{} unavailable for tree selection",
-                    job.kind, job.workflow_version
-                ))
-            })?;
+        else {
+            // A newly admitted or repinned packet can arrive in the writer's
+            // population without a prepared definition to compare under its
+            // fence. A packet needs its exact pinned definition to compete.
+            unavailable_pins.record(job);
+            continue;
+        };
         let mut resolved = crate::agent_spec::resolved_steps(steps, active.get(&job.kind));
         resolved.sort_by_key(|step| (step.sort_order, step.id.to_string()));
         let mut step_ids = std::collections::BTreeSet::new();
@@ -1570,6 +1737,7 @@ fn competitors_in_tree(
         if let Some(selected) = resolved.iter().find(|step| {
             step.status == StepStatus::Ready
                 && !crate::flow_resources::holds_its_place(&step.metadata)
+                && !pull_refused(step, now)
                 && executor.takes(job, step, protocol)
                 && (station.predicate.matches(job, std::slice::from_ref(*step))
                     || crate::station_queue::addressed_here(
@@ -1600,7 +1768,181 @@ fn competitors_in_tree(
             candidates.push((job.clone(), raw.clone()));
         }
     }
-    Ok(in_queue_order(station, candidates))
+    let (candidates, withheld) =
+        urgent_first(packets, scope, active, inputs, executor, now, candidates)?;
+    Ok(SelectionPopulation {
+        eligible: in_queue_order(station, candidates),
+        unavailable_pins,
+        withheld,
+    })
+}
+
+/// URGENT FIRST, BEFORE THE CLAIM (design 9115467d Q1, backlog 68d70af5).
+/// A registered robot holding startable urgent work is offered none of
+/// `candidates` below the urgent band: `boss dispatch`'s door would refuse
+/// each after the claim, and the claim, the release and the next pull's
+/// identical offer were the loop measured on 2026-12-10/11. What was
+/// dropped, and the urgent step that did it, is returned beside the rest
+/// and never swallowed (review 4467fdcf): a station left with nothing
+/// refuses naming it ([`crate::urgent_first::WithheldPull`]), which an
+/// unnamed pull takes as ask-the-next-station — the company root last,
+/// where the urgent step heads its queue — and a receipt records it.
+/// Prepare and the adapters' revalidation both pass through here,
+/// so they ask one question. A person's pull is untouched: the door is
+/// `boss dispatch`'s, and only a robot's pull runs it.
+///
+/// The door stays, as the backstop for what the selector cannot read:
+/// urgent work outside the policy scope, the exits' rule row, a review
+/// its reviewer already decided, the held-pile bound, a landed car.
+#[allow(clippy::too_many_arguments)]
+fn urgent_first<P: Borrow<Packet>>(
+    packets: &[P],
+    scope: &JobScope,
+    active: &BTreeMap<String, WorkflowSpec>,
+    inputs: &TreePullInputs,
+    executor: &PullExecutor,
+    now: chrono::DateTime<chrono::Utc>,
+    candidates: Vec<(Job, Step)>,
+) -> Result<(Vec<(Job, Step)>, Option<crate::urgent_first::Withheld>), JobsError> {
+    if executor.model.is_none() {
+        return Ok((candidates, None));
+    }
+    let by_id: BTreeMap<String, &Job> = whole(packets)
+        .map(|(job, _)| (job.id.to_string(), job))
+        .collect();
+    let guarded = |job: &Job| {
+        crate::urgent_first::guarded(dispatch_rank(job, &by_id))
+            .map_err(JobsError::SelectionConflict)
+    };
+    let mut ranked = Vec::with_capacity(candidates.len());
+    for (job, step) in candidates {
+        let urgent = guarded(&job)?;
+        ranked.push((urgent, (job, step)));
+    }
+    let standard = ranked.iter().filter(|(urgent, _)| !urgent).count();
+    // Only a pull that would offer standard work pays for the walk.
+    let held = match standard {
+        0 => None,
+        _ => urgent_work_held(packets, scope, active, inputs, executor, now, &by_id)?,
+    };
+    let Some((job_id, step)) = held else {
+        return Ok((
+            ranked.into_iter().map(|(_, candidate)| candidate).collect(),
+            None,
+        ));
+    };
+    Ok((
+        ranked
+            .into_iter()
+            .filter_map(|(urgent, candidate)| urgent.then_some(candidate))
+            .collect(),
+        Some(crate::urgent_first::Withheld {
+            withheld: standard,
+            job_id,
+            step_id: step.id,
+            step: step.spec_slug.unwrap_or_else(|| step.id.to_string()),
+        }),
+    ))
+}
+
+/// The rank `boss dispatch`'s door judges a dispatch at: the packet's own
+/// priority, a car's the better of its own and its item's
+/// ([`crate::urgent_first::rank`]). A CHANGES repair keeps it, as the
+/// queue ranks it (backlog 8756ed61, design 374a5dac: its lift a level up
+/// is gone). A car whose item is not in the population read ranks at its
+/// own.
+fn dispatch_rank(job: &Job, by_id: &BTreeMap<String, &Job>) -> boss_core::job::Priority {
+    let item = car_item(job)
+        .and_then(|id| by_id.get(id))
+        .map(|item| item.priority);
+    crate::urgent_first::rank(job.priority, item)
+}
+
+/// The item a car carries whole or in part, when `job` is a car naming one.
+fn car_item(job: &Job) -> Option<&str> {
+    (job.kind == crate::regions::CAR_KIND)
+        .then(|| {
+            [crate::car::BACKLOG_ITEM, crate::car::PARTIAL_ITEM]
+                .iter()
+                .filter_map(|key| job.metadata.get(*key).and_then(Value::as_str))
+                .find(|id| !id.is_empty())
+        })
+        .flatten()
+}
+
+/// The urgent work `executor` holds and could start instead, the first
+/// the population reaches: a READY step
+/// assigned or nominated to one of its own ids (never one reached through
+/// a role), on an open packet it may read, at a rank that guards first
+/// dispatch, that its claim door would admit ([`PullExecutor::takes`]).
+/// The door's own exclusions the population can answer are applied here
+/// too, so the two cannot disagree on them: a packet that waits, one in a
+/// recovery window, one this pull declined, an item an open car already
+/// carries, a car whose item waits, a step holding its place.
+///
+/// Whether a station resolves the step is NOT asked (review 4467fdcf F2):
+/// `boss dispatch` starts one whose `at` names no row, and its door
+/// counts it, so a pull that did not would claim standard work for that
+/// door to refuse. No station can offer it, which is why a pull is told
+/// its name rather than nothing.
+///
+/// FAIL CLOSED. An unreadable band refuses the selection, and a packet
+/// whose exact pinned protocol is unavailable COUNTS — whether the robot
+/// could take it cannot be judged, so standard work is not offered over
+/// it. A step carrying an exit mark is the door's to judge
+/// ([`crate::urgent_first::defers_to_the_door`]): it neither counts here
+/// nor is passed over there.
+#[allow(clippy::too_many_arguments)]
+fn urgent_work_held<P: Borrow<Packet>>(
+    packets: &[P],
+    scope: &JobScope,
+    active: &BTreeMap<String, WorkflowSpec>,
+    inputs: &TreePullInputs,
+    executor: &PullExecutor,
+    now: chrono::DateTime<chrono::Utc>,
+    by_id: &BTreeMap<String, &Job>,
+) -> Result<Option<(boss_core::job::JobId, Step)>, JobsError> {
+    let carried: BTreeSet<&str> = whole(packets)
+        .filter(|(job, _)| job.kind == crate::regions::CAR_KIND && job.status == JobStatus::Open)
+        .filter_map(|(job, _)| job.metadata.get(crate::car::BACKLOG_ITEM)?.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for (job, steps) in whole(packets) {
+        let item = car_item(job).and_then(|id| by_id.get(id));
+        if job.status != JobStatus::Open
+            || !scope.admits(job)
+            || recovery_waits(job, steps, now)
+            || waits(job)
+            || inputs.declined.contains(job.id.inner().as_uuid())
+            || carried.contains(job.id.to_string().as_str())
+            || item.is_some_and(|item| waits(item))
+        {
+            continue;
+        }
+        let protocol = inputs
+            .protocols
+            .iter()
+            .find(|row| row.kind == job.kind && row.version == job.workflow_version);
+        for step in crate::agent_spec::resolved_steps(steps, active.get(&job.kind)) {
+            if step.status != StepStatus::Ready
+                || !step
+                    .assignee_id
+                    .as_deref()
+                    .is_some_and(|holder| executor.is(holder))
+                || crate::flow_resources::holds_its_place(&step.metadata)
+                || pull_refused(&step, now)
+                || crate::urgent_first::defers_to_the_door(&step.metadata)
+                || !crate::urgent_first::guarded(dispatch_rank(job, by_id))
+                    .map_err(JobsError::SelectionConflict)?
+            {
+                continue;
+            }
+            if protocol.is_none_or(|protocol| executor.takes(job, &step, protocol)) {
+                return Ok(Some((job.id, step)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Does `job` wait on another packet, or on one step of it — the block
@@ -1639,13 +1981,35 @@ fn in_queue_order(station: &StationSpec, candidates: Vec<(Job, Step)>) -> Vec<(J
         .collect()
 }
 
+/// Whether a pull's own dispatch door refused `step` inside the pass-over
+/// window (backlog 68d70af5). The doors judged after a native claim read
+/// what selection cannot — the edit level, a review verdict, a car that
+/// carries the packet — so each refusal handed the claim back and the
+/// next pull claimed the same head again: a claim, a refusal and a
+/// release per pull, and a seat that pulled nothing. Only a verdict on
+/// the step or its packet marks it; one on the caller (urgent-first) or
+/// a failed read does not (review 487bd417 B1); the selector judges the
+/// caller's urgent work itself, before any claim ([`urgent_first`],
+/// design 9115467d). Nothing is written and
+/// no queue row is hidden; the step's `released` record says why, and it
+/// competes again once nominated, once claimed, or once the window ends
+/// ([`crate::step_release::passed_over_until`]). The tree pull passes
+/// over the STEP and lets the packet's next ready step here compete; the
+/// flat pull passes over the PACKET whose head it is, as both treat
+/// `holds_its_place` — so a packet-level door may cost a tree pull one
+/// hand-back per ready step of that packet (review 487bd417 N1).
+fn pull_refused(step: &Step, now: chrono::DateTime<chrono::Utc>) -> bool {
+    crate::step_release::passed_over_until(step.assignee_id.as_deref(), &step.metadata, now)
+        .is_some()
+}
+
 /// Complete, policy-scoped station membership, ordered by the same function
 /// as the queue reader. An ACTIVE step is never a fresh acquisition.
-pub fn head(
+pub fn head<P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
-    packets: &[(Job, Vec<Step>)],
+    packets: &[P],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
     competitors(station, scope, active, packets, now)
@@ -1688,11 +2052,11 @@ fn recovery_waits(job: &Job, steps: &[Step], now: chrono::DateTime<chrono::Utc>)
 
 /// Every packet that competed for the head of a station pull, in queue
 /// order, each with the step it would have claimed.
-fn competitors(
+fn competitors<P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
     active: &BTreeMap<String, WorkflowSpec>,
-    packets: &[(Job, Vec<Step>)],
+    packets: &[P],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(Job, Step)>, JobsError> {
     let clause = station.predicate.step.as_ref();
@@ -1708,7 +2072,7 @@ fn competitors(
     }
     let mut candidates = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
-    for (job, steps) in packets {
+    for (job, steps) in whole(packets) {
         if !ids.insert(job.id.to_string()) {
             return Err(JobsError::SelectionConflict(
                 "duplicate selection packet".into(),
@@ -1754,7 +2118,9 @@ fn competitors(
         // 587f395a, measured on 3a7be357). It stays queued at this
         // station, and heads it again once a release re-offers it
         // (`jobs.reoffer_waiting`).
-        if crate::flow_resources::holds_its_place(&matching[0].metadata) {
+        if crate::flow_resources::holds_its_place(&matching[0].metadata)
+            || pull_refused(matching[0], now)
+        {
             continue;
         }
         let raw: Vec<_> = steps
@@ -1831,9 +2197,9 @@ impl SelectionContext {
     /// `now` is the claim's own instant, its stamp: the head is judged
     /// under the adapter's lock at the time the claim records (design
     /// 11c82c25), not at the door's earlier prepare.
-    pub fn revalidate(
+    pub fn revalidate<P: Borrow<Packet>>(
         &self,
-        packets: &[(Job, Vec<Step>)],
+        packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), JobsError> {
         self.revalidated_competitors(packets, now).map(|_| ())
@@ -1844,7 +2210,8 @@ impl SelectionContext {
     /// into its owner consumption: the head packet whole
     /// (`competing_head`), the count of every packet that COMPETED for
     /// it with the scope each one passed (`competitor_digest`), and the
-    /// counts (`population_read`).
+    /// population counts and bounded unavailable pin names
+    /// (`population_read`).
     ///
     /// The receipt copied every scope-visible open packet until 2026-11-18,
     /// competitor or not, and spent the whole five-second ingress budget
@@ -1857,27 +2224,40 @@ impl SelectionContext {
     /// recorded beside the count so a replay's read-scope check stays
     /// sound without their bindings. No sha256 of the rest since
     /// 16a9f940: nothing read it and nobody could recompute it.
-    pub fn revalidated_evidence(
+    pub fn revalidated_evidence<P: Borrow<Packet>>(
         &self,
-        packets: &[(Job, Vec<Step>)],
+        packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<serde_json::Map<String, Value>, JobsError> {
-        let competing = self.revalidated_competitors(packets, now)?;
-        let head = packets
-            .iter()
+        let population = self.revalidated_competitors(packets, now)?;
+        let competing = population.eligible.len();
+        let head = whole(packets)
             .find(|(job, _)| job.id == self.validated_job.id)
             .ok_or_else(|| {
                 JobsError::SelectionConflict("selected packet left the population read".into())
             })?;
-        let evidence = serde_json::json!({
+        let mut evidence = serde_json::json!({
             "competing_head": head,
             "competitor_digest": {
-                "count": competing.len(),
+                "count": competing,
                 "admitted_by": self.scope,
                 "of": COMPETITOR_DIGEST_OF,
             },
-            "population_read": {"open_packets": packets.len(), "competing": competing.len()},
+            "population_read": {"open_packets": packets.len(), "competing": competing},
         });
+        let skipped = &population.unavailable_pins;
+        if skipped.count > 0 {
+            evidence["population_read"]["skipped_unavailable_pin"] = skipped.count.into();
+            evidence["population_read"]["unavailable_pins"] = serde_json::json!(skipped.names());
+            evidence["population_read"]["unavailable_pin_names_omitted"] =
+                skipped.names_omitted.into();
+        }
+        // The head may stand here only because standard work ahead of it
+        // was withheld (review 4467fdcf F3): the count and the one urgent
+        // step that did it, never the steps withheld.
+        if let Some(withheld) = &population.withheld {
+            evidence["population_read"]["withheld_for_urgent"] = serde_json::json!(withheld);
+        }
         match evidence {
             Value::Object(keys) => Ok(keys),
             _ => Err(JobsError::Storage(
@@ -1888,12 +2268,12 @@ impl SelectionContext {
 
     /// Every packet that competed for the head, in queue order, refused
     /// unless the validated claim still heads it.
-    fn revalidated_competitors(
+    fn revalidated_competitors<'a, P: Borrow<Packet>>(
         &self,
-        packets: &[(Job, Vec<Step>)],
+        packets: &'a [P],
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<(Job, Step)>, JobsError> {
-        let competing = match &self.tree_selection {
+    ) -> Result<SelectionPopulation<'a>, JobsError> {
+        let population = match &self.tree_selection {
             Some(tree) => competitors_in_tree(
                 &self.station,
                 &self.scope,
@@ -1903,20 +2283,26 @@ impl SelectionContext {
                 &tree.executor,
                 now,
             )?,
-            None => competitors(
-                &self.station,
-                &self.scope,
-                &self.active_workflows,
-                packets,
-                now,
-            )?,
+            None => SelectionPopulation {
+                eligible: competitors(
+                    &self.station,
+                    &self.scope,
+                    &self.active_workflows,
+                    packets,
+                    now,
+                )?,
+                unavailable_pins: UnavailablePins::default(),
+                withheld: None,
+            },
         };
-        if competing.first() != Some(&(self.validated_job.clone(), self.validated_step.clone())) {
+        if population.eligible.first()
+            != Some(&(self.validated_job.clone(), self.validated_step.clone()))
+        {
             return Err(JobsError::SelectionConflict(
                 "station head or validated claim shape changed; re-read before claiming".into(),
             ));
         }
-        Ok(competing)
+        Ok(population)
     }
 
     pub fn record_consumed(
@@ -2061,8 +2447,74 @@ pub fn replay(
     Ok(())
 }
 
+/// The Empty original of a pull that found `station` with no ready step
+/// (design ecc45bb1 Q1, item 2ae53ee2), and the fact that conserves it.
+/// The pool runner settles a pull only on its request's own original, so
+/// without one an empty build station read as no answer and the runner
+/// pulled, and launched, again on every tick.
+///
+/// `None` when the station serves no `empty_recheck_minutes`: such a
+/// station stores nothing and its empty pull answers 204 alone, as every
+/// station did before. Storing an Empty with a recheck time nobody
+/// declared would put a number of the store's own on the record, which
+/// the pool runner would then obey (rule 33fbff95), and it would add a
+/// row for every empty pull at stations no runner settles on.
+///
+/// `check_at` is the stamp's instant plus the station row's interval,
+/// and the receipt carries the row it was judged by (`station`,
+/// `station_hash`), so the interval it used is on the record beside it.
+/// It names no packet, claimed step, refused step or refusal, so
+/// [`SelectionReceipt::is_empty_pull`] reads it, and nothing is claimed.
+///
+/// `declined` is what the caller narrowed this pull by, recorded as a
+/// claimed receipt records it (backlog 96d3dd84) and absent when empty. A
+/// station whose only ready step was declined reaches here too, and
+/// without the list its receipt would say the station had none (review
+/// 0f96725c F3).
+pub fn empty_pull(
+    station: &crate::stations::StationSpec,
+    actor: &str,
+    request_id: uuid::Uuid,
+    declined: &std::collections::BTreeSet<uuid::Uuid>,
+    stamp: &boss_core::publisher::EventStamp,
+) -> Result<Option<(SelectionReceipt, boss_core::event::Event)>, JobsError> {
+    let Some(minutes) = station.empty_recheck_minutes else {
+        return Ok(None);
+    };
+    use sha2::Digest;
+    let mut event = stamp.event(crate::events::STATION_PULL_EMPTY, serde_json::json!({}));
+    let row = serde_json::json!(station);
+    let station_hash = hex::encode(sha2::Sha256::digest(boss_core::job::canonical_json_bytes(
+        &row,
+    )));
+    let check_at = stamp.timestamp + chrono::Duration::minutes(i64::from(minutes));
+    let mut receipt = serde_json::json!({
+        "version": 2,
+        "event_id": event.id,
+        "event_actor": event.payload.get("_actor"),
+        "request_id": request_id,
+        "actor": actor,
+        "station": row,
+        "station_hash": station_hash,
+        "outcome": "empty",
+        "judged_at": stamp.timestamp,
+        "check_at": check_at,
+    });
+    if !declined.is_empty() {
+        receipt["declined"] = serde_json::json!(declined);
+    }
+    let receipt = SelectionReceipt::from_value(receipt)?;
+    if !receipt.is_empty_pull() {
+        return Err(JobsError::Storage(
+            "an empty pull's receipt does not read as an Empty original".into(),
+        ));
+    }
+    event.payload["receipt_json"] = serde_json::json!(receipt.json());
+    Ok(Some((receipt, event)))
+}
+
 #[cfg(test)]
-mod tree_pull_tests {
+pub(crate) mod tree_pull_tests {
     use super::*;
     use crate::recovery_hold::{HELD_DAYS, HOLD_ENDED, RECOVERED_AT};
 
@@ -2358,11 +2810,11 @@ mod tree_pull_tests {
 
     /// The pull agrees with the queue (backlog 205ce78a): a build a
     /// CHANGES verdict returned to its station is the head ahead of an
-    /// OLDER fresh build of the same priority. Since backlog 544984e5
-    /// (design 3f6b579f D1 rule 3) a CHANGES repair on a standard item
-    /// ranks urgent, so it heads an urgent fresh build too — the pull the
-    /// 2026-11-25 cohort's repairs waited on — while a red dock re-gate's
-    /// repair keeps its item's rank and the urgent build heads it.
+    /// OLDER fresh build of the same priority. It never crosses a rank
+    /// (backlog 8756ed61; design 374a5dac, David 2026-12-12, retiring
+    /// backlog 544984e5's lift of a CHANGES repair a level up): an urgent
+    /// fresh build heads a standard repair of either kind, so a free
+    /// builder's pull drains the urgent band first.
     #[test]
     fn a_pull_takes_a_returned_repair_before_older_fresh_work_of_its_priority() {
         let (station, fresh, fresh_step) = fixture();
@@ -2393,8 +2845,8 @@ mod tree_pull_tests {
         let all = [both[0].clone(), returned, urgent.clone()];
         assert_eq!(
             pulled(&all),
-            Some(all[1].0.id),
-            "a CHANGES repair ranks a level up, ahead of the urgent build"
+            Some(urgent.0.id),
+            "a CHANGES repair keeps its item's rank, behind the urgent build"
         );
         let red = Some(crate::station_queue::RETURNED_FOR_RED);
         let red = packet(boss_core::job::Priority::Standard, later, red);
@@ -2459,6 +2911,7 @@ mod tree_pull_tests {
             roles: vec!["engineering-agent".into()],
             model: Some("actual-sol-model".into()),
             model_class: Some("sol".into()),
+            run_agents: None,
         };
         (root, job, step, inputs, executor)
     }
@@ -2477,6 +2930,462 @@ mod tree_pull_tests {
         )
         .expect("declared tree and pinned address are readable");
         assert_eq!(selected.map(|(_, step)| step.id), Some(step.id));
+    }
+
+    /// The robot's standard step at `engineering`, and an URGENT packet of
+    /// another kind addressed to its sibling `operations` whose ready step
+    /// is nominated to the robot — the live shape of 2026-12-10/11, an
+    /// urgent triage nominated to a seat while its station offered builds.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn urgent_fixture() -> (
+        StationSpec,
+        StationSpec,
+        (Job, Step),
+        (Job, Step),
+        TreePullInputs,
+        PullExecutor,
+    ) {
+        let (root, job, step, mut inputs, executor) = tree_fixture();
+        let child = inputs.stations[1].clone();
+        let mut sibling = child.clone();
+        sibling.id = Some(uuid::Uuid::new_v4().to_string());
+        sibling.name = "operations".into();
+        let mut protocol = inputs.protocols[0].clone();
+        protocol.kind = "urgent-fixture".into();
+        protocol.steps[0].metadata_defaults = serde_json::json!({"at": sibling.id});
+        inputs.stations.push(sibling);
+        inputs.protocols.push(protocol);
+        let mut urgent = job.clone();
+        urgent.id = boss_core::job::JobId::new();
+        urgent.kind = "urgent-fixture".into();
+        urgent.priority = boss_core::job::Priority::Urgent;
+        let mut nominated = step.clone();
+        nominated.id = boss_core::job::StepId::new();
+        nominated.job_id = urgent.id;
+        nominated.assignee_id = Some(executor.ids[0].clone());
+        (
+            root,
+            child,
+            (job, step),
+            (urgent, nominated),
+            inputs,
+            executor,
+        )
+    }
+
+    fn pull_at(
+        station: &StationSpec,
+        packets: &[(Job, Vec<Step>)],
+        inputs: &TreePullInputs,
+        executor: &PullExecutor,
+    ) -> Result<Option<boss_core::job::StepId>, JobsError> {
+        head_in_tree(
+            station,
+            &JobScope::All,
+            &BTreeMap::new(),
+            packets,
+            inputs,
+            executor,
+            at(),
+        )
+        .map(|head| head.map(|(_, step)| step.id))
+    }
+
+    /// The urgent step a station says withheld all its work, as
+    /// `(step, how many it withheld)`; `None` for any other answer.
+    fn withheld_at(
+        station: &StationSpec,
+        packets: &[(Job, Vec<Step>)],
+        inputs: &TreePullInputs,
+        executor: &PullExecutor,
+    ) -> Option<(boss_core::job::StepId, usize)> {
+        match pull_at(station, packets, inputs, executor) {
+            Err(JobsError::WithheldForUrgent(pull)) => {
+                assert_eq!(pull.station, station.name);
+                Some((pull.work.step_id, pull.work.withheld))
+            }
+            _ => None,
+        }
+    }
+
+    /// URGENT FIRST IN THE SELECTOR (design 9115467d Q1, backlog
+    /// 68d70af5). A robot holding a ready urgent step nominated to it is
+    /// offered no standard step: its seat refuses naming that step (review
+    /// 4467fdcf F1), so no claim and no release are written for the door
+    /// to refuse, and the company root — the last station an unnamed pull
+    /// asks — offers the urgent step. The adapters' revalidation asks the
+    /// same question.
+    #[test]
+    fn a_robot_holding_urgent_work_is_offered_no_standard_step() {
+        let (root, child, standard, urgent, inputs, executor) = urgent_fixture();
+        let alone = [(standard.0.clone(), vec![standard.1.clone()])];
+        assert_eq!(
+            pull_at(&child, &alone, &inputs, &executor).unwrap(),
+            Some(standard.1.id),
+            "control: with nothing urgent its seat offers the standard step"
+        );
+        let both = [
+            (standard.0.clone(), vec![standard.1.clone()]),
+            (urgent.0.clone(), vec![urgent.1.clone()]),
+        ];
+        assert_eq!(
+            withheld_at(&child, &both, &inputs, &executor),
+            Some((urgent.1.id, 1)),
+            "the seat offers no standard step while urgent work is the robot's to start"
+        );
+        assert_eq!(
+            pull_at(&root, &both, &inputs, &executor).unwrap(),
+            Some(urgent.1.id),
+            "the root offers the urgent step itself"
+        );
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: child.clone(),
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor: executor.clone(),
+            }),
+            validated_job: standard.0.clone(),
+            validated_step: standard.1.clone(),
+        };
+        assert!(context.revalidate(&alone, at()).is_ok());
+        assert!(
+            matches!(
+                context.revalidate(&both, at()),
+                Err(JobsError::SelectionConflict(_))
+            ),
+            "urgent work nominated between prepare and commit refuses the standard claim"
+        );
+        // A receipt says what its offer passed over, one step and a count
+        // (review 4467fdcf F3), and says nothing when nothing was.
+        let withheld = |context: &SelectionContext, packets: &[(Job, Vec<Step>)]| {
+            context.revalidated_evidence(packets, at()).unwrap()["population_read"]
+                .get("withheld_for_urgent")
+                .cloned()
+        };
+        assert_eq!(withheld(&context, &alone), None);
+        let at_the_root = SelectionContext {
+            station: root.clone(),
+            validated_job: urgent.0.clone(),
+            validated_step: urgent.1.clone(),
+            ..context.clone()
+        };
+        assert_eq!(
+            withheld(&at_the_root, &both),
+            Some(serde_json::json!({
+                "withheld": 1,
+                "job_id": urgent.0.id,
+                "step_id": urgent.1.id,
+                "step": urgent.1.spec_slug,
+            }))
+        );
+        // A person's pull is not judged: the door is `boss dispatch`'s.
+        let person = PullExecutor {
+            model: None,
+            model_class: None,
+            ..executor.clone()
+        };
+        let person_inputs = TreePullInputs {
+            protocols: inputs
+                .protocols
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row.steps[0].executor = None;
+                    row
+                })
+                .collect(),
+            ..inputs.clone()
+        };
+        assert_eq!(
+            pull_at(&child, &both, &person_inputs, &person).unwrap(),
+            Some(standard.1.id)
+        );
+    }
+
+    /// A car is as urgent as its item, as the door ranks it (review
+    /// e22dd1c6 F1): its nominated step holds standard work back, and as
+    /// a candidate it is offered while other urgent work is held.
+    #[test]
+    fn a_car_of_an_urgent_item_ranks_urgent_in_the_selector() {
+        let (_, child, standard, urgent, mut inputs, executor) = urgent_fixture();
+        let mut car_protocol = inputs.protocols[1].clone();
+        car_protocol.kind = crate::regions::CAR_KIND.into();
+        inputs.protocols.push(car_protocol);
+        let mut item = urgent.0.clone();
+        item.id = boss_core::job::JobId::new();
+        let mut car = urgent.0.clone();
+        car.id = boss_core::job::JobId::new();
+        car.kind = crate::regions::CAR_KIND.into();
+        car.priority = boss_core::job::Priority::Standard;
+        car.metadata = serde_json::json!({ crate::car::PARTIAL_ITEM: item.id.to_string() });
+        let mut car_step = urgent.1.clone();
+        car_step.id = boss_core::job::StepId::new();
+        car_step.job_id = car.id;
+        let packets = [
+            (standard.0.clone(), vec![standard.1.clone()]),
+            (item.clone(), vec![]),
+            (car.clone(), vec![car_step.clone()]),
+        ];
+        assert_eq!(
+            withheld_at(&child, &packets, &inputs, &executor),
+            Some((packets[2].1[0].id, 1)),
+            "a car of an urgent item, nominated to the robot, holds standard work back"
+        );
+        let mut standard_item = item.clone();
+        standard_item.priority = boss_core::job::Priority::Standard;
+        let unheld = [
+            (standard.0.clone(), vec![standard.1.clone()]),
+            (standard_item, vec![]),
+            (car, vec![car_step]),
+        ];
+        assert_eq!(
+            pull_at(&child, &unheld, &inputs, &executor).unwrap(),
+            Some(standard.1.id),
+            "a car of a standard item is standard work"
+        );
+    }
+
+    /// What the door would not count, the selector does not count either,
+    /// so a seat is never starved by urgent work nobody may start from it.
+    #[test]
+    fn urgent_work_the_door_would_not_count_holds_nothing_back() {
+        let (_, child, standard, urgent, inputs, executor) = urgent_fixture();
+        let offered =
+            |urgent: (Job, Step), extra: Vec<(Job, Vec<Step>)>, inputs: &TreePullInputs| {
+                let mut packets = vec![
+                    (standard.0.clone(), vec![standard.1.clone()]),
+                    (urgent.0, vec![urgent.1]),
+                ];
+                packets.extend(extra);
+                pull_at(&child, &packets, inputs, &executor).unwrap()
+            };
+        let with = |edit: &dyn Fn(&mut Job, &mut Step)| {
+            let (mut job, mut step) = urgent.clone();
+            edit(&mut job, &mut step);
+            (job, step)
+        };
+        let cases: Vec<(&str, (Job, Step))> = vec![
+            (
+                "reached through no nomination",
+                with(&|_, s| s.assignee_id = None),
+            ),
+            (
+                "nominated to someone else",
+                with(&|_, s| s.assignee_id = Some("agent-other".into())),
+            ),
+            ("not ready", with(&|_, s| s.status = StepStatus::Pending)),
+            (
+                "standard",
+                with(&|j, _| j.priority = boss_core::job::Priority::Standard),
+            ),
+            (
+                "its packet waits on another",
+                with(&|j, _| {
+                    j.metadata = serde_json::json!({"waiting_on": uuid::Uuid::new_v4().to_string()})
+                }),
+            ),
+            (
+                "human_only, an exit only the door's rule row judges",
+                with(&|_, s| s.metadata["human_only"] = serde_json::json!(true)),
+            ),
+            (
+                "returned for a red gate, an exit only the door's rule row judges",
+                with(&|_, s| s.metadata["returned_for_red"] = serde_json::json!({"gate": "g"})),
+            ),
+            (
+                "its step declares no agent block",
+                with(&|_, s| s.metadata = serde_json::json!({})),
+            ),
+        ];
+        for (why, case) in cases {
+            assert_eq!(
+                offered(case, vec![], &inputs),
+                Some(standard.1.id),
+                "an urgent step {why} holds nothing back"
+            );
+        }
+        let mut declined = inputs.clone();
+        declined.declined.insert(*urgent.0.id.inner().as_uuid());
+        assert_eq!(
+            offered(urgent.clone(), vec![], &declined),
+            Some(standard.1.id),
+            "a packet this pull declined holds nothing back"
+        );
+        let mut car = standard.0.clone();
+        car.id = boss_core::job::JobId::new();
+        car.kind = crate::regions::CAR_KIND.into();
+        car.metadata = serde_json::json!({ crate::car::BACKLOG_ITEM: urgent.0.id.to_string() });
+        assert_eq!(
+            offered(urgent.clone(), vec![(car, vec![])], &inputs),
+            Some(standard.1.id),
+            "an item an open car already carries holds nothing back"
+        );
+    }
+
+    /// FAIL CLOSED: urgent work whose startability cannot be judged — its
+    /// exact pinned protocol is unavailable — never lets the selector
+    /// offer standard work over it.
+    #[test]
+    fn an_unjudgeable_urgent_step_never_lets_standard_work_through() {
+        let (_, child, standard, mut urgent, inputs, executor) = urgent_fixture();
+        urgent.0.workflow_version += 1;
+        let packets = [
+            (standard.0.clone(), vec![standard.1.clone()]),
+            (urgent.0.clone(), vec![urgent.1.clone()]),
+        ];
+        assert_eq!(
+            withheld_at(&child, &packets, &inputs, &executor),
+            Some((urgent.1.id, 1)),
+            "standard work is withheld over unjudgeable urgent work, and the step is named"
+        );
+    }
+
+    #[test]
+    fn tree_selection_isolates_an_unavailable_pin() {
+        let (station, job, step, inputs, executor) = tree_fixture();
+        let (_, mut rival, mut rival_step) = fixture();
+        rival.priority = boss_core::job::Priority::Urgent;
+        rival.workflow_version = job.workflow_version + 1;
+        rival_step.metadata = step.metadata.clone();
+        let prepared = (job.clone(), vec![step.clone()]);
+        let fresh = (rival.clone(), vec![rival_step.clone()]);
+        let active = BTreeMap::from([(job.kind.clone(), inputs.protocols[0].clone())]);
+        let select = |packets: &[(Job, Vec<Step>)]| {
+            head_in_tree(
+                &station,
+                &JobScope::All,
+                &active,
+                packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+        };
+        let selected = select(std::slice::from_ref(&prepared)).unwrap();
+        assert_eq!(selected, Some((job.clone(), step.clone())));
+
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: station.clone(),
+            scope: JobScope::All,
+            active_workflows: active.clone(),
+            tree_selection: Some(TreeSelection {
+                inputs: inputs.clone(),
+                executor: executor.clone(),
+            }),
+            validated_job: job.clone(),
+            validated_step: step.clone(),
+        };
+        let fresh_population = [prepared.clone(), fresh.clone()];
+        let evidence = context
+            .revalidated_evidence(&fresh_population, at())
+            .unwrap();
+        assert_eq!(evidence["population_read"]["competing"], 1);
+        assert_eq!(evidence["population_read"]["skipped_unavailable_pin"], 1);
+        assert_eq!(
+            evidence["population_read"]["unavailable_pins"],
+            serde_json::json!([format!("{}@v{}", rival.kind, rival.workflow_version)])
+        );
+        assert_eq!(select(&fresh_population).unwrap(), selected);
+
+        rival.workflow_version = job.workflow_version;
+        let known_rival = [prepared.clone(), (rival.clone(), vec![rival_step.clone()])];
+        assert_eq!(select(&known_rival).unwrap(), Some((rival, rival_step)));
+        assert!(context.revalidate(&known_rival, at()).is_err());
+        let mut changed_definition = inputs.protocols[0].clone();
+        changed_definition.steps[0].executor = None;
+        assert!(validate_tree_protocols(&context, &[changed_definition]).is_err());
+        let mut repinned = prepared;
+        repinned.0.workflow_version += 1;
+        assert!(context.revalidate(&[repinned], at()).is_err());
+    }
+
+    #[test]
+    fn tree_selection_distinguishes_unreadable_pins_from_an_empty_station() {
+        let (station, mut job, step, inputs, executor) = tree_fixture();
+        job.workflow_version += 1;
+        let pin = format!("{}@v{}", job.kind, job.workflow_version);
+        let scope = JobScope::OwnerIs(job.owner_id.clone());
+        let select = |packets: &[(Job, Vec<Step>)]| {
+            head_in_tree(
+                &station,
+                &scope,
+                &BTreeMap::new(),
+                packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+        };
+        let (_, mut hidden, hidden_step) = fixture();
+        hidden.owner_id = "different-owner".into();
+        hidden.workflow_version += 2;
+        let hidden_pin = format!("{}@v{}", hidden.kind, hidden.workflow_version);
+        let hidden_packet = (hidden, vec![hidden_step]);
+        assert_eq!(select(std::slice::from_ref(&hidden_packet)).unwrap(), None);
+        assert!(matches!(
+            select(&[hidden_packet, (job, vec![step])]),
+            Err(JobsError::SelectionConflict(reason))
+                if reason.contains(&pin) && !reason.contains(&hidden_pin)
+        ));
+    }
+
+    #[test]
+    fn tree_selection_bounds_pin_names_without_losing_the_packet_count() {
+        let (station, job, step, inputs, executor) = tree_fixture();
+        let mut packets: Vec<_> = (2..=11)
+            .rev()
+            .chain([2])
+            .map(|version| {
+                let (_, mut job, step) = fixture();
+                job.workflow_version = version;
+                (job, vec![step])
+            })
+            .collect();
+        let (_, mut long_kind, long_step) = fixture();
+        long_kind.kind = "x".repeat(129);
+        packets.push((long_kind, vec![long_step]));
+        let expected = serde_json::json!(
+            (2..=9)
+                .map(|version| format!("fixture@v{version}"))
+                .collect::<Vec<_>>()
+        );
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station,
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection { inputs, executor }),
+            validated_job: job.clone(),
+            validated_step: step.clone(),
+        };
+        packets.push((job, vec![step]));
+        for _ in 0..2 {
+            let evidence = context.revalidated_evidence(&packets, at()).unwrap();
+            assert_eq!(evidence["population_read"]["competing"], 1);
+            assert_eq!(evidence["population_read"]["skipped_unavailable_pin"], 12);
+            assert_eq!(evidence["population_read"]["unavailable_pins"], expected);
+            assert_eq!(
+                evidence["population_read"]["unavailable_pin_names_omitted"],
+                true
+            );
+            packets.reverse();
+        }
     }
 
     #[test]
@@ -2697,6 +3606,71 @@ mod tree_pull_tests {
         }
     }
 
+    /// A STEP ITS PULL'S DOOR REFUSED IS PASSED OVER BY BOTH PULLS
+    /// (backlog 68d70af5); the adapters' revalidation calls the same two
+    /// selectors. The urgent refused step would head either station;
+    /// inside its window the standard work behind it does, and a refusal
+    /// as old as the window heads again.
+    #[test]
+    fn a_pull_refused_step_is_passed_over_by_both_pulls_until_its_window_ends() {
+        let (root, job, step, inputs, executor) = tree_fixture();
+        let (station, flat_job, flat_step) = fixture();
+        let now = at();
+        let refused = |job: &Job, step: &Step, ago: chrono::TimeDelta| {
+            let mut job = job.clone();
+            job.id = boss_core::job::JobId::new();
+            job.priority = boss_core::job::Priority::Urgent;
+            let mut step = step.clone();
+            step.id = boss_core::job::StepId::new();
+            step.job_id = job.id;
+            step.metadata[crate::step_release::KEY] = serde_json::json!({
+                "why": "refused after the pull's claim", "by": "agent-test",
+                "at": (now - ago).to_rfc3339(), "from": "agent-test",
+                crate::step_release::PULL_REFUSED: true,
+            });
+            (job, vec![step])
+        };
+        let window = chrono::TimeDelta::hours(crate::step_release::PASS_OVER_HOURS);
+        for (said, ago, pulled) in [
+            ("refused a minute ago", chrono::TimeDelta::minutes(1), false),
+            ("refused as the window ends", window, true),
+        ] {
+            let tree_refused = refused(&job, &step, ago);
+            let tree_packets = [(job.clone(), vec![step.clone()]), tree_refused.clone()];
+            let tree = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &tree_packets,
+                &inputs,
+                &executor,
+                now,
+            )
+            .expect("a refused step is not an unreadable queue")
+            .map(|(job, _)| job.id);
+            let flat_refused = refused(&flat_job, &flat_step, ago);
+            let flat = head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &[
+                    (flat_job.clone(), vec![flat_step.clone()]),
+                    flat_refused.clone(),
+                ],
+                now,
+            )
+            .expect("a refused step is not an unreadable queue")
+            .map(|(job, _)| job.id);
+            let (tree_want, flat_want) = if pulled {
+                (tree_refused.0.id, flat_refused.0.id)
+            } else {
+                (job.id, flat_job.id)
+            };
+            assert_eq!(tree, Some(tree_want), "tree pull, {said}");
+            assert_eq!(flat, Some(flat_want), "station pull, {said}");
+        }
+    }
+
     #[test]
     fn a_native_tree_pull_leaves_unheld_reviews_for_boarding() {
         use crate::car::{HOLD_SHA, LANDED_REVIEW_SLUG, REVIEW_SLUG};
@@ -2863,16 +3837,42 @@ mod counter_scope_tests {
     /// competitor, by the head's own copied binding. Shaped as a receipt
     /// is written since 16a9f940, with no sha256; the stored shapes that
     /// carry one are pinned below.
-    fn digested(count: u64, admitted_by: JobScope) -> SelectionReceipt {
+    fn digested(count: u64, admitted_by: JobScope, skipped: u64) -> SelectionReceipt {
+        let mut read = serde_json::json!({"open_packets":9,"competing":count});
+        if skipped > 0 {
+            read["skipped_unavailable_pin"] = skipped.into();
+        }
+        digested_reading(count, admitted_by, read)
+    }
+
+    fn digested_reading(count: u64, admitted_by: JobScope, read: Value) -> SelectionReceipt {
         let selected = serde_json::json!({"owner_id":"claimant","subject":{"subject_kind":"custom","id":"selected"}});
         let copied = serde_json::json!({"version":1,
             "competing_head":[selected.clone(),[]],
             "competitor_digest":{"count":count,"admitted_by":admitted_by,"of":COMPETITOR_DIGEST_OF},
-            "population_read":{"open_packets":9,"competing":count}});
+            "population_read":read});
         let hash = crate::selection_serialization::canonical_hash(&copied, None).unwrap();
         SelectionReceipt::from_value(serde_json::json!({"version":2,
             "validated":{"job":selected},"owner_consumption":copied,"owner_consumption_hash":hash}))
         .unwrap()
+    }
+
+    /// A receipt naming the urgent step that withheld standard work names
+    /// a packet beyond its head, so it replays only to a scope covering
+    /// the one that packet was read under (review 4467fdcf F3).
+    #[test]
+    fn a_named_withholding_replays_only_inside_a_scope_covering_its_admission() {
+        let claimant = || JobScope::OwnerIs("claimant".into());
+        let read = serde_json::json!({"open_packets":9,"competing":1,
+            "withheld_for_urgent":{"withheld":1,"job_id":"j","step_id":"s","step":"build"}});
+        let receipt = digested_reading(1, JobScope::All, read.clone());
+        assert!(receipt.require_read_scope(&JobScope::All).is_ok());
+        assert!(receipt.require_read_scope(&claimant()).is_err());
+        assert!(
+            digested_reading(1, claimant(), read)
+                .require_read_scope(&claimant())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2897,13 +3897,26 @@ mod counter_scope_tests {
             (1, JobScope::All, claimant(), true),
             (1, JobScope::All, JobScope::OwnerIs("other".into()), false),
         ] {
-            let receipt = digested(count, admitted_by.clone());
+            let receipt = digested(count, admitted_by.clone(), 0);
             assert_eq!(
                 receipt.require_read_scope(&current).is_ok(),
                 admitted,
                 "{count} competitors admitted by {admitted_by:?}, replayed under {current:?}"
             );
         }
+    }
+
+    #[test]
+    fn tree_pull_skip_evidence_respects_the_original_scope() {
+        let claimant = JobScope::OwnerIs("claimant".into());
+        let receipt = digested(1, JobScope::All, 1);
+        assert!(receipt.require_read_scope(&JobScope::All).is_ok());
+        assert!(receipt.require_read_scope(&claimant).is_err());
+        assert!(
+            digested(1, claimant.clone(), 1)
+                .require_read_scope(&claimant)
+                .is_ok()
+        );
     }
 
     /// The unversioned content-hash definition, carried by receipts

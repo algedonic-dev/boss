@@ -210,6 +210,12 @@ boss-node-maintenance.yaml pipeline
 # name again.
 longhorn-durable.yaml pipeline
 
+# Its two-copy sibling, both copies on the data node's two drives (plan A,
+# backlog e24e0dfb), and the one claim cut from it, boss-backups-2.
+# PIPELINE for the class's reason above, and because the claim belongs to
+# boss-backup.yaml's job, which is pipeline too.
+longhorn-durable-pair.yaml pipeline
+
 # The restore drill's Longhorn class (backlog 156eb6e5): one replica,
 # placed only on a disk tagged `postgres`. PIPELINE for the durable
 # class's reason: a StorageClass exists once per cluster.

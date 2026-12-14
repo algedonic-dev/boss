@@ -31,6 +31,7 @@ use boss_jobs::{
 };
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use boss_testing::{RecordingEventBus, TestDb};
+use chrono::{DateTime, Timelike, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
@@ -80,7 +81,16 @@ fn day() -> chrono::NaiveDate {
 }
 
 fn stamp() -> EventStamp {
+    stamp_at(Utc::now())
+}
+
+/// `now` at the last nanosecond of its second, as the door measures
+/// (`externalise::at_widest`): a stamp encodes 0, 3, 6 or 9 fraction
+/// digits, so an event stamped on a whole microsecond was 3 bytes short
+/// of the recorded size and a gate went red (backlog 238970a5).
+fn stamp_at(now: DateTime<Utc>) -> EventStamp {
     EventStamp::new("jobs", ActorId::Automation("test".into()))
+        .with_timestamp(now.with_nanosecond(999_999_999).unwrap())
 }
 
 fn updated(job: &Job) -> usize {
@@ -239,6 +249,34 @@ fn specimen(note: &str) -> Job {
     noted.metadata["pad"] = json!(pad);
     assert_eq!(updated(&noted), SPECIMEN, "fixture: the recorded size");
     job
+}
+
+/// The specimen is refused at its recorded size whatever instant the
+/// write is stamped at, a fraction that encodes short included.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_specimen_is_its_recorded_size_at_every_instant() {
+    let app = in_memory();
+    let a_note = "n".repeat(700);
+    let job = recorded(&app, specimen(&a_note)).await;
+    let patch = Map::from_iter([("note".to_string(), json!(a_note))]);
+    let mut refused_at = Vec::new();
+    for at in [
+        "2026-12-14T09:53:46Z",
+        "2026-12-14T09:53:46.156Z",
+        "2026-12-14T09:53:46.156545Z",
+        "2026-12-14T09:53:46.156545881Z",
+    ] {
+        let stamp = stamp_at(at.parse().unwrap());
+        match app
+            .jobs
+            .merge_job_metadata_at(&job.id, &patch, None, &stamp)
+            .await
+        {
+            Err(JobsError::OverBudget(r)) => refused_at.push(r.event_bytes),
+            other => panic!("the specimen refuses at {at}: {other:?}"),
+        }
+    }
+    assert_eq!(refused_at, [SPECIMEN; 4]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

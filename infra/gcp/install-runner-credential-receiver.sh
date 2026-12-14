@@ -86,6 +86,7 @@ ME="install-runner-credential-receiver"
 # -> jq.sh), and the curl helper it runs with the lib that helper sources.
 FILES=(
     gcp/runner-credential-recv.sh
+    lib/credential-fingerprint.sh
     lib/jq.sh
     lib/sor.sh
     lib/sor-reader.sh

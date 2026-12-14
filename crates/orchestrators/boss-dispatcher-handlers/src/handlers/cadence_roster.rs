@@ -423,6 +423,7 @@ mod tests {
             do_steps: steps,
             delay: None,
             version: 1,
+            station: None,
             why: None,
         }
     }
@@ -718,6 +719,7 @@ mod tests {
             ])],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         };
         let (cadences, skipped) = clock_cadences(&[rule]);

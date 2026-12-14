@@ -73,6 +73,10 @@ fn app() -> App {
     }
     // A reader sees every packet and may change none.
     policy = policy.allow("reader", Action::Read, Resource::job(), Scope::All);
+    // An owner may change only the packets it owns (backlog 227e8b8a).
+    policy = policy
+        .allow("owner", Action::Read, Resource::job(), Scope::All)
+        .allow("owner", Action::Update, Resource::job(), Scope::Self_);
     let policy: Arc<dyn PolicyClient> = Arc::new(policy.build());
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
@@ -431,4 +435,145 @@ async fn the_record_has_one_writer() {
     let (status, said) = send(&app, ADMIN, "PUT", &format!("/api/jobs/{id}"), body).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
     assert_eq!(changes(&read(&app, &id).await), kept);
+}
+
+// A RAISED BUNDLE MEMBER RAISES ITS WAITING PARENT (backlog 227e8b8a;
+// review 36572ee6 of car 51bd8574). The adapter contract is pinned on
+// both adapters in `a_packets_priority_moves_through_its_own_door_pg.rs`;
+// these pin the door: the answer reports the parent's raise, and the
+// parent's write is authorised as the parent, not as the member.
+
+const OWNER: &str = r#"{"id":"emp-owner","role":"owner","access_tier":"operator","territory_account_ids":[],"direct_report_ids":[],"department":"platform"}"#;
+
+fn job_id(id: &str) -> boss_core::job::JobId {
+    boss_core::job::JobId::from_uuid(uuid::Uuid::parse_str(id).expect("full id"))
+}
+
+/// Two packets in the shape `boss bundle` leaves them, the member owned
+/// by `member_owner` and the parent by the admin.
+async fn bundled(app: &App, member_owner: &str, parent_priority: &str) -> (String, String) {
+    use boss_jobs::JobsRepository;
+    let parent = open(app).await;
+    let member = open(app).await;
+    let now = chrono::Utc::now();
+    let mut p = app.jobs.get_job(&job_id(&parent)).await.unwrap().unwrap();
+    p.metadata = json!({"bundle": {"members": [member], "why": "one change"}});
+    p.priority = serde_json::from_value(json!(parent_priority)).unwrap();
+    app.jobs
+        .update_job_at(&p, boss_core::job::JobStatus::Open, now, &[])
+        .await
+        .unwrap();
+    let mut m = app.jobs.get_job(&job_id(&member)).await.unwrap().unwrap();
+    m.owner_id = member_owner.to_string();
+    m.metadata = json!({"bundled_into": parent, "waiting_on": parent, "waiting_on_step": ""});
+    app.jobs
+        .update_job_at(&m, boss_core::job::JobStatus::Open, now, &[])
+        .await
+        .unwrap();
+    (parent, member)
+}
+
+#[tokio::test]
+async fn a_raised_member_raises_its_waiting_parent_and_says_so() {
+    let app = app();
+    let (parent, member) = bundled(&app, "emp-bootstrap-admin", "standard").await;
+    let events_before = app.jobs.recorded_events().len();
+    let (status, body) = set(
+        &app,
+        ADMIN,
+        &member,
+        json!({"priority": "urgent", "why": "the operator needs it"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["priority"], "urgent", "{body}");
+    assert_eq!(body["parent"]["id"], parent, "{body}");
+    assert_eq!(body["parent"]["from"], "standard", "{body}");
+    assert_eq!(body["parent"]["priority"], "urgent", "{body}");
+
+    let stored = read(&app, &parent).await;
+    assert_eq!(stored["priority"], "urgent", "{stored}");
+    let list = changes(&stored);
+    assert_eq!(list.len(), 1, "{stored}");
+    assert_eq!(list[0]["by"], "emp-bootstrap-admin");
+    assert!(
+        list[0]["why"].as_str().unwrap().contains(&member),
+        "the parent's record names the member: {}",
+        list[0]
+    );
+    assert_eq!(
+        body["parent"]["record"], list[0],
+        "the answer is the record"
+    );
+    let events = app.jobs.recorded_events();
+    let written: Vec<_> = events[events_before..]
+        .iter()
+        .filter(|e| e.kind == "jobs.job.updated")
+        .map(|e| e.payload["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        written.contains(&member) && written.contains(&parent),
+        "{written:?}"
+    );
+
+    // A packet in no bundle answers no parent.
+    let lone = open(&app).await;
+    let (status, body) = set(
+        &app,
+        ADMIN,
+        &lone,
+        json!({"priority": "urgent", "why": "w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["parent"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn a_member_raise_the_caller_may_not_make_on_the_parent_is_refused_whole() {
+    let app = app();
+    // The caller may update the member (it owns it) but not the parent.
+    let (parent, member) = bundled(&app, "emp-owner", "standard").await;
+    let events_before = app.jobs.recorded_events().len();
+    let (status, said) = set(
+        &app,
+        OWNER,
+        &member,
+        json!({"priority": "urgent", "why": "w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+    assert!(
+        said.to_string().contains(&parent),
+        "the refusal names the parent: {said}"
+    );
+    assert_eq!(read(&app, &member).await["priority"], "standard");
+    assert_eq!(read(&app, &parent).await["priority"], "standard");
+    assert_eq!(
+        app.jobs.recorded_events().len(),
+        events_before,
+        "nothing written"
+    );
+
+    // The same caller may lower its member, and may raise it to a rank
+    // the parent already beats: neither writes the parent.
+    let (parent, member) = bundled(&app, "emp-owner", "emergency").await;
+    let (status, said) = set(
+        &app,
+        OWNER,
+        &member,
+        json!({"priority": "urgent", "why": "w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert!(said["parent"].is_null(), "{said}");
+    let (status, said) = set(
+        &app,
+        OWNER,
+        &member,
+        json!({"priority": "scheduled", "why": "w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(read(&app, &parent).await["priority"], "emergency");
 }

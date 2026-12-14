@@ -41,6 +41,8 @@
     startable,
   } from './holder';
   import { session } from '@boss/web-kit/session/session.svelte';
+  import WithdrawSignature from './WithdrawSignature.svelte';
+  import type { SignatureWithdrawalStep } from './signatureWithdrawal';
   import {
     askRoutes,
     completeLabel,
@@ -50,7 +52,7 @@
     specSlugOf,
   } from './stepAsk';
 
-  type StepData = {
+  type StepData = SignatureWithdrawalStep & {
     id: string;
     kind: string;
     title: string;
@@ -762,6 +764,7 @@
   {/if}
 
   <div class="step-actions">
+    <WithdrawSignature {step} {jobId} {onUpdate} {refusals} disabled={saving} />
     {#if dirty && !terminal}
       <button
         class="btn"

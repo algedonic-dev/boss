@@ -611,8 +611,8 @@ pub(crate) async fn upsert_employee_row(
     sqlx::query(
         "INSERT INTO employees (id, name, email, role, department, skill_level, \
          hire_date, location, manager_id, employment_type, status, annual_salary_cents, \
-         created_at, updated_at) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) \
+         created_at, updated_at, stations) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14) \
          ON CONFLICT (id) DO UPDATE SET \
             name = EXCLUDED.name, \
             email = EXCLUDED.email, \
@@ -625,7 +625,8 @@ pub(crate) async fn upsert_employee_row(
             employment_type = EXCLUDED.employment_type, \
             status = EXCLUDED.status, \
             annual_salary_cents = EXCLUDED.annual_salary_cents, \
-            updated_at = EXCLUDED.updated_at",
+            updated_at = EXCLUDED.updated_at, \
+            stations = COALESCE(EXCLUDED.stations, employees.stations)",
     )
     .bind(&e.id)
     .bind(&e.name)
@@ -640,6 +641,10 @@ pub(crate) async fn upsert_employee_row(
     .bind(e.status.as_ref().map(to_kebab))
     .bind(e.annual_salary_cents)
     .bind(now)
+    // An unstated `stations` binds NULL and the COALESCE keeps the held
+    // seats (design 59728673 D4; `crate::port::keeping_seats` is the
+    // double's statement of the same rule).
+    .bind(&e.stations)
     .execute(&mut *tx)
     .await
     .map_err(|e| PeopleError::Storage(e.to_string()))?;
@@ -694,6 +699,8 @@ struct EmployeeRow {
     employment_type: Option<String>,
     status: Option<String>,
     annual_salary_cents: Option<i64>,
+    /// The person's seats (design 59728673 D4); NULL is seated nowhere.
+    stations: Option<Vec<String>>,
     // No `created_at` / `updated_at`: `Employee` carries neither, and
     // `FromRow` ignores columns it has no field for.
 }
@@ -718,6 +725,7 @@ impl EmployeeRow {
             status: self.status,
             certifications,
             annual_salary_cents: self.annual_salary_cents,
+            stations: self.stations,
         }
     }
 }

@@ -89,8 +89,8 @@ Start with the [one-coordinator rule](../platform/documents/coordinator-rules.md
    branch is already re-gated. Never rebuild a branch that already
    exists.
 4. Runs that died with the pod are closed by the estate observer. One it
-   has not closed is yours to end under section 7's recovery grant
-   (act 3), and only as that grant says.
+   has not closed is ended under section 7's recovery grant (act 3),
+   only by the seat that holds the grant and only as that grant says.
 
 ## 3. Order: alarms, David, urgent, then oldest
 
@@ -201,41 +201,67 @@ landed cars the SHED names. Record each on the item it answers as a
 ## 7. Never
 
 Never hand-delete anything. Never hand-restart, stop, or kill anything
-but what the recovery grant below names, and never bypass or retry
-around a refusal. That includes the permission classifier, a
-policy 403, and a gate that goes red. File the refusal as a backlog item
+but what the recovery grant below names, and then only when your own
+seat holds it, and never bypass or retry around a refusal. That
+includes the permission classifier, a policy 403, and a gate that goes
+red. File the refusal as a backlog item
 naming what refused and why, then move on to other work. Never complete
 a step assigned to David.
 
-THE RECOVERY GRANT (backlog de37ea3d). David's words, 2026-11-18
-16:32Z, copied from the conductor's transcript rather than retyped:
+A model-service stop is the one refusal that files no backlog item
+(design 5c50b254 D3, David 2026-12-02). When the model service a run
+executes on stops that run, the run ends `refused` in two acts. First
+report through `boss dispatch <run> --report` carrying the refusal text
+verbatim (and `--refused-reason model-service-stop` once item 8b28908d
+lands; as of 2026-12-05 that flag does not exist). The report alone ends
+nothing: it leaves the run's `building` open and prints the line that
+ends it. Then end that `building` with `result=refused` through the
+step-completion verb, as the report's own line names it. Report first,
+so the returned step carries the report. The fact is on the run, and the
+rule `a-refused-run-returns-its-step-to-its-station` gives the step back
+to the packet it was on, ready for the next ordinary pull. It is still
+a refusal: nobody rewords the brief, retries inside the run or finishes
+the stopped output by hand, no run is dispatched because of the stop,
+and the return lifts no hold and no safety stop on the packet. The
+refusal text, the run's receipts and its unpublished tree stay as
+evidence.
+
+THE RECOVERY GRANT (backlog de37ea3d). The grant belongs to whichever
+seat holds the `algedonic` station in the agents registry: a role, not
+a model (5c58d393; design cde37662, David 2026-12-11). It covers acts 1
+to 3 exactly as written, each through its own door, and no more. The
+2026-11-25 order's "no restart" then means "no restart beyond the
+recovery grant". The registry row says who holds it, so read it before
+each act: `boss-api GET /api/agents` must list `algedonic` in the
+`stations` of your own actor's row. If it does not, or the read fails,
+you hold no grant.
+
+It rests on David's words, 2026-11-18 16:32Z, copied from the
+conductor's transcript rather than retyped:
 "yes, restart the codex seat, and I don't need that to be restricted to
 me. I am thinking that we should consider this session to allocated to
 the whole company system, i.e. sitting in the Algedonic station, and I
 want that seat to be able to recover agents or sessions assigned to
-lower-level stations." The three acts below are the conductor's reading
-of that sentence, not his list. Its widest part is act 3: he said
-agents or sessions, and ending a dead run on the record is read into
-"agents" from his one-off "yes, end it now" for run f7b9c25b the same
-day. The car that wrote this text is held for David's release, and
-that release is his confirmation of the reading, runs included. He
-placed this seat at the root station, `algedonic`, that day. Its row in
-the agents registry is still pending (GET /api/agents lists
-agent-claude with no station), so until that row is written the grant
-rests on his words, not on the registry. Each act goes through its own
-door:
+lower-level stations." The three acts below are the conductor seat's
+reading of that sentence, not his list. Its widest part is act 3: he
+said agents or sessions, and ending a dead run on the record is read
+into "agents" from his one-off "yes, end it now" for run f7b9c25b the
+same day. The car that wrote the acts (06bca3f0) was held for David's
+release as his confirmation of the reading, runs included, and he
+released it on 2026-11-20. Each act goes through its own door:
 
 1. Start a seat that is not running:
    `infra/dev/dev-session.sh --boot --except conductor` starts every
    other seat of `infra/dev/seats.tsv` that is not running, and prints
    one `seat <name>:` line for each. The `--except conductor` is never
    optional. The conductor row has no twin to refuse it, so a bare
-   `--boot` starts tmux `conductor`, which is a second drain beside the
-   one running here, and two drains on one agent race for one queue
-   (ce8970ce N2, 628dc540). The boot adds the flag for the same reason
-   (boss-dev.yaml). Never start the conductor seat. The boot skips a
-   seat that has a file under `$HOME/.config/boss/seat-off/`: David
-   turned that seat off, and the file is his to remove, never yours.
+   `--boot` starts tmux `conductor`, which is a second drain whenever
+   the drain runs in tmux `dev`, and two drains on one agent race for
+   one queue (ce8970ce N2, 628dc540). The pod's boot adds the flag for
+   the same reason (boss-dev.yaml). Never start the conductor seat. The
+   boot skips a seat that has a file under
+   `$HOME/.config/boss/seat-off/`: David turned that seat off, and the
+   file is his to remove, never yours.
 2. Restart a seat that runs without its identity, or a seat that has
    stalled, and only between its turns. A seat runs without its
    identity when its boot line said `started UNSIGNED` or its writes
@@ -297,7 +323,8 @@ door:
    `infra/dev/dev-session.sh --boot --except conductor`. Never while a
    turn runs: a seat stopped mid-turn loses that turn (backlog
    576de803), and a codex seat traps no signal at all. Never your own
-   seat.
+   seat. Never the conductor seat either: the boot after the kill
+   excepts it, so the restart would become a stop.
 3. End a run that died with its pod and that the estate observer has
    not ended. Judge it the way the observer does
    (infra/cluster/manifests/boss-estate-observe.yaml), never by name
@@ -347,19 +374,21 @@ The grant is those three acts and nothing more. Destructive-by-policy
 acts stay excluded: deleting anything, starting a second drain, killing
 or interrupting a turn that is running, bypassing a refusal,
 credentials, data, cluster changes, and publishing a held protocol. A
-verb that waits for the turn boundary by itself is the next car of
-de37ea3d. Until it lands, act 2's guarded command stands in for it:
-it refuses rather than waits, and a later wake tries again.
+verb that waits for the turn boundary by itself is item 318bd6d1's
+(design d7d6420a). Until it lands, act 2's guarded command stands in
+for it: it refuses rather than waits, and a later wake tries again.
 
 A full pool is not that kind of refusal. When the claim door's 409
 body carries a `queued` field (a pool is exhausted and the step stands
-in its line, at `queued.position`), or dev-build refuses a worker
-`capacity:` (its CAPACITY_MISS verdict: the scheduler found too little
+in its line, at `queued.position`), or its
+`waiting_on.reason` is `slot-kept` (the host's last free slot is kept
+for another profile, so no line holds it and it has no `queued`), or
+dev-build refuses a worker `capacity:` (its CAPACITY_MISS verdict: the scheduler found too little
 cpu or RAM for the pod), a capacity refusal is a queue: take other
 ready work now. On the next wake, retry only after the record shows the
 relevant capacity released or another constraint changed.
 It is never a reason to stop draining, never a backlog item, and never
-a local fallback (backlog a3bb1743). The `queued` field is the test,
+a local fallback (backlog a3bb1743). Those two fields are the test,
 never the text: every other reason the claim door refuses answers the
 same 409 "resource claim refused" with no `queued` field, and its
 `waiting_on.reason` names which (duration-unknown,
@@ -368,9 +397,17 @@ and resource-vector-too-wide are examples, not the whole list). A
 worker that cannot schedule for affinity or taints is a placement
 defect. Waiting clears none of these, so each is a refusal to file
 like any other (backlog dfc9884e).
-Keep the full bounded refusal and its queued owner on the packet, name
-the next release event or changed capacity observation that permits a
-retry, and take other admissible work meanwhile. Do not repeatedly push
+
+Only a step you claimed directly stands in that line. A dispatch that
+finds no room (exit 75) holds no claim, no run and no place in it
+(design 3425caf6). When no other work is ready, wait with
+`boss dispatch --wait`, named or `--next`: it reads room every 15 s for
+at most 20 minutes and dispatches again when there is some. Stay in the
+turn until it returns. Never loop a dispatch in a shell.
+
+Keep the full bounded refusal on the packet, with its owner when a claim
+is queued. Name the next release event or changed capacity observation
+that permits a retry, and take other work meanwhile. Do not repeatedly push
 the same allocation against unchanged constraints, override a pool, or
 count a refused launch as a running executor.
 

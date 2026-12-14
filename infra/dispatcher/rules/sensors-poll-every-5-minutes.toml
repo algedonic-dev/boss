@@ -34,5 +34,7 @@ fine). It adds no routing: the handler opens packets of the kind each
 SENSOR ROW declares, and what happens next is that protocol's own row.
 """
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-09-17" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "sensor.poll"

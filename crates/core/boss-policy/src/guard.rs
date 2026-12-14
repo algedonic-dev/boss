@@ -107,6 +107,20 @@ pub enum Refusal {
     Blind(String),
 }
 
+/// Rows as judged by the policy write's adapter. A retired rule leaves
+/// an inactive row, while a retired override leaves no row.
+pub(crate) enum PolicyWrite<'a> {
+    Rule {
+        existing: Option<&'a PolicyRule>,
+        written: &'a PolicyRule,
+    },
+    Override {
+        existing: Option<&'a UserOverride>,
+        written: Option<&'a UserOverride>,
+        now: DateTime<Utc>,
+    },
+}
+
 /// True when the write retires a scope-none override — `existing` as
 /// the adapter read it inside the transaction. It can take no holder
 /// away, so it is judged on the row alone, with no read (B1).
@@ -242,6 +256,20 @@ impl Standing {
              to judge it (a new rule is the one write that passes unread: it takes no hold)",
             self.blind.as_deref().unwrap_or("no real person was read")
         ))
+    }
+
+    /// Judge the coverage effect of a policy write on a supplied basis.
+    /// The write door still owns authorization, loading the basis, and
+    /// deciding against the existing row inside the transaction.
+    pub(crate) fn judge_write(&self, write: PolicyWrite<'_>) -> Result<(), Refusal> {
+        match write {
+            PolicyWrite::Rule { existing, written } => self.rule_write(existing, written),
+            PolicyWrite::Override {
+                existing,
+                written,
+                now,
+            } => self.override_write(existing, written, now),
+        }
     }
 
     /// A rule write: `existing` is the row under its id as the adapter
@@ -465,6 +493,38 @@ mod tests {
             reason: "lockout".into(),
             expires_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_shared_judgement_preserves_rule_and_override_verdicts() {
+        let repo = defaults().await;
+        let standing = Standing::read(&repo, &founder_only()).await.unwrap();
+        let existing = update_policy_rule(Scope::All, true);
+        let retired = update_policy_rule(Scope::All, false);
+        let deny = deny("emp-founder");
+        let now = Utc::now();
+
+        let rule = standing.judge_write(PolicyWrite::Rule {
+            existing: Some(&existing),
+            written: &retired,
+        });
+        let override_write = standing.judge_write(PolicyWrite::Override {
+            existing: None,
+            written: Some(&deny),
+            now,
+        });
+        for verdict in [rule, override_write] {
+            assert_eq!(taken(verdict)[0].control, "policy:update:policy-rule");
+        }
+        assert!(
+            standing
+                .judge_write(PolicyWrite::Override {
+                    existing: Some(&deny),
+                    written: None,
+                    now,
+                })
+                .is_ok()
+        );
     }
 
     #[tokio::test]

@@ -8,16 +8,40 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use boss_policy_client::{CurrentUser, controls};
+use boss_policy_client::{CurrentUser, Decision, PolicyClient, Scope, User, controls};
 
 use super::InventoryApiState;
 use crate::port::{InventoryError, InventoryRepository};
 use crate::procurement::signer::{Claimed, signed_write};
 use crate::types::{PoStatus, PurchaseOrder, PurchaseOrderLine};
 
+/// Purchase orders have no ownership predicate at either read (cda177ef).
+async fn require_purchase_order_read(
+    policy: &dyn PolicyClient,
+    user: &User,
+) -> Result<(), Response> {
+    match policy.ask(user, controls::READ_PURCHASE_ORDER).await {
+        Ok(Decision::Allow { scope: Scope::All }) => Ok(()),
+        Ok(Decision::Allow { scope }) => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "read on purchase-order at scope {} has no implemented row predicate; scope all is required",
+                scope.to_db_string(),
+            ),
+        )
+            .into_response()),
+        Ok(Decision::Deny { reason }) => Err((StatusCode::FORBIDDEN, reason).into_response()),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
 pub(super) async fn list_orders<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match state.inventory.all_purchase_orders().await {
         Ok(orders) => Json(orders).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -26,8 +50,12 @@ pub(super) async fn list_orders<R: InventoryRepository + 'static>(
 
 pub(super) async fn get_order<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match state.inventory.purchase_order_by_id(&id).await {
         Ok(Some(order)) => Json(order).into_response(),
         Ok(None) => (

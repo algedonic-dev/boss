@@ -123,17 +123,44 @@ pub(super) struct Receipt {
     pub outcome: Outcome,
 }
 
-// Operation v2 records an observed preparation refusal without pretending
-// compute existed. The original executed receipt stays compatible with v1.
+// Operation v2 records first-fetch failures in schema 1. Operation v3
+// requires a typed cause in schema 2.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreCreateRefusal {
     pub schema: u32,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cause: Option<PreCreateRefusalCause>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_baseline: Option<String>,
     pub intent: Intent,
     pub invocation: Uuid,
     pub native_launch: NativeLaunchAbsent,
     pub command: Value,
     pub originals: Vec<Value>,
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PreCreateRefusalCause {
+    FirstFetchFailed,
+    BaselineMoved,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,9 +187,25 @@ pub(super) fn allows_pre_create_refusal(intent: &Intent) -> bool {
         })
 }
 
+pub(super) fn pinned_operation_version(protocol: &Value) -> Option<u64> {
+    let mut execute = protocol["steps"]
+        .as_array()?
+        .iter()
+        .filter(|step| step["title"] == "execute");
+    let version =
+        execute.next()?["metadata_defaults"]["diagnostic_operation"]["version"].as_u64()?;
+    execute.next().is_none().then_some(version)
+}
+
 pub(super) fn validate_pre_create_refusal(value: &PreCreateRefusal) -> Result<()> {
-    use base64::Engine;
-    if value.schema != 1 || value.invocation.is_nil() || !allows_pre_create_refusal(&value.intent) {
+    let v3 = pinned_operation_version(&value.intent.inputs.pinned_protocol) == Some(3);
+    let shape = match (&value.cause, &value.observed_baseline) {
+        (None, None) => value.schema == 1 && allows_pre_create_refusal(&value.intent),
+        (Some(PreCreateRefusalCause::FirstFetchFailed), None)
+        | (Some(PreCreateRefusalCause::BaselineMoved), Some(_)) => value.schema == 2 && v3,
+        _ => false,
+    };
+    if !shape || value.invocation.is_nil() {
         bail!("pre-create refusal has no versioned invocation contract");
     }
     let start = serde_json::json!({"phase":"preparing","invocation":value.invocation,"attempt":value.intent.attempt});
@@ -193,26 +236,65 @@ pub(super) fn validate_pre_create_refusal(value: &PreCreateRefusal) -> Result<()
             })
         })
         || value.originals.last().map(|r| &r["observation"]) != Some(&value.command)
-        || value.command["argv"] != serde_json::json!(["fetch", "origin"])
-        || value.command["version"] != 1
-        || !value.command["input_b64"].is_null()
-        || value.command["exit"].as_i64().is_none_or(|exit| exit == 0)
     {
-        bail!("pre-create refusal has no complete observed first-fetch failure");
-    }
-    for field in ["stdout_b64", "stderr_b64"] {
-        base64::engine::general_purpose::STANDARD.decode(
-            value.command[field]
-                .as_str()
-                .context("pre-create refusal command stream absent")?,
-        )?;
+        bail!("pre-create refusal has no complete unambiguous preparation originals");
     }
     for (sequence, row) in value.originals.iter().enumerate() {
         if row["sequence"].as_u64() != Some(sequence as u64) {
             bail!("pre-create refusal original sequence differs");
         }
     }
+    if value.schema == 2 && value.command.get("input_b64") != Some(&Value::Null) {
+        bail!("schema 2 refusal has no exact command input marker");
+    }
+    if let Some(observed) = &value.observed_baseline {
+        let [.., fetch, _] = value.originals.as_slice() else {
+            bail!("baseline-moved refusal has no retained successful fetch");
+        };
+        let fetch = &fetch["observation"];
+        if fetch["exit"].as_i64() != Some(0) || value.command["exit"].as_i64() != Some(0) {
+            bail!("baseline-moved refusal needs two successful git commands");
+        }
+        if fetch.get("input_b64") != Some(&Value::Null) {
+            bail!("baseline-moved refusal has no exact fetch input marker");
+        }
+        command_stdout(fetch, &["fetch", "origin"])?;
+        let stdout = command_stdout(&value.command, &["rev-parse", "origin/main"])?;
+        if observed.len() != 40
+            || !observed
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || observed == &value.intent.inputs.request.baseline
+            || std::str::from_utf8(&stdout)?.trim() != observed
+        {
+            bail!("baseline-moved refusal has no distinct exact baseline in the original stdout");
+        }
+    } else {
+        if value.command["exit"].as_i64().is_none_or(|exit| exit == 0) {
+            bail!("pre-create refusal has no complete observed first-fetch failure");
+        }
+        command_stdout(&value.command, &["fetch", "origin"])?;
+    }
     Ok(())
+}
+
+fn command_stdout(command: &Value, argv: &[&str]) -> Result<Vec<u8>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if command["argv"] != serde_json::json!(argv)
+        || command["version"] != 1
+        || !command["input_b64"].is_null()
+    {
+        bail!("pre-create refusal has no exact recorded git command");
+    }
+    let decode = |field| -> Result<Vec<u8>> {
+        Ok(STANDARD.decode(
+            command[field]
+                .as_str()
+                .context("pre-create refusal command stream absent")?,
+        )?)
+    };
+    decode("stderr_b64")?;
+    decode("stdout_b64")
 }
 
 pub(super) enum FirstIntent {

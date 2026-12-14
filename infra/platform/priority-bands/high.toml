@@ -1,0 +1,19 @@
+# high — prioritized ahead of Standard, not blocking factory operation
+# (David, 2026-10-31 about 16:05Z, backlog 9ca42fe5): it carries
+# prioritized risk removal while the factory operates. Design 67f17da0
+# D2 places it at floor 400, default 500, and gives it NO flag, because
+# David gave it none: it sorts ahead of standard by its number alone,
+# and neither escalates nor trips the first-dispatch guard. No legacy
+# word migrates into it; the 2026-10-31 sweep's items move here through
+# the priority verb, each a recorded act (D6), not through this table.
+name = "high"
+version = 1
+label = "High"
+floor = 400
+default = 500
+meaning = "Prioritized ahead of Standard, not blocking factory operation: risk removal and owner-named order while the factory runs."
+outranks_standard = false
+triggers_escalation = false
+first_dispatch_guard = false
+
+[migrates_from]

@@ -472,6 +472,7 @@ pub fn renew(metadata: &Value, now: DateTime<Utc>) -> Result<Command, String> {
         )
         .map_err(|e| e.to_string())?,
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: vec![],
     })
 }
@@ -495,6 +496,7 @@ pub fn consume(metadata: &Value, generation: Uuid) -> Result<Command, String> {
         patch: serde_json::from_value(json!({KEY:row,"queued_at":null}))
             .map_err(|e| e.to_string())?,
         immutable_keys: vec![],
+        expected_step: None,
         guarded_keys: vec![],
     })
 }
@@ -686,6 +688,7 @@ mod tests {
             )]),
             patch: serde_json::Map::from_iter([(ATTEMPT.to_owned(), next)]),
             immutable_keys: vec![],
+            expected_step: None,
             guarded_keys: vec![],
         }
     }

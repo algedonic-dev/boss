@@ -21,6 +21,68 @@ fn stamp() -> EventStamp {
     EventStamp::new("jobs", ActorId::Automation("estate-seed".into()))
 }
 
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => (boss_jobs::InMemoryJobs::new(), ()),
+        postgres => {
+            let db = boss_testing::TestDb::new().await;
+            // Reproduce the case on any database default locale. These
+            // fixture columns put "ab" before "a-z" without an explicit C sort.
+            sqlx::raw_sql(
+                "CREATE COLLATION suite_estate_locale (provider = icu, locale = 'en-u-ka-shifted');
+                 ALTER TABLE nodes
+                   ALTER COLUMN id TYPE text COLLATE suite_estate_locale,
+                   ALTER COLUMN role TYPE text COLLATE suite_estate_locale;
+                 ALTER TABLE node_roles ALTER COLUMN role TYPE text COLLATE suite_estate_locale;
+                 INSERT INTO classes (subject_kind, code, display_name) VALUES
+                   ('node', 'suite-role-a-z', 'Fixture A-Z'),
+                   ('node', 'suite-role-ab', 'Fixture AB');",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("set the fixture collation and role vocabulary");
+            (boss_jobs::PgJobs::new(db.pool.clone()), db)
+        },
+    }
+    cases {
+        estate_identifiers_are_ordered_by_bytes,
+    }
+}
+
+async fn estate_identifiers_are_ordered_by_bytes(repo: &impl JobsRepository, adapter: &str) {
+    let estate_node = |id: &str, role: &str, roles: &[&str]| EstateNodeInput {
+        id: id.into(),
+        role: role.into(),
+        roles: roles.iter().map(|role| (*role).into()).collect(),
+        ..node(None)
+    };
+    let role_a_z = "suite-role-a-z";
+    let role_ab = "suite-role-ab";
+    let declarations = [
+        estate_node("suite-node-first", role_ab, &[]),
+        estate_node("suite-node-ab", role_a_z, &[]),
+        estate_node("suite-node-a-z", role_a_z, &[role_ab, role_a_z]),
+    ];
+    repo.declare_estate_nodes(&declarations, &stamp())
+        .await
+        .expect("declare the nodes through the port");
+    let rows = repo.list_estate_nodes().await.expect("read the estate");
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| (row.role.as_str(), row.id.as_str(), row.roles.as_slice()))
+        .collect();
+    let byte_ordered_roles = [String::from(role_a_z), String::from(role_ab)];
+    assert_eq!(
+        actual,
+        [
+            (role_a_z, "suite-node-a-z", byte_ordered_roles.as_slice()),
+            (role_a_z, "suite-node-ab", &[]),
+            (role_ab, "suite-node-first", &[]),
+        ],
+        "{adapter}"
+    );
+}
+
 #[test]
 fn declared_disk_capacity_is_positive_or_omitted() {
     for disk in [None, Some(1), Some(929)] {

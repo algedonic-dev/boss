@@ -49,7 +49,8 @@ files the packet that runs one step. Redelivery-safe: an open
 tag-release request linked by `release` is found before a twin is
 filed.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.ready.task"
 [[rule.do]]
 handler = "ops.file_tag_release"

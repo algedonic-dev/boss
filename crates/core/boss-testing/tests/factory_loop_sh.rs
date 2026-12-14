@@ -41,15 +41,19 @@ const SESSION_ID: &str = "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000";
 /// near its top. Two seams change the world DURING a turn (backlog
 /// 774cc869): STUB_TOUCH names a file every turn appends to (a seat's
 /// instructions rewritten while its conversation runs), and the turn
-/// numbered STUB_ORDER_TURN replaces the work-session's `order` in the
-/// job body STUB_JOB, which the door answers for `GET /api/jobs/sess-1`.
+/// numbered STUB_ORDER_TURN replaces the work-session's `order` (or
+/// STUB_ORDER_KEY) in the job body STUB_JOB, which the door answers
+/// for `GET /api/jobs/sess-1`.
 const CLI_STUB: &str = r#"#!/usr/bin/env bash
 echo "cli $*" >> "$STUB_LOG"
 cat > /dev/null
 n=$(( $(cat "$STUB_COUNT" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$STUB_COUNT"
 [ -n "${STUB_TOUCH:-}" ] && echo "rewritten during turn $n" >> "$STUB_TOUCH"
-[ "$n" = "${STUB_ORDER_TURN:-}" ] && printf '{"id":"sess-1","metadata":{"order":"replaced during turn %s","note":"x"}}\n' "$n" > "$STUB_JOB"
+if [ "$n" = "${STUB_ORDER_TURN:-}" ]; then
+  jq --arg key "${STUB_ORDER_KEY:-order}" '.metadata[$key].text = "replaced during turn"' "$STUB_JOB" > "$STUB_JOB.next"
+  mv "$STUB_JOB.next" "$STUB_JOB"
+fi
 read -r -a turns <<< "$STUB_TURNS"
 what=${turns[$((n - 1))]:-ok}
 if [ "$what" = noroll ]; then
@@ -96,6 +100,14 @@ exec /usr/bin/date "$@"
 const BOSS_API_STUB: &str = r#"#!/usr/bin/env bash
 echo "boss-api $1 $2" >> "$STUB_LOG"
 [ "${STUB_API_DOWN:-}" = 1 ] && { echo "curl: (7) Failed to connect" >&2; exit 7; }
+case "$1 $2" in
+  'GET /api/workflows/factory-seat-alarm'|'GET /api/agents'|'GET /api/jobs/assignments?for=me&held=own&limit=20'|'GET /api/jobs/sess-1'|'GET /api/jobs?kind=factory-seat-alarm&status=open&limit=10&metadata='*|'POST /api/jobs?if_no_open_subject=true'|'GET /api/jobs/alarm-'*|'PUT /api/jobs/alarm-'*'/steps/recovery-step'|'PUT /api/jobs/alarm-'*'/steps/notice-step')
+    [ "${STUB_SEAT_ALARM:-}" != 1 ] || exec "${0%/*}/seat-alarm-api" "$@" ;;
+esac
+[ "$2" != /api/workflows/factory-seat-alarm ] || { echo "HTTP:404" >&2; exit 1; }
+case "$2" in
+  /api/jobs\?kind=factory-seat-alarm\&*) printf '%s\n' '{"data":[],"total":0}'; exit 0 ;;
+esac
 case "$1" in
   GET)
     if [ "$2" = /api/jobs/sess-1 ] && [ -n "${STUB_JOB:-}" ]; then cat "$STUB_JOB"
@@ -119,6 +131,7 @@ impl Fixture {
         write_exec(&stubs.join("codex"), CLI_STUB);
         write_exec(&stubs.join("fake-sleep"), SLEEP_STUB);
         write_exec(&stubs.join("boss-api"), BOSS_API_STUB);
+        write_exec(&stubs.join("seat-alarm-api"), SEAT_ALARM_API_STUB);
         std::fs::write(root.join("prompt.md"), "one factory turn\n").expect("write prompt");
         Self { root, stubs }
     }
@@ -226,6 +239,215 @@ impl Fixture {
     }
 }
 
+// This fixture records the three doors and maintains the open packet
+// projection, including status-only recovery. A second POST for an
+// occupied subject is a failure in the fixture as well as in the API.
+const SEAT_ALARM_API_STUB: &str = r#"#!/usr/bin/env bash
+set -eu
+alarm_dir=${STUB_LOG%/*}/alarms
+mkdir -p "$alarm_dir"
+case "$1 $2" in
+  'GET /api/workflows/factory-seat-alarm')
+    jq -n --argjson threshold "${STUB_ALARM_THRESHOLD:-3}" --argjson on_limit "${STUB_ALARM_ON_LIMIT:-true}" '
+      {kind:"factory-seat-alarm",status:"active",
+       metadata:{open_per_subject:"one",owner_role:"platform-admin",alarm:{consecutive_failures:$threshold,on_limit:$on_limit}}}' ;;
+  'GET /api/agents')
+    printf '%s\n' '{"data":[{"id":"agent-codex","aliases":[],"role":"platform-admin","stations":["engineering"]}],"total":1}' ;;
+  'GET /api/jobs/assignments?for=me&held=own&limit=20')
+    printf '%s\n' '{"for":{"held":"own","ids":["agent-codex"]},"data":[{"job_id":"waiting-job","step":{"spec_slug":"build","status":"ready"}}],"total":1}' ;;
+  'GET /api/jobs/sess-1')
+    printf '%s\n' '{"id":"sess-1","kind":"work-session","metadata":{"actor":"agent-codex","handoff":{"at":"2026-11-30T01:00:00Z"},"order":{"at":"2026-11-29T23:00:00Z","text":"old"},"david_order_20261130T020000Z":{"at":"2026-11-30T02:00:00Z","text":"check the next train"},"david_order_20261130T0230Z":{"at":{"raw":"not a timestamp"}},"david_order_unrelated":{"at":"2026-11-30T03:00:00Z"},"conductor_order_add_20261130T0215Z":{"text":"read the handoff"},"coordinator_order_add_20261130T022530Z":{"text":"read the ready steps"},"coordinator_order_add_20261130T0059Z":{"text":"an earlier order"},"coordinator_order_add_unrelated":{"text":"an unrelated key"}}}' ;;
+  'GET /api/jobs?kind=factory-seat-alarm&status=open&limit=10&metadata='*)
+    rows=()
+    for file in "$alarm_dir"/alarm-*; do
+      [ -f "$file" ] && rows+=("$file")
+    done
+    if [ "${#rows[@]}" -eq 0 ]; then
+      printf '%s\n' '{"data":[],"total":0}'
+    else
+      jq -n '[inputs | select(.status=="open")] | {data:.,total:length}' "${rows[@]}"
+    fi ;;
+  'POST /api/jobs?if_no_open_subject=true')
+    echo "ALARM $(jq -c . "$3")" >> "$STUB_LOG"
+    cause=$(jq -er '.metadata.cause' "$3")
+    file=$alarm_dir/alarm-$cause
+    if [ -f "$file" ] && jq -e '.status=="open"' "$file" >/dev/null; then
+      jq '{code:"open-subject-occupied",subject:.subject.id}' "$file"
+      exit 1
+    fi
+    jq --arg id "alarm-$cause" '
+      .id=$id | .owner_id="emp-david" | .steps=[
+        {id:"notice-step",spec_slug:"notice",status:"ready",metadata:{notify_on_done:true}},
+        {id:"recovery-step",spec_slug:"recover",status:"pending",assignee_id:null}]
+    ' "$3" >"$file"
+    jq '{id,admission:"if-no-open-subject"}' "$file" ;;
+  'GET /api/jobs/alarm-'*) cat "$alarm_dir/${2##*/}" ;;
+  'PUT /api/jobs/alarm-'*'/steps/notice-step')
+    file=${2%/steps/notice-step}
+    file=$alarm_dir/${file##*/}
+    if [ "${STUB_FAIL_NOTICE_ONCE:-}" = 1 ] && [ ! -e "$file.refused" ]; then
+      : >"$file.refused"
+      exit 7
+    fi
+    echo "NOTICE $2 $(jq -cr '.owner_id' "$file")" >> "$STUB_LOG"
+    jq '.steps[0].status="completed" | .steps[1].status="ready"' "$file" >"$file.next"
+    mv "$file.next" "$file" ;;
+  'PUT /api/jobs/alarm-'*'/steps/recovery-step')
+    echo "RECOVER $2 $(jq -c . "$3")" >> "$STUB_LOG"
+    file=$alarm_dir/${2%/steps/recovery-step}
+    file=$alarm_dir/${file##*/}
+    jq '.status="closed" | .steps[1].status="completed" | .metadata.outcome="recovered"' "$file" >"$file.next"
+    mv "$file.next" "$file" ;;
+  *) echo "unexpected seat-alarm call: $1 $2" >&2; exit 1 ;;
+esac
+"#;
+
+#[test]
+fn failed_turns_and_limits_file_once_per_cause_and_recover_on_a_clean_turn() {
+    let f = Fixture::new("seat-alarm-episode");
+    let (rc, out) = f.run(
+        "fail fail fail fail cap cap ok ok",
+        8,
+        &[("STUB_SEAT_ALARM", "1")],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let alarms = f.lines("ALARM ");
+    assert_eq!(alarms.len(), 2, "{out}\n{}", f.log());
+    let alarm: serde_json::Value = serde_json::from_str(&alarms[0]["ALARM ".len()..]).unwrap();
+    assert_eq!(
+        alarm["owner_id"], "",
+        "admission resolves the configured role"
+    );
+    assert_eq!(alarm["metadata"]["seat"], "codex-factory");
+    assert_eq!(alarm["metadata"]["cause"], "turn-failure");
+    assert_eq!(alarm["metadata"]["failed_turns"], 3);
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][0]["key"],
+        "david_order_20261130T0230Z"
+    );
+    assert_eq!(alarm["metadata"]["unacknowledged_order_count"], 4);
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][1],
+        serde_json::json!({
+            "key": "coordinator_order_add_20261130T022530Z",
+            "at": "2026-11-30T02:25:30Z"
+        })
+    );
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][2]["key"],
+        "conductor_order_add_20261130T0215Z"
+    );
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][3]["key"],
+        "david_order_20261130T020000Z"
+    );
+    assert_eq!(
+        alarm["metadata"]["unacknowledged_orders"][0]["at"],
+        "2026-11-30T02:30:00Z"
+    );
+    assert_eq!(alarm["metadata"]["role"], "platform-admin");
+    assert_eq!(
+        alarm["metadata"]["waiting_work"][0]["job_id"],
+        "waiting-job"
+    );
+    let limit: serde_json::Value = serde_json::from_str(&alarms[1]["ALARM ".len()..]).unwrap();
+    assert_eq!(limit["metadata"]["cause"], "model-limit");
+    assert_eq!(f.lines("NOTICE ").len(), 2, "{out}\n{}", f.log());
+    assert!(
+        f.lines("NOTICE ")
+            .iter()
+            .all(|line| line.ends_with(" emp-david")),
+        "{out}\n{}",
+        f.log()
+    );
+    assert_eq!(f.lines("RECOVER ").len(), 2, "{out}\n{}", f.log());
+}
+
+#[test]
+fn the_seat_alarm_reads_policy_from_the_active_workflow() {
+    let f = Fixture::new("seat-alarm-policy");
+    let (rc, out) = f.run(
+        "cap fail ok",
+        3,
+        &[
+            ("STUB_SEAT_ALARM", "1"),
+            ("STUB_ALARM_THRESHOLD", "2"),
+            ("STUB_ALARM_ON_LIMIT", "false"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let alarms = f.lines("ALARM ");
+    assert_eq!(alarms.len(), 1, "{out}\n{}", f.log());
+    let alarm: serde_json::Value = serde_json::from_str(&alarms[0]["ALARM ".len()..]).unwrap();
+    assert_eq!(alarm["metadata"]["cause"], "turn-failure");
+    assert_eq!(alarm["metadata"]["failed_turns"], 2);
+}
+
+#[test]
+fn a_clean_turn_reconciles_alarms_left_by_a_previous_supervisor() {
+    let f = Fixture::new("seat-alarm-restart");
+    let env = [("STUB_SEAT_ALARM", "1")];
+    assert_eq!(f.run("cap", 1, &env).0, 0);
+    assert_eq!(f.lines("ALARM ").len(), 1, "{}", f.log());
+    assert!(f.lines("RECOVER ").is_empty(), "{}", f.log());
+    assert_eq!(f.run("cap ok", 1, &env).0, 0);
+    assert_eq!(f.lines("ALARM ").len(), 1, "{}", f.log());
+    assert_eq!(f.lines("RECOVER ").len(), 1, "{}", f.log());
+}
+
+#[test]
+fn a_filed_alarm_can_recover_its_notice_without_opening_a_twin() {
+    let f = Fixture::new("seat-alarm-interrupted-notice");
+    let env = [("STUB_SEAT_ALARM", "1"), ("STUB_FAIL_NOTICE_ONCE", "1")];
+    let (rc, out) = f.run("cap cap ok", 3, &env);
+    assert_eq!(rc, 0, "{out}");
+    for prefix in ["ALARM ", "NOTICE ", "RECOVER "] {
+        assert_eq!(f.lines(prefix).len(), 1, "{out}\n{}", f.log());
+    }
+}
+
+#[test]
+fn seat_alarm_policy_defaults_and_recovery_are_owned_by_the_authored_row() {
+    let source = std::fs::read_to_string(
+        repo_root().join("infra/platform/workflows/factory-seat-alarm.toml"),
+    )
+    .expect("read factory seat alarm workflow");
+    let doc: toml::Value = toml::from_str(&source).expect("parse factory seat alarm workflow");
+    let row = &doc["workflow"][0];
+    let metadata = &row["metadata"];
+    let steps = row["step"].as_array().expect("workflow steps");
+    let step = |slug| {
+        steps
+            .iter()
+            .find(|step| step["title"].as_str() == Some(slug))
+            .expect("named workflow step")
+    };
+    assert_eq!(metadata["open_per_subject"].as_str(), Some("one"));
+    assert_eq!(
+        metadata["alarm"]["consecutive_failures"].as_integer(),
+        Some(3)
+    );
+    assert_eq!(metadata["alarm"]["on_limit"].as_bool(), Some(true));
+    assert_eq!(metadata["owner_role"].as_str(), Some("platform-admin"));
+    assert_eq!(metadata["department"].as_str(), Some("it"));
+    assert_eq!(
+        step("notice")["metadata_defaults"]["notify_on_done"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        step("notice")["audience"]["role"].as_str(),
+        metadata["owner_role"].as_str()
+    );
+    assert_eq!(
+        step("recover")["ready_when"].as_str(),
+        Some("steps.notice.done")
+    );
+    assert_eq!(
+        step("recovered")["ready_when"].as_str(),
+        Some("steps.recover.done")
+    );
+}
+
 #[test]
 fn the_script_is_in_the_tree_and_executable() {
     use std::os::unix::fs::PermissionsExt;
@@ -323,22 +545,122 @@ fn a_limit_is_read_from_the_words_and_a_clean_turn_resets_the_ladder() {
     );
 }
 
+/// A reset the CLI reports is recorded, and it can bring the next try
+/// forward but never push it past the ladder's step (backlog 2d79f0f3):
+/// a limit can be reset early — David reset Claude B's weekly limit at
+/// about 15:00Z on 2026-12-04, 63 h before the reset its CLI printed —
+/// and a seat sleeping to the printed reset would not notice for days.
 #[test]
-fn a_codex_limit_waits_for_a_future_reset_and_bounds_invalid_dates() {
+fn a_codex_limit_records_a_future_reset_keeps_its_ladder_and_bounds_invalid_dates() {
     let f = Fixture::new("limit-reset");
     write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
     let (rc, out) = f.run("daily stale distant ok", 4, &[]);
     assert_eq!(rc, 0, "{out}");
-    assert_eq!(f.sleeps(), ["sleep 21300", "sleep 300", "sleep 600"]);
+    assert_eq!(f.sleeps(), ["sleep 120", "sleep 300", "sleep 600"]);
     let notes = f.notes();
     assert_eq!(notes.len(), 3, "{notes:?}");
     let body = |index: usize| notes[index].as_object().unwrap().values().next().unwrap();
     assert_eq!(body(0)["reason"], "model rate or capacity limit");
     assert_eq!(body(0)["resets_at"], "2026-11-30T08:15:00Z");
-    assert_eq!(body(0)["backoff_seconds"], 21300);
+    assert_eq!(body(0)["backoff_seconds"], 120);
     for index in [1, 2] {
         assert_eq!(body(index)["reason"], "model rate or capacity limit");
         assert!(body(index).get("resets_at").is_none());
+    }
+}
+
+#[test]
+fn the_loop_uses_the_runtime_limit_decision_and_remembers_only_a_live_row() {
+    let f = Fixture::new("runtime-limit-wordings");
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    write_exec(
+        &f.stubs.join("boss"),
+        r#"#!/usr/bin/env bash
+[ "$*" = "rule classify-seat-limit codex 3 ${FACTORY_LOG}.turn" ] ||
+  [ "$*" = "rule classify-seat-limit codex 1 ${FACTORY_LOG}.turn" ] || exit 90
+cached=$(cat)
+case $(cat "$STUB_COUNT") in
+  1)
+    [ "$cached" = null ] || exit 91
+    echo '{"rule":"seat-limit-wordings v2 (live)","limit":true,"reset_hints":["Try again at 2026-11-30T08:15:00Z"],"cache":{"version":2}}'
+    ;;
+  2)
+    [ "$cached" = '{"version":2}' ] || exit 92
+    echo '{"rule":"seat-limit-wordings v2 (cached, registry unavailable)","limit":false,"reset_hints":[],"cache":{"version":2}}'
+    ;;
+  3)
+    [ "$cached" = '{"version":2}' ] || exit 93
+    echo '{"rule":"seat-limit-wordings v1 (compiled default, read refused)","limit":true,"reset_hints":[],"cache":null}'
+    ;;
+  4)
+    [ "$cached" = null ] || exit 94
+    echo '{"rule":"seat-limit-wordings v1 (compiled default, registry unavailable)","limit":true,"reset_hints":[],"cache":null}'
+    ;;
+esac
+"#,
+    );
+    let (rc, out) = f.run("fail cap cap cap", 4, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.sleeps(), ["sleep 120", "sleep 300", "sleep 600"]);
+    let notes = f.notes();
+    let body = |index: usize| notes[index].as_object().unwrap().values().next().unwrap();
+    assert_eq!(body(0)["reason"], "model rate or capacity limit");
+    assert_eq!(body(0)["limit_rule"], "seat-limit-wordings v2 (live)");
+    assert_eq!(body(1)["reason"], "exit 1");
+    assert_eq!(
+        body(1)["limit_rule"],
+        "seat-limit-wordings v2 (cached, registry unavailable)"
+    );
+    // A refused read clears the cache, and the reader still classifies the
+    // turn with its compiled default (review 250b8289 B1, 2026-12-02).
+    assert_eq!(body(2)["reason"], "model rate or capacity limit");
+    assert_eq!(
+        body(2)["limit_rule"],
+        "seat-limit-wordings v1 (compiled default, read refused)"
+    );
+    assert_eq!(body(3)["reason"], "model rate or capacity limit");
+    assert_eq!(
+        body(3)["limit_rule"],
+        "seat-limit-wordings v1 (compiled default, registry unavailable)"
+    );
+}
+
+/// A reader that returns no decision — it fails, or prints something that
+/// is not one — is never worse than an absent reader: the turn is read
+/// with the loop's own compiled words (review 250b8289 B1, 2026-12-02).
+/// Before, a limit the turn ended on with exit 0 read as a clean turn,
+/// the ladder reset and the seat relaunched every minute until the reset.
+#[test]
+fn a_reader_that_returns_no_decision_falls_back_to_the_compiled_words() {
+    for (name, reader, code) in [
+        (
+            "reader-fails",
+            "echo 'error: jobs door refused' >&2; exit 1",
+            1,
+        ),
+        ("reader-garbles", "echo 'not a decision'", 0),
+    ] {
+        let f = Fixture::new(name);
+        write_exec(
+            &f.stubs.join("boss"),
+            &format!(
+                "#!/usr/bin/env bash\n[ \"$1 $2\" = 'rule classify-seat-limit' ] || exit 90\ncat >/dev/null\n{reader}\n"
+            ),
+        );
+        let (rc, out) = f.run("capok ok", 2, &[]);
+        assert_eq!(rc, 0, "{name}: {out}");
+        assert_eq!(f.sleeps(), ["sleep 120"], "{name}: {}", f.log());
+        let notes = f.notes();
+        assert_eq!(notes.len(), 1, "{name}: {}", f.log());
+        let body = notes[0].as_object().unwrap().values().next().unwrap();
+        assert_eq!(body["reason"], "model rate or capacity limit", "{name}");
+        assert_eq!(
+            body["limit_rule"],
+            format!(
+                "seat-limit-wordings v1 (compiled, reader did not return a decision, exit {code})"
+            ),
+            "{name}"
+        );
     }
 }
 
@@ -406,7 +728,8 @@ fn the_shipped_factory_prompt_names_the_turn_note_and_the_restart_key() {
 /// loaded the new text still writes `conductor_order_add_*` after an
 /// `order` exists (finding 2), so those newer than the `order` are read
 /// too — an order nothing made the factory read is urgent_first.rs's
-/// failure.
+/// failure. The prompt must read the new coordinator family alongside
+/// the old one while open sessions still carry it (design cd705b61 D4).
 #[test]
 fn the_factory_reads_orders_and_handoffs_by_key_not_by_date() {
     let raw = std::fs::read_to_string(repo_root().join("infra/dev/factory-drain.md"))
@@ -416,10 +739,24 @@ fn the_factory_reads_orders_and_handoffs_by_key_not_by_date() {
         !prompt.contains("opened before 2026-"),
         "the fallback is keyed on a session's opening date: {prompt}"
     );
+    let order_read = prompt
+        .split_once("2. Read your open work-session packet")
+        .and_then(|(_, rest)| rest.split_once("3. Read MY WORK"))
+        .map(|(instructions, _)| instructions)
+        .expect("factory turn's order-reading instructions");
     for needle in [
+        "`coordinator_order_add_*`",
         "`conductor_order_add_*`",
         "`david_order_*`",
         "newer than its `at`",
+        "all of them when there is no `order`",
+    ] {
+        assert!(
+            order_read.contains(needle),
+            "factory turn's order-reading instructions omit {needle}"
+        );
+    }
+    for needle in [
         "read HANDOFF for where the last turn stopped",
         "`boss handoff --file <file>` to replace the one `handoff` key",
         "`previous_session`",
@@ -550,12 +887,21 @@ fn the_log_rotates_and_keeps_five_files() {
 }
 
 /// Decision B1: the loop writes `last_active_at` on the factory's open
-/// work-session at every turn start and end, so the six-hour age-out
-/// (work-session-ends-when-silent) never closes a live factory. The
-/// write rides with `factory_turn`, the key the silent-session rule
-/// ignores, so the heartbeat never reads as the factory speaking.
+/// work-session at every turn start and at a CLEAN turn's end, so the
+/// six-hour age-out (work-session-ends-when-silent) never closes a live
+/// factory. The write rides with `factory_turn`, the key the
+/// silent-session rule ignores, so the heartbeat never reads as the
+/// factory speaking.
+///
+/// A FAILED turn's end beat stamps no `last_active_at` (backlog
+/// 2d79f0f3): on 2026-12-04 Claude B's seat failed every turn on its
+/// weekly limit from 08:35Z, each failed turn's end beat refreshed
+/// `last_active_at`, and `boss orient` read "last prompt 24m ago" for a
+/// seat that could not act until Dec 7. The end beat says what the turn
+/// came to instead: its outcome, the restart reason, and the reset the
+/// CLI reported when the loop could read one.
 #[test]
-fn every_turn_start_and_end_stamps_the_session_heartbeat() {
+fn a_turn_start_and_a_clean_end_stamp_the_heartbeat_and_a_failed_end_does_not() {
     let f = Fixture::new("heartbeat");
     let (rc, out) = f.run("ok cap", 2, &[]);
     assert_eq!(rc, 0, "{out}");
@@ -565,7 +911,7 @@ fn every_turn_start_and_end_stamps_the_session_heartbeat() {
         .map(|b| b["factory_turn"]["phase"].as_str().unwrap_or(""))
         .collect();
     assert_eq!(phases, ["start", "end", "start", "end"], "{}", f.log());
-    for b in &beats {
+    for b in &beats[..3] {
         assert!(b["last_active_at"].as_str().is_some(), "{b}");
         assert_eq!(
             b.as_object().unwrap().len(),
@@ -573,6 +919,22 @@ fn every_turn_start_and_end_stamps_the_session_heartbeat() {
             "last_active_at and factory_turn only: {b}"
         );
     }
+    assert_eq!(beats[1]["factory_turn"]["outcome"], "clean", "{}", beats[1]);
+    let failed = &beats[3];
+    assert_eq!(
+        failed.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["factory_turn"],
+        "a failed turn's end beat stamps no last_active_at: {failed}"
+    );
+    assert_eq!(failed["factory_turn"]["outcome"], "failed", "{failed}");
+    assert_eq!(
+        failed["factory_turn"]["reason"], "model rate or capacity limit",
+        "{failed}"
+    );
+    assert!(
+        failed["factory_turn"].get("resets_at").is_none(),
+        "codex's rate-limit line names no reset: {failed}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -827,8 +1189,7 @@ fn a_pinned_conversation_is_adopted_and_a_dropped_one_starts_the_record_again() 
 }
 
 /// The orders half of the record: a digest of the work-session's order
-/// keys (`order`, `david_order_*`, `conductor_order_add_*`) and the
-/// conversation turn it was first read on, so a later reader can tell
+/// keys and the conversation turn it was first read on, so a later reader can tell
 /// how many turns an order has stood. Other keys do not move it. It is
 /// recorded and not judged: trigger (2) also needs the seat's
 /// acknowledgement, which this car does not read.
@@ -838,7 +1199,7 @@ fn an_order_replaced_during_a_conversation_names_the_turn_it_was_first_read() {
     let job = f.root.join("job.json");
     std::fs::write(
         &job,
-        r#"{"id":"sess-1","metadata":{"order":"first","david_order_20261125T144000Z":"seat","note":"y"}}"#,
+        r#"{"id":"sess-1","metadata":{"order":{"text":"first"},"david_order_20261125T144000Z":{"text":"seat"},"note":"y"}}"#,
     )
     .expect("write job");
     let (rc, out) = f.run(
@@ -864,6 +1225,38 @@ fn an_order_replaced_during_a_conversation_names_the_turn_it_was_first_read() {
     );
 }
 
+#[test]
+fn an_additive_seat_order_moves_the_work_session_digest() {
+    for key in [
+        "conductor_order_add_20261125T144000Z",
+        "coordinator_order_add_20261125T150000Z",
+    ] {
+        let f = Fixture::new(key);
+        let job = f.root.join("job.json");
+        std::fs::write(
+            &job,
+            r#"{"id":"sess-1","metadata":{"order":{"text":"first"}}}"#,
+        )
+        .expect("write job");
+        let (rc, out) = f.run(
+            "ok ok",
+            2,
+            &[
+                ("STUB_JOB", job.to_str().unwrap()),
+                ("STUB_ORDER_TURN", "1"),
+                ("STUB_ORDER_KEY", key),
+            ],
+        );
+        assert_eq!(rc, 0, "{out}");
+        let convs = conversations(&f);
+        assert_ne!(
+            convs[1]["orders"]["digest"], convs[0]["orders"]["digest"],
+            "{key}"
+        );
+        assert_eq!(convs[1]["orders"]["first_seen_turn"], 2, "{key}");
+    }
+}
+
 /// Finding 8, measured 2026-10-29 offline (a dead local provider, a
 /// scratch CODEX_HOME holding infra/dev/cli/codex-config.toml): under
 /// the config's approval_policy = "on-request", `codex exec` 0.159.3
@@ -887,17 +1280,23 @@ fn the_loop_runs_every_turn_under_an_approval_nobody_must_give() {
     );
 }
 
-/// Finding 7 and decision B1: the prompt holds the role (releases,
-/// failover and orders are the conductor's), says what to do when no
-/// session is open, and never writes the supervisor's keys.
+/// Finding 7 and decision B1 keep factory duties bounded. Design
+/// cd705b61 D3 names the coordinating agent and the train automaton
+/// separately without moving any act between them.
 #[test]
-fn the_factory_prompt_holds_the_conductor_boundary_and_opens_a_missing_session() {
-    let prompt = std::fs::read_to_string(repo_root().join("infra/dev/factory-drain.md"))
+fn the_factory_prompt_holds_the_coordinator_boundary_and_opens_a_missing_session() {
+    let raw = std::fs::read_to_string(repo_root().join("infra/dev/factory-drain.md"))
         .expect("infra/dev/factory-drain.md");
-    assert!(
-        prompt.contains("Releases, failover and orders belong to the conductor"),
-        "{prompt}"
-    );
+    let prompt = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "The coordinator is the agent stationed at `algedonic`",
+        "The conductor is the train automaton",
+        "The coordinator handles releases, failover and orders where the protocol leaves those acts to the agent",
+        "never release, hold or reassign a claim that is not your own",
+        "never write an order onto any session",
+    ] {
+        assert!(prompt.contains(needle), "factory-drain.md omits {needle}");
+    }
     assert!(
         prompt.contains("boss job file --kind work-session"),
         "{prompt}"
@@ -1004,6 +1403,10 @@ fn the_factory_prompt_names_a_capacity_refusal_a_queue_not_a_stop() {
         "next turn",
         "a `queued` field",
         "no `queued` field",
+        // Refused on a host with room, so no line holds it and the body
+        // carries no `queued` (backlog e88ca65c): named, or the next
+        // sentence has it filed as a defect every time.
+        "`waiting_on.reason` is `slot-kept`",
         "every other reason the claim door refuses",
         "CAPACITY_MISS",
         "a refusal to file",
@@ -1348,6 +1751,10 @@ exit "$code"
 /// <open|closed> <body>`, so a test reads which packet a write landed
 /// on and whether it was open when it did.
 const WORLD_BOSS_STUB: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2" = 'rule classify-seat-limit' ]; then
+  echo "error: unrecognized subcommand 'classify-seat-limit'" >&2
+  exit 2
+fi
 echo "boss $*" >> "$STUB_LOG"
 case "$1 $2" in
   'job file')
@@ -1601,18 +2008,205 @@ fn a_claude_seat_resumes_its_own_conversation_and_beats_on_its_own_session() {
 }
 
 #[test]
-fn claudes_weekly_limit_records_and_waits_for_the_reported_reset() {
+fn claudes_weekly_limit_records_its_reset_and_keeps_trying_on_the_ladder() {
     let f = Fixture::claude("claude-weekly-reset");
     write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
     let (rc, out) = f.run_claude_seat("claude-b-factory", "claude-b@algedonic.dev", "weekly ok", 2);
     assert_eq!(rc, 0, "{out}");
-    assert_eq!(f.sleeps(), ["sleep 13200"], "{}", f.log());
+    assert_eq!(f.sleeps(), ["sleep 120"], "{}", f.log());
     let notes = f.notes();
     assert_eq!(notes.len(), 1, "{notes:?}");
     let note = notes[0].as_object().unwrap().values().next().unwrap();
     assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
     assert_eq!(note["resets_at"], "2026-11-30T06:00:00Z", "{note}");
-    assert_eq!(note["backoff_seconds"], 13200, "{note}");
+    assert_eq!(note["backoff_seconds"], 120, "{note}");
+}
+
+/// The line Claude B's CLI printed on every turn from 2026-12-04T08:35Z,
+/// verbatim (backlog 2d79f0f3). It names a DATE, and the loop read only
+/// the dateless "resets 6am (UTC)", so the restart notes carried no
+/// reset at all. Read, it is recorded on the note and on the failed
+/// turn's end beat, and the seat keeps trying on the ladder: David reset
+/// that limit at about 15:00Z, 63 h before Dec 7 06:00Z.
+#[test]
+fn claudes_dated_weekly_limit_line_is_read_and_the_seat_keeps_trying() {
+    const TODAY: &str = "You've hit your weekly limit · resets Dec 7, 6am (UTC)";
+    let f = Fixture::claude("claude-dated-weekly-reset");
+    write_exec(
+        &f.stubs.join("date"),
+        &LIMIT_DATE_STUB.replace("2026-11-30T02:20:00Z", "2026-12-04T08:35:05Z"),
+    );
+    write_exec(
+        &f.stubs.join("claude"),
+        &CLAUDE_STUB.replace("You've hit your weekly limit · resets 6am (UTC)", TODAY),
+    );
+    let (rc, out) = f.run_claude_seat(
+        "claude-b-factory",
+        "claude-b@algedonic.dev",
+        "weekly weekly ok",
+        3,
+    );
+    assert_eq!(rc, 0, "{out}");
+    let loop_log = std::fs::read_to_string(f.loop_log()).expect("the loop's log");
+    assert!(
+        loop_log.contains(TODAY),
+        "the stub printed today's line: {loop_log}"
+    );
+    assert_eq!(f.sleeps(), ["sleep 120", "sleep 300"], "{}", f.log());
+    let notes = f.notes();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for (note, wait) in notes.iter().zip([120, 300]) {
+        let note = note.as_object().unwrap().values().next().unwrap();
+        assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
+        assert_eq!(note["resets_at"], "2026-12-07T06:00:00Z", "{note}");
+        assert_eq!(note["backoff_seconds"], wait, "{note}");
+    }
+    let ends: Vec<_> = f
+        .heartbeats()
+        .into_iter()
+        .filter(|b| b["factory_turn"]["phase"] == "end")
+        .collect();
+    assert_eq!(ends.len(), 3, "{ends:?}");
+    for failed in &ends[..2] {
+        assert!(failed.get("last_active_at").is_none(), "{failed}");
+        assert_eq!(failed["factory_turn"]["outcome"], "failed", "{failed}");
+        assert_eq!(
+            failed["factory_turn"]["resets_at"], "2026-12-07T06:00:00Z",
+            "{failed}"
+        );
+    }
+    assert!(ends[2]["last_active_at"].as_str().is_some(), "{}", ends[2]);
+    assert_eq!(ends[2]["factory_turn"]["outcome"], "clean", "{}", ends[2]);
+}
+
+/// Review 869da83a B1 on car 3c1420ad (2026-12-04): the test above reads
+/// the dated line through the loop's compiled grep fallback, because its
+/// `boss` stub has no `rule classify-seat-limit`. On claude-b-factory
+/// `boss` answers, and the loop then reads a reset ONLY out of the
+/// reader's `reset_hints`; seat-limit-wordings v1 handed it none for
+/// this line, so nothing carried the reset. Here the reader stub answers
+/// what the reader answers, its hint computed by the reader's own
+/// compiled rule (the authored baseline the registry seeds live).
+#[test]
+fn the_readers_dated_reset_reaches_the_note_and_the_failed_end_beat() {
+    use boss_jobs::operating_rules::{compiled_seat_limit_wordings, resolve_seat_limit_wordings};
+    use boss_jobs::rule_lineage::RuntimeRuleReadError;
+    const TODAY: &str = "You've hit your weekly limit · resets Dec 7, 6am (UTC)";
+    let compiled = compiled_seat_limit_wordings();
+    let rule = resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &compiled)
+        .expect("the compiled default resolves");
+    let hints: Vec<&str> = rule.value.claude.reset_hint(TODAY).into_iter().collect();
+    let live = format!("{} v{} (live)", compiled.name, compiled.version);
+    let decision = serde_json::json!({
+        "rule": live, "limit": true, "reset_hints": hints, "cache": null,
+    });
+    // A clean turn (exit 0, no limit line) is no limit to the reader.
+    let clean = serde_json::json!({
+        "rule": live, "limit": false, "reset_hints": [], "cache": null,
+    });
+    let f = Fixture::claude("claude-dated-reset-through-the-reader");
+    write_exec(
+        &f.stubs.join("date"),
+        &LIMIT_DATE_STUB.replace("2026-11-30T02:20:00Z", "2026-12-04T08:35:05Z"),
+    );
+    write_exec(
+        &f.stubs.join("claude"),
+        &CLAUDE_STUB.replace("You've hit your weekly limit · resets 6am (UTC)", TODAY),
+    );
+    let reader = WORLD_BOSS_STUB.replace(
+        "  echo \"error: unrecognized subcommand 'classify-seat-limit'\" >&2\n  exit 2",
+        &format!(
+            "  cat >/dev/null\n  if [ \"$4\" != 0 ] && grep -qF 'resets Dec 7' \"$5\"; then\n    echo '{decision}'\n  else\n    echo '{clean}'\n  fi\n  exit 0"
+        ),
+    );
+    assert_ne!(
+        reader, WORLD_BOSS_STUB,
+        "the stub's reader arm was replaced"
+    );
+    write_exec(&f.stubs.join("boss"), &reader);
+    let (rc, out) = f.run_claude_seat("claude-b-factory", "claude-b@algedonic.dev", "weekly ok", 2);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.sleeps(), ["sleep 120"], "{}", f.log());
+    let notes = f.notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = notes[0].as_object().unwrap().values().next().unwrap();
+    assert_eq!(note["limit_rule"], live, "the reader decided: {note}");
+    assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
+    assert_eq!(note["resets_at"], "2026-12-07T06:00:00Z", "{note}");
+    let failed = f
+        .heartbeats()
+        .into_iter()
+        .find(|b| b["factory_turn"]["phase"] == "end")
+        .expect("the failed turn's end beat");
+    assert!(failed.get("last_active_at").is_none(), "{failed}");
+    assert_eq!(
+        failed["factory_turn"]["resets_at"], "2026-12-07T06:00:00Z",
+        "{failed}"
+    );
+    let loop_log = std::fs::read_to_string(f.loop_log()).expect("the loop's log");
+    assert!(
+        loop_log.contains("limit resets at 2026-12-07T06:00:00Z"),
+        "the relaunch line names the reset: {loop_log}"
+    );
+}
+
+/// The dated reset form's edges: the year is the next such date at or
+/// after now, a date just passed or not on the calendar reads no reset
+/// (the ladder decides), and the seven-day bound still holds.
+#[test]
+fn a_dated_reset_infers_its_year_and_refuses_a_passed_or_impossible_date() {
+    for (now, reset_words, wait, reset) in [
+        (
+            "2026-12-07T05:59:59Z",
+            "Dec 7, 6am",
+            1,
+            Some("2026-12-07T06:00:00Z"),
+        ),
+        (
+            "2026-12-31T10:00:00Z",
+            "Jan 2, 6am",
+            120,
+            Some("2027-01-02T06:00:00Z"),
+        ),
+        (
+            "2026-12-04T08:35:05Z",
+            "December 7, 6:30pm",
+            120,
+            Some("2026-12-07T18:30:00Z"),
+        ),
+        ("2026-12-07T06:00:05Z", "Dec 7, 6am", 120, None),
+        ("2026-02-27T10:00:00Z", "Feb 30, 6am", 120, None),
+        ("2026-12-04T08:35:05Z", "Dex 7, 6am", 120, None),
+        ("2026-11-20T08:00:00Z", "Dec 7, 6am", 120, None),
+    ] {
+        let f = Fixture::claude("claude-dated-reset-edges");
+        write_exec(
+            &f.stubs.join("date"),
+            &LIMIT_DATE_STUB.replace("2026-11-30T02:20:00Z", now),
+        );
+        write_exec(
+            &f.stubs.join("claude"),
+            &CLAUDE_STUB.replace("resets 6am", &format!("resets {reset_words}")),
+        );
+        let (rc, out) =
+            f.run_claude_seat("claude-b-factory", "claude-b@algedonic.dev", "weekly ok", 2);
+        assert_eq!(rc, 0, "{now} {reset_words}: {out}");
+        assert_eq!(
+            f.sleeps(),
+            [format!("sleep {wait}")],
+            "{now} {reset_words}: {}",
+            f.log()
+        );
+        let notes = f.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = notes[0].as_object().unwrap().values().next().unwrap();
+        assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
+        assert_eq!(
+            note.get("resets_at").and_then(|value| value.as_str()),
+            reset,
+            "{now} {reset_words}: {note}"
+        );
+    }
 }
 
 #[test]
@@ -1623,7 +2217,7 @@ fn claudes_just_passed_clock_reset_uses_the_retry_ladder() {
         ("06:30:00", "6am", 120, None),
         ("00:00:05", "11:59pm", 120, None),
         ("05:59:59", "6am", 1, Some("2026-11-30T06:00:00Z")),
-        ("06:30:01", "6am", 84_599, Some("2026-12-01T06:00:00Z")),
+        ("06:30:01", "6am", 120, Some("2026-12-01T06:00:00Z")),
     ] {
         let f = Fixture::claude("claude-clock-reset-boundary");
         write_exec(
@@ -1784,6 +2378,22 @@ fn run_row(id: &str, building: &str, agent: &str, holder: Option<&str>) -> Strin
     .to_string()
 }
 
+fn gate_owned_run_row(id: &str) -> String {
+    let mut gate: serde_json::Value = serde_json::from_str(&run_row(
+        id,
+        "completed",
+        "codex@algedonic.dev",
+        Some("agent-codex"),
+    ))
+    .expect("a run row is JSON");
+    gate["metadata"]["report"] = "worker retired and handed to gate".into();
+    gate["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"spec_slug": "verdict", "status": "ready"}));
+    gate.to_string()
+}
+
 /// A codex CLI that keeps each turn's stdin, so a test can read which
 /// prompt the turn was handed: `$STUB_STDIN.<turn>`. The turn numbered
 /// STUB_END_ON_TURN ends the pulled run's building step, as an executor
@@ -1887,6 +2497,44 @@ fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
     assert!(p.contains("next release event"), "{p}");
 }
 
+/// A REFUSED DISPATCH STANDS IN NO LINE, AND `--wait` IS HOW TO WAIT
+/// (design 3425caf6, item d5df7700). Until this car the three documents a
+/// seat reads told it to dispatch "the queued step" again, or that a
+/// capacity refusal keeps its owner: true of a claim made directly, false
+/// of a dispatch, whose run is ended. 518 of 518 refusals measured
+/// 2026-11-30 named a place nobody held, and 483 of them came from one
+/// actor re-dispatching about once a minute, which is the shell loop
+/// `--wait` replaces.
+#[test]
+fn a_refused_dispatch_stands_in_no_line_and_every_seat_document_names_the_wait() {
+    for (doc, stale) in [
+        (
+            "infra/dev/factory-drain.md",
+            "claim or dispatch the queued step again",
+        ),
+        (
+            "infra/dev/drain.md",
+            "Keep the full bounded refusal and its queued owner on the packet",
+        ),
+        (
+            "infra/platform/documents/coordinator-rules.md",
+            "A queued capacity refusal retains its owner",
+        ),
+    ] {
+        let raw = std::fs::read_to_string(repo_root().join(doc)).expect(doc);
+        let p = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "holds no claim, no run and no place",
+            "`boss dispatch --wait`",
+            "at most 20 minutes",
+            "Never loop a dispatch in a shell",
+        ] {
+            assert!(p.contains(needle), "{doc} must say `{needle}`");
+        }
+        assert!(!p.contains(stale), "{doc} still says `{stale}`");
+    }
+}
+
 /// `boss dispatch --next`, one answer per word of STUB_PULLS, counted
 /// across processes in a file, its streams split as the real verb's
 /// are — the brief alone on stdout, every status line on stderr:
@@ -1895,6 +2543,11 @@ fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
 ///   reworded — the same, but the brief words its run line otherwise
 ///              (review 0d65ef4c scenario B);
 ///   empty    — no admissible work: exit 0, nothing on stdout;
+///   full     — the pulled run's pool was full, its run ended and its
+///              step handed back: one line on stderr, exit 75 (design
+///              3425caf6 D4);
+///   kept     — the same for the slot its host keeps for another
+///              profile (backlog e88ca65c): exit 75 too;
 ///   refused  — the door's refusal: one line on stderr, exit 1.
 /// It signs as the real verb does (identity.rs): `BOSS_ACTOR`, else the
 /// actor file, each trimmed and blank meaning nothing — and with neither
@@ -1902,6 +2555,10 @@ fn coordinator_capacity_retry_waits_for_a_changed_constraint() {
 /// building placed on the registered id the login belongs to (review
 /// f8cbaa0e scenario M: a loop started by hand signs as the actor file).
 const BOSS_STUB: &str = r#"#!/usr/bin/env bash
+if [ "$1 $2" = 'rule classify-seat-limit' ]; then
+  echo "error: unrecognized subcommand 'classify-seat-limit'" >&2
+  exit 2
+fi
 echo "boss $*" >> "$STUB_LOG"
 who=$(printf '%s' "${BOSS_ACTOR:-}" | tr -d '[:space:]')
 [ -n "$who" ] || who=$(tr -d '[:space:]' < "$HOME/.config/boss/actor" 2>/dev/null)
@@ -1932,6 +2589,8 @@ case $what in
   brief) printf '== THE PACKET ==\nbuild the pulled thing\n\n== THE RUN ==\n\nYour run is agent-run %s (profile `builder`, requested model opus-5-5).\n' "$STUB_RUN" ;;
   reworded) printf '== THE PACKET ==\nbuild the pulled thing\n\n== THE RUN ==\n\nThis brief opened agent-run %s for you.\n' "$STUB_RUN" ;;
   empty) ;;
+  full) echo "boss dispatch --next: pool host:w-1 is exhausted at engineering; its run was ended and its step handed back, so nothing is held" >&2; exit 75 ;;
+  kept) echo "boss dispatch --next: pool host:w-1 has room but keeps it for another profile at engineering; its run was ended and its step handed back, so nothing is held" >&2; exit 75 ;;
   refused) echo "Error: boss dispatch --next: station selection refused: the native owner is unavailable" >&2; exit 1 ;;
 esac
 "#;
@@ -1945,6 +2604,7 @@ esac
 ///   STUB_AGENTS_DOWN=1 — the registry read fails;
 ///   STUB_RUNS_DOWN=1   — the run listing is refused (a 403);
 ///   STUB_RUNS_CUT=1    — the listing says one more run than it holds;
+///   STUB_RUNS_BLANK=1  — the open listing answers with no JSON body;
 ///   STUB_BLIND=1       — every agent-run read answers 200 with nothing
 ///                        in it, as a denied read scope or a wrong or
 ///                        dark instance answers (jobs.rs list_jobs);
@@ -1967,6 +2627,11 @@ case "$1 $2" in
     [ "${STUB_HIDE_NEW:-}" = 1 ] && hide=$STUB_RUN
     case $2 in
       *status=open*)
+        if [ "${STUB_RUNS_BLANK:-}" = 1 ]; then
+          printf ' \n'
+          echo "HTTP:200" >&2
+          exit 0
+        fi
         cat "$STUB_RUNS" 2>/dev/null |
           jq -s --arg hide "$hide" --argjson more "${STUB_RUNS_CUT:-0}" \
             '[.[] | select(.id != $hide)] | {data: ., total: (length + $more)}' ;;
@@ -1993,13 +2658,17 @@ impl Fixture {
     /// A fixture whose seat list holds one codex seat, `puller`, with
     /// `pull` in its pull column and a 45 s pause.
     fn puller(name: &str, pull: &str) -> Self {
+        Self::with_pull_prompt(name, pull, "unused")
+    }
+
+    fn with_pull_prompt(name: &str, pull: &str, prompt: &str) -> Self {
         let f = Self::new(name);
         write_exec(&f.stubs.join("codex"), PULL_CLI_STUB);
         write_exec(&f.stubs.join("boss"), BOSS_STUB);
         write_exec(&f.stubs.join("boss-api"), PULL_API_STUB);
         std::fs::write(
             f.root.join("seats.tsv"),
-            format!("# seat cli actor prompt pause twin pull\npuller codex agent-codex unused 45 - {pull}\n"),
+            format!("# seat cli actor prompt pause twin pull\npuller codex agent-codex {prompt} 45 - {pull}\n"),
         )
         .expect("write seats");
         // The agent's past on the record: one closed run its login
@@ -2116,7 +2785,7 @@ fn a_pull_seat_hands_its_executor_the_step_its_station_pull_took() {
     let pulls = f.pulls();
     assert_eq!(
         pulls,
-        ["boss dispatch --next"],
+        ["boss dispatch --next --wait"],
         "one pull, then a held slot: {}",
         f.log()
     );
@@ -2136,8 +2805,10 @@ fn a_pull_seat_hands_its_executor_the_step_its_station_pull_took() {
     );
     assert_eq!(
         f.stdin(2),
-        "one factory turn\n",
-        "a held slot runs the seat's own prompt"
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "a held slot runs the seat's own prompt with the recorded run"
     );
     assert_eq!(f.sleeps(), ["sleep 45"], "{}", f.log());
     assert_eq!(
@@ -2164,7 +2835,7 @@ fn a_restarted_pull_seat_reads_the_run_it_holds_off_the_record() {
     }
     assert_eq!(
         f.pulls(),
-        ["boss dispatch --next", "boss dispatch --next"],
+        ["boss dispatch --next --wait", "boss dispatch --next --wait"],
         "pulled, held across the restart, ended by its second turn, pulled: {}",
         f.log()
     );
@@ -2223,6 +2894,7 @@ fn a_seat_started_again_with_nothing_kept_pulls_nothing_while_its_run_builds() {
         &[("FACTORY_LOG", first.to_str().unwrap())],
     );
     assert_eq!(rc, 0, "{out}");
+    f.seed_run(&gate_owned_run_row("0199aaaa-bbbb-4ccc-8ddd-eeeeffff0123"));
     let (rc, out) = f.pull(
         "brief brief",
         1,
@@ -2231,7 +2903,14 @@ fn a_seat_started_again_with_nothing_kept_pulls_nothing_while_its_run_builds() {
     assert_eq!(rc, 0, "{out}");
     assert_eq!(f.pulls().len(), 1, "{}", f.log());
     assert_eq!(f.turns().len(), 2, "{}", f.log());
-    assert_eq!(f.stdin(2), "one factory turn\n", "{}", f.log());
+    assert_eq!(
+        f.stdin(2),
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "the restarted seat only names the run still building: {}",
+        f.log()
+    );
 }
 
 /// Whose run holds the slot: any open run of the seat's own AGENT — its
@@ -2299,6 +2978,79 @@ fn a_pull_seat_with_no_admissible_work_runs_no_turn() {
     assert_eq!(f.sleeps(), ["sleep 45"], "{}", f.log());
     assert!(f.notes().is_empty(), "{}", f.log());
     assert_eq!(f.pull_outcomes(), ["empty", "empty"], "{}", f.log());
+}
+
+/// A FULL POOL IS NO ADMISSIBLE WORK, NOT A FAILED TURN (design 3425caf6
+/// D4, item d5df7700). The pull's distinct code (75) says the run it
+/// opened was ended for want of room and its step handed back, so the
+/// seat holds nothing: no turn, no restart note, the seat's pause — and
+/// the failure ladder is left at its foot, so a refusal after it climbs
+/// from the first rung. The door's words stay in the log.
+#[test]
+fn a_full_pool_at_the_pull_is_no_admissible_work_and_climbs_no_ladder() {
+    let f = Fixture::puller("pull-full", "next");
+    let (rc, out) = f.pull("refused full refused empty", 4, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.pulls().len(), 4, "{}", f.log());
+    assert!(f.turns().is_empty(), "{}", f.log());
+    assert_eq!(
+        f.sleeps(),
+        ["sleep 120", "sleep 45", "sleep 120"],
+        "a full pool waits the seat's pause, and the refusal after it starts the ladder again: {}",
+        f.log()
+    );
+    let notes = f.notes();
+    assert_eq!(
+        notes.len(),
+        2,
+        "only the two refusals are noted: {}",
+        f.log()
+    );
+    assert_eq!(
+        f.pull_outcomes(),
+        ["refused", "full", "refused", "empty"],
+        "{}",
+        f.log()
+    );
+    let log = std::fs::read_to_string(f.loop_log()).unwrap_or_default();
+    assert!(
+        log.contains("pool host:w-1 is exhausted at engineering"),
+        "the door's words are kept: {log}"
+    );
+}
+
+/// THE KEPT SLOT IS A QUEUE TO THE SEAT (backlog e88ca65c, review 9e5b4462
+/// F1). The slot is always kept, so on a filling host this is a builder
+/// seat's ordinary answer: no turn, no restart note, the seat's pause and
+/// the ladder at its foot. The loop's own line says there was no room,
+/// never that the pool was full: the door's words beside it say which.
+#[test]
+fn a_kept_slot_at_the_pull_is_no_admissible_work_and_is_never_called_a_full_pool() {
+    let f = Fixture::puller("pull-kept", "next");
+    let (rc, out) = f.pull("refused kept kept refused empty", 5, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert!(f.turns().is_empty(), "{}", f.log());
+    assert_eq!(
+        f.sleeps(),
+        ["sleep 120", "sleep 45", "sleep 45", "sleep 120"],
+        "{}",
+        f.log()
+    );
+    assert_eq!(
+        f.notes().len(),
+        2,
+        "only the two refusals are noted: {}",
+        f.log()
+    );
+    let log = std::fs::read_to_string(f.loop_log()).unwrap_or_default();
+    assert!(
+        log.contains("pool host:w-1 has room but keeps it for another profile"),
+        "the door's words are kept: {log}"
+    );
+    assert!(
+        log.contains("the pull found no room") && !log.contains("full pool"),
+        "{log}"
+    );
 }
 
 /// A refused pull is the door's answer, kept whole and noted, on the
@@ -2484,7 +3236,14 @@ fn a_pull_whose_run_is_not_read_back_holds_the_seat_until_the_record_shows_it() 
     let (rc, out) = f.pull("brief brief", 1, &[]);
     assert_eq!(rc, 0, "{out}");
     assert_eq!(f.pulls().len(), 1, "{}", f.log());
-    assert_eq!(f.stdin(2), "one factory turn\n", "{}", f.log());
+    assert_eq!(
+        f.stdin(2),
+        format!(
+            "one factory turn\n\n## Held work at turn start\n\nHeld runs to finish: {PULLED_RUN}\n"
+        ),
+        "{}",
+        f.log()
+    );
 
     // Its building ended: the record shows a newer run, so the seat pulls.
     let runs = std::fs::read_to_string(f.runs()).unwrap();
@@ -2635,7 +3394,7 @@ fn a_loop_started_without_a_seat_is_the_first_row_of_its_list() {
     let f = Fixture::puller("pull-first-row", "next");
     let (rc, out) = f.pull_as(&[], "brief", 1, &[]);
     assert_eq!(rc, 0, "{out}");
-    assert_eq!(f.pulls(), ["boss dispatch --next"], "{}", f.log());
+    assert_eq!(f.pulls(), ["boss dispatch --next --wait"], "{}", f.log());
     assert!(f.stdin(1).contains("build the pulled thing"), "{}", f.log());
     assert!(f.loop_log().exists(), "the bare log name: {}", f.log());
     let beat = &f.heartbeats()[0]["factory_turn"];
@@ -2659,6 +3418,57 @@ fn a_seat_that_does_not_pull_never_calls_the_station_door() {
     assert_eq!(f.turns().len(), 2, "{}", f.log());
     assert_eq!(f.stdin(1), "one factory turn\n");
     assert!(f.pull_outcomes().is_empty(), "{}", f.log());
+}
+
+#[test]
+fn the_standing_prompt_lists_held_builds_and_excludes_the_reported_gate() {
+    let held = "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0123";
+    for building in [None, Some(held)] {
+        let name = if building.is_some() {
+            "standing-held"
+        } else {
+            "standing-gate"
+        };
+        let f = Fixture::with_pull_prompt(name, "-", "infra/dev/factory-drain.md");
+        f.seed_run(&gate_owned_run_row(PULLED_RUN));
+        if let Some(id) = building {
+            f.seed_run(&run_row(
+                id,
+                "active",
+                "codex@algedonic.dev",
+                Some("agent-codex"),
+            ));
+        }
+        let (rc, out) = f.pull("brief", 1, &[]);
+        assert_eq!(rc, 0, "{out}");
+        let stdin = f.stdin(1);
+        assert!(stdin.starts_with("one factory turn\n"), "{stdin}");
+        assert!(
+            stdin.contains(&format!(
+                "Held runs to finish: {}",
+                building.unwrap_or("none.")
+            )),
+            "{stdin}"
+        );
+        assert!(!stdin.contains(PULLED_RUN), "{stdin}");
+        assert!(f.pulls().is_empty(), "{}", f.log());
+    }
+}
+
+#[test]
+fn the_standing_prompt_reports_an_unreadable_or_uncontrolled_run_listing_as_unknown() {
+    for (name, env) in [
+        ("cut", ("STUB_RUNS_CUT", "1")),
+        ("blind", ("STUB_BLIND", "1")),
+        ("blank", ("STUB_RUNS_BLANK", "1")),
+    ] {
+        let f = Fixture::with_pull_prompt(name, "-", "infra/dev/factory-drain.md");
+        let (rc, out) = f.pull("brief", 1, &[env]);
+        assert_eq!(rc, 0, "{out}");
+        let stdin = f.stdin(1);
+        assert!(stdin.contains("Held runs to finish: unknown."), "{stdin}");
+        assert!(f.pulls().is_empty(), "{}", f.log());
+    }
 }
 
 /// A pull value the loop does not define is refused before anything

@@ -33,6 +33,8 @@ only writes are to the backlog-item the dead-letter rule filed, through
 that item's own stale terminal, stamped with the rule.
 """
 on_event = "events.outbox.resolved"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.retract_matching"
 args = { kind = "\"backlog-item\"", match_key = "\"outbox_id\"", value = "outbox_id", act = "\"resolved\"", "note.resolution" = "resolution", because = "\"An operator resolved the dead letter (boss events redeliver --resolve): the fact stays in audit_log and off the bus by decision, with the reason under answered_by.resolution, and a resolution is final. The open dead letter this item was filed for is answered on the record.\"" }

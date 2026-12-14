@@ -62,6 +62,7 @@ pub const FACT_KINDS: &[&str] = &[
     crate::pools::RETIRED,
     crate::resource_leases::IDENTITY_BOUND,
     crate::resource_leases::LEASE_EXPIRED,
+    crate::resource_leases::LEASE_RENEWED,
     crate::resource_leases::STOCK_RETURNED,
 ];
 
@@ -79,6 +80,14 @@ pub struct Claim {
     pub workflow_kind: String,
     pub workflow_version: i32,
     pub bill: crate::resources::ResourceBill,
+    /// The capacity slot's exact account pool, frozen at acquisition for
+    /// version 4. It belongs to the server-owned token, not an authored bill.
+    #[serde(
+        default,
+        deserialize_with = "read_account_pool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_pool: Option<String>,
     pub allocations: Vec<Allocation>,
     pub observed: Vec<Demand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,9 +100,35 @@ pub struct Claim {
 
 /// The acquisition version every claim door writes: 3 records where each
 /// allocation was drawn — the claim station's line, and of each amount
-/// the part its own reservation held and the part borrowed above it
-/// (backlog 30c1efe8). Versions 1 and 2 still replay and validate.
+/// the reserved and borrowed parts (backlog 30c1efe8). Versions 1 and 2
+/// still replay and validate.
 pub const CLAIM_VERSION: u32 = 3;
+
+// Reader first (e97cb864): current writers emit version 3. A later writer
+// can emit version 4 once strict readers and rollback builds understand it
+// and the claim transaction can verify the registered account binding.
+const ACCOUNT_CLAIM_VERSION: u32 = 4;
+const ACCOUNT_POOL_PREFIX: &str = "account:";
+
+fn read_account_pool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn is_account_slot(pool: &str) -> bool {
+    let Some((provider, account)) = pool
+        .strip_prefix(ACCOUNT_POOL_PREFIX)
+        .and_then(|suffix| suffix.split_once(':'))
+    else {
+        return false;
+    };
+    pool.len() <= 128
+        && [provider, account].into_iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
+                })
+        })
+}
 
 impl Claim {
     /// The name of the station whose line this claim's draw on `pool`
@@ -110,7 +145,7 @@ impl Claim {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=CLAIM_VERSION)
+        if !matches!(self.version, 1..=ACCOUNT_CLAIM_VERSION)
             || self.id.is_nil()
             || self.generation < 1
             || self.holder.is_empty()
@@ -161,6 +196,18 @@ impl Claim {
             .into_iter()
             .map(|(pool, quantity)| quantity.amount().map(|amount| (pool, amount)))
             .collect::<Result<Vec<_>, _>>()?;
+        match (self.version, self.account_pool.as_deref()) {
+            (ACCOUNT_CLAIM_VERSION, Some(pool))
+                if self.bill.model.is_none() && is_account_slot(pool) =>
+            {
+                if self.observed.iter().any(|d| d.pool == pool && d.stock) {
+                    return Err("account slot cannot be a stock draw".into());
+                }
+                asked.push((pool.into(), Amount(Decimal::ONE)));
+            }
+            (version, None) if version < ACCOUNT_CLAIM_VERSION => {}
+            _ => return Err("resource acquisition has an invalid account slot edge".into()),
+        }
         asked.sort_by(|a, b| a.0.cmp(&b.0));
         let observed: Vec<_> = self
             .observed
@@ -223,6 +270,7 @@ pub(crate) fn resolve_bill<'a>(
         pool: robot_pool(MODEL_FROM_RUN),
         reason: reason.into(),
         observed: Vec::new(),
+        kept: None,
     };
     let active: Vec<&crate::pools::PoolSpec> = pools
         .into_iter()
@@ -237,6 +285,7 @@ pub(crate) fn resolve_bill<'a>(
                 pool,
                 reason: "claimant-class-has-no-pool".into(),
                 observed: Vec::new(),
+                kept: None,
             })
         };
     }
@@ -287,6 +336,7 @@ pub(crate) fn resolved_duration_ms(
                 pool: "acquisition".into(),
                 reason: "duration-unknown".into(),
                 observed: Vec::new(),
+                kept: None,
             })
         })?;
     let ms = hours * 3_600_000.0;
@@ -395,11 +445,22 @@ pub const WAITING_KEY: &str = "waiting_on";
 pub const REOFFERED_AT: &str = "reoffered_at";
 pub const REOFFERED_BY: &str = "reoffered_by";
 
-/// The one refusal a release cures, so the one that stands in a line.
+/// The refusal that stands in a line until a release re-offers it.
 /// An unknown capacity or duration is a declaration to repair: no
 /// release will ever re-offer it, so it must not be passed over waiting
 /// for one.
 pub const CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
+
+/// Whether a refusal's `reason` means NO ROOM FOR THIS CLAIM NOW: a
+/// release cures it, nothing is wrong with the claim, and its caller
+/// takes other work meanwhile. The ONE predicate every reader asks — a
+/// held step's record, a dispatch before it files, a pull's exit code —
+/// because read as exhaustion alone, the kept slot was a failed pull to
+/// the seat that met it (backlog e88ca65c, review 9e5b4462 F1). It is
+/// not the line's question: [`line`] seats exhaustion only.
+pub fn is_no_room(reason: &str) -> bool {
+    matches!(reason, CAPACITY_EXHAUSTED | SLOT_KEPT)
+}
 
 /// Whether a `waiting_on` value is a place in a pool's line: the
 /// resource shape, refused for exhaustion. A wait on a packet or a
@@ -711,11 +772,15 @@ pub const LEASE_EXPIRED_KEY: &str = "lease_expired";
 /// the original claim id at the door), so a live claim gains no way
 /// around it; this key keeps the record from reading as an exit inside
 /// the lease.
-pub(crate) fn note_lapsed_lease(claim: &Claim, release: &mut boss_core::event::Event) {
-    if claim
-        .lease_until
-        .is_some_and(|until| until <= release.timestamp)
-    {
+///
+/// `deadline` is the lease's LIVE deadline: the claim's frozen one, or the
+/// later instant the sweep renewed it to from its run's progress (design
+/// 4b7a304d D1), so an exit inside a renewed lease is not marked lapsed.
+pub(crate) fn note_lapsed_lease(
+    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    release: &mut boss_core::event::Event,
+) {
+    if deadline.is_some_and(|until| until <= release.timestamp) {
         release.payload[LEASE_EXPIRED_KEY] = serde_json::json!(true);
     }
 }
@@ -1176,20 +1241,20 @@ fn witness(level: Level, next: Option<&str>) -> Result<Level, String> {
     Ok(Level { reserved, ..level })
 }
 
-/// THE ONE ADMISSION RULE. A claim of `amount` standing at the first of
-/// `levels` draws on that station's floating share first; what does not
-/// fit rises to its parent as borrowing, and so on up the line. `Ok` with
-/// the part the claim station's own reservation held (none at the root,
-/// which reserves nothing from anyone); `Err(Some(i))` when level `i`
-/// would borrow past its limit — the root's is zero; `Err(None)` when an
-/// amount is unrepresentable. A level whose borrowing the claim does not
-/// raise is not judged, so a limit lowered under running claims refuses
-/// only the claims that would borrow more.
-fn walk(levels: &[Level], amount: &Amount) -> Result<Amount, Option<usize>> {
-    let last = levels.len().checked_sub(1).ok_or(None)?;
-    let mut rising = amount.clone();
+/// A claim draws on its station's floating share first. Any remainder
+/// rises to its parent, within each level's borrowing limit. Return the
+/// amount consumed from reservations. For account pools that includes
+/// nonroot ancestors, because a desk serves work below its reservation
+/// (e97cb864). Other pools retain the claim station's split so existing
+/// claim records replay unchanged. Root slack always counts as borrowed.
+/// `Err(Some(i))` names the exceeded limit and `Err(None)` means a bad
+/// line or amount. A lower limit affects only new borrowing.
+fn walk(demand: &Demand) -> Result<Amount, Option<usize>> {
+    let last = demand.levels.len().checked_sub(1).ok_or(None)?;
+    let mut rising = demand.amount.clone();
     let mut reserved = Amount::zero();
-    for (i, level) in levels.iter().enumerate() {
+    let account_draw = demand.pool.starts_with(ACCOUNT_POOL_PREFIX);
+    for (i, level) in demand.levels.iter().enumerate() {
         let before = level.borrowed().map_err(|_| None)?;
         let after = Level {
             drawn: level.drawn.checked_add(&rising).map_err(|_| None)?,
@@ -1198,8 +1263,9 @@ fn walk(levels: &[Level], amount: &Amount) -> Result<Amount, Option<usize>> {
         .borrowed()
         .map_err(|_| None)?;
         let passed = after.checked_sub(&before).map_err(|_| None)?;
-        if i == 0 && i != last {
-            reserved = rising.checked_sub(&passed).map_err(|_| None)?;
+        if i != last && (i == 0 || account_draw) {
+            let consumed_here = rising.checked_sub(&passed).map_err(|_| None)?;
+            reserved = reserved.checked_add(&consumed_here).map_err(|_| None)?;
         }
         if passed.is_zero() {
             return Ok(reserved);
@@ -1327,9 +1393,18 @@ pub(crate) fn waive_workerless(
         .and_then(|metadata| metadata.get(crate::resources::RUN_PROFILE_KEY))
         .and_then(serde_json::Value::as_str);
     let waived = profile.is_some_and(|p| bill.workerless_profiles.iter().any(|w| w == p));
+    // A KEPT SLOT (backlog e88ca65c): the list stays on the bill only for
+    // a claim that must leave it — one that draws vCPU and whose profile
+    // the list does not name — and [`resolve_host`] consumes it there.
+    let kept_for = profile.is_some_and(|p| bill.kept_slot_profiles.iter().any(|k| k == p));
     crate::resources::ResourceBill {
         vcpu: if waived { None } else { bill.vcpu.clone() },
         workerless_profiles: Vec::new(),
+        kept_slot_profiles: if waived || kept_for {
+            Vec::new()
+        } else {
+            bill.kept_slot_profiles.clone()
+        },
         ..bill.clone()
     }
 }
@@ -1373,6 +1448,14 @@ pub(crate) fn resolve_host(
     bill: &crate::resources::ResourceBill,
     candidates: &[(String, Vec<Level>)],
 ) -> Result<crate::resources::ResourceBill, Refusal> {
+    // A bill still naming kept-slot profiles here is a claim that must
+    // leave the slot ([`waive_workerless`]); the claim records the bill
+    // with the list consumed, whatever it decides.
+    let kept_for = bill.kept_slot_profiles.clone();
+    let bill = &crate::resources::ResourceBill {
+        kept_slot_profiles: Vec::new(),
+        ..bill.clone()
+    };
     if !draws_a_host(bill) {
         return Ok(bill.clone());
     }
@@ -1380,24 +1463,75 @@ pub(crate) fn resolve_host(
         pool: "host".into(),
         reason: format!("host-share-unreadable: {why}"),
         observed: Vec::new(),
+        kept: None,
     };
     let mut best: Option<(Amount, &String, &Level)> = None;
+    let mut rooms: Vec<(&String, Amount)> = Vec::new();
     for (pool, levels) in candidates {
         let Some(first) = levels.first() else {
             continue;
         };
         let room = room(levels).map_err(unrepresentable)?;
+        rooms.push((pool, room.clone()));
         // Candidates arrive in pool order, so keeping the first of equals
         // keeps the lower node name.
         if best.as_ref().is_none_or(|(most, _, _)| room > *most) {
             best = Some((room, pool, first));
         }
     }
-    let (_, pool, first) = best.ok_or_else(|| Refusal {
+    let (most, pool, first) = best.ok_or_else(|| Refusal {
         pool: "host".into(),
         reason: "line-holds-no-host".into(),
         observed: Vec::new(),
+        kept: None,
     })?;
+    // ONE SLOT IS KEPT ON THE LINE (backlog e88ca65c; David 2026-12-08,
+    // option B). Measured 2026-12-05 19:13-19:58Z: four build runs held
+    // all 10 of engineering's floating w-1 while a reviewer's re-review
+    // was refused 'host:w-1 exhausted' 16 times and 16 cars waited for
+    // review. So a claim that must leave the slot is admitted only if,
+    // after it, some host of its line — this one or another — still has
+    // room for one more claim of the same vCPU; else it is refused
+    // [`SLOT_KEPT`] on the chosen host, naming the slot and the room.
+    // Only a host that could hold the claim keeps a slot from it: where
+    // even the roomiest has less than the claim asks, that is exhaustion,
+    // so the draw goes on to plan() and is refused there with its demand
+    // (reviews 8f590dfb and be972a00, F1: at 1 and 0 free it read
+    // slot-kept, 'has room'). A slot-kept refusal holds no place in a
+    // pool's line, whichever door claimed, because [`line`] seats only
+    // exhaustion; when `boss dispatch` claimed it, that run is ended
+    // (design 3425caf6), its work step reading held for resources, and a
+    // later dispatch is admitted once the line has room for this claim
+    // and one more (review e779cdb9 F2). Judged on the books read here,
+    // before the lineage lock: two claims racing past it can both be
+    // admitted, and the lock still refuses any past the host's share
+    // (plan).
+    if !kept_for.is_empty() {
+        let slot = bill
+            .vcpu
+            .as_ref()
+            .map(|q| q.amount())
+            .transpose()
+            .map_err(unrepresentable)?
+            .unwrap_or_else(Amount::zero);
+        let holds_it = most >= slot;
+        let leaves_one = less(&most, &slot) >= slot
+            || rooms
+                .iter()
+                .any(|(other, room)| *other != pool && *room >= slot);
+        if holds_it && !leaves_one {
+            return Err(Refusal {
+                pool: pool.clone(),
+                reason: SLOT_KEPT.into(),
+                observed: Vec::new(),
+                kept: Some(Box::new(KeptSlot {
+                    for_profiles: kept_for,
+                    free: most,
+                    asks: slot,
+                })),
+            });
+        }
+    }
     Ok(crate::resources::ResourceBill {
         host: crate::station_tree::host_of(pool).map(|node| crate::resources::HostDraw {
             node: node.into(),
@@ -1428,6 +1562,36 @@ pub struct Refusal {
     pub pool: String,
     pub reason: String,
     pub observed: Vec<Demand>,
+    /// On a [`SLOT_KEPT`] refusal, the slot and the room it was judged
+    /// on; absent on every other refusal, and then never serialized, so
+    /// a refusal reads back exactly as it was written before it existed.
+    /// Boxed: every `JobsError` carries a Refusal, and clippy's
+    /// result_large_err bounds that error at 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Box<KeptSlot>>,
+}
+
+/// The refusal a claim meets when it would take the one slot its bill
+/// keeps for other profiles (backlog e88ca65c; review e779cdb9 F1). Its
+/// own word, not [`CAPACITY_EXHAUSTED`]: the host it names HAS room —
+/// 3.5 of w-1 free in the review's repro — so 'exhausted' would put a
+/// false statement in the record each time a builder met the slot. Like
+/// exhaustion it is cured by a release, so the run's work step reads it
+/// as held ([`crate::held_for_resources::need`]); it stands in no pool's
+/// [`line`], which seats only exhaustion. A host with less room than the
+/// claim asks is never refused with it: that one IS exhausted.
+pub const SLOT_KEPT: &str = "slot-kept";
+
+/// What a [`SLOT_KEPT`] refusal was judged on: the profiles the slot is
+/// kept for (the bill's `kept_slot_profiles`, a short list of profile
+/// tokens), the room on the roomiest host of the claim's line, and what
+/// the claim asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeptSlot {
+    pub for_profiles: Vec<String>,
+    pub free: Amount,
+    pub asks: Amount,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1441,9 +1605,26 @@ impl Refusal {
     /// version-2 decision recorded. `None` where no tree stood.
     pub fn refusing_station(&self) -> Option<&str> {
         let demand = self.observed.iter().find(|d| d.pool == self.pool)?;
-        match walk(&demand.levels, &demand.amount) {
+        match walk(demand) {
             Err(Some(at)) => demand.levels.get(at).map(|level| level.station.as_str()),
             _ => demand.share.as_ref().map(|share| share.station.as_str()),
+        }
+    }
+
+    /// Whether the evidence this refusal carries is what refuses it, so a
+    /// reader of a recorded one can judge it again. [`plan`] answers for
+    /// its demands; a [`SLOT_KEPT`] one is decided on the line's books
+    /// before any demand is planned, so it observes none and stands on
+    /// `kept`: room for the claim, and none for one more after it.
+    pub(crate) fn follows_from_its_evidence(&self) -> bool {
+        match &self.kept {
+            Some(kept) => {
+                self.reason == SLOT_KEPT
+                    && self.observed.is_empty()
+                    && kept.free >= kept.asks
+                    && less(&kept.free, &kept.asks) < kept.asks
+            }
+            None => plan(&self.observed).err().as_ref() == Some(self),
         }
     }
 
@@ -1457,7 +1638,24 @@ impl Refusal {
     /// the claim could not raise, and the numbers of THAT station's book:
     /// for a builder's vCPU, engineering's share of the build node, which
     /// borrows none of the root's slack.
+    ///
+    /// A [`SLOT_KEPT`] refusal names the slot, whom it is kept for, the
+    /// room the host has and what the claim would leave (backlog
+    /// e88ca65c; review e779cdb9 F1).
     pub fn sentence(&self) -> Option<String> {
+        if self.reason == SLOT_KEPT {
+            let kept = self.kept.as_ref()?;
+            return Some(format!(
+                "{} keeps one slot of {} for {} runs: {} free, this claim asks {} and would \
+                 leave {}, and no host of its line has another slot to spare",
+                self.pool,
+                kept.asks,
+                kept.for_profiles.join(" or "),
+                kept.free,
+                kept.asks,
+                less(&kept.free, &kept.asks)
+            ));
+        }
         if self.reason != CAPACITY_EXHAUSTED {
             return None;
         }
@@ -1468,7 +1666,7 @@ impl Refusal {
                 .collect()
         };
         if !demand.levels.is_empty() {
-            let Err(Some(at)) = walk(&demand.levels, &demand.amount) else {
+            let Err(Some(at)) = walk(demand) else {
                 return None;
             };
             let level = &demand.levels[at];
@@ -1511,6 +1709,7 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
             pool: "vector".into(),
             reason: "resource-vector-too-wide".into(),
             observed: Vec::new(),
+            kept: None,
         });
     }
     let mut ordered: Vec<_> = demands.iter().collect();
@@ -1519,8 +1718,8 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
     let mut result = Vec::new();
     let mut previous = None;
     for demand in ordered {
-        // What the claim station's own reservation holds of this draw,
-        // when the draw stands on a line (backlog 30c1efe8).
+        // The share held by reservations along the draw's station line,
+        // as attributed by that pool's accounting rule.
         let mut reserved = None;
         let reason = if previous == Some(&demand.pool) {
             Some("duplicate-pool")
@@ -1546,7 +1745,7 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
                         if demand.levels.is_empty() {
                             None
                         } else {
-                            match walk(&demand.levels, &demand.amount) {
+                            match walk(demand) {
                                 Ok(part) => {
                                     reserved = Some(part);
                                     None
@@ -1566,6 +1765,7 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
                 pool: demand.pool.clone(),
                 reason: reason.into(),
                 observed,
+                kept: None,
             });
         }
         previous = Some(&demand.pool);
@@ -1575,6 +1775,7 @@ pub fn plan(demands: &[Demand]) -> Result<Vec<Allocation>, Refusal> {
                     pool: demand.pool.clone(),
                     reason: "share-unrepresentable".into(),
                     observed: observed.clone(),
+                    kept: None,
                 })?),
                 None => None,
             };
@@ -1736,8 +1937,8 @@ mod host_tests {
     //! tests/flow_resource_claims.rs.
     use super::{
         Allocation, Amount, CAPACITY_EXHAUSTED, Capacity, Claim, Demand, Draw, Level,
-        NAMED_RESERVATIONS, Share, books, draws_a_host, host_candidates, line_levels, plan,
-        resolve_host, room, waive_workerless,
+        NAMED_RESERVATIONS, SLOT_KEPT, Share, books, draws_a_host, host_candidates, line_levels,
+        plan, resolve_host, room, waive_workerless,
     };
     use crate::resources::ResourceBill;
     use crate::stations::StationSpec;
@@ -1886,6 +2087,44 @@ mod host_tests {
             let refused =
                 plan(&[demand(&tree, station, "robots:opus", "6", &six, "1")]).unwrap_err();
             assert_eq!(refused.reason, CAPACITY_EXHAUSTED, "{station:?}");
+        }
+    }
+
+    #[test]
+    fn account_draws_record_reservations_along_their_station_line() {
+        let codex = "account:openai:codex-1";
+        let claude_b = "account:anthropic:claude-b";
+        let host = "host:w-1";
+        let tree = [
+            row("algedonic", "root", None, json!({}), json!({})),
+            row(
+                "engineering",
+                "eng",
+                Some("root"),
+                json!({(codex):"4",(host):"23"}),
+                json!({}),
+            ),
+            row("build", "bld", Some("eng"), json!({}), json!({})),
+            row("review", "rev", Some("eng"), json!({}), json!({})),
+            row("operations", "ops", Some("root"), json!({}), json!({})),
+        ];
+        for station in ["bld", "rev"] {
+            let allocated = plan(&[demand(&tree, Some(station), codex, "4", &[], "1")]).unwrap();
+            assert_eq!(allocated[0].reserved, Some(a("1")));
+            assert_eq!(allocated[0].borrowed, Some(a("0")));
+        }
+        let reserved_elsewhere = demand(&tree, Some("ops"), codex, "4", &[], "1");
+        assert_eq!(
+            plan(&[reserved_elsewhere]).unwrap_err().reason,
+            CAPACITY_EXHAUSTED
+        );
+
+        // Root slack remains borrowed. Existing host decisions continue to
+        // record an ancestor's share as borrowing at the claim station.
+        for (pool, capacity) in [(claude_b, "3"), (host, "32")] {
+            let allocated = plan(&[demand(&tree, Some("bld"), pool, capacity, &[], "1")]).unwrap();
+            assert_eq!(allocated[0].reserved, Some(a("0")));
+            assert_eq!(allocated[0].borrowed, Some(a("1")));
         }
     }
 
@@ -2080,6 +2319,7 @@ mod host_tests {
                 levels: (0..depth).map(level).collect(),
                 ..Demand::flow("robots:opus", 1, a("1"), Capacity::Known(a("1")), a("1"))
             }],
+            kept: None,
         };
         assert!(super::refused_step(&step, &refusal(10), &stamp).is_ok());
         match super::refused_step(&step, &refusal(1000), &stamp) {
@@ -2280,6 +2520,159 @@ mod host_tests {
         );
     }
 
+    // A REVIEW NEVER WAITS BEHIND A BUILD (backlog e88ca65c; David
+    // 2026-12-08, option B: "always keep one host:w-1 worker slot for
+    // reviews"). The bill's `kept_slot_profiles` names the run profiles
+    // one claim of its vCPU is kept for: a claim of any other profile is
+    // placed only where, after it, some host of its line still has room
+    // for one more. The pin the item names: a fifth builder claim is
+    // refused while a reviewer is admitted.
+    #[test]
+    fn a_claim_of_another_profile_leaves_one_slot_for_the_kept_profiles() {
+        let mut tree = tree();
+        let q = |s: &str| crate::resources::Quantity::parse(s).unwrap();
+        tree[1].allocation.insert("host:w-2".into(), q("4"));
+        tree[1].borrow_limit.insert("host:w-2".into(), q("0"));
+        tree[4].allocation.clear();
+        let bill: ResourceBill = serde_json::from_value(json!({
+            "model":"from-run","vcpu":"2.5",
+            "workerless_profiles":["analyst"],"kept_slot_profiles":["reviewer"]
+        }))
+        .unwrap();
+        let line = |pool: &str, drawn: &str| -> (String, Vec<Level>) {
+            let draws = [at("build", drawn)];
+            let levels = line_levels(&tree, Some("bld"), pool, &a("32"), &draws).unwrap();
+            (pool.to_string(), levels)
+        };
+        let claim = |job: Option<serde_json::Value>, lines: &[(String, Vec<Level>)]| {
+            resolve_host(&waive_workerless(&bill, job.as_ref()), lines)
+        };
+        let builder = || Some(json!({"profile":"builder"}));
+        let reviewer = || Some(json!({"profile":"reviewer"}));
+        // w-1 floats 16. With 11 drawn a builder's 2.5 leaves 2.5: one slot.
+        let placed = claim(builder(), &[line("host:w-1", "11")]).unwrap();
+        assert_eq!(placed.host.as_ref().map(|h| h.node.as_str()), Some("w-1"));
+        assert!(
+            placed.kept_slot_profiles.is_empty(),
+            "a claim never records the rule"
+        );
+        // With 12.5 drawn it would leave 1: the builder is refused, and the
+        // refusal names the kept slot and the room — never 'exhausted',
+        // since 3.5 stands free (review e779cdb9 F1: it read
+        // `host:w-1: capacity-exhausted` with no sentence),
+        let refused = claim(builder(), &[line("host:w-1", "12.5")]).unwrap_err();
+        assert_eq!(
+            (refused.pool.as_str(), refused.reason.as_str()),
+            ("host:w-1", "slot-kept")
+        );
+        assert_eq!(
+            refused.sentence().as_deref(),
+            Some(
+                "host:w-1 keeps one slot of 2.5 for reviewer runs: 3.5 free, this claim asks \
+                 2.5 and would leave 1, and no host of its line has another slot to spare"
+            )
+        );
+        // and the step it was made for reads held for that host, since a
+        // release there is what cures it,
+        assert_eq!(
+            crate::held_for_resources::need(&refused),
+            Some(json!({"pool": "host:w-1", "needs": "2.5 beside one kept slot of 2.5"}))
+        );
+        // and holds no place in w-1's line, whichever door claimed it: the
+        // line seats only exhaustion (review 8f590dfb F4),
+        assert!(
+            super::line(vec![(
+                boss_core::job::JobId::new(),
+                boss_core::job::StepId::new(),
+                None,
+                json!({"resource": refused.pool, "reason": refused.reason}),
+            )])
+            .is_empty()
+        );
+        // and so does a run naming no profile (a missing word over-counts),
+        assert!(claim(Some(json!({})), &[line("host:w-1", "12.5")]).is_err());
+        assert!(claim(None, &[line("host:w-1", "12.5")]).is_err());
+        // while the reviewer is admitted to the kept slot,
+        let kept = claim(reviewer(), &[line("host:w-1", "12.5")]).unwrap();
+        assert_eq!(kept.host.as_ref().map(|h| h.node.as_str()), Some("w-1"));
+        assert!(kept.kept_slot_profiles.is_empty());
+        // and an analyst draws no host at all.
+        assert!(
+            claim(
+                Some(json!({"profile":"analyst"})),
+                &[line("host:w-1", "16")]
+            )
+            .unwrap()
+            .host
+            .is_none()
+        );
+        // One slot is kept on the LINE, not on every host: the builder
+        // takes w-2 (4 free, the most room) and leaves it 1.5, which
+        // admits it because w-1 still has 3.5 for the reviewer.
+        let both = [line("host:w-1", "12.5"), line("host:w-2", "0")];
+        let placed = claim(builder(), &both).unwrap();
+        assert_eq!(placed.host.as_ref().map(|h| h.node.as_str()), Some("w-2"));
+        // A bill that keeps no slot places as it always did.
+        let plain = resolve_host(
+            &waive_workerless(&run_bill(Some("2.5")), builder().as_ref()),
+            &[line("host:w-1", "12.5")],
+        )
+        .unwrap();
+        assert_eq!(plain.host.as_ref().map(|h| h.node.as_str()), Some("w-1"));
+    }
+
+    // A HOST THAT CANNOT HOLD THE CLAIM KEEPS NOTHING FROM IT (reviews
+    // 8f590dfb and be972a00, F1). With 15 and 16 of w-1's floating 16
+    // drawn, a builder was refused `slot-kept` with 1 and 0 free: told the
+    // host has room, and left out of the capacity-exhausted count the
+    // refusal-rate alarm reads. That is exhaustion, and plan() says so.
+    #[test]
+    fn a_host_too_full_for_the_claim_is_exhausted_and_never_a_kept_slot() {
+        let tree = tree();
+        let bill = ResourceBill {
+            kept_slot_profiles: vec!["reviewer".into()],
+            ..run_bill(Some("2.5"))
+        };
+        let bill = waive_workerless(&bill, Some(&json!({"profile":"builder"})));
+        let judged = ["12.5", "13.5", "15", "16"].map(|drawn| {
+            let draws = [at("build", drawn)];
+            let on_w1 = demand(&tree, Some("bld"), "host:w-1", "32", &draws, "2.5");
+            let line = [("host:w-1".to_string(), on_w1.levels.clone())];
+            let refused = resolve_host(&bill, &line)
+                .and_then(|_| plan(&[on_w1]))
+                .unwrap_err();
+            (drawn, refused.pool, refused.reason)
+        });
+        let on_w1 = |drawn, reason: &str| (drawn, "host:w-1".to_string(), reason.to_string());
+        assert_eq!(
+            judged,
+            [
+                on_w1("12.5", SLOT_KEPT),
+                // 2.5 free holds the claim and leaves no slot: still kept.
+                on_w1("13.5", SLOT_KEPT),
+                on_w1("15", CAPACITY_EXHAUSTED),
+                on_w1("16", CAPACITY_EXHAUSTED),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kept_slot_list_must_name_profiles_on_a_bill_that_bills_vcpu() {
+        let bill = |v: serde_json::Value| serde_json::from_value::<ResourceBill>(v).unwrap();
+        assert!(
+            bill(json!({"model":"from-run","vcpu":"2.5","kept_slot_profiles":["reviewer"]}))
+                .validate()
+                .is_ok()
+        );
+        for refused in [
+            json!({"model":"from-run","kept_slot_profiles":["reviewer"]}),
+            json!({"model":"from-run","vcpu":"2.5","kept_slot_profiles":[""]}),
+            json!({"model":"from-run","vcpu":"2.5","kept_slot_profiles":["Reviewer"]}),
+        ] {
+            assert!(bill(refused.clone()).validate().is_err(), "{refused}");
+        }
+    }
+
     #[test]
     fn a_workerless_list_must_name_profiles_on_a_bill_that_bills_vcpu() {
         let bill = |v: serde_json::Value| serde_json::from_value::<ResourceBill>(v).unwrap();
@@ -2359,6 +2752,7 @@ mod host_tests {
             workflow_kind: "agent-run".into(),
             workflow_version: 1,
             bill: serde_json::from_value(json!({"model":"opus"})).unwrap(),
+            account_pool: None,
             allocations: plan(&observed).unwrap(),
             observed,
             claimed_at: Some(at),

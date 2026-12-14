@@ -244,6 +244,10 @@ fn measured() -> Value {
         "has_drift": "true",
         "source_sha": SOURCE_SHA,
         "scanned_sha": SOURCE_SHA,
+        // v20 (backlog 44db84f6): measure requires the source's own full
+        // main gate as the reader worded it, and approve goes ready only
+        // on this word — a measurement without it reaches no approve.
+        "source_gate_check": "no_known_failure",
     })
 }
 

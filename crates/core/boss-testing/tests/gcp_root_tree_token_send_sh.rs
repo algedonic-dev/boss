@@ -39,6 +39,7 @@ elif name=='curl':
  url=next(a for a in args if a.startswith('http'))
  if method!='GET':
   with (p/'writes').open('a') as f: f.write(method+' '+url+'\n')
+  if method=='PATCH': (p/'delivered.json').write_text(args[args.index('-d')+1])
  elif 'kind=rotate-a-credential' in url: print((p/'jobs.json').read_text())
  else: print((p/'enrollment.json').read_text())
 elif name=='ssh':
@@ -133,6 +134,20 @@ else: sys.exit(90)
     let writes = std::fs::read_to_string(dir.join("writes")).unwrap();
     assert_eq!(writes.lines().count(), 2);
     assert!(writes.contains("PATCH") && writes.contains("PUT"));
+    // The delivered step names the value by fingerprint and by nothing
+    // that is part of it (backlog 0d9a9b86 car 2, design c55a1862).
+    let delivered: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("delivered.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        delivered,
+        serde_json::json!({
+            "delivered_fingerprint": boss_jobs::credentials::credential_fingerprint(
+                "candidate-private-fixture-0000000000000000"
+            ),
+            "delivered_to": "boss-gcp:/etc/boss/root-tree/forge.token",
+        })
+    );
     let printed = [out.stdout, out.stderr].concat();
     assert!(
         !printed

@@ -293,7 +293,7 @@ impl Handler for JobsConvergeTrainsOnRolled {
         };
         // The record as it stands, not as the event carried it: a later
         // write may have replaced it, and only the packet says whose it is.
-        let converge = get_json(
+        let converge = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{job_id}", self.base()),
             rule,

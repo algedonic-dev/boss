@@ -75,7 +75,11 @@ if ! grep -Eqx -- '^[a-z][a-z0-9_-]{0,40}(:[a-z0-9][a-z0-9_.-]{0,40})?$' <<<"$PO
     echo "$NAME: usage: '$POOL' is not a pool name (^[a-z][a-z0-9_-]{0,40}(:[a-z0-9][a-z0-9_.-]{0,40})?$)" >&2
     exit 2
 fi
-POOL_PATH="infra/platform/pools/$POOL.toml"
+# The row's file spells the name's `:` as `+` (host:w-1 lives in
+# host+w-1.toml): Windows refuses a colon in a file name (backlog
+# c3f7f0e4). boss_jobs::pools::pool_file_stem is the one definition, the
+# filer signs that path, and publish_pool_sh.rs holds this line to it.
+POOL_PATH="infra/platform/pools/${POOL//:/+}.toml"
 
 # --- configuration --------------------------------------------------------
 if [ -z "${BOSS_JOBS_URL:-}" ]; then

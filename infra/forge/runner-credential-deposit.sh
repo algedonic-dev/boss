@@ -39,7 +39,7 @@
 #      API that answers 404 has no door at all, and says so, red (N5).
 #   4. When the file holds the staged `next` and the door resolves it to
 #      this host, the packet `next.minted-for` names — and only that one
-#      (N3) — has its `delivered` step completed with the last eight: the
+#      (N3) — has its `delivered` step completed with the fingerprint: the
 #      record the broker's promotion waits for, and believes only from
 #      this script's actor. The Secret is read again first: a value that
 #      moved under the pass is recorded by the next pass, which installs
@@ -59,8 +59,8 @@
 #
 # NO VALUE EVER LEAVES A VARIABLE except into the file and a 0600 header
 # file curl reads (infra/lib/secret-header.sh): never an argv, a message,
-# a summary field or a request body — the last eight, the host and the
-# slot only.
+# a summary field or a request body — the sha256 fingerprint, the host
+# and the slot only (backlog 0d9a9b86 car 2, design c55a1862).
 #
 # Exit: 0 done (including "nothing to do", "not ready" and "not yet");
 # 1 a step failed and says so on the converge packet; 78 a refusal of how
@@ -139,7 +139,11 @@ cleanup() {
 # front of this one (infra/lib/secret-header.sh, ORDER).
 trap cleanup EXIT
 
-last8() { if [ "${#1}" -le 8 ]; then printf '%s' "$1"; else printf '%s' "${1: -8}"; fi; }
+# The summary and every message name a value by its sha256 fingerprint,
+# never by its last eight characters, which are part of the secret
+# (backlog 0d9a9b86 car 2, design c55a1862).
+# shellcheck source=infra/lib/credential-fingerprint.sh
+. "$INFRA/lib/credential-fingerprint.sh"
 
 rc=0
 CUR="" WANT="" NEXT="" NEXT_FOR="" CURRENT=""
@@ -150,15 +154,15 @@ SECRET_STATE="" ACTION="unchanged" DELIVERY_STATE="nothing to record"
 # early failure (N4).
 finish() {
     local held="none"
-    if [ -n "$CUR" ]; then held="$(last8 "$CUR")"; fi
+    if [ -n "$CUR" ]; then held="$(fingerprint "$CUR")"; fi
     CUR="" WANT="" NEXT="" CURRENT=""
-    run_summary_field runner_credential_last_eight "$held"
+    run_summary_field runner_credential_fingerprint "$held"
     run_summary_field runner_credential_secret "$SECRET_STATE"
     run_summary_field runner_credential_action "$ACTION"
     run_summary_field runner_credential_delivery "$DELIVERY_STATE"
     say "file $DEST: $ACTION"
     say "delivery: $DELIVERY_STATE"
-    say "the runner credential ends in $held"
+    say "the runner credential held: $held"
     exit "$rc"
 }
 # fail_file WHY — the destination could not be read or written: red, named.
@@ -239,9 +243,9 @@ read_secret() {
         esac
     done
     if [ -n "$NEXT" ]; then
-        SECRET_STATE="staged: $HOST.next …$(last8 "$NEXT") for ${NEXT_FOR:0:8}${CURRENT:+, $HOST.current …$(last8 "$CURRENT")}"
+        SECRET_STATE="staged: $HOST.next $(fingerprint "$NEXT") for ${NEXT_FOR:0:8}${CURRENT:+, $HOST.current $(fingerprint "$CURRENT")}"
     elif [ -n "$CURRENT" ]; then
-        SECRET_STATE="current: $HOST.current …$(last8 "$CURRENT")"
+        SECRET_STATE="current: $HOST.current $(fingerprint "$CURRENT")"
     else
         SECRET_STATE="empty: the broker has not minted $HOST's credential"
     fi
@@ -418,10 +422,10 @@ if [ -n "$WANT" ] && [ "$WANT" != "$CUR" ]; then
     wrc=0
     whoami "$WANT" || wrc=$?
     if [ -z "${BOSS_JOBS_URL:-}" ]; then
-        ACTION="not installed: BOSS_JOBS_URL is unset (/etc/boss/sor.env), so $HOST.$SLOT (…$(last8 "$WANT")) cannot be proved; the next pass retries"
+        ACTION="not installed: BOSS_JOBS_URL is unset (/etc/boss/sor.env), so $HOST.$SLOT ($(fingerprint "$WANT")) cannot be proved; the next pass retries"
     elif [ "$wrc" -eq 5 ]; then
         rc=1
-        ACTION="not installed: $RC_WITHHELD, so $HOST.$SLOT (…$(last8 "$WANT")) cannot be proved; the held file is untouched"
+        ACTION="not installed: $RC_WITHHELD, so $HOST.$SLOT ($(fingerprint "$WANT")) cannot be proved; the held file is untouched"
     elif [ "$wrc" -eq 3 ]; then
         rc=1
         ACTION="not installed: $NO_DOOR"
@@ -434,7 +438,7 @@ if [ -n "$WANT" ] && [ "$WANT" != "$CUR" ]; then
         # BEHIND OR BROKEN (N1). The held value resolving says the mount
         # is live and only behind; with nothing held, the staged value's
         # age says it.
-        why="the jobs API does not resolve $HOST.$SLOT (…$(last8 "$WANT"))"
+        why="the jobs API does not resolve $HOST.$SLOT ($(fingerprint "$WANT"))"
         behind=""
         if [ -n "$CUR" ]; then
             hrc=0
@@ -449,7 +453,7 @@ if [ -n "$WANT" ] && [ "$WANT" != "$CUR" ]; then
             elif [ "$hrc" -eq 4 ]; then
                 why="$why; held credential HTTP $CODE refusal"
             else
-                why="$why, and the value the runner holds (…$(last8 "$CUR")) does not resolve to $HOST either — its mount of $NS/$NAME is missing or broken"
+                why="$why, and the value the runner holds ($(fingerprint "$CUR")) does not resolve to $HOST either — its mount of $NS/$NAME is missing or broken"
             fi
         elif [ "$SLOT" = next ] && [ -n "$NEXT_FOR" ]; then
             packet "$NEXT_FOR"
@@ -467,7 +471,7 @@ if [ -n "$WANT" ] && [ "$WANT" != "$CUR" ]; then
         fi
     elif [ "${SEEN%%/*}" != "$HOST" ]; then
         rc=1
-        ACTION="not installed: the jobs API resolves $HOST.$SLOT (…$(last8 "$WANT")) to $SEEN, not $HOST"
+        ACTION="not installed: the jobs API resolves $HOST.$SLOT ($(fingerprint "$WANT")) to $SEEN, not $HOST"
     else
         DIR="$(dirname "$DEST")"
         cant="could not be written — nothing was replaced"
@@ -490,7 +494,7 @@ if [ -n "$WANT" ] && [ "$WANT" != "$CUR" ]; then
         sync -- "$DIR" 2>"$KERR" \
             || fail_file "installed, but $DIR could not be fsynced ($(head -n 1 "$KERR" | cut -c1-200))"
         CUR="$WANT"
-        ACTION="installed $HOST.$SLOT (…$(last8 "$WANT")), which the jobs API resolves to $SEEN"
+        ACTION="installed $HOST.$SLOT ($(fingerprint "$WANT")), which the jobs API resolves to $SEEN"
     fi
 fi
 if [ -n "$CUR" ]; then
@@ -500,7 +504,7 @@ fi
 
 # --- 4. the delivery record --------------------------------------------
 record_delivery() {
-    local body l8 moved moved_for wrc identity expected receipt attempt
+    local body moved moved_for wrc identity expected receipt attempt
     if [ -z "${BOSS_JOBS_URL:-}" ]; then
         DELIVERY_STATE="not recorded: BOSS_JOBS_URL is unset (/etc/boss/sor.env)"
         return 0
@@ -551,14 +555,14 @@ record_delivery() {
             return 0
         fi
         if [ "${SEEN%%/*}" != "$HOST" ]; then
-            DELIVERY_STATE="not recorded: the held value (…$(last8 "$CUR")) answers $SEEN at the jobs API, not $HOST"
+            DELIVERY_STATE="not recorded: the held value ($(fingerprint "$CUR")) answers $SEEN at the jobs API, not $HOST"
             rc=1
             return 0
         fi
     fi
     # THE SECRET AGAIN, AFTER THE PACKET WAS READ (the checkout deposit's
     # review F3): the broker may have staged a newer value since this pass
-    # read it, and recording the older one's last eight would be refused,
+    # read it, and recording the older one's fingerprint would be refused,
     # and a completed step cannot be recorded again.
     moved="$NEXT" moved_for="$NEXT_FOR"
     read_secret
@@ -569,7 +573,7 @@ record_delivery() {
                 rc=1
                 ;;
             *)
-                DELIVERY_STATE="not recorded: $HOST.next moved during this pass (…$(last8 "$moved") when read, $SECRET_STATE now); the next pass installs it and records that"
+                DELIVERY_STATE="not recorded: $HOST.next moved during this pass ($(fingerprint "$moved") when read, $SECRET_STATE now); the next pass installs it and records that"
                 ;;
         esac
         return 0

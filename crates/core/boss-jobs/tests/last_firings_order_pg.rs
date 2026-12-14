@@ -1,5 +1,5 @@
 use boss_jobs::dispatcher_firings::{
-    DispatcherFiringsRepository, NEWEST_FIRST, OUTCOME_FIRED, PgDispatcherFirings,
+    DispatcherFiringsRepository, EXECUTED_BY_KEY, NEWEST_FIRST, OUTCOME_FIRED, PgDispatcherFirings,
 };
 use boss_testing::TestDb;
 use serde_json::Value;
@@ -76,8 +76,9 @@ async fn the_production_scale_prepared_last_firings_read_does_not_sort_retained_
     // Preserve the old reader as a semantic oracle on the SAME bounded data,
     // including byte-order output. This is TestDb-only SQL, never a live probe.
     let old_sql = format!(
-        "SELECT rule_name, fired_on, fired_at FROM ( \
-         SELECT DISTINCT ON (rule_name) rule_name, fired_on, fired_at \
+        "SELECT rule_name, fired_on, fired_at, executed_by FROM ( \
+         SELECT DISTINCT ON (rule_name) rule_name, fired_on, fired_at, \
+         detail ->> '{EXECUTED_BY_KEY}' AS executed_by \
          FROM dispatcher_firings WHERE outcome = $1 AND outcome = '{OUTCOME_FIRED}' \
          ORDER BY rule_name, {NEWEST_FIRST}) newest ORDER BY rule_name COLLATE \"C\""
     );
@@ -99,6 +100,7 @@ async fn the_production_scale_prepared_last_firings_read_does_not_sort_retained_
             rule: r.get("rule_name"),
             fired_on: r.get("fired_on"),
             fired_at: r.get("fired_at"),
+            executed_by: r.get("executed_by"),
         })
         .collect::<Vec<_>>();
     assert_eq!(

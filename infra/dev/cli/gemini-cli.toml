@@ -1,0 +1,25 @@
+# The Gemini CLI version the dev pod runs, as ONE written fact
+# (backlog be33c405, part a for Gemini).
+#
+# WHY. On 2026-11-10 Codex in the dev pod stopped when the API refused
+# its model for an outdated CLI, and nothing had compared the installed
+# CLI with a release. Codex's pin is the managed-agent image's row,
+# `required_binary_version` in infra/platform/agent-controllers/
+# codex-exec.toml. Gemini runs on no image, so its pin lives here, in
+# the pod's own CLI home, beside its settings.
+#
+# SPELLING. The value is exactly what `gemini --version` prints, so a
+# comparison is string equality (codex's row spells `codex-cli X.Y.Z`
+# for the same reason). One exact version, never `latest` or a range:
+# crates/core/boss-jobs/tests/platform_bundle_agent_cli_version_review.rs
+# refuses anything else.
+#
+# WHO READS IT. The weekly agent-cli-version-review compares it with
+# `npm view @google/gemini-cli version` and with what the pod runs. The
+# pod's Gemini installs (the boot hook in infra/cluster/manifests/
+# boss-dev.yaml and infra/dev/dev-session.sh) do not read it yet: they
+# install whatever npm answers, only when missing. Moving them onto this
+# row is be33c405's remaining part, after car bab5a69c moves Codex's
+# installs onto its row. Measured 2026-12-12T02:05Z: the pod runs
+# 0.62.0 (installed 2026-10-01); npm's latest is 0.73.0.
+required_binary_version = "0.62.0"

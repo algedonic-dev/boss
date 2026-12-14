@@ -33,5 +33,7 @@ probes). (Ratchet history: 58 -> 59, 2026-09-08, migration
 """
 on_event = "jobs.job.closed"
 when = 'kind = "pr-train" AND outcome = "arrived"'
+version = 2
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 [[rule.do]]
 handler = "jobs.run-car-probes"

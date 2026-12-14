@@ -25,7 +25,8 @@
 # for five hours behind an `answered` request.
 [[rule]]
 name = "publish-github-pr-on-open-pr-ready"
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A CROSS-PROTOCOL REACTOR spanning three protocols — publish-to-github
 -> ops-request -> a verb on the forge host — which no single Workflow

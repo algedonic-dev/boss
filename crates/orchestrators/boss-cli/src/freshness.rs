@@ -158,6 +158,16 @@ fn git_output_line(
 /// Every failure is an [`Base::Unanswered`] carrying the reason, never a
 /// staleness finding.
 pub(crate) fn observe(repo: &Path, branch: &str) -> BaseObservation {
+    observe_with_head(repo, branch, None)
+}
+
+/// Compare the expected commit to the branch from the same private fetch
+/// used to judge the base. A prior ls-remote cannot cover this observation.
+pub(crate) fn observe_with_head(
+    repo: &Path,
+    branch: &str,
+    expected_head: Option<&str>,
+) -> BaseObservation {
     // INTO REFS OF THIS READ'S OWN, NOT `refs/remotes/origin/*` (backlog
     // eee3bc52). git updates a ref by compare and swap, so when main has
     // moved, overlapping fetches of the SHARED tracking ref — two
@@ -196,7 +206,7 @@ pub(crate) fn observe(repo: &Path, branch: &str) -> BaseObservation {
         ],
     );
     let obs = match fetched {
-        Ok(_) => read_base(repo, &main_ref, &head_ref),
+        Ok(_) => read_base(repo, &main_ref, &head_ref, expected_head),
         Err(e) => BaseObservation {
             standing: Base::Unanswered,
             unreadable: Some(e),
@@ -229,12 +239,23 @@ fn private_prefix() -> String {
 }
 
 /// [`observe`]'s reading, once `main` and `head` hold the forge's refs.
-fn read_base(repo: &Path, main: &str, head: &str) -> BaseObservation {
+fn read_base(repo: &Path, main: &str, head: &str, expected_head: Option<&str>) -> BaseObservation {
     let unreadable = |why: String| BaseObservation {
         standing: Base::Unanswered,
         unreadable: Some(why),
         ..Default::default()
     };
+    if let Some(expected) = expected_head {
+        let fetched = match git_line(repo, &["rev-parse", head]) {
+            Ok(fetched) => fetched,
+            Err(why) => return unreadable(why),
+        };
+        if fetched != expected {
+            return unreadable(format!(
+                "expected {expected}, but the freshness fetch saw {fetched}"
+            ));
+        }
+    }
     let main_head = match git_line(repo, &["rev-parse", main]) {
         Ok(s) => s,
         Err(e) => return unreadable(e),
@@ -639,6 +660,78 @@ pub(crate) fn landed_prefix(
     Ok(0)
 }
 
+/// The car's commits at `head`, as the ordered list of their `git
+/// patch-id --verbatim` (backlog aedf1a8d): every commit from the
+/// merge-base of `main` and `head` to `head`, oldest first. This is the
+/// replay hint the release door records across two bases
+/// (`boss_jobs::review_carry`). Dock admission stands on the resulting Git
+/// tree, and compares the lists only when both heads have one
+/// (`mutating_verb::same_change`): an `Err` here is no list, not a change.
+///
+/// VERBATIM: `--stable` drops whitespace, which in YAML, Python or a Makefile is
+/// meaning. A range that carries a MERGE answers `Err`: a merge's
+/// conflict resolution has no patch-id, so no list could say the change
+/// is the same. So does an empty commit, which has no patch-id either,
+/// and a range longer than `review_carry::PATCH_IDS_LIMIT`.
+pub(crate) fn car_patch_ids(repo: &Path, main: &str, head: &str) -> Result<Vec<String>, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let base = git_line(repo, &["merge-base", main, head])?;
+    let range = format!("{base}..{head}");
+    if !git_line(repo, &["rev-list", "--merges", &range])?.is_empty() {
+        return Err(format!(
+            "{} carries a merge commit",
+            &head[..12.min(head.len())]
+        ));
+    }
+    let commits = git_line(repo, &["rev-list", "--reverse", "--no-merges", &range])?;
+    let commits: Vec<&str> = commits.lines().filter(|l| !l.is_empty()).collect();
+    if commits.is_empty() || commits.len() > boss_jobs::review_carry::PATCH_IDS_LIMIT {
+        return Err(format!(
+            "{} commit(s) on the car — a list is 1 to {}",
+            commits.len(),
+            boss_jobs::review_carry::PATCH_IDS_LIMIT
+        ));
+    }
+    let mut ids = Vec::with_capacity(commits.len());
+    for commit in commits {
+        let diff = git(
+            repo,
+            &["diff-tree", "-p", "--no-renames", "--no-commit-id", commit],
+        )?;
+        if !diff.status.success() || diff.stdout.is_empty() {
+            return Err(format!("commit {} has no diff to identify", &commit[..12]));
+        }
+        let mut child = crate::git_auth::command()
+            .arg("-C")
+            .arg(repo)
+            .args(["patch-id", "--verbatim"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run git patch-id: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("git patch-id took no stdin")?;
+        let bytes = diff.stdout;
+        let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("git patch-id: {e}"))?;
+        writer
+            .join()
+            .map_err(|_| "git patch-id: the writer panicked".to_string())?
+            .map_err(|e| format!("git patch-id: {e}"))?;
+        let id = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+            .filter(|_| out.status.success())
+            .ok_or_else(|| format!("git patch-id gave no id for {}", &commit[..12]))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 /// Replay a stale car onto origin/main and move its branch on the forge
 /// — the fix the stale-base refusal always asked for, as a door.
 ///
@@ -713,35 +806,13 @@ enum Replay {
 }
 
 /// The exact inputs to a replay that stopped at a real conflict
-/// (09530543). The dock's earlier read may have seen different refs.
+/// (09530543), as the dock recorded them on a car's stamp until backlog
+/// 40776aa6. The dock's earlier read may have seen different refs.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ReplayConflictHeads {
     pub(crate) main: String,
     pub(crate) head: String,
 }
-
-#[derive(Debug)]
-pub(crate) struct ReplayConflict {
-    pub(crate) heads: ReplayConflictHeads,
-    message: String,
-}
-
-impl ReplayConflict {
-    fn new(main: String, head: String, message: String) -> Self {
-        Self {
-            heads: ReplayConflictHeads { main, head },
-            message,
-        }
-    }
-}
-
-impl std::fmt::Display for ReplayConflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ReplayConflict {}
 
 /// Remove a leftover at the replay directory's path before `git worktree
 /// add` claims it. Absent is the ordinary case. Anything else failing was
@@ -929,8 +1000,7 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
                     &old_head[..8]
                 );
             }
-            // The replay's own refusal shape, so the dock's
-            // `replay_refused` holds the car and names the files.
+            // The replay's own refusal shape, naming the files.
             let message = format!(
                 "boss gate --rebase: REFUSED — merging origin/main@{} into {branch} hit a \
                  conflict in: {files}. Nothing was pushed; {branch} still points at {}. \
@@ -938,7 +1008,7 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
                 &main_head[..8],
                 &old_head[..8]
             );
-            return Err(ReplayConflict::new(main_head, old_head, message).into());
+            return Err(anyhow::anyhow!(message));
         }
         // Merged to main's own tree: the car's work landed under another
         // sha, and a car with no diff is not one to gate — the landed
@@ -1067,7 +1137,7 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
                 &main_head[..8],
                 &old_head[..8]
             );
-            return Err(ReplayConflict::new(main_head, old_head, message).into());
+            return Err(anyhow::anyhow!(message));
         }
     }
     // Every commit dropped: the branch is entirely on main. Nothing to
@@ -1742,6 +1812,33 @@ mod tests {
         }
     }
 
+    /// THE FACT A REVIEW IS CARRIED ON (backlog aedf1a8d): a clean
+    /// `--rebase` leaves the car's commits with the same ordered patch-id
+    /// list at the old head and the new one, while another car's commits
+    /// carry another list. A car with no commit of its own answers none.
+    #[test]
+    fn a_clean_replay_keeps_the_cars_patch_ids() {
+        let f = Forge::build("boss-cli-freshness-patch-ids");
+        let head = |r: &str| {
+            String::from_utf8_lossy(&Forge::git(&f.clone, &["rev-parse", r]).stdout)
+                .trim()
+                .to_string()
+        };
+        let old_head = head("origin/car/disjoint");
+        let other = car_patch_ids(&f.clone, "origin/main", &head("origin/car/overlaps"))
+            .expect("the other car's list");
+        let before = car_patch_ids(&f.clone, "origin/main", &old_head).expect("the old list");
+        let done = rebase_onto_main(&f.clone, "car/disjoint").expect("a clean replay");
+        assert_ne!(done.new_head, old_head);
+        Forge::git(&f.clone, &["fetch", "-q", "origin"]);
+        let after = car_patch_ids(&f.clone, "origin/main", &done.new_head).expect("the new list");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before, after, "a clean replay keeps every patch-id");
+        assert_ne!(before, other, "another change is another list");
+        let none = car_patch_ids(&f.clone, "origin/main", &head("origin/car/exactly-on-main"));
+        assert!(none.is_err(), "no commit is no list: {none:?}");
+    }
+
     /// `--rebase`: a stale car's commits are replayed onto origin/main in a
     /// TEMPORARY worktree and the branch is moved on the forge with a
     /// lease on its old head. Nothing in the caller's checkout moves.
@@ -2151,11 +2248,11 @@ mod tests {
         .trim()
         .to_string();
         let conflict = rebase_onto_main(&f.clone, "car/overlaps").unwrap_err();
-        let heads = &conflict.downcast_ref::<ReplayConflict>().unwrap().heads;
-        let main = Forge::git(&f.clone, &["rev-parse", "origin/main"]);
-        assert_eq!(heads.main, String::from_utf8_lossy(&main.stdout).trim());
-        assert_eq!(heads.head, old_head);
         let err = conflict.to_string();
+        assert!(
+            err.contains(&old_head[..8]),
+            "names the head it left: {err}"
+        );
         assert!(
             err.contains("landed.rs") && err.contains("conflict"),
             "{err}"
@@ -2265,6 +2362,12 @@ mod tests {
         .to_string();
         assert!(tree.contains("merged_car"), "the car's own work: {tree}");
         Forge::git(&f.clone, &["show", "origin/car/merged:later.rs"]);
+        // The dock's proof accepts the merge this verb makes, so a release
+        // read at the old head is carried (review 07956294 F1).
+        assert_eq!(
+            crate::mutating_verb::same_change(&f.clone, "origin/main", &old_head, &done.new_head),
+            Ok(f.head(&format!("{}^{{tree}}", done.new_head)))
+        );
         assert_eq!(f.worktrees(), 1, "the temporary worktree is gone");
     }
 
@@ -2312,8 +2415,7 @@ mod tests {
     }
 
     /// A merge-forward that CONFLICTS is refused in the replay's own shape
-    /// — `REFUSED … hit a conflict in: <files>` — so the dock's
-    /// `replay_refused` still holds the car and names the files, the
+    /// — `REFUSED … hit a conflict in: <files>` — naming the files, the
     /// forge is untouched, and the way past is the hand merge.
     #[test]
     fn a_conflicting_merge_forward_is_refused_naming_the_files_and_moves_nothing() {
@@ -2323,13 +2425,11 @@ mod tests {
             &[("mine.rs", "fn mine() {}\nfn mains_own_line() {}\n")],
         );
         let conflict = rebase_onto_main(&f.clone, "car/merged").unwrap_err();
-        let heads = &conflict.downcast_ref::<ReplayConflict>().unwrap().heads;
-        let main = Forge::git(&f.clone, &["rev-parse", "origin/main"]);
-        assert_eq!(heads.main, String::from_utf8_lossy(&main.stdout).trim());
-        assert_eq!(heads.head, old_head);
         let err = conflict.to_string();
-        // `REFUSED` is the word `dock_regate::replay_refused` holds a car
-        // on (pinned there by `a_replay_refusal_is_told_from_a_failure`).
+        assert!(
+            err.contains(&old_head[..8]),
+            "names the head it left: {err}"
+        );
         assert!(
             err.contains("REFUSED") && err.contains("conflict in: mine.rs"),
             "{err}"

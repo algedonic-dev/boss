@@ -329,19 +329,48 @@ mod tests {
         // a measured four. The Kingston delivered 2.62 gates/h with two
         // and 2.38 with three occupied; the Micron 7400 that replaced it
         // on 2026-11-07 left a gate CPU-bound (io.some 9 s of 2081 s,
-        // backlog a082371d), so the bound is three and a fourth waits
-        // for its own measurement. Exercise the actual admission
-        // predicate, including trains, on declared and dark reads.
+        // backlog a082371d), so the DRIVE's bound is three and a fourth
+        // gate on it waits for its own measurement. Since design f0a10a23
+        // a bay is a node's (car 1) and the station's bays are the sum of
+        // its gate hosts' (car 5 adds w-4's one, on its own disk), so the
+        // Micron drive's three is w-1's host row, read from gates.toml,
+        // and the fourth gate the station admits runs on w-4, never on
+        // that drive (car 5's first gate 82eaae45 read the station total
+        // as the drive's and failed here).
+        let text = std::fs::read_to_string(format!(
+            "{}/gates.toml",
+            boss_jobs::station_seed::platform_stations_path()
+        ))
+        .unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        let hosts = doc["station"][0]["gate_hosts"].as_array().unwrap();
+        let bays_of = |node: &str| -> i64 {
+            hosts
+                .iter()
+                .filter(|h| h["node"].as_str() == Some(node))
+                .map(|h| h["bays"].as_integer().unwrap())
+                .sum()
+        };
+        assert_eq!(bays_of("w-1"), 3, "the Micron drive on w-1 runs three");
+        let elsewhere: i64 = hosts
+            .iter()
+            .filter(|h| h["node"].as_str() != Some("w-1"))
+            .map(|h| h["bays"].as_integer().unwrap())
+            .sum();
+        // Exercise the actual admission predicate, including trains, on
+        // declared and dark reads: the bound is the drive's three plus
+        // every other host's bays, and one gate more waits.
         for bays in [declared, boss_jobs::stations::COMPILED_GATE_BAYS] {
+            assert_eq!(i64::from(bays), 3 + elsewhere, "bays={bays}");
             let bound = usize::try_from(bays).unwrap();
             for who in [crate::gate::Requester::Car, crate::gate::Requester::Train] {
                 assert!(
-                    crate::gate::admits(2, 0, bound, who),
-                    "a third gate runs on the Micron drive; bound={bound}"
+                    crate::gate::admits(bound - 1, 0, bound, who),
+                    "the last bay admits its gate; bound={bound}"
                 );
                 assert!(
-                    !crate::gate::admits(3, 0, bound, who),
-                    "a fourth gate waits for its own measurement; bound={bound}"
+                    !crate::gate::admits(bound, 0, bound, who),
+                    "a gate beyond the hosts' bays waits; bound={bound}"
                 );
             }
         }
@@ -401,6 +430,7 @@ mod tests {
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: 45,
             held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: boss_jobs::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         }
     }

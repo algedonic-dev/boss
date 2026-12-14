@@ -32,6 +32,9 @@ use std::process::{Command, Output, Stdio};
 /// `the_lints_that_honour_the_declaration_are_exactly_the_trunk_relative_ones`,
 /// which derives both sets from `infra/lint/`, so this list only says
 /// which lints the fixture runs.
+/// `priority-is-read-through-its-reader` left this list with car 2b-2a of
+/// design 67f17da0 (2026-12-07): both its halves refuse outright, so it
+/// reads no trunk.
 const TRUNK_LINTS: [&str; 8] = [
     "a-car-stays-under-the-edit-level",
     "a-new-style-has-a-caller",

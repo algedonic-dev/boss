@@ -435,6 +435,22 @@
     };
   }
 
+  // REVISED SINCE FILING (backlog 94df1e06). `boss design revise` marks
+  // the review step with the latest revision's entry, so a reviewer
+  // mid-review is told the text changed under them — when, by whom and
+  // why — rather than finding out by rereading. Text only: every value
+  // is the author's, so it is appended as a Text node by h().
+  function revisedLine(r) {
+    const n = Number(r.revision) || '?';
+    const at = String(r.at || 'an unrecorded time');
+    const by = String(r.by || 'an unrecorded hand');
+    const why = r.why ? ` — ${String(r.why)}` : '';
+    return (
+      `Revised after filing: revision ${n}, ${at}, by ${by}${why}. ` +
+      'Answers recorded before then were given against the earlier text.'
+    );
+  }
+
   // A question's bindings: the exhibit anchors its `exhibits` key names.
   function questionExhibits(q) {
     return Array.isArray(q && q.exhibits) ? q.exhibits.map(String) : [];
@@ -757,6 +773,10 @@
             : 'carried by this packet · not yet a file',
         ),
       );
+      const revised = step.metadata && step.metadata.revised;
+      if (revised && typeof revised === 'object') {
+        inner.appendChild(h('div', { className: 'srd-revised' }, revisedLine(revised)));
+      }
       // A server-rendered `content_html` branch stood here, parsed as
       // HTML, until 2026-09-27 (backlog 4a359b51): its source, the docs
       // corpus API, went on 2026-09-10 (f5da586c), and every doc this

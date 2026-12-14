@@ -34,9 +34,12 @@
     /// Used only to label the dry-run; the lint validates the graph,
     /// not the slug.
     kindSlug: string;
+    /// The row's metadata: the dry run judges where each step stands
+    /// against the owner station it names.
+    metadata: Readonly<Record<string, unknown>>;
     onChange: (next: ReadonlyArray<StepSpec>) => void;
   }>;
-  let { steps, kindSlug, onChange }: Props = $props();
+  let { steps, kindSlug, metadata, onChange }: Props = $props();
 
   // The heavy graph editor (Svelte Flow + dagre) stays in its own chunk
   // (D2). Hoisted so the dynamic import resolves once, not per render.
@@ -82,10 +85,11 @@
   $effect(() => {
     const k = kindSlug;
     const s = steps;
+    const m = metadata;
     const t = setTimeout(() => {
       void (async () => {
         try {
-          lintProblems = problemsByStep(await validateDraft(k || 'draft', s));
+          lintProblems = problemsByStep(await validateDraft(k || 'draft', s, m));
         } catch {
           // keep the prior result
         }

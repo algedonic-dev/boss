@@ -78,20 +78,135 @@ where
 
 /// What a priority write did: the row as it now stands, the priority it
 /// held before, and whether anything was written (`false` when the
-/// packet already had the priority asked for).
+/// packet already had the priority asked for). `parent` is the bundle
+/// parent the same write raised with it, when it raised one.
 #[derive(Debug, Clone)]
 pub struct PriorityMove {
     pub job: boss_core::job::Job,
     pub from: Priority,
     pub changed: bool,
+    pub parent: Option<ParentRaise>,
 }
 
-/// A priority as the wire and the column spell it (`urgent`).
+/// A bundle parent raised in its member's priority write (backlog
+/// 227e8b8a): the parent's row as it now stands and the priority it held.
+#[derive(Debug, Clone)]
+pub struct ParentRaise {
+    pub job: boss_core::job::Job,
+    pub from: Priority,
+}
+
+// A RAISED MEMBER RAISES ITS WAITING PARENT (backlog 227e8b8a).
+//
+// MEASURED 2026-12-06 by review 36572ee6 of car 51bd8574: an approved
+// bundle parent ranks as its most pressing member, but this door moved
+// ONE row. A member raised after approval left its parent — the packet
+// the member waits on, and the one the queue serves — at the old rank,
+// and nothing re-judged it. So the member's write raises the parent it
+// waits on, under both rows' locks, never lowering it, with a record of
+// its own on the parent's list. The parent's write is authorised as a
+// write to the PARENT: the caller names the parent it was cleared to
+// raise (`Update` matched against the parent's row at the door), and an
+// adapter refuses the whole move when the parent must rise and was not
+// named. The member's own authority never covers a second packet.
+
+/// Is `a` more pressing than `b`? Compare the priority number in the
+/// same direction as the station's discipline (design 67f17da0 D1).
+pub fn more_pressing(a: Priority, b: Priority) -> bool {
+    a.number() > b.number()
+}
+
+/// Must a move of `member` to `to` raise `parent`? Judged on both rows
+/// as they stand under the write's locks: only a RAISE of the member
+/// (a lower or a no-op moves nothing else); only the parent the member
+/// waits on as a bundle member ([`crate::item_bundle::waiting_parent`]),
+/// whose own `bundle` record lists it; only an open parent; and only
+/// when the parent is less pressing than `to`, so a parent is never
+/// lowered.
+pub fn parent_must_rise(
+    member: &boss_core::job::Job,
+    to: Priority,
+    parent: &boss_core::job::Job,
+) -> bool {
+    more_pressing(to, member.priority)
+        && parent.id != member.id
+        && crate::item_bundle::waiting_parent(&member.metadata) == Some(parent.id)
+        && parent.status == boss_core::job::JobStatus::Open
+        && crate::item_bundle::lists_member(&parent.metadata, &member.id)
+        && more_pressing(to, parent.priority)
+}
+
+/// The why a raised parent's record carries: which member moved it and
+/// to what. Bounded — no caller prose rides here; the member's own
+/// record holds the caller's why.
+pub fn parent_why(member: &boss_core::job::JobId, to: Priority) -> String {
+    format!(
+        "raised with its bundle member {member}, moved to {}: an approved bundle ranks as its \
+         most pressing member (backlog 227e8b8a)",
+        word(to)
+    )
+}
+
+/// The metadata patch one move writes on `current`: its record appended
+/// to the reserved list, checked against the row's immutable keys. One
+/// definition for both adapters and both rows a move may write.
+pub fn move_patch(
+    current: &boss_core::job::Job,
+    to: Priority,
+    by: &str,
+    why: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<Map<String, Value>, String> {
+    let entry = record(current.priority, to, by, why, at);
+    let patch = appended(&current.metadata, entry)?;
+    crate::metadata_immutability::patch(&current.metadata, &patch)?;
+    Ok(patch)
+}
+
+/// The word the legacy `jobs.priority` column stores beside the number:
+/// `p`'s own word when it is one of the four, else the legacy word with
+/// the highest number at or below `p` (`scheduled` below 100). The Pg
+/// adapter writes `jobs.priority_number` itself, and that is the column
+/// every read selects (car 2b-2b-2c); the word stays only because its
+/// column is NOT NULL behind a CHECK of the four, until the car that
+/// drops it (design 67f17da0 D6).
+///
+/// WHY THE WORD AT OR BELOW. Nothing reads the word since 0dab1d3d — every
+/// image a deploy can roll back to selects the number — so the word is
+/// never a priority anyone acts on. At or below means a stray reader of
+/// it can only under-read a packet (a High 500 as `standard`, a Critical
+/// 750 as `standard`), never escalate one; and the word is a function of
+/// the number, so a write that keeps the number keeps the word, and the
+/// migration's trigger (which renumbers only a word that changed while
+/// its number did not) never fires on this image's writes.
+///
+/// HISTORY (backlog 9ca42fe5, the writers car, 2026-12-11). This
+/// returned a refusal for any number between the words, which every door
+/// answered 422 (review 958f7987 F1), held after the number was stored
+/// because readers still ordered by the four-step rank (review 9af22dac
+/// F2). Those readers order by the number since cars b1a0a277, fbf58ac3
+/// and 1616f91b (note_rank_readers_left), so the doors admit it.
+pub fn stored_word(p: Priority) -> &'static str {
+    // The four legacy consts, most pressing first; the first at or below
+    // `p` is its word.
+    [
+        Priority::Emergency,
+        Priority::Urgent,
+        Priority::Standard,
+        Priority::Scheduled,
+    ]
+    .into_iter()
+    .find(|w| w.number() <= p.number())
+    .and_then(boss_core::priority::word)
+    .unwrap_or("scheduled")
+}
+
+/// A priority spelt for prose: a legacy const as its stored word
+/// (`urgent`), any other value as its number (`650`). It took the
+/// serialised value's string, which a number between the consts does
+/// not have, so it would have answered "" (car 2b-2b-2b).
 pub fn word(p: Priority) -> String {
-    serde_json::to_value(p)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
+    p.to_string()
 }
 
 /// One move, as the list records it: from, to, who, why, when. `by` is
@@ -104,9 +219,11 @@ pub fn record(
     why: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> Value {
+    // The values as the wire serialises them: a legacy const's word, any
+    // other value's number (car 2b-2b-2b).
     json!({
-        "from": word(from),
-        "to": word(to),
+        "from": from,
+        "to": to,
         "by": by,
         "why": why,
         "at": at.to_rfc3339(),
@@ -159,6 +276,21 @@ mod tests {
         );
     }
 
+    /// Car 2b-2b-2b (design 67f17da0 D1): a priority between the four
+    /// legacy consts is recorded as its NUMBER — the value the wire
+    /// serialises — and spelt as it in prose. `word` used to take the
+    /// serialised value's string, so such a priority would have recorded
+    /// and printed as "" without an error.
+    #[test]
+    fn a_number_between_the_consts_is_recorded_and_spelt_as_its_number() {
+        let high = Priority::try_from(650).expect("in range");
+        let r = record(Priority::Standard, high, "agent-claude-b", "w", at());
+        assert_eq!((&r["from"], &r["to"]), (&json!("standard"), &json!(650)));
+        assert_eq!(word(high), "650");
+        let member = boss_core::job::JobId::new();
+        assert!(parent_why(&member, high).contains("moved to 650:"));
+    }
+
     #[test]
     fn the_list_grows_by_one_and_keeps_what_it_held() {
         let first = appended(&json!({"other": 1}), json!({"n": 1})).unwrap();
@@ -208,6 +340,58 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_rises_only_with_a_raised_member_it_lists_and_never_lowers() {
+        use boss_core::job::{Job, JobStatus, Subject};
+        let packet = |priority| {
+            let mut job = Job::new(
+                "backlog-item",
+                Subject::new("custom", "fixture"),
+                "bundle",
+                "agent-test",
+                priority,
+                at().date_naive(),
+            );
+            job.status = JobStatus::Open;
+            job
+        };
+        let mut parent = packet(Priority::Standard);
+        let mut member = packet(Priority::Standard);
+        parent.metadata = json!({"bundle": {"members": [member.id.to_string()]}});
+        member.metadata = json!({"bundled_into": parent.id.to_string(),
+                                 "waiting_on": parent.id.to_string()});
+        assert!(parent_must_rise(&member, Priority::Urgent, &parent));
+        let high = Priority::try_from(650).unwrap();
+        assert!(parent_must_rise(&member, high, &parent));
+        assert!(
+            !parent_must_rise(&member, Priority::Scheduled, &parent),
+            "a lower"
+        );
+        assert!(
+            !parent_must_rise(&member, Priority::Standard, &parent),
+            "a no-op"
+        );
+        let mut ahead = parent.clone();
+        ahead.priority = Priority::Emergency;
+        assert!(
+            !parent_must_rise(&member, Priority::Urgent, &ahead),
+            "never lowered"
+        );
+        let mut closed = parent.clone();
+        closed.status = JobStatus::Closed;
+        assert!(!parent_must_rise(&member, Priority::Urgent, &closed));
+        let mut unlisted = parent.clone();
+        unlisted.metadata = json!({"bundle": {"members": []}});
+        assert!(!parent_must_rise(&member, Priority::Urgent, &unlisted));
+        // A packet stamped as its own parent is not a second row.
+        let mut own = packet(Priority::Standard);
+        own.metadata = json!({"bundle": {"members": [own.id.to_string()]},
+                              "bundled_into": own.id.to_string(),
+                              "waiting_on": own.id.to_string()});
+        assert!(!parent_must_rise(&own, Priority::Urgent, &own));
+        assert!(parent_why(&member.id, Priority::Urgent).contains(&member.id.to_string()));
+    }
+
+    #[test]
     fn a_guard_does_not_interpret_non_object_stored_metadata_as_missing_keys() {
         use boss_core::job::{Job, Subject};
         let guard: PriorityExpectation = serde_json::from_value(json!({
@@ -237,5 +421,38 @@ mod tests {
                 "the merge door's null/absent semantics remain valid"
             );
         }
+    }
+
+    /// The migration that stores `jobs.priority_number` spells each
+    /// legacy word's number as a literal, because the `priority_bands`
+    /// table it could have read is filled after migrations run. A fact
+    /// that lives twice gets an equality test (CLAUDE.md §9a): each
+    /// `WHEN '<word>' THEN <n>` is the number the tree's registry
+    /// migrates that word to (design 67f17da0 D6), and every word the
+    /// registry migrates has its line.
+    #[test]
+    fn the_migration_backfills_each_word_with_its_registry_number() {
+        let migration = include_str!(
+            "../../../../infra/postgres/schema/20261209061435-a-packets-priority-is-stored-as-its-number.sql"
+        );
+        let bands = boss_core::priority::bands().expect("the tree registry");
+        let migrated: Vec<(&str, u16)> = bands
+            .all()
+            .iter()
+            .flat_map(|b| b.migrates_from.iter().map(|(w, &n)| (w.as_str(), n)))
+            .collect();
+        assert_eq!(migrated.len(), 4, "{migrated:?}");
+        for (word, number) in migrated {
+            let line = format!("WHEN '{word}' THEN {number}");
+            assert!(
+                migration.lines().any(|l| l.trim() == line),
+                "the migration numbers `{word}` as {number}: no line `{line}`"
+            );
+        }
+        let whens = migration
+            .lines()
+            .filter(|l| l.trim_start().starts_with("WHEN '"))
+            .count();
+        assert_eq!(whens, 4, "one WHEN per legacy word, and no other");
     }
 }

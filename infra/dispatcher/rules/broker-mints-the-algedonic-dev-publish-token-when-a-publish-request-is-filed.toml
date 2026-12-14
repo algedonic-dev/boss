@@ -97,7 +97,8 @@ leaves dauld's personal token and fork for the algedonic-dev
 installation, narrowed to the mirror repository. Backlog 602fe95f
 (v2): the merge of that PR is the same verb's, and mints here too.
 """
-version = 2
+version = 3
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.created"
 when = 'kind = "ops-request" AND ((metadata.verb = "publish-github-pr" AND metadata.args.0 != "--check") OR metadata.verb = "merge-publish-pr")'
 [[rule.do]]

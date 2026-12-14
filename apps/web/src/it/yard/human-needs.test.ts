@@ -56,6 +56,30 @@ describe('NEEDS YOU — canonical human-required IT jobs', () => {
     expect(needHref({ id: 'j 1' }, { id: 's/1' })).toBe('/ux/jobs/j%201/steps/s%2F1');
     expect(needHref({ id: 'j' }, { id: 's' }, '?from=x')).toBe('/ux/jobs/j/steps/s?from=x');
   });
+  // Car 2b-2b-1 of design 67f17da0 (2026-12-07): the next car serves the
+  // priority as a NUMBER (D1), and `text` refused anything but a string,
+  // so the whole board would have read as failed the day it landed. A
+  // number parses, ties by the number, and rides as its band's label.
+  // Backlog e7f584ab: an unknown priority ties AS SCHEDULED here, pinned.
+  it('reads a numeric priority, and ties an unknown priority as scheduled', () => {
+    const same = '2026-09-25';
+    const result = board([
+      job({ id: 'unknown', priority: 'bogus', opened_on: same, steps: [step({ id: 'su' })] }),
+      job({ id: 'scheduled', priority: 'scheduled', opened_on: same, steps: [step({ id: 'ss' })] }),
+      job({ id: 'standard', priority: 'standard', opened_on: same, steps: [step({ id: 'sd' })] }),
+      job({ id: 'high', priority: 500, opened_on: same, steps: [step({ id: 'sh' })] }),
+      job({ id: 'critical', priority: 800, opened_on: same, steps: [step({ id: 'sc' })] }),
+    ]);
+    if (result.kind !== 'rows') throw new Error(result.kind);
+    expect(result.lines.map((line) => [line.id, line.priority])).toEqual([
+      ['sc', 'Critical 800'],
+      ['sh', 'High 500'],
+      ['sd', null],
+      ['su', 'bogus'],
+      ['ss', 'scheduled'],
+    ]);
+    expect(() => page([job({ priority: null })])).toThrow(/missing text/);
+  });
   it('does not count closed jobs or pending/completed steps', () => {
     expect(board([job({ status: 'closed' }), job({ id: 'j2', steps: [step({ status: 'pending' }), step({ id: 's2', status: 'completed' })] })]).count).toEqual({ kind: 'zero' });
   });

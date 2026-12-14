@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use boss_core::job::{Job, JobStatus, Priority, Step, StepStatus};
+use boss_core::job::{Job, JobStatus, Step, StepStatus};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -375,32 +375,6 @@ pub fn default_discipline() -> Vec<DisciplineKey> {
     vec![DisciplineKey::Priority, DisciplineKey::Age]
 }
 
-/// Priority's queue rank — emergency drains first. Kept here (not an
-/// `Ord` on the enum) so the ordering stays a station-discipline
-/// concern, not an accidental global. The top board's `outranks` read
-/// (`crate::outranks`) asks this same rank which priorities drain
-/// before standard. Named dispatch uses it before lifting a repair.
-pub fn priority_rank(p: Priority) -> u8 {
-    match p {
-        Priority::Emergency => 0,
-        Priority::Urgent => 1,
-        Priority::Standard => 2,
-        Priority::Scheduled => 3,
-    }
-}
-
-/// The rank a CHANGES repair drains at: its item's plus ONE level, never
-/// past urgent and never down (backlog 544984e5; design 3f6b579f D1 rule
-/// 3, as David amended it 2026-11-26) — a standard item's repair ranks
-/// urgent, a scheduled one's standard. One function, read by this queue
-/// (and so by the station pull `boss dispatch --next` takes) and by
-/// `boss dispatch`'s urgent-first door, so the door can never refuse the
-/// repair the queue ranks next (D1 rule 4).
-pub fn changes_repair_rank(rank: u8) -> u8 {
-    let urgent = priority_rank(Priority::Urgent);
-    if rank > urgent { rank - 1 } else { rank }
-}
-
 /// WORK OWED ON SOMETHING ALREADY BUILT, which drains ahead of fresh work
 /// of its own rank (backlog 205ce78a for the repairs; backlog 544984e5,
 /// design 3f6b579f D1 rule 1, for the reviews). Within a rank the repairs
@@ -412,7 +386,9 @@ pub fn changes_repair_rank(rank: u8) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Owed {
     /// A build a CHANGES verdict returned ([`RETURNED_FOR_CHANGES`]):
-    /// ranks one level up ([`changes_repair_rank`]).
+    /// keeps its item's rank. Until backlog 8756ed61 (design 374a5dac,
+    /// David 2026-12-12) it ranked one level up, which put a standard
+    /// repair ahead of every fresh urgent build.
     ChangesRepair,
     /// A build a red dock re-gate returned ([`RETURNED_FOR_RED`]): keeps
     /// its item's rank, as the door keeps it.
@@ -444,6 +420,22 @@ pub fn owed(job: &Job, step: &Step) -> Option<Owed> {
     .then_some(Owed::Review)
 }
 
+/// AN APPROVED BUNDLE (backlog 5dd77f43, slice 1, David 2026-12-05): the
+/// packet carries the `bundle` record `boss bundle` writes on approval,
+/// and that approval FINISHED, read by the one definition
+/// (`crate::item_bundle::approval_complete`). It drains ahead of fresh
+/// work of its own rank and behind work owed on something already built,
+/// because one gate run there closes every member, and its members wait on
+/// it, out of every queue, until it closes. An approval stopped part way
+/// (its `bundle_pending` marker still on the parent, review a370f0ae
+/// finding 2) is fresh work: its members may still be ready on their own
+/// and its priority not yet raised. Read off the packet itself, so the
+/// queue reader and the station pull, which both order through
+/// [`order_owed_first`], cannot disagree.
+pub fn is_bundle(job: &Job) -> bool {
+    crate::item_bundle::approval_complete(&job.metadata)
+}
+
 /// The date a packet last moved: its close date once it closed, its
 /// open date while it is in flight.
 fn last_activity(job: &Job) -> NaiveDate {
@@ -456,19 +448,25 @@ fn compare_by_key(
     b: &Job,
     owed: &BTreeMap<String, Owed>,
 ) -> std::cmp::Ordering {
-    // A CHANGES repair ranks a level up (backlog 544984e5), and within
-    // one rank work owed on something already built goes first, in
+    // Every packet ranks at its own priority: the urgent band drains
+    // first (backlog 8756ed61, design 374a5dac, which retired backlog
+    // 544984e5's lift of a CHANGES repair a level up). Within one rank
+    // work owed on something already built goes first, in
     // lanes (backlog 205ce78a): the repairs, either kind, as one lane
-    // that age then orders, then the reviews owed on cars, then fresh
-    // work. No level is invented.
+    // that age then orders, then the reviews owed on cars, then an
+    // approved bundle (backlog 5dd77f43: its parent's `bundle` record,
+    // one gate run closing every member), then fresh work. No level is
+    // invented: a bundle's level is its parent's recorded priority, which
+    // `boss bundle` raises to its most pressing member's through the
+    // priority door, so every reader of a priority agrees with this one.
     let rank = |j: &Job| {
-        let level = priority_rank(j.priority);
-        match owed.get(&j.id.to_string()) {
-            Some(Owed::ChangesRepair) => (changes_repair_rank(level), 0),
-            Some(Owed::RedRepair) => (level, 0),
-            Some(Owed::Review) => (level, 1),
-            None => (level, 2),
-        }
+        let (priority, lane) = match owed.get(&j.id.to_string()) {
+            Some(Owed::ChangesRepair | Owed::RedRepair) => (j.priority, 0),
+            Some(Owed::Review) => (j.priority, 1),
+            None if is_bundle(j) => (j.priority, 2),
+            None => (j.priority, 3),
+        };
+        (std::cmp::Reverse(priority.number()), lane)
     };
     match key {
         DisciplineKey::Priority => rank(a).cmp(&rank(b)),
@@ -492,9 +490,8 @@ pub fn order_by_discipline(discipline: &[DisciplineKey], jobs: &mut [Job]) {
 }
 
 /// [`order_by_discipline`], where `owed` names the packets (by id) whose
-/// step at this station is [`owed`] work: under the `priority` key a
-/// CHANGES repair ranks a level up, and each drains before the fresh work
-/// of its rank. The queue reader and the station pull both order through
+/// step at this station is [`owed`] work: under the `priority` key each
+/// drains before the fresh work of its own rank, never across one, as does an approved bundle ([`is_bundle`]) after them. The queue reader and the station pull both order through
 /// here, so the head a pull takes is the first row the queue shows.
 pub fn order_owed_first(
     discipline: &[DisciplineKey],
@@ -612,6 +609,24 @@ pub fn addressed_here(
         .any(|step| step_addressed_in(inside, Some(protocol), step))
 }
 
+/// The address half of station membership, shared by the queue and the
+/// admission transaction. A predicate match needs no pinned protocol.
+pub(crate) fn matches_addresses(
+    inside: &BTreeSet<String>,
+    stations: &[crate::stations::StationSpec],
+    protocol: &crate::registry::WorkflowSpec,
+    job: &Job,
+    steps: &[Step],
+) -> bool {
+    addressed_here(inside, protocol, steps)
+        || steps.iter().any(|step| {
+            matches!(step.status, StepStatus::Ready | StepStatus::Active)
+                && crate::station_tree::claim_station(stations, Some(protocol), job, step)
+                    .and_then(|row| row.id.as_ref())
+                    .is_some_and(|id| inside.contains(id))
+        })
+}
+
 /// Whether ONE step's declared address is inside: its `at`, else its
 /// equipment executor, else its station audience, else its protocol's
 /// owner — the step's own metadata first, then its protocol row's
@@ -726,7 +741,7 @@ pub fn evaluate_station(
 mod tests {
     use super::*;
     use crate::stations::{StationKind, StationSpec};
-    use boss_core::job::{JobId, Subject};
+    use boss_core::job::{JobId, Priority, Subject};
     use chrono::{NaiveDate, Utc};
 
     fn day(d: u32) -> NaiveDate {
@@ -1168,6 +1183,30 @@ mod tests {
     }
 
     #[test]
+    fn priority_discipline_reads_the_number_before_age_within_and_across_bands() {
+        let high = Priority::try_from(650).unwrap();
+        let lower_high = Priority::try_from(649).unwrap();
+        let mut jobs = vec![
+            job("k", Priority::Standard, 1),
+            job("k", lower_high, 2),
+            job("k", high, 9),
+            job("k", high, 3),
+        ];
+        order_by_discipline(&default_discipline(), &mut jobs);
+        assert_eq!(
+            jobs.iter()
+                .map(|j| (j.priority, j.opened_on))
+                .collect::<Vec<_>>(),
+            vec![
+                (high, day(3)),
+                (high, day(9)),
+                (lower_high, day(2)),
+                (Priority::Standard, day(1))
+            ]
+        );
+    }
+
+    #[test]
     fn empty_discipline_falls_back_to_the_default() {
         let mut jobs = vec![
             job("k", Priority::Standard, 1),
@@ -1211,11 +1250,12 @@ mod tests {
     /// standard, behind 1365 open items in a `priority, then age` queue —
     /// 2.1 to 3.5 days, each holding a built, gated car off the train.
     /// Within one rank the repair of a car already built goes ahead of a
-    /// build not yet begun. Since backlog 544984e5 (design 3f6b579f D1
-    /// rule 3, as David amended it 2026-11-26) a CHANGES repair also
-    /// ranks ONE LEVEL above its item — the standard one as urgent, the
-    /// scheduled one as standard — while a red dock re-gate's repair keeps
-    /// its item's rank, as `boss dispatch`'s door judges both.
+    /// build not yet begun. It never crosses a rank (backlog 8756ed61;
+    /// design 374a5dac, David 2026-12-12, retiring backlog 544984e5's lift
+    /// one level up): a CHANGES repair, like a red dock re-gate's, keeps
+    /// its item's rank, so the urgent build drains first and the scheduled
+    /// item's repair waits behind standard work, as `boss dispatch`'s door
+    /// judges both.
     #[test]
     fn a_returned_repair_drains_before_fresh_work_of_its_priority() {
         let ready = |note: Option<&str>| {
@@ -1249,16 +1289,15 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                changes.id,
                 urgent.id,
+                changes.id,
                 red.id,
-                scheduled.id,
                 fresh.id,
                 taken.id,
+                scheduled.id,
             ],
-            "the standard CHANGES repair ranks urgent and, returned, heads the urgent build; \
-             within standard the red return and the scheduled CHANGES repair a level up, \
-             oldest first, then fresh work"
+            "the urgent build first; within standard the CHANGES and red returns, oldest \
+             first, then fresh work; the scheduled item's repair keeps its own rank"
         );
         // A discipline that does not rank by priority is not reordered.
         spec.discipline = vec![DisciplineKey::Age];
@@ -1273,12 +1312,13 @@ mod tests {
     /// urgent builds, and the held pile rose from 25 to 30 with no train.
     /// One queue holds the seat's whole subtree — builds, repairs and the
     /// cars' reviews — so the order it shows is the order `--next` pulls:
-    /// a CHANGES repair a level up, and within a rank the repairs, then
-    /// the reviews owed on cars, then fresh work. An UNHELD car's
-    /// pre-board review is owed after it lands, not now, and an older
-    /// fresh build still drains before it.
+    /// the urgent band first, and within a rank the repairs, then the
+    /// reviews owed on cars, then fresh work (the CHANGES repair's lift a
+    /// level up was retired by backlog 8756ed61, design 374a5dac, David
+    /// 2026-12-12). An UNHELD car's pre-board review is owed after it
+    /// lands, not now, and an older fresh build still drains before it.
     #[test]
-    fn a_changes_repair_ranks_a_level_up_and_an_owed_review_heads_fresh_work_of_its_rank() {
+    fn urgent_work_drains_first_and_owed_work_heads_fresh_work_of_its_rank() {
         let mut spec = dock_spec();
         spec.predicate.kind = None;
         let build = |note: Option<&str>| {
@@ -1322,30 +1362,116 @@ mod tests {
         assert_eq!(
             order,
             vec![
-                repair.id,
                 urgent_build.id,
+                repair.id,
                 re_review.id,
                 landed.id,
                 fresh.id,
                 unheld.id,
             ],
-            "repair (a level up) and the urgent build; then the held re-review and the landed \
+            "the urgent build; then the standard repair, the held re-review and the landed \
              review ahead of an older fresh build; the unheld pre-board review is fresh work"
         );
     }
 
-    /// One level, never past urgent, and never down: the rank a CHANGES
-    /// repair takes, the one function the queue and `boss dispatch`'s
-    /// urgent-first door both read.
+    /// AN APPROVED BUNDLE IS PULLED BEFORE FRESH WORK OF ITS RANK (backlog
+    /// 5dd77f43, slice 1, David 2026-12-05): its parent, the item whose
+    /// `bundle` record the approval wrote, drains ahead of older fresh
+    /// builds at its own level, because one gate run there closes every
+    /// member. It never crosses a level (an older urgent build still
+    /// drains first) and never passes work owed on something already
+    /// built (a returned repair, a held re-review).
     #[test]
-    fn a_changes_repair_takes_one_level_and_never_passes_urgent() {
-        let rank = |p| changes_repair_rank(priority_rank(p));
-        assert_eq!(rank(Priority::Scheduled), priority_rank(Priority::Standard));
-        assert_eq!(rank(Priority::Standard), priority_rank(Priority::Urgent));
-        assert_eq!(rank(Priority::Urgent), priority_rank(Priority::Urgent));
+    fn an_approved_bundle_drains_before_fresh_work_of_its_rank_and_never_crosses_one() {
+        let mut spec = dock_spec();
+        spec.predicate.kind = None;
+        let build = |note: Option<&str>| {
+            let mut s = step("build", StepStatus::Ready);
+            if let Some(key) = note {
+                s.metadata = serde_json::json!({ key: {"review": "ab677408"} });
+            }
+            s
+        };
+        let mut held = step(crate::car::REVIEW_SLUG, StepStatus::Ready);
+        held.metadata = serde_json::json!({ "hold": "trust-boundary car: waits for its review" });
+        let mut parent = job("backlog-item", Priority::Standard, 20);
+        parent.metadata = serde_json::json!({
+            crate::item_bundle::BUNDLE: {
+                "members": ["ee7ef18b-92a5-40de-b0f9-75b75937992a"],
+                "why": "one handler, one invariant",
+                "approved_by": "claude-b@algedonic.dev",
+                "at": "2026-12-01T15:30:21Z"
+            }
+        });
+        let older_fresh = job("backlog-item", Priority::Standard, 2);
+        let urgent_fresh = job("backlog-item", Priority::Urgent, 25);
+        let repair = job("backlog-item", Priority::Standard, 21);
+        let re_review = job(crate::regions::CAR_KIND, Priority::Standard, 22);
+        let packets = vec![
+            (older_fresh.clone(), vec![build(None)]),
+            (parent.clone(), vec![build(None)]),
+            (urgent_fresh.clone(), vec![build(None)]),
+            (re_review.clone(), vec![held]),
+            (repair.clone(), vec![build(Some(RETURNED_FOR_CHANGES))]),
+        ];
+        let q = evaluate_station(&spec, packets, day(28));
+        let order: Vec<_> = q.data.iter().map(|j| j.id).collect();
         assert_eq!(
-            rank(Priority::Emergency),
-            priority_rank(Priority::Emergency)
+            order,
+            vec![
+                urgent_fresh.id,
+                repair.id,
+                re_review.id,
+                parent.id,
+                older_fresh.id,
+            ],
+            "urgent first; at standard the returned repair, then the held re-review, then \
+             the bundle ahead of an older fresh build"
+        );
+    }
+
+    /// AN APPROVAL STILL BEING WRITTEN TAKES NO LANE (review a370f0ae
+    /// finding 2): a parent whose record landed with its pending marker,
+    /// before its raise and member waits, is fresh work until the approval
+    /// completes. The same record without the marker (a finished approval,
+    /// or one recorded before the marker existed) heads fresh work.
+    #[test]
+    fn a_bundle_whose_approval_is_still_being_written_is_fresh_work() {
+        let mut spec = dock_spec();
+        spec.predicate.kind = None;
+        let record = serde_json::json!({
+            "members": ["ee7ef18b-92a5-40de-b0f9-75b75937992a"],
+            "why": "one handler, one invariant",
+            "approved_by": "claude-b@algedonic.dev",
+            "at": "2026-12-05T15:30:21Z"
+        });
+        let older_fresh = job("backlog-item", Priority::Standard, 2);
+        let mut parent = job("backlog-item", Priority::Standard, 20);
+        parent.metadata = serde_json::json!({
+            crate::item_bundle::BUNDLE: record.clone(),
+            crate::item_bundle::BUNDLE_PENDING: {"by": "claude-b@algedonic.dev", "at": "t"},
+        });
+        let queue = |parent: &Job| {
+            let packets = vec![
+                (older_fresh.clone(), vec![step("build", StepStatus::Ready)]),
+                (parent.clone(), vec![step("build", StepStatus::Ready)]),
+            ];
+            evaluate_station(&spec, packets, day(28))
+                .data
+                .iter()
+                .map(|j| j.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            queue(&parent),
+            vec![older_fresh.id, parent.id],
+            "a pending approval waits its turn as fresh work"
+        );
+        parent.metadata = serde_json::json!({ crate::item_bundle::BUNDLE: record });
+        assert_eq!(
+            queue(&parent),
+            vec![parent.id, older_fresh.id],
+            "a finished (or pre-marker) approval heads fresh work of its rank"
         );
     }
 

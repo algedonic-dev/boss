@@ -20,7 +20,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
-use boss_jobs::car_retire::{Retirement, retire_writes};
+use boss_jobs::car_retire::{RetireWrite, Retirement, Retirer, retire_writes};
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::registry::seedable_platform_workflows;
@@ -265,61 +265,47 @@ async fn held_car(app: &axum::Router, branch: &str) -> String {
     id
 }
 
-/// The writes `retire_writes` returns, performed in its order — the
-/// order `boss car retire` performs them.
-async fn retire(app: &axum::Router, id: &str, r: &Retirement) -> Value {
+/// The plan `retire_writes` returns, performed as `by` in the plan's own
+/// order ([`boss_jobs::car_retire::RetireWrites::in_order`]) — the walk
+/// `boss car retire` and `jobs.retire_folded_cars` both make of it. Until
+/// 2026-12-12 this was a third hand-written copy of that order, and it
+/// sent the hold's lift unjudged, which neither of them does (backlog
+/// 6e6ab9ac (c)).
+async fn retire(app: &axum::Router, id: &str, r: &Retirement, by: Retirer) -> Value {
     let car = get_job(app, id).await;
     let w = retire_writes(&car, r).expect("the held car is retirable");
-    let (status, body) = send(
-        app,
-        "PATCH",
-        &w.outcome.merge_path(id),
-        Some(w.outcome.metadata.clone()),
-    )
-    .await;
-    assert!(status.is_success(), "evidence: {status} {body}");
-    if let Some(unfold) = &w.unfold {
-        let (status, body) = send_expecting(
-            app,
-            &format!("/api/jobs/{id}/steps/{}/metadata", unfold.review_step),
-            unfold.body.clone(),
-            &unfold.expect,
-        )
-        .await;
-        assert!(status.is_success(), "unfold: {status} {body}");
+    assert!(w.held_review.is_some(), "the car is held");
+    for write in w.in_order(&car, by) {
+        let (status, body) = match &write {
+            RetireWrite::Evidence(outcome) => {
+                let evidence = Some(outcome.metadata.clone());
+                send(app, "PATCH", &outcome.merge_path(id), evidence).await
+            }
+            RetireWrite::Unfold(judged) | RetireWrite::LiftHold(judged) => {
+                let path = format!("/api/jobs/{id}/steps/{}/metadata", judged.review_step);
+                send_expecting(app, &path, judged.body.clone(), &judged.expect).await
+            }
+            RetireWrite::Marker(marker) => {
+                let path = format!("/api/jobs/{id}/metadata");
+                send(app, "PATCH", &path, Some((*marker).clone())).await
+            }
+            RetireWrite::Complete(outcome) => {
+                let marked = get_job(app, id).await;
+                assert!(!w.completed(&marked), "{marked:#}");
+                assert_eq!(
+                    slug(&marked, r.outcome_slug())["status"],
+                    "ready",
+                    "the marker readies the terminal: {marked:#}"
+                );
+                let completed = Some(outcome.status_body.clone());
+                send(app, "PUT", &outcome.status_path(id), completed).await
+            }
+        };
+        assert!(status.is_success(), "{write:?}: {status} {body}");
     }
-    let review = w.held_review.clone().expect("the car is held");
-    let (status, body) = send(
-        app,
-        "PATCH",
-        &format!("/api/jobs/{id}/steps/{review}/metadata"),
-        Some(json!({ "hold": null })),
-    )
-    .await;
-    assert!(status.is_success(), "release: {status} {body}");
-    let (status, body) = send(
-        app,
-        "PATCH",
-        &format!("/api/jobs/{id}/metadata"),
-        Some(w.marker.clone()),
-    )
-    .await;
-    assert!(status.is_success(), "marker: {status} {body}");
-    let marked = get_job(app, id).await;
-    assert_eq!(
-        slug(&marked, r.outcome_slug())["status"],
-        "ready",
-        "the marker readies the terminal: {marked:#}"
-    );
-    let (status, body) = send(
-        app,
-        "PUT",
-        &w.outcome.status_path(id),
-        Some(w.outcome.status_body.clone()),
-    )
-    .await;
-    assert!(status.is_success(), "terminal: {status} {body}");
-    get_job(app, id).await
+    let after = get_job(app, id).await;
+    assert!(w.completed(&after), "{after:#}");
+    after
 }
 
 #[tokio::test]
@@ -333,6 +319,7 @@ async fn a_landed_twin_closes_through_its_own_terminal_with_the_proof() {
             by: "feat/it-shop-floor-actors-and-a-plant-strip-2-rerail".into(),
             evidence: "697951cd carried as 2213c8f7".into(),
         },
+        Retirer::Person,
     )
     .await;
 
@@ -468,23 +455,28 @@ async fn a_folded_cars_hold_comes_off_only_through_its_retirement_or_an_undo() {
         "an undone fold releases: {status} {body}"
     );
 
-    // The retirement: it unfolds before it lifts, and closes the car.
-    let id = fold(held_car(&app, "fix/bun-cache-on-the-seed-volume-twin").await).await;
-    let closed = retire(
-        &app,
-        &id,
-        &Retirement::CarriedBy {
-            by: carrier.into(),
-            evidence: "1 commit(s) carried by car a4d3f84e".into(),
-        },
-    )
-    .await;
-    assert_eq!(closed["status"], "closed", "{closed:#}");
-    assert_eq!(closed["metadata"]["outcome"], "landed-twin");
-    let review_md = &slug(&closed, "review")["metadata"];
-    assert!(review_md.get(FOLDED_INTO).is_none(), "{closed:#}");
-    assert_eq!(review_md[UNFOLDED]["from"], carrier);
-    assert!(review_md.get("hold").is_none());
+    // The retirement: it unfolds before it lifts, and closes the car —
+    // a person's and the machine's alike.
+    for by in [Retirer::Person, Retirer::Machine] {
+        let branch = format!("fix/bun-cache-on-the-seed-volume-twin-{by:?}");
+        let id = fold(held_car(&app, &branch).await).await;
+        let closed = retire(
+            &app,
+            &id,
+            &Retirement::CarriedBy {
+                by: carrier.into(),
+                evidence: "1 commit(s) carried by car a4d3f84e".into(),
+            },
+            by,
+        )
+        .await;
+        assert_eq!(closed["status"], "closed", "{by:?}: {closed:#}");
+        assert_eq!(closed["metadata"]["outcome"], "landed-twin");
+        let review_md = &slug(&closed, "review")["metadata"];
+        assert!(review_md.get(FOLDED_INTO).is_none(), "{by:?}: {closed:#}");
+        assert_eq!(review_md[UNFOLDED]["from"], carrier);
+        assert!(review_md.get("hold").is_none(), "{by:?}: {closed:#}");
+    }
 }
 
 /// A carrier head the fold proves on, in full (review 8d84d014 F1).
@@ -678,6 +670,7 @@ async fn a_superseded_car_closes_through_abandoned_naming_its_successor() {
             by: "d4439bcf-5e48-4010-856b-4a94ffa54ccc".into(),
             evidence: "feat/it-phone-strip-map-2 names the same item".into(),
         },
+        Retirer::Person,
     )
     .await;
     assert_eq!(closed["status"], "closed", "{closed:#}");
@@ -690,5 +683,68 @@ async fn a_superseded_car_closes_through_abandoned_naming_its_successor() {
         slug(&closed, "abandoned")["metadata"]["superseded_by"],
         "d4439bcf-5e48-4010-856b-4a94ffa54ccc"
     );
+    assert!(slug(&closed, "review")["metadata"].get("hold").is_none());
+}
+
+/// 058719b6: a held car whose approach a review rejected, and a recorded
+/// decision withdrew, closes through `abandoned` with no successor — the
+/// review and the decision on the terminal and the job. Car 4efa1607 stood
+/// held at the dock on 2026-12-13 with no door that could close it.
+#[tokio::test]
+async fn a_rejected_car_closes_through_abandoned_naming_its_review_and_decision() {
+    let app = app();
+    let id = held_car(&app, "fix/the-gate-refuses-a-commit-signed-as-another-seat").await;
+    // A review hold is bound to the head it waits on, and a rejection to
+    // the head its review judged (review 4cfc2534 F2).
+    let head = "d3e3a5e61e26117152ebf60837ac2c9c90e797fd";
+    let review_step = slug(&get_job(&app, &id).await, "review")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("/api/jobs/{id}/steps/{review_step}/metadata"),
+        Some(json!({ "hold_sha": head })),
+    )
+    .await;
+    assert!(status.is_success(), "hold_sha: {status} {body}");
+    let closed = retire(
+        &app,
+        &id,
+        &Retirement::Rejected {
+            review: "1e70e4e6-a2da-40e5-9c37-daeffb395833".into(),
+            decision: "26da759c-f8e7-4518-bd75-7aee5a20b2f5".into(),
+            decided_by: "emp-david".into(),
+            head: head.into(),
+            reason: "withdrawn; the root fix is the pod's git config".into(),
+            evidence: "review 1e70e4e6 judged it `changes`; withdrawn".into(),
+        },
+        Retirer::Person,
+    )
+    .await;
+    assert_eq!(closed["status"], "closed", "{closed:#}");
+    assert_eq!(closed["metadata"]["outcome"], "abandoned");
+    assert_eq!(
+        closed["metadata"]["rejected_by_review"],
+        "1e70e4e6-a2da-40e5-9c37-daeffb395833"
+    );
+    let terminal = &slug(&closed, "abandoned")["metadata"];
+    assert_eq!(
+        terminal["abandon_decision"],
+        "26da759c-f8e7-4518-bd75-7aee5a20b2f5"
+    );
+    assert_eq!(terminal["abandon_decided_by"], "emp-david");
+    assert_eq!(terminal["rejected_at_head"], head);
+    assert_eq!(closed["metadata"]["abandon_decided_by"], "emp-david");
+    assert_eq!(
+        closed["metadata"]["abandon_reason"],
+        "withdrawn; the root fix is the pod's git config"
+    );
+    assert_eq!(
+        terminal["evidence"],
+        "review 1e70e4e6 judged it `changes`; withdrawn"
+    );
+    assert!(terminal.get("superseded_by").is_none(), "{terminal:#}");
     assert!(slug(&closed, "review")["metadata"].get("hold").is_none());
 }

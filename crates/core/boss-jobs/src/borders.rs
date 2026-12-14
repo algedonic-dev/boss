@@ -572,6 +572,7 @@ fn block_words(b: &TrainBlock) -> String {
         },
         TrainBlock::ConvergeOverdue => "the cluster has not converged past the policy".to_string(),
         TrainBlock::Stalled { since } => format!("stalled since {since}"),
+        TrainBlock::PrePrStalled { since } => format!("stalled before the PR, opened {since}"),
     }
 }
 
@@ -3087,6 +3088,8 @@ mod tests {
             release: None,
             owed: None,
             auto_release: None,
+            folded_into: None,
+            carrier_spent: None,
         });
         status.gates.queued.push(crate::yard::QueuedGate {
             branch: "fix/in-line".to_string(),

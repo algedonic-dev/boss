@@ -102,8 +102,10 @@
 #   agent-run of the tenant-reviewer profile (REVIEW_PROFILE, fixed
 #   here, never read off the step), dispatched for this
 #   request's review, that is not the `source_run` whose tenant receipt
-#   names a commit the plan lands; and the plan rendered for the passkey
-#   must still hash to what was reviewed. The approve step carries the
+#   names a commit the plan lands (or, for an export branch, the
+#   export-tenant request whose first push it lands, 7be8a3ea); and the
+#   plan rendered for the passkey must still hash to what was reviewed.
+#   The approve step carries the
 #   review run it relied on, inside the signed shape, and the whole
 #   check runs again before the claim (see `verify_review`). Only a verb
 #   that declares it waits — today merge-tenant-main alone (David's
@@ -1292,6 +1294,19 @@ nominate_approver() {
 # an agent-run whose tenant receipt names a commit the reviewed plan
 # lands, so a reviewer cannot name a stranger as the author.
 #
+# AN EXPORT BRANCH'S AUTHOR IS THE REQUEST THAT PUSHED IT (backlog
+# 7be8a3ea, design 77e36e73 car c2). No agent-run builds
+# export/<instance>/<sha12>; the export-tenant verb does, so until this
+# check the reviewed merge of an export, the one road it has into tenant
+# main, was refused here for good. The source may be an ops-request,
+# judged only by what its credentialed runner wrote on its execute step
+# (`executor` and `writer` runner:ops in ops-request.toml): it executed
+# export-tenant, ran to exit 0, and its `effect` is a line of the output
+# it recorded and the FIRST push of exactly the merge branch the plan
+# names at the commit the plan lands (tenant-export-first-push.jq). An
+# export that found the branch already holding it pushed nothing and
+# authors nothing; any other verb authors nothing.
+#
 # THE PROFILE IS THIS RUNNER'S, NOT THE STEP'S (review N1 of car
 # e1f4fc2a, run bd3091d2). It was read off the review step's
 # `agent_profile`, a key projected from the row that the metadata merge
@@ -1350,12 +1365,16 @@ verify_review() {
         return 0
     fi
     printf '%s' "$vr_r" | jq -j '.metadata.plan' > "$workdir/reviewed-plan"
-    vr_out=$(jq -cn --argjson pre "$vr_pre" --arg id "$vr_id" --arg profile "$REVIEW_PROFILE" \
+    vr_out=$(jq -cn -L "$RUNNER_DIR" --argjson pre "$vr_pre" --arg id "$vr_id" --arg profile "$REVIEW_PROFILE" \
         --argjson rj "$vr_rj" --argjson sj "$vr_sj" --rawfile plan "$workdir/reviewed-plan" '
+        include "tenant-export-first-push";
         def body: if type == "object" and has("data") then .data else . end;
         def no(m): {refuse: m};
         ($rj | body) as $r | ($sj | body) as $s
         | ($s.metadata.tenant_receipt.sha // null) as $sha
+        | ((($s.steps // []) | map(select(.spec_slug == "execute")) | .[0]) // {}) as $x
+        | ($x.metadata // {}) as $xm
+        | (($xm.executed | objects | .verb) // null) as $xverb
         | if $r.kind != "agent-run" then no("its review run \($pre.review_run) is a \($r.kind // "nothing" | tostring), not an agent-run")
           elif $r.metadata.packet != $id or $r.metadata.step != "review" then
             no("its review run \($pre.review_run) was dispatched for \($r.metadata.packet // "no packet" | tostring) step \($r.metadata.step // "none" | tostring), not this request'"'"'s review step")
@@ -1363,7 +1382,17 @@ verify_review() {
             no("its review run \($pre.review_run) is a \($r.metadata.profile // "no" | tostring) profile run, and a review is held to the \($profile) profile")
           elif ([($r.steps // [])[] | select(.spec_slug == "landed" and .status == "completed")] | length) == 0 then
             {wait: "its review run \($pre.review_run) has not landed (its report is not recorded), so the review is not closed"}
-          elif $s.kind != "agent-run" then no("its source run \($pre.source_run) is a \($s.kind // "nothing" | tostring), not an agent-run")
+          elif $s.kind == "ops-request" then
+            if $xverb != "export-tenant" then
+              no("its source \($pre.source_run) is an ops-request whose runner executed \($xverb // "nothing" | tostring), not export-tenant: only the export-tenant verb pushes an export branch, so no other request authors a merge")
+            elif $x.status != "completed" or $xm.disposition != "answered" or $xm.exit_code != "0" then
+              no("its source \($pre.source_run) is an export-tenant request whose execute is \($x.status // "absent" | tostring), disposition \($xm.disposition // "none" | tostring), exit \($xm.exit_code // "none" | tostring): only an export that ran to exit 0 pushed a branch")
+            elif ($xm.effect | type) != "string" or (any(($xm.output | strings | split("\n"))[]; . == $xm.effect) | not) then
+              no("its source \($pre.source_run) records no effect that is a line of the output its runner recorded, so nothing the runner wrote says it pushed a branch")
+            elif (tenant_export_first_push_matches($plan; $xm.effect) | not) then
+              no("the reviewed plan does not land the branch its source \($pre.source_run) pushed — its effect reads \($xm.effect | tojson): an export authors only the merge of exactly the branch and commit its first push named")
+            else $pre end
+          elif $s.kind != "agent-run" then no("its source run \($pre.source_run) is a \($s.kind // "nothing" | tostring), not an agent-run or an export-tenant ops-request")
           elif ($sha | type) != "string" or ($sha | test("^[0-9a-f]{40}([0-9a-f]{24})?$") | not) then
             no("its source run \($pre.source_run) carries no tenant receipt sha, so nothing ties it to the bytes reviewed")
           elif ($plan | contains($sha) | not) then

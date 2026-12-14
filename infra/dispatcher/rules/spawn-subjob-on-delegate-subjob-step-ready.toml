@@ -8,6 +8,8 @@ exactly what delegation is. The child's kind comes from the parent
 step's own metadata, so no new rule is needed per delegation.
 """
 on_event = "step.ready.delegate-subjob"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "metadata.subworkflow", subject_kind = "subject_kind", subject = "subject_id", parent_step_id = "step_id" }

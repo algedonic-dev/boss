@@ -15,6 +15,10 @@ const KUBECTL: &str = "/usr/local/bin/kubectl";
 // the controller's runtime image independent of a candidate checkout.
 pub(super) const CONTROLLER_IDENTITY: &str = "system:serviceaccount:boss-dev:boss-conductor";
 
+pub(super) fn native_deadline_seconds(budget_seconds: u64) -> u64 {
+    budget_seconds.saturating_add(180)
+}
+
 fn session_config(host: &str, port: &str, account_root: &Path) -> Result<Value> {
     let port: u16 = port
         .parse()
@@ -255,7 +259,7 @@ fn manifest(
     let bootstrap = format!("{PRIVATE_TMP}\n{CLONE}");
     let bindings = json!({"$NAME":name,"$IMAGE":image,"$CLONE":bootstrap,"$WORKER":WORKER,
         "$URL":url,"$REFERENCE":reference,"$HEAD":head,"$BASELINE":baseline,
-        "$BUDGET":budget.to_string(),"$DEADLINE":budget.saturating_add(180),
+        "$BUDGET":budget.to_string(),"$DEADLINE":native_deadline_seconds(budget),
         "$EDIT_LEVEL":edit_level,"$TMP_SUBPATH":TMP_SUBPATH});
     let mut job: Value =
         serde_json::from_str(JOB_TEMPLATE).context("parse owning consist Job template")?;

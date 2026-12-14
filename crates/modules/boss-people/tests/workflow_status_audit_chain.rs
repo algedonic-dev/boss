@@ -81,6 +81,7 @@ fn fixture(id: &str) -> Employee {
         status: Some("active".to_string()),
         certifications: vec![],
         annual_salary_cents: Some(8_500_000),
+        stations: None,
     }
 }
 

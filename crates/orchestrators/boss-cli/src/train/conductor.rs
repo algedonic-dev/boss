@@ -24,53 +24,6 @@ pub(crate) async fn qualification_launch(
         .map_err(anyhow::Error::from)
 }
 
-/// The dock's re-gate of a replayed car, filed as `launch_base_regate`
-/// files it (backlog 09530543).
-#[cfg(test)]
-pub(crate) async fn qualification_regate(jobs: &str, manifest: &str, branch: &str, head: &str) {
-    let mut conductor = tests::settle_conductor(jobs.to_owned());
-    conductor.cfg.gate_manifest = manifest.to_owned();
-    conductor.cfg.gate_namespace = "fixture".into();
-    let stamp = dock_regate::RegateStamp {
-        head: head.to_owned(),
-        ..dock_regate::RegateStamp::for_main("fixture-main", &[])
-    };
-    let hold = conductor
-        .file_regate(
-            &json!({"id": "fixture-car", "metadata": {"summary": "the car"}}),
-            "fixture-car",
-            branch,
-            stamp,
-        )
-        .await;
-    let stamp = hold.stamp.expect("the filed re-gate is stamped on its car");
-    assert!(
-        stamp["gate_run"]
-            .as_str()
-            .is_some_and(|run| !run.is_empty()),
-        "{}: {stamp}",
-        hold.reason
-    );
-}
-
-/// The dock's lint delta, filed as `lint_delta` files it (backlog 09530543).
-#[cfg(test)]
-pub(crate) async fn qualification_delta(jobs: &str, manifest: &str, branch: &str, head: &str) {
-    let mut conductor = tests::settle_conductor(jobs.to_owned());
-    conductor.cfg.gate_manifest = manifest.to_owned();
-    conductor.cfg.gate_namespace = "fixture".into();
-    let mode = crate::gate::lints_mode(&["infra/lint/a-lint.sh".to_string()]);
-    conductor
-        .queue_gate(
-            branch,
-            head,
-            &mode,
-            json!({dock_regate::DOCK_DELTA: {"car": "fixture-car"}}),
-        )
-        .await
-        .expect("the delta takes a place");
-}
-
 /// The lost-car sweep's own answer to one lost run, over a real clone
 /// whose forge holds the lost head (backlog fc994023).
 #[cfg(test)]
@@ -111,10 +64,7 @@ pub(super) struct Conductor {
     /// `Kubectl` at the site, so the tests drive the SAME lines reconcile
     /// runs (`settle_gate_runs`) instead of a wiring that was dead code
     /// under `cfg!(test)` (review e0ecb2f6, F4/m22).
-    cluster: Box<dyn GateCluster>,
-    /// The re-gates this walk of the dock has filed, against
-    /// [`REGATES_PER_WALK`]; a walk begins it at zero.
-    regates_filed: std::sync::atomic::AtomicUsize,
+    pub(super) cluster: Box<dyn GateCluster>,
 }
 
 /// Transport choices for evidence prepared by the same completion builder.
@@ -234,8 +184,8 @@ pub(super) struct DockPass {
     pub(super) boardable: Vec<(Value, String)>,
     /// The left-behind record for every car held this pass.
     pub(super) left_behind: Vec<Value>,
-    /// The ids of the cars the DOCK held this walk — a red or in-flight
-    /// re-gate, a stale receipt, a missing branch; not a struck car, not
+    /// The ids of the cars the DOCK held this walk — a stale receipt, a
+    /// repair building, a missing branch; not a struck car, not
     /// a declared ordering edge — what a departure counts as left behind
     /// (backlog 2fccbfd6, `Conductor::count_left_behind`).
     pub(super) held: Vec<String>,
@@ -243,49 +193,6 @@ pub(super) struct DockPass {
     /// sha assembly merges, so what rides is what was judged, not what
     /// the branch name resolves to later (backlog b7b02024, review F4).
     pub(super) judged: std::collections::HashMap<String, String>,
-}
-
-/// A car the dock holds this pass: why, and the `base_regate` stamp to
-/// record when this pass launched or refused a re-gate. (It carried the
-/// re-gate in flight too, for the round a departure waited on; the board
-/// no longer waits on a re-gate — backlog 96f02540.)
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct DockHold {
-    pub(super) reason: String,
-    pub(super) stamp: Option<Value>,
-}
-
-impl DockHold {
-    /// A hold that records nothing but its reason.
-    fn plain(reason: String) -> Self {
-        DockHold {
-            reason,
-            stamp: None,
-        }
-    }
-}
-
-/// How many re-gates and lint deltas one walk of the dock files (backlog
-/// 09530543). Each costs a handful of reads and writes, and a re-gate a
-/// replay and a push, seconds apiece, and
-/// `board` walks the dock too: without a bound, a gate change that stales
-/// a full dock would make the next departure wait while every stale car
-/// is filed — and the board never waits on a re-gate (96f02540). Three is
-/// what a walk could launch before, one per gate bay; the next walk files
-/// the next three. Once filed, a car costs the walk one read.
-const REGATES_PER_WALK: usize = 3;
-
-/// What a lint-only car's delta answered this pass (backlog ce60b5c6;
-/// `Conductor::lint_delta`).
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum DeltaOutcome {
-    /// A green delta vouches for the head: the car boards as gated.
-    Boards,
-    /// The delta is running or waiting for a bay: hold, saying so (the
-    /// reason is the delta's half; the caller adds the gate change).
-    Hold(DockHold),
-    /// The delta could not answer the car, and why: the full re-gate.
-    Full(String),
 }
 
 /// A gate launch that failed, and the gate-run it had already filed when
@@ -299,16 +206,15 @@ pub(super) struct GateLaunchFailed {
     pub(super) cause: anyhow::Error,
 }
 
-/// What one train-gate launch pass bound to the train. A recovered
-/// original is not a new filing: it keeps the launch time its own packet
-/// carries (`opened_at`), because the yard dates a train's wait for a bay
-/// from `train_gate_launched_at` — and `None` there leaves the key
-/// unwritten rather than invent one (P3-2 of review 8c92f75b, backlog
-/// cafa83a5).
+/// What one train-gate launch pass bound to the train. Direct launches use the existing
+/// filing timestamp. An accepted queue request waits for the resident's
+/// guarded native observation before it carries a launch time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrainGateLaunch {
     /// A gate-run this pass filed.
     Filed(String),
+    /// The original packet holds a durable place and has no native launch yet.
+    Queued(String),
     /// An original attempt the census found, filed by an earlier pass.
     Recovered {
         run: String,
@@ -319,9 +225,27 @@ enum TrainGateLaunch {
 impl TrainGateLaunch {
     fn run(&self) -> &str {
         match self {
-            TrainGateLaunch::Filed(run) | TrainGateLaunch::Recovered { run, .. } => run,
+            TrainGateLaunch::Filed(run)
+            | TrainGateLaunch::Queued(run)
+            | TrainGateLaunch::Recovered { run, .. } => run,
         }
     }
+
+    fn from_controlled((run, launch): (String, crate::gate::ControlledLaunch)) -> Self {
+        match launch {
+            crate::gate::ControlledLaunch::Started => Self::Filed(run),
+            crate::gate::ControlledLaunch::Queued => Self::Queued(run),
+        }
+    }
+}
+
+fn queued_train_launch_time(run: &Value) -> Option<&str> {
+    crate::gate::queued_train(run)?;
+    let metadata = run.get("metadata")?;
+    if !boss_jobs::gate_reservation::native_observed(metadata) {
+        return None;
+    }
+    metadata[boss_jobs::gate_reservation::OBSERVATION]["created_at"].as_str()
 }
 
 /// Why `launch_train_gate` files nothing this pass, by what would end it
@@ -591,7 +515,6 @@ impl Conductor {
             owner,
             policy: DeliveryPolicy::compiled(),
             cluster: Box::new(Kubectl::default()),
-            regates_filed: Default::default(),
         })
     }
 
@@ -599,7 +522,7 @@ impl Conductor {
     /// or nobody with the refusal in the journal — the filing goes
     /// ahead either way, because an alarm that fell silent for want of
     /// an owner would be the failure mode this loop exists to end.
-    async fn owner_for_filing(&self) -> String {
+    pub(super) async fn owner_for_filing(&self) -> String {
         boss_core::platform_owner::owner_for_filing(&self.owner, |e| {
             log(format!(
                 "{e}; filing with no owner named — the jobs API resolves the kind's owner_role, or refuses"
@@ -917,6 +840,7 @@ impl Conductor {
             verdict,
             receipt,
             CompletionWrite::MergeThenStatus,
+            None,
         )
         .await
     }
@@ -930,8 +854,25 @@ impl Conductor {
         verdict: String,
         receipt: String,
         write: CompletionWrite,
+        native_edit_level: Option<Value>,
     ) -> Result<()> {
-        let parsed: Option<Value> = serde_json::from_str(&receipt).ok();
+        let mut parsed: Option<Value> = serde_json::from_str(&receipt).ok();
+        // This member belongs to the conductor. Keep it out of copied
+        // branch output, including on a retry or a gate for another route.
+        let receipt = if let Some(body) = parsed.as_mut().and_then(Value::as_object_mut) {
+            let removed = body.remove(native_edit_level::KEY);
+            let changed = removed.is_some() || native_edit_level.is_some();
+            if let Some(observation) = native_edit_level {
+                body.insert(native_edit_level::KEY.into(), observation);
+            }
+            if changed {
+                serde_json::to_string(body)?
+            } else {
+                receipt
+            }
+        } else {
+            receipt
+        };
         let facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
         self.complete_step_with(
             run,
@@ -2335,6 +2276,7 @@ impl Conductor {
                     crate::gate::WITHDRAWN_VERDICT.to_string(),
                     receipt.to_string(),
                     CompletionWrite::Conditional,
+                    None,
                 )
                 .await
             {
@@ -2625,7 +2567,18 @@ impl Conductor {
                 receipt.len()
             ));
             let step = find_step(&run, "record-verdict", "Record the gate verdict");
-            if let Err(e) = self.record_gate_verdict(&run, step, verdict, receipt).await {
+            let edit_level = self.native_edit_level_for(&run, job, &receipt).await;
+            if let Err(e) = self
+                .record_gate_verdict_with(
+                    &run,
+                    step,
+                    verdict,
+                    receipt,
+                    CompletionWrite::MergeThenStatus,
+                    edit_level,
+                )
+                .await
+            {
                 log(format!(
                     "{who}: gate-run {} — the verdict from Job {} was NOT recorded this pass \
                      (retries next; the log keeps it): {e:#}",
@@ -2635,6 +2588,37 @@ impl Conductor {
             }
         }
         Ok(())
+    }
+
+    async fn native_edit_level_for(
+        &self,
+        run: &Value,
+        job: &GateJob,
+        receipt: &str,
+    ) -> Option<Value> {
+        let (forge, repo) = self.forge.native_repository()?;
+        if run.pointer("/metadata/train_gate") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let train_id = run.pointer("/metadata/train")?.as_str()?;
+        let train_id = uuid::Uuid::parse_str(train_id).ok()?.to_string();
+        let train = match self.get_job(&train_id).await {
+            Ok(train) => train,
+            Err(_) => {
+                return Some(native_edit_level::refused(
+                    "the train record was unreadable",
+                ));
+            }
+        };
+        if train
+            .pointer("/metadata/delivery_plan/route")
+            .and_then(Value::as_str)
+            != Some("data")
+        {
+            return None;
+        }
+        let receipt = serde_json::from_str::<Value>(receipt).ok()?;
+        Some(native_edit_level::observe(run, &train, job, &receipt, &self.cfg, forge, repo).await)
     }
 
     /// Write a finished judged-init gate's housekeeping record onto its
@@ -3732,22 +3716,29 @@ impl Conductor {
                 }
             };
             let standing = tg::standing(&run);
-            // A bound run's only wait reason is the UNKNOWN a lost CREATE
-            // acknowledgement left; the verdict answers it. Cleared once,
-            // the pass the verdict lands — a train whose gate went green
-            // read troubled until then (P3-4 of review 8c92f75b, backlog
-            // cafa83a5). A failed write is retried by the next pass.
+            // The resident's guarded native observation dates the queued
+            // gate's launch, also over the filing time an uncertain
+            // hand-over stamped. A verdict answers any remaining wait.
+            let launched_at = queued_train_launch_time(&run)
+                .filter(|at| t["metadata"][tg::KEY_LAUNCHED_AT].as_str() != Some(at));
             let waiting = t
                 .pointer(&format!("/metadata/{}", tg::KEY_WAIT_REASON))
                 .is_some_and(|v| !v.is_null());
-            if waiting && standing != Standing::Pending && !self.cfg.dry {
-                match self
-                    .merge_job_metadata(tid, vec![(tg::KEY_WAIT_REASON, Value::Null)])
-                    .await
-                {
+            let mut gate_updates = Vec::new();
+            if let Some(at) = launched_at {
+                gate_updates.push((tg::KEY_LAUNCHED_AT, json!(at)));
+            }
+            if waiting && (launched_at.is_some() || standing != Standing::Pending) {
+                gate_updates.push((tg::KEY_WAIT_REASON, Value::Null));
+            }
+            if !gate_updates.is_empty() && !self.cfg.dry {
+                match self.merge_job_metadata(tid, gate_updates).await {
                     Ok(()) => {
                         if let Some(md) = t["metadata"].as_object_mut() {
                             md.remove(tg::KEY_WAIT_REASON);
+                            if let Some(at) = launched_at {
+                                md.insert(tg::KEY_LAUNCHED_AT.into(), json!(at));
+                            }
                         }
                     }
                     Err(e) => log(format!(
@@ -3897,6 +3888,14 @@ impl Conductor {
                         ));
                         Some(now.to_rfc3339())
                     }
+                    TrainGateLaunch::Queued(_) => {
+                        log(format!(
+                            "train {}: original gate-run {} waiting for a free bay",
+                            id8(tid),
+                            id8(&run_id),
+                        ));
+                        None
+                    }
                     TrainGateLaunch::Recovered { launched_at, .. } => {
                         log(format!(
                             "train {}: train gate recovered — original gate-run {} (launched {}) bound, no new CREATE",
@@ -3912,19 +3911,24 @@ impl Conductor {
                     // Filing or recovering the original ends this launch
                     // episode; a later relaunch gets its own budget (af5a7cdb).
                     (tg::KEY_LAUNCH_FAILURES, Value::Null),
-                    // Bound: the train no longer waits for a reason.
                     (
                         tg::KEY_WAIT_REASON,
-                        uncertain.as_ref().map_or(Value::Null, |why| json!(why)),
+                        if matches!(bound, TrainGateLaunch::Queued(_)) {
+                            json!("waiting for a free bay")
+                        } else {
+                            uncertain.as_ref().map_or(Value::Null, |why| json!(why))
+                        },
                     ),
                     (tg::KEY_BOUND_WAIT, Value::Null),
                 ];
-                if let Some(at) = launched_at {
+                if matches!(bound, TrainGateLaunch::Queued(_)) {
+                    kv.push((tg::KEY_LAUNCHED_AT, Value::Null));
+                } else if let Some(at) = launched_at {
                     kv.push((tg::KEY_LAUNCHED_AT, json!(at)));
                 }
                 if let Err(e) = self.merge_job_metadata(tid, kv).await {
                     log(format!(
-                        "train {}: gate-run {} launched but could not be recorded on the train ({e}) — \
+                        "train {}: original gate-run {} could not be recorded on the train ({e}) — \
                          the next pass must recover this original before another CREATE",
                         id8(tid),
                         id8(&run_id)
@@ -4222,70 +4226,6 @@ impl Conductor {
         .unwrap_or_default()
     }
 
-    /// Brake the car(s) a JUDGED red names (a2d4d842): a file the
-    /// verdict locates that exactly ONE car aboard changed puts that car
-    /// on hold — `boss hold`'s marker on its open review step, so the
-    /// dock will not board it and `boss release` takes it off. Without
-    /// it the car goes back to the dock, re-boards the next train alone,
-    /// goes red again on the same file, and only its second strike stops
-    /// it — one more train spent learning what this one already said.
-    ///
-    /// BEST-EFFORT and silent-proof: every refusal logs a line naming
-    /// the car and why, and nothing here can abort the cancel.
-    /// Stamp `regate_owed` on each car aboard red train `tid` that the
-    /// failure reaches (`dock_regate::owed_by`) — the dock's one remaining
-    /// re-gate trigger (backlog 96f02540). `failing` is the red's located
-    /// files; empty means it named none, and then every car is owed one,
-    /// which was the dock's behaviour for every car on every landing.
-    ///
-    /// INFALLIBLE BY SIGNATURE, for `hold_named_cars`'s reason: this is on
-    /// the auto-cancel path, and a marker that cannot be written costs one
-    /// re-gate, never the cancel.
-    async fn mark_regates_owed(&self, t: &Value, tid: &str, failing: &[String]) {
-        let cars = self.boarded_cars(t).await;
-        let now = Utc::now();
-        for car in releasable_cars(&cars, tid) {
-            let Some(cid) = car.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let files = boarded_head(car)
-                .map(|head| self.car_changed_files(head))
-                .unwrap_or_default();
-            let Some(reached) = dock_regate::owed_by(&files, failing) else {
-                log(format!(
-                    "car {}: the red is in {} — none of its files, so no re-gate is owed",
-                    id8(cid),
-                    failing.join(", ")
-                ));
-                continue;
-            };
-            let stamp = dock_regate::owed_stamp(tid, failing, &reached, now);
-            if self.cfg.dry {
-                log(format!("DRY: would owe car {} a re-gate", id8(cid)));
-                continue;
-            }
-            match self
-                .merge_job_metadata(cid, vec![(dock_regate::REGATE_OWED, stamp)])
-                .await
-            {
-                Ok(()) => log(format!(
-                    "car {}: owed a re-gate by red train {} ({})",
-                    id8(cid),
-                    id8(tid),
-                    if failing.is_empty() {
-                        "the red named no path".to_string()
-                    } else {
-                        format!("its files meet {}", reached.join(", "))
-                    }
-                )),
-                Err(e) => log(format!(
-                    "car {}: its re-gate could not be owed (non-fatal; it boards as gated): {e}",
-                    id8(cid)
-                )),
-            }
-        }
-    }
-
     /// `(car id, the files it changed)` for EVERY car the train assembled
     /// — its `boarded_jobs`, in order, read from `cars` (the all-or-
     /// nothing `boarded_cars`). This is the consist the forge and the
@@ -4543,19 +4483,32 @@ impl Conductor {
                 }
                 continue;
             }
-            let launched_at = md
-                .get("opened_at")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            recoverable.push((id, launched_at));
+            let launched_at = if md.contains_key(boss_jobs::gate_reservation::SUBMISSION) {
+                if crate::gate::queued_train(attempt).is_none() {
+                    return Err(TrainGateRecoveryHold::Structural(format!(
+                        "original train gate {id} has an unreadable or conflicting submission; no new CREATE"
+                    )).into());
+                }
+                let Some(at) = queued_train_launch_time(attempt) else {
+                    recoverable.push((id, TrainGateLaunch::Queued(id.to_owned())));
+                    continue;
+                };
+                Some(at.to_owned())
+            } else {
+                md.get("opened_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            recoverable.push((
+                id,
+                TrainGateLaunch::Recovered {
+                    run: id.to_owned(),
+                    launched_at,
+                },
+            ));
         }
         match recoverable.as_slice() {
-            [(id, launched_at)] => {
-                return Ok(TrainGateLaunch::Recovered {
-                    run: (*id).to_string(),
-                    launched_at: launched_at.clone(),
-                });
-            }
+            [(_, launch)] => return Ok(launch.clone()),
             [] => {}
             _ => {
                 return Err(TrainGateRecoveryHold::Structural(format!(
@@ -4569,18 +4522,21 @@ impl Conductor {
                 .into());
             }
         }
-        self.launch_gate(
+        let who = crate::gate::Requester::Train;
+        self.launch_gate_as(
             branch,
             &sha,
-            crate::gate::Requester::Train,
+            who,
+            who.mode(),
             crate::train_gate::packet_marks(tid, title),
+            native_edit_level::launch_base(t, &sha),
         )
         .await
         // The train counts its failed launches and names the cause
         // (48f7aba1). A run filed before the failure rides in the error
         // (`GateLaunchFailed::filed`) and is bound to the train as its
         // original attempt, whatever its native outcome (971c9006).
-        .map(TrainGateLaunch::Filed)
+        .map(TrainGateLaunch::from_controlled)
         .map_err(anyhow::Error::from)
     }
 
@@ -4981,8 +4937,9 @@ impl Conductor {
         who: crate::gate::Requester,
         marks: Value,
     ) -> std::result::Result<String, GateLaunchFailed> {
-        self.launch_gate_as(branch, sha, who, who.mode(), marks)
+        self.launch_gate_as(branch, sha, who, who.mode(), marks, None)
             .await
+            .map(|(run, _)| run)
     }
 
     /// `launch_gate` with the runner argument named — admitted as `who`,
@@ -4994,7 +4951,8 @@ impl Conductor {
         who: crate::gate::Requester,
         mode: &str,
         marks: Value,
-    ) -> std::result::Result<String, GateLaunchFailed> {
+        edit_level_base: Option<&str>,
+    ) -> std::result::Result<(String, crate::gate::ControlledLaunch), GateLaunchFailed> {
         let admitted: Result<String> = async {
             // THE GATES HOLD (backlog 95401d82) — read before anything
             // else this launch reads, for every requester: main's full
@@ -5015,7 +4973,7 @@ impl Conductor {
                     )
                 })?;
             let ns = self.cfg.gate_namespace.as_str();
-            let max = crate::gate::max_concurrent(&self.http).await?;
+            let max = crate::gate::max_concurrent(&self.http).await;
             let live = crate::gate::running_gates(ns)?;
             // The bound counts every gate, the train's too (design
             // 1e787fc2): the train takes the next free bay with nothing
@@ -5061,6 +5019,10 @@ impl Conductor {
             async move {
                 let job = crate::gate::render_job(manifest_text, branch, &run_id, mode)?;
                 let job = crate::gate::hand_edit_level(&job, edit_level.as_ref());
+                let job = match edit_level_base {
+                    Some(base) => crate::gate::hand_edit_level_base(&job, base),
+                    None => job,
+                };
                 crate::gate::launch_controlled(
                     &self.http,
                     &self.cfg.jobs,
@@ -5072,7 +5034,6 @@ impl Conductor {
                     Utc::now(),
                 )
                 .await
-                .map(|_| ())
             }
         };
         self.file_and_start_gate(branch, sha, marks, &start).await
@@ -5127,7 +5088,9 @@ impl Conductor {
                 .await
             }
         };
-        self.file_and_hand_gate(branch, sha, marks, &submit).await
+        self.file_and_hand_gate(branch, sha, marks, &submit)
+            .await
+            .map(|(run, ())| run)
     }
 
     /// The half of a launch that FILES something: POST the gate-run, stamp
@@ -5152,12 +5115,15 @@ impl Conductor {
         sha: &str,
         marks: Value,
         start: &F,
-    ) -> std::result::Result<String, GateLaunchFailed>
+    ) -> std::result::Result<(String, crate::gate::ControlledLaunch), GateLaunchFailed>
     where
         F: Fn(String) -> Fut + Sync,
-        Fut: std::future::Future<Output = Result<()>>,
+        Fut: std::future::Future<Output = Result<crate::gate::ControlledLaunch>>,
     {
-        let run_id = self.file_and_hand_gate(branch, sha, marks, start).await?;
+        let (run_id, launch) = self.file_and_hand_gate(branch, sha, marks, start).await?;
+        if launch == crate::gate::ControlledLaunch::Queued {
+            return Ok((run_id, launch));
+        }
         // The run's Job exists: stamp it launched, as `boss gate` does
         // (backlog 4d088a7e), so every run carries the one reading the
         // yard dates a bay from. Never fatal — the Job is running either
@@ -5178,22 +5144,22 @@ impl Conductor {
                 crate::gate::LAUNCHED_AT
             ));
         }
-        Ok(run_id)
+        Ok((run_id, launch))
     }
 
     /// `file_and_start_gate` up to the hand-over: the gate-run filed,
     /// marked, and given to `hand` — a Job created now, or a place in the
     /// gate line (`queue_gate`), which is no launch and is stamped none.
-    async fn file_and_hand_gate<F, Fut>(
+    async fn file_and_hand_gate<F, Fut, T>(
         &self,
         branch: &str,
         sha: &str,
         marks: Value,
         hand: &F,
-    ) -> std::result::Result<String, GateLaunchFailed>
+    ) -> std::result::Result<(String, T), GateLaunchFailed>
     where
         F: Fn(String) -> Fut + Sync,
-        Fut: std::future::Future<Output = Result<()>>,
+        Fut: std::future::Future<Output = Result<T>>,
     {
         let owner = self.owner_for_filing().await;
         let filed: Result<String> = async {
@@ -5240,13 +5206,11 @@ impl Conductor {
             });
         }
         match hand(run_id.clone()).await {
-            Ok(()) => Ok(run_id),
-            // NO BAY, AND NOTHING SENT (backlog ac8d3157): the reservation
-            // refuses before the guarded attempt, so this run provably has
-            // no Job and no attempt — settled unstarted like a refused
-            // marks write. Its `lost` verdict is what each caller already
-            // reads that way: the train relaunches holding the first place
-            // in the gate line, the dock waits out its red-retry window.
+            Ok(outcome) => Ok((run_id, outcome)),
+            // A guarded train has already taken its place in the resident
+            // line above (bb8354b1). The remaining typed bay errors come
+            // from direct launch paths that cannot hand over a guarded
+            // request. They prove no Job and no attempt (ac8d3157).
             Err(cause) if crate::gate::no_gate_bay(&cause) => {
                 self.settle_unstarted_gate_run(&run_id, branch, &cause)
                     .await;
@@ -5485,10 +5449,17 @@ impl Conductor {
         // The rules THIS train departed under, which may not be the
         // ones in force now.
         let policy = self.policy_for(&t).await;
-        // The stall sentinel first — a train stuck BEFORE its PR
-        // (assembly died, push hung) would slip past the
-        // pr-step early-continues below and stall invisibly.
-        self.note_stall(&t, now, &policy).await?;
+        // A failed stall write must leave pre-PR orphan recovery free to
+        // cancel the train on this pass.
+        if let Err(error) = self.note_stall(&t, now, &policy).await {
+            if step_done(find_step(&t, "pr", "Open the batched PR")) {
+                return Err(error);
+            }
+            log(format!(
+                "train {} could not record its boarding stall: {error:#}",
+                id8(&tid)
+            ));
+        }
         // A train the pass that opened it never finished — opened,
         // then the conductor restarted (d1a8b140, 2026-10-09) — is
         // cancelled here rather than returned from below, which held
@@ -5813,14 +5784,38 @@ impl Conductor {
         // nobody), no equipment stamp, no re-gate owed. Waiting out the
         // stall rule would hold the one track six hours for a receipt the
         // gate could not write; the alarm on the gate-run names that.
+        // A GATE THAT LEFT NO VERDICT, its relaunches spent (backlog
+        // 9cfc4fc1): a LOST or REFUSED gate reads `aborted` once
+        // MAX_RELAUNCHES are used, and the ci step says "cars released
+        // unstruck" — but only the unjudged shape above was released at
+        // once, so train 216c89d2 (2026-12-12 05:10, its gate settled lost
+        // four times on a full bay) sat with `merged` ready and held the
+        // one track toward the six-hour stall rule. Same release, same
+        // `cancel_train`: no verdict about the tree, so nobody is struck.
+        let merged_done = step_done(find_step(&t, "merged", "Merged into main"));
         let unjudged_abort = match (&gate, verdict) {
-            (Some(crate::train_gate::Standing::Unjudged(why)), "aborted")
-                if !step_done(find_step(&t, "merged", "Merged into main")) =>
-            {
+            (Some(crate::train_gate::Standing::Unjudged(why)), "aborted") if !merged_done => {
                 Some(format!(
                     "the train gate judged nothing ({why}) and its one re-gate is spent — cars \
                      returned to the dock unstruck and unreleased, to board a later train \
                      (c02fc3b3)"
+                ))
+            }
+            (
+                Some(
+                    standing @ (crate::train_gate::Standing::Lost
+                    | crate::train_gate::Standing::Refused(_)),
+                ),
+                "aborted",
+            ) if !merged_done && relaunches >= crate::train_gate::MAX_RELAUNCHES => {
+                let why = match standing {
+                    crate::train_gate::Standing::Refused(why) => format!("refused: {why}"),
+                    _ => "lost: the Job ended without a verdict".to_string(),
+                };
+                Some(format!(
+                    "the train gate left no verdict ({why}) and its {relaunches} relaunches are \
+                     spent — cars returned to the dock unstruck and unreleased, to board a later \
+                     train (9cfc4fc1)"
                 ))
             }
             _ => None,
@@ -5930,23 +5925,10 @@ impl Conductor {
                 )
                 .await;
             }
-            // THE ONE RE-GATE LEFT (backlog 96f02540): a red that
-            // judged the cars owes a re-gate to the cars it released
-            // whose files intersect the failure — or, when the red
-            // names no path, to every car it released. Before the
-            // release, like the hold above, and best-effort like it.
-            if strike && granted.is_none() {
-                self.mark_regates_owed(
-                    &t,
-                    &tid,
-                    &verdict_located_files(
-                        &gate_fails,
-                        &gate_excerpt,
-                        info.get("statusCheckRollup"),
-                    ),
-                )
-                .await;
-            }
+            // No re-gate is owed the cars it releases (backlog 40776aa6,
+            // design 077a05c6 #3): the strike and the hold above are the
+            // red's answer, and the next train gate tests what they
+            // board in.
             if self.cfg.dry {
                 log(format!("DRY: would cancel {} ({reason})", id8(&tid)));
             } else {
@@ -6523,7 +6505,7 @@ impl Conductor {
         &self,
         now: DateTime<Utc>,
     ) -> Result<boss_jobs::full_gate_on_main::Bays> {
-        let max = crate::gate::max_concurrent(&self.http).await?;
+        let max = crate::gate::max_concurrent(&self.http).await;
         let running = crate::gate::running_gates(&self.cfg.gate_namespace)?;
         let live = running.len();
         let open = list_all_pages(|offset| async move {
@@ -6684,7 +6666,7 @@ impl Conductor {
     /// now is the dispatcher's own judgement,
     /// [`boss_dispatcher_handlers::handlers::common::retraction`], which
     /// cured the same defect in the sensor and estate closers (a2d8bad3):
-    /// an open `triage` (what `boss triage <id> stale` does), else a
+    /// a READY `triage`, else a
     /// READY `measure`/`build` completed `stale` — both reach the row's
     /// `stale` terminal — else the packet is told once, in metadata,
     /// that its claim ended: an ACTIVE step belongs to its executor, and
@@ -6928,7 +6910,37 @@ impl Conductor {
         now: DateTime<Utc>,
         policy: &DeliveryPolicy,
     ) -> Result<()> {
+        if !step_done(find_step(t, "pr", "Open the batched PR")) {
+            let Some(opened) = pre_pr_stall_since(t, now, PRE_PR_ORPHAN_MINUTES) else {
+                return Ok(());
+            };
+            let since = opened.to_rfc3339();
+            if t["metadata"]["pre_pr_stalled_since"].as_str() != Some(since.as_str()) {
+                let tid = job_id(t)?;
+                let age = now.signed_duration_since(opened).num_minutes();
+                log(format!(
+                    "train {} stalled before its PR ({age}m, threshold {PRE_PR_ORPHAN_MINUTES}m)",
+                    id8(tid)
+                ));
+                self.merge_job_metadata(tid, vec![("pre_pr_stalled_since", json!(since))])
+                    .await?;
+            }
+            return Ok(());
+        }
+
         let tid = job_id(t)?;
+        // Clear the boarding signal after PR progress without delaying
+        // normal PR reconciliation if the metadata door is unavailable.
+        if t["metadata"]["pre_pr_stalled_since"].is_string()
+            && let Err(error) = self
+                .merge_job_metadata(tid, vec![("pre_pr_stalled_since", Value::Null)])
+                .await
+        {
+            log(format!(
+                "train {} could not clear its boarding stall: {error:#}",
+                id8(tid)
+            ));
+        }
         let stamped = truthy(t.get("metadata").and_then(|m| m.get("stalled_since")));
         match stall_age_hours(t, now, policy.stall_hours) {
             Some(age) if !stamped => {
@@ -6959,8 +6971,9 @@ impl Conductor {
     /// 238d70c3; the module comment of `orphan.rs` says why cancel and
     /// not resume). Returns whether the orphan claimed this train's pass
     /// — true whether it was cancelled, is dry, or auto-cancel is off and
-    /// it was only named: in each case there is nothing further a pass
-    /// can do for a train with no PR.
+    /// it was only named: in each case the incomplete board must not
+    /// enter the normal PR reconcile path. If the forge already created
+    /// a PR, cancellation reads its receipt from the still-open step.
     ///
     /// Unstruck and releasing nothing in practice: boarding stamps a car
     /// with its train only after the PR, so a train before its PR has no
@@ -7571,7 +7584,10 @@ impl Conductor {
     /// parked car carries, read once per item, for `launch_order`. NEVER
     /// FATAL: ordering decides who goes first, not who goes, so an item
     /// that cannot be read is logged and its car ranks standard.
-    async fn item_ranks(&self, dock: &[(String, Value)]) -> HashMap<String, u8> {
+    async fn item_ranks(
+        &self,
+        dock: &[(String, Value)],
+    ) -> HashMap<String, std::cmp::Reverse<u16>> {
         let mut ranks = HashMap::new();
         for (jid, j) in dock.iter().filter(|(_, j)| parked_ready(j)) {
             let Some(item) = priority_item(j) else {
@@ -7607,20 +7623,17 @@ impl Conductor {
     /// plus the left-behind record for the ones whose branch is not
     /// — each of those gets its `skip_reason` stamped (the yard's
     /// "LEFT BEHIND" chip) and an entry for the train's own books — and
-    /// the dock's re-gates in flight, which a departure may wait for.
+    /// what it held.
     ///
     /// ONE DEFINITION OF THE DOCK'S JUDGEMENT, for two callers: `board`
     /// departs what it returns, and `refresh` (design 42279fb2) walks the
-    /// dock between departures for the re-gates it launches and nothing
-    /// else.
+    /// dock between departures.
     async fn candidates(&self) -> Result<DockPass> {
         self.candidates_until(None).await
     }
 
     async fn candidates_until(&self, deadline: Option<tokio::time::Instant>) -> Result<DockPass> {
         refresh_turn_remaining(deadline)?;
-        self.regates_filed
-            .store(0, std::sync::atomic::Ordering::Relaxed);
         let mut out = Vec::new();
         let mut left_behind = Vec::new();
         let mut held = Vec::new();
@@ -7643,7 +7656,6 @@ impl Conductor {
         // The cars whose bay claim this walk decides as it goes; every
         // other claim at the dock is withdrawn after it (design 38f3a488).
         let mut settled = HashSet::new();
-        let gate = self.gate_change();
         // Every car is read BEFORE the walk, so it can be walked in
         // launch order — urgent items first, then parked longest first
         // (`launch_order`, backlog 8035bee3) — and not in the list's
@@ -7842,12 +7854,16 @@ impl Conductor {
                 left_behind.push(left_behind_entry(&jid, &reason));
                 continue;
             }
-            // THE DOCK'S RE-GATE (backlog 969a1092) owns two of the holds
-            // below: a receipt the DOCK outran — it replayed the branch
-            // onto main, and the re-gate's green has not refreshed the
-            // car yet — and a car whose receipt still vouches for its
-            // head but whose files main has since moved into. Every other
-            // car passes through both untouched.
+            // THE DOCK RE-GATES NOTHING (backlog 40776aa6, design 077a05c6
+            // #3). A car whose receipt vouches for the head it boards at
+            // boards on that green, however far main moved and whatever
+            // main moved: the TRAIN gate is the one test of the assembled
+            // tree, and a red train strikes and holds the car that broke
+            // it. The re-gates this replaced — main moved into the car's
+            // files (969a1092), main changed what a gate runs (028ddab6)
+            // and its lint delta (ce60b5c6) — re-gated 63 landed cars in
+            // the week to 2026-12-12, and those waited a median 116 min at
+            // the dock against 35 for the rest.
             let vouches = receipt_skip_reason(&j, boards.as_deref());
             // A receipt that vouches for the head again — a green copied,
             // or its builder's repair — ends any red the dock recorded
@@ -7857,31 +7873,19 @@ impl Conductor {
                 .is_none()
                 .then(|| dock_regate::cleared_stamp(&j))
                 .flatten();
-            // A CAR ITS REPAIR RUN IS BUILDING IS NOT THE DOCK'S (backlog
-            // 5d0758dc): asked before either road below can replay it or
-            // file a gate for it, and it writes no stamp.
+            // A CAR ITS REPAIR RUN IS BUILDING IS HELD (backlog 5d0758dc),
+            // whatever its receipt says, until the repair gates it.
             let hold = match (self.repair_hold(&j, &jid).await, vouches) {
-                (Some(repairing), _) => Some(DockHold::plain(repairing)),
-                (None, Some(reason)) => Some(
-                    match boards.as_deref().and_then(|b| dock_regate::pending(&j, b)) {
-                        Some(stamp) => self.regate_in_flight(&j, &jid, &branch, stamp).await,
-                        None => DockHold::plain(reason),
-                    },
-                ),
-                (None, None) => match boards.as_deref() {
-                    Some(head) => self.base_hold(&j, &jid, &branch, head, gate.as_ref()).await,
-                    None => None,
-                },
+                (Some(repairing), _) => Some(repairing),
+                (None, reason) => reason,
             };
-            if let Some(DockHold { reason, stamp }) = hold {
+            if let Some(reason) = hold {
                 log(format!("{}: {reason} — leaving behind", id8(&jid)));
-                // A GARAGED car is marked on the record: the dock stops
-                // re-gating it at this head, so a window of nothing else
-                // needs a person (`empty_dock_refusal`, review M2).
-                // Read off what THIS pass writes: its stamp, or the stamp its
-                // red is cleared to — never the pre-clear snapshot (L1 of the
-                // round-3 review of car 5eb1967e, backlog f8383a38).
-                let garaged = dock_regate::hold_garaged(stamp.as_ref(), cleared.as_ref(), &j);
+                // A GARAGED car is marked on the record, read off the
+                // stamp its red is cleared to — never the pre-clear
+                // snapshot (L1 of the round-3 review of car 5eb1967e,
+                // backlog f8383a38).
+                let garaged = dock_regate::hold_garaged(cleared.as_ref(), &j);
                 let mut entry = left_behind_entry(&jid, &reason);
                 entry[GARAGED] = json!(garaged);
                 left_behind.push(entry);
@@ -7889,16 +7893,8 @@ impl Conductor {
                 settled.insert(jid.clone());
                 if !self.cfg.dry {
                     let mut kv = vec![("skip_reason", json!(reason))];
-                    // A re-gate a red train owed this car is paid the pass
-                    // a gate is FILED for it (backlog 96f02540): one
-                    // re-gate per red, never one per landing after it.
-                    if let Some(w) = stamp.as_ref().and_then(|s| dock_regate::owed_paid(&j, s)) {
-                        kv.push((dock_regate::REGATE_OWED, w));
-                    }
-                    match (stamp, cleared) {
-                        (Some(stamp), _) => kv.push((dock_regate::BASE_REGATE, stamp)),
-                        (None, Some(stamp)) => self.clear_red(&jid, stamp).await,
-                        (None, None) => {}
+                    if let Some(stamp) = cleared {
+                        self.clear_red(&jid, stamp).await;
                     }
                     // A claim on a free bay from before the re-gate took a
                     // place in the line (backlog 09530543) comes off here.
@@ -7929,22 +7925,6 @@ impl Conductor {
                 && !self.cfg.dry
             {
                 self.clear_red(&jid, stamp).await;
-            }
-            // Boardable, so no re-gate is owed it any more: the red train
-            // that owed one found it current, untouched, or re-gated green.
-            // Best-effort, like `clear_red`: a marker left a pass too long
-            // re-asks the base of one car, never refuses the cars behind it.
-            if dock_regate::owes_regate(&j)
-                && !self.cfg.dry
-                && let Err(e) = self
-                    .merge_job_metadata(&jid, vec![(dock_regate::REGATE_OWED, Value::Null)])
-                    .await
-            {
-                log(format!(
-                    "{}: boardable, but its owed re-gate marker could not be cleared ({e:#}) — \
-                     the next pass tries again",
-                    id8(&jid)
-                ));
             }
             if let Some(h) = boards.clone() {
                 judged.insert(jid.clone(), h);
@@ -8153,8 +8133,8 @@ impl Conductor {
                             )
                         }) {
                             Ok(()) => {
-                                if let Some(patch_id) = carry {
-                                    self.carry_release(car, jid, head, &patch_id).await;
+                                if let Some(tree) = carry {
+                                    self.carry_release(car, jid, head, &tree).await;
                                 }
                                 return None;
                             }
@@ -8219,18 +8199,18 @@ impl Conductor {
     /// review read. BEST-EFFORT — the car was already proved boardable
     /// this pass; a write that fails leaves the stamp that proved it, and
     /// the next pass carries it again.
-    async fn carry_release(&self, car: &Value, jid: &str, head: &str, patch_id: &str) {
+    async fn carry_release(&self, car: &Value, jid: &str, head: &str, tree: &str) {
         let Some(release) = crate::review_verdict::release_on(car) else {
             return;
         };
-        let record = crate::review_verdict::carried_forward(&release, head, patch_id);
+        let record = crate::review_verdict::carried_forward(&release, head, tree);
         log(format!(
-            "{}: its release at {} carried to the dock's replay {} — the car's own diff is \
-             unchanged (patch-id {})",
+            "{}: its release at {} carried to the dock's replay {} — independently verified \
+             tree {}",
             id8(jid),
             id8(release.sha),
             id8(head),
-            id8(patch_id)
+            id8(tree)
         ));
         if self.cfg.dry {
             return;
@@ -8304,20 +8284,6 @@ impl Conductor {
         }
     }
 
-    /// Main's newest change to a gate input (`dock_regate::GATE_INPUTS`),
-    /// read once per walk of the dock. INFALLIBLE BY SIGNATURE, like
-    /// `base_hold`: a main git cannot read is not a finding about any car,
-    /// so no car is judged gate-stale this pass and the journal says why.
-    fn gate_change(&self) -> Option<dock_regate::GateChange> {
-        dock_regate::read_gate_change(&self.cfg.clone).unwrap_or_else(|e| {
-            log(format!(
-                "could not read main's newest gate change ({e:#}) — no car is judged \
-                 gate-stale this pass"
-            ));
-            None
-        })
-    }
-
     /// Is this parked car's repair still building? The skip reason when
     /// the run its `agent_run` names has its `building` step open
     /// (`dock_regate::repair_building`), else `None` (backlog 5d0758dc).
@@ -8331,7 +8297,8 @@ impl Conductor {
     /// `--started`; while it builds the car is held, unreplayed and
     /// ungated, and its own `boss gate --rebase` replays it once.
     ///
-    /// INFALLIBLE BY SIGNATURE, like `base_hold`. A car naming no run costs
+    /// INFALLIBLE BY SIGNATURE: this runs inside the loop that boards every
+    /// train. A car naming no run costs
     /// no read, and a run that cannot be read is no finding about the car:
     /// it is judged as before, and the journal says why.
     async fn repair_hold(&self, car: &Value, jid: &str) -> Option<String> {
@@ -8352,794 +8319,6 @@ impl Conductor {
                     id8(run)
                 ));
                 None
-            }
-        }
-    }
-
-    /// Does main's movement since this car's gate hold it back? `None` =
-    /// board it; otherwise the skip reason and, when this pass launched or
-    /// refused a re-gate, the `base_regate` stamp to record (backlog
-    /// 969a1092 — the rule and the bound are `dock_regate`'s).
-    ///
-    /// ONLY A CAR A RED TRAIN OWES A RE-GATE IS ASKED (backlog 96f02540).
-    /// The re-gate ON LANDING is off: every landing used to re-judge every
-    /// parked car against the new main, and on 2026-09-28 five of seven
-    /// cars queued 40-60 minutes behind saturated bays for a test the TRAIN
-    /// gate runs anyway on the assembled consist (design 128b5496) — a
-    /// cost that grew as (parked cars) x (landings). A car carries
-    /// `regate_owed` only when a red train released it and its files
-    /// intersect the failure (or the red named nothing), and for that car
-    /// the judgement below is today's, unchanged. Every other car whose
-    /// receipt vouches for its head boards as gated.
-    ///
-    /// AND A GATE-STALE CAR IS ASKED (backlog 028ddab6): one whose head
-    /// does not carry `gate`, main's newest change to what a gate runs
-    /// (`dock_regate::GATE_INPUTS`, read once per walk). Its green ran the
-    /// checks of an older gate — car 3b227d91 boarded on one on 2026-10-20
-    /// and its train went red on the 'web unit' check it never ran — so it
-    /// is re-gated through the same launch, bound and refusal as a car a
-    /// red train owes one, with the gate change named first in its reason.
-    /// WHAT CHANGED IS CLASSED FIRST (backlog b245c9e7, design 7c4024d8):
-    /// a gate.sh change of comment lines alone stales nothing, a change of
-    /// lints a bare tree can run is answered by a green `lint_delta` for
-    /// this head, which the dock launches itself (`lint_delta`, backlog
-    /// ce60b5c6) and re-gates in full on any other word, and everything
-    /// else is the full re-gate above, its class named in the reason.
-    ///
-    /// INFALLIBLE BY SIGNATURE, for `edge_hold`'s reason: this runs inside
-    /// the loop that boards every train, and a base git cannot read is not
-    /// a finding about the car. It boards, and the journal says why.
-    async fn base_hold(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        head: &str,
-        gate: Option<&dock_regate::GateChange>,
-    ) -> Option<DockHold> {
-        let stale = gate.filter(|g| {
-            dock_regate::gate_stale(&self.cfg.clone, g, head).unwrap_or_else(|e| {
-                log(format!(
-                    "{}: could not tell whether its gate predates main's gate change ({e:#}) — \
-                     judged as before",
-                    id8(jid)
-                ));
-                false
-            })
-        });
-        if !dock_regate::owes_regate(car) && stale.is_none() {
-            return None;
-        }
-        let reading = match dock_regate::read_base(&self.cfg.clone, head) {
-            Ok(r) => r,
-            Err(e) => {
-                log(format!(
-                    "{}: could not read its base against main ({e:#}) — boarding as gated; the \
-                     train gate still judges the assembled tree",
-                    id8(jid)
-                ));
-                return None;
-            }
-        };
-        let stamp = dock_regate::RegateStamp::of(car);
-        // WHAT MAIN CHANGED TO ITS GATE INPUTS IS CLASSED FIRST (backlog
-        // b245c9e7, design 7c4024d8): comment-only gate.sh lines stale
-        // nothing; a lint-only change is answered by a green `lint_delta`
-        // for this head, launched here when none is (backlog ce60b5c6);
-        // anything else is 028ddab6's full re-gate.
-        let mut lint_only: Option<(Vec<String>, String)> = None;
-        let mut full_because: Option<String> = None;
-        let judged = match (stale, reading.as_ref()) {
-            (Some(g), Some(r)) => match dock_regate::read_gate_inputs(&self.cfg.clone, r) {
-                Ok(inputs) => {
-                    let reads = dock_regate::car_reads_lints(&r.car_files);
-                    match dock_regate::classify_gate_inputs(&inputs, reads) {
-                        dock_regate::GateInputs::Unchanged => {
-                            // A red train's claim outlives the gate's (item
-                            // 38fc5084): a car owed a re-gate is judged on
-                            // its base as if main had changed no gate input.
-                            if dock_regate::owes_regate(car) {
-                                log(format!(
-                                    "{}: behind main's gate change {}, but nothing a gate runs \
-                                     changed since its base — judged on its base for the re-gate \
-                                     a red train owes it",
-                                    id8(jid),
-                                    id8(&g.commit)
-                                ));
-                                dock_regate::judge(reading.as_ref(), stamp.as_ref())
-                            } else {
-                                log(format!(
-                                    "{}: behind main's gate change {}, but nothing a gate runs \
-                                     changed since its base — boards as gated",
-                                    id8(jid),
-                                    id8(&g.commit)
-                                ));
-                                return None;
-                            }
-                        }
-                        dock_regate::GateInputs::LintOnly { lints } => {
-                            let vouching = dock_regate::LintDelta::of(car).filter(|delta| {
-                                let holds =
-                                    dock_regate::delta_main_holds(&self.cfg.clone, delta, g)
-                                        .unwrap_or_else(|e| {
-                                            log(format!(
-                                                "{}: could not read whether its lint_delta's main \
-                                                 holds the gate change ({e:#}) — the delta does \
-                                                 not vouch",
-                                                id8(jid)
-                                            ));
-                                            false
-                                        });
-                                delta.vouches_for(head, holds, &lints)
-                            });
-                            match vouching {
-                                // A red train's claim outlives the gate's
-                                // (item 38fc5084): a car owed a re-gate is
-                                // judged on its base even when a delta
-                                // answers the gate change.
-                                Some(delta) if dock_regate::owes_regate(car) => {
-                                    log(format!(
-                                        "{}: lint-only gate change {} answered by its lint_delta \
-                                         ({} lint(s), gate-run {}) — judged on its base for the \
-                                         re-gate a red train owes it",
-                                        id8(jid),
-                                        id8(&g.commit),
-                                        delta.lints.len(),
-                                        id8(&delta.gate_run)
-                                    ));
-                                    dock_regate::judge(reading.as_ref(), stamp.as_ref())
-                                }
-                                Some(delta) => {
-                                    log(format!(
-                                        "{}: lint-only gate change {} answered by its lint_delta \
-                                         ({} lint(s), gate-run {}) — boards as gated",
-                                        id8(jid),
-                                        id8(&g.commit),
-                                        delta.lints.len(),
-                                        id8(&delta.gate_run)
-                                    ));
-                                    return None;
-                                }
-                                // THE DELTA RUNNER (backlog ce60b5c6): the
-                                // changed lints, against this head merged
-                                // with main, in place of a full re-gate. A
-                                // car a red train owes a re-gate keeps it.
-                                None => {
-                                    let why = if dock_regate::owes_regate(car) {
-                                        "a red train owes it a re-gate".to_string()
-                                    } else {
-                                        match self
-                                            .lint_delta(car, jid, branch, head, r, g, &lints)
-                                            .await
-                                        {
-                                            DeltaOutcome::Boards => return None,
-                                            DeltaOutcome::Hold(h) => {
-                                                return Some(DockHold {
-                                                    reason: dock_regate::gate_stale_reason(
-                                                        g,
-                                                        &r.base,
-                                                        &dock_regate::delta_reason(
-                                                            &lints, &h.reason,
-                                                        ),
-                                                    ),
-                                                    ..h
-                                                });
-                                            }
-                                            DeltaOutcome::Full(why) => why,
-                                        }
-                                    };
-                                    let launch = stamp.as_ref().is_none_or(|s| s.main != r.main);
-                                    lint_only = Some((lints.clone(), why));
-                                    dock_regate::DockBase::Touched {
-                                        touched: lints,
-                                        launch,
-                                    }
-                                }
-                            }
-                        }
-                        dock_regate::GateInputs::Full { because } => {
-                            log(format!("{}: gate-stale in full — {because}", id8(jid)));
-                            full_because = Some(because);
-                            dock_regate::judge_gate_stale(reading.as_ref(), stamp.as_ref(), g)
-                        }
-                    }
-                }
-                Err(e) => {
-                    log(format!(
-                        "{}: could not class main's gate change ({e:#}) — judged gate-stale as \
-                         before",
-                        id8(jid)
-                    ));
-                    dock_regate::judge_gate_stale(reading.as_ref(), stamp.as_ref(), g)
-                }
-            },
-            (Some(g), None) => dock_regate::judge_gate_stale(reading.as_ref(), stamp.as_ref(), g),
-            (None, _) => dock_regate::judge(reading.as_ref(), stamp.as_ref()),
-        };
-        let hold = match judged {
-            dock_regate::DockBase::Current => None,
-            dock_regate::DockBase::Untouched { main_changed } => {
-                log(format!(
-                    "{}: behind main, but none of the {main_changed} path(s) main changed since \
-                     its gate touch it — boards as gated",
-                    id8(jid)
-                ));
-                None
-            }
-            // Already re-gated for this main: the bound. The only way here
-            // is a refused replay — a launched one moved the branch and is
-            // read by `regate_in_flight` instead.
-            dock_regate::DockBase::Touched {
-                launch: false,
-                touched,
-            } => {
-                let stamp = stamp.unwrap_or_default();
-                let reason = if stamp.refused.is_empty() {
-                    format!(
-                        "already re-gated once for main {} (gate-run {}) and still behind it with \
-                         {} path(s) touched — the dock re-gates it again when main moves",
-                        &stamp.main[..8.min(stamp.main.len())],
-                        id8(&stamp.gate_run),
-                        touched.len()
-                    )
-                } else {
-                    dock_regate::refused_reason(jid, &stamp)
-                };
-                Some(DockHold::plain(reason))
-            }
-            dock_regate::DockBase::Touched {
-                launch: true,
-                touched,
-            } => {
-                let r = reading.as_ref()?;
-                // A launch the receipt asked for starts a new red streak.
-                self.launch_base_regate(car, jid, branch, r, &touched, 0, &[])
-                    .await
-            }
-        };
-        // A gate-stale hold says so first: what a gate runs moved, in which
-        // commit, and on what base the car's green was earned — then what
-        // the dock did about it.
-        match (stale, hold) {
-            (Some(gate), Some(h)) => {
-                let base = reading.as_ref().map(|r| r.base.as_str()).unwrap_or("");
-                // A lint-only car says why its delta did not answer it
-                // (backlog b245c9e7), and a car re-gated in full says the
-                // class that put it there (ce60b5c6), before what the dock
-                // did.
-                let then = match (&lint_only, &full_because) {
-                    (Some((lints, why)), _) => dock_regate::lint_only_reason(lints, why, &h.reason),
-                    (None, Some(because)) => dock_regate::full_reason(because, &h.reason),
-                    (None, None) => h.reason.clone(),
-                };
-                Some(DockHold {
-                    reason: dock_regate::gate_stale_reason(gate, base, &then),
-                    ..h
-                })
-            }
-            (_, hold) => hold,
-        }
-    }
-
-    /// A lint-only car no `lint_delta` vouches for: launch its delta, read
-    /// the one running, or record the green that boards it (backlog
-    /// ce60b5c6; the decision is `dock_regate::delta_next`, the reasoning
-    /// above `dock_regate::DOCK_DELTA`). Its gate-run is filed on the car's
-    /// own branch at `head`, admitted as a car, run with `--lints`, and
-    /// carries no park intent; the branch never moves.
-    ///
-    /// INFALLIBLE BY SIGNATURE, for `base_hold`'s reason, and FAIL CLOSED:
-    /// every way the means fail, and every word but a vouching green, is
-    /// `DeltaOutcome::Full` — today's full re-gate, which applies its own
-    /// rules to its own means. Only a gates hold, which files nothing,
-    /// holds the car unlaunched; the delta takes a place in the gate line
-    /// as a re-gate does (backlog 09530543).
-    #[allow(clippy::too_many_arguments)]
-    async fn lint_delta(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        head: &str,
-        reading: &dock_regate::BaseReading,
-        gate: &dock_regate::GateChange,
-        lints: &[String],
-    ) -> DeltaOutcome {
-        let mode = crate::gate::lints_mode(lints);
-        let mode = mode.as_str();
-        let launch = |marks: Value| self.queue_gate(branch, head, mode, marks);
-        self.lint_delta_with(car, jid, head, reading, gate, lints, &launch)
-            .await
-    }
-
-    /// `lint_delta` with the launch named — `queue_gate` in
-    /// production, a parameter so a test can count what a pass files
-    /// (review 526ca6a0: one submission, whatever the car write did).
-    #[allow(clippy::too_many_arguments)]
-    async fn lint_delta_with<L, Fut>(
-        &self,
-        car: &Value,
-        jid: &str,
-        head: &str,
-        reading: &dock_regate::BaseReading,
-        gate: &dock_regate::GateChange,
-        lints: &[String],
-        launch: &L,
-    ) -> DeltaOutcome
-    where
-        L: Fn(Value) -> Fut + Sync,
-        Fut: std::future::Future<Output = std::result::Result<String, GateLaunchFailed>>,
-    {
-        let car_id = car.get("id").and_then(Value::as_str).unwrap_or(jid);
-        let on_car = car
-            .pointer(&format!("/metadata/{}", dock_regate::LINT_DELTA))
-            .cloned();
-        let wrap = |d: &Value| {
-            dock_regate::LintDelta::of(&json!({"metadata": {dock_regate::LINT_DELTA: d}}))
-        };
-        // A DELTA FILED IS A DELTA FOUND (review 526ca6a0, P2): when the
-        // car names no delta for this head and change, the run filed for
-        // it — whose car write was refused, or never made — is found by
-        // the identity it was filed with, before anything is launched. A
-        // census the jobs API cannot answer launches nothing: the car
-        // holds, and the next pass asks again.
-        let answered = on_car
-            .as_ref()
-            .and_then(wrap)
-            .is_some_and(|d| dock_regate::delta_answers(&d, head, &gate.commit, lints));
-        let delta = if answered {
-            on_car
-        } else {
-            match self.filed_lint_delta(car_id, head, gate).await {
-                Err(e) => {
-                    return DeltaOutcome::Hold(DockHold::plain(format!(
-                        "whether a lint delta is already filed for this head could not be read \
-                         ({e:#}), so none is launched beside it — the next pass reads again"
-                    )));
-                }
-                Ok(None) => on_car,
-                Ok(Some(found)) => {
-                    log(format!(
-                        "{}: recovered its lint delta {} from the run's own filing — the car \
-                         never recorded it",
-                        id8(jid),
-                        id8(found["gate_run"].as_str().unwrap_or_default())
-                    ));
-                    if let Err(e) = self
-                        .merge_job_metadata(jid, vec![(dock_regate::LINT_DELTA, found.clone())])
-                        .await
-                    {
-                        log(format!(
-                            "{}: its recovered lint delta could not be recorded on the car \
-                             ({e:#}) — the next pass recovers it again",
-                            id8(jid)
-                        ));
-                    }
-                    Some(found)
-                }
-            }
-        };
-        let recorded = delta.as_ref().and_then(wrap);
-        let pending = recorded
-            .as_ref()
-            .filter(|d| d.head == head && d.gate_change == gate.commit && d.verdict == "pending");
-        let run = match pending.filter(|d| !d.gate_run.is_empty()) {
-            Some(d) => match self.get_job(&d.gate_run).await {
-                Ok(run) => Some(run),
-                Err(e) => {
-                    log(format!(
-                        "{}: could not read its lint delta {} ({e:#}) — reading it as still running",
-                        id8(jid),
-                        id8(&d.gate_run)
-                    ));
-                    None
-                }
-            },
-            None => None,
-        };
-        let verdict = run.as_ref().and_then(boss_jobs::flake::verdict);
-        let receipt = run.as_ref().and_then(boss_jobs::flake::receipt);
-        let next = dock_regate::delta_next(
-            recorded.as_ref(),
-            head,
-            &gate.commit,
-            lints,
-            verdict,
-            receipt.as_ref(),
-            Utc::now(),
-        );
-        match next {
-            dock_regate::DeltaNext::Running { gate_run } => {
-                DeltaOutcome::Hold(DockHold::plain(dock_regate::running_delta(&gate_run)))
-            }
-            dock_regate::DeltaNext::Full { why, record } => {
-                if let Some(word) = record
-                    && let Some(d) = delta
-                        .as_ref()
-                        .and_then(|d| dock_regate::recorded_word(d, &word))
-                    && let Err(e) = self
-                        .merge_job_metadata(jid, vec![(dock_regate::LINT_DELTA, d)])
-                        .await
-                {
-                    log(format!(
-                        "{}: its lint delta's word ({word}) could not be recorded ({e:#}) — the \
-                         next pass reads the same run again",
-                        id8(jid)
-                    ));
-                }
-                log(format!("{}: {why} — re-gated in full", id8(jid)));
-                DeltaOutcome::Full(why)
-            }
-            dock_regate::DeltaNext::Green(green) => {
-                let delta = dock_regate::LintDelta::of(
-                    &json!({"metadata": {dock_regate::LINT_DELTA: green.clone()}}),
-                )
-                .unwrap_or_default();
-                let holds = dock_regate::delta_main_holds(&self.cfg.clone, &delta, gate)
-                    .unwrap_or_else(|e| {
-                        log(format!(
-                            "{}: could not read whether its lint delta's main holds the gate \
-                             change ({e:#}) — the delta does not vouch",
-                            id8(jid)
-                        ));
-                        false
-                    });
-                if !delta.vouches_for(head, holds, lints) {
-                    return DeltaOutcome::Full(format!(
-                        "its lint delta (gate-run {}) merged main {}, which does not hold the \
-                         gate change {}",
-                        id8(&delta.gate_run),
-                        id8(&delta.main),
-                        id8(&gate.commit)
-                    ));
-                }
-                if let Err(e) = self
-                    .merge_job_metadata(jid, vec![(dock_regate::LINT_DELTA, green)])
-                    .await
-                {
-                    // Unrecorded is not boarded: the record is what the
-                    // next reader of this car vouches from.
-                    return DeltaOutcome::Hold(DockHold::plain(format!(
-                        "its lint delta (gate-run {}) is green, and could not be recorded ({e:#}) \
-                         — the next pass records it",
-                        id8(&delta.gate_run)
-                    )));
-                }
-                log(format!(
-                    "{}: lint delta green — {} lint(s) against this head merged with main {} \
-                     (gate-run {}) — boards as gated",
-                    id8(jid),
-                    lints.len(),
-                    id8(&delta.main),
-                    id8(&delta.gate_run)
-                ));
-                DeltaOutcome::Boards
-            }
-            dock_regate::DeltaNext::Launch => {
-                self.launch_lint_delta(car, jid, head, reading, gate, lints, launch)
-                    .await
-            }
-        }
-    }
-
-    /// File a lint delta's gate-run and record it pending (backlog
-    /// ce60b5c6). A gates hold holds the car; any other way the launch
-    /// fails is the full re-gate.
-    #[allow(clippy::too_many_arguments)]
-    async fn launch_lint_delta<L, Fut>(
-        &self,
-        car: &Value,
-        jid: &str,
-        head: &str,
-        reading: &dock_regate::BaseReading,
-        gate: &dock_regate::GateChange,
-        lints: &[String],
-        launch: &L,
-    ) -> DeltaOutcome
-    where
-        L: Fn(Value) -> Fut + Sync,
-        Fut: std::future::Future<Output = std::result::Result<String, GateLaunchFailed>>,
-    {
-        let mode = crate::gate::lints_mode(lints);
-        if self.cfg.dry {
-            log(format!(
-                "DRY: {}: would run {} lint(s) against its head merged with main {} ({mode})",
-                id8(jid),
-                lints.len(),
-                id8(&reading.main)
-            ));
-            return DeltaOutcome::Hold(DockHold::plain(
-                "they would run against this head merged with main as a lint delta (dry run)"
-                    .to_string(),
-            ));
-        }
-        if let Some(why) = self.walk_spent() {
-            return DeltaOutcome::Hold(DockHold::plain(format!(
-                "they will run against this head merged with main ({why})"
-            )));
-        }
-        self.regates_filed
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let car_id = car.get("id").and_then(Value::as_str).unwrap_or(jid);
-        let marks = dock_regate::delta_marks(car_id, head, &reading.main, gate, lints);
-        let filed = match launch(marks).await {
-            Ok(run) => run,
-            Err(GateLaunchFailed { filed: None, cause })
-                if cause.downcast_ref::<AtGateBound>().is_some() =>
-            {
-                return DeltaOutcome::Hold(DockHold::plain(format!(
-                    "they wait for the gates to run against this head merged with main ({cause}) \
-                     — minutes, not a full re-gate"
-                )));
-            }
-            Err(GateLaunchFailed { filed: None, cause }) => {
-                return DeltaOutcome::Full(format!(
-                    "its lint delta could not be launched ({cause:#})"
-                ));
-            }
-            // Filed, then never started: settled `lost` by the launch, so
-            // recording it pending lets the next pass read that word and
-            // take the full re-gate rather than file a twin.
-            Err(GateLaunchFailed {
-                filed: Some(run),
-                cause,
-            }) => {
-                log(format!(
-                    "{}: lint delta {} filed but not started ({cause:#})",
-                    id8(jid),
-                    id8(&run)
-                ));
-                run
-            }
-        };
-        let pending = dock_regate::pending_delta(
-            head,
-            &reading.main,
-            &gate.commit,
-            lints,
-            &filed,
-            Utc::now(),
-        );
-        if let Err(e) = self
-            .merge_job_metadata(jid, vec![(dock_regate::LINT_DELTA, pending)])
-            .await
-        {
-            log(format!(
-                "{}: lint delta {} launched, and could not be recorded on the car ({e:#}) — the \
-                 next pass finds it by its {} rather than launch another",
-                id8(jid),
-                id8(&filed),
-                dock_regate::DELTA_IDENTITY
-            ));
-        }
-        DeltaOutcome::Hold(DockHold::plain(dock_regate::running_delta(&filed)))
-    }
-
-    /// The pending `lint_delta` for the newest delta run filed for this
-    /// car, head and gate change, found by the flat identity its filing
-    /// carries (`dock_regate::DELTA_IDENTITY`, review 526ca6a0) — open or
-    /// closed, since a closed one's word is what the decision reads. Every
-    /// page is read (a limit is not a filter) and each is bounded by
-    /// `census_api`; an error is a census not taken, never "none filed".
-    async fn filed_lint_delta(
-        &self,
-        car_id: &str,
-        head: &str,
-        gate: &dock_regate::GateChange,
-    ) -> Result<Option<Value>> {
-        let filter = json!({
-            dock_regate::DELTA_IDENTITY: dock_regate::delta_identity(car_id, head, &gate.commit),
-        })
-        .to_string();
-        let q = percent_encoding::utf8_percent_encode(&filter, crate::job::QUERY_VALUE).to_string();
-        let runs = list_all_pages(|offset| {
-            let q = &q;
-            async move {
-                self.census_api(&format!(
-                    "/api/jobs?kind=gate-run&limit={PAGE_LIMIT}&offset={offset}&metadata={q}"
-                ))
-                .await
-            }
-        })
-        .await?;
-        Ok(dock_regate::recovered_delta(
-            &runs,
-            car_id,
-            head,
-            &gate.commit,
-            Utc::now(),
-        ))
-    }
-
-    /// Why this walk files no more, once it has filed [`REGATES_PER_WALK`].
-    fn walk_spent(&self) -> Option<String> {
-        (self
-            .regates_filed
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= REGATES_PER_WALK)
-            .then(|| {
-                format!(
-                    "this walk has filed its {REGATES_PER_WALK} re-gates; the next walk files this"
-                )
-            })
-    }
-
-    /// Replay the car onto current main and file its re-gate — the
-    /// `boss gate --rebase --park-*` a builder would run, run by the dock.
-    /// `None` = the MEANS failed and the car boards as gated. `reds` is
-    /// how many dock re-gates of it in a row went red before this one —
-    /// 0 unless this launch is a red's retry (backlog 2fccbfd6), and
-    /// `prior_failed` the checks that red named (backlog 8f3d731a).
-    async fn launch_base_regate(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        reading: &dock_regate::BaseReading,
-        touched: &[String],
-        reds: u32,
-        prior_failed: &[String],
-    ) -> Option<DockHold> {
-        let stamp = dock_regate::RegateStamp {
-            base: reading.base.clone(),
-            reds,
-            prior_failed: prior_failed.to_vec(),
-            ..dock_regate::RegateStamp::for_main(&reading.main, touched)
-        };
-        if self.cfg.dry {
-            log(format!(
-                "DRY: {}: main moved into {} of its path(s) since its gate — would replay it onto \
-                 main and re-gate it",
-                id8(jid),
-                touched.len()
-            ));
-            return Some(DockHold::plain(dock_regate::busy_reason(
-                "dry run", reading, touched,
-            )));
-        }
-        // THE GATES HOLD, BEFORE THE BRANCH MOVES (backlog 95401d82): a
-        // replay pushed under a hold would leave the car vouching for a
-        // head nothing gated. Held, it stays on the dock untouched, saying
-        // why, and claims no bay; an unreadable hold holds it the same way.
-        let held = match self.gate_hold().await {
-            Ok(Some(hold)) => Some(crate::gate_hold::held_line(&hold)),
-            Ok(None) => None,
-            Err(e) => Some(format!("the gates hold could not be read ({e:#})")),
-        };
-        if let Some(why) = held {
-            return Some(DockHold::plain(dock_regate::busy_reason(
-                &why, reading, touched,
-            )));
-        }
-        if let Some(why) = self.walk_spent() {
-            return Some(DockHold::plain(dock_regate::busy_reason(
-                &why, reading, touched,
-            )));
-        }
-        // THE MEANS, BEFORE THE BRANCH MOVES. A replayed branch no longer
-        // matches its receipt, so a car moved and then not gated is a car
-        // that cannot board — check first that the runner's manifest and
-        // the cluster can be read.
-        //
-        // NOT A BAY (backlog 09530543). This used to wait for a bay no
-        // builder and no train was owed, and claim the next one on the
-        // car. The resident line launches into a freed bay at once and the
-        // dock asks every few minutes, and once enough places had waited
-        // past the age bound the dock counted every one of them ahead of
-        // its own re-gate: on 2026-11-29 seven released cars had missed
-        // three and four trains each behind eight queued gate-runs, three
-        // of three bays running. The re-gate takes a place in that line
-        // instead, and its order is the line's (`line_order`): behind a
-        // waiting train, with the released cars, aging to the front as
-        // every request does.
-        let means: Result<()> = (|| {
-            std::fs::metadata(&self.cfg.gate_manifest).with_context(|| {
-                format!("no gate runner manifest at {}", self.cfg.gate_manifest)
-            })?;
-            crate::gate::running_gates(&self.cfg.gate_namespace)?;
-            Ok(())
-        })();
-        if let Err(e) = means {
-            log(format!(
-                "{}: main moved into its files, but no gate can be filed ({e:#}) — boarding as \
-                 gated; the train gate still judges the assembled tree",
-                id8(jid)
-            ));
-            return None;
-        }
-        self.regates_filed
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let rebased = match crate::freshness::rebase_onto_main(Path::new(&self.cfg.clone), branch) {
-            Ok(r) => r,
-            Err(e) if dock_regate::replay_refused(&e) => {
-                let stamp = stamp.with_refused_replay(&e);
-                return Some(DockHold {
-                    reason: dock_regate::refused_reason(jid, &stamp),
-                    stamp: Some(stamp.to_value(Utc::now())),
-                });
-            }
-            Err(e) => {
-                log(format!(
-                    "{}: main moved into its files, but replaying it failed ({e:#}) — boarding \
-                     as gated; the train gate still judges the assembled tree",
-                    id8(jid)
-                ));
-                return None;
-            }
-        };
-        let stamp = dock_regate::RegateStamp {
-            head: rebased.new_head.clone(),
-            from: rebased.old_head.clone(),
-            ..stamp
-        };
-        log(format!(
-            "{}: main moved into {} of its path(s) since its gate — {} {} -> {} onto main {}",
-            id8(jid),
-            touched.len(),
-            if rebased.merged {
-                "merged forward"
-            } else {
-                "replayed"
-            },
-            &rebased.old_head[..8.min(rebased.old_head.len())],
-            &rebased.new_head[..8.min(rebased.new_head.len())],
-            &reading.main[..8.min(reading.main.len())],
-        ));
-        Some(self.file_regate(car, jid, branch, stamp).await)
-    }
-
-    /// File the gate-run for a replayed car, take its place in the gate
-    /// line, and say what happened — the half of a launch that is retried
-    /// when it fails, because the branch has already moved.
-    async fn file_regate(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        stamp: dock_regate::RegateStamp,
-    ) -> DockHold {
-        let marks = dock_regate::marks(car, jid, &stamp);
-        let at = Utc::now();
-        match self
-            .queue_gate(
-                branch,
-                &stamp.head,
-                crate::gate::Requester::Car.mode(),
-                marks,
-            )
-            .await
-        {
-            Ok(run) => {
-                let stamp = dock_regate::RegateStamp {
-                    gate_run: run,
-                    ..stamp
-                };
-                DockHold {
-                    reason: dock_regate::launched_reason(&stamp),
-                    stamp: Some(stamp.to_value(at)),
-                }
-            }
-            // No gate is running for it: the next pass files it.
-            Err(GateLaunchFailed { filed: None, cause }) => DockHold {
-                reason: dock_regate::unfiled_reason(&stamp, &format!("{cause:#}")),
-                stamp: Some(stamp.to_value(at)),
-            },
-            // Filed, and its place not confirmed (backlog 7919fdcc, item
-            // 11): the run is named on the stamp, so the next pass reads
-            // its `lost` verdict and the red rule (`dock_regate::after_red`)
-            // bounds the retry — never a fresh packet every walk.
-            Err(GateLaunchFailed {
-                filed: Some(run),
-                cause,
-            }) => {
-                let stamp = dock_regate::RegateStamp {
-                    gate_run: run,
-                    ..stamp
-                };
-                DockHold {
-                    reason: dock_regate::unstarted_reason(&stamp, &format!("{cause:#}")),
-                    stamp: Some(stamp.to_value(at)),
-                }
             }
         }
     }
@@ -9182,22 +8361,15 @@ impl Conductor {
     }
 
     /// The dock between departures (D1 of design 42279fb2, backlog
-    /// 4890165b): the same per-car judgement boarding runs — and so the
-    /// same re-gates launched, stamped and bounded — with nothing
-    /// assembled and nothing departed. Fired every two minutes by the
-    /// `train-dock-refresh` cadence rule.
+    /// 4890165b): the same per-car judgement boarding runs, with nothing
+    /// assembled and nothing departed — the skip reasons the yard shows
+    /// and the diagnostic drain. Fired every two minutes by the
+    /// `train-dock-refresh` cadence rule. It launched the dock's re-gates
+    /// too, until the dock stopped re-gating (backlog 40776aa6).
     ///
     /// ONLY WHILE THE TRACK IS CLEAR. Main moves only when a train
-    /// merges; a re-gate launched while one holds the track is launched
-    /// against a main about to be replaced — the measured waste this
-    /// verb exists to remove (19:26 on 2026-09-25: a car replayed onto
-    /// 22c1a876 in the pass that departed train #686, whose merge changed
-    /// four of its files). Since backlog 96f02540 the dock re-gates only a
-    /// car a red train owes one, and `board` never waits for it.
-    ///
-    /// Before this, re-gates launched only inside `board`, which fires at
-    /// most once per cooldown after a departure: 42 of 58 left-behind rows
-    /// over ten trains read "waiting for a gate slot".
+    /// merges, so a pass while one holds the track judges a main about to
+    /// be replaced.
     ///
     /// A HELD REFRESH WITHDRAWS THE DOCK'S CLAIMS BUT ONE (design 38f3a488
     /// D3; backlog 6990037a). A claim on a bay counts while this rule
@@ -9455,240 +8627,6 @@ impl Conductor {
         }
     }
 
-    /// A car the dock replayed, whose receipt has not caught up: where its
-    /// re-gate stands, and the gate-run filed if the launch never got that
-    /// far. Always a hold — the car's receipt does not vouch for its head.
-    async fn regate_in_flight(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        stamp: dock_regate::RegateStamp,
-    ) -> DockHold {
-        if stamp.gate_run.is_empty() {
-            if self.cfg.dry {
-                let r =
-                    dock_regate::in_flight_reason(jid, &stamp, &dock_regate::InFlight::FileGate);
-                return DockHold::plain(r);
-            }
-            return self.file_regate(car, jid, branch, stamp).await;
-        }
-        let run = match self.get_job(&stamp.gate_run).await {
-            Ok(run) => Some(run),
-            Err(e) => {
-                log(format!(
-                    "{}: could not read its re-gate {} ({e:#}) — reading it as still running",
-                    id8(jid),
-                    id8(&stamp.gate_run)
-                ));
-                None
-            }
-        };
-        let verdict = run
-            .as_ref()
-            .and_then(boss_jobs::flake::verdict)
-            .map(str::to_string);
-        let in_line = run
-            .as_ref()
-            .and_then(|run| run.get("metadata"))
-            .is_some_and(boss_jobs::gate_reservation::waiting_for_native);
-        let standing = dock_regate::in_flight(&stamp, verdict.as_deref(), in_line);
-        // A red is not the end of it (backlog 2fccbfd6): retried once,
-        // then garaged — `dock_regate::after_red`.
-        if let dock_regate::InFlight::Failed(verdict) = &standing {
-            return self
-                .red_regate(car, jid, branch, stamp, verdict, run.as_ref())
-                .await;
-        }
-        // In line, running, or green and not yet copied: the car stays on
-        // the dock, and no departure waits for it (backlog 96f02540).
-        DockHold {
-            reason: dock_regate::in_flight_reason(jid, &stamp, &standing),
-            stamp: None,
-        }
-    }
-
-    /// A dock re-gate came back red (backlog 2fccbfd6; the rule is
-    /// `dock_regate::after_red`). Retry it once — on a fresh base when
-    /// main has moved, at the same head once the bound passes — and hold
-    /// the car ON the red until then, with the red on its stamp so the
-    /// yard and `boss orient` draw it as not boardable. A retry that goes
-    /// red too garages it: held, the failure named, nothing more launched.
-    ///
-    /// INFALLIBLE BY SIGNATURE, for `edge_hold`'s reason. An unreadable
-    /// main is no move, an unreadable registry no bound, and a retry
-    /// whose means fail holds on the red and is re-asked next pass —
-    /// never a board: the receipt does not vouch for this head.
-    async fn red_regate(
-        &self,
-        car: &Value,
-        jid: &str,
-        branch: &str,
-        stamp: dock_regate::RegateStamp,
-        verdict: &str,
-        run: Option<&Value>,
-    ) -> DockHold {
-        // The receipt's word before the packet's (LOW 5 of the review of
-        // car 5eb1967e): a refusal recorded as `failed` judged nothing.
-        let verdict = dock_regate::judged_verdict(verdict, run);
-        let verdict = verdict.as_str();
-        let red = dock_regate::red_of(&stamp, verdict, run);
-        let main_now = match self.origin_main() {
-            Ok(m) => Some(m),
-            Err(e) => {
-                log(format!(
-                    "{}: its re-gate is red, and main could not be read ({e:#}) — no retry on \
-                     a main move this pass",
-                    id8(jid)
-                ));
-                None
-            }
-        };
-        let red_at = run
-            .and_then(dock_regate::red_closed_at)
-            .or_else(|| dock_regate::launched_at(car));
-        let held_on = |red: boss_jobs::dock_red::RegateRed, reason: String| DockHold {
-            reason,
-            stamp: dock_regate::red_stamp(car, &red),
-        };
-        let fresh_base = match dock_regate::after_red(
-            &stamp,
-            verdict,
-            &red.checks,
-            main_now.as_deref(),
-            red_at,
-            Utc::now(),
-        ) {
-            // The same check twice in a row (backlog 8f3d731a): nothing
-            // more at any head. The red is written RETURNED, the fact
-            // `a-dock-red-returns-the-build-to-its-station` wakes on to
-            // send the car's item's build back to its station.
-            dock_regate::AfterRed::Return { checks } => {
-                let red = boss_jobs::dock_red::RegateRed {
-                    garaged: true,
-                    returned: true,
-                    ..red
-                };
-                log(format!(
-                    "{}: {} (the same check twice: {})",
-                    id8(jid),
-                    red.reason(),
-                    checks.join(", ")
-                ));
-                let reason = red.reason();
-                return held_on(red, reason);
-            }
-            dock_regate::AfterRed::Garage => {
-                let red = boss_jobs::dock_red::RegateRed {
-                    garaged: true,
-                    ..red
-                };
-                log(format!("{}: {}", id8(jid), red.reason()));
-                let reason = red.reason();
-                return held_on(red, reason);
-            }
-            dock_regate::AfterRed::Wait { more_minutes } => {
-                log(format!(
-                    "{}: its re-gate {} is {verdict} on main {} — retried when main moves{}",
-                    id8(jid),
-                    id8(&stamp.gate_run),
-                    id8(&stamp.main),
-                    more_minutes.map_or(String::new(), |m| format!(", or in {m} min"))
-                ));
-                let reason = red.reason();
-                return held_on(red, reason);
-            }
-            dock_regate::AfterRed::Retry { fresh_base } => fresh_base,
-        };
-        // A judged red counts toward the garage; an unjudged one does not.
-        let reds = stamp.reds + u32::from(verdict == "failed");
-        let main = main_now.unwrap_or_default();
-        // A car already garaged stays garaged while its retry is owed:
-        // every path below that holds it on the red writes the red it
-        // stood on, not a fresh one (round-2 re-review of car 5eb1967e,
-        // N1) — or a retry that could not launch would read as a red the
-        // dock still retries, and the board would call the window idle.
-        // "Already garaged" is the car's own recorded red, not `reds > 0`:
-        // a first retry of a LOST red carries the one judged red before
-        // it, and a relaunch that failed marked it garaged without its
-        // earning it (L2 of the round-3 review, backlog f8383a38).
-        let red = boss_jobs::dock_red::RegateRed {
-            garaged: dock_regate::car_garaged(car),
-            ..red
-        };
-        if self.cfg.dry {
-            let reason = dock_regate::retry_unlaunched_reason(&red, &main, "dry run");
-            return held_on(red, reason);
-        }
-        log(format!(
-            "{}: its re-gate {} went {verdict} on main {} — re-gating it {}",
-            id8(jid),
-            id8(&stamp.gate_run),
-            id8(&stamp.main),
-            if fresh_base {
-                format!("on main {}, which has moved since", id8(&main))
-            } else {
-                "at the same head, its bound passed with main unmoved".to_string()
-            }
-        ));
-        if fresh_base {
-            let reading = match dock_regate::read_base(&self.cfg.clone, &stamp.head) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    let reason = dock_regate::retry_unlaunched_reason(
-                        &red,
-                        &main,
-                        "main is already an ancestor of the re-gated head",
-                    );
-                    return held_on(red, reason);
-                }
-                Err(e) => {
-                    let reason =
-                        dock_regate::retry_unlaunched_reason(&red, &main, &format!("{e:#}"));
-                    return held_on(red, reason);
-                }
-            };
-            let touched = dock_regate::touched_by_main(&reading.car_files, &reading.main_files);
-            return match self
-                .launch_base_regate(car, jid, branch, &reading, &touched, reds, &red.checks)
-                .await
-            {
-                Some(hold) => hold,
-                None => {
-                    let reason = dock_regate::retry_unlaunched_reason(
-                        &red,
-                        &main,
-                        "no gate could be launched or the replay failed — the journal names which",
-                    );
-                    held_on(red, reason)
-                }
-            };
-        }
-        // The same head again: a new launch owed, the red cleared off it,
-        // and the red it re-gates named so a green is tallied as a flake.
-        let relaunch = dock_regate::RegateStamp {
-            regate_of: stamp.gate_run.clone(),
-            prior_failed: red.checks.clone(),
-            gate_run: String::new(),
-            reds,
-            ..stamp
-        };
-        self.file_regate(car, jid, branch, relaunch).await
-    }
-
-    /// `origin/main` in the conductor's clone.
-    fn origin_main(&self) -> Result<String> {
-        let out = sh(&[
-            "git",
-            "-C",
-            &self.cfg.clone,
-            "rev-parse",
-            "--verify",
-            "origin/main",
-        ])?;
-        Ok(stdout_str(&out).trim().to_string())
-    }
-
     async fn open_train_job(&self, train_branch: &str, window: &str) -> Result<Option<Value>> {
         // THE PIN. The train records the policy version it is departing
         // under, so an edit made while it is in flight cannot rewrite
@@ -9754,6 +8692,22 @@ impl Conductor {
             }
         };
         Ok(Some(self.get_job(&jid).await?))
+    }
+
+    /// Save the forge receipt while the PR step is still pending so
+    /// cancellation can find it if boarding stops (backlog 3607e1ee).
+    /// Boarding completes the step after collect and assemble as usual.
+    async fn record_train_pr_url(&self, jid: &str, sid: &str, pr_url: &str) -> Result<()> {
+        self.api(
+            Method::PATCH,
+            &format!("/api/jobs/{jid}/steps/{sid}/metadata"),
+            Some(json!({"pr_url": pr_url})),
+        )
+        .await
+        .with_context(|| {
+            format!("created PR {pr_url} for train {jid} but could not confirm its receipt")
+        })?;
+        Ok(())
     }
 
     /// The CI host's boarding verdict, from the estate's host-scope
@@ -10034,8 +8988,41 @@ impl Conductor {
                 // is having a bad window or has been refused all morning.
                 // Cleared with `skip_reason` on boarding, so it counts
                 // CONSECUTIVE skips.
-                self.merge_job_metadata(job_id(&j)?, conflict_skip_write(&reason, skips))
-                    .await?;
+                let mut write = conflict_skip_write(&reason, skips);
+                // A conflict with main ITSELF also leaves the typed witness
+                // the repair door admits (review 8b0f42ea F1): with the
+                // dock's re-gate gone (backlog 40776aa6) nothing else
+                // writes it, and the same head can never merge with the
+                // same main however many trains skip it. A collision only
+                // with a car aboard ahead leaves none; it boards later.
+                let refused = format!(
+                    "assembly could not merge it at head {} with main {}: {reason}",
+                    id8(&head),
+                    id8(&delivery_base)
+                );
+                match dock_regate::main_conflict_witness(
+                    &j,
+                    clone,
+                    &delivery_base,
+                    &head,
+                    &refused,
+                    &conflicted,
+                    Utc::now(),
+                ) {
+                    Ok(Some(witness)) => {
+                        log(format!(
+                            "{branch}: its head conflicts with main itself — the conflict \
+                             witness is on the car, so the repair door admits its build"
+                        ));
+                        write.push((dock_regate::BASE_REGATE, witness));
+                    }
+                    Ok(None) => {}
+                    Err(e) => log(format!(
+                        "{branch}: whether its conflict is with main itself could not be read \
+                         ({e:#}) — skipped with no conflict witness"
+                    )),
+                }
+                self.merge_job_metadata(job_id(&j)?, write).await?;
                 skipped.push((j, branch));
             }
         }
@@ -10243,6 +9230,9 @@ impl Conductor {
             boarded.len(),
             lines.join("\n")
         );
+        let pr_step_id = find_step(&train, "pr", "Open the batched PR")
+            .and_then(|step| step["id"].as_str())
+            .ok_or_else(|| anyhow!("cannot create PR for train {train_id}: pr step has no id"))?;
         let pr_url = self
             .forge
             .pr_create(
@@ -10251,6 +9241,8 @@ impl Conductor {
                 &format!("train: {window} ({} changes)", boarded.len()),
                 &body,
             )
+            .await?;
+        self.record_train_pr_url(&train_id, pr_step_id, &pr_url)
             .await?;
 
         let boarded_ids: Vec<String> = boarded
@@ -10386,12 +9378,8 @@ impl Conductor {
             &assemble_fields,
         )
         .await?;
-        self.complete_step(
-            &train,
-            find_step(&train, "pr", "Open the batched PR"),
-            &[("pr_url", Some(pr_url.clone()))],
-        )
-        .await?;
+        self.complete_step(&train, find_step(&train, "pr", "Open the batched PR"), &[])
+            .await?;
 
         for (j, _branch, head) in &boarded {
             // BOARDING DOES NOT COMPLETE `review` — the merge does.
@@ -11611,7 +10599,6 @@ mod tests {
             owner: crate::owner::resolver("http://jobs.invalid"),
             policy: policy(),
             cluster: Box::new(FakeCluster::new(Vec::new(), "")),
-            regates_filed: Default::default(),
         }
     }
 
@@ -11690,7 +10677,8 @@ mod tests {
 
     // -- cancel releases cars only after the forge write succeeds -----
     struct CancelForge {
-        close_called: std::sync::Arc<std::sync::Mutex<bool>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        refuse_close: bool,
     }
     #[async_trait::async_trait]
     impl Forge for CancelForge {
@@ -11709,17 +10697,25 @@ mod tests {
         async fn merge(&self, _url: &str, _message: &str) -> Result<()> {
             bail!("not exercised")
         }
-        async fn close_pr(&self, _url: &str) -> Result<()> {
-            *self.close_called.lock().unwrap() = true;
-            bail!("HTTP 403: forge write refused")
+        async fn close_pr(&self, url: &str) -> Result<()> {
+            self.calls.lock().unwrap().push(format!("close {url}"));
+            if self.refuse_close {
+                bail!("HTTP 403: forge write refused");
+            }
+            Ok(())
         }
-        async fn delete_branch(&self, _branch: &str) -> Result<bool> {
-            bail!("not exercised")
+        async fn delete_branch(&self, branch: &str) -> Result<bool> {
+            self.calls.lock().unwrap().push(format!("delete {branch}"));
+            Ok(true)
         }
         async fn branch_head(&self, _branch: &str) -> Result<Option<String>> {
             bail!("not exercised")
         }
-        async fn cancel_ci_runs(&self, _pr_index: &str, _head_sha: &str) -> Result<usize> {
+        async fn cancel_ci_runs(&self, pr_index: &str, head_sha: &str) -> Result<usize> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("cancel CI {pr_index}@{head_sha}"));
             Ok(0)
         }
     }
@@ -11797,20 +10793,24 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let close_called = Arc::new(Mutex::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let mut c = cleanup_conductor(
             "forgejo",
             Box::new(CancelForge {
-                close_called: close_called.clone(),
+                calls: calls.clone(),
+                refuse_close: true,
             }),
         );
         c.cfg.jobs = format!("http://{addr}");
 
         let res = c.cancel_train("t1", "forge unreachable", false, None).await;
         assert!(res.is_err(), "cancel must surface the close_pr failure");
-        assert!(
-            *close_called.lock().unwrap(),
-            "close_pr must have been attempted"
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "cancel CI 9@abcdef1",
+                "close https://forge.example/david/boss/pulls/9",
+            ],
         );
         assert!(
             !puts.lock().unwrap().contains(&"c1".to_string()),
@@ -11825,6 +10825,76 @@ mod tests {
     // no PR, holding the track for 28 minutes until a person cancelled
     // it — and nothing would ever have cleared it, because reconcile
     // returned at the pr-step check for a train without a PR.
+
+    /// 3607e1ee: the first action after the forge returns a PR must be
+    /// the receipt write. A later write leaves an interrupted board
+    /// with an unrecorded PR even if ordinary boarding tests succeed.
+    #[test]
+    fn boarding_records_the_pr_before_assembling_the_delivery_record() {
+        let board = include_str!("conductor.rs")
+            .split_once("async fn board(")
+            .unwrap()
+            .1;
+        let after_create = board
+            .split_once(".pr_create(")
+            .unwrap()
+            .1
+            .split_once(".await?;")
+            .unwrap()
+            .1;
+        assert!(
+            after_create
+                .trim_start()
+                .starts_with("self.record_train_pr_url("),
+            "the PR receipt must precede the rest of boarding"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_train_pr_receipt_survives_an_interrupted_board() {
+        let train = orphan_at_collect();
+        let tid = job_id(&train).unwrap().to_string();
+        let sor = Sor::default();
+        sor.put(train);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut c = cleanup_conductor(
+            "forgejo",
+            Box::new(CancelForge {
+                calls: calls.clone(),
+                refuse_close: false,
+            }),
+        );
+        c.cfg.jobs = sor.serve().await;
+        c.cfg.auto_cancel = true;
+
+        let url = "https://forge.example/david/boss/pulls/9";
+        c.record_train_pr_url(&tid, "s-pr", url).await.unwrap();
+        let interrupted = c.get_job(&tid).await.unwrap();
+        let pr = find_step(&interrupted, "pr", "Open the batched PR").unwrap();
+        assert_eq!(pr["status"], "pending");
+        assert_eq!(pr["metadata"], json!({"pr_url": url}));
+        assert!(interrupted["metadata"].get("boarded_jobs").is_none());
+
+        assert!(
+            c.release_orphan_before_pr(&interrupted, &tid, at("2026-10-09T09:49:00Z"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "cancel CI 9@",
+                "close https://forge.example/david/boss/pulls/9",
+                "delete train/20261009-0919",
+            ],
+        );
+        let settled = sor.get(&tid);
+        assert!(step_done(find_step(
+            &settled,
+            "cancelled",
+            "Cancelled — nothing to board",
+        )));
+    }
 
     /// Every write a pass sends, as `METHOD path body`, and every branch
     /// the forge was asked to delete — from an in-process jobs server
@@ -14769,7 +13839,7 @@ mod tests {
             "t1",
             Utc::now(),
             attempt
-                .map(TrainGateLaunch::Filed)
+                .map(TrainGateLaunch::from_controlled)
                 .map_err(anyhow::Error::from),
             0,
         )
@@ -15606,11 +14676,12 @@ mod tests {
         let (jobs, rows, _) = holding_jobs_api(vec![train.clone()]).await;
         let c = gate_place_conductor(jobs);
         let mut t = train;
+        let now = Utc::now();
         let answer = c
             .record_train_gate_launch(
                 &mut t,
                 "t1",
-                Utc::now(),
+                now,
                 Err(GateLaunchFailed {
                     filed: Some("original-gate".to_string()),
                     cause: anyhow!("native CREATE acknowledgement unavailable; outcome UNKNOWN"),
@@ -15624,6 +14695,90 @@ mod tests {
         assert_eq!(rows["t1"]["metadata"][tg::KEY_RUN], json!("original-gate"));
         assert!(rows["t1"]["metadata"][tg::KEY_BOUND_WAIT].is_null());
         assert!(rows["t1"]["metadata"][tg::KEY_LAUNCH_FAILURES].is_null());
+        // The gate WAS filed this pass, and the key dates the filing. A
+        // direct send may have made its Job, and no later pass fills the
+        // stamp for one, so it is written here (review 3e407a24 F3).
+        assert_eq!(
+            rows["t1"]["metadata"][tg::KEY_LAUNCHED_AT],
+            json!(now.to_rfc3339())
+        );
+    }
+
+    /// Review 3e407a24 F2 and F3 of car 6dd75044, through the whole pass.
+    /// A queued train gate is dated by the resident's own native
+    /// observation, also when an uncertain hand-over stamped the filing
+    /// first; and one the resident withdrew is unbound and owed again,
+    /// not read as running until the stall rule.
+    #[tokio::test]
+    async fn a_queued_train_gate_is_dated_by_its_launch_and_owed_again_once_withdrawn() {
+        use crate::train_gate::{self as tg, Standing};
+        let source = json!({"train":"t1", "train_gate":true, "branch":"train/x",
+            "sha":"abcdef1", "hold":"train gate", "gate_queue_selection":"train-full-bay"});
+        let submission = json!({"contract_version":1,
+            "command":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+            "submitted_by":crate::identity::CONDUCTOR, "supervisor":crate::identity::CONDUCTOR,
+            "intent":{"contract_version":1, "packet":"g1", "namespace":"gates", "name":"gate-g1",
+                "head":"abcdef1", "mode":"auto", "file_id":"f", "sha256":"digest", "size_bytes":1},
+            "source":source});
+        let mut metadata = source.clone();
+        metadata["gate_submission"] = submission.clone();
+        metadata["_immutable_metadata"] = json!({"gate_submission":submission});
+        let queued = json!({"id":"g1", "kind":"gate-run", "status":"open", "metadata":metadata,
+            "steps":[{"id":"s-v", "spec_slug":"record-verdict", "status":"ready", "metadata":{}}]});
+        assert_eq!(
+            crate::gate::queued_train(&queued),
+            Some("t1"),
+            "the fixture"
+        );
+        let filed_at = "2026-12-12T05:14:40Z";
+        let train = train_with_open_ci(json!({"train_ref":"train/x@abcdef1",
+            tg::KEY_RUN:"g1", tg::KEY_LAUNCHED_AT:filed_at,
+            tg::KEY_WAIT_REASON:"the hand-over's reply was lost"}));
+
+        let mut launched = queued.clone();
+        let observation = json!({"uid":"u", "name":"gate-g1", "namespace":"gates",
+            "created_at":"2026-12-12T05:40:00Z", "request_sha256":"digest"});
+        let intent = launched["metadata"]["gate_submission"]["intent"].clone();
+        for (key, value) in [
+            (boss_jobs::gate_reservation::INTENT, intent),
+            (boss_jobs::gate_reservation::OBSERVATION, observation),
+        ] {
+            launched["metadata"][key] = value.clone();
+            launched["metadata"]["_immutable_metadata"][key] = value;
+        }
+        let mut withdrawn = queued.clone();
+        withdrawn["status"] = json!("closed");
+        withdrawn["steps"][0]["status"] = json!("completed");
+        withdrawn["steps"][0]["metadata"] = json!({"verdict":"withdrawn", "receipt":
+            crate::gate::withdrawal_receipt("no longer a gate host", None).to_string()});
+
+        for (run, launched_at, bound, relaunches) in [
+            (queued, filed_at, true, 0),
+            (launched, "2026-12-12T05:40:00Z", true, 0),
+            (withdrawn, filed_at, false, 1),
+        ] {
+            let (jobs, rows, merges) = holding_jobs_api(vec![train.clone(), run]).await;
+            let c = gate_place_conductor(jobs);
+            let mut t = train.clone();
+            assert_eq!(
+                c.train_gate(&mut t, "t1", Utc::now()).await,
+                (Some(Standing::Pending), relaunches)
+            );
+            let md = rows.lock().unwrap()["t1"]["metadata"].clone();
+            assert_eq!(md[tg::KEY_LAUNCHED_AT], json!(launched_at), "{md}");
+            assert_eq!(md[tg::KEY_RUN] == json!("g1"), bound, "{md}");
+            if bound {
+                let writes = merges.lock().unwrap().len();
+                c.train_gate(&mut t, "t1", Utc::now()).await;
+                assert_eq!(merges.lock().unwrap().len(), writes, "dated once: {md}");
+            } else {
+                assert_eq!(md[tg::KEY_REFUSALS][0]["gate_run"], "g1", "{md}");
+                assert!(
+                    md[tg::KEY_BOUND_WAIT].is_string(),
+                    "owed, first in line: {md}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -16510,6 +15665,7 @@ mod tests {
             created: "2026-10-06T19:00:00Z".into(),
             carrier,
             judged_init: false,
+            inputs: Default::default(),
             finished: failed.map(|failed| Finished {
                 failed,
                 reason: "BackoffLimitExceeded".into(),
@@ -16672,6 +15828,27 @@ mod tests {
             }
         }
         md
+    }
+
+    #[tokio::test]
+    async fn the_gate_verdict_does_not_copy_branch_authored_edit_level_evidence() {
+        let run = owing_gate_run();
+        let step = find_step(&run, "record-verdict", "Record the gate verdict");
+        let (jobs, writes) = settle_api(run.clone(), false).await;
+        let payload = json!({"head": CARRIED_HEAD, "verdict": "green",
+            "native_edit_level": {"verdict": "pass"}});
+        settle_conductor(jobs)
+            .record_gate_verdict(&run, step, "green".into(), payload.to_string())
+            .await
+            .expect("record gate verdict");
+        let writes = writes.lock().unwrap();
+        let receipt = writes
+            .iter()
+            .find_map(|(_, _, body)| body["receipt"].as_str())
+            .expect("receipt written");
+        let receipt: Value = serde_json::from_str(receipt).unwrap();
+        assert_eq!(receipt["head"], CARRIED_HEAD);
+        assert!(receipt.get("native_edit_level").is_none());
     }
 
     /// A RETRIED VERDICT REPLACES BOTH FACTS (review 2e95708a R1, Codex's
@@ -18334,9 +17511,9 @@ mod tests {
         let started = std::sync::Mutex::new(Vec::new());
         let start = |id: String| {
             started.lock().unwrap().push(id);
-            std::future::ready(Ok(()))
+            std::future::ready(Ok(crate::gate::ControlledLaunch::Started))
         };
-        let run_id = settle_conductor(jobs)
+        let (run_id, launch) = settle_conductor(jobs)
             .file_and_start_gate(
                 "fix/orphan",
                 "abc1234",
@@ -18346,6 +17523,7 @@ mod tests {
             .await
             .expect("launched");
         assert_eq!(run_id, "orph");
+        assert_eq!(launch, crate::gate::ControlledLaunch::Started);
         assert_eq!(*started.lock().unwrap(), vec!["orph".to_string()]);
         let w = writes.lock().unwrap().clone();
         assert!(
@@ -18368,25 +17546,44 @@ mod tests {
         );
     }
 
-    /// And the dock's side of it: the run the launch filed rides the stamp,
-    /// so the next pass reads its `lost` verdict and the red rule bounds
-    /// the retry — the stamp never goes back to `gate_run ''`.
-    #[test]
-    fn an_unstarted_regate_names_its_run_and_how_it_is_retried() {
-        let stamp = dock_regate::RegateStamp {
-            head: "4ba3a93d5555".into(),
-            gate_run: "9f1e2d3c4b5a".into(),
-            ..dock_regate::RegateStamp::for_main("0c0ffee12345", &[])
-        };
-        let why = "kubectl create failed for the gate of feat/g: forbidden";
-        let line = dock_regate::unstarted_reason(&stamp, why);
-        for want in ["9f1e2d3c", "forbidden", "recorded verdict", "open"] {
-            assert!(line.contains(want), "{want}: {line}");
-        }
-        assert!(
-            !line.contains("settled lost") && !line.contains("never started"),
-            "{line}"
+    #[tokio::test]
+    async fn a_queued_train_gate_binds_without_stamping_a_launch_or_spending_a_relaunch() {
+        use crate::train_gate as tg;
+        let run = idle_gate_run(Utc::now(), 0);
+        let (jobs, writes) = settle_api(run, false).await;
+        let hand = |_: String| std::future::ready(Ok(crate::gate::ControlledLaunch::Queued));
+        let result = settle_conductor(jobs)
+            .file_and_start_gate(
+                "train/x",
+                "abcdef1",
+                tg::packet_marks("t1", "Fixture train"),
+                &hand,
+            )
+            .await
+            .map(TrainGateLaunch::from_controlled)
+            .map_err(anyhow::Error::from);
+        assert!(matches!(&result, Ok(TrainGateLaunch::Queued(id)) if id == "orph"));
+        assert!(writes.lock().unwrap().iter().all(|(_, path, body)| {
+            !path.contains("/steps/") && body.get(crate::gate::LAUNCHED_AT).is_none()
+        }));
+
+        let mut train = train_with_open_ci(json!({
+            "boarded_jobs":["c1"], "train_ref":"train/x@abcdef1",
+            tg::KEY_RELAUNCHES:1, tg::KEY_LAUNCHED_AT:"2026-10-17T10:00:00Z"
+        }));
+        let (jobs, rows, _) = holding_jobs_api(vec![train.clone()]).await;
+        let c = gate_place_conductor(jobs);
+        assert_eq!(
+            c.record_train_gate_launch(&mut train, "t1", Utc::now(), result, 1)
+                .await,
+            (Some(tg::Standing::Pending), 1),
         );
+        let rows = rows.lock().unwrap();
+        let md = &rows["t1"]["metadata"];
+        assert_eq!(md[tg::KEY_RUN], json!("orph"));
+        assert_eq!(md[tg::KEY_RELAUNCHES], json!(1));
+        assert_eq!(md[tg::KEY_WAIT_REASON], json!("waiting for a free bay"));
+        assert!(md[tg::KEY_LAUNCHED_AT].is_null());
     }
 
     /// f2ba226e: pr-train 06e5610f was admitted with nine of its ten
@@ -20603,6 +19800,56 @@ mod tests {
         (c, closed)
     }
 
+    #[tokio::test]
+    async fn pre_pr_stall_is_stamped_when_automatic_cancellation_is_off() {
+        let (_fixture, clone) = clone_fixture("pre-pr-stall");
+        let mut train = red_train(&[], Value::Null, json!({}));
+        let opened = DateTime::parse_from_rfc3339("2026-10-09T09:21:24.500Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        train["opened_at"] = json!(opened);
+        let pr = train["steps"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["spec_slug"] == "pr")
+            .unwrap();
+        pr["status"] = json!("pending");
+        pr["metadata"] = json!({});
+        let (jobs, _, puts, _) = red_train_jobs_api(vec![train.clone()]).await;
+        let (mut conductor, _) = red_conductor(jobs, &clone);
+        conductor.cfg.auto_cancel = false;
+
+        conductor
+            .reconcile_train(&train, opened + chrono::Duration::minutes(10))
+            .await
+            .unwrap();
+
+        let recorded = conductor.get_job("t1").await.unwrap();
+        assert_eq!(
+            recorded["metadata"]["pre_pr_stalled_since"],
+            json!(opened.to_rfc3339())
+        );
+        assert!(recorded["metadata"]["stalled_since"].is_null());
+        assert!(puts.lock().unwrap().is_empty());
+
+        conductor
+            .api(
+                Method::PUT,
+                "/api/jobs/t1/steps/s-pr",
+                Some(json!({"status": "completed"})),
+            )
+            .await
+            .unwrap();
+        conductor
+            .reconcile_train(&train, opened + chrono::Duration::minutes(11))
+            .await
+            .unwrap();
+        let advanced = conductor.get_job("t1").await.unwrap();
+        assert!(advanced["metadata"]["pre_pr_stalled_since"].is_null());
+        assert!(advanced["metadata"]["stalled_since"].is_null());
+    }
+
     fn cancelled_reason(patches: &StepPatches, puts: &StepPuts) -> Option<String> {
         let done =
             puts.lock().unwrap().iter().any(|(id, sid, b)| {
@@ -20925,7 +20172,7 @@ mod tests {
         let md = &car["metadata"];
         assert!(md.get("train").is_none(), "back at the dock: {md}");
         assert!(md.get("red_trains").is_none(), "unstruck: {md}");
-        assert!(md.get(dock_regate::REGATE_OWED).is_none(), "{md}");
+        assert!(md.get(boss_jobs::car::REGATE_OWED).is_none(), "{md}");
         assert_eq!(md[KEY_EQUIPMENT_RELEASE], "t1");
         assert_eq!(train["metadata"][KEY_RED_CLASS]["class"], "equipment");
     }
@@ -20933,7 +20180,7 @@ mod tests {
     /// (b) A red recorded `product_defect` ONLY: held, struck, owed the
     /// re-gate — today's rule, read off the record.
     #[tokio::test]
-    async fn t3b_b_a_recorded_product_defect_alone_holds_strikes_and_owes_the_regate() {
+    async fn t3b_b_a_recorded_product_defect_alone_holds_and_strikes() {
         let g = t3b_gate_run("g1", "failed", &t3b_stall_receipt(59_000_000, &[]), true);
         let rv = &g["steps"][0]["metadata"];
         assert!(rv.get("equipment_fault").is_none(), "{rv}");
@@ -20949,7 +20196,10 @@ mod tests {
         assert!(hold.is_some(), "its sole car is held");
         let md = &car["metadata"];
         assert_eq!(md["red_trains"], 1, "struck: {md}");
-        assert!(md.get(dock_regate::REGATE_OWED).is_some(), "{md}");
+        assert!(
+            md.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "the strike owes no re-gate (40776aa6): {md}"
+        );
         assert!(md.get(KEY_EQUIPMENT_RELEASE).is_none(), "{md}");
         assert_eq!(train["metadata"][KEY_RED_CLASS]["class"], "change");
     }
@@ -20974,7 +20224,10 @@ mod tests {
         assert!(hold.is_some(), "its sole car is held");
         let md = &car["metadata"];
         assert_eq!(md["red_trains"], 1, "struck: {md}");
-        assert!(md.get(dock_regate::REGATE_OWED).is_some(), "{md}");
+        assert!(
+            md.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "the strike owes no re-gate (40776aa6): {md}"
+        );
         assert!(md.get(KEY_EQUIPMENT_RELEASE).is_none(), "{md}");
     }
 
@@ -21140,11 +20393,116 @@ mod tests {
         let md = &car["metadata"];
         assert!(md.get("train").is_none(), "back at the dock: {md}");
         assert!(md.get("red_trains").is_none(), "unstruck: {md}");
-        assert!(md.get(dock_regate::REGATE_OWED).is_none(), "{md}");
+        assert!(md.get(boss_jobs::car::REGATE_OWED).is_none(), "{md}");
         assert!(
             md.get(KEY_EQUIPMENT_RELEASE).is_none(),
             "unjudged releases nobody: {md}"
         );
+    }
+
+    /// Train 216c89d2 (2026-12-12 05:10, backlog 9cfc4fc1): its train gate
+    /// was filed four times, each settled `lost` before a runner existed
+    /// ("no gate bay is free: 3 of 3 bays on w-1 in use"), so its three
+    /// relaunches were spent and the ci step recorded `aborted` beside a
+    /// green forge, stamping "cars released unstruck". Nothing released
+    /// them: the arm that cancels an aborted train AT ONCE read only an
+    /// `unjudged` gate (c02fc3b3), so a LOST or REFUSED one fell through to
+    /// the six-hour stall rule while `merged` sat ready and the train held
+    /// the one track — no departure for over two hours. The shape is that
+    /// train's, copied from gate-run 4de6e7a8's record-verdict step: the
+    /// pass cancels it through the same `cancel_train` the operator's
+    /// `boss train cancel` runs, releasing its car unstruck with the
+    /// reason, and never merges.
+    #[tokio::test]
+    async fn an_aborted_train_whose_gate_left_no_verdict_is_cancelled_on_the_next_pass() {
+        use crate::train_gate::{self as tg, Standing};
+        let lost_receipt = "NO VERDICT WAS PRODUCED. The conductor filed this gate-run for \
+             train/20261212-0510 and then could not start its runner Job: no gate bay is free: \
+             3 of 3 bays on w-1 in use. No runner ever existed, so no check ran.";
+        let lost = json!({
+            "id": "g1", "kind": "gate-run", "status": "closed", "metadata": {},
+            "steps": [{"id": "g1-rv", "spec_slug": "record-verdict", "status": "completed",
+                       "metadata": {"verdict": "lost", "receipt": lost_receipt,
+                                    "equipment_fault": {"kind": "lost", "checks": [],
+                                        "io_full_s": null, "wall_s": null,
+                                        "why": "the gate left no verdict about the tree"}}}]
+        });
+        let refused = json!({
+            "id": "g1", "kind": "gate-run", "status": "closed", "metadata": {},
+            "steps": [{"id": "g1-rv", "spec_slug": "record-verdict", "status": "completed",
+                       "metadata": {"verdict": "refused",
+                                    "receipt": "{\"verdict\": \"refused\", \"refused_because\": \"disk floor\"}"}}]
+        });
+        for (fixture, run, standing) in [
+            ("t216c-lost", lost, Standing::Lost),
+            (
+                "t216c-refused",
+                refused,
+                Standing::Refused("disk floor".to_string()),
+            ),
+        ] {
+            assert_eq!(tg::standing(&run), standing, "{fixture}");
+            assert_eq!(
+                tg::judged_verdict("green", Some(&standing), tg::MAX_RELAUNCHES, true),
+                "aborted",
+                "{fixture}"
+            );
+            let (car, train, reason, hold, _) = t3b_reconcile(
+                fixture,
+                "aborted",
+                run,
+                json!({"red_alert_filed": true, tg::KEY_RELAUNCHES: tg::MAX_RELAUNCHES}),
+            )
+            .await;
+            let reason = reason
+                .unwrap_or_else(|| panic!("{fixture}: the aborted train is cancelled this pass"));
+            assert!(reason.contains("left no verdict"), "{fixture}: {reason}");
+            assert_eq!(hold, None, "{fixture}");
+            let md = &car["metadata"];
+            assert!(
+                md.get("train").is_none(),
+                "{fixture}: back at the dock: {md}"
+            );
+            assert!(md.get("red_trains").is_none(), "{fixture}: unstruck: {md}");
+            assert!(
+                md["skip_reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("left no verdict")),
+                "{fixture}: the reason rides the car: {md}"
+            );
+            assert!(
+                md.get(boss_jobs::car::REGATE_OWED).is_none(),
+                "{fixture}: {md}"
+            );
+            assert!(md.get(KEY_EQUIPMENT_RELEASE).is_none(), "{fixture}: {md}");
+            let merged = train["steps"]
+                .as_array()
+                .and_then(|s| s.iter().find(|s| s["spec_slug"] == "merged"))
+                .map(|s| s["status"].clone());
+            assert_ne!(merged, Some(json!("completed")), "{fixture}: never merged");
+        }
+    }
+
+    /// The same LOST gate with a relaunch still owed is NOT cancelled at
+    /// once: the train reads pending and the gate is filed again — only a
+    /// spent relaunch budget reads aborted.
+    #[tokio::test]
+    async fn a_lost_gate_with_a_relaunch_left_does_not_cancel_the_train() {
+        use crate::train_gate as tg;
+        let lost = json!({
+            "id": "g1", "kind": "gate-run", "status": "closed", "metadata": {},
+            "steps": [{"id": "g1-rv", "spec_slug": "record-verdict", "status": "completed",
+                       "metadata": {"verdict": "lost", "receipt": "NO VERDICT WAS PRODUCED."}}]
+        });
+        let (car, _, reason, _, _) = t3b_reconcile(
+            "t216c-lost-unspent",
+            "aborted",
+            lost,
+            json!({"red_alert_filed": true, tg::KEY_RELAUNCHES: tg::MAX_RELAUNCHES - 1}),
+        )
+        .await;
+        assert_eq!(reason, None, "a relaunch is still owed");
+        assert_eq!(car["metadata"]["train"], "t1", "the car stays aboard");
     }
 
     /// (g) The merge reads both halves: a gate-run whose verdict reads
@@ -21378,7 +20736,7 @@ mod tests {
         );
         assert!(md.get("red_trains").is_none(), "and unstruck: {md}");
         assert!(
-            md.get(dock_regate::REGATE_OWED).is_none(),
+            md.get(boss_jobs::car::REGATE_OWED).is_none(),
             "and owes no re-gate: {md}"
         );
         assert_eq!(md[KEY_EQUIPMENT_RELEASE], "t1", "its one release is spent");
@@ -21392,7 +20750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_same_red_under_the_stall_line_keeps_the_hold_the_strike_and_the_regate() {
+    async fn the_same_red_under_the_stall_line_keeps_the_hold_and_the_strike() {
         let (car, train, reason, hold) =
             reconcile_stalled_red("equipment-red-control", 59_000_000, &[]).await;
 
@@ -21401,8 +20759,8 @@ mod tests {
         let md = &car["metadata"];
         assert_eq!(md["red_trains"], 1, "and struck: {md}");
         assert!(
-            md.get(dock_regate::REGATE_OWED).is_some(),
-            "and owed a re-gate: {md}"
+            md.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "and owes no re-gate (40776aa6): {md}"
         );
         assert!(md.get(KEY_EQUIPMENT_RELEASE).is_none(), "{md}");
         let class = &train["metadata"][KEY_RED_CLASS];
@@ -21417,7 +20775,7 @@ mod tests {
     /// it in the same `test` check an unrelated conservation assertion.
     /// One timeout must not launder the assertion: today's rule holds.
     #[tokio::test]
-    async fn a_deadline_beside_an_assertion_keeps_the_hold_the_strike_and_the_regate() {
+    async fn a_deadline_beside_an_assertion_keeps_the_hold_and_the_strike() {
         let (car, train, reason, hold) = reconcile_stalled_red(
             "equipment-red-mixed",
             651_000_000,
@@ -21430,8 +20788,8 @@ mod tests {
         let md = &car["metadata"];
         assert_eq!(md["red_trains"], 1, "and struck: {md}");
         assert!(
-            md.get(dock_regate::REGATE_OWED).is_some(),
-            "and owed a re-gate: {md}"
+            md.get(boss_jobs::car::REGATE_OWED).is_none(),
+            "and owes no re-gate (40776aa6): {md}"
         );
         assert!(md.get(KEY_EQUIPMENT_RELEASE).is_none(), "{md}");
         let class = &train["metadata"][KEY_RED_CLASS];
@@ -21504,7 +20862,7 @@ mod tests {
         assert_eq!(patches.lock().unwrap().len(), 1, "the sole car is held");
     }
 
-    // -- the dock's re-gate on current main (backlog 969a1092) -------------
+    // -- a car on an old main boards on its green (backlog 40776aa6) -------
 
     /// A car branch cut from the fixture's main, carrying one file at
     /// `path`, published to both remotes — its head.
@@ -21521,7 +20879,7 @@ mod tests {
         rev(clone, branch)
     }
 
-    /// Main lands a change at `path` — car F, in the measured case.
+    /// Main lands a change at `path`: another car's train arrived.
     fn land_on_main(clone: &std::path::Path, path: &str) {
         let file = clone.join(path);
         std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -21538,13 +20896,6 @@ mod tests {
         rev(&origin, &format!("refs/heads/{branch}"))
     }
 
-    /// The `regate_owed` marker a red train's cancel leaves on a car it
-    /// released (backlog 96f02540) — what sends a car through the dock's
-    /// judgement at all.
-    fn owed() -> Value {
-        dock_regate::owed_stamp("t-red", &[], &[], Utc::now())
-    }
-
     pub(super) fn dock_conductor(clone: &std::path::Path) -> Conductor {
         let mut c = cleanup_conductor(
             "forgejo",
@@ -21557,167 +20908,12 @@ mod tests {
         c
     }
 
-    /// Car G's shape on a real clone: parked on an old main, main lands a
-    /// change BESIDE its file, and the dock owes it a re-gate. Here the
-    /// means to gate are absent (no runner manifest, as on a box with no
-    /// cluster), so the car BOARDS AS GATED — and, the half that matters
-    /// most, its branch has not moved: a replay the dock could not follow
-    /// with a gate would leave a car no receipt vouches for.
-    #[tokio::test]
-    async fn a_touched_car_with_no_means_to_regate_boards_and_its_branch_stays_put() {
-        let (_g, clone) = clone_fixture("dock-no-means");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let mut c = dock_conductor(&clone);
-        // No hold stands on the gates (95401d82): the means that fail here
-        // are the runner's, after the hold is read.
-        let (jobs, _, _, server) = gates_hold_api(None).await;
-        c.cfg.jobs = jobs;
-        let car = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g", "summary": "G", dock_regate::REGATE_OWED: owed(),
-        }});
-        assert_eq!(
-            c.base_hold(&car, "car-g-000", "feat/g", &head, None).await,
-            None,
-            "a failure of the means must never freeze a landing"
-        );
-        server.abort();
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-    }
-
-    /// The board never waits on a re-gate (96f02540), and it walks the
-    /// dock: once a walk has filed its share, the next stale car is held
-    /// with its branch unmoved and filed by the next walk, which begins
-    /// its count again (backlog 09530543).
-    #[tokio::test]
-    async fn a_walk_files_a_bounded_number_of_re_gates() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let (_g, clone) = clone_fixture("dock-walk-bound");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let mut c = dock_conductor(&clone);
-        let (jobs, _, posted, server) = gates_hold_api(None).await;
-        c.cfg.jobs = jobs;
-        c.regates_filed.store(REGATES_PER_WALK, Relaxed);
-        let car = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g", "summary": "G", dock_regate::REGATE_OWED: owed(),
-        }});
-        let hold = c
-            .base_hold(&car, "car-g-000", "feat/g", &head, None)
-            .await
-            .expect("held for the next walk");
-        assert!(
-            hold.reason.contains("the next walk files this"),
-            "{}",
-            hold.reason
-        );
-        assert!(hold.stamp.is_none(), "nothing was launched");
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-        assert!(posted.lock().unwrap().is_empty(), "nothing was filed");
-        // A lint delta is filed by the same walk, so it counts with them.
-        let reading = dock_regate::read_base(&clone.display().to_string(), &head)
-            .expect("reads")
-            .expect("behind main");
-        let change = dock_regate::GateChange {
-            commit: "c".into(),
-            files: Vec::new(),
-        };
-        let launched = std::sync::atomic::AtomicUsize::new(0);
-        let launch = |_: Value| {
-            launched.fetch_add(1, Relaxed);
-            async { Ok("delta".to_string()) }
-        };
-        let lints = ["infra/lint/a-lint.sh".to_string()];
-        let out = c
-            .launch_lint_delta(&car, "car-g-000", &head, &reading, &change, &lints, &launch)
-            .await;
-        assert!(
-            matches!(&out, DeltaOutcome::Hold(h) if h.reason.contains("the next walk files this")),
-            "{out:?}"
-        );
-        assert_eq!(launched.load(Relaxed), 0);
-        c.candidates().await.expect("the walk reads the dock");
-        assert_eq!(c.regates_filed.load(Relaxed), 0, "a walk begins at zero");
-        server.abort();
-    }
-
-    /// THE RE-GATE ON LANDING IS OFF (backlog 96f02540). Car G's shape
-    /// again — main landed a change beside its file after its gate — but
-    /// no red train owes it a re-gate: it boards as gated, and the dock
-    /// neither replays it nor reads its base. On 2026-09-28 this was five
-    /// of seven parked cars queued 40-60 minutes behind saturated bays for
-    /// a test the train gate runs again on the assembled consist.
-    #[tokio::test]
-    async fn a_car_main_moved_beside_boards_as_gated_unless_a_red_owes_it_a_regate() {
-        let (_g, clone) = clone_fixture("dock-landing-off");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let c = dock_conductor(&clone);
-        let car = json!({"id": "car-g", "metadata": {"branch": "feat/g", "summary": "G"}});
-        assert_eq!(
-            c.base_hold(&car, "car-g-000", "feat/g", &head, None).await,
-            None,
-            "no red owes it a re-gate: it boards"
-        );
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-        // Control: the same car, owed a re-gate by a red train, and the
-        // bound already spent on this main, is HELD — the judgement runs.
-        let main = rev(&clone, "origin/main");
-        let refused = dock_regate::RegateStamp {
-            refused: "boss gate --rebase: REFUSED — hit a conflict in: x".into(),
-            ..dock_regate::RegateStamp::for_main(&main, &[])
-        };
-        let owing = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            dock_regate::REGATE_OWED: owed(),
-            dock_regate::BASE_REGATE: refused.to_value(Utc::now()),
-        }});
-        assert!(
-            c.base_hold(&owing, "car-g-000", "feat/g", &head, None)
-                .await
-                .is_some(),
-            "a car a red train owes a re-gate is judged as before"
-        );
-    }
-
-    /// The bound, end to end: a car already re-gated for the main it would
-    /// board on is held on the recorded answer and nothing is launched —
-    /// here the refused replay, whose reason names the repair.
-    #[tokio::test]
-    async fn a_car_already_regated_for_this_main_is_held_without_a_second_launch() {
-        let (_g, clone) = clone_fixture("dock-bound");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let main = rev(&clone, "origin/main");
-        let stamp = dock_regate::RegateStamp {
-            refused: "boss gate --rebase: REFUSED — hit a conflict in: x".into(),
-            ..dock_regate::RegateStamp::for_main(&main, &[])
-        };
-        let car = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            dock_regate::REGATE_OWED: owed(),
-            dock_regate::BASE_REGATE: stamp.to_value(Utc::now()),
-        }});
-        let c = dock_conductor(&clone);
-        let DockHold {
-            reason,
-            stamp: write,
-        } = c
-            .base_hold(&car, "car-g-000", "feat/g", &head, None)
-            .await
-            .expect("held");
-        assert!(reason.contains("boss rerail car-g-00"), "{reason}");
-        assert!(write.is_none(), "the recorded answer is not rewritten");
-        assert_eq!(forge_branch(&clone, "feat/g"), head);
-    }
-
-    /// A car a judged red held (`hold_named_cars`) is never re-gated by
-    /// the dock: the hold lands on its review step, `parked_ready` refuses
-    /// it, and `candidates` drops it before `base_hold` is asked. A
-    /// re-gate would replay a car its own red already named, and the
-    /// refresh on its green would not release the hold anyway.
+    /// A car a judged red held (`hold_named_cars`) does not board: the
+    /// hold lands on its review step and `parked_ready` refuses it — the
+    /// red train's answer to the car that broke it, now that the dock
+    /// re-gates nothing (backlog 40776aa6).
     #[test]
-    fn a_car_held_by_a_judged_red_never_reaches_the_dock_regate() {
+    fn a_car_held_by_a_judged_red_does_not_board() {
         let reason = judged_red_hold_reason("t1", &["svelte-check".into()], &[], None);
         let review_md = crate::steps::hold_patch(&Value::Null, &reason);
         let car = json!({
@@ -21726,10 +20922,7 @@ mod tests {
             "steps": [{"id": "c-g-rev", "spec_slug": "review", "title": "Open for review",
                        "status": "ready", "metadata": review_md}]
         });
-        assert!(
-            !parked_ready(&car),
-            "a held car must not board, so it is never judged for a re-gate"
-        );
+        assert!(!parked_ready(&car), "a held car must not board");
         let unheld = json!({
             "id": "c-g", "kind": "ship-a-change", "status": "open",
             "metadata": {"branch": "feat/g"},
@@ -21742,597 +20935,34 @@ mod tests {
         );
     }
 
-    /// A car main moved nowhere near, and a car on current main, board
-    /// exactly as before this rule existed.
-    #[tokio::test]
-    async fn an_untouched_or_current_car_boards_as_before() {
-        let (_g, clone) = clone_fixture("dock-untouched");
-        let far = park_car(&clone, "feat/far", "infra/lint/a-lint.sh");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let fresh = park_car(&clone, "feat/fresh", "apps/web/src/it/yard/phone-strip.ts");
-        let c = dock_conductor(&clone);
-        let car =
-            |b: &str| json!({"id": b, "metadata": {"branch": b, dock_regate::REGATE_OWED: owed()}});
-        assert_eq!(
-            c.base_hold(&car("feat/far"), "far", "feat/far", &far, None)
-                .await,
-            None
-        );
-        assert_eq!(
-            c.base_hold(&car("feat/fresh"), "fresh", "feat/fresh", &fresh, None)
-                .await,
-            None
-        );
-        assert_eq!(forge_branch(&clone, "feat/far"), far);
-    }
-
-    // -- a car gated on an old gate is gate-stale (backlog 028ddab6) -------
-
-    /// Car 3b227d91's shape on a real clone: parked on a base, main then
-    /// changes `infra/gate.sh` (train #1256 added the 'web unit' check),
-    /// and the car's own file is nowhere near it, so the file rule would
-    /// board it. Its green ran the OLD gate.sh, so the dock walk — the one
-    /// judgement `board` and `refresh` share — holds it, naming the file
-    /// that moved and the commit that moved it. No red train owes it
-    /// anything: the gate change alone is the trigger.
-    #[tokio::test]
-    async fn a_car_gated_before_main_changed_the_gate_is_gate_stale_and_not_boarded() {
-        let (_g, clone) = clone_fixture("dock-gate-stale");
-        park_car(&clone, "feat/old", ".forgejo/workflows/ci.yml");
-        land_on_main(&clone, "infra/gate.sh");
-        let gate = rev(&clone, "origin/main");
-        let sor = Sor::default();
-        sor.put(parked_at_review("car-old", "feat/old", json!({})));
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = sor.serve().await;
-        c.cfg.dry = true;
-
-        let pass = c.candidates().await.expect("the walk reads the dock");
-        assert!(
-            pass.boardable.is_empty(),
-            "the gate-stale car does not board"
-        );
-        assert_eq!(pass.held, vec!["car-old".to_string()]);
-        let reason = pass.left_behind[0]["reason"].as_str().unwrap_or_default();
-        for want in ["GATE-STALE", "infra/gate.sh", &gate[..8]] {
-            assert!(reason.contains(want), "{want} in {reason}");
-        }
-    }
-
-    /// The control: a car cut AFTER main's newest gate change boards,
-    /// even though main has moved on since — what moved is not a gate
-    /// input — and so does a car on a main that has never changed one.
-    #[tokio::test]
-    async fn a_car_based_after_main_s_newest_gate_change_boards() {
-        let (_g, clone) = clone_fixture("dock-gate-current");
-        park_car(&clone, "feat/untouched", "docs/before.md");
-        land_on_main(&clone, "infra/lint/a-new-lint.sh");
-        park_car(&clone, "feat/new", "docs/after.md");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let sor = Sor::default();
-        sor.put(parked_at_review("car-new", "feat/new", json!({})));
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = sor.serve().await;
-        c.cfg.dry = true;
-        let pass = c.candidates().await.expect("the walk reads the dock");
-        let boards: Vec<&str> = pass
-            .boardable
-            .iter()
-            .map(|(j, _)| j["id"].as_str().unwrap_or_default())
-            .collect();
-        assert_eq!(boards, vec!["car-new"], "{:?}", pass.left_behind);
-
-        let (_g2, never) = clone_fixture("dock-gate-never");
-        let head = park_car(&never, "feat/x", "docs/x.md");
-        land_on_main(&never, "docs/y.md");
-        assert_eq!(
-            dock_regate::read_gate_change(&never.display().to_string()).expect("reads"),
-            None,
-            "a main that never changed a gate input has no gate change"
-        );
-        let c = dock_conductor(&never);
-        let car = json!({"id": "car-x", "metadata": {"branch": "feat/x"}});
-        assert_eq!(
-            c.base_hold(&car, "car-x", "feat/x", &head, None).await,
-            None
-        );
-    }
-
-    /// The refresh RE-GATES the gate-stale car through the dock's one
-    /// launch (`launch_base_regate`, the conflict-skipped car's path): a
-    /// replay onto current main and a gate-run with its park intent — here
-    /// the dry run's answer, which is that launch saying what it would do.
-    /// And the bound holds: once a re-gate for this main was refused on a
-    /// conflict, the car is held on that answer, naming `boss rerail`, and
-    /// nothing is launched again until main moves.
-    #[tokio::test]
-    async fn the_refresh_launches_the_re_gate_of_a_gate_stale_car() {
-        let (_g, clone) = clone_fixture("dock-gate-stale-regate");
-        let head = park_car(&clone, "feat/old", ".forgejo/workflows/ci.yml");
-        land_on_main(&clone, "infra/gate-runner/run.sh");
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        assert_eq!(gate.files, vec!["infra/gate-runner/run.sh".to_string()]);
-        let mut c = dock_conductor(&clone);
-        c.cfg.dry = true;
-        let car = json!({"id": "car-old", "metadata": {"branch": "feat/old", "summary": "old"}});
-        let hold = c
-            .base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held");
-        assert!(hold.reason.contains("GATE-STALE"), "{}", hold.reason);
-        assert!(
-            hold.reason.contains("re-gate on current main (dry run)"),
-            "the launch was reached: {}",
-            hold.reason
-        );
-        assert_eq!(
-            forge_branch(&clone, "feat/old"),
-            head,
-            "a dry run moves nothing"
-        );
-
-        let main = rev(&clone, "origin/main");
-        let refused = dock_regate::RegateStamp {
-            refused: "boss gate --rebase: REFUSED — hit a conflict in: x".into(),
-            ..dock_regate::RegateStamp::for_main(&main, &gate.files)
-        };
-        let car = json!({"id": "car-old", "metadata": {
-            "branch": "feat/old",
-            dock_regate::BASE_REGATE: refused.to_value(Utc::now()),
-        }});
-        let c = dock_conductor(&clone);
-        let hold = c
-            .base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held on the recorded answer");
-        assert!(hold.reason.contains("GATE-STALE"), "{}", hold.reason);
-        assert!(
-            hold.reason.contains("boss rerail car-old-"),
-            "{}",
-            hold.reason
-        );
-        assert!(hold.stamp.is_none(), "nothing launched again");
-    }
-
-    // -- a lint-only gate change is classed, not re-gated in full (backlog
-    //    b245c9e7, design 7c4024d8) -----------------------------------------
-
-    /// Main lands `body` at `path` — the same landing as `land_on_main`,
-    /// with the file's content chosen by the test.
-    fn land_on_main_with(clone: &std::path::Path, path: &str, body: &str) {
-        let file = clone.join(path);
-        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&file, body).expect("write");
-        git_ok(clone, &["add", "-A"]);
-        git_ok(clone, &["commit", "-qm", "a car lands"]);
-        git_ok(clone, &["push", "-q", "origin", "main"]);
-    }
-
-    /// Q3 of design 7c4024d8, as decided: a gate.sh change whose every
-    /// changed line is blank or a whole-line comment changes nothing a
-    /// gate runs, so the car is not stale at all (train #1297 changed
-    /// eight comment lines and re-gated 22 cars). The control is one
-    /// changed line of code, which holds the car exactly as before.
-    #[tokio::test]
-    async fn a_comment_only_change_to_gate_sh_does_not_stale_a_parked_car() {
-        let (_g, clone) = clone_fixture("dock-gate-comment-only");
-        land_on_main_with(
-            &clone,
-            "infra/gate.sh",
-            "#!/usr/bin/env bash\n# the gate\nset -eu\nrun_checks\n",
-        );
-        let head = park_car(&clone, "feat/old", "docs/old.md");
-        land_on_main_with(
-            &clone,
-            "infra/gate.sh",
-            "#!/usr/bin/env bash\n# the gate, reworded\n\n    # and a new comment\nset -eu\nrun_checks\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        assert_eq!(gate.files, vec!["infra/gate.sh".to_string()]);
-        let mut c = dock_conductor(&clone);
-        c.cfg.dry = true;
-        let car = json!({"id": "car-old", "metadata": {"branch": "feat/old", "summary": "old"}});
-        assert_eq!(
-            c.base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-                .await,
-            None,
-            "comment lines are not something a gate runs"
-        );
-        // The control: one line of code moves, and the car is stale.
-        land_on_main_with(
-            &clone,
-            "infra/gate.sh",
-            "#!/usr/bin/env bash\n# the gate, reworded\n\n    # and a new comment\nset -euo pipefail\nrun_checks\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let hold = c
-            .base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held: gate.sh code moved");
-        assert!(hold.reason.contains("GATE-STALE"), "{}", hold.reason);
-    }
-
-    /// Finding 1 of the landed review of car dfe15039 (item 38fc5084): a
-    /// car a red train OWES a re-gate kept it through every arm of the
-    /// dock's judgement until the comment-only class returned early. Main
-    /// here moves beside the car's file AND rewords a gate.sh comment; the
-    /// bound is already spent on this main, so the judgement's answer is
-    /// a hold naming `boss rerail` — and it must be that, not a boarding.
-    /// The control is the same car with nothing owed, which boards.
-    #[tokio::test]
-    async fn an_owed_car_behind_a_comment_only_gate_change_is_still_judged() {
-        let (_g, clone) = clone_fixture("dock-owed-comment-only");
-        land_on_main_with(
-            &clone,
-            "infra/gate.sh",
-            "#!/usr/bin/env bash\n# the gate\nset -eu\nrun_checks\n",
-        );
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        land_on_main_with(
-            &clone,
-            "infra/gate.sh",
-            "#!/usr/bin/env bash\n# the gate, reworded\nset -eu\nrun_checks\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let main = rev(&clone, "origin/main");
-        let refused = dock_regate::RegateStamp {
-            refused: "boss gate --rebase: REFUSED — hit a conflict in: x".into(),
-            ..dock_regate::RegateStamp::for_main(&main, &[])
-        };
-        let c = dock_conductor(&clone);
-        let owing = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g", "summary": "G",
-            dock_regate::REGATE_OWED: owed(),
-            dock_regate::BASE_REGATE: refused.to_value(Utc::now()),
-        }});
-        let hold = c
-            .base_hold(&owing, "car-g-000", "feat/g", &head, Some(&gate))
-            .await
-            .expect("a car a red train owes a re-gate is judged, whatever the gate change is");
-        assert!(
-            hold.reason.contains("boss rerail car-g-00"),
-            "{}",
-            hold.reason
-        );
-        let unowed = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g", "summary": "G",
-            dock_regate::BASE_REGATE: refused.to_value(Utc::now()),
-        }});
-        assert_eq!(
-            c.base_hold(&unowed, "car-g-000", "feat/g", &head, Some(&gate))
-                .await,
-            None,
-            "control: nothing owed and a comment-only gate change boards"
-        );
-    }
-
-    /// Q1 of design 7c4024d8, as decided. Main's only change to what a
-    /// gate runs since the car's base is one lint a bare tree can run, and
-    /// the car's own diff reads no lint: the hold says so by name, and the
-    /// car is re-gated in full only until a `lint_delta` vouches for it —
-    /// a green delta for THIS head, on a main that holds the gate change,
-    /// boards it; a delta for another head leaves it held. A lint that
-    /// declares `# consist: skip` cannot be answered in seconds, so the
-    /// change is not lint-only and the hold reads as before.
-    #[tokio::test]
-    async fn a_lint_only_change_is_classed_and_a_delta_receipt_boards_the_car() {
-        let (_g, clone) = clone_fixture("dock-gate-lint-only");
-        let head = park_car(&clone, "feat/old", "docs/old.md");
-        land_on_main_with(
-            &clone,
-            "infra/lint/a-new-lint.sh",
-            "#!/usr/bin/env bash\n# a new lint over infra/forge\nexit 0\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let main = rev(&clone, "origin/main");
-        let mut c = dock_conductor(&clone);
-        c.cfg.dry = true;
-        let car = json!({"id": "car-old", "metadata": {"branch": "feat/old", "summary": "old"}});
-        let hold = c
-            .base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held until a delta vouches");
-        for want in ["GATE-STALE", "lint-only", "infra/lint/a-new-lint.sh"] {
-            assert!(hold.reason.contains(want), "{want} in {}", hold.reason);
-        }
-        let delta = |for_head: &str| {
-            json!({"id": "car-old", "metadata": {
-                "branch": "feat/old", "summary": "old",
-                dock_regate::LINT_DELTA: {
-                    "head": for_head, "main": main, "gate_change": gate.commit,
-                    "verdict": "green",
-                    "lints": [{"name": "infra/lint/a-new-lint.sh", "sha256": "0", "exit": 0}],
-                    "gate_run": "delta-run", "at": "2026-11-02T12:00:00Z",
-                },
-            }})
-        };
-        assert_eq!(
-            c.base_hold(&delta(&head), "car-old-0", "feat/old", &head, Some(&gate))
-                .await,
-            None,
-            "a green delta for this head on a main holding the change vouches for the car"
-        );
-        let other = "0123456789abcdef0123456789abcdef01234567";
-        let held = c
-            .base_hold(&delta(other), "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("a delta for another head vouches for nothing");
-        assert!(held.reason.contains("lint-only"), "{}", held.reason);
-
-        // A consist-skip lint is not lint-only: the full re-gate, as before.
-        land_on_main_with(
-            &clone,
-            "infra/lint/a-live-lint.sh",
-            "#!/usr/bin/env bash\n# consist: skip — psql against a live database\nexit 0\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let hold = c
-            .base_hold(&car, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held");
-        assert!(hold.reason.contains("GATE-STALE"), "{}", hold.reason);
-        assert!(!hold.reason.contains("lint-only"), "{}", hold.reason);
-    }
-
-    /// THE DELTA RUNNER, wired (backlog ce60b5c6). #1850's shape on a real
-    /// clone: main changes one lint, a parked car's diff reads none. With
-    /// no delta the dock launches one — the dry run's answer says so, and
-    /// the hold no longer promises a full re-gate. A delta filed for this
-    /// head whose gate-run came back green, with the `lints` receipt the
-    /// gate writes, is recorded and the car BOARDS — no 41-minute re-gate.
-    /// The same delta red keeps today's full re-gate, saying why.
-    #[tokio::test]
-    async fn a_lint_only_car_is_answered_by_its_delta_green_boards_red_re_gates_in_full() {
-        let lint = "infra/lint/the-controls-are-bounded-verbs.sh";
-        let (_g, clone) = clone_fixture("dock-gate-lint-delta");
-        let head = park_car(&clone, "feat/old", "docs/old.md");
-        land_on_main_with(
-            &clone,
-            lint,
-            "#!/usr/bin/env bash\n# #1850's lint\nexit 0\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let main = rev(&clone, "origin/main");
-        let sor = Sor::default();
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = sor.serve().await;
-        c.cfg.dry = true;
-
-        let bare = json!({"id": "car-old", "metadata": {"branch": "feat/old", "summary": "old"}});
-        let hold = c
-            .base_hold(&bare, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("held while its delta runs");
-        for want in ["GATE-STALE", "lint-only", lint, "lint delta (dry run)"] {
-            assert!(hold.reason.contains(want), "{want} in {}", hold.reason);
-        }
-        assert!(!hold.reason.contains("in full"), "{}", hold.reason);
-
-        let run = "de17a000-0000-4000-8000-000000001850";
-        let delta_run = |verdict: &str, result: &str| {
-            let receipt = json!({
-                "verdict": verdict, "mode": "lints", "head": head,
-                "lints": {"main": main, "merge": "m", "ran": [{"path": lint, "sha256": "5ha"}]},
-                "checks": [{"name": "the-controls-are-bounded-verbs", "result": result, "seconds": 3}],
-            });
-            json!({"id": run, "kind": "gate-run", "metadata": {"branch": "feat/old"},
-                   "steps": [{"spec_slug": "record-verdict", "status": "completed",
-                              "metadata": {"verdict": verdict, "receipt": receipt.to_string()}}]})
-        };
-        let pending = json!({"id": "car-old", "metadata": {
-            "branch": "feat/old", "summary": "old",
-            dock_regate::LINT_DELTA: dock_regate::pending_delta(
-                &head, &main, &gate.commit, &[lint.to_string()], run, Utc::now()),
-        }});
-        let held = c
-            .base_hold(&pending, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("no verdict yet: held, naming the run");
-        assert!(held.reason.contains(&run[..8]), "{}", held.reason);
-
-        sor.put(delta_run("green", "pass"));
-        assert_eq!(
-            c.base_hold(&pending, "car-old-0", "feat/old", &head, Some(&gate))
-                .await,
-            None,
-            "a green delta for this head boards the car without a full re-gate"
-        );
-
-        sor.put(delta_run("failed", "fail"));
-        let red = c
-            .base_hold(&pending, "car-old-0", "feat/old", &head, Some(&gate))
-            .await
-            .expect("a red delta re-gates in full");
-        for want in [
-            "lint-only",
-            "was failed",
-            "re-gated in full",
-            "re-gate on current main (dry run)",
-        ] {
-            assert!(red.reason.contains(want), "{want} in {}", red.reason);
-        }
-    }
-
-    /// A DELTA FILED IS A DELTA FOUND (review 526ca6a0, P2). The launch
-    /// files the gate-run, then records it pending on the car; when that
-    /// second write is refused (the car at its packet budget) or the
-    /// process dies between the two, the car carries no record. Each later
-    /// pass — a restarted conductor here, remembering nothing — must find
-    /// the run it filed by the identity the run was FILED with, read it,
-    /// and never file a twin: one submission, and its green recovered and
-    /// boarded once the car can be written again.
-    #[tokio::test]
-    async fn a_launched_delta_the_car_could_not_record_is_recovered_not_launched_again() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let lint = "infra/lint/the-controls-are-bounded-verbs.sh";
-        let lints = vec![lint.to_string()];
-        let (_g, clone) = clone_fixture("dock-gate-lint-delta-recover");
-        let head = park_car(&clone, "feat/old", "docs/old.md");
-        land_on_main_with(
-            &clone,
-            lint,
-            "#!/usr/bin/env bash\n# #1850's lint\nexit 0\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let reading = dock_regate::read_base(&clone.display().to_string(), &head)
-            .expect("reads")
-            .expect("main moved under the car");
-        let main = rev(&clone, "origin/main");
-        let sor = Sor::default();
-        let jobs = sor.serve().await;
-        sor.put(
-            json!({"id": "car-old", "kind": "ship-a-change", "status": "open",
-                       "metadata": {"branch": "feat/old", "summary": "old"}}),
-        );
-        // The car write after the launch is refused, every pass.
-        *sor.refuse_merge.lock().unwrap() = Some("car-old".to_string());
-
-        let launches = AtomicUsize::new(0);
-        let started = |_: String| std::future::ready(Ok::<(), anyhow::Error>(()));
-        let pass = |label: &'static str| {
-            let (sor, jobs, clone) = (&sor, &jobs, &clone);
-            let (head, reading, gate, lints) = (&head, &reading, &gate, &lints);
-            let (launches, started) = (&launches, &started);
-            async move {
-                // A fresh conductor each pass: nothing carried in memory.
-                let mut c = dock_conductor(clone);
-                c.cfg.jobs = jobs.clone();
-                let launch = |marks: Value| {
-                    launches.fetch_add(1, Ordering::SeqCst);
-                    let c = &c;
-                    async move {
-                        c.file_and_start_gate("feat/old", head, marks, started)
-                            .await
-                    }
-                };
-                let car = sor.get("car-old");
-                let out = c
-                    .lint_delta_with(&car, "car-old", head, reading, gate, lints, &launch)
-                    .await;
-                eprintln!("{label}: {out:?}");
-                out
-            }
-        };
-
-        let first = pass("launch").await;
-        assert_eq!(
-            launches.load(Ordering::SeqCst),
-            1,
-            "the first pass launches"
-        );
-        let run = sor.posts.lock().unwrap().len();
-        assert_eq!(run, 1, "one gate-run filed");
-        let run = "alarm-1";
-        assert!(
-            matches!(&first, DeltaOutcome::Hold(h) if h.reason.contains(run)),
-            "{first:?}"
-        );
-        assert!(
-            sor.get("car-old")["metadata"][dock_regate::LINT_DELTA].is_null(),
-            "the pending record really was refused"
-        );
-
-        let again = pass("restart").await;
-        assert_eq!(
-            launches.load(Ordering::SeqCst),
-            1,
-            "a pass after a refused record recovers the run it filed, never a twin"
-        );
-        assert!(
-            matches!(&again, DeltaOutcome::Hold(h) if h.reason.contains(run)),
-            "held on the recovered run: {again:?}"
-        );
-
-        // The run answers green with the receipt gate.sh writes.
-        let mut answered = sor.get(run);
-        let receipt = json!({
-            "verdict": "green", "mode": "lints", "head": head,
-            "lints": {"main": main, "merge": "m", "ran": [{"path": lint, "sha256": "5ha"}]},
-            "checks": [{"name": "the-controls-are-bounded-verbs", "result": "pass", "seconds": 3}],
-        });
-        answered["steps"] = json!([{"spec_slug": "record-verdict", "status": "completed",
-            "metadata": {"verdict": "green", "receipt": receipt.to_string()}}]);
-        sor.put(answered);
-        let refused = pass("green, car still refused").await;
-        assert!(
-            matches!(&refused, DeltaOutcome::Hold(h) if h.reason.contains("could not be recorded")),
-            "unrecorded is not boarded: {refused:?}"
-        );
-
-        *sor.refuse_merge.lock().unwrap() = None;
-        assert_eq!(pass("green, car writable").await, DeltaOutcome::Boards);
-        let recorded = sor.get("car-old")["metadata"][dock_regate::LINT_DELTA].clone();
-        assert_eq!(recorded["verdict"], "green", "{recorded}");
-        assert_eq!(recorded["gate_run"], run, "{recorded}");
-        assert_eq!(launches.load(Ordering::SeqCst), 1, "one submission in all");
-        assert_eq!(sor.posts.lock().unwrap().len(), 1, "one gate-run in all");
-    }
-
-    /// The design's one more case: a car whose own diff is scoped to
-    /// boss-cli or boss-testing (the crates whose tests read infra/lint/,
-    /// gate.sh's `path_shapes`) had those tests run on its gate, so a
-    /// changed lint can change what they see. It keeps the full re-gate
-    /// even when only a lint changed.
-    #[tokio::test]
-    async fn a_car_whose_diff_reads_the_lints_keeps_the_full_re_gate_on_a_lint_change() {
-        let (_g, clone) = clone_fixture("dock-gate-lint-reader");
-        let head = park_car(
-            &clone,
-            "feat/pin",
-            "crates/core/boss-testing/tests/a_pin.rs",
-        );
-        land_on_main_with(
-            &clone,
-            "infra/lint/a-new-lint.sh",
-            "#!/usr/bin/env bash\n# a new lint\nexit 0\n",
-        );
-        let gate = dock_regate::read_gate_change(&clone.display().to_string())
-            .expect("reads")
-            .expect("main changed a gate input");
-        let mut c = dock_conductor(&clone);
-        c.cfg.dry = true;
-        let car = json!({"id": "car-pin", "metadata": {"branch": "feat/pin", "summary": "pin"}});
-        let hold = c
-            .base_hold(&car, "car-pin-0", "feat/pin", &head, Some(&gate))
-            .await
-            .expect("held: its gate ran the lint-reading tests");
-        assert!(hold.reason.contains("GATE-STALE"), "{}", hold.reason);
-        assert!(!hold.reason.contains("lint-only"), "{}", hold.reason);
-    }
-
     // -- the dock walks urgent first, then oldest parked (backlog 8035bee3) --
 
-    /// THE MEASURED CASE (8035bee3, 2026-10-21). A gate change on main
-    /// stales the whole dock, and the walk launches each car's re-gate
-    /// first-come on the bays it finds free — so the walk's order IS the
-    /// launch order. It walked the list API's `opened_on DESC`, and car
-    /// b16e373d, the oldest urgent item's car, was 19th of 19 for six
-    /// trains. Three gate-stale cars, listed newest first the way the API
-    /// lists them: the urgent item's car launches first although a
-    /// standard car parked before it, then the standard cars oldest first.
+    /// THE DOCK RE-GATES NOTHING (backlog 40776aa6, design 077a05c6 #3),
+    /// and walks urgent first, then oldest parked (8035bee3: it walked the
+    /// list API's `opened_on DESC`, and the oldest urgent item's car was
+    /// 19th of 19 for six trains). Three cars whose receipts vouch for
+    /// their heads, listed newest first the way the API lists them, after
+    /// main landed a change BESIDE their files (the 969a1092 rule's
+    /// directory neighbourhood) and a change to `infra/gate.sh` (028ddab6's
+    /// gate input): each boards on its green, none is held for a re-gate,
+    /// no branch moves, and the urgent item's car is first although a
+    /// standard car parked before it.
     #[tokio::test]
-    async fn the_dock_re_gates_the_urgent_item_s_car_first_then_the_oldest_parked() {
+    async fn a_car_main_moved_beside_and_behind_a_gate_change_boards_on_its_green_urgent_first() {
+        const YARD: &str = "apps/web/src/it/yard";
         let (_g, clone) = clone_fixture("dock-launch-order");
-        let urgent = park_car(&clone, "feat/urgent", "docs/urgent.md");
-        let old = park_car(&clone, "feat/standard-old", "docs/standard-old.md");
-        let new = park_car(&clone, "feat/standard-new", "docs/standard-new.md");
+        let urgent = park_car(&clone, "feat/urgent", &format!("{YARD}/urgent.ts"));
+        let old = park_car(
+            &clone,
+            "feat/standard-old",
+            &format!("{YARD}/standard-old.ts"),
+        );
+        let new = park_car(
+            &clone,
+            "feat/standard-new",
+            &format!("{YARD}/standard-new.ts"),
+        );
+        land_on_main(&clone, &format!("{YARD}/regions.ts"));
         land_on_main(&clone, "infra/gate.sh");
         let sor = Sor::default();
         for (id, priority) in [("item-urgent", "urgent"), ("item-standard", "standard")] {
@@ -22340,8 +20970,7 @@ mod tests {
                            "priority": priority, "metadata": {}, "steps": []}));
         }
         // Parked = the car's own `gate` completion, the dock region's
-        // reading of the same fact; its receipt vouches for the head, so
-        // what holds each car is the gate change alone.
+        // reading of the same fact; its receipt vouches for the head.
         let car = |id: &str, branch: &str, head: &str, item: &str, parked: &str| {
             let mut c = parked_at_review(id, branch, json!({ boss_jobs::car::BACKLOG_ITEM: item }));
             c["steps"].as_array_mut().expect("steps").push(json!({
@@ -22378,23 +21007,32 @@ mod tests {
         c.cfg.dry = true;
 
         let pass = c.candidates().await.expect("the walk reads the dock");
-        assert_eq!(
-            pass.held,
-            vec![
-                "car-b".to_string(),
-                "car-c".to_string(),
-                "car-a".to_string()
-            ],
-            "urgent first, then the oldest parked: {:?}",
+        assert!(
+            pass.held.is_empty(),
+            "no car is held for main's movement: {:?}",
             pass.left_behind
         );
-        for entry in &pass.left_behind {
-            let reason = entry["reason"].as_str().unwrap_or_default();
-            assert!(
-                reason.contains("re-gate on current main (dry run)"),
-                "each car's re-gate launch was reached: {reason}"
-            );
-        }
+        let boarding: Vec<&str> = pass
+            .boardable
+            .iter()
+            .map(|(j, _)| j["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            boarding,
+            vec!["car-b", "car-c", "car-a"],
+            "urgent first, then the oldest parked"
+        );
+        assert_eq!(
+            pass.judged.get("car-b"),
+            Some(&urgent),
+            "boards its gated head"
+        );
+        assert_eq!(
+            forge_branch(&clone, "feat/urgent"),
+            urgent,
+            "nothing replayed"
+        );
+        assert!(sor.posts.lock().unwrap().is_empty(), "no gate-run filed");
     }
 
     /// A partial-item car has deliberately no closing edge. Its item's
@@ -22438,10 +21076,15 @@ mod tests {
         let mut c = dock_conductor(&clone);
         c.cfg.jobs = sor.serve().await;
         let ranks = c.item_ranks(&dock).await;
-        assert_eq!(ranks.get("item-standard"), Some(&2), "closing-edge control");
+        // The drain rank is the number, higher first (backlog 9ca42fe5).
+        assert_eq!(
+            ranks.get("item-standard"),
+            Some(&std::cmp::Reverse(200)),
+            "closing-edge control"
+        );
         assert_eq!(
             ranks.get("item-urgent"),
-            Some(&1),
+            Some(&std::cmp::Reverse(800)),
             "partial item must be read"
         );
         assert_eq!(ranks.len(), 2, "itemless cars add no invented relation");
@@ -22458,283 +21101,35 @@ mod tests {
         );
     }
 
-    // -- a red dock re-gate is retried, then garaged (backlog 2fccbfd6) --
+    // -- a car its repair run is building is held (backlog 5d0758dc) -------
 
-    /// A jobs API that answers one read: every gate-run is `run`. (It
-    /// served the cadence rules too, for the re-gate hold the red retry's
-    /// bound was read from; that bound is fixed since backlog 96f02540.)
-    async fn red_regate_api(run: Value) -> String {
-        use axum::routing::get;
-        use axum::{Json, Router};
-        let app = Router::new()
-            .route(
-                "/api/jobs/{id}",
-                get(move || {
-                    let r = run.clone();
-                    async move { Json(r) }
-                }),
-            )
-            // No hold stands on the gates (backlog 95401d82): the dock
-            // reads it before a re-gate, and an unreadable one holds the
-            // car — these pins are about the red, not the hold.
-            .route(
-                "/api/jobs",
-                get(|| async { Json(json!({"data": [], "total": 0})) }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}")
-    }
-
-    /// Gate-run e77c4e30's shape: judged `failed` on `test`, closed
-    /// `minutes_ago`.
-    fn red_run(minutes_ago: i64) -> Value {
-        let receipt = json!({"verdict": "failed", "checks": [
-            {"name": "clippy", "result": "pass"},
-            {"name": "test", "result": "fail"},
-        ]});
-        json!({
-            "id": "gr-red", "kind": "gate-run", "status": "closed",
-            "metadata": {"closed_at": (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339(),
-                         "outcome": "failed"},
-            "steps": [{"spec_slug": "record-verdict", "status": "completed",
-                       "metadata": {"verdict": "failed", "receipt": receipt.to_string()}}],
-        })
-    }
-
-    /// The car the dock replayed onto `main` and re-gated as `gr-red`.
-    fn replayed_car(main: &str, head: &str, reds: u32) -> (Value, dock_regate::RegateStamp) {
-        let stamp = dock_regate::RegateStamp {
-            head: head.into(),
-            gate_run: "gr-red".into(),
-            reds,
-            ..dock_regate::RegateStamp::for_main(main, &[])
-        };
-        let car = json!({"id": "car-g", "metadata": {
-            "branch": "feat/g",
-            dock_regate::BASE_REGATE: stamp.to_value(Utc::now() - chrono::Duration::minutes(20)),
-        }});
-        (car, stamp)
-    }
-
-    /// THE MEASURED CASE, end to end (2fccbfd6). A red dock re-gate on a
-    /// main that has not moved holds the car ON the red, with the red on
-    /// its stamp for the yard and orient to read; the pass after main
-    /// moves owes the retry and attempts it (here the means to gate are
-    /// absent, so it says it could not launch — and the branch stays put).
-    /// Before this, the second pass was identical to the first, forever.
+    /// A parked car whose `agent_run` names a run with its `building` step
+    /// still open is held, saying so, though its receipt vouches for its
+    /// head (backlog 5d0758dc; 2a9293b8 was dispatched onto car 4b740c44
+    /// on 2026-11-11). The control is the same car once that building
+    /// completed: it boards on its green.
     #[tokio::test]
-    async fn a_red_dock_regate_is_retried_once_main_moves() {
-        let (_g, clone) = clone_fixture("dock-red-retry");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        let (car, stamp) = replayed_car(&main, &head, 0);
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = red_regate_api(red_run(5)).await;
-
-        let still = c
-            .regate_in_flight(&car, "car-g-000", "feat/g", stamp.clone())
-            .await;
-        assert!(still.reason.contains("NOT boardable"), "{}", still.reason);
-        assert!(
-            !still.reason.contains("could not launch"),
-            "{}",
-            still.reason
-        );
-        let written = json!({"metadata": {
-            dock_regate::BASE_REGATE: still.stamp.clone().expect("the red is written"),
-        }});
-        let red = boss_jobs::dock_red::regate_red(&written["metadata"]).expect("a red");
-        assert_eq!(red.checks, vec!["test"]);
-        assert_eq!(red.gate_run, "gr-red");
-        assert!(!red.garaged);
-
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let moved = c.regate_in_flight(&car, "car-g-000", "feat/g", stamp).await;
-        assert!(
-            moved.reason.contains("could not launch"),
-            "main moved: the retry is attempted — {}",
-            moved.reason
-        );
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-    }
-
-    /// A RETRY THAT GOES RED TOO GARAGES THE CAR at that head, naming the
-    /// check — and the next main move still re-gates it once, because a
-    /// red main shares (the measured lint regression) is not the car's
-    /// (HIGH 1 of the adversarial review of car 5eb1967e).
-    #[tokio::test]
-    async fn a_red_retry_garages_the_head_and_a_main_move_still_retries_it() {
-        let (_g, clone) = clone_fixture("dock-red-garage");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        let (car, stamp) = replayed_car(&main, &head, 1);
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = red_regate_api(red_run(45)).await;
-        let hold = c
-            .regate_in_flight(&car, "car-g-000", "feat/g", stamp.clone())
-            .await;
-        assert!(hold.reason.contains("garaged"), "{}", hold.reason);
-        assert!(!hold.reason.contains("could not launch"), "{}", hold.reason);
-        let written = json!({"metadata": {dock_regate::BASE_REGATE: hold.stamp.expect("written")}});
-        let red = boss_jobs::dock_red::regate_red(&written["metadata"]).expect("a red");
-        assert!(
-            red.garaged,
-            "past its bound, but a head judged red twice is not re-gated"
-        );
-        assert_eq!(red.checks, vec!["test"]);
-
-        // The next pass reads the car as the first one LEFT it — garaged
-        // red and all — since "already garaged" is read off the car's own
-        // red (backlog f8383a38, L2), not off its red count.
-        let mut car = car;
-        car["metadata"][dock_regate::BASE_REGATE] =
-            written["metadata"][dock_regate::BASE_REGATE].clone();
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let moved = c.regate_in_flight(&car, "car-g-000", "feat/g", stamp).await;
-        assert!(
-            moved.reason.contains("could not launch"),
-            "main moved: the garaged car gets its fresh-base retry — {}",
-            moved.reason
-        );
-        // A retry that could not launch leaves the car as garaged as it
-        // was (round-2 re-review, N1): still a car only a person frees,
-        // so the board's walk still refuses it as needs-human.
-        let still = json!({"metadata": {
-            dock_regate::BASE_REGATE: moved.stamp.expect("the red is re-written"),
-        }});
-        assert!(
-            boss_jobs::dock_red::regate_red(&still["metadata"]).is_some_and(|r| r.garaged),
-            "{still}"
-        );
-    }
-
-    /// THE SAME CHECK TWICE IN A ROW RETURNS THE CAR (backlog 8f3d731a),
-    /// end to end. Car aab5f34e's retry, launched on a fresh main after a
-    /// red on `test`, went red on `test` again, and main moved once more.
-    /// Until this the dock re-gated it on that main, and the next, nine
-    /// reds in all. Now the pass launches nothing — no "could not launch",
-    /// the branch where it stood — and writes the red RETURNED, the fact
-    /// the build-station rule wakes on.
-    #[tokio::test]
-    async fn a_retry_red_on_the_check_its_red_named_is_returned_not_regated() {
-        let (_g, clone) = clone_fixture("dock-red-returned");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        let (mut car, stamp) = replayed_car(&main, &head, 1);
-        let stamp = dock_regate::RegateStamp {
-            prior_failed: vec!["test".into()],
-            ..stamp
-        };
-        car["metadata"][dock_regate::BASE_REGATE] =
-            stamp.to_value(Utc::now() - chrono::Duration::minutes(20));
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = red_regate_api(red_run(5)).await;
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-
-        let hold = c.regate_in_flight(&car, "car-g-000", "feat/g", stamp).await;
-        assert!(hold.reason.contains("returned"), "{}", hold.reason);
-        assert!(!hold.reason.contains("could not launch"), "{}", hold.reason);
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-        let written = json!({"metadata": {dock_regate::BASE_REGATE: hold.stamp.expect("written")}});
-        let red = boss_jobs::dock_red::regate_red(&written["metadata"]).expect("a red");
-        assert!(red.returned && red.garaged, "{written}");
-        assert_eq!(red.checks, vec!["test"]);
-    }
-
-    /// L2 OF THE ROUND-3 REVIEW OF CAR 5eb1967e (backlog f8383a38), end to
-    /// end. The car's first red was judged and retried (so its stamp
-    /// carries `reds: 1`); the retry came back LOST — an unjudged red,
-    /// which never garages. Main moves, the retry is owed, and here it
-    /// cannot launch: the red it is held on must still say NOT garaged,
-    /// because nothing garaged it. `reds > 0` said it was.
-    #[tokio::test]
-    async fn a_lost_retry_that_cannot_relaunch_is_not_garaged() {
-        let (_g, clone) = clone_fixture("dock-lost-retry");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        let (car, stamp) = replayed_car(&main, &head, 1);
-        let mut lost = red_run(5);
-        lost["steps"][0]["metadata"] = json!({"verdict": "lost"});
-        lost["metadata"]["outcome"] = json!("lost");
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = red_regate_api(lost).await;
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
-        let moved = c.regate_in_flight(&car, "car-g-000", "feat/g", stamp).await;
-        assert!(
-            moved.reason.contains("could not launch"),
-            "main moved: the retry is attempted — {}",
-            moved.reason
-        );
-        let still = json!({"metadata": {
-            dock_regate::BASE_REGATE: moved.stamp.expect("the red is written"),
-        }});
-        let red = boss_jobs::dock_red::regate_red(&still["metadata"]).expect("a red");
-        assert_eq!(red.verdict, "lost", "{still}");
-        assert!(!red.garaged, "a lost red garages nothing: {still}");
-    }
-
-    // -- a car its repair run is building is not the dock's (backlog 5d0758dc)
-
-    /// THE MEASURED CASE, through the whole walk (backlog 5d0758dc). On
-    /// 2026-11-11 repair run 2a9293b8 was dispatched onto garaged car
-    /// 4b740c44 (f76b7661) at 11:57Z; at 12:10Z train #1684 moved main,
-    /// `after_red`'s fresh-base rule fired "garaged or not", and the dock
-    /// force-replayed the car as bc9dac61 and filed re-gate ae0c5d3f under
-    /// the builder — a wasted bay, a moved branch, and a repair that had
-    /// to be cherry-picked onto the replay and pushed untested. So a
-    /// parked car whose `agent_run` names a run with its `building` step
-    /// still open is held, saying so, and neither replayed nor re-gated;
-    /// the repair's own `boss gate --rebase` replays it once. The control
-    /// is the same car once that building completed: the fresh-base retry
-    /// is attempted exactly as before (here it cannot launch, as in
-    /// `a_red_dock_regate_is_retried_once_main_moves`).
-    #[tokio::test]
-    async fn a_garaged_car_whose_repair_run_is_building_is_held_and_never_replayed() {
+    async fn a_car_whose_repair_run_is_building_is_held_until_it_completes() {
         const REPAIR: &str = "2a9293b8-54ed-49da-bda9-1c45e729eaa2";
         let (_g, clone) = clone_fixture("dock-repair-building");
         let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        // Garaged at `head` on `main`: replayed, re-gated, red twice.
-        let stamp = dock_regate::RegateStamp {
-            head: head.clone(),
-            gate_run: "gr-red".into(),
-            reds: 1,
-            ..dock_regate::RegateStamp::for_main(&main, &[])
-        };
-        let mut stamped = stamp.to_value(Utc::now() - chrono::Duration::minutes(40));
-        stamped[boss_jobs::dock_red::RED] = boss_jobs::dock_red::RegateRed {
-            gate_run: "gr-red".into(),
-            head: head.clone(),
-            main: main.clone(),
-            verdict: "failed".into(),
-            checks: vec!["test".into()],
-            garaged: true,
-            returned: false,
-        }
-        .to_value();
-        // Its receipt vouches for the head the car was gated at, before
-        // the dock replayed it — not for `head`.
         let mut car = parked_at_review(
             "car-g",
             "feat/g",
-            json!({boss_jobs::agent_runs::EDGE_KEY: REPAIR, dock_regate::BASE_REGATE: stamped}),
+            json!({boss_jobs::agent_runs::EDGE_KEY: REPAIR}),
         );
         car["steps"].as_array_mut().expect("steps").push(json!({
             "id": "car-g-gate", "spec_slug": "gate", "title": boss_jobs::car::GATE,
             "status": "completed",
-            "metadata": {"receipt": {"verdict": "green", "dirty": false, "head": "a".repeat(40)}},
+            "metadata": {"receipt": {"verdict": "green", "dirty": false, "head": head}},
         }));
         let run = |building: &str| {
             json!({"id": REPAIR, "kind": "agent-run", "status": "open", "metadata": {},
                    "steps": [{"id": "run-building", "spec_slug": "building",
                               "title": "building", "status": building, "metadata": {}}]})
         };
-        land_on_main(&clone, "apps/web/src/it/yard/regions.ts");
         let sor = Sor::default();
         sor.put(car);
-        sor.put(red_run(45));
         sor.put(run("active"));
         let mut c = dock_conductor(&clone);
         c.cfg.jobs = sor.serve().await;
@@ -22748,27 +21143,12 @@ mod tests {
         );
         let reason = sor.get("car-g")["metadata"]["skip_reason"].clone();
         assert_eq!(reason, json!("repair in progress (run 2a9293b8)"));
-        assert_eq!(forge_branch(&clone, "feat/g"), head, "nothing was replayed");
-        assert!(
-            sor.posts.lock().unwrap().is_empty(),
-            "no gate-run was filed"
-        );
-        assert!(
-            dock_regate::car_garaged(&sor.get("car-g")),
-            "the garaged red stands on the car while its repair builds"
-        );
 
-        // Control: the repair's building completed (it handed the car to
-        // its own gate) — the dock judges the car as it always has.
+        // Control: the repair's building completed — the car boards.
         sor.put(run("completed"));
-        c.candidates().await.expect("the walk reads the dock");
-        let reason = sor.get("car-g")["metadata"]["skip_reason"].clone();
-        assert!(
-            reason
-                .as_str()
-                .is_some_and(|r| r.contains("could not launch")),
-            "main moved: the fresh-base retry is attempted again — {reason}"
-        );
+        let pass = c.candidates().await.expect("the walk reads the dock");
+        assert!(pass.held.is_empty(), "{:?}", pass.left_behind);
+        assert_eq!(pass.boardable.len(), 1);
     }
 
     /// A jobs API with state: jobs by id, a list door filtered by `kind`
@@ -23646,7 +22026,13 @@ mod tests {
 
         let review = sor.get("car-edited")["steps"][0]["metadata"].clone();
         let hold = boss_jobs::stranded::marked(&review, "hold").expect("held");
-        assert!(hold.contains("its own diff changed"), "{hold}");
+        // The dock proves a carried release by the replayed TREE since
+        // review 8c91885d F1, so the refusal names the tree; the gate of
+        // 88c230bf (617accc8) went red on the patch-id era's words.
+        assert!(
+            hold.contains("the car's tree differs from the replay of the reviewed change"),
+            "{hold}"
+        );
         assert_eq!(review[boss_jobs::car::HOLD_SHA], json!(e2));
     }
 
@@ -23724,70 +22110,6 @@ mod tests {
             merges.is_empty(),
             "no job-metadata write stands in for the hold: {merges:?}"
         );
-    }
-
-    /// A DOCK OF A GARAGED CAR IS NOT SILENT (the re-review of car
-    /// 5eb1967e, A), end to end. The first walk of the dock garages a car
-    /// whose re-gate went red twice on an unmoved main and writes the red
-    /// on it; the cadence probe then still counts that car — so the depth
-    /// board fires — while a red the dock is still retrying is not
-    /// counted; and that board's walk departs nothing and refuses as
-    /// needs-human, which persists and so alarms (`refusal_persists`).
-    /// Before the fix the probe excluded every red, the board never fired,
-    /// and nothing reached the refusal at all.
-    #[tokio::test]
-    async fn a_dock_of_a_garaged_car_fires_a_board_that_refuses_as_needs_human() {
-        let (_g, clone) = clone_fixture("dock-garaged-board");
-        let main = rev(&clone, "origin/main");
-        let sor = Sor::default();
-        sor.put(red_run(5));
-        for (id, branch, path, reds) in [
-            (
-                "car-garaged",
-                "feat/g",
-                "apps/web/src/it/yard/phone-strip.ts",
-                1,
-            ),
-            ("car-red", "feat/r", "apps/web/src/it/yard/regions.ts", 0),
-        ] {
-            let head = park_car(&clone, branch, path);
-            let (car, _) = replayed_car(&main, &head, reds);
-            // The shape the dock leaves: the car's green receipt vouches
-            // for the head it was gated at, and the fork now carries the
-            // dock's replay — so the walk reads the re-gate's verdict.
-            let mut md = car["metadata"].clone();
-            md["branch"] = json!(branch);
-            md["regate_receipt"] =
-                json!(json!({"verdict": "green", "dirty": false, "head": main}).to_string());
-            sor.put(parked_at_review(id, branch, md));
-        }
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = sor.serve().await;
-
-        let first = c.candidates().await.expect("the refresh walks the dock");
-        assert!(first.boardable.is_empty());
-        assert_eq!(
-            crate::cadence::probe_dock_depth(
-                &crate::sor_client::machine_client().unwrap(),
-                &c.cfg.jobs
-            )
-            .await
-            .expect("the probe reads the dock"),
-            1,
-            "the garaged car fires the board; the red still retrying does not"
-        );
-
-        let board = c.candidates().await.expect("the board walks the dock");
-        assert!(board.boardable.is_empty(), "nothing departs");
-        let refusal = empty_dock_refusal(&board.left_behind);
-        assert_eq!(
-            refusal,
-            NoDeparture::HeldOnEdges {
-                cars: "car-gara".into(),
-                needs_human: "car-gara".into(),
-            }
-        );
-        assert!(refusal_persists(&refusal), "so the stall alarm is reached");
     }
 
     /// THE ALARM IS FILED ONCE PER STREAK, across departures and across
@@ -24371,7 +22693,7 @@ mod tests {
     /// and could not close either — both had been triaged to `build`
     /// hours earlier, and the close PATCHed the COMPLETED triage step,
     /// which the step API refuses 409 as terminal. So an alarm closes at
-    /// the step its packet is waiting on: `triage` while it is open, a
+    /// the step its packet is waiting on: a READY `triage`, a
     /// READY `build` with `disposition = stale` once a route opened it
     /// (the row's `stale` terminal reads both), and an ACTIVE `build` —
     /// an executor holds it — is told once on the packet rather than
@@ -24524,32 +22846,6 @@ mod tests {
         c.clear_left_behind_alarms(&open, &gone).await;
         let h = c.get_job(&alarm_h).await.unwrap();
         assert_eq!(h["metadata"]["recovered_at"], told_at, "told once");
-    }
-
-    /// A red on a main that never moves is re-gated at the SAME head once
-    /// its bound passes (twice the 15-minute hold): here the gate cannot
-    /// be filed, so the stamp records the launch owed — the head kept, no
-    /// gate-run, the red count carried and the red itself cleared — and
-    /// the next pass files it.
-    #[tokio::test]
-    async fn a_red_past_its_bound_on_a_still_main_is_regated_at_the_same_head() {
-        let (_g, clone) = clone_fixture("dock-red-bound");
-        let head = park_car(&clone, "feat/g", "apps/web/src/it/yard/phone-strip.ts");
-        let main = rev(&clone, "origin/main");
-        let (car, stamp) = replayed_car(&main, &head, 0);
-        let mut c = dock_conductor(&clone);
-        c.cfg.jobs = red_regate_api(red_run(45)).await;
-        let hold = c.regate_in_flight(&car, "car-g-000", "feat/g", stamp).await;
-        let written = hold.stamp.expect("the relaunch is stamped");
-        assert_eq!(written["head"], head);
-        assert_eq!(written["gate_run"], "");
-        assert_eq!(written["reds"], 1);
-        assert!(written.get(boss_jobs::dock_red::RED).is_none(), "{written}");
-        assert!(
-            hold.reason.contains("could not be filed"),
-            "{}",
-            hold.reason
-        );
     }
 
     // -- the merge-lost arm, end to end (backlog f9256445) --------------
@@ -24873,41 +23169,6 @@ mod tests {
             line.starts_with("BOARDING HELD — gates held: retire-a-user-volume on w-1"),
             "{line}"
         );
-        server.abort();
-    }
-
-    /// THE DOCK'S RE-GATE under a hold keeps the car on the dock, saying
-    /// the hold's line, BEFORE its branch is replayed, and claims no bay.
-    #[tokio::test]
-    async fn the_dock_holds_a_car_under_a_gates_hold_before_its_branch_moves() {
-        let (url, heard, posted, server) = gates_hold_api(Some(the_hold())).await;
-        let c = gate_place_conductor(url);
-        let reading = dock_regate::BaseReading {
-            main: "1111111111111111111111111111111111111111".into(),
-            base: "2222222222222222222222222222222222222222".into(),
-            car_files: vec!["a.rs".into()],
-            main_files: vec!["a.rs".into()],
-        };
-        let hold = c
-            .launch_base_regate(
-                &json!({"id": "car-1"}),
-                "car-1",
-                "fix/x",
-                &reading,
-                &["a.rs".to_string()],
-                0,
-                &[],
-            )
-            .await
-            .expect("held on the dock, not boarded as gated");
-        assert!(
-            hold.reason.contains("held: retire-a-user-volume on w-1"),
-            "{}",
-            hold.reason
-        );
-        assert!(hold.stamp.is_none(), "nothing replayed, nothing stamped");
-        assert_eq!(heard.lock().unwrap().len(), 1);
-        assert!(posted.lock().unwrap().is_empty());
         server.abort();
     }
 

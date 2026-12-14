@@ -50,7 +50,8 @@ before the green that held its car at the head it read was never
 re-asked; 4 such holds, 3 released by a person on that same verdict
 (cars 048df940, 4a19d6a9, c1c19d5e, 20 s to 8.5 min after the hold).
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "jobs.step.updated"
 when = 'spec_slug = "review" AND metadata.hold_sha > "" AND metadata.agent_run > ""'
 [[rule.do]]

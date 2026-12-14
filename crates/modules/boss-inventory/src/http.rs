@@ -72,8 +72,8 @@ pub struct InventoryApiState<R: InventoryRepository> {
     /// Authoritative clock. See `boss-clock-client` for the
     /// shape; every handler reads `now` via `state.clock.now()`.
     pub clock: Arc<dyn boss_clock_client::ClockClient>,
-    /// What every write here but `PUT orders/{id}/status` asks before
-    /// anything else (`crate::procurement::signer`, backlog 134b88e6).
+    /// The policy door for purchase-order reads and signed procurement
+    /// writes (`crate::procurement::signer`, backlog 134b88e6).
     pub policy: Arc<dyn boss_policy_client::PolicyClient>,
 }
 
@@ -228,19 +228,25 @@ mod tests {
         router.layer(axum::middleware::map_request(sign))
     }
 
-    fn test_app() -> Router {
+    fn test_router(policy: Arc<dyn boss_policy_client::PolicyClient>) -> Router {
         let inventory = Arc::new(InMemoryInventory::new(
             vec![test_item("PART-001"), test_item("PART-002")],
             vec![test_po("PO-001"), test_po("PO-002")],
         ));
-        signed(router(InventoryApiState {
+        router(InventoryApiState {
             inventory,
             publisher: None,
             clients: None,
             classes_client: None,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
-        }))
+            policy,
+        })
+    }
+
+    fn test_app() -> Router {
+        signed(test_router(Arc::new(
+            boss_policy_client::PermissivePolicyClient,
+        )))
     }
 
     #[tokio::test]
@@ -349,6 +355,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn purchase_order_reads_require_an_all_scope_grant() {
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, User};
+
+        let app = test_router(Arc::new(
+            FakePolicyClient::builder()
+                .with_default_rules()
+                .allow(
+                    "order-reader",
+                    Action::Read,
+                    Resource::purchase_order(),
+                    Scope::All,
+                )
+                .allow(
+                    "scoped-reader",
+                    Action::Read,
+                    Resource::purchase_order(),
+                    Scope::Self_,
+                )
+                .build(),
+        ));
+        let test_user = |role: &str| User {
+            id: role.to_owned(),
+            role: role.to_owned(),
+            ..User::anonymous()
+        };
+        for (caller, has_grant) in [
+            (None, false),
+            (Some(test_user("visitor")), false),
+            (Some(test_user("scoped-reader")), false),
+            (Some(test_user("order-reader")), true),
+            (Some(User::service("inventory-test")), true),
+        ] {
+            for (path, granted_status) in [
+                ("/api/inventory/orders", StatusCode::OK),
+                ("/api/inventory/orders/PO-001", StatusCode::OK),
+                ("/api/inventory/orders/PO-999", StatusCode::NOT_FOUND),
+            ] {
+                let mut request = Request::builder().uri(path);
+                if let Some(user) = &caller {
+                    request = request.header("x-boss-user", serde_json::to_string(user).unwrap());
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let expected = if has_grant {
+                    granted_status
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(response.status(), expected, "{path} for {caller:?}");
+            }
+        }
     }
 
     // -----------------------------------------------------------------

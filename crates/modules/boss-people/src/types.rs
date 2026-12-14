@@ -85,6 +85,19 @@ pub struct Employee {
     /// out of band.
     #[serde(default)]
     pub annual_salary_cents: Option<i64>,
+    /// The stations this person is SEATED at, by station name, in the
+    /// order they serve them (design 59728673 D4, backlog 274148b2 car
+    /// 2): the same shape as the agents registry's `stations`. A flag a
+    /// job owes a person reaches the desk of the first seated person up
+    /// the job's station line, so seating someone lower in the tree is
+    /// this one write and re-routes every open flag with no migration.
+    /// `None` keeps the stored seats on an update — a client that
+    /// predates the key, or a form that does not carry it, unseats
+    /// nobody — and `Some([])` unseats. Blank or twice is refused
+    /// ([`crate::port::refuse_malformed`]). A name no station holds
+    /// matches no line, so it seats the person nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stations: Option<Vec<String>>,
 }
 
 #[cfg(test)]

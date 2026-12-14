@@ -155,6 +155,7 @@ pub fn without_edge(metadata: &serde_json::Value) -> serde_json::Value {
 
 pub mod by_protocol;
 pub mod events;
+pub mod evidence_only;
 pub mod http;
 pub mod in_memory;
 pub mod port;

@@ -8,6 +8,7 @@
 use boss_dispatcher::rules::handler::HandlerError;
 use boss_jobs::channels::{InputChannel, RECORDED_KEY};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// How long one call to a BOSS service may take, connect to last byte,
@@ -419,12 +420,22 @@ pub(crate) async fn post_json_minted_id(
         .json()
         .await
         .map_err(|e| HandlerError::Downstream(format!("POST {url} answer not JSON: {e}")))?;
-    created
-        .get("id")
-        .or_else(|| created.get("data").and_then(|d| d.get("id")))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| HandlerError::Downstream(format!("POST {url} answered no id: {created}")))
+    // The id is read bare. A `data.id` fallback hedged for an envelope
+    // `POST /api/jobs` never sends — its 201 and its idempotent replay
+    // both answer `{"id": …}` at the top (boss-jobs http/jobs.rs
+    // `create_job`, `answer_the_packet_that_exists`) — so it was dead
+    // code that would have read a guess as the minted id (backlog
+    // 602640e1, part 3).
+    let row = row_or_refuse(created, &format!("POST {url}")).map_err(HandlerError::Downstream)?;
+    Ok(text_of(&row, "id"))
+}
+
+/// A row's string field, for a row [`row_or_refuse`] has already judged.
+fn text_of(row: &Value, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The `direct` inbox message that carries a machine-filed alarm to the
@@ -739,6 +750,27 @@ pub(crate) fn row_or_refuse(body: Value, what: &str) -> Result<Value, String> {
     ))
 }
 
+/// GET one row — a job at `/api/jobs/{id}` above all — and refuse a 200
+/// body that is not one: [`get_json`] then [`row_or_refuse`], the pair
+/// every single-job read in this crate takes.
+///
+/// WHY THIS EXISTS (backlog 602640e1). f2eac973 cured the single-row
+/// reads that unwrapped a `data` envelope; about twenty more on
+/// 2026-09-27, and forty-odd by 2026-12-01, read the body with no
+/// judgement at all, so a body that is not a job failed the handler's
+/// own kind or status check and the handler returned `Ok(())` — work
+/// skipped without a word. The pin
+/// `tests/a_job_is_read_only_through_row_or_refuse.rs` holds every such
+/// read to this helper or to `row_or_refuse` at its call site.
+pub(crate) async fn get_row(
+    client: &boss_core::machine_token::Client,
+    url: &str,
+    rule_name: &str,
+) -> Result<Value, HandlerError> {
+    let body = get_json(client, url, rule_name).await?;
+    row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
+}
+
 /// Every open Job of `kind`, steps inline, paged on the list's `total`
 /// so a packet sorted past one page is still found — a capped page is
 /// a false negative that grows with the board's age.
@@ -837,7 +869,18 @@ async fn walk_jobs(
             rule_name,
         )
         .await?;
-        let total = body.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        // A page with no `total` is no answer either: read as 0 it ended
+        // the walk after one page and returned a SHORT board as if it
+        // were the whole one (backlog 602640e1, part 2). The jobs API's
+        // list envelope always carries it (boss-jobs
+        // the_list_envelope_holds_what_its_readers_assume).
+        let total = body.get("total").and_then(Value::as_u64).ok_or_else(|| {
+            HandlerError::Downstream(
+                "GET /api/jobs answered no numeric `total`, so the walk cannot tell \
+                     a whole board from its first page"
+                    .to_string(),
+            )
+        })? as usize;
         // A page with no `data` array is no answer, and reading it as
         // zero rows broke the loop below on `got == 0` and returned an
         // EMPTY BOARD to every rule that walks it (backlog 833e2d0a).
@@ -893,6 +936,75 @@ pub(crate) async fn write_json_expecting(
     rule_name: &str,
 ) -> Result<Judged, HandlerError> {
     send_json(client, method, url, body, rule_name, Some(expect), None).await
+}
+
+/// Merge `patch` into packet `id`'s metadata while every key in `judged`
+/// still reads as it does on `row`, through the jobs API's conditional
+/// door (`boss_jobs::conditional_metadata`): the packet open and each
+/// key as read, judged and written in one transaction. A 409 is
+/// [`Judged::Moved`] — nothing landed, and the caller reads again.
+pub(crate) async fn merge_while_unchanged(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    row: &Value,
+    judged: &[&str],
+    patch: serde_json::Map<String, Value>,
+    rule_name: &str,
+) -> Result<Judged, HandlerError> {
+    use boss_jobs::conditional_metadata::{Command, Expected};
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            HandlerError::Downstream("a conditional merge needs the packet id".into())
+        })?;
+    let expected = judged
+        .iter()
+        .map(|key| {
+            let value = row["metadata"].get(*key);
+            (
+                key.to_string(),
+                Expected {
+                    present: value.is_some(),
+                    value: value.cloned().unwrap_or(Value::Null),
+                },
+            )
+        })
+        .collect();
+    let command = Command {
+        contract_version: 1,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected,
+        patch,
+        immutable_keys: Vec::new(),
+        expected_step: None,
+        guarded_keys: Vec::new(),
+    };
+    let url = format!(
+        "{}/api/jobs/{id}/metadata/conditional",
+        jobs_base.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-boss-user", dispatcher_actor_header(rule_name))
+        .header("x-sim-origin", sim_origin_value())
+        .json(&command)
+        .send()
+        .await
+        .map_err(|e| HandlerError::Downstream(format!("POST {url}: {e}")))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(Judged::Written);
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        return Ok(Judged::Moved);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    Err(HandlerError::Downstream(format!(
+        "POST {url} returned {status}: {text}"
+    )))
 }
 
 async fn send_json(
@@ -1121,6 +1233,9 @@ pub enum Retraction {
 /// THE step a recovered alarm withdraws at — one definition for every
 /// machine that closes its own alarm (CLAUDE.md §9a).
 ///
+/// An alarm is a reading the machine can raise again. A finding a judge
+/// filed for someone to act on uses [`withdrawal`] (design c6807eed).
+///
 /// WHY IT IS NOT ALWAYS `triage` (backlog a2d8bad3). Both closers
 /// completed the triage step, which is right only while nobody has
 /// routed the alarm. Once a person triaged it, that step was already
@@ -1132,7 +1247,7 @@ pub enum Retraction {
 /// 2026-09-23.
 ///
 /// So the machine withdraws at the step the packet is WAITING ON:
-/// - `triage`, while it is open — unchanged;
+/// - a READY `triage`;
 /// - a READY `measure` or `build`, the step the route opened, which
 ///   carries `stale` for exactly this — the claim no longer holds;
 /// - otherwise it annotates. An ACTIVE step has an executor on it, and
@@ -1174,16 +1289,26 @@ pub fn retraction(job: &Value) -> Option<Retraction> {
     let triage = steps
         .iter()
         .find(|s| slug_of(s).as_deref() == Some(TRIAGE_SLUG))?;
-    // A triage with no status is read as open: the listing always
-    // carries one, and the older fixtures do not.
-    if !matches!(
-        status_of(triage).as_deref(),
-        Some("completed") | Some("skipped")
-    ) {
-        return Some(Retraction::Complete {
-            slug: TRIAGE_SLUG.to_string(),
-            step_id: triage_id,
-        });
+    match status_of(triage).as_deref() {
+        Some("ready") => {
+            return Some(Retraction::Complete {
+                slug: TRIAGE_SLUG.to_string(),
+                step_id: triage_id,
+            });
+        }
+        Some("completed" | "skipped") => {}
+        Some("active") => {
+            return Some(Retraction::Annotate {
+                why_open: "`triage` is active — an executor holds it, and the machine does not \
+                           complete a step from under its executor"
+                    .into(),
+            });
+        }
+        _ => {
+            return Some(Retraction::Annotate {
+                why_open: "`triage` is not ready for machine withdrawal".into(),
+            });
+        }
     }
     let routed = triage
         .pointer("/metadata/disposition")
@@ -1218,6 +1343,132 @@ pub fn retraction(job: &Value) -> Option<Retraction> {
              withdrawal the machine may complete"
         ),
     })
+}
+
+const WITHDRAWAL_BASELINE: &str = "withdrawal_baseline";
+/// The assignment fields a filing baseline records, each with how a
+/// value of it is read for the comparison. A priority is read as served,
+/// word or number, through the one reader (backlog 9ca42fe5, design
+/// 67f17da0 D3, 2026-12-12): the baseline keeps what the producer sent
+/// and the read serves what the wire does, so a filed `standard` and a
+/// served `200` are one priority (D6), where comparing them as strings
+/// held every cleared finding open once the wire served the number. A
+/// value its reader cannot read is `None`, which never matches.
+const WITHDRAWAL_FIELDS: [(&str, fn(&Value) -> Option<String>); 2] =
+    [("priority", served_priority), ("owner_id", filed_text)];
+
+fn served_priority(v: &Value) -> Option<String> {
+    boss_core::priority::on_wire(v).map(|p| p.number().to_string())
+}
+
+fn filed_text(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Record the assignment the producer actually filed, rather than
+/// assuming today's platform owner is the owner at admission (c1498507).
+pub(crate) fn with_withdrawal_baseline(mut body: Value) -> Value {
+    let baseline: serde_json::Map<String, Value> = WITHDRAWAL_FIELDS
+        .into_iter()
+        .map(|(field, _)| (field.to_string(), body[field].clone()))
+        .collect();
+    body["metadata"][WITHDRAWAL_BASELINE] = baseline.into();
+    body
+}
+
+/// What a later reading does to a finding its judge filed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    /// Nobody has acted on it since the judge filed it: complete its
+    /// `triage` step `stale`, the terminal "the claim no longer holds".
+    Close { step_id: String },
+    /// Someone has: say on it that the condition ended, close nothing.
+    Note { why_open: String },
+    /// The caller has no basis to judge this item on this run.
+    Leave,
+}
+
+/// Decide whether the judge can withdraw a finding it filed when a later
+/// reading no longer shows the condition. An alarm that the machine may
+/// raise again uses [`retraction`] (design c6807eed).
+///
+/// Close at `triage` while nobody has acted (backlogs 3ff17da3, c1498507).
+/// Recorded acts include metadata outside the filer's keys, triage held
+/// or routed, and a priority or owner that differs from the filing
+/// baseline. A missing baseline earns a note. These checks read the
+/// current record. The caller establishes ownership and that the run
+/// is later.
+pub(crate) fn withdrawal(item: &Value, own: &BTreeSet<String>) -> Recovery {
+    let meta = item.get("metadata");
+    let written: Vec<&str> = meta
+        .and_then(|m| m.as_object())
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .map(String::as_str)
+        .filter(|k| !own.contains(*k))
+        .collect();
+    if !written.is_empty() {
+        return Recovery::Note {
+            why_open: format!(
+                "someone wrote on it after the judge filed it ({}), and the judge closes only \
+                 an item nobody has acted on",
+                written.join(", ")
+            ),
+        };
+    }
+    for (field, read) in WITHDRAWAL_FIELDS {
+        let original = meta
+            .and_then(|m| m.get(WITHDRAWAL_BASELINE))
+            .and_then(|baseline| baseline.get(field))
+            .and_then(read);
+        let Some(original) = original else {
+            return Recovery::Note {
+                why_open: format!(
+                    "the filing baseline for {field} is missing or unreadable; an unchanged assignment cannot be established"
+                ),
+            };
+        };
+        if item.get(field).and_then(read) != Some(original) {
+            return Recovery::Note {
+                why_open: format!(
+                    "{field} differs from its filing baseline, and the judge leaves that decision with the item's owner"
+                ),
+            };
+        }
+    }
+    let triage = item
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("spec_slug").and_then(|v| v.as_str()) == Some(TRIAGE_SLUG));
+    let Some(triage) = triage else {
+        return Recovery::Note {
+            why_open: "it has no `triage` step to close at".into(),
+        };
+    };
+    match triage.get("status").and_then(|v| v.as_str()) {
+        Some("completed") | Some("skipped") => Recovery::Note {
+            why_open: format!(
+                "triage routed it to `{}`, and the judge closes only an item nobody has acted on",
+                triage
+                    .pointer("/metadata/disposition")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("an unrecorded route")
+            ),
+        },
+        Some("active") => Recovery::Note {
+            why_open: "its `triage` step is active — someone holds it".into(),
+        },
+        _ => match triage.get("id").and_then(|v| v.as_str()) {
+            Some(id) => Recovery::Close {
+                step_id: id.to_string(),
+            },
+            None => Recovery::Note {
+                why_open: "its `triage` step carries no id to close at".into(),
+            },
+        },
+    }
 }
 
 /// The fields that withdraw a recovered alarm at the step
@@ -1410,9 +1661,7 @@ pub(crate) fn hold(
     {
         return Hold::Holding;
     }
-    // The older retraction judgement permits an open triage, even when
-    // active. A marked hold must yield to its executor before that
-    // judgement can age it out (595e32f6).
+    // A marked hold yields to an executor on any step (595e32f6).
     if held_recovery(alarm)
         && let Some(step) = alarm
             .get("steps")
@@ -1548,7 +1797,17 @@ fn hold_lowering_for(recovered_at: &str) -> String {
 /// the next one.
 pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
     use boss_jobs::priority::PRIORITY_CHANGES_KEY;
-    let priority = alarm.get("priority").and_then(Value::as_str)?;
+    // Read as served, word or number (design 67f17da0 D3, 2026-12-08):
+    // `served` rides a body, which the door reads either way, and
+    // `priority` is it spelt, which the words below compare and print.
+    let served = boss_core::priority::on_wire(alarm.get("priority")?)?;
+    let priority = served.to_string();
+    // The hold LOWERS to scheduled and restores what it lowered from, so
+    // both legs compare the NUMBERS (review c60157e0 F2, 2026-12-09). On
+    // the legacy rank a priority of 50 read as "not scheduled" and was
+    // raised to it, and 101..=199 shared scheduled's rank, so a lowering
+    // from one of them was made and never undone.
+    let scheduled = boss_core::job::Priority::Scheduled;
     let stored = alarm
         .pointer(&format!("/metadata/{PRIORITY_CHANGES_KEY}"))
         .cloned()
@@ -1575,7 +1834,9 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
             .pointer(&format!("/metadata/{RECOVERED_AT}"))
             .and_then(Value::as_str)?;
         let marker = hold_lowering_for(recovered_at);
-        if priority == "scheduled" || changes.iter().any(|e| why_of(e).starts_with(&marker)) {
+        if served.number() <= scheduled.number()
+            || changes.iter().any(|e| why_of(e).starts_with(&marker))
+        {
             return None;
         }
         return Some(serde_json::json!({
@@ -1585,7 +1846,7 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
                  a relapse or work taking it restores {priority}."
             ),
             "expected": {
-                "priority": priority,
+                "priority": served,
                 "metadata": {
                     RECOVERED_AT: recovered_at,
                     HELD_DAYS: alarm.pointer(&format!("/metadata/{HELD_DAYS}")).cloned(),
@@ -1598,11 +1859,17 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
     // Not held: undo only the hold's own lowering, and only while it is
     // still the newest move and the item still reads as it left it.
     let last = changes.last()?;
-    let from = last.get("from").and_then(Value::as_str)?;
-    if priority != "scheduled"
-        || last.get("to").and_then(Value::as_str) != Some("scheduled")
+    // The record carries each priority as the door serialised it, a word
+    // or a number, read as the row's is.
+    let from = boss_core::priority::on_wire(last.get("from")?)?;
+    // What it is restored to must be a priority the hold could have
+    // lowered: a number above scheduled's — emergency, urgent or
+    // standard, the three words this matched, or any number between.
+    let restorable = from.number() > scheduled.number();
+    if served != scheduled
+        || last.get("to").and_then(boss_core::priority::on_wire) != Some(scheduled)
         || !why_of(last).starts_with(HOLD_LOWERING)
-        || !matches!(from, "emergency" | "urgent" | "standard")
+        || !restorable
     {
         return None;
     }
@@ -2035,6 +2302,76 @@ mod tests {
         assert!(format!("{why:?}").contains("no `data` array"), "{why:?}");
     }
 
+    /// Backlog 602640e1, part 2: a page with rows and no `total` was read
+    /// as total 0, so the walk stopped after one page and handed every
+    /// caller a SHORT board as if it were whole. It refuses now.
+    #[tokio::test]
+    async fn a_board_page_with_no_total_refuses_rather_than_ending_the_walk() {
+        let why = board_from(json!({ "data": [{ "id": "a" }] }))
+            .await
+            .expect_err("a page with no `total` is a refusal");
+        assert!(matches!(why, HandlerError::Downstream(_)), "{why:?}");
+        assert!(format!("{why:?}").contains("no numeric `total`"), "{why:?}");
+        let board = board_from(json!({ "data": [{ "id": "a" }], "total": 1 }))
+            .await
+            .expect("a page that says it is whole is the board");
+        assert_eq!(board.len(), 1);
+    }
+
+    /// One stubbed answer at `path`, for GET and POST alike.
+    async fn answering(path: &'static str, answer: Value) -> String {
+        use axum::{Json as AxJson, Router, routing::get};
+        let reply = move || {
+            let answer = answer.clone();
+            async move { AxJson(answer) }
+        };
+        let app = Router::new().route(path, get(reply.clone()).post(reply));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// Backlog 602640e1, part 1: the single-job GET every handler takes
+    /// refuses a 200 body that is not a job, naming the read and what
+    /// the body carried — and hands a job back whole.
+    #[tokio::test]
+    async fn get_row_refuses_a_body_that_is_not_a_job() {
+        let base = answering("/api/jobs/j-1", json!({ "error": "forbidden" })).await;
+        let url = format!("{base}/api/jobs/j-1");
+        let why = get_row(&api_client(), &url, "r")
+            .await
+            .expect_err("a body with no row id is a refusal");
+        assert!(matches!(why, HandlerError::Downstream(_)), "{why:?}");
+        assert!(format!("{why:?}").contains("GET http://"), "{why:?}");
+        assert!(format!("{why:?}").contains("keys [error]"), "{why:?}");
+        let job = json!({ "id": "j-1", "kind": "k", "steps": [] });
+        let base = answering("/api/jobs/j-1", job.clone()).await;
+        let url = format!("{base}/api/jobs/j-1");
+        assert_eq!(get_row(&api_client(), &url, "r").await.unwrap(), job);
+    }
+
+    /// Backlog 602640e1, part 3: `POST /api/jobs` answers its id at the
+    /// top, so a `data.id` envelope is not read as the minted id.
+    #[tokio::test]
+    async fn a_minted_id_is_read_bare_and_an_envelope_refuses() {
+        let body = json!({ "kind": "k" });
+        let base = answering("/api/jobs", json!({ "id": "minted" })).await;
+        let url = format!("{base}/api/jobs");
+        assert_eq!(
+            post_json_minted_id(&api_client(), &url, &body, "r")
+                .await
+                .unwrap(),
+            "minted"
+        );
+        let base = answering("/api/jobs", json!({ "data": { "id": "guess" } })).await;
+        let url = format!("{base}/api/jobs");
+        let why = post_json_minted_id(&api_client(), &url, &body, "r")
+            .await
+            .expect_err("an envelope is not the answer POST /api/jobs gives");
+        assert!(format!("{why:?}").contains("no row"), "{why:?}");
+    }
+
     /// THE FLOOR, stated once: a roster read that answers zero rows is
     /// refused, and the refusal names the handler, the roster and why
     /// zero means broken — the three things an operator reading a
@@ -2072,33 +2409,139 @@ mod tests {
         json!({"id": "alarm-1", "status": "open", "steps": steps})
     }
 
-    /// Nobody has routed it: the machine withdraws it where it has
-    /// always withdrawn it, at `triage`. A fixture with no `status` at
-    /// all is read as open — the shape every pre-existing test uses.
+    /// A finding nobody has acted on, filed with `filed` as its priority
+    /// baseline and read back serving `served`.
+    fn untouched_finding(served: Value, filed: Value) -> Value {
+        json!({
+            "id": "finding-1", "status": "open", "owner_id": "emp-owner", "priority": served,
+            "metadata": {WITHDRAWAL_BASELINE: {"priority": filed, "owner_id": "emp-owner"}},
+            "steps": [step("triage", "ready", json!({}))],
+        })
+    }
+
+    fn judges_own() -> BTreeSet<String> {
+        BTreeSet::from([WITHDRAWAL_BASELINE.to_string()])
+    }
+
+    /// READERS BEFORE WRITERS (backlog 9ca42fe5, design 67f17da0 D3,
+    /// 2026-12-12). The filing baseline holds the priority the producer
+    /// sent, a word today; the read serves it as a word today and as its
+    /// NUMBER once the wire does (D1), and a producer moved onto numbers
+    /// or band names records one of those. The judge compared the two as
+    /// strings, so a served `200` against a filed `standard` read as a
+    /// priority someone changed, and no cleared finding would ever have
+    /// been withdrawn again. A word and the number it migrates to are one
+    /// priority (D6).
     #[test]
-    fn an_untriaged_alarm_is_withdrawn_at_its_triage_step() {
-        for triage in [
-            step(
-                "triage",
-                "ready",
-                json!({"authority_role": "platform-admin"}),
-            ),
-            step(
-                "triage",
-                "active",
-                json!({"authority_role": "platform-admin"}),
-            ),
-            json!({"id": "s-triage", "spec_slug": "triage", "metadata": {"authority_role": "platform-admin"}}),
+    fn an_untouched_finding_is_withdrawn_whichever_way_its_priority_is_spelt() {
+        for (served, filed) in [
+            (json!("standard"), json!("standard")),
+            (json!(200), json!("standard")),
+            (json!("urgent"), json!(800)),
+            (json!(800), json!(800)),
+            (json!(650), json!(650)),
         ] {
-            let job = alarm(vec![step("filed", "completed", json!({})), triage]);
-            match retraction(&job) {
-                Some(Retraction::Complete { slug, step_id }) => {
-                    assert_eq!(slug, TRIAGE_SLUG);
-                    assert_eq!(step_id, "s-triage");
-                }
-                other => panic!("an untriaged alarm completes triage, got {other:?}"),
-            }
+            assert_eq!(
+                withdrawal(
+                    &untouched_finding(served.clone(), filed.clone()),
+                    &judges_own()
+                ),
+                Recovery::Close {
+                    step_id: "s-triage".into()
+                },
+                "served {served}, filed {filed}"
+            );
         }
+    }
+
+    /// Fail closed: a priority that moved keeps the finding open, and so
+    /// does one that cannot be read on either side — an unreadable value
+    /// is never taken for the one filed, nor for standard.
+    #[test]
+    fn a_moved_or_unreadable_priority_keeps_the_finding_open() {
+        for (served, filed) in [
+            (json!(800), json!("standard")),
+            (json!(650), json!("standard")),
+            (json!("urgent"), json!("standard")),
+            (json!("loud"), json!("standard")),
+            (Value::Null, json!("standard")),
+            (json!(1001), json!(1001)),
+            (json!(200), json!("loud")),
+            (json!(200), Value::Null),
+        ] {
+            let got = withdrawal(
+                &untouched_finding(served.clone(), filed.clone()),
+                &judges_own(),
+            );
+            assert!(
+                matches!(&got, Recovery::Note { why_open } if why_open.contains("priority")),
+                "served {served}, filed {filed}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ready_triage_is_withdrawn_at_its_triage_step() {
+        let job = alarm(vec![step("triage", "ready", json!({}))]);
+        assert_eq!(
+            retraction(&job),
+            Some(Retraction::Complete {
+                slug: TRIAGE_SLUG.into(),
+                step_id: "s-triage".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_active_triage_is_annotated_not_completed() {
+        let mut triage = step("triage", "active", json!({}));
+        triage["assignee_id"] = json!("emp-owner");
+        let job = alarm(vec![triage]);
+        assert!(matches!(
+            retraction(&job),
+            Some(Retraction::Annotate { why_open })
+                if why_open.contains("`triage` is active") && why_open.contains("an executor")
+        ));
+    }
+
+    #[test]
+    fn a_pending_triage_is_annotated() {
+        assert_unready_triage_is_annotated(step("triage", "pending", json!({})));
+    }
+
+    #[test]
+    fn a_blocked_triage_is_annotated() {
+        assert_unready_triage_is_annotated(step("triage", "blocked", json!({})));
+    }
+
+    #[test]
+    fn an_unknown_triage_status_is_annotated() {
+        assert_unready_triage_is_annotated(step("triage", "unrecognized", json!({})));
+    }
+
+    #[test]
+    fn a_missing_triage_status_is_annotated() {
+        assert_unready_triage_is_annotated(json!({"id": "s-triage", "spec_slug": "triage"}));
+    }
+
+    #[test]
+    fn a_skipped_triage_leaves_the_ready_route_to_judge() {
+        let job = alarm(vec![
+            step("triage", "skipped", json!({})),
+            step("build", "ready", json!({})),
+        ]);
+        assert!(matches!(
+            retraction(&job),
+            Some(Retraction::Complete { slug, .. }) if slug == "build"
+        ));
+    }
+
+    fn assert_unready_triage_is_annotated(triage: Value) {
+        let job = alarm(vec![triage, step("build", "ready", json!({}))]);
+        assert!(matches!(
+            retraction(&job),
+            Some(Retraction::Annotate { why_open }) if why_open.contains("`triage` is not ready")
+        ));
     }
 
     /// Backlog a2d8bad3 — THE WORKED EXAMPLE, a6a4ae18. The alarm was
@@ -2446,6 +2889,64 @@ mod tests {
         assert_eq!(hold_priority_move(&plain), None);
     }
 
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the hold judges an
+    /// alarm served with its priority as the NUMBER as it judges the
+    /// word — the same lowering, the same restore — and restores a
+    /// number between the consts as that number, never as text the
+    /// door would refuse. As a string read, a numbered alarm was never
+    /// lowered and a lowered one was never restored.
+    #[test]
+    fn the_hold_judges_a_served_priority_number_as_its_word() {
+        let mut numbered = held_urgent();
+        numbered["priority"] = json!(800);
+        assert_eq!(
+            hold_priority_move(&numbered),
+            hold_priority_move(&held_urgent())
+        );
+
+        let mut relapsed = with_note(&lowered(held_urgent()), &relapse_patch());
+        let words = hold_priority_move(&relapsed).expect("restored on relapse");
+        relapsed["priority"] = json!(100);
+        assert_eq!(hold_priority_move(&relapsed), Some(words));
+
+        relapsed["metadata"]["priority_changes"][0]["from"] = json!(650);
+        let body = hold_priority_move(&relapsed).expect("a number between the consts");
+        assert_eq!(body["priority"], json!(650));
+        assert!(
+            body["why"].as_str().unwrap().contains("restored to 650"),
+            "{body}"
+        );
+    }
+
+    /// Review c60157e0 F2 (2026-12-09): the hold LOWERS, so it moves only
+    /// a priority whose number is above scheduled's, and restores any
+    /// number it lowered from. Judged on the legacy rank, a priority of 50
+    /// was "raised" to scheduled (and then never restored), and one of
+    /// 101..=199, which shares scheduled's rank, was lowered and never
+    /// restored.
+    #[test]
+    fn the_hold_lowers_and_restores_by_the_number() {
+        for below in [json!(50), json!(0), json!(100), json!("scheduled")] {
+            let mut low = held_urgent();
+            low["priority"] = below.clone();
+            assert_eq!(hold_priority_move(&low), None, "{below} is not raised");
+        }
+
+        let mut between = held_urgent();
+        between["priority"] = json!(150);
+        let body = hold_priority_move(&between).expect("150 is above scheduled");
+        assert_eq!(body["priority"], "scheduled");
+        assert_eq!(body["expected"]["priority"], json!(150));
+
+        let relapsed = with_note(&lowered(between), &relapse_patch());
+        let body = hold_priority_move(&relapsed).expect("150 comes back");
+        assert_eq!(body["priority"], json!(150));
+        assert!(
+            body["why"].as_str().unwrap().contains("restored to 150"),
+            "{body}"
+        );
+    }
+
     fn instant(s: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(s)
             .unwrap()
@@ -2748,9 +3249,15 @@ mod lane_pin {
         // the item being watched; thirty-one again since
         // `jobs.urgent_pin_watch` (backlog 3eb1d84d), urgent work standing
         // ready on an agent past its bound with no run, stamped
-        // `Telemetry` like the held-review age watch beside it.
+        // `Telemetry` like the held-review age watch beside it. Thirty-two
+        // since `jobs.station_dead_end_alarm` (backlog 529d849b), a load and
+        // flow observation stamped `Telemetry`. Thirty-three since
+        // `jobs.station_queue_growth` (4338f39d D1), which stamps the
+        // station-flow and train-merge observation `Telemetry`. Thirty-four
+        // since `jobs.station_feed_alarm` (22d20e93), a gate feed and
+        // terminal-packet observation stamped `Telemetry`.
         assert_eq!(
-            filings, 31,
+            filings, 34,
             "the number of machine filing sites changed. That is fine — but check the new \
              one stamps a lane, then update this count, which exists so a filing that \
              DISAPPEARS from the scan (a renamed key, a reshaped body) cannot read as \

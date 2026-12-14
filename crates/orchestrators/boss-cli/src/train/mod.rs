@@ -89,9 +89,7 @@ mod carried_verdict;
 mod cars;
 mod conductor;
 #[cfg(test)]
-pub(crate) use conductor::{
-    qualification_delta, qualification_launch, qualification_regate, qualification_relaunch,
-};
+pub(crate) use conductor::{qualification_launch, qualification_relaunch};
 mod consist;
 mod consist_job;
 mod diagnostic_adapter;
@@ -104,12 +102,14 @@ mod empty_consist;
 mod entry;
 mod equipment_red;
 mod forge;
+mod gate_line;
 mod gate_log;
 mod gate_watch;
 mod jobs_api;
 mod judged_red;
 mod lost_sweep;
 mod merge_lost;
+mod native_edit_level;
 mod orphan;
 mod preflight;
 mod red_verdict;
@@ -126,6 +126,7 @@ pub(crate) use consist::*;
 pub(crate) use entry::*;
 pub(crate) use equipment_red::*;
 pub(crate) use forge::*;
+pub(crate) use gate_line::*;
 pub(crate) use gate_log::*;
 pub(crate) use gate_watch::*;
 pub(crate) use jobs_api::*;

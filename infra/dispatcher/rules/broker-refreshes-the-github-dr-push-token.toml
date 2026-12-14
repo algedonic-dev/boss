@@ -55,7 +55,8 @@ credential minted from the App root exists only if something re-mints
 it. Version 2 carries the rotation's widened narrowing
 (workflows:write, backlog d76cc3ac), since the two are one declaration.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-09-27" }
 [[rule.do]]
 handler = "credential.rotate.github-app-installation"

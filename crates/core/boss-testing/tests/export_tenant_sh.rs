@@ -857,6 +857,92 @@ for invalid in (dict(snapshot, live=None), dict(snapshot, base=[removed, removed
     );
 }
 
+#[test]
+fn materialized_location_export_keeps_repo_rows_when_live_cannot_replace_them() {
+    let python = r#"
+import json
+import pathlib
+import subprocess
+import sys
+
+script, scratch = sys.argv[1:]
+fixture = pathlib.Path(scratch) / "locations.json"
+
+def location(ident, name):
+    return {"id": ident, "name": name}
+
+repo_only = location("loc-repo", "Repository edit\n")
+conflict = location("loc-conflict", "Repository edit")
+missing_live = location("loc-missing", "Published")
+live_edit = location("loc-live", "Instance edit")
+example = location("loc-example", "Example")
+platform = location("loc-platform", "Platform")
+edited_platform = location("loc-edited-platform", "Instance edit")
+snapshot = {
+    "base": [location("loc-repo", "Published"), location("loc-conflict", "Published"),
+             missing_live, location("loc-live", "Published")],
+    "repo": [repo_only, conflict, missing_live, location("loc-live", "Published")],
+    "live": [location("loc-repo", "Published"), location("loc-conflict", "Instance edit"),
+             live_edit, platform, example, edited_platform],
+    "seeded": [platform, example, location("loc-edited-platform", "Platform")],
+    "example_inventory": {"locations": ["loc-example"]},
+}
+
+def invoke(inputs):
+    fixture.write_text(json.dumps(inputs), encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", script, "materialize-locations", fixture],
+                          capture_output=True, text=True)
+
+result = invoke(snapshot)
+assert result.returncode == 0, result.stderr
+candidate = json.loads(result.stdout)
+assert candidate["excluded_baseline_ids"] == ["loc-platform"], candidate
+assert candidate["adopted_ids"] == ["loc-edited-platform", "loc-example", "loc-live"], candidate
+assert candidate["held_absent_ids"] == ["loc-missing"], candidate
+assert candidate["rows"] == [conflict, edited_platform, example, live_edit, missing_live,
+                             repo_only], candidate
+assert candidate["changes"]["locations[id=loc-conflict]"]["kind"] == "conflict"
+assert candidate["changes"]["locations[id=loc-repo]"]["kind"] == "repo-only"
+assert invoke({key: value[::-1] if isinstance(value, list) else value
+               for key, value in snapshot.items()}).stdout == result.stdout
+
+first = invoke(dict(snapshot, base=None))
+assert first.returncode == 0, first.stderr
+candidate = json.loads(first.stdout)
+assert candidate["adopted_ids"] == [] and candidate["held_absent_ids"] == [], candidate
+assert candidate["rows"] == sorted(snapshot["repo"], key=lambda row: row["id"]), candidate
+assert all(change["kind"] == "ambiguous" for change in candidate["changes"].values())
+
+for invalid in (dict(snapshot, live=None), dict(snapshot, repo=[repo_only, repo_only]),
+                {key: value for key, value in snapshot.items() if key != "base"}):
+    refused = invoke(invalid)
+    assert refused.returncode == 2 and refused.stdout == "" and refused.stderr, refused
+
+mixed_identity = [dict(row, subject_kind="location") if row["id"] == "loc-conflict"
+                  else row for row in snapshot["live"]]
+refused = invoke(dict(snapshot, live=mixed_identity))
+assert refused.returncode == 2 and refused.stdout == "" and "subject_kind" in refused.stderr, refused
+
+unstable_identity = [dict(row, id="loc-live\n") if row["id"] == "loc-live"
+                     else row for row in snapshot["live"]]
+refused = invoke(dict(snapshot, live=unstable_identity))
+assert refused.returncode == 2 and refused.stdout == "" and "newline" in refused.stderr, refused
+"#;
+    let scratch = scratch_dir("materialize-tenant-locations");
+    let out = Command::new("python3")
+        .arg("-I")
+        .args(["-c", python])
+        .arg(repo_root().join("infra/forge/tenant-rows.py"))
+        .arg(scratch)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// One normaliser (design 77e36e73 decision 4): a row the publish plan
 /// calls the same is the same here — layout, key order and an undeclared
 /// live default are not a difference — and a declared value, an

@@ -714,8 +714,8 @@ date -d @0 '+DATE=%Y-%m-%d %H:%M:%S %z'
     /// no run; `BOSS_ACTOR_FILE` never arrived, so a session pointing it
     /// at /dev/null signed as the shared actor file's id instead. Held
     /// here against [`crate::harness::IDENTITY_ENV`] itself, so a fourth
-    /// identity name fails this test until the door carries it — and
-    /// the worker-bound plans carry none, because a worker signs nothing.
+    /// identity name fails this test until the door carries it. The worker
+    /// controller receives the run ID for routing and no signer identity.
     ///
     /// Held to [`session_data_env`] too (backlog c02f30c5): the names
     /// the session's own verbs read that are not identity, which the door
@@ -793,21 +793,20 @@ print(json.dumps(seen))
                  every session data name"
             );
         }
-        for worker in ["wt-cargo", "wt-web", "boss --built gate"] {
+        // The controller checks the named run against its worker ownership
+        // records and leaves it off the worker command.
+        let routing = vec!["BOSS_AGENT_RUN".to_string()];
+        for controller in ["wt-cargo", "wt-web", "dev-build start"] {
             assert_eq!(
-                seen.get(worker),
-                Some(&Vec::new()),
-                "{worker}: a worker-bound plan carries no identity"
+                seen.get(controller),
+                Some(&routing),
+                "{controller}: the controller receives only the run ID"
             );
         }
-        // Backlog 14849e85: the controller reads the run the caller names
-        // as its ownership claim on the worker a hand exec or exec-auto
-        // moves; it signs nothing and hands the run to no worker, so no
-        // actor name crosses with it.
         assert_eq!(
-            seen.get("dev-build start"),
-            Some(&vec!["BOSS_AGENT_RUN".to_string()]),
-            "the controller is handed the caller's run and nothing else of its identity"
+            seen.get("boss --built gate"),
+            Some(&Vec::new()),
+            "the candidate CLI plan carries no session data"
         );
     }
 

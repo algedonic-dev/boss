@@ -169,34 +169,32 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::sync::Arc;
 
-/// Registry data chooses the linked obligation and the records proving
-/// progress (d4a3e74f). No kind, step or outcome is hardcoded here.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LinkedProgress {
-    kind: String,
-    link: String,
-    started_step: String,
-    live_step: String,
-    success_step: String,
-    metadata_formats: std::collections::BTreeMap<String, ProgressFormat>,
-    /// The typed metadata of a linked packet WAITING for its launch — a
-    /// place in line (18ad59b9). Read in place of `metadata_formats` and
-    /// only while the packet and its `live_step` are open; see `protects`.
-    /// Absent, a packet without launch metadata proves nothing, as before.
-    #[serde(default)]
-    queued_formats: Option<std::collections::BTreeMap<String, ProgressFormat>>,
+/// The progress judgement itself lives in `boss_jobs::run_progress`
+/// since 2026-12-14 (design 4b7a304d D1, item 740b25b2): the
+/// resource-lease sweep renews a run's lease from the same predicate, so
+/// the lease lapses exactly when this rule judges the run silent. What
+/// stays here is how a RULE reads it: from its args, and over HTTP.
+pub(crate) use boss_jobs::run_progress::{LinkedProgress, last_moved};
+
+/// The rule-side reading of [`LinkedProgress`]: its declaration from the
+/// rule's args, and the linked roster read through the jobs API.
+trait LinkedRoster: Sized {
+    fn from_args(args: &[(String, Value)]) -> Result<Option<Self>, HandlerError>;
+    async fn read(
+        &self,
+        handler: &JobsAgeOutStep,
+        rule: &str,
+    ) -> Result<Vec<serde_json::Value>, HandlerError>;
+    async fn born_linked(
+        &self,
+        handler: &JobsAgeOutStep,
+        rule: &str,
+        linked: Vec<serde_json::Value>,
+        sources: &std::collections::HashSet<&str>,
+    ) -> Result<Vec<serde_json::Value>, HandlerError>;
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum ProgressFormat {
-    Nonblank,
-    GitSha,
-    Timestamp,
-}
-
-impl LinkedProgress {
+impl LinkedRoster for LinkedProgress {
     fn from_args(args: &[(String, Value)]) -> Result<Option<Self>, HandlerError> {
         let Some(value) = arg(args, "unless_linked_job_proves_progress") else {
             return Ok(None);
@@ -206,190 +204,9 @@ impl LinkedProgress {
                 "unless_linked_job_proves_progress must be a JSON string".into(),
             ));
         };
-        let guard: Self = serde_json::from_str(text).map_err(|e| {
-            HandlerError::Permanent(format!("unless_linked_job_proves_progress: {e}"))
-        })?;
-        if [
-            &guard.kind,
-            &guard.link,
-            &guard.started_step,
-            &guard.live_step,
-            &guard.success_step,
-        ]
-        .iter()
-        .any(|s| s.trim().is_empty() || s.contains(['&', '?', '=']))
-            || [Some(&guard.metadata_formats), guard.queued_formats.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|formats| formats.is_empty() || formats.keys().any(|s| s.trim().is_empty()))
-        {
-            return Err(HandlerError::Permanent(
-                "linked progress requires named kind, link, steps and metadata formats".into(),
-            ));
-        }
-        Ok(Some(guard))
-    }
-
-    fn started_at(&self, linked: &serde_json::Value) -> Option<DateTime<Utc>> {
-        let started = step_by_slug(linked, &self.started_step)?;
-        if started.get("status")?.as_str()? != "completed" {
-            return None;
-        }
-        DateTime::parse_from_rfc3339(started.get("completed_at")?.as_str()?)
-            .ok()
-            .map(|t| t.with_timezone(&Utc))
-    }
-
-    fn latest<'a>(
-        &self,
-        source: &serde_json::Value,
-        linked: &'a [serde_json::Value],
-        now: DateTime<Utc>,
-    ) -> Result<Option<(&'a serde_json::Value, DateTime<Utc>)>, HandlerError> {
-        let Some(id) = source
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
-        };
-        // Include terminal packets: an older open launch must not hide
-        // a newer failed launch. A completed success is progress while
-        // its linked completion settles, not evidence of a dead actor.
-        let launches: Vec<_> = linked
-            .iter()
-            .filter(|j| {
-                j.get("kind").and_then(serde_json::Value::as_str) == Some(self.kind.as_str())
-            })
-            .filter(|j| {
-                j.get("metadata")
-                    .and_then(|m| m.get(&self.link))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(id)
-            })
-            .map(|j| {
-                if step_by_slug(j, &self.started_step)
-                    .and_then(|s| s.get("status"))
-                    .and_then(serde_json::Value::as_str) == Some("completed")
-                    && self.started_at(j).is_none()
-                {
-                    return Err(HandlerError::Downstream(format!(
-                        "linked packet {} for source {id} has an unreadable completed launch stamp — refusing unknown launch ordering",
-                        j["id"]
-                    )));
-                }
-                Ok(self.started_at(j).map(|at| (j, at)))
-            })
-            .collect::<Result<Vec<_>, HandlerError>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        let Some(at) = launches.iter().map(|(_, at)| *at).max() else {
-            return Ok(None);
-        };
-        let latest: Vec<_> = launches.into_iter().filter(|(_, t)| *t == at).collect();
-        if at > now || latest.len() != 1 {
-            return Err(HandlerError::Downstream(format!(
-                "linked progress for source {id} has {} launches at {at}, firing {now} — refusing an ambiguous or stale silence judgment: {}",
-                latest.len(),
-                serde_json::Value::Array(latest.iter().map(|(j, _)| j["id"].clone()).collect())
-            )));
-        }
-        if let Some((job, _)) = latest.first()
-            && let Some(success) = step_by_slug(job, &self.success_step)
-            && success.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-            && success
-                .get("completed_at")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
-                .is_some_and(|stamp| stamp > now)
-        {
-            return Err(HandlerError::Downstream(format!(
-                "linked packet {} succeeded after firing {now} for source {id} — refusing a stale silence judgment",
-                job["id"]
-            )));
-        }
-        Ok(latest.into_iter().next())
-    }
-
-    fn protects(
-        &self,
-        source: &serde_json::Value,
-        linked: &[serde_json::Value],
-        now: DateTime<Utc>,
-        bound: f64,
-    ) -> bool {
-        let Some((j, at)) = self.latest(source, linked, now).ok().flatten() else {
-            return false;
-        };
-        if last_moved(source, None).is_none_or(|since| at < since) {
-            return false;
-        }
-        let holds = |formats: &std::collections::BTreeMap<String, ProgressFormat>| {
-            formats.iter().all(|(key, format)| {
-                let Some(text) = j
-                    .get("metadata")
-                    .and_then(|m| m.get(key))
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return false;
-                };
-                match format {
-                    ProgressFormat::Nonblank => !text.trim().is_empty(),
-                    ProgressFormat::GitSha => {
-                        text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit())
-                    }
-                    ProgressFormat::Timestamp => {
-                        // CLI seconds and the server microsecond stamp can
-                        // arrive in either order. Ordering uses the server
-                        // stamp alone; this field proves only its format.
-                        DateTime::parse_from_rfc3339(text).is_ok_and(|t| t <= now)
-                    }
-                }
-            })
-        };
-        let live = || {
-            j.get("status").and_then(serde_json::Value::as_str) == Some("open")
-                && step_by_slug(j, &self.live_step).is_some_and(is_open)
-        };
-        if !holds(&self.metadata_formats) {
-            // A PLACE IN LINE IS WORK IN FLIGHT (18ad59b9, 2026-10-21).
-            // The resident queue admits a gate (its `started_step`
-            // completes on admission) and launches it later, so a
-            // waiting place carries its queue stamp and no launch
-            // metadata. Read as no launch, the hourly tick closed runs
-            // 9dfd3c78, c59144bd, 856da6b9, 6ac9e5df, 28d555c7 and
-            // efb5c230 as `died` while their places sat open, and each
-            // place was then unlaunchable. The place keeps its run alive
-            // exactly as long as it is open and unjudged, the protection
-            // an open launched gate already has past the bound, and no
-            // longer: it is not movement inside the bound, and a closed
-            // place — withdrawn, refused, or launched and judged — speaks
-            // only through the launch arm. The link is the same born
-            // link (`born_linked`), so nothing new can vouch for a run.
-            return self.queued_formats.as_ref().is_some_and(holds) && live();
-        }
-        // A LAUNCH INSIDE THE BOUND IS MOVEMENT (d4c0cd2d, finish line
-        // 2026-10-18), whatever its verdict: `at` is the server's own
-        // stamp on the linked `started_step`, so the run moved then, and
-        // the bound runs from it exactly as from a completed step. A red
-        // gate launched an hour ago is not four hours of silence; one
-        // launched past the bound earns nothing, so a newer failure
-        // still beats an older open gate once its own hours are up.
-        if ((now - at).num_seconds() as f64 / 3600.0) < bound {
-            return true;
-        }
-        match j.get("status").and_then(serde_json::Value::as_str) {
-            Some("open") => live(),
-            Some("closed") => step_by_slug(j, &self.success_step).is_some_and(|s| {
-                s.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-                    && s.get("completed_at")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                        .is_some_and(|t| t >= at && t <= now)
-            }),
-            _ => false,
-        }
+        LinkedProgress::parse(text)
+            .map(Some)
+            .map_err(|e| HandlerError::Permanent(format!("unless_linked_job_proves_progress: {e}")))
     }
 
     async fn read(
@@ -504,15 +321,7 @@ impl LinkedProgress {
             .await?;
             let events: Vec<serde_json::Value> =
                 rows_or_refuse(&history, &what).map_err(HandlerError::Downstream)?;
-            let born_with = events
-                .first()
-                .filter(|e| {
-                    e.get("kind").and_then(serde_json::Value::as_str)
-                        == Some(boss_jobs::events::JOB_CREATED)
-                })
-                .and_then(|e| e.pointer("/payload/metadata"))
-                .and_then(|m| m.get(&self.link))
-                .and_then(serde_json::Value::as_str);
+            let born_with = events.first().and_then(|e| self.born_with(e));
             if born_with == Some(link.as_str()) {
                 kept.push(job);
             } else {
@@ -561,35 +370,6 @@ impl JobsAgeOutStep {
     fn base(&self) -> &str {
         self.jobs_base.trim_end_matches('/')
     }
-}
-
-/// The last instant this packet provably moved: the newest
-/// `completed_at` on any completed step — and, when the rule names a
-/// `since_key`, the newest of those and `metadata.<since_key>` (a
-/// heartbeat) — else `metadata.opened_at`. `None` when none is
-/// readable.
-pub(crate) fn last_moved(
-    job: &serde_json::Value,
-    since_key: Option<&str>,
-) -> Option<DateTime<Utc>> {
-    let parse = |v: &serde_json::Value| {
-        v.as_str()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
-    let metadata = |k: &str| job.get("metadata").and_then(|m| m.get(k)).and_then(parse);
-    let newest_completion = job
-        .get("steps")
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("completed"))
-        .filter_map(|s| s.get("completed_at").and_then(parse))
-        .max();
-    let heartbeat = since_key.and_then(metadata);
-    newest_completion
-        .max(heartbeat)
-        .or_else(|| metadata("opened_at"))
 }
 
 /// The step this firing would complete on `job`, when the packet is
@@ -737,7 +517,9 @@ impl Handler for JobsAgeOutStep {
             for source in candidates.iter().filter(judged) {
                 // A future server stamp or tied latest launches are
                 // unknown ordering, not licence to choose a verdict.
-                guard.latest(source, &linked, now)?;
+                guard
+                    .latest(source, &linked, now)
+                    .map_err(HandlerError::Downstream)?;
             }
         }
         for job in &candidates {
@@ -1725,8 +1507,7 @@ mod tests {
     }
 
     /// A RUN THAT NEVER REPORTS STILL ENDS WITH A ROW, AND THE ROW SAYS
-    /// WHY IT HAS NO PRICE (backlog b5a3a174; the died and refused
-    /// endings stay on 4f45f5ec). The clock that ends the run
+    /// WHY IT HAS NO PRICE (backlog b5a3a174). The clock that ends the run
     /// `unreported` posts its `agent_runs` record first: the run's own
     /// id, the agent `building` was placed with, the model the packet
     /// declared, finished at the tick — and NO count, stated as a null,
@@ -2560,6 +2341,33 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&value).unwrap(),
             serde_json::from_str::<serde_json::Value>(&expected).unwrap()
         );
+    }
+
+    /// ONE PREDICATE, PINNED EQUAL (design 4b7a304d D1, item 740b25b2):
+    /// the resource-lease sweep renews an agent-run's lease from
+    /// `boss_jobs::run_progress::AGENT_RUN_PROGRESS`, and this rule kills
+    /// the run from its own row's arg. Were they to drift, the lease would
+    /// keep units on a run this rule kills, or lapse on one it spares. The
+    /// rule's bound is the lease's too: `hours` is twice `building`'s
+    /// `duration_hours`, which `platform_bundle_agent_run.rs` pins and
+    /// which the claim door resolves as the lease's duration.
+    #[test]
+    fn the_silence_rule_and_the_lease_sweep_read_one_progress_predicate() {
+        let path = boss_testing::repo_root()
+            .join("infra/dispatcher/rules/agent-run-dies-when-building-is-silent.toml");
+        let rule: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let args = &rule["rule"][0]["do"][0]["args"];
+        let raw = args["unless_linked_job_proves_progress"].as_str().unwrap();
+        let declared: String = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&declared).unwrap(),
+            serde_json::from_str::<serde_json::Value>(boss_jobs::run_progress::AGENT_RUN_PROGRESS)
+                .unwrap()
+        );
+        let kind: String = serde_json::from_str(args["kind"].as_str().unwrap()).unwrap();
+        assert_eq!(kind, boss_jobs::run_progress::RUN_KIND);
+        let step: String = serde_json::from_str(args["step"].as_str().unwrap()).unwrap();
+        assert_eq!(step, "building");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 import { carRow, partitionOf, type CarRow, type Partition } from '../it/yard/yard';
 import { ageBand, ageDays, type AgeBand } from '../it/receiving/receiving';
+import { isStandard, priorityRankOr, priorityText, type Priority } from '../jobs/priority';
 import { readAssignments } from './assignment-read';
 import { routedOwnedWait, type AssignmentOwnedWait } from './assignment-owned-wait';
 
@@ -49,7 +50,9 @@ export type AssignmentRow = Readonly<{
   workflow: string;
   subject_kind: string;
   subject_id: string;
-  priority: string;
+  /** Today's stored word, or the number the next car serves (design
+   *  67f17da0 D1); `assignment-read.ts` admits either. */
+  priority: Priority | string;
   /** The Job's admission-fixed partition (the word, 508cc38c) and its
    *  derived `simulated` bool, and its tags — the packet facts the card
    *  needs, carried on the row so this lens needs no second fetch.
@@ -163,22 +166,16 @@ export function needsAPerson(row: AssignmentRow): boolean {
   return completionNeedsPerson(row.step.completion);
 }
 
-const PRIORITY_RANK: Record<string, number> = {
-  emergency: 0,
-  urgent: 1,
-  standard: 2,
-  scheduled: 3,
-};
-
 // Actionable before blocked, then priority, then due date — the
-// same ordering the old client-side filter used, applied per row.
+// same ordering the old client-side filter used, applied per row. An
+// unknown priority sorts as scheduled (the web's reader, jobs/priority).
 export function orderQueue(rows: readonly AssignmentRow[]): AssignmentRow[] {
   return [...rows].sort((a, b) => {
     const aa = a.step.status === 'ready' || a.step.status === 'active' ? 0 : 1;
     const ab = b.step.status === 'ready' || b.step.status === 'active' ? 0 : 1;
     if (aa !== ab) return aa - ab;
-    const pa = PRIORITY_RANK[a.priority] ?? 3;
-    const pb = PRIORITY_RANK[b.priority] ?? 3;
+    const pa = priorityRankOr(a.priority, 'scheduled');
+    const pb = priorityRankOr(b.priority, 'scheduled');
     if (pa !== pb) return pa - pb;
     if (a.due_on && b.due_on) return a.due_on.localeCompare(b.due_on);
     if (a.due_on) return -1;
@@ -332,7 +329,7 @@ export function assignmentPacket(row: AssignmentRow): CarRow {
     branch: `${wait ? `Waiting on your act: ${wait.on}` : row.step.title}${observation ? ` — ${observation}` : ''}`,
     tags: [
       ...(actionable ? [] : ['blocked']),
-      ...(row.priority !== 'standard' ? [row.priority] : []),
+      ...(isStandard(row.priority) ? [] : [priorityText(row.priority) ?? String(row.priority)]),
       ...(row.due_on ? [`due ${row.due_on}`] : []),
     ],
   };

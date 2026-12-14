@@ -1389,3 +1389,143 @@ async fn a_body_naming_its_own_releaser_is_refused() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
     assert_still_held(&review_md(&jobs, car).await);
 }
+
+/// The agents registry lists agent-codex. Armed, its next `list()` — the
+/// release judge's reservation read, after the door has read the car —
+/// moves the review step's `agent_run` to [`OTHER_RUN`]: a review claim
+/// changing while the door judges.
+struct ReviewClaimRace {
+    inner: boss_jobs::agents::InMemoryAgents,
+    race: AliasRace,
+}
+
+const OTHER_RUN: &str = "0be70be7-0000-4000-8000-000000000000";
+
+#[async_trait::async_trait]
+impl boss_jobs::agents::AgentsRegistry for ReviewClaimRace {
+    async fn resolve_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<String>, boss_jobs::agents::AgentsError> {
+        self.inner.resolve_login(login).await
+    }
+    async fn list(
+        &self,
+    ) -> Result<Vec<boss_jobs::agents::AgentRow>, boss_jobs::agents::AgentsError> {
+        let rows = self.inner.list().await?;
+        let target = self.race.lock().unwrap().take();
+        if let Some((jobs, step)) = target {
+            jobs.merge_step_metadata_at(
+                &step,
+                json!({"agent_run": OTHER_RUN}).as_object().unwrap(),
+                &boss_core::publisher::EventStamp::new(
+                    "jobs",
+                    boss_core::actor::ActorId::Automation("review-claim-race".into()),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        Ok(rows)
+    }
+    async fn publish(
+        &self,
+        rows: &[boss_jobs::agents::AgentInput],
+        mode: boss_core::publish::PublishMode,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<boss_jobs::agents::AgentsBatchOutcome, boss_jobs::agents::AgentsError> {
+        self.inner.publish(rows, mode, stamp).await
+    }
+    async fn list_automations(
+        &self,
+    ) -> Result<Vec<boss_jobs::agents::AutomationActor>, boss_jobs::agents::AgentsError> {
+        self.inner.list_automations().await
+    }
+    async fn declare_automations(
+        &self,
+        rows: &[boss_jobs::agents::AutomationActor],
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<boss_jobs::agents::AutomationsSeedOutcome, boss_jobs::agents::AgentsError> {
+        self.inner.declare_automations(rows, stamp).await
+    }
+}
+
+/// THE RULE OVER AN AGENT'S RESERVATION RELEASES ONLY ON THE RUN THE
+/// REVIEW STEP NAMES (review 68bc1cb7 B1 on backlog 3fa58e94), end to end
+/// through the door. The dispatcher compares its verdict's run to the
+/// step's `agent_run` on its own read; the door reads the car again and
+/// writes under a fence. A claim that moved before the door's read is
+/// the judge's refusal, and one that moves between the judgement and the
+/// write is the fence's: either way the hold stays and no release is
+/// recorded on a verdict the step no longer names.
+#[tokio::test]
+async fn the_rule_over_an_agents_reservation_releases_only_on_the_run_the_step_names() {
+    let race: AliasRace = Arc::new(std::sync::Mutex::new(None));
+    let agents = Arc::new(ReviewClaimRace {
+        inner: boss_jobs::agents::InMemoryAgents::new()
+            .with_agent("agent-codex", ["codex@login.example"]),
+        race: race.clone(),
+    });
+    let (app, jobs) = app_with_actors(Some(agents));
+    let reserved = json!({boss_jobs::car::RELEASER: "agent-codex"});
+    let review_step = |car: Uuid| {
+        let jobs = jobs.clone();
+        async move {
+            jobs.list_steps(&JobId::from_uuid(car))
+                .await
+                .unwrap()
+                .remove(0)
+        }
+    };
+
+    // The control: the step names the run, and the rule releases.
+    let (car, run) = held_car(&jobs, 1500, reserved.clone()).await;
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        review_md(&jobs, car).await[boss_jobs::car::RELEASE]["by"],
+        json!(format!("automation:rule:{RULE}"))
+    );
+
+    // The claim moved before the door read the car.
+    let (car, run) = held_car(&jobs, 1501, reserved.clone()).await;
+    jobs.merge_step_metadata_at(
+        &review_step(car).await.id,
+        json!({"agent_run": OTHER_RUN}).as_object().unwrap(),
+        &boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::Automation("review-claim-moved".into()),
+        ),
+    )
+    .await
+    .unwrap();
+    let before = jobs.recorded_events().len();
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(text.contains("names run"), "{text}");
+    assert_still_held(&review_md(&jobs, car).await);
+    assert_eq!(jobs.recorded_events().len(), before, "nothing was written");
+
+    // The claim moves after the door read the car, before its write.
+    let (car, run) = held_car(&jobs, 1502, reserved).await;
+    *race.lock().unwrap() = Some((jobs.clone(), review_step(car).await.id));
+    let before = jobs.recorded_events().len();
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert!(
+        race.lock().unwrap().is_none(),
+        "the judge's reservation read was reached"
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("changed while this release was being written"),
+        "{text}"
+    );
+    let md = review_md(&jobs, car).await;
+    assert_still_held(&md);
+    assert_eq!(md["agent_run"], OTHER_RUN);
+    assert_eq!(
+        jobs.recorded_events().len(),
+        before + 1,
+        "only the controlled claim change wrote an event"
+    );
+}

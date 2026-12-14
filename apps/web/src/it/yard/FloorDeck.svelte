@@ -238,7 +238,7 @@
   // board already tracks for the same train. No stamp, no number.
   function movingFor(t: TrainStatus): string | null {
     const b = t.block;
-    const since = b && (b.kind === 'deploy-blocked' || b.kind === 'stalled') ? b.since : null;
+    const since = b && (b.kind === 'deploy-blocked' || b.kind === 'stalled' || b.kind === 'pre-pr-stalled') ? b.since : null;
     if (since) return elapsedText(since, nowMs);
     const row = yard?.inFlight.find(r => r.id === t.id) ?? null;
     return row ? convergingFor(row) : null;
@@ -1204,7 +1204,7 @@
                 <span class="yard-cond-k">moving</span>
                 <span class="yard-cond-v">{t.title} · {phaseLabel(t.phase)}{t.at_step ? ` · at ${t.at_step}` : ''}</span>
                 {#if t.block}
-                  <span class="yard-trouble" title="the block the conductor recorded">{blockLabel(t.block)}</span>
+                  <span class="yard-trouble" title="why the train is blocked">{blockLabel(t.block)}</span>
                 {/if}
                 {#if since}<span class="yard-since">for {since}</span>{/if}
               </div>
@@ -1382,7 +1382,11 @@
           onselect={select} />
       </div>
       <div class="yard-panel">
-        <SignalsPanel signals={signalRows} opsRequestsUnavailable={opsRequests === null} onopen={openPacket} />
+        <SignalsPanel
+          signals={signalRows}
+          gateRunsUnavailable={yard.packets.gateRunsUnavailable}
+          opsRequestsUnavailable={opsRequests === null}
+          onopen={openPacket} />
       </div>
     </div>
 
@@ -1476,6 +1480,7 @@
     {#snippet trainBlock(t: TrainRow, partition: YardPartition)}
       {@const pending = t.cancelRequested ?? cancelSent[t.id] ?? null}
       {@const channel = serverTrainById.get(t.id)?.channel ?? null}
+      {@const trouble = blockLabel(serverTrainById.get(t.id)?.block ?? null) ?? (t.trouble ? troubleLabel(t.trouble) : null)}
       <div class="yard-trainblock">
         <div class="yard-trainhead">
           {#if t.live}<span class="yard-dot" title="in motion"></span>{/if}
@@ -1491,10 +1496,8 @@
             {t.lamp === 'green' ? 'CI ✓' : t.lamp === 'failing' ? 'CI ✗' : 'CI …'}
           </span>
           <span class="yard-chip">{t.status}</span>
-          {#if t.trouble}
-            <span class="yard-trouble" title="an alarm was already raised for this train">
-              {troubleLabel(t.trouble)}
-            </span>
+          {#if trouble}
+            <span class="yard-trouble">{trouble}</span>
           {/if}
           <!-- The cancel control. A refusal outranks a request (the
                conductor looked and the train had already merged); a

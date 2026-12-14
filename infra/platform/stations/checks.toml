@@ -1,0 +1,57 @@
+# ---------------------------------------------------------------------------
+# checks — the shared check lane: where a builder's `cargo test -p
+# <crates>` runs as ONE gate-shaped Job instead of in a 40Gi dev-build
+# worker of its own (item 0ce148fc, design 71deb9bf decision 1, David
+# 2026-12-11 17:37Z: "Yes, let's use w-4").
+#
+# WHAT THE ROW DECIDES, and the only place it is decided (rule 33fbff95):
+# `boss check` (crates/orchestrators/boss-cli/src/check.rs) reads this
+# row's ACTIVE version off the record (GET /api/stations/checks/versions)
+# and takes its ONE host allocation as the lane: `host:<node>` names the
+# node the Job is required onto, and its amount is the pod's whole CPU
+# request and limit (the check container takes that amount less the
+# database sidecar's). No host or core count is typed in the verb or the
+# manifest.
+#
+# ONE CHECK AT A TIME. Each check takes the whole amount, so the 5 below
+# is what the LANE holds of w-4, not what each check does. The check pods'
+# required anti-affinity (infra/check-lane/check-lane.yaml) seats one of
+# them, whatever any launcher read; and the verb answers exit 75, naming
+# the check it sees, rather than add one to a lane in use (reviews
+# 0079efe1 and 5857fe89, F1).
+#
+# WHERE THE CORES COME FROM. Out of the builder float engineering holds of
+# host:w-4, not a new reservation: the lane is engineering's builders'
+# compile moved off their workers. Engineering holds 15 of w-4's 20 since
+# its version 11 and the gates 5 of those (gates.toml v11), so the float
+# was 10, four worker claims at agent-run's 2.5 vCPU; with these 5 it is
+# 15 - 5 - 5 = 5, TWO worker claims, until builders stop compiling in
+# workers (the next cars of 0ce148fc). w-4's reserved total stays 15 of
+# 20. Held by the_engineering_allocations_are_the_manifests_numbers, which
+# reads the float from the claim door's own books. borrow_limit 0: a check
+# never borrows past its own 5.
+#
+# A CONTAINER, NOT A QUEUE, for now: a check is a Job, not a packet, so
+# the tagged predicate holds nothing (see engineering.toml). The Job
+# runs below the gates (PriorityClass boss-check, negative, Never
+# preempts; infra/cluster/manifests/boss-dev.yaml).
+#
+# To change this station, bump `version`.
+# ---------------------------------------------------------------------------
+
+[[station]]
+name = "checks"
+version = 1
+status = "active"
+title = "Checks — a builder's crates tested in the shared lane"
+kind = "group"
+discipline = ["age"]
+id = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+mode = "standing"
+placement = { x = 1080, y = 360, w = 230, h = 140 }
+allocation = { "host:w-4" = 5 }
+borrow_limit = { "host:w-4" = 0 }
+
+[station.predicate]
+tags_any = ["station:checks"]

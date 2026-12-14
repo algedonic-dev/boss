@@ -174,6 +174,7 @@ pub fn judge(rows: &[StationSpec], among: &[StationSpec]) -> Vec<String> {
     let bare = |s: &StationSpec| StationSpec {
         allocation: BTreeMap::new(),
         borrow_limit: BTreeMap::new(),
+        host_budgets: BTreeMap::new(),
         ..s.clone()
     };
     let before: Vec<StationSpec> = among.iter().map(bare).collect();

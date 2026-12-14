@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "method": "Scheduling hints, never runtime bounds or performance proof. Only the five targets named by FULL cac3efb6's canonical slowest receipt have measured overrides. Source paths under tests/groups select the group scheduling default without changing Cargo execution kind.",
+  "method": "Scheduling hints, never runtime bounds or performance proof. Re-measured 2026-12-10 for backlog 7b1aa67b from the retained gate logs of the two newest FULL main gates, gate-run c03b57bf-b93f-4eff-a19a-cd1f4b75f538 (head c483b658aa2aba5f4e327999dd51f19368933a37, 2026-12-09T23:42Z) and gate-run 0c5547fe-0dab-44ec-bea7-5adc7d921fc9 (head eed6b558582461ed8ea5d5d852d804e197cb180b, 2026-12-09T15:11Z), both width 4: each target is the mean of its libtest totals (the finished-in seconds of each test result line under its Running line) in those two logs, and every target whose mean is above its scheduling-kind default is named. Those totals matched each receipt own times for the five slowest within 0.1 s. Source paths under tests/groups select the group scheduling default without changing Cargo execution kind.",
   "kind_defaults": {
     "bin": 300,
     "lib": 300,
@@ -8,29 +8,638 @@
     "group": 300
   },
   "kind_default_basis": {
-    "group": "kind default, unmeasured"
+    "group": "kind default, unmeasured; every group measured above it is named",
+    "test": "kind default: the 2026-12-10 measurement names every integration test above 1 s"
   },
   "targets": {
-    "boss-cli:boss": {
-      "seconds": 388.5,
-      "basis": "Measured whole binary, FULL cac3efb6-9dff-4214-bbe5-e56e15215c3a canonical slowest receipt, head 79816a621ff91f61764f6dbf18d853209bccf8da"
+    "boss-accounts:account_crm_handlers": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 1.6 s in gate-run 0c5547fe log"
     },
-    "boss-testing:group_pins_identity": {
-      "seconds": 345,
-      "basis": "Measured whole binary, FULL cac3efb6-9dff-4214-bbe5-e56e15215c3a canonical slowest receipt, head 79816a621ff91f61764f6dbf18d853209bccf8da"
+    "boss-accounts:account_delete_guard": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
+    },
+    "boss-accounts:every_accounts_write_asks_policy": {
+      "seconds": 4.4,
+      "basis": "Mean of whole-binary libtest totals: 3.9 s in gate-run c03b57bf log; 4.9 s in gate-run 0c5547fe log"
+    },
+    "boss-assets:a_dark_bus_still_records_an_asset_event_pg": {
+      "seconds": 5.2,
+      "basis": "Mean of whole-binary libtest totals: 5.2 s in gate-run c03b57bf log; 5.3 s in gate-run 0c5547fe log"
+    },
+    "boss-assets:every_asset_read_asks_policy_or_is_named_public": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 2.6 s in gate-run 0c5547fe log"
+    },
+    "boss-assets:projection_persistence": {
+      "seconds": 2.1,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 2.8 s in gate-run 0c5547fe log"
+    },
+    "boss-assets:projection_properties": {
+      "seconds": 2.4,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 3.3 s in gate-run 0c5547fe log"
+    },
+    "boss-assets:the_adapters_agree_on_the_assets_store_pg": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 2.2 s in gate-run 0c5547fe log"
+    },
+    "boss-calendar:the_adapters_agree_on_the_calendar_pg": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 2.1 s in gate-run 0c5547fe log"
+    },
+    "boss-catalog:catalog_delete_guard": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 0.8 s in gate-run c03b57bf log; 1.6 s in gate-run 0c5547fe log"
+    },
+    "boss-catalog:the_adapters_agree_on_the_equipment_kb_pg": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-classes:classes_pg": {
+      "seconds": 3.9,
+      "basis": "Mean of whole-binary libtest totals: 3.3 s in gate-run c03b57bf log; 4.6 s in gate-run 0c5547fe log"
+    },
+    "boss-cli:a_fresh_instance_seeds_one_founder": {
+      "seconds": 27.5,
+      "basis": "Mean of whole-binary libtest totals: 26.1 s in gate-run c03b57bf log; 28.8 s in gate-run 0c5547fe log"
+    },
+    "boss-cli:boss": {
+      "seconds": 543.3,
+      "basis": "Mean of whole-binary libtest totals: 565.5 s in gate-run c03b57bf log; 521.1 s in gate-run 0c5547fe log"
+    },
+    "boss-cli:dispatched_execution": {
+      "seconds": 16.8,
+      "basis": "Mean of whole-binary libtest totals: 11.3 s in gate-run c03b57bf log; 22.4 s in gate-run 0c5547fe log"
+    },
+    "boss-clock-client:machine_transport": {
+      "seconds": 12.8,
+      "basis": "Mean of whole-binary libtest totals: 12.8 s in gate-run c03b57bf log; 12.8 s in gate-run 0c5547fe log"
+    },
+    "boss-commerce:the_adapters_agree_on_the_commerce_store_pg": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 2.7 s in gate-run 0c5547fe log"
+    },
+    "boss-content:files_e2e": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 0.7 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-content:manual_baseline_pg": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 2.9 s in gate-run 0c5547fe log"
+    },
+    "boss-content:manual_events_rebuild_pg": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 2.8 s in gate-run 0c5547fe log"
+    },
+    "boss-content:the_adapters_agree_on_the_content_store_pg": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 2.7 s in gate-run 0c5547fe log"
+    },
+    "boss-content:the_adapters_agree_on_the_file_store_pg": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 0.7 s in gate-run c03b57bf log; 1.9 s in gate-run 0c5547fe log"
+    },
+    "boss-core:a_machine_client_follows_no_ambient_proxy": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:a_design_answered_otherwise_waits_for_its_fold": {
+      "seconds": 4,
+      "basis": "Mean of whole-binary libtest totals: 2.2 s in gate-run c03b57bf log; 5.8 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:a_job_is_read_only_through_row_or_refuse": {
+      "seconds": 6.1,
+      "basis": "Mean of whole-binary libtest totals: 2.9 s in gate-run c03b57bf log; 9.3 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:an_estate_credential_follows_no_ambient_proxy": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:api_client_presents_the_token_read_now": {
+      "seconds": 5.1,
+      "basis": "Mean of whole-binary libtest totals: 5.1 s in gate-run c03b57bf log; 5.1 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:broker_transport_key": {
+      "seconds": 99.2,
+      "basis": "Mean of whole-binary libtest totals: 72.4 s in gate-run c03b57bf log; 126.0 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher-handlers:github_installation_read": {
+      "seconds": 3.5,
+      "basis": "Mean of whole-binary libtest totals: 4.7 s in gate-run c03b57bf log; 2.3 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:an_edge_into_a_passkey_protocol_leaves_only_by_car": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 0.7 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:delivery_lane_serialization": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.6 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:design_decides_feedback_rule": {
+      "seconds": 3.2,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 5.0 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:dispatcher_rules_seed": {
+      "seconds": 3.3,
+      "basis": "Mean of whole-binary libtest totals: 1.9 s in gate-run c03b57bf log; 4.7 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:feedback_obligation_rules": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 2.6 s in gate-run 0c5547fe log"
+    },
+    "boss-dispatcher:github_app_installation_token_rules": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 0.7 s in gate-run c03b57bf log; 2.5 s in gate-run 0c5547fe log"
+    },
+    "boss-events-api:events_role_reports": {
+      "seconds": 2.8,
+      "basis": "Mean of whole-binary libtest totals: 2.8 s in gate-run c03b57bf log; 2.8 s in gate-run 0c5547fe log"
+    },
+    "boss-events:audit_immutability": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.7 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-events:outbox_pg": {
+      "seconds": 2.7,
+      "basis": "Mean of whole-binary libtest totals: 2.6 s in gate-run c03b57bf log; 2.9 s in gate-run 0c5547fe log"
+    },
+    "boss-events:rebuild_log_complete_pg": {
+      "seconds": 2,
+      "basis": "Mean of whole-binary libtest totals: 2.0 s in gate-run c03b57bf log; 2.1 s in gate-run 0c5547fe log"
+    },
+    "boss-events:stream_order_pg": {
+      "seconds": 2.1,
+      "basis": "Mean of whole-binary libtest totals: 2.1 s in gate-run c03b57bf log; 2.1 s in gate-run 0c5547fe log"
+    },
+    "boss-events:tail_http": {
+      "seconds": 14.3,
+      "basis": "Mean of whole-binary libtest totals: 14.2 s in gate-run c03b57bf log; 14.3 s in gate-run 0c5547fe log"
+    },
+    "boss-events:the_adapters_agree_on_the_gate_evidence_log_pg": {
+      "seconds": 4.5,
+      "basis": "Mean of whole-binary libtest totals: 3.7 s in gate-run c03b57bf log; 5.2 s in gate-run 0c5547fe log"
+    },
+    "boss-events:the_relay_stamps_only_an_acked_publish_pg": {
+      "seconds": 5.2,
+      "basis": "Mean of whole-binary libtest totals: 5.1 s in gate-run c03b57bf log; 5.2 s in gate-run 0c5547fe log"
+    },
+    "boss-gateway:inline_flights_misses_are_logged": {
+      "seconds": 4.1,
+      "basis": "Mean of whole-binary libtest totals: 4.1 s in gate-run c03b57bf log; 4.1 s in gate-run 0c5547fe log"
+    },
+    "boss-inventory:every_procurement_write_asks_policy": {
+      "seconds": 6.7,
+      "basis": "Mean of whole-binary libtest totals: 6.9 s in gate-run c03b57bf log; 6.6 s in gate-run 0c5547fe log"
+    },
+    "boss-inventory:the_adapters_agree_on_the_inventory_store_pg": {
+      "seconds": 4.1,
+      "basis": "Mean of whole-binary libtest totals: 4.6 s in gate-run c03b57bf log; 3.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_dark_bus_still_serves_and_records_pg": {
+      "seconds": 5.3,
+      "basis": "Mean of whole-binary libtest totals: 5.2 s in gate-run c03b57bf log; 5.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_flow_snapshot_does_not_reenter_its_lock": {
+      "seconds": 4,
+      "basis": "Mean of whole-binary libtest totals: 4.0 s in gate-run c03b57bf log; 4.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_guarded_admission_is_one_jobs_transaction_pg": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_human_only_step_refuses_an_agent": {
+      "seconds": 2,
+      "basis": "Mean of whole-binary libtest totals: 1.7 s in gate-run c03b57bf log; 2.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_machine_gate_flip_needs_a_clean_window": {
+      "seconds": 2.7,
+      "basis": "Mean of whole-binary libtest totals: 2.2 s in gate-run c03b57bf log; 3.2 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_map_read_asks_for_its_flow_once": {
+      "seconds": 7.4,
+      "basis": "Mean of whole-binary libtest totals: 6.0 s in gate-run c03b57bf log; 8.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packet_is_created_whole_or_not_at_all_pg": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packet_keeps_a_reserve_under_its_event_bound": {
+      "seconds": 2.7,
+      "basis": "Mean of whole-binary libtest totals: 2.1 s in gate-run c03b57bf log; 3.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packet_keeps_a_reserve_under_its_event_bound_pg": {
+      "seconds": 2.6,
+      "basis": "Mean of whole-binary libtest totals: 2.0 s in gate-run c03b57bf log; 3.1 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packet_over_its_budget_externalises_its_large_values_pg": {
+      "seconds": 3.6,
+      "basis": "Mean of whole-binary libtest totals: 2.9 s in gate-run c03b57bf log; 4.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packet_translation_is_one_jobs_transaction_pg": {
+      "seconds": 39.7,
+      "basis": "Mean of whole-binary libtest totals: 38.4 s in gate-run c03b57bf log; 40.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_packets_priority_moves_through_its_own_door": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_passkey_guards_only_passkey_protocols": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_signed_session_writes_the_signers_keys": {
+      "seconds": 2.9,
+      "basis": "Mean of whole-binary libtest totals: 3.0 s in gate-run c03b57bf log; 2.8 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:a_station_claim_reads_every_role_the_record_holds_pg": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:agent_runs_pg": {
+      "seconds": 2.9,
+      "basis": "Mean of whole-binary libtest totals: 3.2 s in gate-run c03b57bf log; 2.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:backlog_item_design_routes_onward": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:claims_console_history": {
+      "seconds": 11.8,
+      "basis": "Mean of whole-binary libtest totals: 10.2 s in gate-run c03b57bf log; 13.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:claims_console_http": {
+      "seconds": 2.1,
+      "basis": "Mean of whole-binary libtest totals: 2.1 s in gate-run c03b57bf log; 2.1 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:convert_re_pins_a_packet_on_the_record": {
+      "seconds": 3,
+      "basis": "Mean of whole-binary libtest totals: 2.6 s in gate-run c03b57bf log; 3.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:credentials_pg": {
+      "seconds": 2.9,
+      "basis": "Mean of whole-binary libtest totals: 2.3 s in gate-run c03b57bf log; 3.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:department_readiness_pg": {
+      "seconds": 3.5,
+      "basis": "Mean of whole-binary libtest totals: 2.9 s in gate-run c03b57bf log; 4.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:first_step_record": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:flow_resource_claims": {
+      "seconds": 674.9,
+      "basis": "Mean of whole-binary libtest totals: 672.4 s in gate-run c03b57bf log; 677.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:last_firings_order_pg": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:only_the_signer_writes_an_ops_request_decision": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_bundle_agent_run": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 1.3 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_bundle_capacity_review": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_bundle_department_retro": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_bundle_design_doc": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_bundle_prepare_a_deposit_key": {
+      "seconds": 2.1,
+      "basis": "Mean of whole-binary libtest totals: 1.7 s in gate-run c03b57bf log; 2.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:platform_seed_loader": {
+      "seconds": 5.1,
+      "basis": "Mean of whole-binary libtest totals: 4.2 s in gate-run c03b57bf log; 5.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:request_latency_pg": {
+      "seconds": 2.2,
+      "basis": "Mean of whole-binary libtest totals: 1.9 s in gate-run c03b57bf log; 2.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:resource_capacity_read": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 2.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:resource_pools": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 2.0 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_claim_native_memory": {
+      "seconds": 12.4,
+      "basis": "Mean of whole-binary libtest totals: 12.4 s in gate-run c03b57bf log; 12.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_claim_next_memory": {
+      "seconds": 6,
+      "basis": "Mean of whole-binary libtest totals: 6.0 s in gate-run c03b57bf log; 6.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_claim_next_pg": {
+      "seconds": 22.3,
+      "basis": "Mean of whole-binary libtest totals: 23.2 s in gate-run c03b57bf log; 21.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_flow_pg": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 0.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_frame_return_pg": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_hand_off_pg": {
+      "seconds": 2.8,
+      "basis": "Mean of whole-binary libtest totals: 3.1 s in gate-run c03b57bf log; 2.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_selection_receipt_bound": {
+      "seconds": 35.3,
+      "basis": "Mean of whole-binary libtest totals: 31.1 s in gate-run c03b57bf log; 39.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:station_tree": {
+      "seconds": 3.4,
+      "basis": "Mean of whole-binary libtest totals: 3.2 s in gate-run c03b57bf log; 3.5 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:stations_http": {
+      "seconds": 1.5,
+      "basis": "Mean of whole-binary libtest totals: 1.3 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:stations_pg": {
+      "seconds": 2.5,
+      "basis": "Mean of whole-binary libtest totals: 2.3 s in gate-run c03b57bf log; 2.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_every_list_filter_pg": {
+      "seconds": 2.6,
+      "basis": "Mean of whole-binary libtest totals: 3.0 s in gate-run c03b57bf log; 2.1 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_agent_run_log_pg": {
+      "seconds": 2.5,
+      "basis": "Mean of whole-binary libtest totals: 3.0 s in gate-run c03b57bf log; 1.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_agents_registry_pg": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_cadence_registry_pg": {
+      "seconds": 2.4,
+      "basis": "Mean of whole-binary libtest totals: 2.2 s in gate-run c03b57bf log; 2.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_credentials_registry_pg": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_delivery_policy_registry_pg": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_moves_record_pg": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_sensor_registry_pg": {
+      "seconds": 3.2,
+      "basis": "Mean of whole-binary libtest totals: 3.0 s in gate-run c03b57bf log; 3.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_station_registry_pg": {
+      "seconds": 2,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 2.3 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_step_plugin_registry_pg": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.7 s in gate-run c03b57bf log; 1.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_adapters_agree_on_the_workflow_registry_pg": {
+      "seconds": 2.3,
+      "basis": "Mean of whole-binary libtest totals: 2.2 s in gate-run c03b57bf log; 2.4 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_claims_history_fixtures_never_take_the_production_budget": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 1.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_health_reads_the_schema_ledger_pg": {
+      "seconds": 2.8,
+      "basis": "Mean of whole-binary libtest totals: 2.8 s in gate-run c03b57bf log; 2.9 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_login_door_mounts_the_agent_role_word_the_pod_mounts": {
+      "seconds": 5,
+      "basis": "Mean of whole-binary libtest totals: 5.0 s in gate-run c03b57bf log; 5.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_ops_runner_is_the_only_writer_of_the_plan_a_human_signs": {
+      "seconds": 1.9,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_readiness_sweep_judges_as_the_engine_does_pg": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_seed_leaves_a_retired_kind_retired_pg": {
+      "seconds": 4.3,
+      "basis": "Mean of whole-binary libtest totals: 3.8 s in gate-run c03b57bf log; 4.7 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:the_stations_bundle_is_the_migrations_pg": {
+      "seconds": 3.2,
+      "basis": "Mean of whole-binary libtest totals: 2.9 s in gate-run c03b57bf log; 3.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:user_feedback_lifecycle": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:yard_moves_http": {
+      "seconds": 8.2,
+      "basis": "Mean of whole-binary libtest totals: 6.9 s in gate-run c03b57bf log; 9.6 s in gate-run 0c5547fe log"
+    },
+    "boss-jobs:yard_regions_http": {
+      "seconds": 13.8,
+      "basis": "Mean of whole-binary libtest totals: 12.2 s in gate-run c03b57bf log; 15.4 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:a_ledger_write_asks_policy": {
+      "seconds": 5.1,
+      "basis": "Mean of whole-binary libtest totals: 5.1 s in gate-run c03b57bf log; 5.1 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:a_period_lock_asks_policy": {
+      "seconds": 2.2,
+      "basis": "Mean of whole-binary libtest totals: 2.3 s in gate-run c03b57bf log; 2.2 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:excise_rates_e2e": {
+      "seconds": 2.1,
+      "basis": "Mean of whole-binary libtest totals: 1.9 s in gate-run c03b57bf log; 2.3 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:http_api": {
+      "seconds": 13.8,
+      "basis": "Mean of whole-binary libtest totals: 12.0 s in gate-run c03b57bf log; 15.6 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:locked_periods_replay_pg": {
+      "seconds": 2.5,
+      "basis": "Mean of whole-binary libtest totals: 2.4 s in gate-run c03b57bf log; 2.7 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:periods_e2e": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 1.9 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:rebuild_bank_settlements_e2e": {
+      "seconds": 1.6,
+      "basis": "Mean of whole-binary libtest totals: 1.4 s in gate-run c03b57bf log; 1.8 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:rebuild_e2e": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:rebuild_facts_e2e": {
+      "seconds": 2.8,
+      "basis": "Mean of whole-binary libtest totals: 2.5 s in gate-run c03b57bf log; 3.0 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:rebuild_tax_filings_e2e": {
+      "seconds": 2,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 2.2 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:replay_check_audit_log_e2e": {
+      "seconds": 1.8,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:supersede_e2e": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-ledger:the_posting_path_reads_the_tax_kinds_row": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 0.9 s in gate-run c03b57bf log; 1.3 s in gate-run 0c5547fe log"
+    },
+    "boss-messages:rebuild_e2e": {
+      "seconds": 1.8,
+      "basis": "Mean of whole-binary libtest totals: 1.6 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-messages:the_adapters_agree_on_the_message_store_pg": {
+      "seconds": 3.6,
+      "basis": "Mean of whole-binary libtest totals: 3.2 s in gate-run c03b57bf log; 4.0 s in gate-run 0c5547fe log"
+    },
+    "boss-ml:the_adapters_agree_on_the_ml_registry_pg": {
+      "seconds": 2.2,
+      "basis": "Mean of whole-binary libtest totals: 2.0 s in gate-run c03b57bf log; 2.4 s in gate-run 0c5547fe log"
+    },
+    "boss-people:a_passkey_is_promoted_only_by_the_gateway": {
+      "seconds": 2.5,
+      "basis": "Mean of whole-binary libtest totals: 2.2 s in gate-run c03b57bf log; 2.8 s in gate-run 0c5547fe log"
+    },
+    "boss-people:a_people_write_preserves_a_real_control_holder": {
+      "seconds": 13.4,
+      "basis": "Mean of whole-binary libtest totals: 12.0 s in gate-run c03b57bf log; 14.9 s in gate-run 0c5547fe log"
+    },
+    "boss-people:a_requisition_asks_policy_for_create": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-people:pg_webauthn_ceremony": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.3 s in gate-run 0c5547fe log"
+    },
+    "boss-people:the_adapters_agree_on_the_people_roster_pg": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.3 s in gate-run 0c5547fe log"
+    },
+    "boss-policy-client:every_door_is_a_declared_control": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 2.0 s in gate-run 0c5547fe log"
+    },
+    "boss-policy:the_policy_adapters_agree_pg": {
+      "seconds": 1.3,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 1.4 s in gate-run 0c5547fe log"
+    },
+    "boss-products:the_adapters_agree_on_the_products_store_pg": {
+      "seconds": 1.8,
+      "basis": "Mean of whole-binary libtest totals: 1.7 s in gate-run c03b57bf log; 1.9 s in gate-run 0c5547fe log"
+    },
+    "boss-search:rebuild_events_plan_pg": {
+      "seconds": 6.3,
+      "basis": "Mean of whole-binary libtest totals: 5.5 s in gate-run c03b57bf log; 7.0 s in gate-run 0c5547fe log"
+    },
+    "boss-shipping:the_adapters_agree_on_the_shipment_store_pg": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 1.2 s in gate-run c03b57bf log; 1.5 s in gate-run 0c5547fe log"
+    },
+    "boss-subject-kinds:subjects_pg": {
+      "seconds": 1.7,
+      "basis": "Mean of whole-binary libtest totals: 1.8 s in gate-run c03b57bf log; 1.7 s in gate-run 0c5547fe log"
+    },
+    "boss-subject-kinds:the_adapters_agree_on_the_subject_kind_registry_pg": {
+      "seconds": 1.1,
+      "basis": "Mean of whole-binary libtest totals: 1.0 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:example_reference_rows_sql": {
+      "seconds": 7.1,
+      "basis": "Mean of whole-binary libtest totals: 6.6 s in gate-run c03b57bf log; 7.5 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:gate_sh": {
+      "seconds": 217.9,
+      "basis": "Mean of whole-binary libtest totals: 206.5 s in gate-run c03b57bf log; 229.2 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_delivery": {
+      "seconds": 320.6,
+      "basis": "Mean of whole-binary libtest totals: 301.2 s in gate-run c03b57bf log; 339.9 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_delivery_2": {
+      "seconds": 390.8,
+      "basis": "Mean of whole-binary libtest totals: 360.5 s in gate-run c03b57bf log; 421.2 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_operations": {
+      "seconds": 883.2,
+      "basis": "Mean of whole-binary libtest totals: 752.7 s in gate-run c03b57bf log; 1013.7 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_pins_contracts": {
+      "seconds": 322.6,
+      "basis": "Mean of whole-binary libtest totals: 338.8 s in gate-run c03b57bf log; 306.3 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_protocols": {
+      "seconds": 587.7,
+      "basis": "Mean of whole-binary libtest totals: 477.2 s in gate-run c03b57bf log; 698.1 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:group_protocols_2": {
+      "seconds": 628.5,
+      "basis": "Mean of whole-binary libtest totals: 483.3 s in gate-run c03b57bf log; 773.8 s in gate-run 0c5547fe log"
     },
     "boss-testing:group_storage": {
-      "seconds": 316.6,
-      "basis": "Measured whole binary, FULL cac3efb6-9dff-4214-bbe5-e56e15215c3a canonical slowest receipt, head 79816a621ff91f61764f6dbf18d853209bccf8da"
+      "seconds": 411.9,
+      "basis": "Mean of whole-binary libtest totals: 424.6 s in gate-run c03b57bf log; 399.1 s in gate-run 0c5547fe log"
     },
     "boss-testing:group_storage_2": {
-      "seconds": 378.2,
-      "basis": "Measured whole binary, FULL cac3efb6-9dff-4214-bbe5-e56e15215c3a canonical slowest receipt, head 79816a621ff91f61764f6dbf18d853209bccf8da"
+      "seconds": 452.1,
+      "basis": "Mean of whole-binary libtest totals: 477.4 s in gate-run c03b57bf log; 426.7 s in gate-run 0c5547fe log"
     },
     "boss-testing:group_storage_3": {
-      "seconds": 410.7,
-      "basis": "Measured whole binary, FULL cac3efb6-9dff-4214-bbe5-e56e15215c3a canonical slowest receipt, head 79816a621ff91f61764f6dbf18d853209bccf8da"
+      "seconds": 715.7,
+      "basis": "Mean of whole-binary libtest totals: 738.6 s in gate-run c03b57bf log; 692.7 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:integration_packaging": {
+      "seconds": 5.3,
+      "basis": "Mean of whole-binary libtest totals: 4.7 s in gate-run c03b57bf log; 5.9 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:migrate_sh": {
+      "seconds": 28.9,
+      "basis": "Mean of whole-binary libtest totals: 27.2 s in gate-run c03b57bf log; 30.5 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:postgres_client_disconnect_pg": {
+      "seconds": 23.2,
+      "basis": "Mean of whole-binary libtest totals: 23.2 s in gate-run c03b57bf log; 23.1 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:switch_instance_database_sql": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.3 s in gate-run 0c5547fe log"
+    },
+    "boss-testing:tenant_census_sql": {
+      "seconds": 1.2,
+      "basis": "Mean of whole-binary libtest totals: 1.1 s in gate-run c03b57bf log; 1.3 s in gate-run 0c5547fe log"
+    },
+    "boss-views:event_facts_lock_pg": {
+      "seconds": 1.4,
+      "basis": "Mean of whole-binary libtest totals: 1.5 s in gate-run c03b57bf log; 1.2 s in gate-run 0c5547fe log"
     }
   },
-  "measurement_limits": "The retained canonical receipt exposes only five slowest targets. Every other group uses the declared 300-second kind default, unmeasured. No per-member estimate is represented as a measured whole-target duration."
+  "measurement_limits": "Times were taken at width 4 beside three other binaries, so they carry that contention; a target below its kind default is not named, and a binary added or grown since 2026-12-09 runs at its kind default until it is measured again."
 }

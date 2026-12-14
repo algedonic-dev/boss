@@ -48,7 +48,8 @@ build stood active on the coordinator. The reaction is a return to the
 station, never a nomination; the repair door (`boss dispatch`) judges
 the repair when a build seat pulls it.
 """
-version = 1
+version = 2
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.updated"
 when = 'kind = "ship-a-change" AND metadata.base_regate.red.returned = true'
 [[rule.do]]

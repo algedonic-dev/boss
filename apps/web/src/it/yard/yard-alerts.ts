@@ -38,7 +38,7 @@ export function yardAlerts(s: Scene, status: YardStatus | null, nowMs: number): 
   const trains: Alert[] = s.locos.flatMap(l => {
     if (l.blocked === null) return [];
     const b = serverTrain.get(l.id)?.block ?? null;
-    const since = b && (b.kind === 'deploy-blocked' || b.kind === 'stalled') ? b.since : null;
+    const since = b && (b.kind === 'deploy-blocked' || b.kind === 'stalled' || b.kind === 'pre-pr-stalled') ? b.since : null;
     const name = l.n !== null ? `#${l.n}` : l.title;
     return [{ id: `train:${l.id}`, subject: `train:${l.id}`, sev: 'err', text: `${name} · ${l.blocked}`, since }];
   });

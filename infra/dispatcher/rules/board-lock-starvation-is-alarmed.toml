@@ -2,7 +2,8 @@
 # conductor lock and looked idle. This observer never takes that lock.
 [[rule]]
 name = "board-lock-starvation-is-alarmed"
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A TIMER over a THRESHOLD: no packet causes three consecutive boarding
 attempts to find the conductor lock held. The rule declares N; the

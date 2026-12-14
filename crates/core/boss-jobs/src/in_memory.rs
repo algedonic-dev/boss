@@ -135,6 +135,24 @@ struct State {
     discarded_versions: std::collections::HashSet<(String, i32)>,
 }
 
+fn note_steps_read(state: &mut State, job_key: &str) -> Result<(), JobsError> {
+    *state.steps_reads.entry(job_key.to_owned()).or_default() += 1;
+    if state.unreadable_steps.contains(job_key) {
+        return Err(JobsError::Storage(format!(
+            "steps of job {job_key} unreadable (injected by fail_steps_read)"
+        )));
+    }
+    if let Some(left) = state.steps_reads_left.get_mut(job_key) {
+        if *left == 0 {
+            return Err(JobsError::Storage(format!(
+                "steps of job {job_key} unreadable (injected by fail_steps_read_after)"
+            )));
+        }
+        *left -= 1;
+    }
+    Ok(())
+}
+
 /// How a step's judged writes fail, set by
 /// [`InMemoryJobs::fault_step_write`] — the three ways the skip a
 /// packet's end owes each of its open steps could not land, each of
@@ -322,6 +340,131 @@ impl InMemoryJobs {
         }))
     }
 
+    async fn feed_workflows_for_claim(
+        &self,
+        step_id: &StepId,
+        station: Option<&str>,
+    ) -> Result<crate::station_feed::FeedWorkflows, JobsError> {
+        use crate::station_feed::{self, FeedWorkflows};
+        let mut workflows = FeedWorkflows::default();
+        let Some(constraint) = station_feed::claim_constraints(&self.station_rows, station).next()
+        else {
+            return Ok(workflows);
+        };
+        let pins: BTreeSet<_> = {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|_| station_feed::unread_claim(constraint, "jobs state is unavailable"))?;
+            let Some(step) = state.steps.get(&step_key(step_id)) else {
+                return Err(JobsError::StepNotFound(*step_id));
+            };
+            let job = state
+                .jobs
+                .get(&job_key(&step.job_id))
+                .ok_or(JobsError::NotFound(step.job_id))?;
+            if !station_feed::is_new_builder_claim(job, step) {
+                return Ok(workflows);
+            }
+            state
+                .jobs
+                .values()
+                .filter(|job| job.status == JobStatus::Open)
+                .map(|job| (job.kind.clone(), job.workflow_version))
+                .collect()
+        };
+        let registry = self.workflows.as_ref().ok_or_else(|| {
+            station_feed::unread_claim(constraint, "workflow registry is unavailable")
+        })?;
+        workflows.active = registry
+            .list_active(None)
+            .await
+            .map_err(|error| station_feed::unread_claim(constraint, error))?
+            .into_iter()
+            .map(|row| (row.kind.clone(), row))
+            .collect();
+        for (kind, version) in pins {
+            // A missing pin matters only for address membership. A
+            // predicate match does not consult the workflow registry.
+            match registry.get_version(&kind, version).await {
+                Ok(row) => {
+                    workflows.pinned.insert((kind, version), row);
+                }
+                Err(crate::registry::WorkflowError::NotFound(_)) => {}
+                Err(error) => return Err(station_feed::unread_claim(constraint, error)),
+            }
+        }
+        Ok(workflows)
+    }
+
+    /// `None` when the claim is no new builder claim; else the feed's
+    /// verdict, `Some(Some(pass))` for an urgent pass the caller records
+    /// on the claimed step ([`crate::station_feed::record_pass`]).
+    fn admit_builder_feed_in_state(
+        &self,
+        state: &State,
+        step: &Step,
+        station: Option<&str>,
+        workflows: &crate::station_feed::FeedWorkflows,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Option<serde_json::Value>>, JobsError> {
+        use crate::station_feed::{self, OpenFeedRun};
+        let job = state
+            .jobs
+            .get(&job_key(&step.job_id))
+            .ok_or(JobsError::NotFound(step.job_id))?;
+        if !station_feed::is_new_builder_claim(job, step) {
+            return Ok(None);
+        }
+        let constraints: Vec<_> =
+            station_feed::claim_constraints(&self.station_rows, station).collect();
+        let Some(first) = constraints.first() else {
+            return Ok(Some(None));
+        };
+        if !state.unreadable_job_pages.is_empty() {
+            return Err(station_feed::unread_claim(
+                first,
+                "open packet roster is unavailable",
+            ));
+        }
+        let mut grouped = HashMap::<_, Vec<_>>::new();
+        for step in state.steps.values() {
+            grouped
+                .entry(job_key(&step.job_id))
+                .or_default()
+                .push(step.clone());
+        }
+        let mut packets = Vec::new();
+        let mut runs = Vec::new();
+        for (key, job) in state
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.status == JobStatus::Open)
+        {
+            if state.unreadable_jobs.contains(key) || state.unreadable_steps.contains(key) {
+                return Err(station_feed::unread_claim(
+                    first,
+                    format!("packet {} is unavailable", job.id),
+                ));
+            }
+            let steps = grouped.remove(key).unwrap_or_default();
+            if job.kind == crate::agent_budget::RUN_KIND {
+                runs.push(OpenFeedRun::from_rows(job, &steps));
+            }
+            packets.push((job.clone(), steps));
+        }
+        station_feed::admit_claim(
+            job,
+            &constraints,
+            &self.station_rows,
+            &runs,
+            &packets,
+            workflows,
+            at,
+        )
+        .map(Some)
+    }
+
     async fn claim_station_native_at(
         &self,
         context: &crate::station_claim::SelectionContext,
@@ -412,6 +555,19 @@ impl InMemoryJobs {
                 "selection ingress deadline expired counting equipment bays".into(),
             )
         })??;
+        let feed_workflows = tokio::time::timeout_at(
+            deadline,
+            self.feed_workflows_for_claim(
+                &context.validated_step.id,
+                context.claim_station_id().as_deref(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            JobsError::SelectionConflict(
+                "selection ingress deadline expired reading builder feed workflows".into(),
+            )
+        })??;
         let mut predicted = context.validated_step.clone();
         predicted.assignee_id = Some(actor.to_owned());
         if crate::calendar_hook::start_request(&predicted, actor)
@@ -434,6 +590,7 @@ impl InMemoryJobs {
                 deadline,
                 protocol.as_ref(),
                 bay.as_ref(),
+                &feed_workflows,
             ) {
                 Ok(Some(result)) => return Ok(result),
                 Ok(None) => retry_memory_owners(deadline).await?,
@@ -467,6 +624,7 @@ impl InMemoryJobs {
         deadline: tokio::time::Instant,
         protocol: Option<&crate::registry::WorkflowSpec>,
         bay: Option<&BayCount>,
+        feed_workflows: &crate::station_feed::FeedWorkflows,
     ) -> Result<Option<crate::station_claim::SelectionResult>, JobsError> {
         use crate::station_claim::SelectionResult;
         verify_memory_deadline(deadline)?;
@@ -520,7 +678,10 @@ impl InMemoryJobs {
                 &context.station.name,
                 context.request_id,
             )?;
-            receipt.require_read_scope(&context.scope)?;
+            // An Empty original names no packet (design ecc45bb1 Q1).
+            if !receipt.is_empty_pull() {
+                receipt.require_read_scope(&context.scope)?;
+            }
             return Ok(Some(SelectionResult::Replayed(receipt.clone())));
         }
         let mut owner_consumption = _owners.verify_at_commit()?;
@@ -624,6 +785,13 @@ impl InMemoryJobs {
             .get(&step_key(&step.id))
             .cloned()
             .ok_or(JobsError::StepNotFound(step.id))?;
+        let feed_pass = self.admit_builder_feed_in_state(
+            &state,
+            &before,
+            context.claim_station_id().as_deref(),
+            feed_workflows,
+            stamp.timestamp,
+        )?;
         let Some(mut pools) = self.resource_pools.try_resource_lock()? else {
             return Ok(None);
         };
@@ -668,6 +836,9 @@ impl InMemoryJobs {
             Err(error) => return Err(error),
         };
         let fresh = crate::flow_resources_memory::attach(&mut step, resource.as_ref())?;
+        if let Some(pass) = feed_pass {
+            crate::station_feed::record_pass(&mut step, pass);
+        }
         if resource.is_some() {
             step.sign_offs = before.sign_offs.clone();
             invalidated =
@@ -738,6 +909,7 @@ impl InMemoryJobs {
         events: &[boss_core::event::Event],
         protocol: Option<&crate::registry::WorkflowSpec>,
         bay: Option<&BayCount>,
+        feed_workflows: &crate::station_feed::FeedWorkflows,
     ) -> Result<crate::station_claim::SelectionResult, JobsError> {
         use crate::station_claim::SelectionResult;
         {
@@ -841,6 +1013,13 @@ impl InMemoryJobs {
                 .get(&step_key(&step.id))
                 .cloned()
                 .ok_or(JobsError::StepNotFound(step.id))?;
+            let feed_pass = self.admit_builder_feed_in_state(
+                &state,
+                &before,
+                context.claim_station_id().as_deref(),
+                feed_workflows,
+                stamp.timestamp,
+            )?;
             let mut pools = self.resource_pools.resource_lock()?;
             let resource = match crate::flow_resources_memory::prepare(
                 &pools,
@@ -877,6 +1056,9 @@ impl InMemoryJobs {
                 Err(error) => return Err(error),
             };
             let fresh = crate::flow_resources_memory::attach(&mut step, resource.as_ref())?;
+            if let Some(pass) = feed_pass {
+                crate::station_feed::record_pass(&mut step, pass);
+            }
             if resource.is_some() {
                 step.sign_offs = before.sign_offs.clone();
                 invalidated =
@@ -1037,6 +1219,21 @@ impl InMemoryJobs {
     /// in-memory analogue of the Pg adapter's in-tx recording).
     pub fn recorded_events(&self) -> Vec<boss_core::event::Event> {
         self.recorded.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// Store `receipt` as the original for `request_id`, as a writer
+    /// the store does not have yet would. It exists so a reader ships
+    /// before its writer (builder rule 21.4): the station records no
+    /// Empty pull yet, and the receipt door must already serve one
+    /// (design ecc45bb1 Q1, item 2ae53ee2).
+    pub fn plant_station_receipt(
+        &self,
+        request_id: uuid::Uuid,
+        receipt: crate::station_claim::SelectionReceipt,
+    ) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.station_receipts.insert(request_id, receipt);
+        }
     }
 
     /// Make every later `list_steps` of this packet fail with a
@@ -1366,6 +1563,7 @@ impl InMemoryJobs {
                     pool: "acquisition".into(),
                     reason: "claim-door-required".into(),
                     observed: Vec::new(),
+                    kept: None,
                 }));
             }
         }
@@ -1736,6 +1934,11 @@ fn matches_filter(job: &Job, filter: &JobFilter) -> bool {
     {
         return false;
     }
+    if let Some((floor, ceiling)) = filter.priority_range
+        && !(floor..=ceiling).contains(&job.priority.number())
+    {
+        return false;
+    }
     if let Some(partition) = filter.partition
         && job.partition != partition
     {
@@ -1769,6 +1972,16 @@ fn matches_filter(job: &Job, filter: &JobFilter) -> bool {
             &job.kind,
             job.metadata.get(crate::company_outcome::KEY),
         ) != Some(outcome)
+    {
+        return false;
+    }
+    if let Some(car) = filter.review_car.as_deref()
+        && job
+            .metadata
+            .pointer("/review/car")
+            .and_then(serde_json::Value::as_str)
+            != Some(car)
+        && !(job.metadata["packet"] == car && job.metadata["step"] == crate::car::REVIEW_SLUG)
     {
         return false;
     }
@@ -1846,6 +2059,28 @@ fn pinned_to_workflow_locked(state: &State, kind: &str, version: i32) -> crate::
 
 #[async_trait]
 impl JobsRepository for InMemoryJobs {
+    async fn observe_dispatch_demands(
+        &self,
+        bill: &crate::resources::ResourceBill,
+        metadata: &serde_json::Value,
+        holder: &str,
+        station: Option<&str>,
+    ) -> Result<Vec<crate::flow_resources::Demand>, JobsError> {
+        let pools = self
+            .resource_pools
+            .try_resource_lock()?
+            .ok_or_else(|| JobsError::Storage("resource-pool owner busy".into()))?;
+        crate::flow_resources_memory::plan_bill(
+            &pools,
+            bill,
+            Some(metadata),
+            self.agent_classes.get(holder).map(String::as_str),
+            &self.station_rows,
+            station,
+        )
+        .map(|(_, demands)| demands)
+    }
+
     async fn resource_occupancy(
         &self,
         station: Option<&str>,
@@ -2040,8 +2275,76 @@ impl JobsRepository for InMemoryJobs {
                     })
             })
             .collect::<Result<_, _>>()?;
+        let mut recorded = self
+            .recorded
+            .lock()
+            .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
+        // Mirror the Pg adapter's renewal (design 4b7a304d D1): the run's
+        // packet and the packets BORN linked to it, judged by the died
+        // rule's own predicate, in the shape that rule reads.
+        let packet = |id: &JobId| {
+            state.jobs.get(&job_key(id)).map(|job| {
+                let mut steps: Vec<_> = state
+                    .steps
+                    .values()
+                    .filter(|s| s.job_id == *id)
+                    .cloned()
+                    .collect();
+                steps.sort_by_key(|s| (s.sort_order, *s.id.inner().as_uuid()));
+                crate::run_progress::packet_json(job, &steps)
+            })
+        };
+        let guard = crate::run_progress::LinkedProgress::agent_run();
         let mut effects = Vec::new();
+        let mut renewals = Vec::new();
+        let mut expired = 0;
         for claim in &due {
+            let renewal = match packet(&claim.job_id) {
+                Some(run) => {
+                    let id = claim.job_id.to_string();
+                    let mut born: Vec<JobId> = recorded
+                        .iter()
+                        .filter(|e| {
+                            guard.born_with(
+                                &serde_json::json!({"kind": e.kind, "payload": e.payload}),
+                            ) == Some(id.as_str())
+                        })
+                        .filter_map(|e| e.payload.get("id").and_then(|v| v.as_str()))
+                        .filter_map(|v| v.parse::<uuid::Uuid>().ok())
+                        .map(JobId::from_uuid)
+                        .collect();
+                    born.sort_by_key(|j| *j.inner().as_uuid());
+                    born.dedup();
+                    let linked: Vec<_> = born.iter().filter_map(&packet).collect();
+                    crate::run_progress::judge_renewal(claim, &run, &linked, stamp.timestamp)
+                }
+                None => crate::run_progress::Renewal::Lapse,
+            };
+            match renewal {
+                crate::run_progress::Renewal::Unknown(_) => continue,
+                crate::run_progress::Renewal::Renew {
+                    progress_at,
+                    lease_until,
+                } => {
+                    let stamp = stamp.clone().with_partition(partition_of(claim)?);
+                    renewals.push((
+                        claim.clone(),
+                        lease_until,
+                        stamp.event(
+                            crate::resource_leases::LEASE_RENEWED,
+                            crate::resource_leases::renewal_payload(
+                                claim,
+                                progress_at,
+                                lease_until,
+                                stamp.timestamp,
+                            ),
+                        ),
+                    ));
+                    continue;
+                }
+                crate::run_progress::Renewal::Lapse => {}
+            }
+            expired += 1;
             let obligations = crate::resource_leases::obligations_for(
                 claim,
                 pools.identities.get(&claim.id).map(|b| b.identity.clone()),
@@ -2050,17 +2353,17 @@ impl JobsRepository for InMemoryJobs {
             let stamp = stamp.clone().with_partition(partition_of(claim)?);
             effects.push((claim.clone(),stamp.event(crate::resource_leases::LEASE_EXPIRED,serde_json::json!({"job_id":claim.job_id,"step_id":claim.step_id,"claim":claim,"stock_obligations":obligations,"observed_at":stamp.timestamp})),obligations));
         }
-        let mut recorded = self
-            .recorded
-            .lock()
-            .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
+        for (claim, until, event) in renewals {
+            crate::flow_resources_memory::renew(&mut pools, &claim, until);
+            recorded.push(event);
+        }
         for (claim, event, obligations) in effects {
             crate::flow_resources_memory::release(&mut pools, &claim, &obligations);
             recorded.push(event);
         }
         Ok(crate::resource_leases::SweepResult {
             observed_at: stamp.timestamp,
-            expired: due.len(),
+            expired,
         })
     }
     async fn stock_obligations(
@@ -2191,6 +2494,11 @@ impl JobsRepository for InMemoryJobs {
                 let original = state.station_receipts.get(&request_id).cloned();
                 if let Some(receipt) = &original {
                     crate::station_claim::replay(receipt, ingress.actor_id(), station, request_id)?;
+                }
+                // An Empty original names no packet: the replay identity is
+                // its whole bound (design ecc45bb1 Q1, item 2ae53ee2).
+                if let Some(receipt) = original.as_ref().filter(|receipt| !receipt.is_empty_pull())
+                {
                     receipt.require_read_scope(&scope)?;
                     let selected = receipt
                         .pointer("/selected/job_id")
@@ -2760,6 +3068,21 @@ impl JobsRepository for InMemoryJobs {
         {
             return Err(JobsError::JobChanged { id: *id });
         }
+        if let Some(expected) = &command.expected_step
+            && !state
+                .steps
+                .get(&step_key(&expected.id))
+                .is_some_and(|step| {
+                    step.job_id == *id
+                        && step.status == expected.status
+                        && crate::conditional_metadata::expectations_match(
+                            &expected.metadata,
+                            &step.metadata,
+                        )
+                })
+        {
+            return Err(JobsError::JobChanged { id: *id });
+        }
         // Freshness judged inside the same state lock as the write, as
         // the transactional adapter judges it under its row lock (backlog
         // 301b9060).
@@ -2791,11 +3114,7 @@ impl JobsRepository for InMemoryJobs {
         }
         let (receipt, pair) =
             crate::conditional_metadata::recorded_pair(stamp, command, job.clone())?;
-        // The packet budget, against the row as found (backlog 4f8783fb).
-        for event in pair.iter().filter(|e| e.kind == crate::events::JOB_UPDATED) {
-            crate::packet_budget::admit_against(event, &current.metadata)
-                .map_err(JobsError::OverBudget)?;
-        }
+        crate::conditional_metadata::admit_events(&pair, &current.metadata)?;
         state.jobs.insert(job_key(id), job);
         state.conditional_receipts.insert(key, receipt.clone());
         // Keep state exclusion until BOTH events are recorded, matching
@@ -2967,44 +3286,53 @@ impl JobsRepository for InMemoryJobs {
         expected: Option<&crate::priority::PriorityExpectation>,
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<crate::priority::PriorityMove, JobsError> {
+        self.set_priority_raising_parent_at(id, to, why, expected, None, stamp)
+            .await
+    }
+
+    async fn set_priority_raising_parent_at(
+        &self,
+        id: &JobId,
+        to: boss_core::job::Priority,
+        why: &str,
+        expected: Option<&crate::priority::PriorityExpectation>,
+        parent: Option<&JobId>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::priority::PriorityMove, JobsError> {
         // Mirror the Pg adapter: judged and written under one lock,
-        // against the row as it stands; a finished row refuses, a row
-        // already at `to` writes nothing (backlog eb26059d).
+        // against the rows as they stand; a finished row refuses, a row
+        // already at `to` writes nothing (backlog eb26059d), and the
+        // bundle parent the member waits on rises with it or the whole
+        // move refuses (backlog 227e8b8a). The one state lock is this
+        // adapter's fixed lock order.
         let declaration = self.metadata_declaration(id).await?;
-        let (moved, from) = {
-            let mut state = self.inner.lock().expect("poisoned");
-            let Some(job) = state.jobs.get_mut(&job_key(id)) else {
-                return Err(JobsError::NotFound(*id));
-            };
-            if matches!(job.status, JobStatus::Closed | JobStatus::Cancelled) {
-                return Err(JobsError::TerminalJob {
-                    id: *id,
-                    status: format!("{:?}", job.status).to_lowercase(),
-                });
-            }
-            if expected.is_some_and(|expected| !expected.matches(job)) {
-                return Err(JobsError::JobChanged { id: *id });
-            }
-            let from = job.priority;
-            if from == to {
-                return Ok(crate::priority::PriorityMove {
-                    job: job.clone(),
-                    from,
-                    changed: false,
-                });
-            }
-            let entry =
-                crate::priority::record(from, to, &stamp.actor().to_string(), why, stamp.timestamp);
-            let patch = crate::priority::appended(&job.metadata, entry)
-                .map_err(JobsError::ImmutableMetadata)?;
-            crate::metadata_immutability::patch(&job.metadata, &patch)
+        // The parent's declaration is read before the lock, as the
+        // member's is, and re-matched to its row under it.
+        let candidate = self
+            .get_job(id)
+            .await?
+            .and_then(|job| crate::item_bundle::waiting_parent(&job.metadata));
+        let parent_declaration = match candidate {
+            Some(parent_id) => match self.metadata_declaration(&parent_id).await {
+                Ok(declaration) => declaration,
+                Err(JobsError::NotFound(_)) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let by = stamp.actor().to_string();
+        let applied = |job: &mut Job,
+                       declaration: &Option<(String, i32, serde_json::Value)>,
+                       why: &str|
+         -> Result<(), JobsError> {
+            let patch = crate::priority::move_patch(job, to, &by, why, stamp.timestamp)
                 .map_err(JobsError::ImmutableMetadata)?;
             if let Some((kind, version, schema)) = declaration {
-                if job.kind != kind || job.workflow_version != version {
-                    return Err(JobsError::JobChanged { id: *id });
+                if job.kind != *kind || job.workflow_version != *version {
+                    return Err(JobsError::JobChanged { id: job.id });
                 }
                 crate::metadata_immutability::validate_protocol_patch(
-                    &schema,
+                    schema,
                     &job.metadata,
                     &patch,
                 )
@@ -3017,17 +3345,85 @@ impl JobsRepository for InMemoryJobs {
             md.extend(patch);
             job.metadata = serde_json::Value::Object(md);
             job.priority = to;
-            (job.clone(), from)
+            Ok(())
         };
-        let event = stamp.event(
+        let (moved, from, raised) = {
+            let mut state = self.inner.lock().expect("poisoned");
+            let Some(job) = state.jobs.get(&job_key(id)).cloned() else {
+                return Err(JobsError::NotFound(*id));
+            };
+            if matches!(job.status, JobStatus::Closed | JobStatus::Cancelled) {
+                return Err(JobsError::TerminalJob {
+                    id: *id,
+                    status: format!("{:?}", job.status).to_lowercase(),
+                });
+            }
+            if expected.is_some_and(|expected| !expected.matches(&job)) {
+                return Err(JobsError::JobChanged { id: *id });
+            }
+            let from = job.priority;
+            if from == to {
+                return Ok(crate::priority::PriorityMove {
+                    job,
+                    from,
+                    changed: false,
+                    parent: None,
+                });
+            }
+            let waits_on = crate::item_bundle::waiting_parent(&job.metadata);
+            if crate::priority::more_pressing(to, from) && waits_on != candidate {
+                // A raise whose bundle edge moved between the read that
+                // chose the parent's declaration and this lock.
+                return Err(JobsError::JobChanged { id: *id });
+            }
+            let rising = waits_on
+                .and_then(|parent_id| state.jobs.get(&job_key(&parent_id)).cloned())
+                .filter(|parent_row| crate::priority::parent_must_rise(&job, to, parent_row));
+            if let Some(parent_row) = &rising
+                && parent != Some(&parent_row.id)
+            {
+                return Err(JobsError::JobChanged { id: *id });
+            }
+            let mut member = job;
+            applied(&mut member, &declaration, why)?;
+            let raised = match rising {
+                Some(mut parent_row) => {
+                    let parent_from = parent_row.priority;
+                    applied(
+                        &mut parent_row,
+                        &parent_declaration,
+                        &crate::priority::parent_why(id, to),
+                    )?;
+                    Some((parent_row, parent_from))
+                }
+                None => None,
+            };
+            // Both rows land together, or neither: every check above ran
+            // before either insert.
+            state.jobs.insert(job_key(id), member.clone());
+            if let Some((parent_row, _)) = &raised {
+                state
+                    .jobs
+                    .insert(job_key(&parent_row.id), parent_row.clone());
+            }
+            (member, from, raised)
+        };
+        let mut events = vec![stamp.event(
             crate::events::JOB_UPDATED,
             serde_json::to_value(&moved).unwrap_or_default(),
-        );
-        self.record_all(&[event]);
+        )];
+        if let Some((parent_row, _)) = &raised {
+            events.push(stamp.clone().with_partition(parent_row.partition).event(
+                crate::events::JOB_UPDATED,
+                serde_json::to_value(parent_row).unwrap_or_default(),
+            ));
+        }
+        self.record_all(&events);
         Ok(crate::priority::PriorityMove {
             job: moved,
             from,
             changed: true,
+            parent: raised.map(|(job, from)| crate::priority::ParentRaise { job, from }),
         })
     }
 
@@ -3478,6 +3874,44 @@ impl JobsRepository for InMemoryJobs {
             .collect();
         rows.reverse();
         Ok(rows)
+    }
+
+    async fn count_builder_history(
+        &self,
+        kind: &str,
+        run: &JobId,
+        partition: boss_core::partition::Partition,
+        _deadline: tokio::time::Instant,
+    ) -> Result<i64, JobsError> {
+        let run = serde_json::json!(run);
+        let events = self
+            .recorded
+            .lock()
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        let ids: HashSet<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    crate::events::JOB_CREATED | crate::events::JOB_UPDATED
+                ) && event.payload["kind"].as_str() == Some(kind)
+                    && event.payload["metadata"][crate::agent_runs::EDGE_KEY] == run
+                    && boss_core::partition::Partition::from_event_payload(&event.payload)
+                        == partition
+            })
+            .filter_map(|event| event.payload["id"].as_str())
+            .collect();
+        if ids.is_empty()
+            && (partition == boss_core::partition::Partition::Simulated
+                || !events.iter().any(|event| {
+                    event.kind == crate::events::JOB_CREATED && event.payload["id"] == run
+                }))
+        {
+            return Err(JobsError::Storage(
+                "builder history coverage unavailable".into(),
+            ));
+        }
+        Ok(ids.len() as i64)
     }
 
     async fn recorded_event(
@@ -4051,6 +4485,32 @@ impl JobsRepository for InMemoryJobs {
         Ok(state.station_receipts.get(&request_id).cloned())
     }
 
+    async fn record_empty_pull(
+        &self,
+        // Nothing here waits behind another writer, so no budget is spent.
+        _ingress: Option<&crate::station_claim::AuthenticatedSelectionIngress>,
+        request_id: uuid::Uuid,
+        receipt: crate::station_claim::SelectionReceipt,
+        event: boss_core::event::Event,
+    ) -> Result<crate::station_claim::SelectionReceipt, JobsError> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| JobsError::Storage("selection state unavailable".into()))?;
+        if let Some(original) = state.station_receipts.get(&request_id) {
+            return Ok(original.clone());
+        }
+        // Under the state lock, as a claim's receipt and facts are, so no
+        // reader sees the receipt without its fact or the fact without it.
+        let mut recorded = self
+            .recorded
+            .lock()
+            .map_err(|_| JobsError::Storage("event log unavailable".into()))?;
+        state.station_receipts.insert(request_id, receipt.clone());
+        recorded.push(event);
+        Ok(receipt)
+    }
+
     async fn claim_station_head_at(
         &self,
         context: &crate::station_claim::SelectionContext,
@@ -4074,6 +4534,12 @@ impl JobsRepository for InMemoryJobs {
             let bay = self
                 .bay_count(protocol.as_ref(), &context.validated_step.id, actor)
                 .await?;
+            let feed_workflows = self
+                .feed_workflows_for_claim(
+                    &context.validated_step.id,
+                    context.claim_station_id().as_deref(),
+                )
+                .await?;
             return self.claim_station_fixture_at(
                 context,
                 actor,
@@ -4082,6 +4548,7 @@ impl JobsRepository for InMemoryJobs {
                 events,
                 protocol.as_ref(),
                 bay.as_ref(),
+                &feed_workflows,
             );
         }
         self.claim_station_native_at(context, actor, displaceable, stamp, events)
@@ -4099,6 +4566,10 @@ impl JobsRepository for InMemoryJobs {
     ) -> Result<Step, JobsError> {
         let protocol = self.resource_protocol(step_id).await?;
         let bay = self.bay_count(protocol.as_ref(), step_id, actor).await?;
+        let station = crate::flow_resources::claim_station_of(events);
+        let feed_workflows = self
+            .feed_workflows_for_claim(step_id, station.as_deref())
+            .await?;
         let (claimed, facts, mut recorded) = {
             let mut state = self.inner.lock().expect("poisoned");
             let mut recorded = self
@@ -4121,6 +4592,13 @@ impl JobsRepository for InMemoryJobs {
                 .get(&step_key(step_id))
                 .cloned()
                 .ok_or(JobsError::StepNotFound(*step_id))?;
+            let feed_pass = self.admit_builder_feed_in_state(
+                &state,
+                &before,
+                station.as_deref(),
+                &feed_workflows,
+                stamp.timestamp,
+            )?;
             let mut pools = self.resource_pools.resource_lock()?;
             let resource = match crate::flow_resources_memory::prepare(
                 &pools,
@@ -4129,7 +4607,7 @@ impl JobsRepository for InMemoryJobs {
                 actor,
                 self.agent_classes.get(actor).map(String::as_str),
                 &self.station_rows,
-                crate::flow_resources::claim_station_of(events).as_deref(),
+                station.as_deref(),
                 state.jobs.get(&job_key(&before.job_id)),
                 stamp.timestamp,
             ) {
@@ -4145,6 +4623,9 @@ impl JobsRepository for InMemoryJobs {
                 Err(error) => return Err(error),
             };
             let fresh = crate::flow_resources_memory::attach(&mut claimed, resource.as_ref())?;
+            if let Some(pass) = feed_pass {
+                crate::station_feed::record_pass(&mut claimed, pass);
+            }
             if resource.is_some() {
                 claimed.sign_offs = before.sign_offs.clone();
                 invalidated =
@@ -4269,26 +4750,67 @@ impl JobsRepository for InMemoryJobs {
             .collect())
     }
 
+    async fn open_feed_runs(&self) -> Result<Vec<crate::station_feed::OpenFeedRun>, JobsError> {
+        use crate::agent_budget::RUN_KIND;
+        use crate::station_feed::OpenFeedRun;
+
+        let mut state = self.inner.lock().expect("poisoned");
+        if state
+            .unreadable_job_pages
+            .contains(&(RUN_KIND.to_owned(), 0))
+        {
+            return Err(JobsError::Storage("open agent-run list unreadable".into()));
+        }
+        let ids: BTreeSet<_> = state
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.kind == RUN_KIND && job.status == JobStatus::Open)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for id in &ids {
+            note_steps_read(&mut state, id)?;
+        }
+        let mut building = HashMap::<String, Vec<&Step>>::new();
+        let mut steps: Vec<&Step> = state.steps.values().collect();
+        steps.sort_by_key(|step| (step.sort_order, step.id.to_string()));
+        for step in steps {
+            let id = step.job_id.to_string();
+            if !ids.contains(&id) {
+                continue;
+            }
+            let rows = building.entry(id).or_default();
+            match step.spec_slug.as_deref() {
+                Some(crate::car_release::BUILDING_SLUG)
+                    if rows
+                        .iter()
+                        .filter(|row| {
+                            row.spec_slug.as_deref() == Some(crate::car_release::BUILDING_SLUG)
+                        })
+                        .count()
+                        < 2 =>
+                {
+                    rows.push(step)
+                }
+                // The verdict carries an urgent pass past the building
+                // (review a60f68f4 F1), read as the PostgreSQL adapter does.
+                Some(crate::station_feed::VERDICT_SLUG) => rows.push(step),
+                _ => {}
+            }
+        }
+        Ok(ids
+            .iter()
+            .map(|id| (id, &state.jobs[id]))
+            .map(|(id, job)| OpenFeedRun::from_rows(job, building.remove(id).unwrap_or_default()))
+            .collect())
+    }
+
     async fn list_steps_versioned(
         &self,
         job_id: &JobId,
     ) -> Result<Vec<(Step, StepVersion)>, JobsError> {
         let mut state = self.inner.lock().expect("poisoned");
         let job_key = job_id.to_string();
-        *state.steps_reads.entry(job_key.clone()).or_default() += 1;
-        if state.unreadable_steps.contains(&job_key) {
-            return Err(JobsError::Storage(format!(
-                "steps of job {job_key} unreadable (injected by fail_steps_read)"
-            )));
-        }
-        if let Some(left) = state.steps_reads_left.get_mut(&job_key) {
-            if *left == 0 {
-                return Err(JobsError::Storage(format!(
-                    "steps of job {job_key} unreadable (injected by fail_steps_read_after)"
-                )));
-            }
-            *left -= 1;
-        }
+        note_steps_read(&mut state, &job_key)?;
         let mut steps: Vec<(Step, StepVersion)> = state
             .steps
             .iter()
@@ -4671,6 +5193,8 @@ fn prepare_claim_in_state(
     existing.status = StepStatus::Active;
     // A claimed step is no longer held for resources (44e1e770 C3).
     existing.metadata = crate::held_for_resources::without(&existing.metadata);
+    // Nor passed over by station pulls (review 487bd417 B2).
+    existing.metadata = crate::step_release::without_pull_refusal(&existing.metadata);
     existing.metadata = crate::records_before_claim::closed_by_claim(
         &existing.metadata,
         &serde_json::to_value(stamp.timestamp).unwrap_or_default(),

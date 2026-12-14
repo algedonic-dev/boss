@@ -34,7 +34,8 @@ Measured on backlog 21679131: 47 department retros and 6 protocol retros
 stood open with nothing that could close them. No authority widened: its
 only write is the two supersession keys on the older packet.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "daily", anchor_date = "2026-11-30" }
 [[rule.do]]
 handler = "jobs.supersede_by_next"

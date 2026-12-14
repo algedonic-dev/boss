@@ -1,0 +1,79 @@
+# ---------------------------------------------------------------------------
+# What a build host can hold, and what the platform itself already asks of
+# it, before any station's row books work there (backlog ef0c2ab9).
+#
+# WHY THIS FILE EXISTS. The host pools (infra/platform/pools/host+*.toml)
+# count a box's raw cores. On w-1 the estate station holds the platform's
+# share of them (9 vCPU, estate.toml version 3, the dev pod's 4.3 among
+# it). On w-4 no station holds one, and on neither host does any row count
+# memory. From 2026-12-12 20:31Z three workers were admitted onto w-4 and
+# refused by the scheduler there: "0/7 nodes are available: 1 Insufficient
+# memory, 6 node(s) didn't match Pod's node affinity/selector".
+#
+# WHAT READS IT. The pin
+# crates/core/boss-testing/tests/a_build_host_holds_what_its_rows_admit.rs,
+# which adds to each host's `[[host.pod]]` rows the pods the station rows
+# admit there, each request read from the file that defines the pod, and
+# holds the sum to `allocatable` in CPU and in memory. No service reads it:
+# admission still books CPU alone.
+#
+# A READING, NOT A DECISION. Every figure is copied from a `node-pods`
+# ops-request, named beside it with the time it was read. These are the
+# scheduler's numbers (allocatable and requests), never use, and they go
+# stale: read the node again before relying on one, and change the figure
+# and its source together.
+#
+# THE DEV POD (4.3 vCPU, 8.56Gi, infra/cluster/manifests/boss-dev.yaml) may
+# stand on either host: its manifest prefers a build node and names none.
+# `dev_pod_fits_beside_full_rows` says whether the host holds it beside
+# everything its rows admit at once, and the pin refuses an answer the
+# numbers do not give. On w-4 the answer is FALSE, and the dev pod has stood
+# there since 2026-12-12T12:38Z: the rows admit one gate, one check and two
+# workers, 28.01Gi with the platform's pods, and 36.57Gi with the dev pod, of
+# 30.5Gi (21.04 of 19.95 vCPU). So the check lane and the gate bay together
+# leave a builder admitted there no room. Two changes would make it true, and
+# each is a decision this file does not take: stand the dev pod on w-1, whose
+# rows were sized with it there (61.57 of 62.22Gi, 30.98 of 31.95 vCPU), or
+# admit less to w-4.
+#
+# WHAT IT LEAVES OUT, so nobody reads it as the whole of a node:
+#   - pods that come and go or may stand on any node: the conductor (0.1
+#     vCPU, 256Mi; on w-4 at this reading, on cp-2 on 2026-12-13) and the
+#     scheduled Jobs (the playground crawl asks 1.05 vCPU and 2.06Gi);
+#   - the DaemonSet pods that request nothing (cilium-envoy, Longhorn's
+#     engine-image, csi-plugin and manager).
+# ---------------------------------------------------------------------------
+
+[[host]]
+node = "w-1"
+allocatable = { cpu = 31.95, memory_gib = 62.22 }
+read_at = "2026-12-06T01:56:02Z"
+read_from = "ops-request acd8a033-9b36-4095-b65b-e1dff905bc91 (node-pods w-1)"
+dev_pod_fits_beside_full_rows = true
+
+[[host.pod]]
+name = "longhorn instance-manager"
+cpu = 3.83
+memory_gib = 0.0
+
+[[host.pod]]
+name = "cilium"
+cpu = 0.1
+memory_gib = 0.01
+
+[[host]]
+node = "w-4"
+allocatable = { cpu = 19.95, memory_gib = 30.5 }
+read_at = "2026-12-08T07:14:51Z"
+read_from = "ops-request 3eaa210d-d4e7-41cc-83f1-c150f9bcc0d4 (node-pods w-4)"
+dev_pod_fits_beside_full_rows = false
+
+[[host.pod]]
+name = "longhorn instance-manager"
+cpu = 2.39
+memory_gib = 0.0
+
+[[host.pod]]
+name = "cilium"
+cpu = 0.1
+memory_gib = 0.01

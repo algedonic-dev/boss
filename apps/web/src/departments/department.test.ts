@@ -269,6 +269,15 @@ describe('the two reads', () => {
     expect(parseJobsPage({ data: [], total: 0 })).toEqual({ rows: [], total: 0 });
   });
 
+  // Car 2b-2b-1 of design 67f17da0 (2026-12-07): the next car serves the
+  // priority as a NUMBER (D1), and this read refused a row whose priority
+  // was not a string, so every department table would have read as
+  // failed the day it landed.
+  it('a row whose priority is a number 0..1000 parses as a stored word does', () => {
+    const page = parseJobsPage({ data: [{ ...job('a', 'open', []), priority: 800 }], total: 1 });
+    expect(page.rows[0]?.priority).toBe(800);
+  });
+
   it('a malformed or contradictory counted envelope is unread, never an empty department', () => {
     for (const raw of [null, { data: 'nope' }, { data: [] }, { data: [], total: 'unknown' },
       { data: [null], total: 1 }, { data: [{}], total: 1 },
@@ -284,6 +293,7 @@ describe('the two reads', () => {
       { ...good, subject: { subject_kind: 'custom', id: '' } },
       { ...good, opened_on: '' },
       { ...good, priority: undefined },
+      { ...good, priority: 1001 },
       { ...good, steps: undefined },
       { ...good, steps: [{ ...step('ready'), status: 'unknown' }] },
       { ...good, steps: [{ ...step('ready'), id: '' }] },

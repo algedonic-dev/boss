@@ -32,16 +32,20 @@
 //! key, `returned_for_red`, with the red gate-run as `gate_run: {id,
 //! branch}` beside the failing `checks`, the head and the main it judged;
 //! the next builder's brief prints the step's metadata verbatim, so the
-//! repair starts from the red.
+//! repair starts from the red. It REPLACES what stood under that key, so
+//! when it released no claim itself it keeps when the last one ended
+//! (`claim_ended_at`): the CHANGES return reads there whether a
+//! nomination on the build is spent (backlog 36ff8331).
 
 use super::jobs_changes_return_the_build::{
-    Returned, plan_by, read_job, return_build, short, text,
+    Returned, build_step, plan_by, read_job, return_build, short, text,
 };
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value as ArgValue;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
 use boss_jobs::car_release;
 use boss_jobs::dock_red::{self, RegateRed};
+use boss_jobs::step_release::{CLAIM_ENDED_AT, claim_ended_at};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
@@ -193,14 +197,27 @@ impl Handler for JobsDockRedReturnsTheBuild {
             return Ok(());
         };
         let at = ctx.firing_instant().ok().map(|t| t.to_rfc3339());
-        let note =
-            |released: Option<&str>| note_body(&car, &item_id, &red, released, at.as_deref(), rule);
+        // A dock red nominates nobody: only a CHANGES verdict goes back
+        // to its builder's seat (be65f8ef); this return is unchanged.
+        let replaced = build_step(&item)
+            .and_then(|s| s.pointer(&format!("/metadata/{NOTE_KEY}")))
+            .and_then(claim_ended_at);
+        let note = |released: Option<&str>, _: Result<&str, &str>| {
+            let mut body = note_body(&car, &item_id, &red, released, at.as_deref(), rule);
+            if released.is_none()
+                && let Some(ended) = replaced
+            {
+                body[NOTE_KEY][CLAIM_ENDED_AT] = json!(ended);
+            }
+            body
+        };
         match return_build(
             &self.client,
             self.base(),
             rule,
             &item_id,
             plan_by(&item, |step| noted(step, &red)),
+            None,
             note,
         )
         .await?
@@ -209,7 +226,12 @@ impl Handler for JobsDockRedReturnsTheBuild {
                 tracing::info!(rule, car = %car_id, item = %item_id,
                     "jobs.dock_red_returns_the_build: left the build: {why}");
             }
-            Returned::Noted { released } => {
+            Returned::Nominated(seat) => {
+                tracing::warn!(rule, car = %car_id, item = %item_id, seat = %seat,
+                    "jobs.dock_red_returns_the_build: a return that nominates nobody \
+                     answered a nomination");
+            }
+            Returned::Noted { released, .. } => {
                 tracing::info!(rule, car = %car_id, item = %item_id, gate_run = %red.gate_run,
                     released = released.as_deref().unwrap_or("nobody"),
                     "jobs.dock_red_returns_the_build: returned the item's build to its station \

@@ -17,6 +17,7 @@ pub(super) const HANDLED_RESOURCE_KINDS: &[&str] = &[
     crate::pools::RETIRED,
     crate::resource_leases::IDENTITY_BOUND,
     crate::resource_leases::LEASE_EXPIRED,
+    crate::resource_leases::LEASE_RENEWED,
     crate::resource_leases::STOCK_RETURNED,
 ];
 pub(super) fn unknown_resource(fact: &SequencedFact) -> Result<bool, ClaimsError> {
@@ -77,7 +78,7 @@ mod legacy_pool_tests {
                     payload: payload.to_string(),
                     original_group: None,
                 };
-                let rows = super::projected_rows(&fact, None, None, None, None)
+                let rows = super::projected_rows(&fact, None, None, None, None, None)
                     .unwrap_or_else(|why| panic!("legacy {class} {kind} must fold: {why}"));
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].body["declaration"]["name"], payload["name"]);
@@ -87,6 +88,179 @@ mod legacy_pool_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod runless_expiry_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    const JOB: &str = "00000000-0000-4000-8000-000000000001";
+    const STEP: &str = "00000000-0000-4000-8000-000000000002";
+    const STATION: &str = "00000000-0000-4000-8000-000000000003";
+    const CLAIM: &str = "00000000-0000-4000-8000-000000000004";
+    const HOLDER: &str = "agent-builder";
+
+    fn started() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()
+    }
+
+    fn row(kind: &str, key: &str, body: Value) -> Row {
+        Row {
+            kind: kind.into(),
+            key: key.into(),
+            seq: 8,
+            at: started(),
+            body,
+        }
+    }
+
+    fn activation() -> Vec<Row> {
+        vec![
+            row("job", JOB, json!({"status": "open"})),
+            row(
+                "step",
+                STEP,
+                json!({
+                    "job_id": JOB, "status": "active", "holder": HOLDER, "since": started(),
+                    "executor_kind": "robot", "activation_seq": 7, "run": null,
+                    "resource_claim": null
+                }),
+            ),
+            row(
+                "station-claim",
+                STEP,
+                json!({
+                    "job_id": JOB, "holder": HOLDER, "activation_seq": 7, "claim": null,
+                    "station": "build", "station_id": STATION
+                }),
+            ),
+        ]
+    }
+
+    fn acquisition(rows: &mut Vec<Row>, bind_identity: bool) {
+        let claim = json!({
+            "version": 2, "id": CLAIM, "step_id": STEP, "job_id": JOB,
+            "generation": 1, "holder": HOLDER, "workflow_kind": "fixture", "workflow_version": 1,
+            "bill": {"vcpu": "1"}, "allocations": [{"pool": "vcpu", "version": 1, "amount": "1"}],
+            "observed": [{"pool": "vcpu", "version": 1, "amount": "1", "held": "0",
+                "capacity": {"state": "configured", "amount": "2"}, "stock": false}],
+            "claimed_at": started(), "resolved_duration_ms": 3_600_000,
+            "lease_until": started() + chrono::TimeDelta::hours(2)
+        });
+        rows[1].body["resource_claim"] = claim.clone();
+        rows[2].body["claim"] = claim.clone();
+        let binding = bind_identity.then(|| {
+            json!({
+                "acquisition": CLAIM, "generation": 1,
+                "identity": {"namespace": "fixture", "job_uid": uuid::Uuid::from_u128(9),
+                    "pvc_uid": uuid::Uuid::from_u128(10), "run_id": uuid::Uuid::from_u128(11)}
+            })
+        });
+        rows.push(row(
+            "acquisition",
+            CLAIM,
+            json!({"claim": claim, "active": true, "binding": binding}),
+        ));
+    }
+
+    fn claim(rows: Vec<Row>, at: DateTime<Utc>) -> Value {
+        let cursor = ProjectionCursor {
+            generation: 1,
+            through: 8,
+        };
+        let view = reading(
+            rows,
+            cursor.through,
+            at,
+            24,
+            at + chrono::TimeDelta::hours(1),
+            projection_basis(cursor, None, None, RetentionReading::default()),
+        )
+        .unwrap();
+        assert_eq!(view.claims.len(), 1);
+        serde_json::to_value(&view.claims[0]).unwrap()
+    }
+
+    #[test]
+    fn runless_expiry_uses_the_audit_cut_and_names_the_exact_activation() {
+        let age_deadline = started() + chrono::TimeDelta::hours(24);
+        let before = claim(activation(), age_deadline - chrono::TimeDelta::seconds(1));
+        assert!(before["runless_claim_expiry"].is_null());
+        assert!(claim(activation(), age_deadline)["runless_claim_expiry"].is_null());
+        let due = claim(activation(), age_deadline + chrono::TimeDelta::seconds(1));
+        assert_eq!(
+            due["runless_claim_expiry"],
+            json!({"activation_seq": 7, "station_id": STATION})
+        );
+
+        let mut billed = activation();
+        acquisition(&mut billed, false);
+        let lease_end = started() + chrono::TimeDelta::hours(2);
+        assert!(claim(billed.clone(), lease_end - chrono::TimeDelta::seconds(1))
+            ["runless_claim_expiry"].is_null());
+        assert_eq!(
+            claim(billed, lease_end)["runless_claim_expiry"],
+            json!({"activation_seq": 7, "station_id": STATION})
+        );
+    }
+
+    #[test]
+    fn runless_expiry_does_not_infer_or_reuse_missing_activation_evidence() {
+        let at = started() + chrono::TimeDelta::hours(25);
+        let mut non_robot = activation();
+        non_robot[1].body["executor_kind"] = json!("automaton");
+        let mut inferred = activation();
+        inferred[1].body["executor_kind"] = Value::Null;
+        let mut older_receipt = activation();
+        older_receipt[2].body["activation_seq"] = json!(6);
+        let mut native_identity = activation();
+        acquisition(&mut native_identity, true);
+        for (why, rows) in [
+            ("recorded automaton", non_robot),
+            ("inferred robot", inferred),
+            ("older station receipt", older_receipt),
+            ("native identity-bound acquisition", native_identity),
+        ] {
+            let read = claim(rows, at);
+            assert!(read["runless_claim_timing"].is_null(), "{why}: {read}");
+            assert!(read["runless_claim_expiry"].is_null(), "{why}: {read}");
+        }
+
+        let mut unnamed_station = activation();
+        unnamed_station[2].body["station_id"] = Value::Null;
+        let read = claim(unnamed_station, at);
+        assert!(read["runless_claim_timing"].is_object());
+        assert!(read["runless_claim_expiry"].is_null());
+
+        let mut linked_run = activation();
+        linked_run[1].body["run"] = json!("00000000-0000-4000-8000-000000000008");
+        let read = claim(linked_run, at);
+        assert!(read["runless_claim_timing"].is_null());
+        assert!(read["runless_claim_expiry"].is_null());
+    }
+}
+
+fn runless_expiry_evidence(
+    timing: RunlessClaimTiming,
+    activation_seq: Option<i64>,
+    station_id: Option<&str>,
+    cut: i64,
+    at: DateTime<Utc>,
+) -> Option<RunlessClaimExpiry> {
+    let elapsed = match timing {
+        RunlessClaimTiming::ResourceLease(deadline) => deadline <= at,
+        RunlessClaimTiming::ClaimAgeFallback(deadline) => deadline < at,
+    };
+    if !elapsed {
+        return None;
+    }
+    Some(RunlessClaimExpiry {
+        activation_seq: activation_seq.filter(|seq| (1..=cut).contains(seq))?,
+        station_id: station_id.filter(|id| !id.trim().is_empty())?.to_owned(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Row {
     pub kind: String,
@@ -101,6 +275,7 @@ pub(super) struct State {
     pub pruned_through: i64,
     pub source: Option<SourceObservation>,
     pub source_failed: Option<DateTime<Utc>>,
+    pub retention: RetentionReading,
     pub head: Option<(i64, DateTime<Utc>)>,
     /// When each retained fact was recorded: the clock retention prunes
     /// facts by. It was `cuts`, one entry per fact AND per batch head, the
@@ -186,6 +361,7 @@ fn executor_kind_of(
 
 pub(super) fn projected_rows(
     fact: &SequencedFact,
+    old_job: Option<&Row>,
     old_step: Option<&Row>,
     old_claim: Option<&Row>,
     old_pool: Option<&Row>,
@@ -238,7 +414,10 @@ pub(super) fn projected_rows(
                 serde_json::json!({"declaration":pool,"capacity_since":capacity_since}),
             )])
         }
-        "jobs.job.created" | "jobs.job.updated" => {
+        // A close too large to carry its row (backlog 0dae5378) is a delta:
+        // its status is the packet's, and the opening it does not carry
+        // stays the one an earlier state event recorded.
+        "jobs.job.created" | "jobs.job.updated" | crate::events::JOB_CLOSED_OVER_BOUND => {
             let value: Value =
                 serde_json::from_str(&fact.payload).map_err(|e| unread(e.to_string()))?;
             let id = value["id"]
@@ -247,10 +426,15 @@ pub(super) fn projected_rows(
             let status = value["status"]
                 .as_str()
                 .ok_or_else(|| unread("job fact has no status"))?;
+            let opened_at = if fact.kind == crate::events::JOB_CLOSED_OVER_BOUND {
+                old_job.map_or(Value::Null, |old| old.body["packet_opened_at"].clone())
+            } else {
+                value["opened_at"].clone()
+            };
             Ok(vec![make(
                 "job",
                 id.into(),
-                serde_json::json!({"status":status,"packet_opened_at":value["opened_at"]}),
+                serde_json::json!({"status":status,"packet_opened_at":opened_at}),
             )])
         }
         "jobs.step.created" | "jobs.step.updated" => {
@@ -302,6 +486,21 @@ pub(super) fn projected_rows(
             };
             let continuing = old_step
                 .is_some_and(|old| old.body["status"] == "active" && old.body["holder"] == holder);
+            // Keep the owning run only for the activation that recorded
+            // it. A later metadata event does not repeat the claim fact.
+            let building_claim_run = match value.get(crate::events::BUILDING_CLAIM_RUN_KEY) {
+                Some(run)
+                    if status == "active" && holder.is_string() && run.as_str() == Some(job) =>
+                {
+                    Some(run)
+                }
+                Some(_) => return Err(unread("building claim run does not match its activation")),
+                None if status == "active" && continuing => old_step
+                    .and_then(|old| old.body.get("building_claim_run"))
+                    .filter(|run| run.as_str() == Some(job)),
+                None => None,
+            };
+            let run = building_claim_run.unwrap_or(&value["metadata"][crate::agent_runs::EDGE_KEY]);
             // The audit sequence of the fact that STARTED this activation,
             // kept across the holder's later writes (backlog 971a6190). A
             // claim with neither an original transaction nor a resource
@@ -320,7 +519,7 @@ pub(super) fn projected_rows(
                 "step",
                 id.into(),
                 serde_json::json!({"job_id":job,"status":status,"holder":holder,
-                "since":since,"run":value["metadata"][crate::agent_runs::EDGE_KEY],
+                "since":since,"run":run,"building_claim_run":building_claim_run,
                 "executor_kind":executor_kind,
                 "activation_group":activation_group,
                 "activation_seq":activation_seq,
@@ -400,7 +599,14 @@ pub(super) fn projected_rows(
             let mut claimed = fact.clone();
             claimed.kind = crate::events::STEP_UPDATED.into();
             claimed.payload = serde_json::to_string(step).map_err(|e| unread(e.to_string()))?;
-            let mut rows = projected_rows(&claimed, old_step, old_claim, old_pool, old_unknown)?;
+            let mut rows = projected_rows(
+                &claimed,
+                old_job,
+                old_step,
+                old_claim,
+                old_pool,
+                old_unknown,
+            )?;
             rows.push(make(
                 "station-claim",
                 id.into(),
@@ -487,6 +693,7 @@ pub(super) fn projected_rows(
         }
         crate::resource_leases::IDENTITY_BOUND
         | crate::resource_leases::LEASE_EXPIRED
+        | crate::resource_leases::LEASE_RENEWED
         | crate::resource_leases::STOCK_RETURNED => {
             use crate::resource_leases as leases;
             let value: Value =
@@ -566,9 +773,23 @@ pub(super) fn projected_rows(
                         return Err(unread("acquisition identity bound twice"));
                     }
                     body["binding"] = serde_json::json!(binding);
+                } else if fact.kind == leases::LEASE_RENEWED {
+                    // RENEWED BY ITS RUN'S PROGRESS (design 4b7a304d D1):
+                    // the claim stays frozen; the live deadline moves.
+                    let progress_at: DateTime<Utc> =
+                        serde_json::from_value(value["progress_at"].clone())
+                            .map_err(|e| unread(e.to_string()))?;
+                    let until: DateTime<Utc> = serde_json::from_value(value["lease_until"].clone())
+                        .map_err(|e| unread(e.to_string()))?;
+                    leases::validate_renewal(&claim, progress_at, until, observed)
+                        .map_err(unread)?;
+                    body["renewed_until"] = serde_json::json!(until);
                 } else {
-                    if claim.lease_until.is_none_or(|until| until > observed) {
-                        return Err(unread("expiry precedes frozen lease deadline"));
+                    let renewed: Option<DateTime<Utc>> =
+                        serde_json::from_value(body["renewed_until"].clone())
+                            .map_err(|e| unread(e.to_string()))?;
+                    if leases::live_deadline(&claim, renewed).is_none_or(|until| until > observed) {
+                        return Err(unread("expiry precedes its live lease deadline"));
                     }
                     let stock: Vec<leases::StockObligation> =
                         serde_json::from_value(value["stock_obligations"].clone())
@@ -646,7 +867,7 @@ pub(super) fn projected_rows(
             };
             let reason: crate::flow_resources::Refusal =
                 serde_json::from_value(reason).map_err(|e| unread(e.to_string()))?;
-            if crate::flow_resources::plan(&reason.observed).err().as_ref() != Some(&reason) {
+            if !reason.follows_from_its_evidence() {
                 return Err(unread("refusal differs from its complete decision vector"));
             }
             let step_id = step["id"]
@@ -737,6 +958,7 @@ pub(super) fn reading(
                 pool: Some(pool),
                 reserved: Amount::zero(),
                 failed_reservations: 0,
+                refusals_by_reason: BTreeMap::new(),
                 releases: 0,
                 state: if unknown {
                     RegionState::Attention
@@ -797,16 +1019,25 @@ pub(super) fn reading(
                 .map(|r| obligations(&r.body))
                 .transpose()?
                 .unwrap_or_default();
-            let remaining = acquisition
+            // The LIVE deadline: a renewal by the run's progress moves it
+            // past the claim's frozen one (design 4b7a304d D1).
+            let renewed: Option<DateTime<Utc>> = reserved
+                .map(|r| serde_json::from_value(r.body["renewed_until"].clone()))
+                .transpose()
+                .map_err(|e| unread(e.to_string()))?
+                .flatten();
+            // One deadline for both readers below, lease_remaining and
+            // runless_claim_timing (review 7d105f3f F3).
+            let deadline = acquisition
                 .as_ref()
-                .and_then(|c| c.lease_until)
-                .map(|until| {
-                    if expired {
-                        0
-                    } else {
-                        until.signed_duration_since(at).num_seconds().max(0)
-                    }
-                });
+                .and_then(|c| crate::resource_leases::live_deadline(c, renewed));
+            let remaining = deadline.map(|until| {
+                if expired {
+                    0
+                } else {
+                    until.signed_duration_since(at).num_seconds().max(0)
+                }
+            });
             let run: Option<String> = serde_json::from_value(row.body["run"].clone())
                 .map_err(|e| unread(format!("recorded run edge: {e}")))?;
             let packet_opened_at: Option<DateTime<Utc>> =
@@ -846,6 +1077,8 @@ pub(super) fn reading(
                         .map_err(|e| unread(e.to_string()))
                 })
                 .transpose()?;
+            let station_id =
+                matched_station.and_then(|receipt| receipt.body["station_id"].as_str());
             let missing = |body: &Value, key: &str| {
                 if body.get(key).is_some() {
                     "not-recorded"
@@ -857,6 +1090,36 @@ pub(super) fn reading(
             let holder = row.body["holder"].as_str().map(str::to_owned);
             let (executor_kind, executor_kind_basis) =
                 executor_kind_of(&row.body, holder.as_deref())?;
+            let since: DateTime<Utc> = serde_json::from_value(row.body["since"].clone())
+                .map_err(|e| unread(e.to_string()))?;
+            // Use the receipt already bound to this activation. Older rows
+            // without a recorded run or acquisition field leave timing unread.
+            let runless_claim_timing = if row.body.get("run").is_some_and(Value::is_null)
+                && holder.is_some()
+                && executor_kind == Some(boss_core::actor::ExecutorKind::Robot)
+                && executor_kind_basis.as_deref() == Some("recorded")
+                && matched_station.is_some()
+                && binding.is_none()
+            {
+                match &acquisition {
+                    Some(_) => deadline.map(RunlessClaimTiming::ResourceLease),
+                    None if row.body.get("resource_claim").is_some_and(Value::is_null) => since
+                        .checked_add_signed(chrono::TimeDelta::hours(24))
+                        .map(RunlessClaimTiming::ClaimAgeFallback),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let runless_claim_expiry = runless_claim_timing.and_then(|timing| {
+                runless_expiry_evidence(
+                    timing,
+                    row.body["activation_seq"].as_i64(),
+                    station_id,
+                    cut,
+                    at,
+                )
+            });
             claims.push(OpenClaim {
                 step_id: row.key.clone(),
                 job_id: job.into(),
@@ -865,6 +1128,12 @@ pub(super) fn reading(
                 executor_kind_basis,
                 run_unavailable: run.is_none().then(|| missing(&row.body, "run")),
                 run,
+                // The read fills it from the run packets (design 834c9d5e D3).
+                run_open: None,
+                // So does what holds a closed run's claim (item 740b25b2).
+                held_for: None,
+                runless_claim_timing,
+                runless_claim_expiry,
                 station_unavailable: station.is_none().then(|| {
                     if station_receipt.is_some() {
                         "unmatched-claim-receipt".to_owned()
@@ -873,8 +1142,7 @@ pub(super) fn reading(
                     }
                 }),
                 station,
-                station_id: matched_station
-                    .and_then(|receipt| receipt.body["station_id"].as_str().map(str::to_owned)),
+                station_id: station_id.map(str::to_owned),
                 station_resolution: matched_station.and_then(|receipt| {
                     receipt.body["station_resolution"]
                         .as_str()
@@ -895,8 +1163,7 @@ pub(super) fn reading(
                     .map(|c| c.allocations.clone())
                     .unwrap_or_default(),
                 resource_acquisition: acquisition,
-                since: serde_json::from_value(row.body["since"].clone())
-                    .map_err(|e| unread(e.to_string()))?,
+                since,
                 lease_remaining: remaining,
                 lease_unavailable: if remaining.is_some() {
                     String::new()
@@ -971,19 +1238,11 @@ pub(super) fn reading(
         .filter(|o| o.returned_by.is_none())
         .collect();
     demanded.extend(retained_stock.iter().map(|o| o.allocation.pool.clone()));
-    for metric in &rows {
-        if metric.kind == "metrics" {
-            demanded.insert(metric.key.clone());
-        }
-        if metric.kind == "refusal" && metric.at >= at - chrono::Duration::hours(hours) {
-            demanded.insert(
-                metric.body["reason"]["pool"]
-                    .as_str()
-                    .ok_or_else(|| unread("refusal pool missing"))?
-                    .into(),
-            );
-        }
-    }
+    demanded.extend(
+        rows.iter()
+            .filter(|r| r.kind == "metrics")
+            .map(|r| r.key.clone()),
+    );
     for key in demanded {
         if !pools.iter().any(|p| p.pool_key == key) {
             pools.push(PoolReading {
@@ -991,6 +1250,7 @@ pub(super) fn reading(
                 pool: None,
                 reserved: Amount::zero(),
                 failed_reservations: 0,
+                refusals_by_reason: BTreeMap::new(),
                 releases: 0,
                 state: RegionState::Attention,
                 band: Some("pool-declaration-unavailable".into()),
@@ -1012,44 +1272,30 @@ pub(super) fn reading(
                 ),
         )
         .map_err(unread)?;
-        pool.releases = rows
-            .iter()
-            .filter(|r| {
-                r.kind == "release"
-                    && r.at >= at - chrono::Duration::hours(hours)
-                    && r.body["allocations"]
-                        .as_array()
-                        .is_some_and(|xs| xs.iter().any(|x| x["pool"] == pool.pool_key))
-            })
-            .count() as u64;
-        pool.failed_reservations = rows
-            .iter()
-            .filter(|r| {
-                r.kind == "refusal"
-                    && r.at >= at - chrono::Duration::hours(hours)
-                    && r.body["reason"]["pool"] == pool.pool_key
-            })
-            .count() as u64;
         for metric in rows
             .iter()
             .filter(|r| r.kind == "metrics" && r.key == pool.pool_key)
         {
-            pool.releases = pool
-                .releases
-                .checked_add(
-                    metric.body["releases"]
-                        .as_u64()
-                        .ok_or_else(|| unread("invalid release count"))?,
-                )
-                .ok_or_else(|| unread("release count overflow"))?;
-            pool.failed_reservations = pool
-                .failed_reservations
-                .checked_add(
-                    metric.body["refusals"]
-                        .as_u64()
-                        .ok_or_else(|| unread("invalid refusal count"))?,
-                )
-                .ok_or_else(|| unread("refusal count overflow"))?;
+            let count = metric.body["count"]
+                .as_u64()
+                .ok_or_else(|| unread("invalid pool metric count"))?;
+            match metric.body.get("reason") {
+                Some(Value::String(reason)) if !reason.is_empty() => {
+                    if pool
+                        .refusals_by_reason
+                        .insert(reason.clone(), count)
+                        .is_some()
+                    {
+                        return Err(unread("duplicate refusal reason in pool metrics"));
+                    }
+                    pool.failed_reservations = pool
+                        .failed_reservations
+                        .checked_add(count)
+                        .ok_or_else(|| unread("refusal count overflow"))?;
+                }
+                Some(Value::Null) => pool.releases = count,
+                _ => return Err(unread("invalid reason in pool metrics")),
+            }
         }
         if let Some(PoolSpec {
             capacity: crate::pools::PoolCapacity::Configured { amount },
@@ -1226,7 +1472,7 @@ fn reference_rows(
                         || acquisitions.contains(r.key.as_str())))
         })
         .collect();
-    let mut metrics: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut metrics: BTreeMap<(&str, Option<&str>), u64> = BTreeMap::new();
     for row in rows
         .iter()
         .filter(|r| r.at >= at - chrono::Duration::hours(hours))
@@ -1235,7 +1481,10 @@ fn reference_rows(
             let key = row.body["reason"]["pool"]
                 .as_str()
                 .ok_or_else(|| unread("refusal pool missing"))?;
-            let count = &mut metrics.entry(key).or_default().1;
+            let reason = row.body["reason"]["reason"]
+                .as_str()
+                .ok_or_else(|| unread("refusal reason missing"))?;
+            let count = metrics.entry((key, Some(reason))).or_default();
             *count = count
                 .checked_add(1)
                 .ok_or_else(|| unread("refusal count overflow"))?;
@@ -1248,7 +1497,7 @@ fn reference_rows(
                 let key = allocation["pool"]
                     .as_str()
                     .ok_or_else(|| unread("release pool missing"))?;
-                let count = &mut metrics.entry(key).or_default().0;
+                let count = metrics.entry((key, None)).or_default();
                 *count = count
                     .checked_add(1)
                     .ok_or_else(|| unread("release count overflow"))?;
@@ -1258,19 +1507,22 @@ fn reference_rows(
     if metrics.len() > 4096
         || metrics
             .keys()
-            .try_fold(0usize, |n, key| n.checked_add(key.len()))
+            .try_fold(0usize, |n, (pool, reason)| {
+                n.checked_add(pool.len())?
+                    .checked_add(reason.map_or(0, str::len))
+            })
             .is_none_or(|n| n > MAX_READING_BYTES)
     {
         return Err(unread("materialized byte bound or pool row bound exceeded"));
     }
     let metrics: Vec<_> = metrics
         .into_iter()
-        .map(|(key, (releases, refusals))| Row {
+        .map(|((key, reason), count)| Row {
             kind: "metrics".into(),
             key: key.into(),
             seq: cut,
             at,
-            body: serde_json::json!({"releases":releases,"refusals":refusals}),
+            body: serde_json::json!({"reason":reason,"count":count}),
         })
         .collect();
     check_rows(selected.iter().copied().chain(metrics.iter()))?;
@@ -1398,6 +1650,10 @@ impl InMemoryClaimsHistory {
                 value["id"].as_str().unwrap_or("").to_owned(),
             );
             let old = overrides.get(&key).or_else(|| state.current.get(&key));
+            let job_key = ("job".to_owned(), key.1.clone());
+            let old_job = overrides
+                .get(&job_key)
+                .or_else(|| state.current.get(&job_key));
             let claim_key = ("acquisition".to_owned(), acquisition_key(&value));
             let old_claim = overrides
                 .get(&claim_key)
@@ -1413,7 +1669,7 @@ impl InMemoryClaimsHistory {
             let old_unknown = overrides
                 .get(&unknown_key)
                 .or_else(|| state.current.get(&unknown_key));
-            for row in projected_rows(fact, old, old_claim, old_pool, old_unknown)? {
+            for row in projected_rows(fact, old_job, old, old_claim, old_pool, old_unknown)? {
                 let key = (row.kind.clone(), row.key.clone());
                 if row.kind == "refusal"
                     && overrides
@@ -1489,11 +1745,15 @@ impl ClaimsHistory for InMemoryClaimsHistory {
         let metrics_floor = floor - chrono::Duration::hours(crate::regions::MAX_WINDOW_HOURS);
         let mut deleted = 0;
         while deleted < limit {
+            // Facts go as a prefix by sequence: the first one retained
+            // stops the rule, so every fact at or below the watermark is
+            // gone (backlog b8622460).
             let old_fact = state
                 .fingerprints
                 .keys()
+                .next()
                 .copied()
-                .find(|seq| state.fact_at.get(seq).is_some_and(|at| *at < floor));
+                .filter(|seq| state.fact_at.get(seq).is_some_and(|at| *at < floor));
             // The newest pruned fact is the watermark a transaction group
             // is reclaimed under; it was the newest pruned cut until the
             // cuts went (backlog 4bec011d).
@@ -1516,12 +1776,18 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                 deleted += 1;
                 continue;
             }
+            // A finished job goes whole, once every step and station claim
+            // that names it was last recorded before the floor too.
+            let of_job = |s: &Row, id: &str| {
+                matches!(s.kind.as_str(), "step" | "station-claim") && s.body["job_id"] == id
+            };
             let obsolete = |r: &Row, current: &BTreeMap<(String, String), Row>| -> bool {
                 match r.kind.as_str() {
                     "step" | "station-claim" => r.body["job_id"].as_str().is_some_and(|id| {
                         current.get(&("job".into(), id.into())).is_some_and(|j| {
                             j.at < floor
                                 && matches!(j.body["status"].as_str(), Some("closed" | "cancelled"))
+                                && !current.values().any(|s| of_job(s, id) && s.at >= floor)
                         })
                     }),
                     "job" => {
@@ -1534,10 +1800,7 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                                         Some("closed" | "cancelled")
                                     )
                             })
-                            && !current.values().any(|s| {
-                                matches!(s.kind.as_str(), "step" | "station-claim")
-                                    && s.body["job_id"] == r.key
-                            })
+                            && !current.values().any(|s| of_job(s, &r.key))
                     }
                     "acquisition" => {
                         current
@@ -1553,14 +1816,13 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                 if matches!(r.kind.as_str(), "release" | "refusal") {
                     r.at < metrics_floor
                 } else {
-                    r.at < floor
-                        && (obsolete(r, &state.current)
-                            || state.rows.iter().any(|new| {
-                                new.kind == r.kind
-                                    && new.key == r.key
-                                    && new.seq > r.seq
-                                    && new.at <= floor
-                            }))
+                    (r.at < floor && obsolete(r, &state.current))
+                        || state.rows.iter().any(|new| {
+                            new.kind == r.kind
+                                && new.key == r.key
+                                && new.seq > r.seq
+                                && new.at <= floor
+                        })
                 }
             });
             if let Some(index) = old_row {
@@ -1590,6 +1852,14 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                 continue;
             }
             break;
+        }
+        // Nothing here can be refused; a pass that stopped short of its
+        // rows found nothing more expired.
+        if deleted < limit {
+            state.retention = RetentionReading {
+                drained_at: Some(now),
+                ..RetentionReading::default()
+            };
         }
         Ok(deleted)
     }
@@ -1707,6 +1977,7 @@ impl ClaimsHistory for InMemoryClaimsHistory {
                 },
                 state.source,
                 state.source_failed,
+                state.retention.clone(),
             ),
         )
     }

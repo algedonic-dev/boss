@@ -5,38 +5,14 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, types::Json};
 
 use super::{
-    AuthoredRule, MAX_BODY_BYTES, MAX_NAME_BYTES, Mutation, WriteError, bounded_text, check,
+    AuthoredRule, MAX_BODY_BYTES, MAX_NAME_BYTES, Mutation, WriteError, bounded_text,
+    check_for_write, parse_authored, require_unheld,
 };
 
 const RULE_PUBLISHED: &str = "rules.rule.published";
 
 fn storage(error: impl std::fmt::Display) -> WriteError {
     WriteError::Storage(error.to_string())
-}
-
-// No generic JSON shape qualifies for direct publication. Keep these reserved
-// names protected too, even if a caller supplies the one eligible kind.
-fn require_unheld(key: &str) -> Result<(), WriteError> {
-    if matches!(
-        key,
-        "seat-standby-roster" | "company-outcomes" | "native-auth-client"
-    ) {
-        return Err(WriteError::Held(
-            "this operating rule requires David's exact-byte passkey approval; the signed publication path is unavailable".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn check_for_write(row: &AuthoredRule) -> Result<(), WriteError> {
-    require_unheld(&row.kind)?;
-    check(row).map_err(WriteError::Invalid)?;
-    if serde_json::to_vec(row).map_err(storage)?.len() > MAX_BODY_BYTES {
-        return Err(WriteError::Invalid(
-            "the rule exceeds the authored row size limit".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn conflict(newest: i32, reason: String) -> WriteError {
@@ -100,8 +76,7 @@ pub(crate) async fn write(
     require_unheld(name)?;
     let mutation = match mutation {
         Mutation::Publish(row) => {
-            let row: AuthoredRule = serde_json::from_value(row)
-                .map_err(|error| WriteError::Invalid(error.to_string()))?;
+            let row = parse_authored(row).map_err(WriteError::Invalid)?;
             if row.name != name {
                 return Err(WriteError::Invalid(format!(
                     "the body declares {} but the path names {name}",

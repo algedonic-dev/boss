@@ -582,6 +582,28 @@ fn build_router_with_pool(
             "/api/jobs/{*rest}",
             axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
         )
+        // The priority band registry (backlog 9ca42fe5, design 67f17da0
+        // D5), served on the jobs upstream beside the job reads that
+        // carry `priority_band`. Routed in the car that adds it, so the
+        // first page that explains a priority does not meet the
+        // stations-in-train-#10 404.
+        .route(
+            "/api/priority-bands",
+            axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
+        // The open flags a person's decision is owed on (design 59728673
+        // car 1), served on the jobs upstream beside the flag door,
+        // which `/api/jobs/{*rest}` already routes.
+        .route(
+            "/api/flags",
+            axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
+        // A person's flag desk (car 2, `/api/flags/desk/{person}`), on the
+        // same upstream, where the flags and the station tree live.
+        .route(
+            "/api/flags/{*rest}",
+            axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
         // Stations — the network's nodes (station-tree.md). Registry rows
         // and their evaluated queues live on the jobs upstream beside
         // workflows, so they proxy there. Auth-gated like `/api/jobs`:
@@ -1625,6 +1647,16 @@ mod routing_tests {
             // segment — the per-service bare matchers exist for.
             "/api/departments",
             "/api/departments/sales/readiness",
+            // The priority band registry (design 67f17da0 D5), routed in
+            // the car that serves it.
+            "/api/priority-bands",
+            // The open flags (design 59728673 car 1), likewise.
+            "/api/flags",
+            // A person's flag desk (car 2), on the jobs upstream under
+            // the flags prefix: under `/api/people/{id}/…` it could not
+            // be routed at all, because matchit refuses a parameter
+            // beside the people catch-all and the router panicked.
+            "/api/flags/desk/emp-david",
             // The yard's server-computed read-model: gate slots,
             // capacity and the garage. Same failure as the stations
             // pair one endpoint later — it shipped in train #192 and

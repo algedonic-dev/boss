@@ -105,7 +105,8 @@ nothing: it fills one Secret and records credential.installed. Design
 # github-disable-actions and its plan verb plan-a-github-actions-disable.
 # Its endpoint (PUT /repos/{o}/{r}/actions/permissions) needs
 # administration:write, which this token already carries.
-version = 3
+version = 4
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.created"
 when = 'kind = "ops-request" AND metadata.args.0 = "algedonic-dev" AND (metadata.verb = "github-create-repository" OR metadata.verb = "github-delete-refs" OR metadata.verb = "github-set-branch-protection" OR metadata.verb = "github-disable-actions" OR metadata.verb = "plan-a-github-repository" OR metadata.verb = "plan-a-github-ref-delete" OR metadata.verb = "plan-a-github-branch-protection" OR metadata.verb = "plan-a-github-actions-disable")'
 [[rule.do]]

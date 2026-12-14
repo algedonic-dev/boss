@@ -16,11 +16,11 @@
 //! is the only `Pair` there is.
 //!
 //! What still asks with a raw `Action` is a door whose resource is data
-//! — `step-signoff:<role>`, `job:<kind>`, a View's source — plus the
-//! policy service's own judge of a rule write, whose verb is the
-//! write's; `tests/every_door_is_a_declared_control.rs` holds that
-//! residue to a short, reasoned list, and refuses a static pair asked
-//! raw.
+//! — `step-signoff:<role>`, `job:<kind>` — plus the policy service's
+//! judge of a rule write, whose verb is the write's. Views pass a
+//! resource to the row-scoping helper. Their closed source set maps
+//! to declared read controls, checked in boss-views.
+//! `tests/every_door_is_a_declared_control.rs` pins the remaining raw asks.
 //!
 //! SCOPE-ALL DOORS (the release review of car 1, LOW, 2026-09-29). Some
 //! doors admit a grant only at scope `all`, because what they act on has
@@ -215,12 +215,12 @@ controls! {
     PUBLISH_POOL: Publish "pool";
     RETIRE_POOL: Retire "pool";
 
-    // part and purchase-order — the inventory writes (boss-inventory
-    // `procurement::signer`, backlog 134b88e6): stock, vendors, orders
-    // and bills. The vendor CRM — contacts, interactions, account team,
-    // contracts — is written and removed by the one update (bfc23f84).
-    // No row predicate.
+    // Inventory and procurement have no row predicate. The writes use
+    // `procurement::signer` (134b88e6), including vendor CRM updates
+    // (bfc23f84). Purchase-order list and detail also require scope all
+    // (cda177ef).
     UPDATE_PART: Update "part", all;
+    READ_PURCHASE_ORDER: Read "purchase-order", all;
     CREATE_PURCHASE_ORDER: Create "purchase-order", all;
     UPDATE_PURCHASE_ORDER: Update "purchase-order", all;
     DELETE_PURCHASE_ORDER: Delete "purchase-order", all;
@@ -300,7 +300,7 @@ mod tests {
     /// a control read as held.
     #[test]
     fn the_scope_all_doors_are_declared_scope_all() {
-        let doors: [(Pair, &str); 50] = [
+        let doors = [
             (
                 READ_MANUAL_INVENTORY,
                 "boss-content manual_baseline_http inventory",
@@ -328,6 +328,10 @@ mod tests {
             (CREATE_AGREEMENT, "boss-commerce require_on"),
             (UPDATE_AGREEMENT, "boss-commerce require_on"),
             (UPDATE_PART, "boss-inventory procurement signer"),
+            (
+                READ_PURCHASE_ORDER,
+                "boss-inventory require_purchase_order_read",
+            ),
             (CREATE_PURCHASE_ORDER, "boss-inventory procurement signer"),
             (UPDATE_PURCHASE_ORDER, "boss-inventory procurement signer"),
             (DELETE_PURCHASE_ORDER, "boss-inventory procurement signer"),

@@ -549,6 +549,7 @@ mod tests {
             status: Some("active".to_string()),
             certifications: vec![],
             annual_salary_cents: None,
+            stations: None,
         }
     }
 

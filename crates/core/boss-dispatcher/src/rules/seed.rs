@@ -122,7 +122,8 @@ pub struct Drift {
     /// OLD shape right now.
     pub status: String,
     /// Which parts differ, in the file's key names (`on_event`,
-    /// `schedule`, `when`, `do`, `delay`), or the one word `unreadable`
+    /// `schedule`, `when`, `do`, `delay`, `delivery_lane`, `station`), or
+    /// the one word `unreadable`
     /// when the row would not read back into a rule to compare.
     pub fields: Vec<&'static str>,
 }
@@ -150,6 +151,7 @@ pub fn differing_fields(file: &RawRule, row: &RawRule) -> Vec<&'static str> {
         ("do", file.do_steps != row.do_steps),
         ("delay", file.delay != row.delay),
         ("delivery_lane", file.delivery_lane != row.delivery_lane),
+        ("station", file.station != row.station),
     ]
     .into_iter()
     .filter_map(|(field, differs)| differs.then_some(field))
@@ -425,8 +427,8 @@ async fn insert_active(pool: &PgPool, rule: &RawRule, version: i32) -> Result<bo
     let done = sqlx::query(
         "INSERT INTO dispatcher_rules \
             (name, version, status, on_event, when_expr, do_steps, delay, \
-             schedule_cadence, schedule_anchor, schedule_calendar, delivery_lane) \
-         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10) \
+             schedule_cadence, schedule_anchor, schedule_calendar, delivery_lane, station) \
+         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          ON CONFLICT (name, version) DO NOTHING",
     )
     .bind(&rule.name)
@@ -439,6 +441,7 @@ async fn insert_active(pool: &PgPool, rule: &RawRule, version: i32) -> Result<bo
     .bind(anchor)
     .bind(calendar)
     .bind(&rule.delivery_lane)
+    .bind(&rule.station)
     .execute(&mut *tx)
     .await
     .map_err(store)?;
@@ -497,6 +500,23 @@ args = { secret_key = "\"token\"" }
         row.why = None;
         let file = rule(&BASE.replace("a reason", "a longer, better reason"));
         assert!(differing_fields(&file, &row).is_empty());
+    }
+
+    /// A rule's station is CONTENT (design 3d91184f D1): the row holds it,
+    /// so a file re-parented without a bump is drift, named, and never
+    /// `present` — the same rule `a-rule-edit-bumps-its-version` applies at
+    /// the gate.
+    #[test]
+    fn a_changed_station_is_named() {
+        let row = rule(&BASE.replace(
+            "why = \"a reason\"",
+            "why = \"a reason\"\nstation = \"00b04483-90c6-46b9-b911-8e19d2a0b410\"",
+        ));
+        let file = rule(&BASE.replace(
+            "why = \"a reason\"",
+            "why = \"a reason\"\nstation = \"4c5ddf6c-b8ed-4776-98d9-2f99553317c5\"",
+        ));
+        assert_eq!(differing_fields(&file, &row), vec!["station"]);
     }
 
     #[test]

@@ -40,7 +40,8 @@ completion of `converged`, made only when the running jobs API
 self-reports the commit the runner reported, and the reconcile pass
 remains the floor for every train this leaves alone.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "jobs.step.updated"
 when = 'spec_slug = "run" AND metadata.rolled > ""'
 [[rule.do]]

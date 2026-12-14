@@ -67,6 +67,20 @@ fn firing(rule: &str, at: &str) -> (String, LastFiring) {
             firing_id: format!("dispatcher:{rule}:{at}"),
             fired_on: "step.done.gate-verdict".into(),
             fired_at: t(at),
+            executed_by: None,
+        },
+    )
+}
+
+/// A firing the dispatcher attributed to its station's machine (design
+/// 3d91184f D2), the way the rules runner records it.
+fn attributed(rule: &str, at: &str, machine: &str) -> (String, LastFiring) {
+    let (rule, f) = firing(rule, at);
+    (
+        rule,
+        LastFiring {
+            executed_by: Some(machine.into()),
+            ..f
         },
     )
 }
@@ -286,6 +300,56 @@ async fn every_rule_answers_its_newest_firing_and_its_dead_letters() {
     assert_eq!(dead[1]["newest_at"], "2026-09-24T10:30:00Z");
     assert_eq!(dead[1]["newest_job_id"], Value::Null, "no packet to open");
     assert_eq!(v["dead_letters_error"], Value::Null);
+}
+
+/// WHICH MACHINE FIRED IT (design 3d91184f D2, backlog 096a4354). The
+/// rules runner records, on every firing, the dispatcher row standing at
+/// the rule's station; until this read carried it the record held the
+/// answer and no door served it, so nobody could observe a station's
+/// machine doing its work. Each rule answers its NEWEST firing's
+/// machine, and a firing recorded before attribution, or of a rule the
+/// walk could not attribute, answers `null` — never the root, which
+/// would be a guess.
+#[tokio::test]
+async fn each_rules_newest_firing_names_the_machine_it_was_attributed_to() {
+    let (app, _) = app(Some(InMemoryDispatcherFirings::new(vec![
+        attributed(
+            "a-red-gate-returns-the-build-to-its-station",
+            "2026-09-24T09:00:00Z",
+            "automation:dispatcher",
+        ),
+        attributed(
+            "a-red-gate-returns-the-build-to-its-station",
+            "2026-09-24T11:00:00Z",
+            "automation:dispatcher-engineering",
+        ),
+        attributed(
+            "notify-assignee-on-step-ready",
+            "2026-09-24T10:00:00Z",
+            "automation:dispatcher",
+        ),
+        firing("unattributed-rule", "2026-09-24T10:00:00Z"),
+    ])));
+    let (status, v) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let firings = v["firings"].as_array().expect("firings read: {v}");
+    let machine = |rule: &str| {
+        firings
+            .iter()
+            .find(|f| f["rule"] == rule)
+            .map(|f| f["executed_by"].clone())
+            .unwrap_or_else(|| panic!("{rule} answered: {v}"))
+    };
+    assert_eq!(
+        machine("a-red-gate-returns-the-build-to-its-station"),
+        "automation:dispatcher-engineering",
+        "the newest firing's machine, not an older one's: {v}"
+    );
+    assert_eq!(
+        machine("notify-assignee-on-step-ready"),
+        "automation:dispatcher"
+    );
+    assert_eq!(machine("unattributed-rule"), Value::Null, "{v}");
 }
 
 #[tokio::test]

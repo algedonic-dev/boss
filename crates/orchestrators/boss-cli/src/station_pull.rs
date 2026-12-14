@@ -62,6 +62,10 @@ pub(crate) enum ReceiptRead {
     None,
     /// A stored original for this request and actor: a claim to replay.
     Recorded,
+    /// The station's Empty original for this request and actor: the pull
+    /// found nothing ready, claimed nothing, and its request is ended
+    /// (design ecc45bb1 Q1, item 2ae53ee2). Replaying it claims nothing.
+    Empty,
 }
 
 /// Ask the server's receipt door what the store holds for `request_id`
@@ -109,6 +113,9 @@ pub(crate) async fn receipt_at(
                 || !names_puller(receipt["actor"].as_str(), actor, registered)
             {
                 bail!("the receipt door returned an original for another request or actor");
+            }
+            if receipt.is_empty_pull() {
+                return Ok(ReceiptRead::Empty);
             }
             Ok(ReceiptRead::Recorded)
         }
@@ -223,8 +230,40 @@ impl Journal {
         Ok(())
     }
 
+    /// A pull under a minted id, as every caller made before 06d3a8f2;
+    /// production goes through [`Journal::request_as`].
+    #[cfg(test)]
     pub(crate) fn request(&mut self, station: &str) -> Result<Pending> {
+        self.request_as(station, None)
+    }
+
+    /// THE CALLER'S REQUEST ID (backlog 06d3a8f2). A caller that
+    /// reserved under an id settles only on the outcome recorded for that
+    /// exact id (design cccd9440), so `wanted` becomes the new request's
+    /// id instead of a minted one. A pending request is the one the
+    /// server may already have committed, and only a replay of its own id
+    /// can settle it: a caller's other id never replaces it. The nil id
+    /// names no request at all.
+    pub(crate) fn request_as(
+        &mut self,
+        station: &str,
+        wanted: Option<uuid::Uuid>,
+    ) -> Result<Pending> {
+        if wanted.is_some_and(|id| id.is_nil()) {
+            bail!("the nil uuid names no station pull request; nothing claimed");
+        }
         if let Some(pending) = &self.pending {
+            if let Some(wanted) = wanted
+                && wanted != pending.request_id
+            {
+                bail!(
+                    "pending station pull {} at {} is not the caller's request {wanted}; reconcile \
+                     it (a pull without --request replays it) before pulling under another id; \
+                     nothing claimed",
+                    pending.request_id,
+                    pending.station
+                );
+            }
             if pending.station != station {
                 bail!(
                     "pending station pull {} belongs to {}; reconcile it before pulling {station}",
@@ -238,7 +277,7 @@ impl Journal {
             base: self.base.clone(),
             actor: self.actor.clone(),
             station: station.into(),
-            request_id: uuid::Uuid::new_v4(),
+            request_id: wanted.unwrap_or_else(uuid::Uuid::new_v4),
             run_id: uuid::Uuid::new_v4(),
             receipt_json: None,
         };
@@ -395,6 +434,14 @@ pub(crate) async fn claim_next_declining_at(
         }
         .into());
     }
+    // Computed after the server looked the request up, so nothing ever
+    // committed under it: typed on its own, with no receipt to ask for.
+    if status == reqwest::StatusCode::CONFLICT
+        && let Some(withheld) =
+            boss_jobs::urgent_first::WithheldPull::read(&original, request_id, requested_station)
+    {
+        return Err(withheld.into());
+    }
     if status != reqwest::StatusCode::CREATED {
         if status.is_client_error() {
             return Err(AnsweredRefusal {
@@ -541,6 +588,78 @@ mod tests {
             reopened.is_ok(),
             "a dropped journal must not stay locked through a forked copy: {:#}",
             reopened.err().unwrap()
+        );
+    }
+
+    /// THE CALLER'S REQUEST ID IS THE PULL'S (backlog 06d3a8f2). The
+    /// build-runner reserves under an id and settles only on the outcome
+    /// for that exact id (design cccd9440), so the journal records the
+    /// id it is handed, keeps it across a reopen, and replays it when
+    /// asked for it again; without one it still mints its own.
+    #[test]
+    fn a_callers_request_id_is_the_pulls_request_id() {
+        let base = format!("http://journal-caller-{}.invalid", uuid::Uuid::new_v4());
+        let wanted = uuid::Uuid::new_v4();
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        assert_eq!(
+            journal
+                .request_as("build", Some(wanted))
+                .unwrap()
+                .request_id,
+            wanted,
+            "the pull carries the caller's id"
+        );
+        drop(journal);
+        let mut reopened = Journal::open(&base, "agent-codex").unwrap();
+        assert_eq!(
+            reopened
+                .request_as("build", Some(wanted))
+                .unwrap()
+                .request_id,
+            wanted,
+            "the same id asked again replays its pending request"
+        );
+        reopened.handed().unwrap();
+        let minted = reopened.request_as("build", None).unwrap().request_id;
+        assert!(
+            minted != wanted && !minted.is_nil(),
+            "without a caller's id the journal mints its own, as before"
+        );
+    }
+
+    /// A pending request is the one the server may already have
+    /// committed; a caller's other id never replaces it, and the nil id
+    /// names no request at all.
+    #[test]
+    fn a_callers_request_id_never_replaces_a_pending_other_and_nil_is_refused() {
+        let base = format!(
+            "http://journal-caller-other-{}.invalid",
+            uuid::Uuid::new_v4()
+        );
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let refused = journal
+            .request_as("build", Some(uuid::Uuid::nil()))
+            .map(|pending| pending.request_id);
+        assert!(refused.is_err(), "the nil id is refused: {refused:?}");
+        assert!(
+            journal.pending_station().is_none(),
+            "and nothing is journaled"
+        );
+        let pending = journal.request("build").unwrap().request_id;
+        let other = uuid::Uuid::new_v4();
+        let error = journal
+            .request_as("build", Some(other))
+            .map(|pending| pending.request_id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&pending.to_string()) && error.contains(&other.to_string()),
+            "the refusal names both requests: {error}"
+        );
+        assert_eq!(
+            journal.request("build").unwrap().request_id,
+            pending,
+            "the pending request is kept"
         );
     }
 
@@ -774,5 +893,41 @@ mod tests {
         let read = receipt_at(&http, &base, alias, None, request_id()).await;
         assert!(served.await.unwrap().is_some());
         assert!(read.is_err(), "an unregistered alias owns no other id");
+    }
+
+    /// AN EMPTY ORIGINAL ENDS THE REQUEST, IT IS NOT REPLAYED AS A CLAIM
+    /// (design ecc45bb1 Q1, item 2ae53ee2). The station will store a pull
+    /// that found nothing ready as an Empty original naming no packet. Read
+    /// as Recorded, the pull kept the request to replay a claim that never
+    /// was. Its own actor and request are still required of it.
+    #[tokio::test]
+    async fn the_receipt_door_reads_an_empty_original_as_empty() {
+        let http = crate::sor_client::machine_client().unwrap();
+        let empty = |actor: &str| {
+            let original: &'static str = Box::leak(
+                serde_json::json!({
+                    "version": 2,
+                    "event_id": "0b9d2a61-6f0e-4c39-9d8e-2a52a0c2d0b1",
+                    "request_id": request_id(),
+                    "actor": actor,
+                    "station": {"name": "build"},
+                    "outcome": "empty",
+                    "check_at": "2026-12-14T02:00:00Z",
+                })
+                .to_string()
+                .into_boxed_str(),
+            );
+            original
+        };
+        let (base, served) =
+            crate::sor_client::stub::one_response("200 OK", empty("agent-codex")).await;
+        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        assert!(served.await.unwrap().is_some());
+        assert!(matches!(read, Ok(ReceiptRead::Empty)), "{read:?}");
+        let (base, served) =
+            crate::sor_client::stub::one_response("200 OK", empty("agent-other")).await;
+        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        assert!(served.await.unwrap().is_some());
+        assert!(read.is_err(), "another actor's Empty original: {read:?}");
     }
 }

@@ -96,10 +96,13 @@ fn the_claim_is_declared_in_the_manifest_not_made_by_hand() {
 #[test]
 fn the_backup_claim_does_not_shrink_its_approved_capacity() {
     // Approved expansion 691d8369 grew this standalone claim to 40Gi,
-    // and a6bb0366 (2026-11-06, alarm cddc5a07) grew it to 80Gi.
-    // Converge reapplies it, unlike a StatefulSet claim template: a
-    // smaller request stops every deploy (outage 43b4b5d2), and one
-    // below the live claim is declaration drift on every comparison.
+    // a6bb0366 (2026-11-06, alarm cddc5a07) grew it to 80Gi, and
+    // ops-request 3503e33b (2026-11-28) grew it to 100Gi without
+    // writing the tree back (f4f6576b, written back by design 494c442d
+    // Q3 on 2026-12-06). Converge reapplies it, unlike a StatefulSet
+    // claim template: a smaller request stops every deploy (outage
+    // 43b4b5d2), and one below the live claim is declaration drift on
+    // every comparison.
     let pvc = doc(BACKUP, "PersistentVolumeClaim", "boss-backups");
     let declared_gib = pvc
         .lines()
@@ -108,9 +111,10 @@ fn the_backup_claim_does_not_shrink_its_approved_capacity() {
         .and_then(|size| size.parse::<u64>().ok())
         .expect("boss-backups must declare its storage request in Gi");
     assert!(
-        declared_gib >= 80,
-        "{BACKUP}: boss-backups declares {declared_gib}Gi, below its approved 80Gi capacity; \
-         Kubernetes refuses that shrink and stops the converge"
+        declared_gib >= 100,
+        "{BACKUP}: boss-backups declares {declared_gib}Gi, below its approved 100Gi capacity \
+         (ops-request 3503e33b); Kubernetes refuses that shrink and stops the converge, and the \
+         instance-volumes policy reads the gap as drift"
     );
 }
 

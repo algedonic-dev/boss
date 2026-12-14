@@ -65,6 +65,13 @@ boss_testing::adapters_agree! {
         in_memory => (InMemoryPools::default(), ()),
         postgres => {
             let db = boss_testing::TestDb::new().await;
+            sqlx::raw_sql(
+                "CREATE COLLATION suite_pool_locale (provider = icu, locale = 'en-u-ka-shifted');
+                 ALTER TABLE resource_pools ALTER COLUMN name TYPE text COLLATE suite_pool_locale;",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("use a locale that puts collation-ab before collation-a-z");
             (PgPools::new(db.pool.clone()), db)
         },
     }
@@ -72,7 +79,29 @@ boss_testing::adapters_agree! {
         both_adapters_preserve_the_declared_seed_contract,
         both_adapters_publish_and_retire_through_the_live_door,
         both_adapters_hold_a_signed_publish_to_its_baseline_inside_the_write,
+        active_pools_are_ordered_by_name_bytes,
     }
+}
+
+async fn active_pools_are_ordered_by_name_bytes<R: PoolRegistry>(registry: &R, adapter: &str) {
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let actor = ActorId::Automation("pools-door-test".into());
+    let expected = ["robots:collation-a-z", "robots:collation-ab"];
+    for name in expected.into_iter().rev() {
+        registry
+            .publish_declared(pool(name, 1), &actor, now)
+            .await
+            .expect("publish a test pool");
+    }
+    let actual: Vec<String> = registry
+        .list_active()
+        .await
+        .expect("list active pools")
+        .into_iter()
+        .map(|row| row.name)
+        .filter(|name| name.starts_with("robots:collation-"))
+        .collect();
+    assert_eq!(actual, expected, "{adapter}");
 }
 
 /// Review R1 of car 4019ba69 (2026-11-08): a publish signed over live
@@ -589,7 +618,7 @@ terminal={outcome="done"}
     let pools = scratch.join("pools");
     boss_testing::create_dir(&pools);
     boss_testing::write_file(
-        &pools.join("fixture:refused.toml"),
+        &pools.join("fixture+refused.toml"),
         "[[pool]]\nname='fixture:refused'\nversion=1\nstatus='active'\n\
          unit='changed without a version'\nkind='flow'\ncapacity={state='unknown'}\n",
     );
@@ -749,7 +778,7 @@ terminal={outcome="done"}
             .output()
             .expect("actual seed executable")
     };
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("no-such-station"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("no-such-station"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
@@ -759,7 +788,7 @@ terminal={outcome="done"}
     );
     // The control: a declared station passes the lint and the run goes on
     // to the connect, which fails without naming any station.
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("gates"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("gates"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unreachable database: {stderr}");

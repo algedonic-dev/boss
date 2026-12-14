@@ -18,12 +18,13 @@
 //! passkey stamp binds `step_shape_hash(title, metadata)`, so it signs
 //! those three words and nothing else; an edit of any of them after the
 //! ceremony leaves a stamp over a shape the step no longer has, and the
-//! judge refuses it. The checks are the publish signature's
-//! (`crate::publish_passkey::judge_signature`), over the same stamp
-//! fields: approve completed with decision `approved`, presence
-//! required, the newest stamp per required role presence-assured with
-//! its nonce, by an approver, over the step's CURRENT shape and not
-//! voided, and no live stamp by anyone else.
+//! judge refuses it. The checks are `crate::passkey_approval::judge`,
+//! shared with the observer grant's approval since 2026-12-09 (backlog
+//! 7bfa8db1) so the stamp rules live once: approve completed with
+//! decision `approved`, presence required, the newest stamp per required
+//! role presence-assured with its nonce, by an approver, over the step's
+//! CURRENT shape and not voided, and no live stamp by anyone else. What
+//! is this door's own is the kind and the three plan words.
 //!
 //! WHO MAY APPROVE is the one list of employees whose passkey changes
 //! platform authority today, `crate::publish_passkey::approvers()` (the
@@ -37,48 +38,18 @@
 //! writes nothing — including after a revoke has put the row back where
 //! the plan's `old_tier` says it was.
 
-use boss_core::job::{Assurance, SignOffStamp, step_shape_hash};
 use serde_json::Value;
 
 use super::automations::RecordedTier;
+pub use crate::passkey_approval::{APPROVE_STEP, Approval as TierApproval, ApproveStep};
 
 /// The kind of the packet that carries a record's approval
 /// (`infra/platform/workflows/record-an-automation-tier.toml`).
 pub const TIER_APPROVAL_KIND: &str = "record-an-automation-tier";
 
-/// The slug of the step the owner's passkey signs.
-pub const APPROVE_STEP: &str = "approve";
-
 /// How a plan spells "no tier": the template renders the word, never a
 /// JSON null, so the signed text says it.
 pub const NO_TIER: &str = "none";
-
-/// An approval packet as the record holds it, read in the record's own
-/// transaction.
-#[derive(Debug, Clone)]
-pub struct TierApproval {
-    /// The packet's id, as the request named it.
-    pub id: uuid::Uuid,
-    /// The packet's kind and status.
-    pub kind: String,
-    pub status: String,
-    /// Its `approve` step; `None` when the packet has none.
-    pub approve: Option<ApproveStep>,
-}
-
-/// The `approve` step's columns the judge reads.
-#[derive(Debug, Clone)]
-pub struct ApproveStep {
-    pub title: String,
-    pub status: String,
-    pub assurance_required: Option<String>,
-    pub sign_offs_required: Vec<String>,
-    /// The stamps as stored. Read as JSON, not as [`SignOffStamp`], so a
-    /// stamp that does not parse refuses the approval rather than the
-    /// read (fail closed, never skipped).
-    pub sign_offs: Value,
-    pub metadata: Value,
-}
 
 /// The plan word for a tier: its name, or [`NO_TIER`].
 pub fn plan_word(tier: Option<RecordedTier>) -> &'static str {
@@ -96,120 +67,33 @@ pub fn judge(
     new: RecordedTier,
     approvers: &[String],
 ) -> Result<String, String> {
-    let id8: String = approval.id.to_string().chars().take(8).collect();
-    if approval.kind != TIER_APPROVAL_KIND {
-        return Err(format!(
-            "packet {id8} is a {}, not a {TIER_APPROVAL_KIND}",
-            approval.kind
-        ));
-    }
-    // A cancelled packet withdrew its approval, whatever its steps say.
-    if approval.status == "cancelled" {
-        return Err(format!("packet {id8} is cancelled"));
-    }
-    let Some(a) = approval.approve.as_ref() else {
-        return Err(format!("packet {id8} has no {APPROVE_STEP} step"));
-    };
-    if a.status != "completed" {
-        return Err(format!(
-            "its {APPROVE_STEP} step is {}, not completed",
-            a.status
-        ));
-    }
-    let word = |key: &str| a.metadata.get(key).and_then(Value::as_str);
-    if word("decision") != Some("approved") {
-        return Err(format!(
-            "its {APPROVE_STEP} step records decision {}, not \"approved\"",
-            word("decision").unwrap_or("none")
-        ));
-    }
-    if a.assurance_required.as_deref() != Some("presence") {
-        return Err(format!(
-            "its {APPROVE_STEP} step declares assurance {}, not presence, so completing it \
-             proves no passkey",
-            a.assurance_required.as_deref().unwrap_or("none")
-        ));
-    }
-    if a.sign_offs_required.is_empty() {
-        return Err(format!(
-            "its {APPROVE_STEP} step requires no sign-off, so nothing on it records who approved"
-        ));
-    }
     // The plan: the three words the passkey signed, against the request
     // and the row as it stands under the lock.
     let (old_word, new_word) = (plan_word(old), new.as_str());
-    if word("automation_id") != Some(id)
-        || word("old_tier") != Some(old_word)
-        || word("new_tier") != Some(new_word)
-    {
-        return Err(format!(
+    let plan = |signed: &Value| {
+        let word = |key: &str| signed.get(key).and_then(Value::as_str);
+        if word("automation_id") == Some(id)
+            && word("old_tier") == Some(old_word)
+            && word("new_tier") == Some(new_word)
+        {
+            return Ok(());
+        }
+        Err(format!(
             "its {APPROVE_STEP} step approves {} from {} to {}, and this record is {id} from \
              {old_word} to {new_word}",
             word("automation_id").unwrap_or("no row"),
             word("old_tier").unwrap_or("no tier"),
             word("new_tier").unwrap_or("no tier"),
-        ));
-    }
-    let stamps: Vec<SignOffStamp> = serde_json::from_value(a.sign_offs.clone())
-        .map_err(|e| format!("its {APPROVE_STEP} step's sign-offs do not read as stamps: {e}"))?;
-    let approver = |who: &str| approvers.iter().any(|x| x == who);
-    let strangers: Vec<&str> = stamps
-        .iter()
-        .filter(|s| s.voided_at.is_none() && !approver(&s.authority_id))
-        .map(|s| s.authority_id.as_str())
-        .collect();
-    if !strangers.is_empty() {
-        return Err(format!(
-            "its {APPROVE_STEP} step carries a live sign-off by {}, who is not among the \
-             approvers ({})",
-            strangers.join(", "),
-            approvers.join(", ")
-        ));
-    }
-    let shape = step_shape_hash(&a.title, &a.metadata);
-    let mut by = Vec::new();
-    for role in &a.sign_offs_required {
-        let Some(last) = stamps.iter().rfind(|s| &s.role == role) else {
-            return Err(format!(
-                "no {role} sign-off is stamped on its {APPROVE_STEP} step"
-            ));
-        };
-        let nonce = last
-            .presence_nonce
-            .as_deref()
-            .is_some_and(|n| !n.is_empty());
-        if last.assurance != Assurance::Presence || !nonce {
-            return Err(format!(
-                "the newest {role} sign-off is not a presence stamp with its nonce, so no passkey signed it"
-            ));
-        }
-        if !approver(&last.authority_id) {
-            return Err(format!(
-                "the newest {role} sign-off is by {}, who is not among the approvers ({})",
-                last.authority_id,
-                approvers.join(", ")
-            ));
-        }
-        if last.shape_hash != shape {
-            return Err(format!(
-                "the newest {role} sign-off is bound to shape {}, and the {APPROVE_STEP} step now \
-                 hashes to {shape}: what is on the step is not what was signed",
-                last.shape_hash
-            ));
-        }
-        if let Some(at) = last.voided_at {
-            return Err(format!("the newest {role} sign-off was voided at {at}"));
-        }
-        if !by.contains(&last.authority_id) {
-            by.push(last.authority_id.clone());
-        }
-    }
-    Ok(by.join(", "))
+        ))
+    };
+    crate::passkey_approval::judge(approval, TIER_APPROVAL_KIND, plan, approvers)
+        .map(|by| by.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_core::job::step_shape_hash;
     use serde_json::json;
 
     const ROW: &str = "automation:movement-observer";

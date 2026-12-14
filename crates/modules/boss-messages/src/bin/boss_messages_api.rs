@@ -162,6 +162,9 @@ async fn main() -> Result<()> {
         &["/api/messages/health"],
         Some(boss_events::outbox::PgOutboxRecorder::shared(&pool)),
         timing,
+        // No dedicated credential opens any route here: the estate token
+        // is the only one this port admits.
+        Vec::new(),
     );
     let (stop_http, stopped) = tokio::sync::oneshot::channel();
     let mut serve_task = tokio::spawn(async move {

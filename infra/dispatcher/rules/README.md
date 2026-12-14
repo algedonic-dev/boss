@@ -194,6 +194,38 @@ refused, and a stamp is compared at one width.
 The fourth place, before that, was `infra/lint/dispatcher-rules-ratchet.sh`,
 whose hand-typed `BASELINE=60` every rule car had to bump. That integer
 was the second half of a merge conflict, and it is gone too.
+## `station` — which station a rule runs for
+
+Every rule file names the standing station it runs for, as that
+station's id: `station = "<id>"` (design 3d91184f D1, decided by David
+2026-12-08; backlog 096a4354). It is data on the rule, never derived per
+firing — a clock rule has no packet to derive one from, and a rule
+attributed firing by firing leaves "which station runs rule X" with no
+answer. The pin `every_dispatcher_rule_names_a_standing_station`
+(boss-dispatcher) holds each file to an active standing row of
+`infra/platform/stations/`, through the same check the automation rows
+pass.
+
+It is CONTENT: the seed writes it to `dispatcher_rules.station` with the
+rule's version, so re-parenting a rule is one line and a version bump,
+and `a-rule-edit-bumps-its-version.sh` refuses the line without the bump.
+Authority does not move with it (D3): every write a rule fires still
+signs `automation:rule:<name>`, answered through the root dispatcher
+row's family. The station is attribution: every firing record the
+dispatcher writes (`dispatcher_firings.detail`) names the dispatcher row
+standing at the rule's station, else at the nearest station above it,
+as `_executed_by` (D2, `boss_dispatcher::rules::attribution`). A rule
+whose walk cannot be resolved, or a tree or row list the dispatcher could
+not read, names none rather than the root.
+
+The first assignment (D4, 2026-12-10) gave a rule that names one job
+kind in its trigger or `when` that workflow's `metadata.owner`, and
+every other rule the root, `algedonic`: 146 rules at the root, 17 at
+engineering, 30 at operations. The derivation was not kept; these files
+are the record. The HTTP draft door refuses a body naming a station
+until it checks one against the tree, so a tenant rule stands at the
+root.
+
 ## `why` — what the ratchet was actually for
 
 Every rule file carries a `why`, and **a rule file without one does not

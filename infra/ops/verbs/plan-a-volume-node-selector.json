@@ -1,0 +1,23 @@
+{
+  "about": "READ-ONLY: render the signed plan for set-volume-node-selector — ONE Longhorn volume's spec.nodeSelector (node tags from the node-tag door's vocabulary, durable and dev-build, sorted and each once, or none) — and do nothing (infra/forge/volume-node-selector.sh --plan <volume> <selector>; backlog e4fdfd80 slice 2, measured on origin/main 3b3c7e09a1 2026-12-07: set-volume-placement tests spec.nodeSelector and never sets it, so pgdata's raise in plan A step 4 stayed refused by review 6cb8e17b's setting check). The plan is stdout byte for byte; its plan-sha256 line and the live free space on each admitted disk ride stderr, unsigned. It signs the volume's identity, replica count, data engine, its diskSelector and anti-affinity values (kept), its nodeSelector now and after, every replica and whether the new rule admits its disk, every disk the rule admits with its tags and its node's tags, and every disk the rule's tags admit that the scheduler would skip. The rule is judged by the shared lh_admits (infra/lib/longhorn-ledger.sh) over lh_disks, with allow-empty-disk-selector-volume and allow-empty-node-selector-volume read, and places counted as the volume's anti-affinity spreads them: fewer healthy places than numberOfReplicas is REFUSED (exit 78), as is a selector the volume already reads or a volume on a backing image. Every read goes through the forge's ops_kubectl door; a read that could not look is CANNOT ANSWER (exit 1). Timeout 240: a bounded first image pull (120 s) and the volume, replica, node and five setting reads (20 s each).",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/volume-node-selector.sh",
+    "--plan",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "volume",
+      "pattern": "^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    {
+      "name": "selector",
+      "pattern": "^(none|[a-z][a-z-]*(,[a-z][a-z-]*)*)$"
+    }
+  ],
+  "timeout": 240
+}

@@ -164,6 +164,7 @@ fn a_row_with_every_key_stated() -> WorkflowSpec {
             disk_gb: Some(70.into()),
             host: None,
             workerless_profiles: vec!["analyst".into()],
+            kept_slot_profiles: vec!["reviewer".into()],
         }),
         labor_hours: Some(1.0),
         wall_clock_hours: Some(2.0),
@@ -182,6 +183,7 @@ fn a_row_with_every_key_stated() -> WorkflowSpec {
             effort: Effort::High,
             executor_provenance: ExecutorProvenanceRequirement::Verified,
         }),
+        eligibility: vec![boss_jobs::eligibility::Predicate::NotLatestEditor],
         metadata_defaults: json!({"procedure": "Read the plan before you sign it."}),
     };
     WorkflowSpec {
