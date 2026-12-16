@@ -15,7 +15,8 @@ open item and renames it, and a reading with no wait past the bound
 holds the item open RECOVERED for the default seven-day window and then
 withdraws it (backlog bffa790a: alarm 3487fcce named a closed car).
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-26" }
 [[rule.do]]
 handler = "jobs.held_review_age_watch"

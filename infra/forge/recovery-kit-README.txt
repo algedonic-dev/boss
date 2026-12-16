@@ -108,9 +108,11 @@ above it.
 6. THE CLUSTER'S DATA -- gcs/sa.json, gcs/bucket
 
    The service-account key to the offsite bucket that holds the nightly
-   Postgres dumps (boss-<stamp>.sql.gz) and file-store archives
-   (boss-files-<stamp>.tar.gz). The bucket is the ONE offsite copy:
-   boss-gcp keeps none since 2026-10-01.
+   Postgres dumps (boss-<stamp>.sql.gz), file-store archives
+   (boss-files-<stamp>.tar.gz) and the break-glass credential archives
+   (boss-auth-<stamp>.tar.gz.age, encrypted with age to the public
+   recipient in infra/cluster/backup-recipient.txt). The bucket is the
+   ONE offsite copy: boss-gcp keeps none since 2026-10-01.
 
    The live estate records remote archive validation with:
      boss ops forge check-gcs-backup --wait
@@ -126,13 +128,21 @@ above it.
      gcloud auth activate-service-account --key-file gcs/sa.json
      gcloud storage ls "gs://$(cat gcs/bucket)/"
 
-   Fetch the newest dump and the archive stamped beside it, the stamp
+   Fetch the newest dump and the archives stamped beside it, the stamp
    read from that list:
 
      gcloud storage cp "gs://$(cat gcs/bucket)/boss-<stamp>.sql.gz" .
      gcloud storage cp "gs://$(cat gcs/bucket)/boss-files-<stamp>.tar.gz" .
+     gcloud storage cp "gs://$(cat gcs/bucket)/boss-auth-<stamp>.tar.gz.age" .
 
-   Restore those two. Put the key back where the backup reads it:
+   Restore those. The auth archive opens only with the age identity
+   David keeps off every host (design c950d7ca); no machine in the
+   estate holds it. Decrypt it with that identity and age 1.3 or later,
+   then untar it into the boss-auth volume before deploy/boss starts:
+
+     age -d -i <identity> -o boss-auth-<stamp>.tar.gz boss-auth-<stamp>.tar.gz.age
+
+   Put the key back where the backup reads it:
 
      kubectl -n boss create secret generic boss-gcs-offsite \
          --from-file=sa.json=gcs/sa.json --from-file=bucket=gcs/bucket

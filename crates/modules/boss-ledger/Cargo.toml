@@ -108,6 +108,10 @@ name = "live_facts_e2e"
 required-features = ["postgres"]
 
 [[test]]
+name = "post_logged_event_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "period_ownership_e2e"
 required-features = ["postgres"]
 
@@ -181,4 +185,8 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_ledger_write_and_its_fact_commit_together"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_year_close_reads_its_reviewed_packet"
 required-features = ["postgres"]

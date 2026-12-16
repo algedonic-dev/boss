@@ -30,11 +30,10 @@
 #      nothing else: `next` and `previous` are never read, so they cannot
 #      be deposited, logged, or fallen back to. A staged `next` is a value
 #      no gate has agreed to call current.
-#   2. EVERY GATE SAYS `reader.current` FIRST. Before a byte is written
-#      the value is presented ALONE — one x-boss-machine-token header, no
-#      asserted identity, exactly as the door will present it — to
-#      /api/machine-gate/accepts on every gated port of the table, and
-#      the deposit goes on only if every one answers `reader.current`.
+#   2. EVERY GATE SAYS `reader.current` FIRST. Before a byte is written,
+#      each /api/machine-gate/accepts request carries one machine-token
+#      credential and the depositor's asserted audit identity. The
+#      deposit goes on only if every gated port answers `reader.current`.
 #   3. A BARE SLOT NAME IS A COLLISION, REFUSED OUTRIGHT. A gate names an
 #      ESTATE token `current`, `next` or `previous`, and estate wins a
 #      tie: so a gate that names THIS value by a bare word is saying the
@@ -133,6 +132,7 @@ set +x
 set -euo pipefail
 
 ME=probe-reader-deposit
+BOSS_USER='{"id":"automation:probe-reader-deposit"}'
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA="$(cd "$HERE/.." && pwd)"
 
@@ -423,7 +423,7 @@ read_current() {
     return 0
 }
 
-# --- 3. every gate, asked with the value alone -------------------------
+# --- 3. every gate, asked about the reader value ----------------------
 # gates — GATES becomes `name:port` for every gated port of the table,
 # plus the system of record's own. Returns 1 with EFFECT naming why no
 # gate may be asked; nothing has been sent then.
@@ -522,7 +522,7 @@ gates() {
     return 0
 }
 
-# ask — every gate in GATES, once, with the value alone. Sets N_OK and
+# ask — every gate in GATES, once, with the reader value and audit id. Sets N_OK and
 # the four lists of gates that did not say `reader.current`.
 N_OK=0 COLLIDE="" REFUSE="" BROKEN="" DARK="" BEHIND=""
 READER_HDR=""
@@ -536,7 +536,7 @@ ask() {
         code=""
         # -q: no ~/.curlrc. No proxy, no redirect followed, one bounded try.
         if ! code="$(curl -q -sS --noproxy '*' --connect-timeout "$GATE_BOUND_S" --max-time "$GATE_BOUND_S" \
-            -o "$BODY" -w '%{http_code}' -H "$READER_HDR" \
+            -o "$BODY" -w '%{http_code}' -H "$READER_HDR" -H "x-boss-user: $BOSS_USER" \
             "$SCHEME://$HOST:$port/api/machine-gate/accepts" 2>/dev/null)"; then
             code=""
         fi

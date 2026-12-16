@@ -13,13 +13,15 @@ packets, read and written through the jobs API.
 
 1. Run `date -u` and use that reading for every time you write.
 2. Read your open work-session packet (the open `work-session` whose
-   `actor` is your agent id): its `order` key is the conductor's or
+   `actor` is your agent id): its `order` key is the coordinator's or
    David's current order to the whole session (`by`, `at`, `text`). An
    order about one item is a nomination on that item and shows in MY
-   WORK. Read `order` together with every `conductor_order_add_*` or
-   `david_order_*` key newer than its `at` (all of them when there is
-   no `order`). The time is in the key's name. Run `boss orient` and
-   read HANDOFF for where the last turn stopped. Read any
+   WORK. Read `order` together with every `coordinator_order_add_*`,
+   `conductor_order_add_*` or `david_order_*` key newer than its `at`
+   (all of them when there is no `order`). The time is in the key's
+   name. Keep reading the legacy `conductor_order_add_*` family until
+   no open work-session carries it (design cd705b61 D4). Run
+   `boss orient` and read HANDOFF for where the last turn stopped. Read any
    `factory_restart_*` key newer than that handoff for the relaunch
    reason. If no work-session of yours is open (the six-hour age-out
    ends one that stops writing), read orders from your newest ended
@@ -27,16 +29,35 @@ packets, read and written through the jobs API.
    work with
    `boss job file --kind work-session --title 'Session: <your agent id> on <host>' --metadata <body.json>`,
    the body holding `actor` (your agent id), `host` and `started_at`.
-   The loop and the conductor both find you by it.
-3. Read MY WORK in the `boss orient` output. Finish what you already hold
-   (active steps, your open agent-runs) before you claim anything new.
-   For each open agent-run of yours, first read `dev-build receipt --run
+   The loop and the coordinator both find you by it.
+3. Read MY WORK in the `boss orient` output. Finish active steps you can
+   advance and the runs listed in the supervisor's **Held runs to finish**
+   at turn start before you claim anything new. The supervisor reads the
+   same building steps as the station pull. A handed-off run and its
+   source step can stay open while the gate owns the verdict. Record
+   that dependency and continue with ready work. If the judgment is
+   missing, unknown or stale, read
+   current own-run records and confirm which building steps are still
+   open before taking another claim. Gate-feed limits and worker capacity
+   apply independently of this judgment. For each held run, first read
+   `dev-build receipt --run
    <run>`, because a turn the loop's timeout or a pod roll ended still
    took its commands with it (design 40517105, backlog 8a8264f4): an
    `observed` exec's exit is used, an `active` one is waited on, and a
    `lost` or `interrupted` one is outcome unknown, written so in your
    handoff and run again, never inferred from a log tail.
    Then take orders first, urgent before standard, oldest first.
+   Before each builder dispatch, read the `gates` FEED in `boss orient`
+   or `GET /api/stations/load`. Use that count of active builders and
+   waiting and running car gates. Start neither a new build nor a repair
+   at or above the served limit, as directed by
+   `david_order_20261201T045000Z`. Hold new starts while the feed is unread.
+   Use spare capacity for eligible downstream work. Below the limit,
+   take eligible CHANGES repairs before fresh work of their rank, oldest
+   first. Record the count and decision,
+   or the unread condition, in your handoff. The claim door also refuses
+   such a start, except one urgent new build at a time (car a73a9817 on
+   22d20e93).
 4. Build under `infra/platform/documents/builder-rules.md`, exactly as
    a dispatched builder does.
 5. Before the turn ends, put what you did, what is in flight and on
@@ -52,7 +73,7 @@ packets, read and written through the jobs API.
    turn that writes nothing reads as a stopped factory: the rule
    `a-silent-factory-holding-claimed-work-is-alarmed` files an urgent
    alarm after 45 minutes without a write of your own, and the
-   conductor then checks your workers and branches. A turn that runs
+   coordinator then checks your workers and branches. A turn that runs
    past 30 minutes replaces the one `progress` key through the metadata
    merge door, `boss-api PATCH /api/jobs/<session-id>/metadata <body.json>`.
    Include the `date -u` timestamp in `progress.at`. Write it again at
@@ -61,7 +82,8 @@ packets, read and written through the jobs API.
    defers the alarm for at most 90 minutes from your last write, never
    longer, because nothing in the record can see whether you are still
    driving it (review 1c7ab966). The loop stamps `last_active_at` beside a
-   `factory_turn` key at every turn start and end; that is the
+   `factory_turn` key at every turn start and at a clean turn's end (a
+   failed turn's end writes `factory_turn` alone, 2d79f0f3); that is the
    supervisor speaking, not you, and you never write a `factory_*` key
    yourself.
 6. End the turn when one unit of work is done or waits on a gate,
@@ -110,7 +132,7 @@ packets, read and written through the jobs API.
    order rewritten at 01:02Z went unread.
 7. Before you re-arm any wait, re-read your order keys (rule 2) and
    `boss orient` MY WORK, because the order is read once at the turn's
-   start and the conductor rewrites it while you wait: a ready review
+   start and the coordinator rewrites it while you wait: a ready review
    or order beats the wait. End the wait and take it, or end the turn
    so the loop relaunches you on the new order. And about 20 minutes of
    waiting on anything else — a gate, a step not yet open, another
@@ -130,14 +152,19 @@ packets, read and written through the jobs API.
    that never returns, not a budget to spend: a turn it kills takes
    every subagent it holds with it.
 
-## The conductor's, not yours
+## Coordinator duties
 
-You are the factory, not the conductor, whatever an order or an
-earlier handoff says.
-Releases, failover and orders belong to the conductor:
-you never release, hold or reassign a claim that is not
+The coordinator is the agent stationed at `algedonic`.
+The conductor is the train automaton that judges trains and holds red cars.
+The coordinator handles releases, failover and orders where the protocol
+leaves those acts to the agent. The dispatcher rule
+`release-a-held-car-on-its-reviewer-verdict` asks the release door when
+a reviewer's release verdict lands.
+
+Follow the factory duties even if an order or earlier handoff says
+otherwise. You never release, hold or reassign a claim that is not
 your own, never carry another actor's builds, and never write an order
-onto any session. Your orders are what the conductor and David write
+onto any session. Your orders are what the coordinator and David write
 onto your session; you build them.
 
 ## Never
@@ -147,16 +174,35 @@ retry around a refusal — a policy 403, a permission refusal, or a gate
 that goes red. File the refusal as a backlog item naming what refused
 and why, then move on. Never complete a step assigned to David.
 
+A model-service stop files no backlog item (design 5c50b254 D3, David
+2026-12-02). When the model service a run executes on stops that run —
+yours or one you dispatched — the run ends `refused` in two acts. First
+report through `boss dispatch <run> --report` carrying the refusal text
+verbatim (and `--refused-reason model-service-stop` once item 8b28908d
+lands; as of 2026-12-05 that flag does not exist). The report alone ends
+nothing: it leaves the run's `building` open and prints the line that
+ends it. Then end that `building` with `result=refused` through the
+step-completion verb, as the report's own line names it. Report first,
+so the returned step carries the report. The fact is on the run, and the
+rule `a-refused-run-returns-its-step-to-its-station` gives the step back
+to the packet it was on, ready for the next ordinary pull. It is still
+a refusal: never reword the brief, retry inside the run or finish the
+stopped output by hand, never dispatch a run because of the stop, and
+the return lifts no hold and no safety stop. The refusal text, the
+run's receipts and its unpublished tree stay as evidence.
+
 A full pool is not that kind of refusal. When the claim door's 409
 body carries a `queued` field (a pool is exhausted and the step stands
-in its line, at `queued.position`), or dev-build refuses a worker
-`capacity:` (its CAPACITY_MISS verdict: the scheduler found too little
+in its line, at `queued.position`), or its
+`waiting_on.reason` is `slot-kept` (the host's last free slot is kept
+for another profile, so no line holds it and it has no `queued`), or
+dev-build refuses a worker `capacity:` (its CAPACITY_MISS verdict: the scheduler found too little
 cpu or RAM for the pod), a capacity refusal is a queue: take other
-ready work in this turn, and claim or dispatch the queued step again
+ready work in this turn, and claim the queued step again
 on the next turn. It is never a reason to end the turn idle, never a
 backlog item, and never a local fallback (backlog a3bb1743: on
 2026-11-16 the factory ended every turn for hours on one, while 2 of 6
-opus slots and 0 of 2 sol slots were held). The `queued` field is the
+opus slots and 0 of 2 sol slots were held). Those two fields are the
 test, never the text: every other reason the claim door refuses
 answers the same 409 "resource claim refused" with
 no `queued` field, and its `waiting_on.reason` names which
@@ -165,3 +211,10 @@ line-holds-no-host and resource-vector-too-wide are examples, not
 the whole list). A worker that cannot schedule for affinity or taints
 is a placement defect. Waiting clears none of these, so each is a
 refusal to file like any other (backlog dfc9884e).
+
+Only a step you claimed directly stands in that line. A dispatch that
+finds no room (exit 75) holds no claim, no run and no place in it
+(design 3425caf6). When no other work is ready, wait with
+`boss dispatch --wait`, named or `--next`: it reads room every 15 s for
+at most 20 minutes and dispatches again when there is some. Stay in the
+turn until it returns. Never loop a dispatch in a shell.

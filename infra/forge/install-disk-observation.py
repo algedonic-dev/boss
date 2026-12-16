@@ -13,6 +13,7 @@ MODEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 _.-]{0,253}[A-Za-z0-9])?")
 JSON_SPACE = re.compile(r"[ \t\n\r]*")
 SYSTEM_KIND = "SystemDisks.block.talos.dev"
 DISK_KIND = "Disks.block.talos.dev"
+MAX_NAMED_DISKS = 8
 
 
 def unique_json_fields(pairs):
@@ -46,6 +47,13 @@ def read_resources(path, address, kind):
     return resources
 
 
+def named(disk_ids):
+    if not disk_ids:
+        return "no other disk"
+    more = len(disk_ids) - MAX_NAMED_DISKS
+    return ", ".join(disk_ids[:MAX_NAMED_DISKS]) + (f" and {more} more" if more > 0 else "")
+
+
 def observe(address, model, system_path, disks_path):
     system = read_resources(system_path, address, SYSTEM_KIND)
     if set(system) != {"system-disk"}:
@@ -62,10 +70,22 @@ def observe(address, model, system_path, disks_path):
     models = [spec["model"] for spec in disks.values() if "model" in spec]
     if any(not isinstance(value, str) or not value.strip() for value in models):
         raise ValueError("incomplete disk inventory")
-    if disks[disk_id]["model"] != model:
-        raise RuntimeError("declared model differs from the installed disk")
-    if models.count(model) != 1:
-        raise RuntimeError("declared model does not identify exactly one disk")
+    # A refusal names the disks it judged (review 27b038e4, F2). An id is
+    # bounded by DISK_ID; an observed model is whatever Talos answered, so
+    # it is printed only in the form a declared one takes.
+    installed = disks[disk_id]["model"]
+    others = sorted(name for name, spec in disks.items() if name != disk_id and spec.get("model") == model)
+    if installed != model:
+        shown = f"'{installed}'" if MODEL.fullmatch(installed) else "a model outside the declared-model form"
+        raise RuntimeError(
+            "declared model differs from the installed disk: Talos is installed on "
+            f"{disk_id} ({shown}), and the declared model is on {named(others)}"
+        )
+    if others:
+        raise RuntimeError(
+            "declared model does not identify exactly one disk: Talos is installed on "
+            f"{disk_id}, and the declared model is also on {named(others)}"
+        )
     return {"disk_id": disk_id, "model": model}
 
 

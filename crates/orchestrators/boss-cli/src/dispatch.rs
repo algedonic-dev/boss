@@ -502,6 +502,15 @@ pub(crate) fn no_block_refusal(
     )
 }
 
+fn parse_effort(effort: &str) -> std::result::Result<boss_jobs::agent_spec::Effort, String> {
+    use boss_jobs::agent_spec::Effort;
+
+    serde_json::from_value(json!(effort)).map_err(|_| {
+        let allowed = Effort::ALL.map(|value| value.as_str()).join(", ");
+        format!("effort `{effort}` is not one of {allowed}")
+    })
+}
+
 /// The settings a run launches with: the block, with each override
 /// laid over the one value it names, and the result checked the way
 /// the publish lint checks a block — a model the rate card cannot
@@ -514,13 +523,7 @@ pub(crate) fn resolve(block: Settings, over: &Overrides) -> std::result::Result<
         effort: over.effort.clone().unwrap_or(block.effort),
         executor_provenance: block.executor_provenance,
     };
-    let effort: boss_jobs::agent_spec::Effort = serde_json::from_value(json!(settings.effort))
-        .map_err(|_| {
-            format!(
-                "effort `{}` is not one of low, medium, high",
-                settings.effort
-            )
-        })?;
+    let effort = parse_effort(&settings.effort)?;
     let spec = boss_jobs::agent_spec::AgentSpec {
         profile: settings.profile.clone(),
         model: settings.model.clone(),
@@ -689,11 +692,7 @@ pub(crate) fn venue(
             repos.join(", ")
         }
     };
-    let declared = job
-        .get("metadata")
-        .and_then(|m| m.get(TENANT_REPO_KEY))
-        .filter(|v| !v.is_null());
-    let repo = match declared {
+    let repo = match declared_tenant_repo(job) {
         None if lane == LANE_TENANT => {
             return Err(format!(
                 "`{slug}` dispatches profile `{profile}`, briefed in the `tenant` lane, and packet \
@@ -736,6 +735,20 @@ pub(crate) fn venue(
     })
 }
 
+/// PURE: the packet's declaration of where its deliverable lives,
+/// `metadata.tenant_repo`, as [`venue`] reads it: a JSON null is the
+/// metadata PATCH's deletion, so it is no declaration. A car-lane block on
+/// a packet declaring one is never filed as its own profile — the venue
+/// files it as [`TENANT_BUILDER_PROFILE`] or refuses — which urgent-first
+/// reads through this one definition so the profile whose claim it judges
+/// at the builder feed is the profile the run is filed under (review
+/// 0895a394 F1).
+pub(crate) fn declared_tenant_repo(job: &Value) -> Option<&Value> {
+    job.get("metadata")
+        .and_then(|m| m.get(TENANT_REPO_KEY))
+        .filter(|v| !v.is_null())
+}
+
 /// [`venue`] over the checkout in `repo`: the lane `profile`'s document
 /// declares and the tenant sources the instances file names. The ONE
 /// reader `boss dispatch` and `boss brief` both ask, so a packet a human
@@ -765,8 +778,11 @@ pub(crate) fn venue_in(repo: &Path, job: &Value, slug: &str, profile: &str) -> R
     } else {
         Vec::new()
     };
-    let chosen =
-        venue(short, slug, profile, &lane, job, &sources).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // A verdict on the packet's own declaration, so a station pull passes
+    // the step over (backlog 68d70af5). A lane document or an instances
+    // file this checkout cannot serve is a fault of the checkout, and is
+    // not one.
+    let chosen = venue(short, slug, profile, &lane, job, &sources).map_err(StepRefusal)?;
     if chosen.profile != profile {
         let served_in = crate::documents::lane(repo, &chosen.profile)?;
         if served_in != crate::brief::LANE_TENANT {
@@ -1686,6 +1702,8 @@ pub(crate) fn executing_run_patch(run_id: &str) -> Value {
 pub(crate) struct Dispatched {
     pub run_id: String,
     pub prompt: String,
+    #[cfg(test)]
+    start_sections: Option<Vec<(&'static str, usize)>>,
     /// The agent definition the declared effort selects, when this
     /// checkout HAS it (backlog e720dd00). `None` in a tree without
     /// the definitions — the hook then leaves the call's own type
@@ -1793,10 +1811,10 @@ pub(crate) fn stdout_goes_nowhere(target: &str) -> bool {
     target == "/dev/null"
 }
 
-/// The `backlog-item` step that reads a delivery back from the live
-/// system, and the `build` disposition that opens it. Pinned to the
-/// protocol row by `the_read_back_step_is_the_protocols_own`.
-const READ_BACK_KIND: &str = "backlog-item";
+const BACKLOG_ITEM_KIND: &str = "backlog-item";
+/// The backlog step that reads a delivery back from the live system, and
+/// the `build` disposition that opens it. Pinned to the protocol row by
+/// `the_read_back_step_is_the_protocols_own`.
 const READ_BACK_SLUG: &str = "prove-delivery";
 const DELIVERED: &str = "delivered";
 
@@ -1812,7 +1830,7 @@ const DELIVERED: &str = "delivered";
 /// step. Anything else is judged as before, the item's triage included.
 pub(crate) fn is_delivery_read_back(job: &Value, step: &Value) -> bool {
     let slug = |s: &Value, is: &str| s.get("spec_slug").and_then(Value::as_str) == Some(is);
-    job.get("kind").and_then(Value::as_str) == Some(READ_BACK_KIND)
+    job.get("kind").and_then(Value::as_str) == Some(BACKLOG_ITEM_KIND)
         && slug(step, READ_BACK_SLUG)
         && crate::envelope::steps(job).into_iter().any(|s| {
             slug(s, boss_jobs::car::BUILD_SLUG)
@@ -2013,7 +2031,10 @@ where
         let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
         match read_repair(id, fetch, forge).await {
             RepairRead::Owed(r)
-                if matches!(r.origin, RepairOrigin::Review | RepairOrigin::DockRed) =>
+                if matches!(
+                    r.origin,
+                    RepairOrigin::Review | RepairOrigin::DockRed | RepairOrigin::DockConflict
+                ) =>
             {
                 return Ok(Some((car.clone(), RepairRead::Owed(r))));
             }
@@ -2065,7 +2086,7 @@ where
 }
 
 /// A refusal of the CAR DOORS — the landed-work door, the in-flight door
-/// and the unread partial-car listing — typed, so a station pull can tell
+/// and the unread car listings — typed, so a station pull can tell
 /// "a car already carries this packet" from every other refusal (backlog
 /// 96d3dd84). Measured 2026-11-27: `boss dispatch --next` was handed item
 /// 78576624 at least five times between 13:17Z and 14:35Z, and each time
@@ -2074,10 +2095,14 @@ where
 /// nothing at all. The pull now declines the packet and asks again
 /// ([`native_pull_from`]); the doors' judgement is unchanged, and so is
 /// what they say, word for word.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CarriedByACar {
     pub(crate) packet: String,
     said: String,
+    /// Whether a car read came back and the door judged it — a landed or
+    /// an open car names the packet. `false` when the read itself was
+    /// cut, which is no verdict on the packet ([`passes_over`]).
+    judged: bool,
 }
 
 impl CarriedByACar {
@@ -2085,8 +2110,212 @@ impl CarriedByACar {
         Self {
             packet: packet.to_string(),
             said,
+            judged: true,
         }
     }
+
+    /// A car listing failed, or the in-flight
+    /// car's repair read failed ([`RepairRead::Unread`]): refused all the
+    /// same, but nothing about the packet was judged.
+    fn unread(packet: &str, said: String) -> Self {
+        Self {
+            judged: false,
+            ..Self::new(packet, said)
+        }
+    }
+}
+
+/// A dispatch door's refusal that is a VERDICT ON THE STEP OR ITS PACKET
+/// — the edit level against the packet's declared paths, a decided or
+/// unheld review, a car a train collected, a run still open on the step's
+/// edge, a tenant repo no instance serves, a START over its bound —
+/// typed, so a station pull's hand-back can tell it from every other
+/// refusal (review 487bd417 B1 of car a5395dcd, backlog 68d70af5).
+/// Only such a refusal passes the step over in the next pulls: it is as
+/// true for the next seat as for this one. A verdict on the CALLER
+/// (urgent-first reads the caller's own queue, the discarded-prompt
+/// door its stdout) or a read that failed judged nothing about the step,
+/// and passing it over hid ready work from every seat for six hours.
+/// The text is the door's, word for word.
+#[derive(Debug)]
+pub(crate) struct StepRefusal(pub(crate) String);
+
+impl std::fmt::Display for StepRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StepRefusal {}
+
+/// How a no-room refusal names its pool. A pool is said to be exhausted
+/// only where it is: a slot kept for other profiles is refused on a host
+/// WITH room (backlog e88ca65c; review e779cdb9 F1).
+fn no_room_at(pool: &str, why: &str) -> String {
+    match why {
+        boss_jobs::flow_resources::SLOT_KEPT => {
+            format!("pool {pool} has room but keeps it for another profile")
+        }
+        FEED_FULL => format!("builder feed `{pool}` is full"),
+        _ => format!("pool {pool} is exhausted"),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NoDispatchRoom {
+    pub(crate) pool: String,
+    /// The refusal's reason, one [`boss_jobs::flow_resources::is_no_room`]
+    /// admits.
+    pub(crate) why: String,
+    /// The room read that judged it ([`dispatch_room_url`]), so `--wait`
+    /// asks the same question again (design 3425caf6 D3).
+    pub(crate) room: String,
+}
+
+impl std::fmt::Display for NoDispatchRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "boss dispatch: {}; nothing claimed or filed and no place held",
+            no_room_at(&self.pool, &self.why)
+        )
+    }
+}
+
+impl std::error::Error for NoDispatchRoom {}
+
+fn dispatch_room_url(holder: &str, model: &str, profile: &str, step: &str) -> String {
+    let encoded = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, crate::job::QUERY_VALUE).to_string()
+    };
+    format!(
+        "/api/claims/room?holder={}&model={}&profile={}&step={}",
+        encoded(holder),
+        encoded(model),
+        encoded(profile),
+        encoded(step)
+    )
+}
+
+/// What one `GET /api/claims/room` answer says — the ONE predicate both
+/// its readers judge by (CLAUDE.md 9a): D2's check before a named claim,
+/// and `--wait`'s re-read ([`crate::dispatch_wait`], D3).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RoomReading {
+    /// The pool has room for the prospective run.
+    Room,
+    /// No room for this run now — the pool exhausted, or its last slot
+    /// kept for another profile ([`boss_jobs::flow_resources::is_no_room`])
+    /// — and nothing to ask the door.
+    Full { pool: String, why: String },
+    /// Refused for another reason: advice only, the claim door judges.
+    Advisory { pool: String, why: String },
+    /// No reading: the answer failed or was not the shape expected.
+    Unread(String),
+}
+
+pub(crate) fn room_reading(answer: Result<Option<Value>>) -> RoomReading {
+    match answer {
+        Ok(Some(reading)) if reading["observed"].is_array() => {
+            match (
+                reading["room"].as_bool(),
+                reading["pool"]
+                    .as_str()
+                    .filter(|pool| !pool.trim().is_empty()),
+                reading["why"].as_str().filter(|why| !why.trim().is_empty()),
+            ) {
+                (Some(true), None, None) => RoomReading::Room,
+                (Some(false), Some(pool), Some(why))
+                    if boss_jobs::flow_resources::is_no_room(why) =>
+                {
+                    RoomReading::Full {
+                        pool: pool.into(),
+                        why: why.into(),
+                    }
+                }
+                (Some(false), Some(pool), Some(why)) => RoomReading::Advisory {
+                    pool: pool.into(),
+                    why: why.into(),
+                },
+                _ => RoomReading::Unread("unexpected room response".into()),
+            }
+        }
+        Ok(_) => RoomReading::Unread("room response is missing or unreadable".into()),
+        Err(error) => RoomReading::Unread(format!("{error:#}")),
+    }
+}
+
+fn check_dispatch_room(path: &str, answer: Result<Option<Value>>) -> Result<()> {
+    match room_reading(answer) {
+        RoomReading::Room => Ok(()),
+        RoomReading::Full { pool, why } => Err(NoDispatchRoom {
+            pool,
+            why,
+            room: path.into(),
+        }
+        .into()),
+        RoomReading::Advisory { pool, why } => {
+            eprintln!(
+                "boss dispatch: capacity advisory refused pool {pool} ({why}). Asking the claim door."
+            );
+            Ok(())
+        }
+        RoomReading::Unread(unread) => {
+            eprintln!(
+                "boss dispatch: capacity advisory unavailable ({unread}); asking the claim door"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Whether a dispatch ended in NO ROOM — a named dispatch that read a
+/// full pool or a kept slot before it claimed ([`NoDispatchRoom`], D2),
+/// or a pull whose run met one ([`NoPullRoom`], D4). The one predicate
+/// the exit code 75 and `--wait` both read (design 3425caf6).
+pub(crate) fn is_no_room(error: &anyhow::Error) -> bool {
+    error.is::<NoDispatchRoom>() || error.is::<NoPullRoom>()
+}
+
+/// The room read a no-room refusal was judged by, for `--wait` to ask
+/// again; `None` when it carries none.
+pub(crate) fn room_to_read(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<NoDispatchRoom>()
+        .map(|refused| refused.room.clone())
+        .or_else(|| {
+            error
+                .downcast_ref::<NoPullRoom>()
+                .and_then(|refused| refused.room.clone())
+        })
+}
+
+/// One room read through the jobs API, signed as the actor running the
+/// verb — a GET, so a waiting dispatch writes nothing (design 3425caf6 D3).
+pub(crate) async fn read_room(path: String) -> Result<Option<Value>> {
+    let base = crate::sor_client::resolve_jobs_base(None)?;
+    let signature =
+        crate::identity::signature_for(&reqwest::Method::GET, &path, crate::identity::caller());
+    crate::sor_client::api_at_signed(
+        &crate::sor_client::machine_client()?,
+        &base,
+        reqwest::Method::GET,
+        &path,
+        None,
+        signature,
+    )
+    .await
+}
+
+/// Whether `cause` is a verdict on the step or its packet, so a pull's
+/// hand-back passes the step over ([`StepRefusal`]). Read through every
+/// context a caller added. Fail-closed the other way: anything not typed
+/// as a verdict passes nothing over, and the next pull may take it.
+pub(crate) fn passes_over(cause: &anyhow::Error) -> bool {
+    cause.downcast_ref::<StepRefusal>().is_some()
+        || cause
+            .downcast_ref::<CarriedByACar>()
+            .is_some_and(|carried| carried.judged)
 }
 
 impl std::fmt::Display for CarriedByACar {
@@ -2108,8 +2337,9 @@ fn in_flight_refusal_of(item_id: &str, car: &Value) -> String {
     format!(
         "this packet's fix is ALREADY A CAR: {id} ({branch}) is open and is not ready for \
          another build. Await its current gate, review or train; an unfinished car whose \
-         building run has ended, a current CHANGES verdict, or a dock re-gate garaged red is \
-         admitted as a repair (7b13c000, f76b7661).\n  \
+         building run has ended, a current CHANGES verdict, a dock re-gate garaged red, or a \
+         dock replay that conflicts with main is admitted as a repair (7b13c000, f76b7661, \
+         09530543).\n  \
          Dispatching an otherwise finished fix spends an agent run building it again (5cb6530a).\n    \
          boss dispatch {item} --force\n      \
          if the packet asks for MORE than that car carries, say so and build the rest"
@@ -2117,14 +2347,16 @@ fn in_flight_refusal_of(item_id: &str, car: &Value) -> String {
 }
 
 /// Why an existing car needs another build: a review sent it back, it
-/// never reached a gate, its gate returned non-green (7b13c000), or the
-/// dock garaged its re-gate red (f76b7661).
+/// never reached a gate, its gate returned non-green (7b13c000), the
+/// dock garaged its re-gate red (f76b7661), or the dock's replay of it
+/// onto main conflicted (09530543).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RepairOrigin {
     Review,
     Build,
     ReturnedGate,
     DockRed,
+    DockConflict,
 }
 
 impl RepairOrigin {
@@ -2134,6 +2366,7 @@ impl RepairOrigin {
             Self::Build => "build",
             Self::ReturnedGate => "returned-gate",
             Self::DockRed => "dock-red",
+            Self::DockConflict => "dock-conflict",
         }
     }
 }
@@ -2152,6 +2385,7 @@ pub(crate) struct Repair {
     /// The red dock re-gate for DockRed; empty and omitted otherwise.
     pub gate_run: String,
     pub findings: String,
+    pub findings_items: Vec<boss_jobs::review_findings::Finding>,
 }
 
 impl Repair {
@@ -2270,6 +2504,36 @@ fn is_full_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
+#[test]
+fn structured_review_findings_render_in_the_repair_brief() {
+    let head = "a".repeat(40);
+    let car = json!({"id": "12345678", "metadata": {"branch": "fix/repair"}});
+    let run = json!({"id": "87654321"});
+    let mut review = json!({
+        "reviewed_sha": head,
+        "findings": "Narrative from the reviewer",
+        "findings_items": [
+            {"id": "F2", "severity": "advisory", "claim": "Improve naming", "reproduce": "Read the diff"},
+            {"id": "F1", "severity": "blocking", "file": "src/lib.rs", "line": 17,
+             "claim": "The check is absent", "reproduce": "Read the check", "fix": "Validate before writing"}
+        ]
+    });
+    let brief = repair_section(&repair_at(&car, &run, &review, &head).unwrap());
+    let blocking = brief
+        .find("F1 [blocking] src/lib.rs:17 — The check is absent")
+        .unwrap();
+    let advisory = brief.find("F2 [advisory] Improve naming").unwrap();
+    assert!(blocking < advisory && advisory < brief.find("Narrative from the reviewer").unwrap());
+    assert!(brief.contains("Reproduce: Read the check"));
+    assert!(brief.contains("Fix: Validate before writing"));
+
+    review["findings_items"][1]["line"] = json!(0);
+    let brief = repair_section(&repair_at(&car, &run, &review, &head).unwrap());
+    assert!(brief.contains("Narrative from the reviewer"));
+    assert!(!brief.contains("F1 [blocking]"));
+}
+
 /// PURE: the repair `recorded` ([`changes_review`]) owes `car`, judged at
 /// its review binding when it has one, else at `head`.
 fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<Repair, String> {
@@ -2309,6 +2573,10 @@ fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<R
             short(head),
         ));
     }
+    let findings_items = structured_findings(recorded)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     Ok(Repair {
         origin: RepairOrigin::Review,
         car: car_id.to_string(),
@@ -2320,7 +2588,19 @@ fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<R
         review: run_id.to_string(),
         gate_run: String::new(),
         findings: s(recorded, "/findings").to_string(),
+        findings_items,
     })
+}
+
+fn structured_findings(review: &Value) -> Result<Option<Vec<boss_jobs::review_findings::Finding>>> {
+    review
+        .get(boss_jobs::review_findings::KEY)
+        .map(|raw| {
+            let items: Vec<_> = serde_json::from_value(raw.clone())?;
+            boss_jobs::review_findings::validate(&items)?;
+            Ok(items)
+        })
+        .transpose()
 }
 
 // Preserve main's pure held-head regression seam alongside this car's
@@ -2458,6 +2738,207 @@ pub(crate) fn newest_verdict_run<'a>(car_id: &str, runs: &'a [Value]) -> Option<
         .max_by_key(|r| at(r))
 }
 
+/// Read context for a re-review using the same recorded head and verdict
+/// selection as the repair door. This brief is evidence for the reader.
+pub(crate) async fn read_prior_review<F, Fut>(car: &Value, fetch: &F) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    use boss_jobs::car_release as release;
+
+    let car_id = car["id"]
+        .as_str()
+        .filter(|id| release::looks_like_uuid(id))
+        .context("the review car has no full id")?;
+    let listing = fetch(review_runs_query(car_id))
+        .await?
+        .context("the review-run list is absent")?;
+    let runs = listing["data"]
+        .as_array()
+        .context("the review-run list has no rows")?;
+    anyhow::ensure!(
+        listing["total"].as_u64() == Some(runs.len() as u64),
+        "the review-run list is incomplete"
+    );
+    let Some(row) = newest_verdict_run(car_id, runs) else {
+        return Ok(None);
+    };
+    let run_id = row["id"]
+        .as_str()
+        .filter(|id| release::looks_like_uuid(id))
+        .context("the latest decided review has no full run id")?;
+    let run = fetch(format!("/api/jobs/{run_id}"))
+        .await?
+        .filter(|run| run["id"].as_str() == Some(run_id))
+        .context("the latest decided review could not be read back")?;
+    let review = review_of_this_car(car, &run).map_err(anyhow::Error::msg)?;
+    match review["verdict"].as_str() {
+        Some("changes") => {}
+        Some("release") => return Ok(None),
+        _ => bail!("the latest decided review has an unreadable verdict"),
+    }
+    let Some(items) = structured_findings(review)? else {
+        return Ok(None); // Older CHANGES verdicts carry prose alone.
+    };
+    let (current, _) = review_head(car).context("the car has no recorded current review head")?;
+    let previous = review["reviewed_sha"]
+        .as_str()
+        .context("the CHANGES verdict has no reviewed head")?;
+    if release::reviewed_head_matches(&current, previous)
+        .context("the review heads are incomplete")?
+    {
+        return Ok(None);
+    }
+
+    let mut section = format!(
+        "== PRIOR REVIEW — agent-run {run_id} found CHANGES at {previous} ==\n\n\
+         Current recorded review head {current}\n\
+         Compare the repaired tree with `git diff {previous}..{current}`.\n\n{}",
+        indent_prior_review_text(&boss_jobs::review_findings::render(&items)),
+    );
+    if let Some(report) = prior_review_repair_report(car, &current, fetch).await {
+        section.push_str(&report);
+    }
+    Ok(Some(section))
+}
+
+/// The findings the verdict door will ask a RELEASE of this car to
+/// answer, from the door's own reading (`GET .../review-history`,
+/// `findings`). The section above renders the latest CHANGES alone; this
+/// is the whole set, and names each recorded review left out (backlog
+/// 66646900: a brief asked for an answer the door then refused). `None`
+/// when the car's history holds no recorded review.
+pub(crate) async fn read_applicable_findings<F, Fut>(
+    car: &Value,
+    fetch: &F,
+) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    use boss_jobs::review_findings::{Applicable, PriorStatus};
+    let car_id = car["id"].as_str().context("the review car has no id")?;
+    let body = fetch(boss_jobs::car_release::review_history_path(car_id))
+        .await?
+        .context("the car's review history is absent")?;
+    let findings = body.get("findings").with_context(|| {
+        body["findings_unread"]
+            .as_str()
+            .unwrap_or("this jobs API serves no finding set yet")
+            .to_string()
+    })?;
+    let Applicable { blockers, left_out } = serde_json::from_value(findings.clone())?;
+    if blockers.is_empty() && left_out.is_empty() {
+        return Ok(None);
+    }
+    let mut entries: Vec<String> = blockers
+        .iter()
+        .filter(|blocker| blocker.status == PriorStatus::Open)
+        .map(|blocker| {
+            let claim = &blocker.claim;
+            let cut = claim.floor_char_boundary(APPLICABLE_CLAIM_BYTES);
+            let more = if cut < claim.len() { " …" } else { "" };
+            format!(
+                "\nreview_run = '{}'\nid = '{}'\n  {}{more}\n",
+                blocker.review_run,
+                blocker.id,
+                claim[..cut].replace('\n', " "),
+            )
+        })
+        .collect();
+    let mut text = if entries.is_empty() {
+        "No earlier blocking finding is open.\n".to_string()
+    } else {
+        "A RELEASE answers each of these in a [[prior]] table, or is refused naming it:\n"
+            .to_string()
+    };
+    entries.extend(left_out.iter().map(|review| {
+        format!(
+            "\nNothing to answer from review run {}: {}\n",
+            review.review_run, review.why
+        )
+    }));
+    let total = entries.len();
+    let mut shown = 0;
+    for entry in entries {
+        if text.len() + entry.len() > APPLICABLE_SECTION_BYTES {
+            break;
+        }
+        text.push_str(&entry);
+        shown += 1;
+    }
+    if shown < total {
+        text.push_str(&format!(
+            "\n{} more are not shown. `findings` in GET {} holds them all.\n",
+            total - shown,
+            boss_jobs::car_release::review_history_path(car_id)
+        ));
+    }
+    Ok(Some(format!(
+        "== FINDINGS A RELEASE ANSWERS — as the verdict door counts them ==\n\n{}",
+        indent_prior_review_text(&text)
+    )))
+}
+
+/// A claim's opening, enough to know the finding by: the whole of it is on
+/// the review run the line names.
+const APPLICABLE_CLAIM_BYTES: usize = 300;
+/// The section's bound. A history holds up to 200 reviews of 30 findings,
+/// and a START over its own bound is refused, so an unbounded list would
+/// stop the very review that answers it. What is cut is counted.
+const APPLICABLE_SECTION_BYTES: usize = 8 * 1024;
+
+// The brief reserves column zero for its own section headings.
+pub(crate) fn indent_prior_review_text(text: &str) -> String {
+    text.lines().map(|line| format!("    {line}\n")).collect()
+}
+
+async fn prior_review_repair_report<F, Fut>(car: &Value, head: &str, fetch: &F) -> Option<String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    use boss_jobs::{car, car_release, gate_handoff, review_findings::MAX_TEXT_BYTES};
+
+    let run_id = car::find_step(car, car::GATE_SLUG, car::GATE)
+        .and_then(|step| step["metadata"][car::BUILD_RUN].as_str())
+        .or_else(|| car_release::builder_run(car))
+        .filter(|id| car_release::looks_like_uuid(id))?;
+    let run = match fetch(format!("/api/jobs/{run_id}")).await {
+        Ok(Some(run)) => run,
+        _ => {
+            return Some(format!(
+                "\nRepair report unavailable from agent-run {run_id}.\n"
+            ));
+        }
+    };
+    if run["id"].as_str() != Some(run_id) || run["kind"] != "agent-run" {
+        return None;
+    }
+    let metadata = run.get("metadata")?;
+    let stamp = gate_handoff::stamp_for(metadata, run_id)?;
+    if stamp["sha"].as_str() != Some(head)
+        || stamp["branch"].as_str() != Some(car_release::branch_of(car).ok()?)
+    {
+        return None;
+    }
+    let summary = metadata["report"].as_str()?.trim();
+    if summary.is_empty() {
+        return None;
+    }
+    let excerpt = &summary[..summary.floor_char_boundary(MAX_TEXT_BYTES)];
+    let suffix = if excerpt.len() < summary.len() {
+        " … (full report on the run)"
+    } else {
+        ""
+    };
+    let account = indent_prior_review_text(&format!("{excerpt}{suffix}"));
+    Some(format!(
+        "\nRepair report from agent-run {run_id} (the builder's own account, unverified)\n{account}"
+    ))
+}
+
 /// What the repair read ([`read_repair`]) learned of the open car naming
 /// a packet. THREE outcomes, not two (review 097cb662 B1): a read that
 /// failed and a judgement that no repair is owed were one `Err(String)`
@@ -2484,7 +2965,7 @@ pub(crate) enum RepairRead {
 /// them ([`changes_review`], then [`repair_at`] at one head). Unfinished
 /// cars need no invented review.
 /// Every review-path "not owed" goes on to the dock's own record
-/// ([`dock_red_or`]). Failed
+/// ([`dock_return_or`]: a garaged red, then a replay conflict). Failed
 /// or incomplete reads are Unread; only the completed judgement can
 /// establish NotOwed (review024e1227).
 async fn read_repair<F, Fut, G>(car_id: &str, fetch: F, forge: G) -> RepairRead
@@ -2580,7 +3061,7 @@ where
     // its dock re-gate garaged.
     let recorded = match changes_review(&car, &run) {
         Ok(recorded) => recorded,
-        Err(why) => return dock_red_or(&car, why),
+        Err(why) => return dock_return_or(&car, why, &forge),
     };
     let reviewed = recorded
         .get("reviewed_sha")
@@ -2614,7 +3095,7 @@ where
                 }
                 Err(why) => RepairRead::Unread(why),
             },
-            Err(why) => dock_red_or(&car, why),
+            Err(why) => dock_return_or(&car, why, &forge),
         };
     }
     // The forge, read twice, for a car whose green names another head or
@@ -2622,7 +3103,7 @@ where
     // the forge, the 8bd1bcf5 sequence) main's reading could not serve.
     let branch = match boss_jobs::car_release::branch_of(&car) {
         Ok(branch) => branch,
-        Err(why) => return dock_red_or(&car, format!("{why:#}")),
+        Err(why) => return dock_return_or(&car, format!("{why:#}"), &forge),
     };
     let head = match continuation_head(branch, &forge) {
         Ok(head) => head,
@@ -2633,7 +3114,7 @@ where
             repair.continuation_head = Some(head);
             RepairRead::Owed(repair)
         }
-        Err(not) => dock_red_or(&car, not),
+        Err(not) => dock_return_or(&car, not, &forge),
     }
 }
 
@@ -2731,6 +3212,96 @@ fn dock_red_or(car: &Value, not: String) -> RepairRead {
         continuation_head: None,
         review: String::new(),
         gate_run: red.gate_run,
+        findings_items: Vec::new(),
+    })
+}
+
+/// The dock's own record, read after the review path found no repair
+/// (`not`): a garaged red ([`dock_red_or`]), else a replay conflict
+/// ([`dock_conflict_or`]).
+fn dock_return_or<G>(car: &Value, not: String, forge: G) -> RepairRead
+where
+    G: Fn(&str) -> Result<String>,
+{
+    match dock_red_or(car, not) {
+        RepairRead::NotOwed(not) => dock_conflict_or(car, not, forge),
+        read => read,
+    }
+}
+
+/// Is a repair owed on the dock's record of a replay that CONFLICTED with
+/// main (backlog 09530543, finish line 2)? Measured 2026-11-20: car
+/// de92ef9b conflicted with main on StationPage.svelte, and this door
+/// answered "ALREADY A CAR ... not ready for another build" until a
+/// re-gate the replay could never produce had garaged it; only `--force`
+/// passed, which also skips the duplicate guard. A conflict cannot be
+/// re-gated away: the dock replays the car onto each main that moves and
+/// is refused each time, so it is owed a build on its own branch now.
+///
+/// The dock's walk wrote the conflict onto the car's stamp until backlog
+/// 40776aa6; since then train assembly writes it when the car's judged
+/// head conflicts with main itself (`dock_regate::main_conflict_witness`,
+/// review 8b0f42ea F1) — the main and head git could not merge. It is
+/// owed only while BOTH forge refs still stand there
+/// and the car's receipt vouches for that head
+/// (`dock_regate::current_replay_conflict`, the qualifier orient reads):
+/// a branch or main that moved since is the next train's to try again. Each
+/// ref is read twice ([`continuation_head`]), and a ref that cannot be
+/// read is Unread, never "not owed". A car carrying no conflict costs no
+/// read. The stamp is read as the garaged red is, off the car, without
+/// the audit attribution orient adds: that walk reads twelve events, and
+/// review 2da10700 measured a live conflict leaving that window in about
+/// an hour, so requiring it would refuse exactly the long-standing
+/// conflicts this exists for.
+fn dock_conflict_or<G>(car: &Value, not: String, forge: G) -> RepairRead
+where
+    G: Fn(&str) -> Result<String>,
+{
+    use crate::train::dock_regate::{RegateStamp, current_replay_conflict};
+    let Some(stamp) = RegateStamp::of(car).filter(|s| s.conflict.is_some()) else {
+        return RepairRead::NotOwed(not);
+    };
+    let (Some(id), Some(branch)) = (
+        car.get("id").and_then(Value::as_str),
+        car.pointer("/metadata/branch").and_then(Value::as_str),
+    ) else {
+        return RepairRead::NotOwed(not);
+    };
+    let main = match continuation_head("main", &forge) {
+        Ok(main) => main,
+        Err(why) => return RepairRead::Unread(why),
+    };
+    let head = match continuation_head(branch, &forge) {
+        Ok(head) => head,
+        Err(why) => return RepairRead::Unread(why),
+    };
+    let refs = std::collections::BTreeMap::from([("main", main.as_str()), (branch, head.as_str())]);
+    let Some(conflict) = current_replay_conflict(car, &refs) else {
+        let (was_main, was_head) = stamp.conflict.map(|c| (c.main, c.head)).unwrap_or_default();
+        // Its own line: `not` may end on a command to copy (22524c6e).
+        return RepairRead::NotOwed(format!(
+            "{not}\n  its merge of head {} with main {} conflicted, and that is no longer \
+             current (the forge holds main {} and the branch at {}) — the next train tries it \
+             again",
+            &was_head[..was_head.len().min(8)],
+            &was_main[..was_main.len().min(8)],
+            &main[..8],
+            &head[..8]
+        ));
+    };
+    RepairRead::Owed(Repair {
+        origin: RepairOrigin::DockConflict,
+        car: id.to_string(),
+        branch: branch.to_string(),
+        findings: format!(
+            "Git could not merge this car at head {} with main {}; it stopped on a conflict: {}",
+            conflict.head, conflict.main, stamp.refused
+        ),
+        head: conflict.head,
+        continuation_head: Some(head),
+        review: String::new(),
+        gate_run: String::new(),
+        findings_items: Vec::new(),
     })
 }
 
@@ -2776,6 +3347,7 @@ pub(crate) fn unfinished_repair(car: &Value) -> Option<Repair> {
         gate_run: String::new(),
         findings: "Continue the unfinished build or repair the returned gate on this car's branch; its previous building run has ended."
             .into(),
+        findings_items: Vec::new(),
         continuation_head: None,
     })
 }
@@ -2824,11 +3396,19 @@ pub(crate) fn unread_partials_line(item_id: &str, why: &str) -> String {
 /// are admitted with no repair; only the UNREAD one is said, because
 /// nothing was judged there, while "not owed" stays quiet (f2b4385a's
 /// excludes; review 097cb662 B1).
+///
+/// THE REFUSAL IS TYPED HERE, where the two are still apart (review
+/// f20d55b5 B1-residual of car a5395dcd, backlog 68d70af5): "not owed"
+/// is a verdict on the packet ([`CarriedByACar::new`]); an unread
+/// repair judged nothing ([`CarriedByACar::unread`]). Both used to leave
+/// as one `String` the caller typed as judged, so a transient 500 on the
+/// car's row passed the step — and the repair it may owe — over for six
+/// hours in every seat's pull.
 pub(crate) fn in_flight_door(
     item_id: &str,
     in_flight: Option<(Value, RepairRead)>,
     force: bool,
-) -> std::result::Result<(Option<Repair>, Option<String>), String> {
+) -> std::result::Result<(Option<Repair>, Option<String>), CarriedByACar> {
     match in_flight {
         None => Ok((None, None)),
         Some((_, RepairRead::Owed(r))) => {
@@ -2840,6 +3420,18 @@ pub(crate) fn in_flight_door(
                     &r.car[..r.car.len().min(8)],
                     r.branch,
                     &r.gate_run[..r.gate_run.len().min(8)],
+                    &r.head[..r.head.len().min(12)]
+                );
+                return Ok((Some(r), Some(said)));
+            }
+            if r.origin == RepairOrigin::DockConflict {
+                let said = format!(
+                    "boss dispatch: car {} ({}) cannot ride: the dock's replay of its head {} \
+                     onto main hit a conflict, and both forge refs still stand there — \
+                     dispatched as that car's REPAIR on its own branch, not a second build \
+                     (09530543)",
+                    &r.car[..r.car.len().min(8)],
+                    r.branch,
                     &r.head[..r.head.len().min(12)]
                 );
                 return Ok((Some(r), Some(said)));
@@ -2862,12 +3454,13 @@ pub(crate) fn in_flight_door(
             );
             Ok((Some(r), Some(said)))
         }
-        Some((car, RepairRead::NotOwed(not) | RepairRead::Unread(not))) if !force => Err(format!(
-            // `not` may end on a command to copy, so this sentence takes
-            // its own line rather than trailing it (review 13ae3d1d N4).
-            "{}\n  not a repair: {not}\n  A car whose review asked for changes at the head it \
-             stands at is dispatched as its repair without --force (99b7ae76).",
-            in_flight_refusal_of(item_id, &car)
+        Some((car, RepairRead::NotOwed(not))) if !force => Err(CarriedByACar::new(
+            item_id,
+            not_a_repair(item_id, &car, &not),
+        )),
+        Some((car, RepairRead::Unread(why))) if !force => Err(CarriedByACar::unread(
+            item_id,
+            not_a_repair(item_id, &car, &why),
         )),
         Some((_, RepairRead::NotOwed(_))) => Ok((None, None)),
         Some((car, RepairRead::Unread(why))) => Ok((
@@ -2878,6 +3471,17 @@ pub(crate) fn in_flight_door(
             )),
         )),
     }
+}
+
+/// The in-flight door's refusal text, the same for both of its arms.
+/// `not` may end on a command to copy, so this sentence takes its own
+/// line rather than trailing it (review 13ae3d1d N4).
+fn not_a_repair(item_id: &str, car: &Value, not: &str) -> String {
+    format!(
+        "{}\n  not a repair: {not}\n  A car whose review asked for changes at the head it \
+         stands at is dispatched as its repair without --force (99b7ae76).",
+        in_flight_refusal_of(item_id, car)
+    )
 }
 
 /// THE ONE REPAIR READ (backlog f2b4385a). Both `boss dispatch` and
@@ -2987,6 +3591,32 @@ pub(crate) fn repair_section(r: &Repair) -> String {
             r.findings,
         );
     }
+    if r.origin == RepairOrigin::DockConflict {
+        let car = car8;
+        return format!(
+            "== REPAIR — this packet's car cannot ride: the dock's replay of it onto main hit a \
+             conflict; repair it on its own branch ==\n\n\
+             car:       {}\n\
+             branch:    {}\n\
+             head:      {}   (the car's head, which git could not replay onto main)\n\
+             origin:    {}\n\n\
+             What the dock recorded:\n\n{}\n\n\
+             This run REPAIRS car {car}; it does not build the fix again (backlog 09530543). \
+             So rule 1's branch-from-origin/main does not apply: {adopt}; and confirm its head \
+             is the head above. If it is not, the branch moved after the replay: build nothing \
+             and report what you found. {receipt}. Then `git -C <your worktree> fetch origin` \
+             and `git -C <your worktree> merge origin/main` (a normal merge commit; trains \
+             squash), resolve the conflict keeping both sides' intent, run targeted checks and \
+             the pre-flight, push, and re-gate with `boss gate --rebase --park-*` (and the \
+             `--hold` the TRUST BOUNDARY section prints when there is one), so the green \
+             refreshes this car in place.\n",
+            r.car,
+            r.branch,
+            r.head,
+            r.origin.as_str(),
+            r.findings,
+        );
+    }
     if r.origin != RepairOrigin::Review {
         return format!(
             "== REPAIR — continue this unfinished car whose building run has ended ==\n\ncar: {}\nbranch: {}\nlast gated head (empty before a gate): {}\norigin: {}\n\nContinue the forge branch in your own worktree, rather than branch from origin/main or file another car: {adopt}. The last gated head is historical, not a review hold. {receipt}. --started adopts this same car; gate with its park flags so the green refreshes it in place. No reviewer verdict is claimed by this dispatch.\n",
@@ -3001,6 +3631,17 @@ pub(crate) fn repair_section(r: &Repair) -> String {
         || "unobserved".to_string(),
         |head| format!("{head}   (the forge branch, independently observed and rechecked)"),
     );
+    let (checklist, report_instruction) = if r.findings_items.is_empty() {
+        (String::new(), "which commit answers which.")
+    } else {
+        (
+            format!(
+                "The review's findings checklist:\n\n{}\n\n",
+                boss_jobs::review_findings::render(&r.findings_items).trim_end(),
+            ),
+            "which commit answers each blocking finding ID.",
+        )
+    };
     format!(
         "== REPAIR — this packet's car came back from review with CHANGES; repair it on its \
          own branch ==\n\n\
@@ -3009,6 +3650,7 @@ pub(crate) fn repair_section(r: &Repair) -> String {
          judgement head: {}   (the reviewed/gated anchor)\n\
          continuation head: {}\n\
          review:  agent-run {}\n\n\
+         {checklist}\
          The review's findings, verbatim from that run:\n\n{}\n\n\
          This run REPAIRS car {car}; it does not build the fix again (backlog 99b7ae76). So \
          rule 1's branch-from-origin/main does not apply: {adopt}; and confirm its head is \
@@ -3020,7 +3662,7 @@ pub(crate) fn repair_section(r: &Repair) -> String {
          new head with the same park flags and the `--hold` the TRUST BOUNDARY section \
          prints when there is one, so the green refreshes this car in place; `boss gate \
          --rebase` carries main in. Answer every blocking finding, and say in the report \
-         which commit answers which.\n",
+         {report_instruction}\n",
         r.car, r.branch, r.head, continuation, r.review, r.findings
     )
 }
@@ -3063,12 +3705,12 @@ pub(crate) async fn dispatch_to(
     repo: &Path,
     packet_ref: &str,
     step_slug: Option<&str>,
-    // The station the claim PULLS FROM, when this dispatch came out
-    // of a queue (`--next`). Named on the claim, so the door checks
-    // membership and capability against the queue the work was taken
-    // from — a dispatch that names no station keeps today's claim. It
-    // carries the walk that chose the packet, which the run records
-    // (backlog c9dd306a); none means the caller named the packet.
+    // The native pull this dispatch came out of (`--next`). The
+    // station's claim-next door judged membership and capability and
+    // committed the claim with the selection, so a pull makes no second
+    // claim here. It carries the walk that chose the packet, which the
+    // run records (backlog c9dd306a); none means the caller named the
+    // packet, and its step is claimed below.
     pulled: Option<&Pulled>,
     over: &Overrides,
     // Dispatch this packet even though a car carrying its fix has
@@ -3126,7 +3768,21 @@ struct HeldClaim {
     /// a handed prompt only once the hook has denied the Agent call that
     /// would have worked it ([`HandedRefusal`], design 11b9d856).
     release: bool,
+    /// Whether a station pull made the claim (`boss dispatch --next`).
+    /// Its hand-back passes the step over in the next pulls when the
+    /// refusal is a verdict on the step ([`passes_over`];
+    /// `boss_jobs::step_release::PULL_REFUSED`, backlog 68d70af5); a
+    /// named dispatch's never does, since no pull offered it.
+    pulled: bool,
+    /// What a station pull's original recorded of the claim
+    /// ([`Claimed::stands`]); none for a claim by name.
+    stands: Option<Stands>,
 }
+
+/// The request and run edge a station pull's original recorded on the
+/// step it claimed
+/// ([`boss_jobs::agent_runs::claim_request::tie_expectation`]).
+type Stands = serde_json::Map<String, Value>;
 
 /// [`dispatch_filing`], and a refusal in the claimed window answered in
 /// ONE place: the claim it made is handed back, read back, and said
@@ -3167,6 +3823,8 @@ async fn dispatch_to_with_content(
         // Until its current source has been read, an original replay
         // might already belong to a filed run. Never release it blind.
         release: false,
+        pulled: true,
+        stands: Some(boss_jobs::agent_runs::claim_request::tie_expectation(claim)),
     });
     let answer = dispatch_filing(
         http,
@@ -3196,14 +3854,8 @@ async fn dispatch_to_with_content(
             Err(HandedRefusal::new(claim, None, actor, cause).into())
         }
         (Err(cause), Some(claim)) => {
-            let api_at = |method: reqwest::Method, path: String, body: Option<Value>| {
-                let signature = crate::identity::Signature::As(actor.to_string());
-                async move {
-                    crate::sor_client::api_at_signed(http, base, method, &path, body, signature)
-                        .await
-                }
-            };
-            Err(hand_back_unfiled_claim(&api_at, &claim, actor, cause).await)
+            let door = HandBackDoor { http, base };
+            Err(hand_back_unfiled_claim(door, &claim, actor, cause).await)
         }
         (answer, _) => answer,
     }
@@ -3212,33 +3864,23 @@ async fn dispatch_to_with_content(
 /// The claim a refusal before any run was filed leaves, handed back the
 /// way `boss step release` hands one back. A claim this verb cannot
 /// verify for release needs reconciliation first (backlogs 883936f1, 68d70af5).
-async fn hand_back_unfiled_claim<F, Fut>(
-    api_at: &F,
+async fn hand_back_unfiled_claim(
+    door: HandBackDoor<'_>,
     claim: &HeldClaim,
     by: &str,
     cause: anyhow::Error,
-) -> anyhow::Error
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
-    hand_back_unfiled_claim_read(api_at, claim, by, cause)
-        .await
-        .0
+) -> anyhow::Error {
+    hand_back_unfiled_claim_read(door, claim, by, cause).await.0
 }
 
 /// [`hand_back_unfiled_claim`], with what read back beside the refusal
 /// — the hook's outcome carries it (review 6cc2ab86 of car 97fac683).
-async fn hand_back_unfiled_claim_read<F, Fut>(
-    api_at: &F,
+async fn hand_back_unfiled_claim_read(
+    door: HandBackDoor<'_>,
     claim: &HeldClaim,
     by: &str,
     cause: anyhow::Error,
-) -> (anyhow::Error, CleanedUp)
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
+) -> (anyhow::Error, CleanedUp) {
     let short = &claim.packet[..8.min(claim.packet.len())];
     let slug = &claim.slug;
     if !claim.release {
@@ -3264,23 +3906,41 @@ where
          filed: {cause:#}"
     );
     let at = boss_clock_client::wall_now().to_rfc3339();
+    // Passed over only for a VERDICT ON THE STEP a pull offered; a
+    // verdict on the caller or a failed read is handed back as before, and
+    // the next pull may take it (review 487bd417 B1).
+    let pull_refused = claim.pulled && passes_over(&cause);
     let left = Claimed {
         packet: &claim.packet,
         step_id: &claim.step_id,
         holder: claim.holder.as_deref(),
         by,
         held: None,
+        pull_refused,
+        stands: claim.stands.as_ref(),
     };
-    let released = release_unhanded_claim(api_at, &left, None, &why, &at).await;
+    let released = release_unhanded_claim(door, &left, None, &why, &at).await;
     let cleaned = CleanedUp {
         ended: false,
         released: matches!(released, Ok(Released::Done)),
+    };
+    // The marker rides the same merge as the `why` the read-back confirms,
+    // so a confirmed release carries it.
+    let passed_over = if pull_refused {
+        format!(
+            "; station pulls pass it over for {} h unless it is nominated or claimed, so the next \
+             pull takes other work if any is ready; a named boss dispatch {short} still takes it \
+             at once (backlog 68d70af5)",
+            boss_jobs::step_release::PASS_OVER_HOURS
+        )
+    } else {
+        String::new()
     };
     let said = match released {
         Ok(Released::Done) => format!(
             "no run was filed, and the claim is handed back: `{slug}` on {short} is RELEASED — \
              ready, nobody's — read back (backlog 883936f1); dispatch again once the cause is \
-             fixed"
+             fixed{passed_over}"
         ),
         Ok(Released::LeftAsFound(found)) => {
             format!("no run was filed, and `{slug}` on {short} is left as found ({found})")
@@ -3442,8 +4102,10 @@ async fn dispatch_filing(
         && let Some(level) = edit_level_at(http, base).await?
         && let Some(why) = level_refusal(&id[..8], &slug, &level, &paths)
     {
+        // A VERDICT on the packet's paths, so a pull passes the step over;
+        // the level's read failing above is not one (review 487bd417 B1).
         if native_claim.is_some() {
-            bail!("{why}");
+            return Err(StepRefusal(why).into());
         }
         bail!("{why} — nothing claimed, nothing filed");
     }
@@ -3465,15 +4127,14 @@ async fn dispatch_filing(
         .await?;
     }
     if let Some(why) = unheld_review_refusal(&kind, &slug, step) {
-        bail!("{why}");
+        return Err(StepRefusal(why).into());
     }
 
     // THE DECIDED-REVIEW DOOR (backlog 80d1c8f5): a held car's review
     // whose last reviewer already recorded a verdict at the head the
     // hold stands at is refused before the claim — a second reviewer
     // there re-judges an unmoved tree. `--force` re-reviews it on the
-    // record. Best-effort on the READ only, like the landed-work door
-    // below: an unreadable prior run is SAID and the dispatch proceeds.
+    // record. An unreadable prior run is SAID and the dispatch proceeds.
     let mut rereview = None;
     if kind == boss_jobs::regions::CAR_KIND
         && slug == boss_jobs::car::REVIEW_SLUG
@@ -3487,7 +4148,7 @@ async fn dispatch_filing(
                         // handback report what happened to that claim.
                         let reason = decided_review_refusal(&job, &d);
                         if native_claim.is_some() {
-                            bail!("{reason}");
+                            return Err(StepRefusal(reason).into());
                         }
                         bail!("{reason} This call left nothing claimed and no run filed.");
                     }
@@ -3515,15 +4176,10 @@ async fn dispatch_filing(
     // THE LANDED-WORK DOOR (a7837d81): a packet a merged car already
     // names is refused BEFORE the claim, for the same reason the
     // hosting door above is — an agent that has claimed a step has
-    // already started spending. Best-effort on the READ only: a jobs
-    // API that cannot answer this one query must not stop a dispatch
-    // it would otherwise admit, so an unreadable read lets the dispatch
-    // proceed. What is never best-effort is the verdict: a page that DID
-    // come back and names a landed car refuses. And the fallback is
-    // SAID, not silent: an answer that is not a list (a proxy's login
-    // page) used to read as "no car names this packet" through the old
-    // empty-reading rows helper, which is a clean door that never looked
-    // (backlog 7b7e0529).
+    // already started spending. Backlog builds require the closing-car
+    // lookup to answer before ordinary dispatch can admit them
+    // (70192032). The read failure remains a diagnostic for other
+    // steps and the existing explicit override.
     //
     // A REPAIR IS NOT A DUPLICATE (backlog 99b7ae76): an open car whose
     // newest review asked for changes at the head it stands at cannot
@@ -3571,23 +4227,30 @@ async fn dispatch_filing(
                          to build without judging the item's partial cars",
                         &id[..id.len().min(8)]
                     );
-                    return Err(CarriedByACar::new(&id, said).into());
+                    return Err(CarriedByACar::unread(&id, said).into());
                 }
                 eprintln!("boss dispatch --force: {line}");
             }
             // A failed car or reviewer read is NOT "not owed" (review
-            // 097cb662 B1): forced, it is said, never swallowed.
-            let (owed, said) = in_flight_door(&id, read.in_flight, force)
-                .map_err(|why| CarriedByACar::new(&id, why))?;
+            // 097cb662 B1): forced, it is said, never swallowed; unforced,
+            // it is refused unjudged, so a pull passes nothing over
+            // (review f20d55b5 B1-residual).
+            let (owed, said) = in_flight_door(&id, read.in_flight, force)?;
             if let Some(line) = said {
                 eprintln!("{line}");
             }
             repair = owed;
         }
-        Some(Err(e)) => eprintln!(
-            "boss dispatch: could not read the cars that name {id} ({e:#}) — neither the \
-             landed-work door nor a repair is judged for this dispatch"
-        ),
+        Some(Err(e)) => {
+            let line = format!(
+                "boss dispatch: could not read the cars that name {id} ({e:#}) — neither the \
+                 landed-work door nor a repair is judged for this dispatch"
+            );
+            if !force && kind == BACKLOG_ITEM_KIND && slug == boss_jobs::car::BUILD_SLUG {
+                return Err(CarriedByACar::unread(&id, line).into());
+            }
+            eprintln!("{line}");
+        }
     }
 
     // THE URGENT-FIRST DOOR (backlog 90bff1f3): a STANDARD step is
@@ -3600,7 +4263,8 @@ async fn dispatch_filing(
     // doors below that can still refuse (review e22dd1c6) — so the
     // override exists only with its record; a write that fails refuses.
     // A car is judged at its item's rank when that is better (F1). A
-    // CHANGES repair ranks one level higher, capped at urgent. A review owed
+    // CHANGES repair keeps its item's rank, as the queue ranks it (backlog
+    // 8756ed61, design 374a5dac: its lift a level up is gone). A review owed
     // on a car while the held pile is at its policy bound ranks as urgent
     // (`crate::owed_review`, backlog 544984e5).
     let mut urgent_override = None;
@@ -3621,26 +4285,25 @@ async fn dispatch_filing(
                     .await
             }
         };
-        let ranked = match uf::rank(&get, &job).await {
-            Ok(rank) => {
-                let (rank, said) =
-                    crate::owed_review::door_rank(&get, rank, &kind, &slug, &id, repair.as_ref())
-                        .await;
+        let ranked = match uf::effective_priority(&get, &job).await {
+            Ok(priority) => {
+                let (priority, said) =
+                    crate::owed_review::door_priority(&get, priority, &kind, &slug, &id).await;
                 if let Some(line) = said {
                     eprintln!("{line}");
                 }
-                Ok(rank)
+                uf::guarded(priority).map(|guarded| (priority, guarded))
             }
             Err(why) => Err(why),
         };
         let verdict = match ranked {
-            Ok(rank) if rank < 2 => {
+            Ok((priority, true)) => {
                 if force_standard.is_some() {
                     eprintln!(
                         "boss dispatch: {} is {} work — --force-standard overrides nothing and \
                          records nothing",
                         &id[..8],
-                        uf::word(rank)
+                        priority
                     );
                 }
                 None
@@ -3665,10 +4328,19 @@ async fn dispatch_filing(
                         );
                     }
                 }
-                (Verdict::Unread(why), _) => bail!(
-                    "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
-                     — refused; nothing claimed, nothing filed (c4153946)"
-                ),
+                (Verdict::Unread(why), _) => {
+                    // A native pull already holds a claim. Its handback
+                    // reports whether the claim was released or retained.
+                    let no_claim_note = if native_claim.is_none() {
+                        "; nothing claimed, nothing filed"
+                    } else {
+                        ""
+                    };
+                    bail!(
+                        "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
+                         — refused{no_claim_note} (c4153946)"
+                    );
+                }
                 (
                     Verdict::Holding {
                         who,
@@ -3804,7 +4476,7 @@ async fn dispatch_filing(
         match api_at(Method::GET, format!("/api/jobs/{edge}"), None).await {
             Ok(Some(open)) => {
                 if let Some(why) = open_run_refusal(&id, &slug, &open) {
-                    bail!("{why}");
+                    return Err(StepRefusal(why).into());
                 }
             }
             answer => {
@@ -3823,6 +4495,14 @@ async fn dispatch_filing(
                 );
             }
         }
+    }
+
+    // D2 of 3425caf6: only a named printed dispatch knows its bill
+    // before it claims. Another claimant can still fill the pool after
+    // this read. The ordinary resource claim owns that decision.
+    if pulled.is_none() && plan.is_none() && matches!(source, BriefSource::Rendered) {
+        let path = dispatch_room_url(run_agent, &settings.model, &settings.profile, &step_id);
+        check_dispatch_room(&path, api_at(Method::GET, path.clone(), None).await)?;
     }
 
     // Said before it is asked again (design 44e1e770 C3); it refuses
@@ -3968,6 +4648,8 @@ async fn dispatch_filing(
                 .map(str::to_string),
             recorded_run: None,
             release: step.get("status").and_then(Value::as_str) == Some("ready"),
+            pulled: false,
+            stands: None,
         });
     }
     let claim_receipt = claimed.context("the claim door returned no receipt")?;
@@ -3997,7 +4679,7 @@ async fn dispatch_filing(
         )
     };
     let mut bounded: Option<BoundedInputs> = None;
-    let brief = match source {
+    let mut brief = match source {
         BriefSource::Rendered => {
             let raw = crate::sor_client::api_bytes_at_signed(
                 http,
@@ -4039,15 +4721,23 @@ async fn dispatch_filing(
             // step — a car at `proven` and `landed-review` claimed the
             // review and briefed the proof.
             // Additional packet reads use the caller's scope. A launched
-            // reviewer under a different actor gets only the car's links.
-            let review_evidence = crate::brief::review_evidence_sections(
+            // actor under a different identity gets member links only.
+            let packet_evidence = crate::brief::packet_evidence_sections(
                 Some(&claimed),
                 &settings.profile,
                 run_agent == actor,
                 |path| api_at(Method::GET, path, None),
             )
             .await;
-            let mut legacy = crate::brief::render_with(
+            let prior_review = crate::brief::prior_review_for(
+                Some(&claimed),
+                Some(&slug),
+                &settings.profile,
+                run_agent == actor,
+                &|path| api_at(Method::GET, path, None),
+            )
+            .await;
+            let mut legacy = crate::brief::render_start(
                 repo,
                 Some(&claimed),
                 Some(&slug),
@@ -4056,8 +4746,10 @@ async fn dispatch_filing(
                 trailer.as_deref(),
                 prior.as_ref(),
                 repair.as_ref(),
+                None,
+                prior_review.as_deref(),
             )?;
-            legacy.push_str(&review_evidence);
+            legacy.push("Packet evidence", &packet_evidence);
             // WHICH CONTRACT (design e72dc7c9): the one the packet's PINNED
             // Workflow version declares. Declaring none is the legacy
             // whole START, exactly as before; a malformed declaration is a
@@ -4070,8 +4762,20 @@ async fn dispatch_filing(
             match declared {
                 None => legacy,
                 Some((declared, version)) => {
-                    let eval = boss_jobs::execution_inputs::evaluate(&claimed, &declared);
-                    let mut head = crate::brief::render_for(
+                    let agents = boss_jobs::car_release::agents_snapshot(
+                        api_at(Method::GET, "/api/agents".into(), None)
+                            .await
+                            .ok()
+                            .flatten(),
+                    )
+                    .ok();
+                    let eval = boss_jobs::execution_inputs::evaluate(
+                        &claimed,
+                        &declared,
+                        run_agent,
+                        agents.as_deref(),
+                    );
+                    let mut head = crate::brief::render_start(
                         repo,
                         Some(&claimed),
                         Some(&slug),
@@ -4081,8 +4785,9 @@ async fn dispatch_filing(
                         prior.as_ref(),
                         repair.as_ref(),
                         Some(&crate::start_inputs::listed(&eval)),
+                        prior_review.as_deref(),
                     )?;
-                    head.push_str(&review_evidence);
+                    head.push("Packet evidence", &packet_evidence);
                     bounded = Some(BoundedInputs {
                         snapshot: String::from_utf8(raw).with_context(|| {
                             format!("the packet snapshot is not UTF-8 — {}", needs_releasing())
@@ -4090,17 +4795,28 @@ async fn dispatch_filing(
                         declared,
                         version,
                         eval,
-                        legacy,
+                        legacy: legacy.into_text(),
                     });
                     head
                 }
             }
         }
-        BriefSource::Handed { prompt, .. } => prompt.to_string(),
+        BriefSource::Handed { prompt, .. } => {
+            let mut brief = crate::start_inputs::RenderedStart::default();
+            brief.push("Handed brief", prompt);
+            brief
+        }
     };
 
     let mut body = run_body(
-        &id, &title, &slug, run_agent, &settings, host, &brief, owner,
+        &id,
+        &title,
+        &slug,
+        run_agent,
+        &settings,
+        host,
+        brief.as_str(),
+        owner,
     );
     body["metadata"]["claim_receipt"] = claim_receipt;
     if let Some(record) = urgent_override {
@@ -4190,19 +4906,27 @@ async fn dispatch_filing(
                 snapshot,
                 legacy,
             );
-            let start = format!(
-                "{brief}\n{}{}{}",
-                run_section(&run_id, &settings, isolation),
-                crate::start_inputs::receipt_line(&run_id, worker_root_suffix(isolation)),
-                crate::start_inputs::originals_section(&run_id, &record)
+            brief.push("Framing", "\n");
+            brief.push(
+                "Own-run guidance",
+                &run_section(&run_id, &settings, isolation),
             );
-            if let Some(why) = crate::start_inputs::bound_refusal(&start, &b.eval, &record) {
-                bail!("{why}\n{}", needs_releasing());
+            brief.push(
+                "Own-run guidance",
+                &crate::start_inputs::receipt_line(&run_id, worker_root_suffix(isolation)),
+            );
+            brief.push(
+                "Originals manifest",
+                &crate::start_inputs::originals_section(&run_id, &record),
+            );
+            if let Some(why) = crate::start_inputs::bound_refusal(&brief, &b.eval, &record) {
+                // As true for the next pull as for this one (68d70af5).
+                return Err(StepRefusal(format!("{why}\n{}", needs_releasing())).into());
             }
             body["id"] = json!(run_id);
-            body["metadata"]["brief"] = json!(start);
+            body["metadata"]["brief"] = json!(brief.as_str());
             body["metadata"][crate::start_inputs::RUN_KEY] = record.clone();
-            Some((run_id, start, record))
+            Some((run_id, record))
         }
     };
     if let Some(run_id) = &planned_run {
@@ -4232,6 +4956,9 @@ async fn dispatch_filing(
     // plain, the hook denied nothing, and the call worked a claimed step
     // with no run section.
     let handed_prompt = matches!(source, BriefSource::Handed { .. });
+    let stands = native_claim
+        .as_ref()
+        .map(boss_jobs::agent_runs::claim_request::tie_expectation);
     let handed_claim = || HeldClaim {
         packet: id.clone(),
         step_id: step_id.clone(),
@@ -4239,6 +4966,8 @@ async fn dispatch_filing(
         holder: holder.clone(),
         recorded_run: None,
         release: true,
+        pulled: native_claim.is_some(),
+        stands: stands.clone(),
     };
     let identified = created
         .context("the run's create returned no body")
@@ -4320,10 +5049,11 @@ async fn dispatch_filing(
         &step_id,
         &slug,
         &run_id,
+        stands.as_ref(),
         plan.as_deref(),
         &settings,
-        &brief,
-        admitted_start.as_ref(),
+        brief.as_str(),
+        admitted_start.as_ref().map(|(_, record)| record),
         source,
         &mut printed,
     )
@@ -4337,6 +5067,12 @@ async fn dispatch_filing(
             return Err(HandedRefusal::new(handed_claim(), Some(run_id.clone()), actor, e).into());
         }
         Err(e) if run_after_refusal(source, printed, plan.is_some()) == RunAfterRefusal::Ended => {
+            // A full pool names the room read D2 would have asked, so a
+            // pull's `--wait` asks it again (design 3425caf6 D3).
+            let e = with_room_read(
+                e,
+                dispatch_room_url(run_agent, &settings.model, &settings.profile, &step_id),
+            );
             // THE JOB'S OWN STEP SAYS IT IS HELD FOR RESOURCES (design
             // 44e1e770 C3): what the claim door said it asked and of
             // whom, and since when — kept from the step this dispatch
@@ -4347,7 +5083,7 @@ async fn dispatch_filing(
                 &boss_clock_client::wall_now().to_rfc3339(),
             );
             return Err(end_unhanded_run(
-                &api_at,
+                HandBackDoor { http, base },
                 Unhanded {
                     packet: &id,
                     step_id: &step_id,
@@ -4356,6 +5092,7 @@ async fn dispatch_filing(
                     run_id: &run_id,
                     by: actor,
                     held,
+                    stands: stands.as_ref(),
                 },
                 e,
             )
@@ -4373,6 +5110,8 @@ async fn dispatch_filing(
     Ok(Dispatched {
         run_id,
         prompt,
+        #[cfg(test)]
+        start_sections: admitted_start.map(|_| brief.section_sizes().to_vec()),
         subagent_type: definition_in(repo, &settings),
         isolation,
         building_assignee,
@@ -4398,10 +5137,13 @@ async fn hand_over<F, Fut>(
     step_id: &str,
     slug: &str,
     run_id: &str,
+    // What a station pull's original recorded of its claim, which the
+    // edge's write is held to; none for a step claimed by name.
+    stands: Option<&Stands>,
     plan: Option<&crate::dispatch_launch::Plan>,
     settings: &Settings,
     brief: &str,
-    admitted_start: Option<&(String, String, Value)>,
+    admitted_start: Option<&Value>,
     source: BriefSource<'_>,
     printed: &mut bool,
 ) -> Result<(String, Option<String>, Option<Isolation>)>
@@ -4427,12 +5169,24 @@ where
     // delivered. No clock would have aged it either — its `building`
     // never opens — so the refusal ends the run and releases the step
     // (the half-open window above).
-    api_at(
-        Method::PATCH,
-        format!("/api/jobs/{id}/steps/{step_id}/metadata"),
-        Some(executing_run_patch(run_id)),
-    )
-    .await
+    //
+    // A PULLED STEP IS TIED ONLY TO THE CLAIM THE PULL MADE (design
+    // 928cb553 D2): a second dispatch on the same request, or one whose
+    // claim was given back, is refused here under the row's lock, before
+    // any prompt exists and before `building` is claimed.
+    match stands {
+        Some(stands) => {
+            crate::dispatch_tie::tie_pulled_run(http, base, actor, id, step_id, run_id, stands)
+                .await
+        }
+        None => api_at(
+            Method::PATCH,
+            format!("/api/jobs/{id}/steps/{step_id}/metadata"),
+            Some(executing_run_patch(run_id)),
+        )
+        .await
+        .map(|_| ()),
+    }
     .with_context(|| {
         format!(
             "writing the run edge onto `{slug}` on {} — run {} is filed and the step is claimed",
@@ -4462,8 +5216,8 @@ where
     // that names this exact START and manifest — schema 3, which a CLI
     // that cannot state that refuses rather than acknowledging a START it
     // never offered.
-    if let Some((_, start, record)) = admitted_start {
-        bind_bounded_start(api_at, run_id, &run, start, record).await?;
+    if let Some(record) = admitted_start {
+        bind_bounded_start(api_at, run_id, &run, brief, record).await?;
     }
 
     // THE RUN'S BUILDING BELONGS TO THE RUN'S AGENT (2f7b8c00). Placed
@@ -4519,7 +5273,7 @@ where
     let isolation = Isolation::for_profile(repo, &settings.profile).ok();
     let prompt = match admitted_start {
         // The bounded START is the record, already whole.
-        Some((_, start, _)) => start.clone(),
+        Some(_) => brief.to_string(),
         None => {
             let mut prompt = format!("{brief}\n{}", run_section(run_id, settings, isolation));
             if crate::dispatch_started::expectation(&run).is_some() {
@@ -4671,7 +5425,7 @@ where
     // prompt cut short is not a prompt anyone can start from.
     if matches!(source, BriefSource::Rendered) {
         use std::io::Write as _;
-        let mut out = std::io::stdout().lock();
+        let mut out = prompt_out();
         out.write_all(prompt.as_bytes())
             .and_then(|()| out.flush())
             .with_context(|| {
@@ -4683,6 +5437,22 @@ where
         *printed = true;
     }
     Ok((prompt, building_assignee, isolation))
+}
+
+/// Where `hand_over` writes a prompt it prints: this process's stdout.
+#[cfg(not(test))]
+fn prompt_out() -> impl std::io::Write {
+    std::io::stdout().lock()
+}
+
+/// In this crate's own tests a fixture's prompt is for nobody to start
+/// from: the tests read it off the returned `Dispatched`. libtest does not
+/// capture a write to the handle, so on stdout each one was a whole START
+/// in the test log, its `run-marker` included (backlog f99ef3bb;
+/// `the_size_check_prints_its_sizes_and_never_the_start`).
+#[cfg(test)]
+fn prompt_out() -> impl std::io::Write {
+    std::io::sink()
 }
 
 /// Claim a run's `building` step for the actor `boss dispatch` placed it
@@ -4728,8 +5498,8 @@ where
     .await
     {
         Ok(_) => Ok(()),
-        Err(e) => match conflict_body(&e) {
-            Some(body) => Err(e.context(building_refusal(run_id, nominee, &body))),
+        Err(e) => match conflict_body(&e).or_else(|| plain_conflict(&e)) {
+            Some(body) => Err(refused_building(e, run_id, nominee, &body)),
             None => {
                 crate::dispatch_launch::say!(
                     "boss dispatch: run {}'s `{BUILDING_SLUG}` was not claimed here ({e:#}) — the \
@@ -4749,10 +5519,10 @@ where
 /// source claim, the delivery rule, the reclaim) then loses the first
 /// run while that run still holds its slot.
 ///
-/// The way through is ending the run, never a flag past it: a run that
-/// is working finishes, and one that is dead is ended on the record,
-/// which frees its slot and lets the next dispatch in. A red gate already
-/// ends its run `refused`, so the fresh run a red restarts as passes.
+/// A run waiting on its gate retains the source step after building has
+/// finished. A red gate ends its run `refused`, so the fresh run a red
+/// restarts as passes. An open building run must finish or be ended on
+/// the record before the same step can be dispatched again.
 pub(crate) fn open_run_refusal(packet: &str, slug: &str, run: &Value) -> Option<String> {
     let status = run.get("status").and_then(Value::as_str).unwrap_or("?");
     if matches!(status, "closed" | "cancelled") {
@@ -4765,6 +5535,15 @@ pub(crate) fn open_run_refusal(packet: &str, slug: &str, run: &Value) -> Option<
              rather than assume it is terminal (883936f1). Nothing was claimed and nothing \
              was filed. Establish that this edge is stale before clearing it:\n  \
              boss step release {packet} --step {slug} --why 'its run {run_id} is independently confirmed stale'"
+        ));
+    }
+    if awaiting_verdict(run) {
+        return Some(format!(
+            "`{slug}` on {} already carries run {run_id}, which is waiting on its gate verdict \
+             after its `{BUILDING_SLUG}` step finished. A second run on this source step is refused. \
+             Nothing was claimed and nothing was filed. Take other eligible work while the gate \
+             records its verdict.",
+            &packet[..8.min(packet.len())]
         ));
     }
     let building = crate::envelope::steps(run)
@@ -4811,6 +5590,25 @@ fn conflict_body(err: &anyhow::Error) -> Option<Value> {
     })
 }
 
+/// A 409 whose body is not JSON, as the refusal it is: its text becomes
+/// the body's `why`. ANY 409 on the `building` claim is the door's
+/// refusal (review 181512c5 F1): the builder feed's first refusal was
+/// plain text, `conflict_body` read none, and the verb printed a prompt
+/// the door had refused, stranding the run (the 587f395a strand). Only a
+/// fault that is no 409 — a transport error, a 5xx — is left to `--started`.
+fn plain_conflict(err: &anyhow::Error) -> Option<Value> {
+    const MARK: &str = "-> 409 Conflict:";
+    err.chain().find_map(|cause| {
+        let text = cause.to_string();
+        let (_, rest) = text.split_once(MARK)?;
+        let why = rest.trim();
+        Some(match why {
+            "" => json!({}),
+            why => json!({ "why": why }),
+        })
+    })
+}
+
 /// PURE: what the work step records when the door refused this run's
 /// `building` for want of a resource — the need the door answered beside
 /// its refusal, read off the 409 and never composed here. `None` for any
@@ -4837,19 +5635,174 @@ pub(crate) fn building_refusal(run_id: &str, nominee: &str, body: &Value) -> Str
         .as_str()
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
+    // A slot the bill keeps for other profiles (backlog e88ca65c) is
+    // refused on a host WITH room, so it is never worded 'exhausted';
+    // the door's sentence names the slot and the room (review e779cdb9
+    // F1), and this says what happens to the run (F2).
+    let wait = &body["waiting_on"];
+    if wait["reason"].as_str() == Some(boss_jobs::flow_resources::SLOT_KEPT)
+        && let Some(pool) = wait["pool"].as_str()
+    {
+        return format!(
+            "run {run_short}'s `{BUILDING_SLUG}` was refused for {nominee}: {}{why} — the prompt \
+             was not printed, so no worker holds a run it cannot start. This run is ended and \
+             keeps no place in a line (design 3425caf6); its work step reads held for resources \
+             on {pool}. Take other ready work, and dispatch this again on a later turn: it is \
+             admitted once a host of its line has room for this claim and one more",
+            no_room_at(pool, boss_jobs::flow_resources::SLOT_KEPT)
+        );
+    }
     match queued["pool"].as_str() {
         Some(pool) => format!(
             "run {run_short}'s `{BUILDING_SLUG}` was refused for {nominee}: pool {pool} is \
              exhausted{why} — the prompt was not printed, so no worker holds a run it cannot \
              start. This run keeps no place in a line: when there is room, rank decides who goes \
              next (design 3425caf6). A capacity refusal is a queue, not a policy refusal: take \
-             other ready work, and dispatch this again on a later turn (backlog a3bb1743)"
+             other ready work, and dispatch this again on a later turn, or with `--wait`, which \
+             waits for room and holds nothing (backlog a3bb1743)"
         ),
         None => format!(
             "run {run_short}'s `{BUILDING_SLUG}` was refused for {nominee} — the prompt was not \
              printed, so no worker holds a run it cannot start"
         ),
     }
+}
+
+/// A run's `building` refused for want of ROOM — its pool exhausted, the
+/// one refusal the claim door answers with a `queued` reading (boss-jobs
+/// http/steps.rs), or its host's last slot kept for another profile,
+/// which stands in no line (backlog e88ca65c) — typed, so a station pull
+/// can tell no room from every other refusal by the error and not by its
+/// words (design 3425caf6 D4). Its text is [`building_refusal`]'s.
+#[derive(Debug)]
+pub(crate) struct PoolFull {
+    pool: String,
+    why: String,
+    said: String,
+    /// The room read that asks this question again, set by the dispatch
+    /// that knows the run's model and profile ([`with_room_read`]); a
+    /// pull's `--wait` reads it (design 3425caf6 D3).
+    room: Option<String>,
+}
+
+/// Name on a [`PoolFull`] in `cause` the room read that asks its
+/// question again; any other error is returned as it came.
+fn with_room_read(mut cause: anyhow::Error, path: String) -> anyhow::Error {
+    if let Some(full) = cause.downcast_mut::<PoolFull>() {
+        full.room = Some(path);
+    }
+    cause
+}
+
+impl std::fmt::Display for PoolFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+/// The door's 409 `body` on a `building` claim, as the refusal the
+/// caller ends the run on: [`PoolFull`] when it carries `queued` or its
+/// `waiting_on` reason is no room, else [`building_refusal`]'s sentence
+/// alone. `cause` stays in the chain, because the held-for-resources
+/// record is read off its body.
+fn refused_building(
+    cause: anyhow::Error,
+    run_id: &str,
+    nominee: &str,
+    body: &Value,
+) -> anyhow::Error {
+    let said = building_refusal(run_id, nominee, body);
+    let wait = &body["waiting_on"];
+    let no_room = match body["queued"]["pool"].as_str() {
+        Some(pool) => Some((pool, boss_jobs::flow_resources::CAPACITY_EXHAUSTED)),
+        None => wait["pool"].as_str().zip(
+            wait["reason"]
+                .as_str()
+                .filter(|why| boss_jobs::flow_resources::is_no_room(why)),
+        ),
+    };
+    // A FULL builder feed (22d20e93) is a want of room too: a place frees
+    // when a car leaves the gates. It is no pool, so it is typed apart;
+    // an unread feed is a fault to repair and stays a plain refusal
+    // (review a60f68f4 F2).
+    let feed = &body["feed"];
+    match (no_room, feed["name"].as_str()) {
+        (Some((pool, why)), _) => cause.context(PoolFull {
+            pool: pool.to_string(),
+            why: why.to_string(),
+            said,
+            room: None,
+        }),
+        (None, Some(name)) if feed["reason"].as_str() == Some("full") => cause.context(FeedFull {
+            feed: name.to_string(),
+            said,
+        }),
+        (None, _) => cause.context(said),
+    }
+}
+
+/// A run's `building` refused because the builder feed it would enter is
+/// full (22d20e93): no room, like [`PoolFull`], but not a pool's, so it
+/// carries no room read for `--wait` (review a60f68f4 F2).
+#[derive(Debug)]
+pub(crate) struct FeedFull {
+    feed: String,
+    said: String,
+}
+
+impl std::fmt::Display for FeedFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+/// The `why` a [`NoPullRoom`] carries for a full builder feed, whose
+/// `pool` then names the feed.
+const FEED_FULL: &str = "builder-feed-full";
+
+/// A station pull whose run met a full pool or a kept slot: the run it
+/// opened is ENDED and its step handed back (the attempt is observed
+/// ended before this is said), so the seat holds nothing. It is no
+/// admissible work, not a failed pull (design 3425caf6 D4): the verb
+/// exits with the same code as [`NoDispatchRoom`], and the factory loop takes the seat's pause.
+#[derive(Debug)]
+pub(crate) struct NoPullRoom {
+    station: String,
+    pool: String,
+    why: String,
+    room: Option<String>,
+}
+
+impl std::fmt::Display for NoPullRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "boss dispatch --next: {} at {}; its run was ended and its step handed back, so \
+             nothing is held: no admissible work until there is room (design 3425caf6 D4)",
+            no_room_at(&self.pool, &self.why),
+            self.station
+        )
+    }
+}
+
+/// PURE: whether a pull's refusal at `station` was for want of room.
+fn no_pull_room(cause: &anyhow::Error, station: &str) -> Option<NoPullRoom> {
+    cause
+        .downcast_ref::<PoolFull>()
+        .map(|full| NoPullRoom {
+            station: station.to_string(),
+            pool: full.pool.clone(),
+            why: full.why.clone(),
+            room: full.room.clone(),
+        })
+        .or_else(|| {
+            cause.downcast_ref::<FeedFull>().map(|full| NoPullRoom {
+                station: station.to_string(),
+                pool: full.feed.clone(),
+                why: FEED_FULL.into(),
+                room: None,
+            })
+        })
 }
 
 /// Place a run's `building` step with `nominee` through the step PUT's
@@ -5032,6 +5985,44 @@ pub(crate) const ENDED_AT_DISPATCH_KEY: &str = "ended_at_dispatch";
 /// (fd0f92ae) — `building` cannot be, behind a `briefed` never done.
 const REFUSED_SLUG: &str = "refused";
 
+/// The jobs API as a hand-back writes to it: signed as the actor who ran
+/// the verb, and carrying what a write judged, which the plain
+/// `api_at` of a dispatch does not (review 1ab829a7 F2).
+#[derive(Clone, Copy)]
+pub(crate) struct HandBackDoor<'a> {
+    pub http: &'a crate::machine_http::MachineClient,
+    pub base: &'a str,
+}
+
+impl HandBackDoor<'_> {
+    /// One call. `expect` is the step metadata the write rests on
+    /// ([`boss_jobs::step_metadata_write::EXPECT_HEADER`]): it lands only
+    /// on a row that still reads so.
+    async fn send(
+        self,
+        by: &str,
+        method: reqwest::Method,
+        path: String,
+        body: Option<Value>,
+        expect: Option<&Stands>,
+    ) -> Result<Option<Value>> {
+        let judged = expect
+            .map(crate::sor_client::expectation_value)
+            .transpose()?
+            .map(|keys| (boss_jobs::step_metadata_write::EXPECT_HEADER, keys));
+        crate::sor_client::api_at_signed_with(
+            self.http,
+            self.base,
+            method,
+            &path,
+            body,
+            crate::identity::Signature::As(by.to_string()),
+            judged.as_slice(),
+        )
+        .await
+    }
+}
+
 /// What a refused hand-over left half-open: the claimed work step and
 /// the run filed for it.
 pub(crate) struct Unhanded<'a> {
@@ -5046,6 +6037,8 @@ pub(crate) struct Unhanded<'a> {
     /// The resources the run was refused for want of, as the work step
     /// records them ([`held_record`]); none for any other refusal.
     pub held: Option<Value>,
+    /// [`Claimed::stands`].
+    pub stands: Option<&'a Stands>,
 }
 
 /// The work step's half of what a refused dispatch holds — the claim
@@ -5059,6 +6052,14 @@ pub(crate) struct Claimed<'a> {
     pub by: &'a str,
     /// What the released step is held for ([`Unhanded::held`]).
     pub held: Option<&'a Value>,
+    /// Whether a station pull's claim is handed back because a door
+    /// judged the step itself, so pulls pass it over ([`passes_over`]).
+    pub pull_refused: bool,
+    /// What a station pull's original recorded of its claim; none for a
+    /// claim by name. Until the run is tied, the request is all that tells
+    /// this claim from a later one by the SAME agent, so the release is
+    /// held to it (design 928cb553).
+    pub stands: Option<&'a Stands>,
 }
 
 impl Unhanded<'_> {
@@ -5069,6 +6070,8 @@ impl Unhanded<'_> {
             holder: self.holder,
             by: self.by,
             held: self.held.as_ref(),
+            pull_refused: false,
+            stands: self.stands,
         }
     }
 }
@@ -5167,11 +6170,10 @@ impl HandedRefusal {
     /// calls it, after its deny is written. The answer is the refusal
     /// with what was done, each act read back, or the command that
     /// finishes it; and what read back, for the hook's outcome.
-    pub(crate) async fn end_and_release<F, Fut>(self, api_at: &F) -> (anyhow::Error, CleanedUp)
-    where
-        F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-        Fut: std::future::Future<Output = Result<Option<Value>>>,
-    {
+    pub(crate) async fn end_and_release(
+        self,
+        door: HandBackDoor<'_>,
+    ) -> (anyhow::Error, CleanedUp) {
         let Self {
             claim,
             run,
@@ -5188,10 +6190,11 @@ impl HandedRefusal {
                     run_id: &run_id,
                     by: &by,
                     held: None,
+                    stands: claim.stands.as_ref(),
                 };
-                end_unhanded_run_read(api_at, left, cause).await
+                end_unhanded_run_read(door, left, cause).await
             }
-            RunLeft::Unfiled => hand_back_unfiled_claim_read(api_at, &claim, &by, cause).await,
+            RunLeft::Unfiled => hand_back_unfiled_claim_read(door, &claim, &by, cause).await,
             RunLeft::Unidentified => {
                 let short = &claim.packet[..8.min(claim.packet.len())];
                 let slug = &claim.slug;
@@ -5266,29 +6269,21 @@ impl std::error::Error for HandedRefusal {}
 /// command that finishes each act that did not read back: the cause is
 /// often the jobs API itself, and a cleanup that failed silently would
 /// be the same silence one level down.
-async fn end_unhanded_run<F, Fut>(
-    api_at: &F,
+async fn end_unhanded_run(
+    door: HandBackDoor<'_>,
     left: Unhanded<'_>,
     cause: anyhow::Error,
-) -> anyhow::Error
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
-    end_unhanded_run_read(api_at, left, cause).await.0
+) -> anyhow::Error {
+    end_unhanded_run_read(door, left, cause).await.0
 }
 
 /// [`end_unhanded_run`], with what read back beside the refusal — the
 /// hook's outcome carries it (review 6cc2ab86 of car 97fac683).
-async fn end_unhanded_run_read<F, Fut>(
-    api_at: &F,
+async fn end_unhanded_run_read(
+    door: HandBackDoor<'_>,
     left: Unhanded<'_>,
     cause: anyhow::Error,
-) -> (anyhow::Error, CleanedUp)
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
+) -> (anyhow::Error, CleanedUp) {
     let run_short = &left.run_id[..8.min(left.run_id.len())];
     let packet_short = &left.packet[..8.min(left.packet.len())];
     let why = format!(
@@ -5297,9 +6292,9 @@ where
         left.slug
     );
     let at = boss_clock_client::wall_now().to_rfc3339();
-    let ended = end_run_refused(api_at, &left, &why, &at).await;
+    let ended = end_run_refused(door, &left, &why, &at).await;
     let released =
-        release_unhanded_claim(api_at, &left.claimed(), Some(left.run_id), &why, &at).await;
+        release_unhanded_claim(door, &left.claimed(), Some(left.run_id), &why, &at).await;
     let said = match (&ended, &released) {
         (Ok(()), Ok(Released::Done)) => format!(
             "nothing was handed over, and nothing is left half-open: run {run_short} is ENDED on \
@@ -5356,17 +6351,14 @@ where
 
 /// The run's half: the reason on its packet, then its `refused`
 /// terminal completed, read back.
-async fn end_run_refused<F, Fut>(
-    api_at: &F,
+async fn end_run_refused(
+    door: HandBackDoor<'_>,
     left: &Unhanded<'_>,
     why: &str,
     at: &str,
-) -> Result<(), String>
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
+) -> Result<(), String> {
     let run_id = left.run_id;
+    let api_at = |method, path, body| door.send(left.by, method, path, body, None);
     api_at(
         reqwest::Method::PATCH,
         format!("/api/jobs/{run_id}/metadata"),
@@ -5433,20 +6425,28 @@ enum Released {
 /// The work step's half: released the way `boss step release` releases
 /// it (`crate::steps`), and only while it is still THIS dispatch's claim
 /// — a step another hand moved since is left exactly as found.
-async fn release_unhanded_claim<F, Fut>(
-    api_at: &F,
+///
+/// THE WRITES CARRY WHAT THE READ FOUND (review 1ab829a7 F2, backlog
+/// eb0a3925). Every check here is made on a read, and a step given back
+/// and claimed again before the write lands would pass them all and be
+/// freed from its new holder. So each write names the run edge, the
+/// station request and the release record the step must still carry, and
+/// the server judges them under the row's lock. The release record is
+/// there for a claim by name, which names no request: every release
+/// writes one, so a step given back since carries another.
+async fn release_unhanded_claim(
+    door: HandBackDoor<'_>,
     left: &Claimed<'_>,
     run: Option<&str>,
     why: &str,
     at: &str,
-) -> Result<Released, String>
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
+) -> Result<Released, String> {
+    use crate::steps::RELEASED_KEY;
+    use boss_jobs::agent_runs::{EDGE_KEY, claim_request::CLAIM_REQUEST_KEY};
     let (packet, sid) = (left.packet, left.step_id);
     let read = || async {
-        api_at(reqwest::Method::GET, format!("/api/jobs/{packet}"), None)
+        let path = format!("/api/jobs/{packet}");
+        door.send(left.by, reqwest::Method::GET, path, None, None)
             .await
             .map_err(|e| format!("the packet read failed: {e:#}"))?
             .ok_or_else(|| "the packet read returned no body".to_string())
@@ -5462,7 +6462,7 @@ where
     let status = step.get("status").and_then(Value::as_str).unwrap_or("?");
     let held_by = step.get("assignee_id").and_then(Value::as_str);
     let edge = step
-        .pointer(&format!("/metadata/{}", boss_jobs::agent_runs::EDGE_KEY))
+        .pointer(&format!("/metadata/{EDGE_KEY}"))
         .and_then(Value::as_str);
     if status != "active" {
         return Ok(Released::LeftAsFound(format!(
@@ -5483,31 +6483,111 @@ where
             "it names run {other}, not this one"
         )));
     }
+    // No run tied, and held by this agent: this dispatch's pull, or a
+    // later claim of the same agent's, which is not this one's to free.
+    if edge.is_none()
+        && let Some(stands) = left.stands
+    {
+        let now = step["metadata"]
+            .get(CLAIM_REQUEST_KEY)
+            .unwrap_or(&Value::Null);
+        if stands.get(CLAIM_REQUEST_KEY).unwrap_or(&Value::Null) != now {
+            return Ok(Released::LeftAsFound(format!(
+                "it was claimed again since: it is held under station request {now}, not this \
+                 dispatch's"
+            )));
+        }
+    }
     let mut patch = crate::steps::release_patch(&step, why, Some(left.by), at);
     // In the SAME merge, so a refusal costs no write and no event of its
     // own (688 refusals in the week to 2026-12-01).
     if let Some(held) = left.held {
         patch[boss_jobs::held_for_resources::KEY] = held.clone();
     }
-    // The run it came from, whether or not the edge was ever written —
-    // and none named when the dispatch refused before filing one.
+    // The run it came from, whether or not the edge was ever written. A
+    // dispatch that refused before filing one leaves the run the release
+    // before it kept (`step_release::last_run`, backlog 6d28de49).
     if let Some(run) = run {
-        patch[crate::steps::RELEASED_KEY][boss_jobs::step_release::FROM_RUN] = json!(run);
+        patch[RELEASED_KEY][boss_jobs::step_release::FROM_RUN] = json!(run);
     }
-    api_at(
-        reqwest::Method::PATCH,
-        format!("/api/jobs/{packet}/steps/{sid}/metadata"),
-        Some(patch),
-    )
-    .await
-    .map_err(|e| format!("clearing the edge failed: {e:#}"))?;
-    api_at(
-        reqwest::Method::PUT,
-        format!("/api/jobs/{packet}/steps/{sid}"),
-        Some(crate::steps::release_status()),
-    )
-    .await
-    .map_err(|e| format!("handing it back failed: {e:#}"))?;
+    // A pull's refused claim is passed over by the next pulls, in the
+    // same merge (backlog 68d70af5).
+    if left.pull_refused {
+        patch[RELEASED_KEY][boss_jobs::step_release::PULL_REFUSED] = json!(true);
+    }
+    // What another hand did to the step, for the answer that leaves it.
+    let moved = |now: &Value, when: &str| {
+        let key = |key: &str| now["metadata"][key].as_str().map(str::to_owned);
+        Released::LeftAsFound(format!(
+            "it changed {when}: it is {}, held by {}, {}, {}",
+            now["status"].as_str().unwrap_or("?"),
+            now["assignee_id"].as_str().unwrap_or("nobody"),
+            key(EDGE_KEY).map_or("names no run".into(), |run| format!("names run {run}")),
+            key(CLAIM_REQUEST_KEY).map_or("under no station request".into(), |request| {
+                format!("under station request {request}")
+            }),
+        ))
+    };
+    let reads_as = |now: &Value, expect: &Stands| {
+        boss_jobs::step_metadata_write::metadata_still_reads(&now["metadata"], expect)
+    };
+    let record = patch[RELEASED_KEY].clone();
+    let found: Stands = [EDGE_KEY, CLAIM_REQUEST_KEY, RELEASED_KEY]
+        .into_iter()
+        .map(|key| (key.to_string(), step["metadata"][key].clone()))
+        .collect();
+    let cleared = door
+        .send(
+            left.by,
+            reqwest::Method::PATCH,
+            format!("/api/jobs/{packet}/steps/{sid}/metadata"),
+            Some(patch),
+            Some(&found),
+        )
+        .await;
+    if let Err(e) = cleared {
+        let failed = format!("clearing the edge failed: {e:#}");
+        if !lost_the_step_race(&e) {
+            return Err(failed);
+        }
+        // A request sent again meets its own first landing and is
+        // answered as the race: this very record on the step says so, and
+        // the release goes on.
+        let now = find(&read().await?)?;
+        if now["metadata"][RELEASED_KEY] != record {
+            return match reads_as(&now, &found) {
+                true => Err(failed),
+                false => Ok(moved(&now, "before it could be handed back")),
+            };
+        }
+    }
+    let recorded = Stands::from_iter([
+        (EDGE_KEY.to_string(), Value::Null),
+        (CLAIM_REQUEST_KEY.to_string(), Value::Null),
+        (RELEASED_KEY.to_string(), record),
+    ]);
+    let freed = door
+        .send(
+            left.by,
+            reqwest::Method::PUT,
+            format!("/api/jobs/{packet}/steps/{sid}"),
+            Some(crate::steps::release_status()),
+            Some(&recorded),
+        )
+        .await;
+    if let Err(e) = freed {
+        let failed = format!("handing it back failed: {e:#}");
+        if !lost_the_step_race(&e) {
+            return Err(failed);
+        }
+        let now = find(&read().await?)?;
+        if !reads_as(&now, &recorded) {
+            return Ok(moved(&now, "after this release record landed"));
+        }
+        return crate::steps::confirm_released(&now, why)
+            .map(|()| Released::Done)
+            .map_err(|unread| format!("{failed}; {unread}"));
+    }
     crate::steps::confirm_released(&find(&read().await?)?, why)?;
     Ok(Released::Done)
 }
@@ -5561,16 +6641,19 @@ pub(crate) fn lost_the_step_race(e: &anyhow::Error) -> bool {
 // is checked at the claim; where work stands is the tree. So the verb
 // pulls from the executor's own TREE station and its subtree — the
 // seats its agents row declares, in the order it serves them (design
-// 506e0a1c), else the company, the root — and filters what it walks by
-// what that executor may claim ([`Executor`]). `--station` still
+// 506e0a1c), else the company, the root — and the server's claim-next
+// door filters what stands there by what that executor may claim
+// (`boss_jobs::station_claim::PullExecutor`). `--station` still
 // narrows the pull to one declared tree station. A generated `q.`/`a.`
 // name is REFUSED, naming this form ([`generated_station_refusal`]), so
 // a drain prompt or an agent memory still spelling one is corrected
 // rather than answered from a view the design retires.
 //
-// Nothing is guessed from the row's `role`: the roles the filter reads
-// are the ones the server's `for=me` answer names for the caller (design
-// ea906603 Q2), the vocabulary a step's `authority_role` is spelled in.
+// The roles that filter reads are the signed user's and its agents
+// row's (`PullExecutor::from_user`), the vocabulary a step's
+// `authority_role` is spelled in. `--model` is neither: it must name the
+// row's own default model, and it never selects work (design bc317d0f
+// D7).
 
 /// The generated station families design 6e42c6de retires: `q.<role>.<kind>`
 /// (`boss_jobs::station_projection::station_name`) and `a.<role>.<model>`
@@ -5597,147 +6680,6 @@ pub(crate) fn generated_station_refusal(name: &str) -> Option<String> {
                  (`boss-api GET /api/stations` lists them: a tree station has an `id`)."
             )
         })
-}
-
-/// Who is pulling, as `--next` filters for it (design 6e42c6de): the ids
-/// and roles the server's `for=me` answer names for the caller, the
-/// model its agents row runs (`default_model`), and the model CLASS that
-/// row records (`model_class`, T2d 06d8988b). `None` is a caller no
-/// agents row names: like the claim door's model half
-/// (`StationCapability::allows_model`), it runs no model and is filtered
-/// on none where the step's version declares no executor kind.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg(test)]
-pub(crate) struct Executor {
-    pub ids: Vec<String>,
-    pub roles: Vec<String>,
-    pub model: Option<String>,
-    pub model_class: Option<String>,
-}
-
-/// What the packet's PINNED version declares of a step's executor, as
-/// [`demand_in_row`] reads it: `Ok(None)` declares no kind, `Err` a
-/// declaration the claim door admits nobody on.
-#[cfg(test)]
-pub(crate) type Demand = Result<Option<boss_jobs::step_executor::ExecutorDemand>, String>;
-
-/// The executor kind `pinned` — the packet's pinned version row, as
-/// `GET /api/workflows/{kind}/versions/{v}` serves it — declares for
-/// `step` (by its `spec_slug`, the row's step `title`): the declaration
-/// `boss_jobs::step_executor::demanded_by` reads for the claim door, read
-/// here off the served JSON the way [`block_in_row`] reads the agent
-/// block, through the one parser. No row in hand, no such step, or no
-/// `executor` declares nothing.
-#[cfg(test)]
-pub(crate) fn demand_in_row(step: &Value, pinned: Option<&Value>) -> Demand {
-    let (Some(slug), Some(row)) = (step.get("spec_slug").and_then(Value::as_str), pinned) else {
-        return Ok(None);
-    };
-    let declared = row
-        .get("steps")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|s| s.get("title").and_then(Value::as_str) == Some(slug))
-        .and_then(|s| s.get("executor"))
-        .and_then(Value::as_str);
-    match declared {
-        Some(declared) => boss_jobs::step_executor::ExecutorDemand::parse(declared),
-        None => Ok(None),
-    }
-}
-
-#[cfg(test)]
-impl Executor {
-    /// Why this executor may NOT claim `step`, whose agent settings are
-    /// `settings` and whose pinned version declares `demand`; `None` when
-    /// it may. The role half asks only of a step nobody holds: one handed
-    /// to the executor is claimed by the one it names whatever its role,
-    /// the claim door's own first rule
-    /// (`claimant_holds_authority_with_native`).
-    ///
-    /// THE EXECUTOR HALF IS THE CLAIM DOOR'S (backlog e1eaf72b, folding
-    /// d211259c). Where the pinned version declares an executor kind, the
-    /// door admits a holder through `step_executor::judge_holder` — for
-    /// `model:<class>` a robot whose agents row records that class — and
-    /// so does this filter, over what the walk read. It used to compare
-    /// the block's `agent_model`, the model a run LAUNCHES on, with the
-    /// executor's `default_model`: measured 2026-11-11 22:45Z, agent-codex
-    /// (`gpt-6.1-sol`, class `sol`) was refused every v21 build step
-    /// (`executor = "model:opus|sol"`, `agent_model = opus-5-5`) and told
-    /// nothing was claimable. A version that declares no kind keeps that
-    /// launch-model comparison, the rule it was admitted under.
-    pub(crate) fn refusal(
-        &self,
-        step: &Value,
-        settings: &Settings,
-        demand: &Demand,
-    ) -> Option<String> {
-        boss_jobs::station_claim::PullExecutor {
-            ids: self.ids.clone(),
-            roles: self.roles.clone(),
-            model: self.model.clone(),
-            model_class: self.model_class.clone(),
-        }
-        .refusal(
-            step.get("metadata").unwrap_or(&Value::Null),
-            step.get("assignee_id").and_then(Value::as_str),
-            &settings.model,
-            demand,
-        )
-    }
-
-    /// Whether `step` declares an agent block (through [`settings_for`])
-    /// that this executor may claim under its pinned version `pinned`.
-    fn takes(&self, step: &Value, row: Option<&Value>, pinned: Option<&Value>) -> bool {
-        settings_for(step, row).is_some_and(|settings| {
-            self.refusal(step, &settings, &demand_in_row(step, pinned))
-                .is_none()
-        })
-    }
-}
-
-/// The step `--next` takes from a packet: the first READY step held by
-/// nobody or nominated to the caller, declaring an agent block — through
-/// [`settings_for`], the packet's projection else `row`'s step (the
-/// kind's ACTIVE row), the fact backlog 51aef4dd resolved queue
-/// membership on, so the verb selects on what the queue does rather than
-/// a second opinion about it (selecting on the projection alone read a
-/// queue of 47 pinned page-audit packets and took none of them) — and
-/// one `who` may claim ([`Executor::refusal`]) under the packet's pinned
-/// version `pinned`.
-///
-/// ONE PASS, AND NO NAME JUMPS THE QUEUE (backlog e1eaf72b). The walk
-/// took the caller's own nominations first (67d4344b), because the
-/// dispatcher named nearly every ready step to one agent; that
-/// matchmaker is retired, so work stands at its station and is taken in
-/// the station's order. A standing nomination of the caller's is still
-/// its own to take where it stands — the claim door admits a re-claim
-/// by the holder — and one held by another is not raced for.
-///
-/// ACTIVE steps are deliberately not candidates although the station
-/// holds them (a queue shows what is being worked as well as what is
-/// waiting): they are somebody's, and the claim would 409.
-#[cfg(test)]
-pub(crate) fn waiting_step<'a>(
-    job: &'a Value,
-    row: Option<&Value>,
-    pinned: Option<&Value>,
-    who: &'a Executor,
-) -> Option<&'a Value> {
-    open_takeable(job, &who.ids).find(|s| who.takes(s, row, pinned))
-}
-
-/// Ready steps held by nobody or nominated to one of `me` — the
-/// candidates [`waiting_step`] judges.
-#[cfg(test)]
-fn open_takeable<'a>(job: &'a Value, me: &'a [String]) -> impl Iterator<Item = &'a Value> {
-    crate::envelope::steps(job).into_iter().filter(move |s| {
-        s.get("status").and_then(Value::as_str) == Some("ready")
-            && s.get("assignee_id")
-                .and_then(Value::as_str)
-                .is_none_or(|holder| me.iter().any(|m| m == holder))
-    })
 }
 
 /// Native selection provenance copied onto the run as `selected_by.next`.
@@ -5813,16 +6755,19 @@ pub(crate) fn selected_by(pulled: Option<&Pulled>, packet: &str) -> Value {
 }
 
 /// `boss dispatch --next [--station <named>]` at `base`: resolve who is
-/// pulling ([`Executor`]) and the tree stations it pulls from, then take
+/// pulling (its agents row) and the tree stations it pulls from, then take
 /// the first of them whose native door claims a step ([`native_pull_from`]).
 /// `Ok(None)` is an empty inbox — a runner asking again in a minute is
-/// the normal case, not an error.
+/// the normal case, not an error. Stations that withheld their work for
+/// urgent work the actor holds are not one
+/// ([`boss_jobs::urgent_first::WithheldPull`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn next_at(
     http: &crate::machine_http::MachineClient,
     base: &str,
     repo: &Path,
     named: Option<&str>,
+    request: Option<uuid::Uuid>,
     over: &Overrides,
     actor: &str,
     owner: &str,
@@ -5833,6 +6778,20 @@ pub(crate) async fn next_at(
     // Refused before any read: the name is the defect, not the record.
     if let Some(why) = named.and_then(generated_station_refusal) {
         bail!("boss dispatch --next: {why}");
+    }
+    // A caller's request id names ONE pull at ONE station (backlog
+    // 06d3a8f2); an unnamed pull walks the seats and the root, each
+    // under a request of its own.
+    if request.is_some() && named.is_none() {
+        bail!(
+            "boss dispatch --next: --request names one station pull, so it needs --station — \
+             nothing claimed, nothing filed"
+        );
+    }
+    if let Some(effort) = over.effort.as_deref() {
+        parse_effort(effort).map_err(|why| {
+            anyhow::anyhow!("invalid --effort for a station pull ({why}); no claim request sent")
+        })?;
     }
 
     let api_at = |method: Method, path: String| {
@@ -5853,6 +6812,19 @@ pub(crate) async fn next_at(
             .iter()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
     });
+    if let Some(model) = over.model.as_deref() {
+        let named_dispatch = "use boss dispatch <packet> --model for a deliberate model choice";
+        let default = row.and_then(|row| row.get("default_model")).and_then(Value::as_str)
+            .filter(|default| !default.trim().is_empty())
+            .with_context(|| format!(
+                "--model needs a registered default model for this puller; {named_dispatch}. No claim request sent"
+            ))?;
+        if model != default {
+            bail!(
+                "--model {model:?} does not match the puller's registered default model {default:?}; {named_dispatch}. No claim request sent"
+            );
+        }
+    }
     let seats: Vec<String> = row
         .and_then(|r| r.get("stations"))
         .and_then(Value::as_array)
@@ -5912,7 +6884,10 @@ pub(crate) async fn next_at(
     if let (Some(named), Some(pending)) = (named, pending_station.as_deref())
         && named != pending
     {
-        bail!("a pending native pull at {pending} must be reconciled before pulling {named}");
+        bail!(
+            "a pending native pull at {pending} must be reconciled before pulling {named}; \
+             `boss station pending` shows it and what the server holds for it (backlog b1b5c0aa)"
+        );
     }
     let pull: Vec<String> = match (named, pending_station) {
         (_, Some(pending)) => vec![pending],
@@ -5938,12 +6913,20 @@ pub(crate) async fn next_at(
     // Declined at one station, passed over at every station this pull
     // asks next (backlog 96d3dd84).
     let mut declined = std::collections::BTreeSet::new();
+    // A station that withheld its work for urgent work this actor holds
+    // is asked past, never read as empty (review 4467fdcf F1 and F2): the
+    // root, asked last, is where that urgent step is offered, and a pull
+    // no station answers with work is refused naming it.
+    let mut withheld = None;
     for station in &pull {
-        if let Some(dispatched) = native_pull_from(
+        // The native door selects work using the registered actor. An accepted
+        // model flag applies to the run after selection (bc317d0f Q2).
+        let pulled = native_pull_from(
             http,
             base,
             repo,
             station,
+            request,
             over,
             actor,
             registered.as_deref(),
@@ -5951,12 +6934,18 @@ pub(crate) async fn next_at(
             host,
             &mut declined,
         )
-        .await?
-        {
-            return Ok(Some(dispatched));
+        .await;
+        match pulled {
+            Ok(Some(dispatched)) => return Ok(Some(dispatched)),
+            Ok(None) => {}
+            Err(cause) if cause.is::<boss_jobs::urgent_first::WithheldPull>() => {
+                eprintln!("boss station pull: {cause}");
+                withheld = Some(cause);
+            }
+            Err(cause) => return Err(cause),
         }
     }
-    Ok(None)
+    withheld.map_or(Ok(None), Err)
 }
 
 /// One station's native pull: claim its head, dispatch it, and hand the
@@ -5984,6 +6973,7 @@ async fn native_pull_from(
     base: &str,
     repo: &Path,
     station: &str,
+    request: Option<uuid::Uuid>,
     over: &Overrides,
     actor: &str,
     registered: Option<&str>,
@@ -5993,7 +6983,7 @@ async fn native_pull_from(
 ) -> Result<Option<Dispatched>> {
     let mut journal = crate::station_pull::Journal::open(base, actor)?;
     loop {
-        let pending = journal.request(station)?;
+        let pending = journal.request_as(station, request)?;
         let request_id = pending.request_id;
         eprintln!("boss station pull: {actor} at {station}, request {request_id}");
         let answer = match crate::station_pull::claim_next_declining_at(
@@ -6003,6 +6993,12 @@ async fn native_pull_from(
         {
             Ok(answer) => answer,
             Err(cause) => {
+                // Nothing was claimed, as when the station is empty, and the
+                // caller decides whether to ask another station.
+                if cause.is::<boss_jobs::urgent_first::WithheldPull>() {
+                    journal.empty()?;
+                    return Err(cause);
+                }
                 if let Some(refusal) = cause.downcast_ref::<crate::station_pull::RecordedRefusal>()
                 {
                     return match journal.refused(refusal) {
@@ -6040,6 +7036,17 @@ async fn native_pull_from(
                                 "the server holds a receipt for request {request_id}; the next \
                                  pull replays it"
                             )),
+                            // The station recorded this request as an empty
+                            // pull (design ecc45bb1 Q1): nothing was claimed,
+                            // so it ends as a 204 would have ended it.
+                            Ok(ReceiptRead::Empty) => match journal.empty() {
+                                Ok(()) => cause.context(format!(
+                                    "request {request_id} ended: the station recorded it as an \
+                                     empty pull, so nothing was claimed; the next pull opens a \
+                                     fresh request"
+                                )),
+                                Err(retention) => cause.context(format!("{retention:#}")),
+                            },
                             Err(door) => cause.context(format!(
                                 "the receipt door could not say whether request {request_id} \
                                  committed; pending request kept: {door:#}"
@@ -6108,11 +7115,29 @@ async fn native_pull_from(
             .downcast_ref::<CarriedByACar>()
             .is_some_and(|refused| refused.packet == packet);
         if !carried {
+            // A full pool, observed ended above: nothing is held, so
+            // it is said as no room rather than a failed pull (3425caf6 D4).
+            if let Some(room) = no_pull_room(&cause, station) {
+                return Err(cause.context(room));
+            }
             return Err(cause.context(
                 "the previous attempt has ended; its transport journal was cleared; no new work was pulled",
             ));
         }
         let short = &packet[..packet.len().min(8)];
+        // The caller's request is ONE ask (backlog 06d3a8f2): the server
+        // has recorded its receipt under that id, so a second pass would
+        // ask again under the same id and only replay that receipt — the
+        // packet just declined — never make a fresh selection (review
+        // 0dd9b538 F2).
+        if let Some(request) = request {
+            return Err(cause.context(format!(
+                "{station} offered {short}, which a car already carries; the claim is handed \
+                 back and the caller's request {request} ends here, because that id already \
+                 holds its receipt, so asking again under it would only replay this offer \
+                 (06d3a8f2)"
+            )));
+        }
         if declined.contains(&packet) {
             return Err(cause.context(format!(
                 "{station} offered {short} again after this pull declined it, so the server did \
@@ -6151,6 +7176,7 @@ fn station_tree_of(stations: &[Value]) -> Vec<(&str, Option<&str>)> {
 /// `boss dispatch --next [--station <tree station>]` at the resolved base.
 pub async fn next(
     station: Option<String>,
+    request: Option<uuid::Uuid>,
     model: Option<String>,
     budget: Option<f64>,
     effort: Option<String>,
@@ -6181,6 +7207,7 @@ pub async fn next(
         &base,
         &repo,
         station.as_deref(),
+        request,
         &over,
         &actor,
         &owner,
@@ -6495,19 +7522,26 @@ pub(crate) const BUILDING_SLUG: &str = boss_jobs::car_release::BUILDING_SLUG;
 pub(crate) fn run_outcome(run: &Value) -> Option<&'static str> {
     if let Some(terminal) = run_terminal(run) {
         return match terminal {
-            "landed" | "unreported" => Some("success"),
+            "landed" | "unreported" | EVIDENCE_TERMINAL => Some("success"),
             "refused" => Some("cancelled"),
             "died" => Some("failed"),
             _ => None,
         };
     }
+    // `evidence-only` is the building result that routes to
+    // EVIDENCE_TERMINAL (backlog 7fece209, gate 4e3b36a1): read in the
+    // window before that terminal completes, it is the same success the
+    // terminal arm above records, as an analyst's `delivered` is.
     match building_result(run)? {
-        "gated" | "delivered" => Some("success"),
+        "gated" | "delivered" | EVIDENCE_RESULT => Some("success"),
         "refused" => Some("cancelled"),
         "died" => Some("failed"),
         _ => None,
     }
 }
+
+use boss_jobs::agent_runs::evidence_only::MAX_REASON_BYTES;
+pub(crate) use boss_jobs::agent_runs::evidence_only::{EVIDENCE_RESULT, EVIDENCE_TERMINAL};
 
 /// The terminal a run reached: the slug of its completed `outcome`
 /// step, or `None` while it has reached none (design da8b2b9d). Read
@@ -6561,7 +7595,9 @@ pub(crate) fn no_terminal_line(short: &str) -> String {
          complete {short} --step {BUILDING_SLUG} --field result=refused` for a run stopped \
          without building, whether its agent stopped or it was stopped at the operator's \
          direction (the report on the packet carries the reason), or `result=delivered` for \
-         work that ships no car. A run whose gate is still running needs nothing — its green \
+         work that ships no car. A builder run whose result is what it recorded ends by this \
+         --report with --evidence-only '<why no car>' instead. A run whose gate is still running \
+         needs nothing — its green \
          writes `gated` and this report lands on `{REPORTED_SLUG}` by itself ({LANDING_RULE}), \
          and the hourly clock writes `died` of a gate that never goes green. The agent_runs \
          cost row rides the packet as `{FINISH_RECORD_KEY}` until then: the landing posts it, \
@@ -7643,6 +8679,7 @@ pub(crate) async fn report_at(
         run_ref,
         report,
         None,
+        None,
         scratch,
         &crate::dispatch_worker::NoWorker,
         actor,
@@ -7651,7 +8688,8 @@ pub(crate) async fn report_at(
     .await
 }
 
-/// [`report_at`] carrying a tenant run's receipt (6a34e9bc).
+/// [`report_at`] carrying a tenant run's receipt (6a34e9bc), or the
+/// reason an evidence-only run has no car (dd49f300).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn report_with_receipt_at(
     http: &crate::machine_http::MachineClient,
@@ -7659,6 +8697,7 @@ pub(crate) async fn report_with_receipt_at(
     run_ref: &str,
     report: &Report,
     tenant: Option<&TenantReceipt>,
+    evidence: Option<&str>,
     scratch: Option<&crate::scratch_target::Scratch>,
     workers: &dyn crate::dispatch_worker::Workers,
     actor: &str,
@@ -7686,6 +8725,15 @@ pub(crate) async fn report_with_receipt_at(
     // that ended `delivered` lands on a copied PASS or not at all.
     let receipt =
         tenant_receipt_verdict(short, &run, tenant).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // A RUN ENDING ON ITS EVIDENCE (dd49f300) is refused here when it
+    // cannot, and names the claim read now, before anything is written.
+    if evidence.is_some()
+        && let Some(why) = crate::dispatch_evidence::refusal(&run)
+    {
+        bail!("{why}");
+    }
+    let claim_held = crate::dispatch_evidence::claim_held(&run);
 
     // The run as it stands once this report is on it, so the finish
     // record names the tenant branch the report puts there ([`run_branch`]).
@@ -7736,6 +8784,17 @@ pub(crate) async fn report_with_receipt_at(
     // — the landing found `report`, posted nothing, and closed the step.
     // One write, and the landing sees both or neither.
     let mut patch = report_patch(report);
+    // An accepted evidence receipt is a digest of the stored report, so
+    // those bytes are no longer this report's to replace (dd49f300).
+    if crate::dispatch_evidence::report_is_sealed(&run)
+        && let Some(sealed) = patch.as_object_mut().and_then(|md| md.remove("report"))
+        && Some(&sealed) != run.pointer("/metadata/report")
+    {
+        eprintln!(
+            "boss dispatch: run {short}'s evidence receipt stands on the report already on the \
+             packet; this summary differs and was not recorded over it"
+        );
+    }
     // WHICH MODEL RAN, said beside which was asked for (backlog
     // 2f7b8c00): the transcript's word or `null`, never the declaration
     // copied across — and said out loud, because 86 Codex runs recorded
@@ -7810,6 +8869,20 @@ pub(crate) async fn report_with_receipt_at(
     // backlog 45a96e15): a `building` its landing rule wrote `gated`
     // on and could not complete is ended here, naming its claim.
     let run = end_landed_builder(&api_at, &run_id, run).await?;
+    // AN EVIDENCE-ONLY RUN ENDS ON ITS RECEIPT ([`crate::dispatch_evidence`]).
+    let (run, unaccepted) = crate::dispatch_evidence::end_at(
+        workers,
+        http,
+        base,
+        &run_id,
+        run,
+        &report.summary,
+        evidence,
+        claim_held.as_deref(),
+        actor,
+    )
+    .await;
+    let unended = unended.or(unaccepted);
 
     let reported = crate::envelope::steps(&run)
         .into_iter()
@@ -7983,7 +9056,9 @@ pub(crate) async fn report_with_receipt_at(
         "{}",
         record_line(short, &actor_id, out.as_ref(), report).map_err(|e| anyhow::anyhow!("{e}"))?
     );
-    Ok(())
+    // A run whose receipt stands and whose close failed again has an
+    // outcome and is still open: that is this report's answer.
+    unended.map_or(Ok(()), Err)
 }
 
 /// What a run's work profile says, in one line: where the tool time
@@ -8021,6 +9096,7 @@ pub(crate) fn profile_line(short: &str, p: &boss_jobs::agent_runs::WorkProfile) 
 /// `boss dispatch --report <run> …` — the handback, by whichever hand
 /// read it. `now` is the finish instant the record carries, read once
 /// at the CLI boundary like every verb's.
+#[allow(clippy::too_many_arguments)]
 pub async fn report(
     run_ref: String,
     summary: String,
@@ -8030,10 +9106,22 @@ pub async fn report(
     // A tenant run's receipt (6a34e9bc), read from the check output file
     // at the CLI boundary.
     tenant: Option<TenantReceipt>,
+    // Why an evidence-only run has no car (dd49f300): ends it
+    // `evidence-recorded`.
+    evidence: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     if summary.trim().is_empty() {
         bail!("--summary is the report; it cannot be blank");
+    }
+    if let Some(reason) = &evidence
+        && (reason.trim().is_empty() || reason.len() > MAX_REASON_BYTES)
+    {
+        bail!(
+            "--evidence-only takes why no car or gate exists, in at most {MAX_REASON_BYTES} bytes \
+             ({} given); the summary holds the rest",
+            reason.len()
+        );
     }
     if let Some(d) = spend_usd
         && !(d.is_finite() && d >= 0.0)
@@ -8155,6 +9243,7 @@ pub async fn report(
             meter,
         },
         tenant.as_ref(),
+        evidence.as_deref(),
         Some(&scratch),
         &crate::dispatch_worker::Published,
         &actor,
@@ -8748,6 +9837,7 @@ mod tests {
                 review: REVIEWER.into(),
                 gate_run: String::new(),
                 findings: "B1: the ref lock races the fetch".into(),
+                findings_items: Vec::new(),
             })
         );
 
@@ -9020,7 +10110,8 @@ mod tests {
             Some((refreshed.clone(), RepairRead::NotOwed(why))),
             false,
         )
-        .expect_err("refused unforced");
+        .expect_err("refused unforced")
+        .to_string();
         assert!(
             said.lines().any(|l| l.trim() == owed),
             "the command stands alone on its line: {said}"
@@ -10606,6 +11697,50 @@ mod tests {
         }
     }
 
+    /// THE READER BEFORE THE WRITER (backlog dd49f300, design a0951d90).
+    /// The design gives an evidence-only run its own `evidence-recorded`
+    /// terminal in an agent-run version published after compatible
+    /// readers land, so `landed` keeps meaning a car or a gate exists
+    /// (run c09aa899 closed `landed` on a report saying no car, no gate).
+    /// The packet render reads that terminal already (car abca29cd);
+    /// this match did not, so the first run to reach it would read as
+    /// "no terminal reached" and post no `agent_runs` row — its spend
+    /// missing from the table the claim door reads. An evidence run did
+    /// its work and recorded it: `success`, as an analyst's `delivered`.
+    #[test]
+    fn an_evidence_recorded_terminal_is_an_outcome_before_its_version_publishes() {
+        let packet = json!({
+            "id": "c09aa899-0000-4000-8000-000000000001",
+            "kind": RUN_KIND,
+            "steps": [
+                { "spec_slug": BUILDING_SLUG, "kind": "task", "status": "completed",
+                  "metadata": {} },
+                { "spec_slug": "landed", "kind": "outcome", "status": "skipped",
+                  "metadata": { "outcome_kind": "completed" } },
+                { "spec_slug": EVIDENCE_TERMINAL, "kind": "outcome", "status": "completed",
+                  "metadata": { "outcome_kind": "completed" } },
+            ],
+        });
+        assert_eq!(EVIDENCE_TERMINAL, "evidence-recorded");
+        assert_eq!(run_terminal(&packet), Some(EVIDENCE_TERMINAL));
+        assert_eq!(run_outcome(&packet), Some("success"));
+
+        // Before the terminal completes, the staged `evidence-only`
+        // building result alone reads the same success (backlog 7fece209:
+        // gate 4e3b36a1 went red when the protocol admitted it first).
+        let reported = json!({
+            "id": "c09aa899-0000-4000-8000-000000000001",
+            "kind": RUN_KIND,
+            "steps": [
+                { "spec_slug": BUILDING_SLUG, "kind": "task", "status": "completed",
+                  "metadata": { "result": "evidence-only" } },
+            ],
+        });
+        assert_eq!(EVIDENCE_RESULT, "evidence-only");
+        assert_eq!(run_terminal(&reported), None);
+        assert_eq!(run_outcome(&reported), Some("success"));
+    }
+
     /// A RUN ENDED AT DISPATCH READS ITS TERMINAL (backlog c1d9eacf,
     /// design da8b2b9d). `end_run_refused` completes the `refused`
     /// terminal of a run no executor ever held, and that aborted outcome
@@ -11012,6 +12147,10 @@ pub(crate) mod wire_tests {
     pub(crate) struct Log {
         /// Every request: (method, path, body).
         pub(crate) calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+        /// Every request that carried a writer's judgement
+        /// ([`boss_jobs::step_metadata_write::EXPECT_HEADER`]): (path, the
+        /// keys it judged).
+        pub(crate) judged: Arc<Mutex<Vec<(String, Value)>>>,
     }
 
     /// One request as the stub reads it: method, path (query stripped),
@@ -11114,11 +12253,21 @@ pub(crate) mod wire_tests {
     where
         F: Fn(&str, &str, &str, &Value) -> Answer + Send + Sync + 'static,
     {
+        serve_judged(move |method, path, target, body, _| route(method, path, target, body)).await
+    }
+
+    /// [`serve`], handing the route the keys the writer judged, for a stub
+    /// that answers the merge door's precondition as the jobs API does.
+    pub(crate) async fn serve_judged<F>(route: F) -> (String, Log)
+    where
+        F: Fn(&str, &str, &str, &Value, Option<&Value>) -> Answer + Send + Sync + 'static,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let log = Log {
             calls: Arc::new(Mutex::new(Vec::new())),
+            judged: Arc::new(Mutex::new(Vec::new())),
         };
         let l = log.clone();
         let route = Arc::new(route);
@@ -11166,7 +12315,23 @@ pub(crate) mod wire_tests {
                         .unwrap()
                         .push((method.clone(), target.clone(), body.clone()));
                     let path = target.split('?').next().unwrap_or("").to_string();
-                    let (status, resp) = route(&method, &path, &target, &body);
+                    let judged: Option<Value> = text
+                        .split("\r\n\r\n")
+                        .next()
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| {
+                            name.eq_ignore_ascii_case(boss_jobs::step_metadata_write::EXPECT_HEADER)
+                        })
+                        .map(|(_, value)| serde_json::from_str(value.trim()).unwrap());
+                    if let Some(judged) = &judged {
+                        l.judged
+                            .lock()
+                            .unwrap()
+                            .push((path.clone(), judged.clone()));
+                    }
+                    let (status, resp) = route(&method, &path, &target, &body, judged.as_ref());
                     let out = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{resp}",
@@ -11711,6 +12876,36 @@ pub(crate) mod wire_tests {
         }
     }
 
+    /// [`merge_into`] as the jobs API's step merge door does it: the
+    /// station request goes with the run edge (design 928cb553 D1), by
+    /// what the writer judged and the claim's `original` recorded.
+    fn tie_into(
+        target: &mut Value,
+        body: &Value,
+        judged: Option<&Value>,
+        original: Option<&Value>,
+    ) {
+        if let Some(sent) = body.as_object() {
+            let landed = boss_jobs::agent_runs::claim_request::merge_patch(
+                target,
+                sent,
+                judged.and_then(Value::as_object),
+                original,
+            );
+            merge_into(target, &Value::Object(landed));
+        }
+    }
+
+    /// The merge door's answer to a judgement the row no longer bears out.
+    fn the_step_moved() -> Answer {
+        (
+            "409 Conflict",
+            json!({ "error": boss_jobs::step_metadata_write::STEP_CHANGED_ERROR,
+                    "code": boss_jobs::step_metadata_write::STEP_CHANGED_CODE })
+            .to_string(),
+        )
+    }
+
     /// The step PUT's status-and-assignee body, as stored.
     fn put_into(step: &mut Value, body: &Value) {
         for key in ["status", "assignee_id"] {
@@ -11748,7 +12943,7 @@ pub(crate) mod wire_tests {
         let run: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let (kept, filed_run) = (packet.clone(), run.clone());
         let agents = live_agents();
-        let (base, log) = serve(move |method, path, target, body| {
+        let (base, log) = serve_judged(move |method, path, target, body, judged| {
             if let Some(answer) = fault(method, path, body) {
                 return answer;
             }
@@ -11785,8 +12980,18 @@ pub(crate) mod wire_tests {
                 }
                 ("PATCH", p) if p.starts_with(&packet_step) => {
                     let sid = p[packet_step.len()..].trim_end_matches("/metadata");
-                    if let Some(s) = step_mut(&mut kept.lock().unwrap(), sid) {
-                        merge_into(&mut s["metadata"], body);
+                    let mut kept = kept.lock().unwrap();
+                    let original = kept.get(CLAIM_ORIGINAL).cloned();
+                    if let Some(s) = step_mut(&mut kept, sid) {
+                        if let Some(judged) = judged.and_then(Value::as_object)
+                            && !boss_jobs::step_metadata_write::metadata_still_reads(
+                                &s["metadata"],
+                                judged,
+                            )
+                        {
+                            return the_step_moved();
+                        }
+                        tie_into(&mut s["metadata"], body, judged, original.as_ref());
                     }
                     ("204 No Content", String::new())
                 }
@@ -11795,6 +13000,14 @@ pub(crate) mod wire_tests {
                         return run_step_put(body);
                     }
                     if let Some(s) = step_mut(&mut kept.lock().unwrap(), &p[packet_step.len()..]) {
+                        if let Some(judged) = judged.and_then(Value::as_object)
+                            && !boss_jobs::step_metadata_write::metadata_still_reads(
+                                &s["metadata"],
+                                judged,
+                            )
+                        {
+                            return the_step_moved();
+                        }
                         put_into(s, body);
                     }
                     ("204 No Content", String::new())
@@ -11925,6 +13138,64 @@ pub(crate) mod wire_tests {
         .await
     }
 
+    #[tokio::test]
+    async fn named_dispatch_with_no_pool_room_claims_and_files_nothing() {
+        let (base, log, _packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == "/api/claims/room").then(|| {
+                (
+                    "200 OK",
+                    json!({
+                        "room": false, "pool": "robots:opus",
+                        "why": "capacity-exhausted", "observed": [],
+                    })
+                    .to_string(),
+                )
+            })
+        })
+        .await;
+
+        let error = dispatch_rendered(&base).await.expect_err("no room");
+        assert!(error.is::<NoDispatchRoom>());
+        assert!(format!("{error:#}").contains("robots:opus"));
+        assert!(run.lock().unwrap().is_none(), "no run was filed");
+        let calls = log.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|(method, _, _)| method == "GET"),
+            "a full pool leaves no writes: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_without_a_native_claim_leaves_capacity_to_the_claim_door() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == "/api/claims/room").then(|| {
+                (
+                    "200 OK",
+                    json!({
+                        "room": false, "pool": "robots:opus",
+                        "why": "capacity-exhausted", "observed": [],
+                    })
+                    .to_string(),
+                )
+            })
+        })
+        .await;
+        let pulled = Pulled {
+            walk: json!({"station":"company"}),
+            registered: None,
+        };
+        dispatch_native_pull(&base, &pulled).await.unwrap();
+        let calls = log.calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, path, _)| path.starts_with("/api/claims/room"))
+        );
+        assert!(calls.iter().any(|(method, path, _)| {
+            method == "POST" && path == &format!("/api/jobs/{PACKET}/steps/s-build/claim")
+        }));
+    }
+
     /// A RUN NOBODY WAS HANDED IS ENDED, AND ITS CLAIM RELEASED (backlog
     /// f8bed383, residue N9 of review b149c579). Between the run's create
     /// and its prompt, every refusal returned Err and left the work step
@@ -12013,6 +13284,14 @@ pub(crate) mod wire_tests {
         )
         .await;
         let err = dispatch_rendered(&base).await.expect_err("refused");
+        // Typed through the end and the release, so a pull can read the
+        // full pool off the refusal and not off its words (3425caf6 D4).
+        assert_eq!(
+            err.downcast_ref::<PoolFull>()
+                .map(|full| full.pool.as_str()),
+            Some("robots:opus"),
+            "{err:#}"
+        );
         let text = format!("{err:#}");
         assert!(
             text.contains("pool robots:opus is exhausted")
@@ -12056,6 +13335,98 @@ pub(crate) mod wire_tests {
         assert_eq!(held["needs"], "1", "{packet:#}");
         assert_eq!(held["asked_of"], "algedonic", "{packet:#}");
         assert!(held["since"].is_string(), "{packet:#}");
+    }
+
+    /// A full builder feed's refusal, as the claim door answers it with
+    /// `body` (backlog 22d20e93): the run is ENDED with nothing printed,
+    /// its source step RELEASED, the door's sentence in the error and on
+    /// the run, no pool named and no held-for-resources record written.
+    async fn a_feed_refusal_ends_the_run(door: Fault) {
+        let (base, _log, packet, run) = half_open_stub_with_building(
+            row_with_block(),
+            door,
+            json!({ "authority_role": "platform-admin",
+                    "worker_start_expectation": { "schema": 1, "minutes": 15 } }),
+        )
+        .await;
+        let err = dispatch_rendered(&base)
+            .await
+            .expect_err("a refused building claim hands over no prompt");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("builder feed `gates` is full: 2 of 2")
+                && text.contains("was refused for")
+                && text.contains("ENDED"),
+            "{text}"
+        );
+        assert!(
+            err.downcast_ref::<PoolFull>().is_none(),
+            "a feed is not a pool: {err:#}"
+        );
+        let run = run.lock().unwrap().clone().unwrap();
+        assert_eq!(run["status"], "closed", "no run is left open: {run:#}");
+        let building = crate::envelope::steps(&run)
+            .into_iter()
+            .find(|s| s["spec_slug"] == "building")
+            .cloned()
+            .unwrap();
+        assert_ne!(
+            building["status"], "active",
+            "nobody holds building: {run:#}"
+        );
+        assert!(
+            run["metadata"]["ended_at_dispatch"]["why"]
+                .as_str()
+                .is_some_and(|w| w.contains("is full: 2 of 2")),
+            "the run says why: {run:#}"
+        );
+        let packet = packet.lock().unwrap();
+        assert_released(&packet);
+        assert!(
+            packet["steps"][1]["metadata"]
+                .get("held_for_resources")
+                .is_none(),
+            "a feed names no resource need: {packet:#}"
+        );
+    }
+
+    /// ANY 409 ON THE BUILDING CLAIM IS A REFUSAL (review 181512c5 F1).
+    /// The feed refusal of car a73a9817 answered a PLAIN-TEXT 409, which
+    /// `conflict_body` did not parse, so the verb said "the worker's
+    /// --started claims it", printed the prompt, and stranded the run
+    /// open with its source step held: the 587f395a strand, on every
+    /// builder dispatch while the gates feed read 6 of 6 (2026-12-14).
+    #[tokio::test]
+    async fn a_plain_text_409_on_the_building_claim_ends_the_run() {
+        a_feed_refusal_ends_the_run(|m, p, _| {
+            (m == "POST" && p == format!("/api/jobs/{RUN}/steps/run-building/claim")).then(|| {
+                (
+                    "409 Conflict",
+                    "builder feed `gates` is full: 2 of 2".into(),
+                )
+            })
+        })
+        .await;
+    }
+
+    /// The feed refusal as the door now answers it, a JSON body beside the
+    /// pool's (review 181512c5 F1): its `why` is said, and it is no pool.
+    #[tokio::test]
+    async fn a_json_feed_refusal_on_the_building_claim_ends_the_run() {
+        a_feed_refusal_ends_the_run(|m, p, _| {
+            (m == "POST" && p == format!("/api/jobs/{RUN}/steps/run-building/claim")).then(|| {
+                (
+                    "409 Conflict",
+                    json!({
+                        "error": "builder feed refused",
+                        "feed": {"name": "gates", "reason": "full", "count": 2, "limit": 2},
+                        "why": "builder feed `gates` is full: 2 of 2",
+                    })
+                    .to_string(),
+                )
+            })
+        })
+        .await;
     }
 
     /// A RETRY REFUSED BY THE SAME POOL CHANGES NOTHING ABOUT THE WAIT
@@ -12133,6 +13504,128 @@ pub(crate) mod wire_tests {
         assert_eq!(writes, other, "the record adds no write of its own");
     }
 
+    /// A PULL THAT MET A FULL POOL HOLDS NOTHING, AND SAYS SO BY TYPE
+    /// (design 3425caf6 D4). Only the door's two no-room answers — the one
+    /// that carries `queued`, and the kept slot's — make a pull's refusal
+    /// [`NoPullRoom`]; any other refusal of `building`, and a refusal that
+    /// never reached the claim, stays a refusal, whatever contexts ride
+    /// above it.
+    #[test]
+    fn only_a_full_pool_or_a_kept_slot_makes_a_pull_refusal_no_room() {
+        let door = || anyhow::anyhow!("POST /api/jobs/r/steps/b/claim -> 409 Conflict: {{}}");
+        let full = json!({"queued": {"pool": "host:w-1", "position": 1, "waiting": 1}});
+        let refused = refused_building(door(), "12345678-abcd", "agent-claude", &full)
+            .context("nothing was handed over: run 12345678 is ENDED")
+            .context("the previous attempt has ended");
+        let room = no_pull_room(&refused, "engineering").expect("a full pool is no room");
+        let said = room.to_string();
+        assert!(
+            said.contains("pool host:w-1 is exhausted at engineering")
+                && said.contains("nothing is held")
+                && said.contains("3425caf6"),
+            "{said}"
+        );
+        assert!(
+            format!("{refused:#}").contains("This run keeps no place in a line"),
+            "the refusal keeps the door's sentence: {refused:#}"
+        );
+        // A declaration to repair is not a want of room: no release cures it.
+        let undeclared = json!({"waiting_on":
+            {"pool": "host", "reason": "line-holds-no-host", "observed": []}});
+        let undeclared = refused_building(door(), "12345678-abcd", "agent-claude", &undeclared);
+        assert!(
+            no_pull_room(&undeclared, "engineering").is_none(),
+            "{undeclared:#}"
+        );
+        let other = refused_building(
+            door(),
+            "12345678-abcd",
+            "agent-claude",
+            &json!({"holder": "x"}),
+        );
+        assert!(no_pull_room(&other, "engineering").is_none(), "{other:#}");
+        assert!(
+            format!("{other:#}").contains("was refused for agent-claude"),
+            "{other:#}"
+        );
+        assert!(no_pull_room(&door(), "engineering").is_none());
+    }
+
+    /// A FULL BUILDER FEED IS NO ROOM (review a60f68f4 F2). The door
+    /// refuses a builder at a full feed (22d20e93); read as a plain
+    /// refusal, a pull exited 1, not 75, and a pull seat climbed its
+    /// failure ladder at each one. It is no pool, and an UNREAD feed is
+    /// a fault to repair, not a queue, so it stays a refusal.
+    #[test]
+    fn a_full_builder_feed_makes_a_pull_refusal_no_room() {
+        let door = || anyhow::anyhow!("POST /api/jobs/r/steps/b/claim -> 409 Conflict: {{}}");
+        let body = |reason: &str| {
+            json!({"error": "builder feed refused",
+                "feed": {"name": "gates", "reason": reason, "count": 6, "limit": 6},
+                "why": "builder feed `gates` is full: 6 of 6"})
+        };
+        let refused = refused_building(door(), "12345678-abcd", "agent-claude", &body("full"))
+            .context("nothing was handed over: run 12345678 is ENDED");
+        assert!(refused.downcast_ref::<PoolFull>().is_none(), "{refused:#}");
+        let room = no_pull_room(&refused, "engineering").expect("a full feed is no room");
+        let said = room.to_string();
+        assert!(
+            said.contains("builder feed `gates` is full at engineering")
+                && said.contains("nothing is held"),
+            "{said}"
+        );
+        assert!(is_no_room(&refused.context(room)));
+        let unread = refused_building(door(), "12345678-abcd", "agent-claude", &body("unread"));
+        assert!(no_pull_room(&unread, "engineering").is_none(), "{unread:#}");
+    }
+
+    /// A PULL'S FULL POOL CARRIES THE ROOM QUESTION TO `--wait` (design
+    /// 3425caf6 D3): the dispatch names the room read on the refusal
+    /// under every context above it, the pull's no-room keeps it, and
+    /// an error that is not a full pool is returned untouched.
+    #[test]
+    fn a_full_pool_names_the_room_read_a_pull_waits_on() {
+        let door = || anyhow::anyhow!("POST /api/jobs/r/steps/b/claim -> 409 Conflict: {{}}");
+        let full = json!({"queued": {"pool": "host:w-1", "position": 1, "waiting": 1}});
+        let path = dispatch_room_url("agent-claude", "opus-5-5", "builder", "s-1");
+        let refused = with_room_read(
+            refused_building(door(), "12345678-abcd", "agent-claude", &full)
+                .context("nothing was handed over: run 12345678 is ENDED"),
+            path.clone(),
+        )
+        .context("the previous attempt has ended");
+        let room = no_pull_room(&refused, "engineering").expect("a full pool is no room");
+        let pulled = refused.context(room);
+        assert!(is_no_room(&pulled), "{pulled:#}");
+        assert_eq!(room_to_read(&pulled), Some(path.clone()));
+        let other = with_room_read(door(), path);
+        assert!(!is_no_room(&other) && room_to_read(&other).is_none());
+    }
+
+    /// D2's check and `--wait` judge ONE reading: exhausted is no room,
+    /// carrying the question asked; room, another refusal and an
+    /// unreadable answer all leave the judging to the claim door.
+    #[test]
+    fn the_room_check_names_its_question_and_reads_one_predicate() {
+        let path = "/api/claims/room?holder=a&model=m&profile=p&step=s";
+        let exhausted = json!({"room": false, "pool": "host:w-1",
+            "why": boss_jobs::flow_resources::CAPACITY_EXHAUSTED, "observed": []});
+        let refused = check_dispatch_room(path, Ok(Some(exhausted))).expect_err("no room");
+        assert_eq!(room_to_read(&refused).as_deref(), Some(path));
+        assert!(check_dispatch_room(path, Ok(Some(json!({"room": true, "observed": []})))).is_ok());
+        assert_eq!(
+            room_reading(Ok(Some(
+                json!({"room": false, "pool": "p", "why": "model", "observed": []})
+            ))),
+            RoomReading::Advisory {
+                pool: "p".into(),
+                why: "model".into()
+            }
+        );
+        assert!(matches!(room_reading(Ok(None)), RoomReading::Unread(_)));
+        assert!(check_dispatch_room(path, Err(anyhow::anyhow!("503"))).is_ok());
+    }
+
     /// The `building` claim's refusal, worded from the door's own body.
     #[test]
     fn a_building_refusal_names_the_pool_and_no_place_or_only_the_refusal() {
@@ -12152,7 +13645,10 @@ pub(crate) mod wire_tests {
         assert!(
             line.contains("(design 3425caf6). A capacity refusal is a queue, not a policy refusal")
                 && line.contains("take other ready work")
-                && line.contains("dispatch this again on a later turn"),
+                && line.contains("dispatch this again on a later turn")
+                // D1 of 3425caf6: the refusal names the wait that replaces
+                // the place it no longer claims.
+                && line.contains("or with `--wait`"),
             "{line}"
         );
         let other = building_refusal("12345678-abcd", "agent-claude", &json!({"holder": "x"}));
@@ -12171,6 +13667,134 @@ pub(crate) mod wire_tests {
                 .contains("pool host:w-1 is exhausted (host:w-1 exhausted: 28 allocated to engineering, 12 to gates, 16 floating)"),
             "{}",
             building_refusal("12345678-abcd", "agent-claude", &host)
+        );
+    }
+
+    /// The door's 409 on a `building` claim that would take the slot kept
+    /// for reviewer runs (boss-jobs http/steps.rs): no `queued`, since no
+    /// line holds it.
+    fn slot_kept_body() -> Value {
+        json!({"error": "resource claim refused",
+            "waiting_on": {"pool": "host:w-1", "reason": "slot-kept", "observed": [],
+                "kept": {"for_profiles": ["reviewer"], "free": "3.5", "asks": "2.5"}},
+            "why": "host:w-1 keeps one slot of 2.5 for reviewer runs: 3.5 free, this claim asks \
+                    2.5 and would leave 1, and no host of its line has another slot to spare",
+            "held_for_resources": {"pool": "host:w-1",
+                "needs": "2.5 beside one kept slot of 2.5"}})
+    }
+
+    /// `GET /api/claims/room` where only the kept slot is left.
+    fn slot_kept_room(method: &str, path: &str) -> Option<(&'static str, String)> {
+        (method == "GET" && path == "/api/claims/room").then(|| {
+            (
+                "200 OK",
+                json!({"room": false, "pool": "host:w-1", "why": "slot-kept", "observed": []})
+                    .to_string(),
+            )
+        })
+    }
+
+    /// A KEPT SLOT IS NO ROOM FOR THIS PROFILE NOW (review 9e5b4462 F1). A
+    /// named dispatch read it as advice, filed a run and met the same
+    /// answer at the claim door, which ended that run: once the slot is
+    /// always kept, every attempt on a filling host filed one. It ends
+    /// before its first write, as on an exhausted pool, and says the slot
+    /// is kept, never that the pool is exhausted.
+    #[tokio::test]
+    async fn named_dispatch_with_only_the_kept_slot_left_claims_and_files_nothing() {
+        let (base, log, _packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            slot_kept_room(method, path)
+        })
+        .await;
+        let answer = dispatch_rendered(&base).await;
+        assert!(run.lock().unwrap().is_none(), "no run was filed");
+        let error = answer.expect_err("no room");
+        assert!(is_no_room(&error), "the verb exits 75: {error:#}");
+        let said = format!("{error:#}");
+        assert!(
+            said.contains("pool host:w-1 has room but keeps it for another profile")
+                && !said.contains("exhausted"),
+            "{said}"
+        );
+        let calls = log.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|(method, _, _)| method == "GET"),
+            "a kept slot leaves no writes: {calls:?}"
+        );
+    }
+
+    /// THE WHOLE PULL, AT THE DOOR THAT REFUSES IT (review 9e5b4462 F1): a
+    /// seat's `boss dispatch --next` claims a step, files its run, and the
+    /// run's `building` is refused the kept slot. The run is ended and the
+    /// step handed back, so it is no room: exit 75, which the factory loop
+    /// takes as its pause. It read as a refused pull, which climbs the
+    /// loop's failure ladder and writes a restart note each time.
+    #[tokio::test]
+    async fn a_pull_that_meets_the_kept_slot_is_no_room_and_holds_nothing() {
+        let (base, _log, packet, run) = half_open_stub_with_building(
+            row_with_block(),
+            |method, path, body| {
+                (method == "POST" && path == format!("/api/jobs/{RUN}/steps/run-building/claim"))
+                    .then(|| ("409 Conflict", slot_kept_body().to_string()))
+                    .or_else(|| deepest_queue_alias_routes(method, path, body))
+            },
+            json!({ "authority_role": "platform-admin",
+                    "worker_start_expectation": { "schema": 1, "minutes": 15 } }),
+        )
+        .await;
+        {
+            let mut packet = packet.lock().unwrap();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["status"] = json!("active");
+            step["assignee_id"] = json!("agent-claude");
+        }
+        let error = native_empty_pull_at(&base, None)
+            .await
+            .expect_err("the kept slot refuses a builder");
+        let said = format!("{error:#}");
+        assert!(is_no_room(&error), "the verb exits 75: {said}");
+        assert!(
+            said.contains("host:w-1 has room but keeps it for another profile")
+                && said.contains("nothing is held")
+                && !said.contains("exhausted"),
+            "{said}"
+        );
+        assert_eq!(
+            run.lock().unwrap().as_ref().expect("the pull filed a run")["status"],
+            "closed",
+            "no run is left open"
+        );
+        let packet = packet.lock().unwrap();
+        assert_released(&packet);
+        assert_eq!(
+            packet["steps"][1]["metadata"]["held_for_resources"]["needs"],
+            "2.5 beside one kept slot of 2.5",
+            "{packet:#}"
+        );
+    }
+
+    /// A claim refused because it would take the slot the bill keeps for
+    /// another profile (backlog e88ca65c) is refused on a host WITH room,
+    /// so it never says the pool is exhausted: it carries the door's
+    /// sentence naming the slot, its profiles and the free room, and says
+    /// what happens — the run is ended, and a later dispatch is admitted
+    /// once a host has room for two (review e779cdb9 F1, F2). The body is
+    /// the door's for that refusal: no `queued`, since no line holds it.
+    #[test]
+    fn a_kept_slot_refusal_names_the_slot_and_never_reads_exhausted() {
+        let body = slot_kept_body();
+        let why = body["why"].as_str().unwrap();
+        let said = building_refusal("12345678-abcd", "agent-claude", &body);
+        assert_eq!(
+            said,
+            format!(
+                "run 12345678's `building` was refused for agent-claude: pool host:w-1 has room \
+                 but keeps it for another profile ({why}) — the prompt was not printed, so no \
+                 worker holds a run it cannot start. This run is ended and keeps no place in a \
+                 line (design 3425caf6); its work step reads held for resources on host:w-1. \
+                 Take other ready work, and dispatch this again on a later turn: it is admitted \
+                 once a host of its line has room for this claim and one more"
+            )
         );
     }
 
@@ -12253,6 +13877,37 @@ pub(crate) mod wire_tests {
         let step = packet.lock().unwrap()["steps"][1].clone();
         assert_eq!(step["status"], "active", "left as found: {step:#}");
         assert_eq!(step["metadata"]["agent_run"], OPEN_RUN, "{step:#}");
+    }
+
+    #[tokio::test]
+    async fn a_handed_run_refuses_redispatch_without_blocking_other_work() {
+        let (base, log, packet, filed) = half_open_stub(row_with_block(), |m, p, _| {
+            (m == "GET" && p == format!("/api/jobs/{OPEN_RUN}")).then(|| {
+                let mut handed = edge_run(OPEN_RUN, "open", "completed");
+                handed["steps"][0]["metadata"] = json!({"result": "handed"});
+                handed["steps"].as_array_mut().unwrap().push(json!({
+                    "spec_slug": "verdict", "status": "ready", "metadata": {}
+                }));
+                ("200 OK", handed.to_string())
+            })
+        })
+        .await;
+        carrying(&packet, OPEN_RUN, "active");
+
+        let err = dispatch_rendered(&base)
+            .await
+            .expect_err("same step refused");
+        let text = format!("{err:#}");
+        assert!(text.contains(OPEN_RUN), "{text}");
+        assert!(text.contains("waiting on its gate verdict"), "{text}");
+        assert!(text.contains("other eligible work"), "{text}");
+        assert!(!text.contains("boss step complete"), "{text}");
+        assert!(!asked(&log, "POST", "/claim"), "nothing claimed");
+        assert!(filed.lock().unwrap().is_none(), "no run filed");
+        assert_eq!(
+            packet.lock().unwrap()["steps"][1]["metadata"]["agent_run"],
+            OPEN_RUN
+        );
     }
 
     /// A STEP WHOSE RUN HAS ENDED IS DISPATCHED AS BEFORE. A red gate ends
@@ -12372,6 +14027,15 @@ pub(crate) mod wire_tests {
                 .is_some_and(|w| w.contains("no run was filed")),
             "{step:#}"
         );
+        // No pull offered a named dispatch's step, so none passes it over
+        // (backlog 68d70af5).
+        assert!(
+            step["metadata"]["released"]
+                .get(boss_jobs::step_release::PULL_REFUSED)
+                .is_none(),
+            "{step:#}"
+        );
+        assert!(!text.contains("pass it over"), "{text}");
         assert_eq!(
             step["metadata"]["released"]["from_run"],
             Value::Null,
@@ -12553,6 +14217,7 @@ pub(crate) mod wire_tests {
             run_id: RUN,
             by: "claude@algedonic.dev",
             held: None,
+            stands: None,
         };
         for (step, said) in [
             (
@@ -12569,23 +14234,22 @@ pub(crate) mod wire_tests {
             let mut step = step;
             step["id"] = json!("s-build");
             let packet = json!({ "id": PACKET, "steps": [step] });
-            let writes = Arc::new(Mutex::new(0usize));
-            let counted = writes.clone();
-            let api = move |m: reqwest::Method, _: String, _: Option<Value>| {
-                let (counted, packet) = (counted.clone(), packet.clone());
-                async move {
-                    if m != reqwest::Method::GET {
-                        *counted.lock().unwrap() += 1;
-                    }
-                    Ok(Some(packet))
-                }
+            let (base, log) = serve(move |_, _, _, _| ("200 OK", packet.to_string())).await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let door = HandBackDoor {
+                http: &http,
+                base: &base,
             };
-            let got = release_unhanded_claim(&api, &left.claimed(), Some(RUN), "why", "at").await;
+            let got = release_unhanded_claim(door, &left.claimed(), Some(RUN), "why", "at").await;
             assert!(
                 matches!(&got, Ok(Released::LeftAsFound(w)) if w.contains(said)),
                 "{said}: {got:?}"
             );
-            assert_eq!(*writes.lock().unwrap(), 0, "{said}: nothing written");
+            let calls = log.calls.lock().unwrap();
+            assert!(
+                calls.iter().all(|(m, _, _)| m == "GET"),
+                "{said}: {calls:?}"
+            );
         }
     }
 
@@ -12818,17 +14482,89 @@ pub(crate) mod wire_tests {
     }
 
     async fn native_empty_pull_at(base: &str, station: Option<&str>) -> Result<Option<Dispatched>> {
+        native_pull_as(base, station, None).await
+    }
+
+    async fn native_pull_as(
+        base: &str,
+        station: Option<&str>,
+        request: Option<uuid::Uuid>,
+    ) -> Result<Option<Dispatched>> {
+        native_pull_with_options(
+            base,
+            station,
+            request,
+            "claude@algedonic.dev",
+            &Overrides::default(),
+        )
+        .await
+    }
+
+    async fn native_pull_with_options(
+        base: &str,
+        station: Option<&str>,
+        request: Option<uuid::Uuid>,
+        actor: &str,
+        over: &Overrides,
+    ) -> Result<Option<Dispatched>> {
         next_at(
             &crate::sor_client::machine_client().unwrap(),
             base,
             &repo(),
             station,
-            &Overrides::default(),
-            "claude@algedonic.dev",
+            request,
+            over,
+            actor,
             "emp-david",
             "boss-dev-0",
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn pull_options_refuse_an_invalid_effort_before_reading_the_registry() {
+        let (base, log, _, run) = half_open_stub(row_with_block(), native_empty_pull_routes).await;
+        let over = Overrides {
+            effort: Some("invalid-effort".into()),
+            ..Overrides::default()
+        };
+        let answer = native_pull_with_options(
+            &base,
+            Some("engineering"),
+            None,
+            "claude@algedonic.dev",
+            &over,
+        )
+        .await;
+        let calls = log.calls.lock().unwrap();
+        assert!(
+            calls.is_empty(),
+            "an invalid effort must stop before the pull: {calls:?}"
+        );
+        assert!(run.lock().unwrap().is_none());
+        assert!(format!("{:#}", answer.unwrap_err()).contains("--effort"));
+    }
+
+    #[tokio::test]
+    async fn pull_options_refuse_a_different_model_or_an_unregistered_puller_before_selection() {
+        let over = Overrides {
+            model: Some("gpt-6.1-sol".into()),
+            ..Overrides::default()
+        };
+        for actor in ["claude@algedonic.dev", "unregistered-agent"] {
+            let (base, log, _, run) =
+                half_open_stub(row_with_block(), native_empty_pull_routes).await;
+            let answer =
+                native_pull_with_options(&base, Some("engineering"), None, actor, &over).await;
+            let calls = log.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "only the agents read is needed: {calls:?}");
+            assert_eq!(calls[0].0, "GET");
+            assert_eq!(calls[0].1, "/api/agents");
+            assert!(run.lock().unwrap().is_none());
+            assert!(
+                format!("{:#}", answer.unwrap_err()).contains("boss dispatch <packet> --model")
+            );
+        }
     }
 
     #[tokio::test]
@@ -12939,6 +14675,209 @@ pub(crate) mod wire_tests {
     }
 
     #[tokio::test]
+    async fn pull_options_use_a_matching_model_flag_for_the_run_after_native_selection() {
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, body| {
+            if (method, path) == ("GET", "/api/agents") {
+                return Some((
+                    "200 OK",
+                    json!({"total":1,"data":[{
+                        "id":"agent-claude","aliases":["claude@algedonic.dev"],
+                        "default_model":"opus-5-5","model_class":"opus","role":"platform-admin",
+                    }]})
+                    .to_string(),
+                ));
+            }
+            deepest_queue_alias_routes(method, path, body)
+        })
+        .await;
+        {
+            let mut packet = packet.lock().unwrap();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["status"] = json!("active");
+            step["assignee_id"] = json!("agent-claude");
+        }
+        let over = Overrides {
+            model: Some("opus-5-5".into()),
+            ..Overrides::default()
+        };
+        let answer = native_pull_with_options(
+            &base,
+            Some("algedonic"),
+            None,
+            "claude@algedonic.dev",
+            &over,
+        )
+        .await;
+        assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+        let run = run.lock().unwrap();
+        let metadata = &run.as_ref().unwrap()["metadata"];
+        assert_eq!(metadata["agent"], "claude@algedonic.dev");
+        let receipt = serde_json::from_str::<Value>(
+            metadata["selected_by"]["next"]["receipt_json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["actor"], "agent-claude");
+        let calls = log.calls.lock().unwrap();
+        let (_, _, claim) = calls
+            .iter()
+            .find(|(method, path, _)| {
+                method == "POST" && path == "/api/stations/algedonic/claim-next"
+            })
+            .unwrap();
+        assert!(claim.get("model").is_none());
+        assert_eq!(metadata["model"], "opus-5-5");
+    }
+
+    /// THE CALLER'S REQUEST ID IS THE PULL'S, END TO END (backlog
+    /// 06d3a8f2). The build-runner reserves a robot under a request id
+    /// and settles only on the outcome recorded for that exact id (design
+    /// cccd9440), so `--request` must be the id the claim door is sent,
+    /// the id its original names, and the id the run keeps. Without it
+    /// the pull mints its own, as before.
+    #[tokio::test]
+    async fn a_pull_sends_the_callers_request_id_and_its_run_keeps_the_receipt() {
+        let wanted = uuid::Uuid::new_v4();
+        let (base, log, packet, run) =
+            half_open_stub(row_with_block(), deepest_queue_alias_routes).await;
+        {
+            let mut packet = packet.lock().unwrap();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["status"] = json!("active");
+            step["assignee_id"] = json!("agent-claude");
+        }
+        let answer = native_pull_as(&base, Some("algedonic"), Some(wanted)).await;
+        assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+        let sent: Vec<_> = log
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .map(|(_, _, body)| body["request_id"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            vec![json!(wanted.to_string())],
+            "the caller's id is sent"
+        );
+        let kept = run.lock().unwrap().as_ref().unwrap()["metadata"]["selected_by"]["next"]
+            ["receipt_json"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        assert!(
+            kept.contains(&wanted.to_string()),
+            "the run keeps the receipt naming the caller's id: {kept}"
+        );
+
+        let (base, log, packet, _) =
+            half_open_stub(row_with_block(), deepest_queue_alias_routes).await;
+        {
+            let mut packet = packet.lock().unwrap();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["status"] = json!("active");
+            step["assignee_id"] = json!("agent-claude");
+        }
+        let answer = native_pull_as(&base, Some("algedonic"), None).await;
+        assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+        let minted = log
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .and_then(|(_, _, body)| body["request_id"].as_str().map(str::to_owned))
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok());
+        assert!(
+            minted.is_some_and(|id| id != wanted && !id.is_nil()),
+            "without --request the pull mints its own id: {minted:?}"
+        );
+    }
+
+    /// A caller's id is refused before anything is claimed when it names
+    /// no request (nil), when no station is named (a request id names
+    /// ONE pull, and an unnamed pull walks several stations), and when
+    /// the journal holds another pending request, which the server may
+    /// already have committed and only a replay of its own id can settle.
+    #[tokio::test]
+    async fn a_callers_request_id_that_cannot_be_this_pulls_claims_nothing() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), native_empty_pull_routes).await;
+        let wanted = uuid::Uuid::new_v4();
+        let nil = native_pull_as(&base, Some("engineering"), Some(uuid::Uuid::nil())).await;
+        assert!(nil.is_err(), "the nil id: {nil:?}");
+        let unnamed = native_pull_as(&base, None, Some(wanted)).await;
+        assert!(unnamed.is_err(), "no named station: {unnamed:?}");
+        let pending = crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+            .unwrap()
+            .request("engineering")
+            .unwrap()
+            .request_id;
+        let error = format!(
+            "{:#}",
+            native_pull_as(&base, Some("engineering"), Some(wanted))
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            error.contains(&pending.to_string()) && error.contains(&wanted.to_string()),
+            "the refusal names the pending request and the caller's: {error}"
+        );
+        assert!(
+            !log.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/claim-next")),
+            "nothing is claimed"
+        );
+    }
+
+    /// A caller's request is ONE pull. When the station's head is a
+    /// packet a car already carries, the door refuses it and the claim is
+    /// handed back; a pull that minted its own id asks again under a fresh
+    /// one (96d3dd84), but the caller's id already holds its receipt, so
+    /// asking again under it would only replay the declined offer: the
+    /// pull ends there, and says so (review 0dd9b538 F2).
+    #[tokio::test]
+    async fn a_callers_request_declined_at_a_carried_head_ends_the_pull() {
+        let (base, log, packet) = carried_head_stub().await;
+        let wanted = uuid::Uuid::new_v4();
+        let answer = native_pull_as(&base, Some("engineering"), Some(wanted)).await;
+        let Err(refusal) = &answer else {
+            panic!("the refusal ends the pull: {answer:?}");
+        };
+        let reason = format!("{refusal:#}");
+        assert!(
+            reason.contains("already holds its receipt")
+                && reason.contains("would only replay this offer"),
+            "the refusal names the replay, not a fresh id: {reason}"
+        );
+        let sent: Vec<_> = log
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .map(|(_, _, body)| body["request_id"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            vec![json!(wanted.to_string())],
+            "one ask, under the caller's id"
+        );
+        assert_eq!(packet.lock().unwrap()["steps"][1]["status"], "ready");
+        assert!(
+            crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+                .unwrap()
+                .pending_station()
+                .is_none(),
+            "the ended attempt clears the journal"
+        );
+    }
+
+    #[tokio::test]
     async fn a_seated_robot_can_name_only_the_root_for_its_native_pull() {
         let (base, log, _, _) = half_open_stub(row_with_block(), native_empty_pull_routes).await;
         let answer = native_empty_pull_at(&base, Some("company")).await;
@@ -12973,6 +14912,100 @@ pub(crate) mod wire_tests {
                 .unwrap()
                 .iter()
                 .any(|(_, p, _)| p == "/api/stations/company/claim-next")
+        );
+    }
+
+    /// The engineering station holds standard work back for urgent work
+    /// the puller holds, as the server says it (review 4467fdcf F1).
+    fn withheld_routes(method: &str, path: &str, body: &Value) -> Option<(&'static str, String)> {
+        if method == "POST" && path == "/api/stations/engineering/claim-next" {
+            return Some((
+                "409 Conflict",
+                json!({
+                    "refused": "urgent-first", "request_id": body["request_id"],
+                    "station": "engineering", "withheld": 2,
+                    "job_id": PACKET, "step_id": "0c5ddf6c-b8ed-4776-98d9-2f9955331700",
+                    "step": "triage", "detail": "urgent work withholds this station",
+                })
+                .to_string(),
+            ));
+        }
+        native_empty_pull_routes(method, path, body)
+    }
+
+    fn pulled_stations(log: &Log) -> Vec<String> {
+        log.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .map(|(_, p, _)| p.clone())
+            .collect()
+    }
+
+    /// A NAMED PULL SAYS WHAT WITHHELD THE STATION'S WORK (review 4467fdcf
+    /// F1 of car 29ebb621, backlog 68d70af5). `boss dispatch --next
+    /// --station build --request <id>` is the build pool runner's pull and
+    /// asks no other station, so an answer read as empty would leave the
+    /// urgent step named nowhere. The request committed nothing, so the
+    /// journal ends it and the same id can be sent again.
+    #[tokio::test]
+    async fn a_named_pull_withheld_for_urgent_work_is_refused_naming_it() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), withheld_routes).await;
+        let request = uuid::Uuid::new_v4();
+        for _ in 0..2 {
+            let said = format!(
+                "{:#}",
+                native_pull_as(&base, Some("engineering"), Some(request))
+                    .await
+                    .unwrap_err()
+            );
+            assert!(said.contains("URGENT FIRST"), "{said}");
+            assert!(
+                said.contains(&format!("boss dispatch {PACKET} --step triage")),
+                "{said}"
+            );
+            assert!(
+                crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+                    .unwrap()
+                    .pending_station()
+                    .is_none(),
+                "nothing was claimed, so no request is left to replay"
+            );
+        }
+        assert_eq!(
+            pulled_stations(&log),
+            vec!["/api/stations/engineering/claim-next"; 2],
+            "a named pull asks its one station"
+        );
+        assert!(
+            !log.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "GET" && p.starts_with("/api/stations/claims/")),
+            "the server answered for the request, so no receipt is owed a read"
+        );
+    }
+
+    /// The unnamed walk takes a withheld seat as ask-the-next-station, and
+    /// the root is where the urgent step is offered. When the root offers
+    /// nothing either, the pull is refused naming the urgent work (review
+    /// 4467fdcf F2): an empty answer would hide it at every station.
+    #[tokio::test]
+    async fn an_unnamed_pull_asks_the_root_past_a_withheld_seat_and_never_ends_empty() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), withheld_routes).await;
+        let said = format!("{:#}", native_empty_pull_at(&base, None).await.unwrap_err());
+        assert!(
+            said.contains(&format!("boss dispatch {PACKET} --step triage")),
+            "{said}"
+        );
+        assert_eq!(
+            pulled_stations(&log),
+            vec![
+                "/api/stations/engineering/claim-next",
+                "/api/stations/company/claim-next"
+            ]
         );
     }
 
@@ -13067,6 +15100,473 @@ pub(crate) mod wire_tests {
             None,
         )
         .await
+    }
+
+    // ---- A PULLED STEP IS TIED ONLY TO THE CLAIM ITS PULL MADE (design
+    // 928cb553 D2, backlog eb0a3925 F2) ----
+
+    const PULL: &str = "6b1d2c3e-0000-4000-8000-000000000001";
+    const LATER_PULL: &str = "6b1d2c3e-0000-4000-8000-000000000002";
+    const OTHER_RUN: &str = "5b1d2c3e-0000-4000-8000-0000000000aa";
+
+    type Kept = Arc<Mutex<Value>>;
+
+    /// A packet a test's fault can reach: a `Fault` is a plain fn, so what
+    /// another hand does between two of the dispatch's calls goes through
+    /// a static of the test's own.
+    type Reach = std::sync::OnceLock<Kept>;
+
+    /// Where a stub packet keeps the claim's original, which the jobs API
+    /// keeps in a table of its own.
+    const CLAIM_ORIGINAL: &str = "stub_claim_original";
+
+    /// [`native_claimed_pull`] on a step `metadata` is merged onto first,
+    /// as the claim left it and as its original records it.
+    fn pull_leaving(packet: &Kept, metadata: Value) -> Pulled {
+        merge_into(
+            &mut step_mut(&mut packet.lock().unwrap(), "s-build").unwrap()["metadata"],
+            &metadata,
+        );
+        let pulled = native_claimed_pull(packet);
+        let mut packet = packet.lock().unwrap();
+        packet[CLAIM_ORIGINAL] = json!({ "claimed_step": packet["steps"][1].clone() });
+        pulled
+    }
+
+    fn build_step(packet: &Kept) -> Value {
+        packet.lock().unwrap()["steps"][1].clone()
+    }
+
+    /// The writes to the pulled step, in order.
+    fn step_writes(log: &Log) -> Vec<(String, Value)> {
+        log.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m != "GET" && p.contains("/steps/s-build"))
+            .map(|(m, _, b)| (m.clone(), b.clone()))
+            .collect()
+    }
+
+    /// The run ended refused with its reason, its `building` never opened,
+    /// and the step exactly as the other hand left it: not one write
+    /// landed there, the refused tie aside.
+    fn assert_started_nothing(refused: &anyhow::Error, log: &Log, run: &Value) {
+        let text = format!("{refused:#}");
+        assert!(text.contains("no longer stands"), "{text}");
+        assert!(text.contains("left as found"), "{text}");
+        assert_ended(run, "no longer stands");
+        let writes = step_writes(log);
+        assert_eq!(writes.len(), 1, "only the refused tie: {writes:?}");
+        assert!(
+            !log.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/claim")),
+            "`building` is not claimed"
+        );
+    }
+
+    /// AN ORDINARY PULL: the tie is one write of the one key it always
+    /// was, held to what the original recorded.
+    #[tokio::test]
+    async fn a_pulled_step_is_tied_under_the_request_its_original_names() {
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |_, _, _| None).await;
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        dispatch_native_pull(&base, &pulled).await.expect("tied");
+        assert_eq!(
+            *log.judged.lock().unwrap(),
+            [(
+                format!("/api/jobs/{PACKET}/steps/s-build/metadata"),
+                json!({ "agent_run": null, "claim_request": PULL })
+            )]
+        );
+        assert_eq!(
+            step_writes(&log),
+            [("PATCH".into(), json!({ "agent_run": RUN }))]
+        );
+        assert_eq!(build_step(&packet)["metadata"]["agent_run"], RUN);
+        assert_eq!(run.lock().unwrap().as_ref().unwrap()["status"], "open");
+    }
+
+    /// A CLAIM WITH NO REQUEST ON IT: made before design 928cb553, or by a
+    /// server that does not stamp one. It dispatches, and the write never
+    /// names a key such a server would store.
+    #[tokio::test]
+    async fn a_pull_whose_original_names_no_request_is_dispatched_as_before() {
+        let (base, log, packet, _) = half_open_stub(row_with_block(), |_, _, _| None).await;
+        let pulled = native_claimed_pull(&packet);
+        dispatch_native_pull(&base, &pulled).await.expect("tied");
+        assert_eq!(
+            step_writes(&log),
+            [("PATCH".into(), json!({ "agent_run": RUN }))]
+        );
+        assert_eq!(
+            log.judged.lock().unwrap()[0].1,
+            json!({ "agent_run": null, "claim_request": null })
+        );
+    }
+
+    /// A CLAIM CAN LEAVE A FINISHED RUN'S EDGE ON THE STEP (backlog
+    /// 9562f6df keeps it for the same holder), and such a pull is
+    /// dispatched today. The tie expects that edge, not none.
+    #[tokio::test]
+    async fn a_pull_of_a_step_still_naming_its_holders_finished_run_is_dispatched() {
+        let (base, _log, packet, _) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == format!("/api/jobs/{OTHER_RUN}")).then(|| {
+                (
+                    "200 OK",
+                    json!({ "id": OTHER_RUN, "kind": "agent-run", "status": "closed" }).to_string(),
+                )
+            })
+        })
+        .await;
+        let pulled = pull_leaving(
+            &packet,
+            json!({ "claim_request": PULL, "agent_run": OTHER_RUN }),
+        );
+        dispatch_native_pull(&base, &pulled).await.expect("tied");
+        assert_eq!(build_step(&packet)["metadata"]["agent_run"], RUN);
+        // The pull's own request stays beside its run (review 1ab829a7 F1).
+        assert_eq!(build_step(&packet)["metadata"]["claim_request"], PULL);
+    }
+
+    /// A DISPATCH BY NAME IS UNCHANGED: it judges nothing, and ties over
+    /// whatever its own claim left.
+    #[tokio::test]
+    async fn a_dispatch_by_name_carries_no_expectation() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), |_, _, _| None).await;
+        dispatch_rendered(&base).await.expect("dispatched");
+        assert!(log.judged.lock().unwrap().is_empty());
+        assert_eq!(
+            step_writes(&log)
+                .into_iter()
+                .filter(|(method, _)| method == "PATCH")
+                .collect::<Vec<_>>(),
+            [("PATCH".into(), json!({ "agent_run": RUN }))]
+        );
+    }
+
+    /// GIVEN BACK AND PULLED AGAIN BY THE SAME AGENT, after this dispatch
+    /// read the step and before it tied its run. Everything it read still
+    /// reads the same but the request. It starts nothing, and it does not
+    /// free the later pull's claim on its way out.
+    #[tokio::test]
+    async fn a_claim_taken_again_between_the_read_and_the_tie_starts_nothing() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            if method == "POST" && path == "/api/jobs" {
+                let packet = PACKET_HELD.get().unwrap();
+                step_mut(&mut packet.lock().unwrap(), "s-build").unwrap()["metadata"]["claim_request"] =
+                    json!(LATER_PULL);
+            }
+            None
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the first pull's claim is gone");
+        assert_started_nothing(&refused, &log, run.lock().unwrap().as_ref().unwrap());
+        let step = build_step(&packet);
+        assert_eq!(step["status"], "active", "{step:#}");
+        assert_eq!(step["metadata"]["claim_request"], LATER_PULL, "{step:#}");
+        assert!(step["metadata"].get("agent_run").is_none(), "{step:#}");
+    }
+
+    /// TWO ROBOTS ON ONE REQUEST: the other's run was tied first. This one
+    /// starts nothing and leaves that run's claim alone.
+    #[tokio::test]
+    async fn a_second_dispatch_on_a_tied_request_starts_nothing() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            if method == "POST" && path == "/api/jobs" {
+                let packet = PACKET_HELD.get().unwrap();
+                step_mut(&mut packet.lock().unwrap(), "s-build").unwrap()["metadata"]["agent_run"] =
+                    json!(OTHER_RUN);
+            }
+            None
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the other run holds the step");
+        assert!(
+            format!("{refused:#}").contains(&format!("names run {OTHER_RUN}")),
+            "{refused:#}"
+        );
+        assert_started_nothing(&refused, &log, run.lock().unwrap().as_ref().unwrap());
+        assert_eq!(build_step(&packet)["metadata"]["agent_run"], OTHER_RUN);
+    }
+
+    /// The tie, landed, and answered with `answer` instead.
+    fn landed_but(
+        reach: &Reach,
+        method: &str,
+        path: &str,
+        b: &Value,
+        answer: Answer,
+    ) -> Option<Answer> {
+        (method == "PATCH" && path.ends_with("/steps/s-build/metadata")).then(|| {
+            let packet = reach.get().unwrap();
+            let mut packet = packet.lock().unwrap();
+            tie_into(
+                &mut step_mut(&mut packet, "s-build").unwrap()["metadata"],
+                b,
+                None,
+                None,
+            );
+            answer
+        })
+    }
+
+    /// A TIE WHOSE ANSWER WAS LOST IS TIED. The step names this run, so
+    /// the dispatch goes on, and neither ends the run nor frees the step.
+    #[tokio::test]
+    async fn a_tie_whose_answer_was_lost_does_not_refuse_its_own_run() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |method, path, b| {
+            let lost = ("502 Bad Gateway", "the answer was lost".to_string());
+            landed_but(&PACKET_HELD, method, path, b, lost)
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        dispatch_native_pull(&base, &pulled).await.expect("tied");
+        assert_eq!(run.lock().unwrap().as_ref().unwrap()["status"], "open");
+        assert_eq!(build_step(&packet)["metadata"]["agent_run"], RUN);
+    }
+
+    /// The same when the transport sent the tie again and the second send
+    /// met the first's edge: the server's answer is the step race, and the
+    /// run that won it is this one.
+    #[tokio::test]
+    async fn a_tie_that_raced_its_own_resend_is_tied() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |method, path, b| {
+            landed_but(&PACKET_HELD, method, path, b, the_step_moved())
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        dispatch_native_pull(&base, &pulled).await.expect("tied");
+        assert_eq!(run.lock().unwrap().as_ref().unwrap()["status"], "open");
+        assert_eq!(build_step(&packet)["metadata"]["agent_run"], RUN);
+    }
+
+    // ---- A HAND-BACK FREES ONLY THE CLAIM IT READ (review 1ab829a7 F2,
+    // backlog eb0a3925) ----
+
+    /// The tie refused by an outage, so the dispatch gives its claim back.
+    fn no_tie(method: &str, path: &str, b: &Value) -> Option<Answer> {
+        (method == "PATCH"
+            && path.ends_with("/steps/s-build/metadata")
+            && b.get("released").is_none())
+        .then(|| ("500 Internal Server Error", "unavailable".into()))
+    }
+
+    /// Is this the hand-back's write to the work step: its release record,
+    /// or the status after it?
+    fn release_record(method: &str, path: &str, b: &Value) -> bool {
+        method == "PATCH"
+            && path.ends_with("/steps/s-build/metadata")
+            && b.get("released").is_some()
+    }
+    fn release_put(method: &str, path: &str) -> bool {
+        method == "PUT" && path.ends_with("/steps/s-build")
+    }
+
+    /// ANOTHER HAND GAVE THE STEP BACK AND THE SAME AGENT PULLED IT AGAIN:
+    /// active, the same holder, no run, under a later request.
+    fn pulled_again(reach: &Reach) {
+        let mut packet = reach.get().unwrap().lock().unwrap();
+        let step = step_mut(&mut packet, "s-build").unwrap();
+        step["status"] = json!("active");
+        step["assignee_id"] = json!("claude@algedonic.dev");
+        step["metadata"]["claim_request"] = json!(LATER_PULL);
+    }
+
+    /// The later pull holds the step still, and the refusal says so.
+    fn assert_later_pull_kept(refused: &anyhow::Error, packet: &Kept) {
+        let step = build_step(packet);
+        assert_eq!(step["status"], "active", "{step:#}");
+        assert_eq!(step["assignee_id"], "claude@algedonic.dev", "{step:#}");
+        assert_eq!(step["metadata"]["claim_request"], LATER_PULL, "{step:#}");
+        let text = format!("{refused:#}");
+        assert!(text.contains("left as found"), "{text}");
+        assert!(text.contains(LATER_PULL), "{text}");
+        assert!(!text.contains("RELEASED"), "{text}");
+    }
+
+    /// PULLED AGAIN BETWEEN THE HAND-BACK'S READ AND ITS FIRST WRITE. Every
+    /// check the read passed is a moment old, so the write carries what it
+    /// read and the server judges it: not one write lands.
+    #[tokio::test]
+    async fn a_step_pulled_again_before_the_release_record_is_not_freed() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |method, path, b| {
+            if release_record(method, path, b) {
+                pulled_again(&PACKET_HELD);
+            }
+            no_tie(method, path, b)
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the tie was refused");
+        assert_later_pull_kept(&refused, &packet);
+        let step = build_step(&packet);
+        assert!(step["metadata"].get("released").is_none(), "{step:#}");
+        assert_ended(run.lock().unwrap().as_ref().unwrap(), "unavailable");
+    }
+
+    /// PULLED AGAIN BETWEEN THE TWO WRITES, the record and the status: the
+    /// record landed, and the status must not free the later claim.
+    #[tokio::test]
+    async fn a_step_pulled_again_between_the_release_writes_is_not_freed() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, _) = half_open_stub(row_with_block(), |method, path, b| {
+            if release_put(method, path) {
+                pulled_again(&PACKET_HELD);
+            }
+            no_tie(method, path, b)
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the tie was refused");
+        assert_later_pull_kept(&refused, &packet);
+        let text = format!("{refused:#}");
+        assert!(text.contains("release record landed"), "{text}");
+    }
+
+    /// THE SAME BEFORE ANY RUN WAS FILED: the other caller of the release.
+    #[tokio::test]
+    async fn an_unfiled_claim_pulled_again_is_not_freed() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, run) = half_open_stub(row_with_block(), |method, path, b| {
+            if release_record(method, path, b) {
+                pulled_again(&PACKET_HELD);
+            }
+            (method == "GET" && path == "/api/jobs/assignments")
+                .then(|| ("503 Service Unavailable", "no queue".into()))
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the urgent read failed");
+        assert!(run.lock().unwrap().is_none(), "no run was filed");
+        assert_later_pull_kept(&refused, &packet);
+    }
+
+    /// A CLAIM BY NAME NAMES NO REQUEST, so what tells a later one from it
+    /// is the release record between them, which every release writes.
+    #[tokio::test]
+    async fn a_named_claim_given_back_and_taken_again_is_not_freed() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, _log, packet, _) = half_open_stub(row_with_block(), |method, path, b| {
+            if release_record(method, path, b) {
+                let mut packet = PACKET_HELD.get().unwrap().lock().unwrap();
+                step_mut(&mut packet, "s-build").unwrap()["metadata"]["released"] =
+                    json!({ "why": "given back by hand", "at": "2026-12-16T02:00:00Z" });
+            }
+            no_tie(method, path, b)
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let refused = dispatch_rendered(&base).await.expect_err("refused");
+        let step = build_step(&packet);
+        assert_eq!(step["status"], "active", "{step:#}");
+        assert_eq!(
+            step["metadata"]["released"]["why"], "given back by hand",
+            "{step:#}"
+        );
+        let text = format!("{refused:#}");
+        assert!(text.contains("left as found"), "{text}");
+    }
+
+    /// A RELEASE WHOSE FIRST WRITE LANDED AND WAS SENT AGAIN meets its own
+    /// record and is answered as the race. It is this hand-back's record,
+    /// so the release is finished; left there, the step would stand
+    /// claimed by nobody's work.
+    #[tokio::test]
+    async fn a_release_that_raced_its_own_resend_is_finished() {
+        static PACKET_HELD: Reach = Reach::new();
+        let (base, log, packet, _) = half_open_stub(row_with_block(), |method, path, b| {
+            if release_record(method, path, b) {
+                return landed_but(&PACKET_HELD, method, path, b, the_step_moved());
+            }
+            no_tie(method, path, b)
+        })
+        .await;
+        PACKET_HELD.set(packet.clone()).unwrap();
+        let pulled = pull_leaving(&packet, json!({ "claim_request": PULL }));
+        let refused = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the tie was refused");
+        assert!(format!("{refused:#}").contains("RELEASED"), "{refused:#}");
+        assert_released(&packet.lock().unwrap());
+        // What each write was held to: the step as the read found it, then
+        // as the record left it.
+        let record = build_step(&packet)["metadata"]["released"].clone();
+        let judged = log.judged.lock().unwrap();
+        assert_eq!(
+            judged[judged.len() - 2].1,
+            json!({ "agent_run": null, "claim_request": PULL, "released": null })
+        );
+        assert_eq!(
+            judged[judged.len() - 1].1,
+            json!({ "agent_run": null, "claim_request": null, "released": record })
+        );
+    }
+
+    /// THROUGH THE REAL DOOR AND REAL POSTGRESQL: both writes' judgements
+    /// hold on the rows they were read from, the second on a record the
+    /// first stored. A record already there carries what a header cannot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_judged_release_lands_through_the_jobs_api() {
+        let request = uuid::Uuid::new_v4();
+        let (db, base, step) = crate::dispatch_tie::tests::served(request).await;
+        let earlier = json!({ "released": { "why": "its run died — twice", "from_run": RUN } });
+        sqlx::query("UPDATE steps SET metadata = metadata || $2 WHERE id = $1")
+            .bind(*step.id.inner().as_uuid())
+            .bind(earlier)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let http = crate::sor_client::machine_client().unwrap();
+        let door = HandBackDoor {
+            http: &http,
+            base: &base,
+        };
+        let stands = boss_jobs::agent_runs::claim_request::tie_expectation(&json!(step));
+        let (packet, id) = (step.job_id.to_string(), step.id.to_string());
+        let left = Claimed {
+            packet: &packet,
+            step_id: &id,
+            holder: Some("agent-claude"),
+            by: "claude@algedonic.dev",
+            held: None,
+            pull_refused: false,
+            stands: Some(&stands),
+        };
+        let why = "its dispatch refused — the tie did not land";
+        let got = release_unhanded_claim(door, &left, None, why, "2026-12-16T09:00:00Z").await;
+        assert_eq!(got, Ok(Released::Done));
+        let row = crate::dispatch_tie::tests::row(&db, &step).await;
+        assert_eq!(row["released"]["why"], why, "{row:#}");
+        assert_eq!(row["released"]["from_run"], RUN, "{row:#}");
+        assert!(row.get("claim_request").is_none(), "{row:#}");
     }
 
     #[tokio::test]
@@ -13300,17 +15800,9 @@ pub(crate) mod wire_tests {
         );
     }
 
-    /// THE PULL DECLINES A PACKET A CAR ALREADY CARRIES, AND ASKS AGAIN
-    /// (backlog 96d3dd84). Measured 2026-11-27: `boss dispatch --next` was
-    /// handed item 78576624 at least five times running, each refused
-    /// ALREADY A CAR (car f2331744, held for review), and each pull ended
-    /// there, so the seat pulled nothing. Here the station's head is a
-    /// packet an open car names as its item: the door refuses it in its
-    /// own words, the claim is handed back, and the SAME pull asks the
-    /// station again with that packet declined — then the root, with it
-    /// still declined — rather than ending. No run is filed.
-    #[tokio::test]
-    async fn a_pull_declines_a_packet_a_car_carries_and_asks_the_station_again() {
+    /// The engineering station's head is a packet an open car names as
+    /// its item, until a pull declines it; then the station is empty.
+    async fn carried_head_stub() -> (String, Log, Arc<Mutex<Value>>) {
         const CARRYING: &str = "f2331744-0000-4000-8000-000000000001";
         let packet = Arc::new(Mutex::new(packet_without_projection()));
         let kept = packet.clone();
@@ -13362,6 +15854,21 @@ pub(crate) mod wire_tests {
             }
         })
         .await;
+        (base, log, packet)
+    }
+
+    /// THE PULL DECLINES A PACKET A CAR ALREADY CARRIES, AND ASKS AGAIN
+    /// (backlog 96d3dd84). Measured 2026-11-27: `boss dispatch --next` was
+    /// handed item 78576624 at least five times running, each refused
+    /// ALREADY A CAR (car f2331744, held for review), and each pull ended
+    /// there, so the seat pulled nothing. Here the station's head is a
+    /// packet an open car names as its item: the door refuses it in its
+    /// own words, the claim is handed back, and the SAME pull asks the
+    /// station again with that packet declined — then the root, with it
+    /// still declined — rather than ending. No run is filed.
+    #[tokio::test]
+    async fn a_pull_declines_a_packet_a_car_carries_and_asks_the_station_again() {
+        let (base, log, packet) = carried_head_stub().await;
 
         let answer = native_empty_pull_at(&base, None).await;
         assert!(
@@ -13541,6 +16048,329 @@ pub(crate) mod wire_tests {
                 .iter()
                 .any(|(method, path, _)| method == "POST" && path == "/api/jobs")
         );
+    }
+
+    /// One door [`dispatch_filing`] judges after a station pull's claim,
+    /// as a fixture: what the packet says that the door refuses, what the
+    /// jobs API answers the door, and the door's own words.
+    struct AfterClaimDoor {
+        name: &'static str,
+        shape: fn(&mut Value),
+        answer: fn(&str, &[Value]) -> Option<Value>,
+        says: &'static str,
+    }
+
+    /// The finished review of car `n`, whose verdict its head still stands at.
+    fn decided_review_id(n: usize) -> String {
+        format!("a0c2fb5f-0000-4000-8000-00000000000{n}")
+    }
+
+    fn held_review(packet: &mut Value) {
+        packet["kind"] = json!(boss_jobs::regions::CAR_KIND);
+        packet["metadata"] = json!({ "branch": "fix/a-held-car" });
+        packet["steps"][0]["spec_slug"] = json!(boss_jobs::car::REVIEW_SLUG);
+        packet["steps"][0]["metadata"]["hold"] = json!("adversarial review");
+        packet["steps"][0]["metadata"]["hold_sha"] = json!("1".repeat(40));
+    }
+
+    /// Every door that refuses a native claim with a verdict on the step
+    /// or its packet and releases it. The doors that keep the claim (a
+    /// step naming a recorded run) and those that judged nothing about the
+    /// step (a failed read, the caller's own urgent work) are not here.
+    const AFTER_CLAIM_DOORS: [AfterClaimDoor; 5] = [
+        AfterClaimDoor {
+            name: "the edit level",
+            shape: |packet| {
+                packet["metadata"][PATHS_KEY] = json!(["crates/core/boss-a/src/lib.rs"]);
+            },
+            answer: |target, _| {
+                (target == EDIT_LEVEL_PATH).then(|| json!({ "edit_level": "tenants" }))
+            },
+            says: "edit level `tenants`",
+        },
+        AfterClaimDoor {
+            name: "a car an open train collected",
+            shape: held_review,
+            answer: |target, packets| {
+                target.contains("kind=pr-train").then(|| {
+                    let boarded: Vec<_> = packets.iter().map(|p| p["id"].clone()).collect();
+                    json!({ "total": 1, "data": [{
+                        "id": "7ba10000-0000-4000-8000-000000000001", "kind": "pr-train",
+                        "status": "open", "metadata": { "boarded_jobs": boarded },
+                    }]})
+                })
+            },
+            says: "already collected by open train",
+        },
+        AfterClaimDoor {
+            name: "a decided review",
+            shape: |packet| {
+                held_review(packet);
+                // Freed from its finished reviewer, as `boss step release`
+                // leaves it: an edge still there would keep the claim.
+                let n = packet["title"].as_str().map_or(0, str::len);
+                packet["steps"][0]["metadata"]["released"] = json!({
+                    "why": "freed", "by": "x", "at": "2026-12-01T00:00:00Z",
+                    "from_run": decided_review_id(n),
+                });
+            },
+            answer: |target, packets| {
+                packets.iter().find_map(|car| {
+                    let run = decided_review_id(car["title"].as_str().map_or(0, str::len));
+                    (target == format!("/api/jobs/{run}")).then(|| {
+                        json!({
+                            "id": run, "kind": "agent-run", "status": "closed",
+                            "metadata": {
+                                "packet": car["id"], "step": "review",
+                                "review": crate::review_verdict::review_record(
+                                    car, &"1".repeat(40), "changes", "B1 (blocking): x", "t"),
+                            },
+                        })
+                    })
+                })
+            },
+            says: "review is already decided",
+        },
+        AfterClaimDoor {
+            name: "a car that carries the packet",
+            shape: |_| {},
+            answer: |target, packets| {
+                packets.iter().enumerate().find_map(|(n, packet)| {
+                    let id = format!("f2331744-0000-4000-8000-00000000000{n}");
+                    let car = json!({
+                        "id": id, "kind": boss_jobs::regions::CAR_KIND, "status": "open",
+                        "metadata": { boss_jobs::car::BACKLOG_ITEM: packet["id"],
+                                      "branch": "fix/the-carried-slice" },
+                    });
+                    if target == format!("/api/jobs/{id}") {
+                        return Some(car);
+                    }
+                    (target.contains("kind=ship-a-change")
+                        && target.contains(packet["id"].as_str().unwrap()))
+                    .then(|| json!({ "total": 1, "data": [car] }))
+                })
+            },
+            says: "ALREADY A CAR",
+        },
+        AfterClaimDoor {
+            name: "the venue",
+            shape: |packet| {
+                packet["metadata"][TENANT_REPO_KEY] = json!("nobody/not-an-instance");
+            },
+            answer: |_, _| None,
+            says: "no instance in",
+        },
+    ];
+
+    /// What the engineering station handed out, in order, and what it
+    /// holds now.
+    struct RefusingStation {
+        base: String,
+        log: Log,
+        claimed: Arc<Mutex<Vec<String>>>,
+        packets: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Two ready packets at engineering, each refused by `door`, behind a
+    /// claim door that picks its head with the PRODUCTION selector
+    /// ([`boss_jobs::station_claim::head`]) over the rows as the CLI's own
+    /// hand-back left them — so the pass-over is written by one half and
+    /// read by the other, and neither is a copy.
+    async fn refusing_station(door: &'static AfterClaimDoor) -> RefusingStation {
+        use boss_core::job::{Job, Priority, Step, StepStatus, Subject};
+
+        const SEAT: &str = "engineering-row";
+        let opened = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let block: boss_jobs::agent_spec::AgentSpec =
+            serde_json::from_value(row_with_block()["steps"][1]["agent"].clone()).unwrap();
+        let packets: Vec<Value> = ["x", "xx"]
+            .iter()
+            .map(|title| {
+                let mut job = Job::new(
+                    "backlog-item",
+                    Subject::new("custom", "pull"),
+                    *title,
+                    "emp-david",
+                    Priority::Standard,
+                    opened,
+                );
+                job.status = boss_core::job::JobStatus::Open;
+                let mut step = Step::new(job.id, "task", "Build the change", 0);
+                step.status = StepStatus::Ready;
+                step.spec_slug = Some("build".into());
+                for (key, value) in boss_jobs::agent_spec::projection(&block) {
+                    step.metadata[key] = value;
+                }
+                step.metadata[boss_jobs::station_tree::AT_KEY] = json!(SEAT);
+                let mut packet = json!(job);
+                packet["steps"] = json!([step]);
+                (door.shape)(&mut packet);
+                packet
+            })
+            .collect();
+        let packets = Arc::new(Mutex::new(packets));
+        let claimed = Arc::new(Mutex::new(Vec::new()));
+        let (held, handed) = (packets.clone(), claimed.clone());
+        let (base, log) = serve(move |method, path, target, body| {
+            let mut packets = held.lock().unwrap();
+            if method == "POST" && path == "/api/stations/engineering/claim-next" {
+                let declined = |packet: &Value| {
+                    body["declined"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&packet["id"]))
+                };
+                let rows: Vec<(Job, Vec<Step>)> = packets
+                    .iter()
+                    .filter(|packet| !declined(packet))
+                    .map(|packet| {
+                        (
+                            serde_json::from_value(packet.clone()).unwrap(),
+                            serde_json::from_value(packet["steps"].clone()).unwrap(),
+                        )
+                    })
+                    .collect();
+                let now = chrono::Utc::now();
+                let mut station = boss_jobs::StationSpec::draft(
+                    "engineering",
+                    "Engineering",
+                    boss_jobs::StationKind::Group,
+                    Default::default(),
+                    now,
+                );
+                station.status = boss_jobs::registry::WorkflowStatus::Active;
+                station.id = Some(SEAT.into());
+                let picked = boss_jobs::station_claim::head(
+                    &station,
+                    &boss_jobs::port::JobScope::All,
+                    &Default::default(),
+                    &rows,
+                    now,
+                )
+                .unwrap();
+                let Some((job, _)) = picked else {
+                    return ("204 No Content", String::new());
+                };
+                let id = job.id.to_string();
+                handed.lock().unwrap().push(id.clone());
+                let step = &mut packets.iter_mut().find(|p| p["id"] == id).unwrap()["steps"][0];
+                step["status"] = json!("active");
+                step["assignee_id"] = json!("agent-claude");
+                step["metadata"] = boss_jobs::step_release::without_pull_refusal(&step["metadata"]);
+                let receipt = json!({
+                    "version": 1, "actor": "agent-claude", "request_id": body["request_id"],
+                    "station": { "name": "engineering", "id": SEAT },
+                    "selected": { "job_id": id, "step_id": step["id"] },
+                    "claimed_step": step,
+                });
+                return ("201 Created", receipt.to_string());
+            }
+            if method == "GET"
+                && let Some(answer) = (door.answer)(target, &packets)
+            {
+                return ("200 OK", answer.to_string());
+            }
+            for packet in packets.iter_mut() {
+                let at = format!("/api/jobs/{}", packet["id"].as_str().unwrap());
+                let step = format!("{at}/steps/{}", packet["steps"][0]["id"].as_str().unwrap());
+                match method {
+                    "GET" if path == at => return ("200 OK", packet.to_string()),
+                    "PATCH" if path == format!("{step}/metadata") => {
+                        merge_into(&mut packet["steps"][0]["metadata"], body);
+                        return ("204 No Content", String::new());
+                    }
+                    "PUT" if path == step => {
+                        put_into(&mut packet["steps"][0], body);
+                        return ("204 No Content", String::new());
+                    }
+                    _ => {}
+                }
+            }
+            match (method, path) {
+                ("GET", "/api/jobs/assignments") => no_urgent_work(),
+                ("GET", "/api/jobs") => ("200 OK", json!({ "total": 0, "data": [] }).to_string()),
+                _ => native_empty_pull_routes(method, path, body)
+                    .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {target}"))),
+            }
+        })
+        .await;
+        RefusingStation {
+            base,
+            log,
+            claimed,
+            packets,
+        }
+    }
+
+    /// A STEP A DOOR REFUSED AFTER THE CLAIM IS NOT PULLED AGAIN (backlog
+    /// 68d70af5, its finish line's third part). Until 2026-12-04 a door
+    /// judged after the native claim handed the claim back and the next
+    /// `boss dispatch --next` by the same actor claimed the same head: a
+    /// claim, a refusal and a release per pull, and a seat that pulled
+    /// nothing. Here one actor pulls until its station has nothing ready,
+    /// through every such door. Each packet is claimed ONCE: the pull
+    /// after a refusal takes the other packet, and once both are refused
+    /// the station answers that nothing is ready, though both steps stand
+    /// ready and nobody's.
+    #[tokio::test]
+    async fn a_step_a_door_refused_after_the_claim_is_never_pulled_again() {
+        for door in &AFTER_CLAIM_DOORS {
+            let name = door.name;
+            let station = refusing_station(door).await;
+            let ids: Vec<String> = station
+                .packets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+                .collect();
+            let pull = || native_empty_pull_at(&station.base, Some("engineering"));
+            let claimed = || station.claimed.lock().unwrap().clone();
+
+            let first = pull().await;
+            let head = claimed()[0].clone();
+            let second = pull().await;
+            let after_two = claimed();
+            assert_eq!(
+                after_two.iter().filter(|id| **id == head).count(),
+                1,
+                "{name}: the refused step is claimed once, not again by the next pull: \
+                 {first:?} then {second:?}"
+            );
+            let mut sorted = after_two.clone();
+            sorted.sort();
+            let mut both = ids.clone();
+            both.sort();
+            assert_eq!(
+                sorted, both,
+                "{name}: the next pull reaches the other packet"
+            );
+            assert!(
+                matches!(pull().await, Ok(None)),
+                "{name}: with both refused, nothing is ready"
+            );
+            assert_eq!(claimed(), after_two, "{name}: and nothing more is claimed");
+
+            for packet in station.packets.lock().unwrap().iter() {
+                let step = &packet["steps"][0];
+                assert_eq!(step["status"], "ready", "{name}: {step:#}");
+                assert!(step["assignee_id"].is_null(), "{name}: {step:#}");
+                let why = step["metadata"]["released"]["why"].as_str().unwrap();
+                assert!(
+                    why.contains(door.says),
+                    "{name}: refused by its own door: {why}"
+                );
+            }
+            assert!(
+                !station
+                    .log
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(method, path, _)| method == "POST" && path == "/api/jobs"),
+                "{name}: no run is filed"
+            );
+        }
     }
 
     /// The journal as request ca07ee84 left it (backlog 614c2bb7): a
@@ -14031,6 +16861,7 @@ pub(crate) mod wire_tests {
                 ("GET".to_string(), "/api/jobs".to_string()),
                 ("GET".to_string(), "/api/jobs".to_string()),
                 ("GET".to_string(), "/api/workflows/backlog-item".to_string()),
+                ("GET".to_string(), "/api/claims/room".to_string()),
                 (
                     "POST".to_string(),
                     format!("/api/jobs/{PACKET}/steps/s-build/claim")
@@ -14405,6 +17236,9 @@ pub(crate) mod wire_tests {
             }
             ("GET", "/api/jobs") => ("200 OK", json!({ "data": [], "total": 0 }).to_string()),
             ("GET", "/api/workflows/backlog-item") => ("200 OK", row_with_block().to_string()),
+            // The builder feeds urgent-first reads for an urgent build
+            // (backlog 2aa092a6): none is served, so nothing stops it.
+            ("GET", "/api/stations/load") => ("200 OK", json!({ "data": [] }).to_string()),
             ("GET", "/api/stations/s/queue") => (
                 "200 OK",
                 json!({ "data": [{ "id": PACKET }], "total": 1 }).to_string(),
@@ -14561,6 +17395,80 @@ pub(crate) mod wire_tests {
             "ready",
             "the unfiled native hold is released"
         );
+        // Urgent-first judges the CALLER's queue, not the step: a seat
+        // owing nothing urgent can run it, so it is not passed over
+        // (review 487bd417 B1a).
+        not_passed_over(&packet.lock().unwrap()["steps"][1], &why);
+    }
+
+    /// A hand-back that passes nothing over: the release carries no
+    /// `pull_refused`, and the refusal does not say it does (review
+    /// 487bd417 B1). The release itself still reads back.
+    fn not_passed_over(step: &Value, refusal: &str) {
+        assert_eq!(step["status"], "ready", "{step:#}");
+        assert!(
+            step["metadata"]["released"]
+                .get(boss_jobs::step_release::PULL_REFUSED)
+                .is_none(),
+            "{step:#}"
+        );
+        assert!(!refusal.contains("pass it over"), "{refusal}");
+        assert!(refusal.contains("claim is handed back"), "{refusal}");
+    }
+
+    /// Only a typed verdict on the step or its packet passes it over,
+    /// read through any context a caller adds; a car read that was cut
+    /// is refused as before and passes nothing over (review 487bd417 B1).
+    #[test]
+    fn only_a_verdict_on_the_step_passes_it_over() {
+        let said = || "the door's words".to_owned();
+        let verdicts: [anyhow::Error; 2] = [
+            StepRefusal(said()).into(),
+            CarriedByACar::new(PACKET, said()).into(),
+        ];
+        for verdict in verdicts {
+            assert_eq!(verdict.to_string(), said(), "the door's text is kept");
+            let wrapped = verdict.context("no run was filed").context("and more");
+            assert!(passes_over(&wrapped), "{wrapped:#}");
+        }
+        let none: [anyhow::Error; 3] = [
+            CarriedByACar::unread(PACKET, said()).into(),
+            anyhow::anyhow!("reading the instance's edit level: 500"),
+            anyhow::anyhow!("URGENT FIRST: the caller holds urgent work"),
+        ];
+        for other in none {
+            assert!(!passes_over(&other.context("handed back")));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_urgent_queue_reports_the_actual_claim_handback() {
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == "/api/jobs/assignments")
+                .then(|| ("503 Service Unavailable", "urgent queue unavailable".into()))
+        })
+        .await;
+
+        let named = dispatch_to(&base)
+            .await
+            .expect_err("the urgent read failed");
+        let named = format!("{named:#}");
+        assert!(named.contains("urgent queue unavailable"), "{named}");
+        assert!(named.contains("nothing claimed, nothing filed"), "{named}");
+        assert!(wrote(&log).is_empty());
+
+        let pulled = native_claimed_pull(&packet);
+        let native = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the same urgent read failed after the native claim");
+        let native = format!("{native:#}");
+        assert_eq!(packet.lock().unwrap()["steps"][1]["status"], "ready");
+        assert!(run.lock().unwrap().is_none());
+        assert!(native.contains("urgent queue unavailable"), "{native}");
+        assert!(native.contains("the claim is handed back"), "{native}");
+        assert!(!native.contains("nothing claimed"), "{native}");
+        // A read that failed is no verdict on the step (review 487bd417 B1b).
+        not_passed_over(&packet.lock().unwrap()["steps"][1], &native);
     }
 
     #[tokio::test]
@@ -14621,17 +17529,25 @@ pub(crate) mod wire_tests {
             holder: Some("agent-claude".to_owned()),
             recorded_run: None,
             release: false,
+            pulled: true,
+            stands: None,
         };
-        let fail_on_request = |_, _, _| async {
-            panic!("a retained claim diagnostic must not make a request");
-        };
+        let (base, log) = serve(|_, _, _, _| ("500 Internal Server Error", String::new())).await;
+        let http = crate::sor_client::machine_client().unwrap();
         let error = hand_back_unfiled_claim(
-            &fail_on_request,
+            HandBackDoor {
+                http: &http,
+                base: &base,
+            },
             &claim,
             "claude@algedonic.dev",
             anyhow::anyhow!("fixture refusal"),
         )
         .await;
+        assert!(
+            log.calls.lock().unwrap().is_empty(),
+            "a retained claim diagnostic makes no request"
+        );
         let refusal = format!("{error:#}");
         assert!(
             refusal.contains("recorded holder: agent-claude"),
@@ -16393,6 +19309,7 @@ pub(crate) mod wire_tests {
             &report,
             None,
             None,
+            None,
             &crate::dispatch_worker::NoWorker,
             "claude@algedonic.dev",
             at,
@@ -16413,6 +19330,7 @@ pub(crate) mod wire_tests {
             RUN,
             &report,
             Some(&pass),
+            None,
             None,
             &crate::dispatch_worker::NoWorker,
             "claude@algedonic.dev",
@@ -16526,6 +19444,102 @@ pub(crate) mod wire_tests {
         assert!(run.lock().unwrap().is_none());
         assert!(!asked(&log, "POST", "/claim"));
         assert!(!refusal.contains("nothing claimed"), "{refusal}");
+        // The edit level is a door the station selector cannot judge, so
+        // the hand-back passes the step over in the next pulls, in the
+        // release's own merge, and says so (backlog 68d70af5).
+        let step = packet.lock().unwrap()["steps"][1].clone();
+        assert_eq!(
+            step["metadata"]["released"][boss_jobs::step_release::PULL_REFUSED],
+            json!(true),
+            "{step:#}"
+        );
+        let at = step["metadata"]["released"]["at"].as_str().unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+        assert!(
+            boss_jobs::step_release::passed_over_until(
+                None,
+                &step["metadata"],
+                at.with_timezone(&chrono::Utc)
+            )
+            .is_some(),
+            "the selector's own predicate reads the record as passed over: {step:#}"
+        );
+        assert!(
+            refusal
+                .contains("station pulls pass it over for 6 h unless it is nominated or claimed"),
+            "{refusal}"
+        );
+        // What the record supports, and the way past the window (review
+        // 487bd417 N2).
+        assert!(
+            refusal.contains("the next pull takes other work if any is ready"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("boss dispatch {}", &PACKET[..8])),
+            "{refusal}"
+        );
+    }
+
+    /// AN UNREAD EDIT LEVEL IS NO VERDICT ON THE STEP (review 487bd417
+    /// B1b, measured by its reviewer on this fixture). The edit-level door
+    /// could not read the level, so it judged nothing: the claim is
+    /// handed back as before, and the next pull may take the step again,
+    /// where a verdict would pass it over for six hours.
+    #[tokio::test]
+    async fn an_unread_edit_level_after_a_native_claim_passes_nothing_over() {
+        let (base, _, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == EDIT_LEVEL_PATH)
+                .then(|| ("500 Internal Server Error", "a transient blip".into()))
+        })
+        .await;
+        packet.lock().unwrap()["metadata"][PATHS_KEY] = json!(["crates/core/boss-a/src/lib.rs"]);
+        let pulled = native_claimed_pull(&packet);
+
+        let error = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the edit level did not read");
+        let refusal = format!("{error:#}");
+        assert!(refusal.contains("a transient blip"), "{refusal}");
+        assert!(run.lock().unwrap().is_none());
+        not_passed_over(&packet.lock().unwrap()["steps"][1], &refusal);
+    }
+
+    /// AN UNREAD IN-FLIGHT CAR IS NO VERDICT ON THE STEP (review f20d55b5
+    /// B1-residual, measured by its reviewer on this fixture). An open car
+    /// names the packet and its own row answers 500, so the repair read
+    /// judged nothing — and its success is what admits a CHANGES car as
+    /// its REPAIR. The pull is refused and handed back as before, and the
+    /// step is NOT passed over: a transient blip must not hide an owed
+    /// repair from every seat for six hours.
+    #[tokio::test]
+    async fn an_unread_in_flight_car_after_a_native_claim_passes_nothing_over() {
+        const CAR: &str = "c0ffee00-0000-4000-8000-000000000000";
+        let (base, _, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            if method != "GET" {
+                return None;
+            }
+            if path == "/api/jobs" {
+                let car = json!({
+                    "id": CAR, "kind": "ship-a-change", "status": "open",
+                    "metadata": { boss_jobs::car::BACKLOG_ITEM: PACKET },
+                });
+                return Some(("200 OK", json!({ "data": [car], "total": 1 }).to_string()));
+            }
+            (path == format!("/api/jobs/{CAR}"))
+                .then(|| ("500 Internal Server Error", "a transient blip".into()))
+        })
+        .await;
+        let pulled = native_claimed_pull(&packet);
+
+        let error = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the in-flight car did not read");
+        let refusal = format!("{error:#}");
+        assert!(refusal.contains("a transient blip"), "{refusal}");
+        assert!(refusal.contains(&CAR[..8]), "names the car: {refusal}");
+        assert!(run.lock().unwrap().is_none());
+        not_passed_over(&packet.lock().unwrap()["steps"][1], &refusal);
     }
 
     /// The same declaration under a level that admits it is dispatched
@@ -17248,7 +20262,7 @@ pub(crate) mod wire_tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|w| w["kind"].as_str() == Some(READ_BACK_KIND))
+            .find(|w| w["kind"].as_str() == Some(BACKLOG_ITEM_KIND))
             .expect("the kind");
         let step = workflow["step"]
             .as_array()
@@ -17617,6 +20631,88 @@ pub(crate) mod wire_tests {
         assert!(read.in_flight.is_none());
         let why = read.unread_partials.expect("an unread tail is said");
         assert!(why.contains("0 of 2"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_closing_car_listing_refuses_before_the_claim() {
+        let cases: [(&str, Fault); 2] = [
+            ("503", |method, path, _| {
+                (method == "GET" && path == "/api/jobs")
+                    .then(|| ("503 Service Unavailable", "lookup unavailable".into()))
+            }),
+            ("empty 200", |method, path, _| {
+                (method == "GET" && path == "/api/jobs").then(|| ("200 OK", String::new()))
+            }),
+        ];
+        for (label, fault) in cases {
+            let (base, log, _, _) = half_open_stub(row_with_block(), fault).await;
+            let result = dispatch_held(&base).await;
+
+            assert_eq!(writes_of(&log), 0, "{label}: no claim or run was written");
+            let error = result.expect_err("the unread closing-car listing refuses");
+            assert!(error.is::<CarriedByACar>(), "{error:#}");
+            assert!(!passes_over(&error), "an unread list judged no car");
+            assert!(
+                format!("{error:#}").contains("could not read the cars that name"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_closing_car_listing_hands_a_native_claim_back_without_a_verdict() {
+        let (base, log, packet, run) = half_open_stub(row_with_block(), |method, path, _| {
+            (method == "GET" && path == "/api/jobs")
+                .then(|| ("503 Service Unavailable", "lookup unavailable".into()))
+        })
+        .await;
+        let pulled = native_claimed_pull(&packet);
+
+        let error = dispatch_native_pull(&base, &pulled)
+            .await
+            .expect_err("the unread closing-car listing refuses");
+        assert!(!asked(&log, "POST", "/claim"));
+        assert!(run.lock().unwrap().is_none());
+        not_passed_over(&packet.lock().unwrap()["steps"][1], &format!("{error:#}"));
+    }
+
+    #[tokio::test]
+    async fn an_unread_closing_car_listing_does_not_block_non_build_steps() {
+        let mut triage = packet_without_projection();
+        triage["steps"][0]["status"] = json!("ready");
+        triage["steps"][0]["metadata"] =
+            packet_at_prove_delivery("delivered")["steps"][2]["metadata"].clone();
+        triage["steps"][1]["status"] = json!("pending");
+
+        for (slug, source) in [
+            ("triage", triage),
+            ("review", car_at_review(Some("adversarial review"))),
+            ("prove-delivery", packet_at_prove_delivery("delivered")),
+        ] {
+            let (base, log) = held_car_stub_of(
+                source,
+                boss_jobs::car::PARTIAL_ITEM,
+                "release",
+                "1".repeat(40),
+                Vec::new(),
+                Some(cars_for_item_query(PACKET)),
+                None,
+            )
+            .await;
+            dispatch_step_of(&base, slug)
+                .await
+                .unwrap_or_else(|err| panic!("{slug} is not a build: {err:#}"));
+            assert!(
+                log.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(method, path, body)| {
+                        method == "POST" && path == "/api/jobs" && body["metadata"]["step"] == slug
+                    }),
+                "the {slug} run was filed"
+            );
+        }
     }
 
     /// A FAILED PARTIAL READ KEEPS THE LANDED VERDICT (review 2170bf0a
@@ -18013,6 +21109,8 @@ pub(crate) mod wire_tests {
     /// origin/main, which the car never descends from. All three origins'
     /// sections print the one command, the push to the car branch, and the
     /// receipt AFTER the checkout; the unfinished-car one printed none.
+    /// Rule 1's REPAIR span is left to this section (`documents::UNLESS`,
+    /// f99ef3bb), so every origin must state all of it.
     #[test]
     fn every_repair_section_adopts_the_car_through_a_tracking_branch_before_the_receipt() {
         let branch = "fix/held-by-a-dead-worktree";
@@ -18021,6 +21119,7 @@ pub(crate) mod wire_tests {
             RepairOrigin::Build,
             RepairOrigin::ReturnedGate,
             RepairOrigin::DockRed,
+            RepairOrigin::DockConflict,
         ] {
             let repair = Repair {
                 origin: origin.clone(),
@@ -18031,6 +21130,7 @@ pub(crate) mod wire_tests {
                 review: "review-run".into(),
                 gate_run: "gate-red".into(),
                 findings: "the findings".into(),
+                findings_items: Vec::new(),
             };
             let section = repair_section(&repair);
             if origin == RepairOrigin::Review {
@@ -18073,6 +21173,7 @@ pub(crate) mod wire_tests {
                 format!("`git -C <your worktree> push origin HEAD:{branch}`"),
                 "fast-forward".to_string(),
                 "amend".to_string(),
+                "an earlier builder's worktree usually still holds".to_string(),
             ] {
                 assert!(
                     section.contains(&want),
@@ -18184,7 +21285,8 @@ pub(crate) mod wire_tests {
         repaired["metadata"]["regate_receipt"] = json!(receipt(&h2));
         let why = read(repaired, changes_at(&held, &h1), Some(h2.clone()))
             .await
-            .expect_err("the repair is in");
+            .expect_err("the repair is in")
+            .to_string();
         assert!(why.contains("22222222"), "names the green's head: {why}");
         assert!(
             why.contains("--step review"),
@@ -18202,7 +21304,9 @@ pub(crate) mod wire_tests {
         let why = read(ungated.clone(), changes_at(&ungated, &h1), None)
             .await
             .expect_err("no observed forge head to judge at");
-        assert!(why.contains("fixture forge unread"), "{why}");
+        // An unread forge head judged nothing (review f20d55b5).
+        assert!(!why.judged, "{why:?}");
+        assert!(why.to_string().contains("fixture forge unread"), "{why}");
     }
 
     /// ONE HEAD READING FOR BOTH DOORS ON AN UNBOUND CAR (review d109ceeb
@@ -18584,6 +21688,8 @@ pub(crate) mod wire_tests {
         // naming the release AND the retry.
         let (retried, reviewer) = car(false, &head);
         let why = read(retried, reviewer).await.expect_err("refused");
+        assert!(why.judged, "not owed is a verdict: {why:?}");
+        let why = why.to_string();
         assert!(why.contains("not a repair"), "{why}");
         assert!(why.contains("carries no hold"), "{why}");
         assert!(why.contains("re-gates it again"), "{why}");
@@ -18591,9 +21697,306 @@ pub(crate) mod wire_tests {
         // A red of a head the dock has since replayed past: its new
         // re-gate is in flight, so nothing is owed yet.
         let (moved, reviewer) = car(true, &"d".repeat(40));
-        let why = read(moved, reviewer).await.expect_err("refused");
+        let why = read(moved, reviewer)
+            .await
+            .expect_err("refused")
+            .to_string();
         assert!(why.contains("not a repair"), "{why}");
         assert!(why.contains("dddddddd"), "{why}");
+    }
+
+    /// BACKLOG 09530543, finish line (2). Car de92ef9b conflicted with main
+    /// on StationPage.svelte, and the repair door answered "ALREADY A CAR
+    /// ... not ready for another build" until a re-gate the replay could
+    /// never produce garaged it. Both halves are driven here: the stamp is
+    /// the one the dock's walk writes on a conflicting replay
+    /// (it wrote one until backlog 40776aa6),
+    /// and the in-flight door admits the car's repair UNFORCED while both
+    /// forge refs still stand at the heads git witnessed. A branch or main
+    /// that moved since is the dock's to replay again, and a forge that
+    /// cannot be read judged nothing.
+    #[tokio::test]
+    async fn a_parked_car_whose_dock_replay_conflicts_is_a_repair_without_force() {
+        use crate::train::dock_regate::{BASE_REGATE, RegateStamp};
+        const BRANCH: &str = "fix/replay-conflict";
+        let (main, head) = ("a".repeat(40), "b".repeat(40));
+        let stamp = RegateStamp {
+            refused: "boss gate --rebase: REFUSED — replay hit a conflict in: StationPage.svelte"
+                .into(),
+            conflict: Some(crate::freshness::ReplayConflictHeads {
+                main: main.clone(),
+                head: head.clone(),
+            }),
+            ..RegateStamp::for_main(&main, &["StationPage.svelte".to_string()])
+        }
+        .to_value(chrono::Utc::now());
+        let car = json!({"id": HELD_CAR, "kind": "ship-a-change", "status": "open",
+        "metadata": {"backlog_item": PACKET, "branch": BRANCH, BASE_REGATE: stamp},
+        "steps": [
+            {"spec_slug": "gate", "status": "completed", "metadata": {
+                "receipt": json!({"verdict": "green", "head": head}).to_string()}},
+            {"spec_slug": "review", "status": "ready", "metadata": {}}
+        ]});
+        let read = |forge_main: Option<String>, forge_head: String, force: bool| {
+            let car = car.clone();
+            async move {
+                let fetched = car.clone();
+                let read = read_repair(
+                    HELD_CAR,
+                    move |path| {
+                        let car = fetched.clone();
+                        async move {
+                            assert_eq!(path, format!("/api/jobs/{HELD_CAR}"));
+                            Ok(Some(car))
+                        }
+                    },
+                    move |reference: &str| match reference {
+                        "refs/heads/main" => forge_main.clone().ok_or_else(|| {
+                            anyhow::anyhow!("git ls-remote origin refs/heads/main: down")
+                        }),
+                        "refs/heads/fix/replay-conflict" => Ok(forge_head.clone()),
+                        other => bail!("unexpected ref {other}"),
+                    },
+                )
+                .await;
+                in_flight_door(PACKET, Some((car, read)), force)
+            }
+        };
+
+        // Both refs where git witnessed the conflict: a repair, unforced.
+        let (repair, said) = read(Some(main.clone()), head.clone(), false)
+            .await
+            .expect("a current dock replay conflict is a repair target without --force");
+        let repair = repair.expect("the builder must receive the car's branch");
+        assert_eq!(repair.origin, RepairOrigin::DockConflict);
+        assert_eq!(repair.car, HELD_CAR);
+        assert_eq!(repair.branch, BRANCH);
+        assert_eq!(repair.head, head, "the head git could not replay");
+        for want in ["aaaaaaaa", "bbbbbbbb", "StationPage.svelte"] {
+            assert!(
+                repair.findings.contains(want),
+                "{want}: {}",
+                repair.findings
+            );
+        }
+        assert_eq!(
+            repair.record(),
+            json!({"car": HELD_CAR, "branch": BRANCH, "head": head, "origin": "dock-conflict"})
+        );
+        let said = said.expect("the door says what it admitted");
+        assert!(
+            said.contains("ff1b7a35") && said.contains("conflict"),
+            "{said}"
+        );
+        let section = repair_section(&repair);
+        for want in ["merge origin/main", "--park-", BRANCH, "bbbbbbbb"] {
+            assert!(section.contains(want), "{want}: {section}");
+        }
+        assert!(!section.contains("went red"), "{section}");
+
+        // The branch moved since the conflict: the next train tries it
+        // again, so nothing is owed yet.
+        let why = read(Some(main.clone()), "c".repeat(40), false)
+            .await
+            .expect_err("a conflict at a head the branch has left is refused")
+            .to_string();
+        assert!(why.contains("not a repair"), "{why}");
+        assert!(why.contains("no longer current"), "{why}");
+
+        // Main moved since the replay: the same.
+        let why = read(Some("d".repeat(40)), head.clone(), false)
+            .await
+            .expect_err("a conflict against a main the forge has left is refused")
+            .to_string();
+        assert!(why.contains("no longer current"), "{why}");
+
+        // The forge could not be read: nothing was judged, so unforced it
+        // refuses and forced it is SAID, never a repair.
+        let why = read(None, head.clone(), false)
+            .await
+            .expect_err("an unread forge is not a repair");
+        assert!(!why.judged, "an unread forge judged nothing: {why:?}");
+        assert!(why.to_string().contains("refs/heads/main"), "{why}");
+        let (repair, said) = read(None, head.clone(), true).await.expect("forced");
+        assert_eq!(repair, None);
+        assert!(said.is_some_and(|s| s.contains("NOT judged")));
+    }
+
+    /// REVIEW 8b0f42ea F1 (backlog 40776aa6). With the dock's re-gate gone,
+    /// assembly is where a parked car first meets a main it cannot merge
+    /// with, and its skip record (`skip_reason`, `skips`) authorizes no
+    /// repair: the reviewer's fixture, a green car at its exact head with
+    /// no earlier stamp and no CHANGES verdict, was refused by this door
+    /// as "not a repair" while every train skipped it on the same
+    /// conflict. Driven here through real git, the way car 5a4a6049
+    /// (f9cab3d4 against main 5b0e4fd8, both build_pool_runner.rs files)
+    /// conflicted: what assembly writes on a car whose judged head
+    /// conflicts with main ITSELF is the typed witness this door admits
+    /// unforced, and a car that collided only with a car aboard ahead of
+    /// it carries none, because it can board on a later train by itself.
+    #[tokio::test]
+    async fn an_assembly_conflict_with_main_itself_is_a_repair_without_force() {
+        use crate::train::dock_regate::{BASE_REGATE, main_conflict_witness};
+        let dir = boss_testing::scratch_dir("dispatch-assembly-conflict");
+        let d = dir.to_str().expect("utf-8 scratch path").to_string();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |name: &str, body: &str, msg: &str| -> String {
+            std::fs::write(dir.join(name), body).expect("write fixture file");
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", msg]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        commit("build_pool_runner.rs", "fn runner() {}\n", "base");
+        commit("other.rs", "fn other() {}\n", "base other");
+        // The car, gated green at this exact head.
+        git(&["checkout", "-q", "-b", "car"]);
+        let head = commit("build_pool_runner.rs", "fn runner() { car }\n", "car");
+        // Two cars on one line of a file main never touches: the first
+        // boards, the second collides with it and with nothing else.
+        git(&["checkout", "-q", "-b", "aboard", "main"]);
+        commit("other.rs", "fn other() { aboard }\n", "aboard");
+        git(&["checkout", "-q", "-b", "beside", "main"]);
+        let beside = commit("other.rs", "fn other() { beside }\n", "beside");
+        // Main moves into the car's line after its green.
+        git(&["checkout", "-q", "main"]);
+        let main = commit(
+            "build_pool_runner.rs",
+            "fn runner() { main }\n",
+            "main moved",
+        );
+
+        let parked = |branch: &str, head: &str| {
+            json!({"id": HELD_CAR, "kind": "ship-a-change", "status": "open",
+            "metadata": {"backlog_item": PACKET, "branch": branch},
+            "steps": [
+                {"spec_slug": "gate", "status": "completed", "metadata": {
+                    "receipt": json!({"verdict": "green", "head": head}).to_string()}},
+                {"spec_slug": "review", "status": "ready", "metadata": {}}
+            ]})
+        };
+        // What assembly writes on a car it skips for `conflicted`.
+        let skipped = |branch: &str, head: &str, conflicted: &[String]| -> Value {
+            let mut car = parked(branch, head);
+            let reason = crate::train::skip_reason_conflict(conflicted, 120);
+            let witness = main_conflict_witness(
+                &car,
+                &d,
+                &main,
+                head,
+                &reason,
+                conflicted,
+                chrono::Utc::now(),
+            )
+            .expect("git answers");
+            let mut write = crate::train::conflict_skip_write(&reason, 1);
+            if let Some(witness) = witness {
+                write.push((BASE_REGATE, witness));
+            }
+            for (key, value) in write {
+                car["metadata"][key] = value;
+            }
+            car
+        };
+        let judge = |car: Value, branch: &'static str, head: String| {
+            let main = main.clone();
+            async move {
+                let fetched = car.clone();
+                let read = read_repair(
+                    HELD_CAR,
+                    move |path| {
+                        let car = fetched.clone();
+                        async move {
+                            assert_eq!(path, format!("/api/jobs/{HELD_CAR}"));
+                            Ok(Some(car))
+                        }
+                    },
+                    move |reference: &str| match reference.strip_prefix("refs/heads/") {
+                        Some("main") => Ok(main.clone()),
+                        Some(b) if b == branch => Ok(head.clone()),
+                        _ => bail!("unexpected ref {reference}"),
+                    },
+                )
+                .await;
+                in_flight_door(PACKET, Some((car, read)), false)
+            }
+        };
+
+        // A conflict with main itself: the ordinary door admits its repair,
+        // pinned to the exact head and main git could not merge.
+        let pool = ["crates/core/boss-jobs/src/build_pool_runner.rs".to_string()];
+        let car = skipped("fix/assembly-conflict", &head, &pool);
+        assert_eq!(car["metadata"]["skips"], 1, "the skip record still stands");
+        let (repair, _) = judge(car.clone(), "fix/assembly-conflict", head.clone())
+            .await
+            .expect("a car that conflicts with main itself is a repair without --force");
+        let repair = repair.expect("the builder receives the car's branch");
+        assert_eq!(repair.origin, RepairOrigin::DockConflict);
+        assert_eq!(repair.head, head, "the head git could not merge");
+        for want in [&head[..8], &main[..8], "build_pool_runner.rs"] {
+            assert!(
+                repair.findings.contains(want),
+                "{want}: {}",
+                repair.findings
+            );
+        }
+        // Written once: the next train's skip of the same heads leaves the
+        // witness as it stands, so its writer stays the first write.
+        assert_eq!(
+            main_conflict_witness(&car, &d, &main, &head, "again", &pool, chrono::Utc::now())
+                .expect("git answers"),
+            None
+        );
+
+        // A collision only with the car aboard ahead of it: no witness, so
+        // the door refuses it as before; the next train can board it alone.
+        let other = ["other.rs".to_string()];
+        let car = skipped("fix/beside", &beside, &other);
+        assert!(car["metadata"].get(BASE_REGATE).is_none(), "{car}");
+        let why = judge(car, "fix/beside", beside.clone())
+            .await
+            .expect_err("a collision with another car aboard is not a repair")
+            .to_string();
+        assert!(why.contains("not a repair"), "{why}");
+
+        // The witness names what git refused, bounded however many paths.
+        let many: Vec<String> = (0..300).map(|n| format!("crates/f{n}.rs")).collect();
+        let witness = main_conflict_witness(
+            &parked("fix/assembly-conflict", &head),
+            &d,
+            &main,
+            &head,
+            "conflict",
+            &many,
+            chrono::Utc::now(),
+        )
+        .expect("git answers")
+        .expect("a conflict with main is witnessed");
+        assert_eq!(witness["touched_count"], 300);
+        assert!(
+            witness["touched"].as_array().is_some_and(|t| t.len() <= 10),
+            "{witness}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -18986,7 +22389,11 @@ pub(crate) mod wire_tests {
         .expect("the cars list answered");
         let (car, judged) = read.in_flight.expect("the held car is in flight");
         assert!(matches!(judged, RepairRead::NotOwed(_)), "{judged:?}");
-        assert!(in_flight_door(PACKET, Some((car.clone(), judged.clone())), false).is_err());
+        // "Not owed" is a verdict on the packet: refused judged, so a
+        // pull passes it over (review f20d55b5 keeps it on ::new).
+        let refused = in_flight_door(PACKET, Some((car.clone(), judged.clone())), false)
+            .expect_err("not owed is refused unforced");
+        assert!(refused.judged, "{refused:?}");
         assert_eq!(
             in_flight_door(PACKET, Some((car, judged)), true),
             Ok((None, None))
@@ -19034,9 +22441,17 @@ pub(crate) mod wire_tests {
                 ));
             }
             let unforced = in_flight_door(PACKET, Some((car.clone(), judged.clone())), false);
-            if !matches!(unforced, Err(ref why) if why.contains(&query)) {
+            if !matches!(unforced, Err(ref why) if why.to_string().contains(&query)) {
                 failures.push(format!(
                     "{label}: unforced did not refuse the unread listing"
+                ));
+            }
+            // Refused UNJUDGED: an unread repair is no verdict on the
+            // packet, so a pull passes nothing over (review f20d55b5
+            // B1-residual).
+            if unforced.as_ref().is_err_and(|why| why.judged) {
+                failures.push(format!(
+                    "{label}: an unread repair was refused as a verdict"
                 ));
             }
             let forced = in_flight_door(PACKET, Some((car, judged)), true).unwrap();
@@ -19710,6 +23125,27 @@ pub(crate) mod wire_tests {
         }
     }
 
+    #[test]
+    fn the_failed_run_cost_rule_posts_the_same_outcomes_as_dispatch_report() {
+        let path = boss_testing::repo_root().join(
+            "infra/dispatcher/rules/agent-run-posts-cost-when-it-closes-died-or-refused.toml",
+        );
+        let rule: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let args = &rule["rule"][0]["do"][0]["args"];
+        let lit =
+            |key: &str| -> String { serde_json::from_str(args[key].as_str().unwrap()).unwrap() };
+        assert_eq!(lit("post_record"), FINISH_RECORD_KEY);
+        let outcomes: serde_json::Map<String, Value> =
+            serde_json::from_str(&lit("post_closed_outcomes")).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        for terminal in ["died", "refused"] {
+            let run = json!({ "steps": [
+                { "kind": "outcome", "spec_slug": terminal, "status": "completed" }
+            ] });
+            assert_eq!(outcomes[terminal].as_str(), run_outcome(&run), "{terminal}");
+        }
+    }
+
     /// A run with no terminal is told the verb that ends it, and ONLY
     /// that (backlog 73abfb3a, 2026-09-26). Run d71ea876 was stopped at
     /// David's direction before anything was built; its --report printed
@@ -20052,294 +23488,6 @@ pub(crate) mod wire_tests {
         assert!(text.contains("300000 in / 17000 out"), "{text}");
     }
 
-    // -----------------------------------------------------------------
-    // The durable inbox (design 8382bbb2, backlog 923b6571): the verb is
-    // handed NO packet, so everything it dispatches it learned from the
-    // record.
-    // -----------------------------------------------------------------
-    mod inbox {
-        use super::*;
-
-        // Legacy eligibility fixtures exercise the shared server predicate.
-        // Native selection and handoff are tested through the claim RPC above
-        // and the actual writer-owned jobs API fixtures.
-        const NOT_MY_ROLE: &str = "77777777-0000-4000-8000-000000000007";
-        const NOT_MY_MODEL: &str = "88888888-0000-4000-8000-000000000008";
-        const HELD: &str = "11111111-0000-4000-8000-000000000001";
-        const WAITING: &str = "22222222-0000-4000-8000-000000000002";
-        const PINNED: &str = "44444444-0000-4000-8000-000000000004";
-        const MINE: &str = "55555555-0000-4000-8000-000000000005";
-        const SOL_PINNED: &str = "5a1e0000-0000-4000-8000-0000000000a1";
-
-        fn nominated_packet(id: &str, step: &str, holder: &str) -> Value {
-            json!({
-                "id": id, "kind": "backlog-item", "title": format!("Nominated to {holder}"),
-                "status": "open", "priority": "standard", "opened_on": "2026-10-17",
-                "metadata": { "detail": "The dispatcher nominated it." },
-                "steps": [
-                    { "id": step, "spec_slug": "build", "status": "ready", "title": "Build",
-                      "assignee_id": holder, "metadata": agent_metadata() },
-                ],
-            })
-        }
-
-        fn mine_packet() -> Value {
-            nominated_packet(MINE, "m-build", "claude@algedonic.dev")
-        }
-
-        fn pinned_packet() -> Value {
-            json!({
-                "id": PINNED, "kind": "backlog-item", "title": "Pinned before the block",
-                "status": "open", "priority": "standard", "opened_on": "2026-09-19",
-                "metadata": { "detail": "Admitted under a version with no agent block." },
-                "steps": [
-                    { "id": "p-build", "spec_slug": "build", "status": "ready", "title": "Build",
-                      "metadata": { "authority_role": "platform-admin" } },
-                ],
-            })
-        }
-
-        fn agent_metadata() -> Value {
-            json!({
-                "authority_role": "platform-admin",
-                "agent_profile": "builder",
-                "agent_model": "opus-5[1m]",
-                "agent_budget_usd": 5,
-                "agent_effort": "high",
-            })
-        }
-
-        fn held_packet() -> Value {
-            json!({
-                "id": HELD, "kind": "backlog-item", "title": "Already being built",
-                "status": "open", "priority": "standard", "opened_on": "2026-09-19",
-                "metadata": {},
-                "steps": [
-                    { "id": "h-build", "spec_slug": "build", "status": "active", "title": "Build",
-                      "assignee_id": "agent-someone", "metadata": agent_metadata() },
-                ],
-            })
-        }
-
-        fn waiting_packet() -> Value {
-            json!({
-                "id": WAITING, "kind": "backlog-item", "title": "Waiting for an executor",
-                "status": "open", "priority": "standard", "opened_on": "2026-09-19",
-                "metadata": { "detail": "The queue is the record." },
-                "steps": [
-                    { "id": "w-triage", "spec_slug": "triage", "status": "completed",
-                      "metadata": {} },
-                    { "id": "w-build", "spec_slug": "build", "status": "ready", "title": "Build",
-                      "metadata": agent_metadata() },
-                ],
-            })
-        }
-
-        fn unheld_packet(id: &str, step: &str, role: &str, model: &str) -> Value {
-            let mut metadata = agent_metadata();
-            metadata["authority_role"] = json!(role);
-            metadata["agent_model"] = json!(model);
-            json!({
-                "id": id, "kind": "backlog-item", "title": format!("For {role} on {model}"),
-                "status": "open", "priority": "standard", "opened_on": "2026-09-19",
-                "metadata": {},
-                "steps": [
-                    { "id": step, "spec_slug": "build", "status": "ready", "title": "Build",
-                      "metadata": metadata },
-                ],
-            })
-        }
-
-        fn not_my_role_packet() -> Value {
-            unheld_packet(NOT_MY_ROLE, "r-build", "bookkeeper", "opus-5[1m]")
-        }
-
-        fn not_my_model_packet() -> Value {
-            unheld_packet(NOT_MY_MODEL, "o-build", "platform-admin", "sol-6")
-        }
-
-        fn claude() -> Executor {
-            Executor {
-                ids: vec!["agent-claude".into(), "claude@algedonic.dev".into()],
-                roles: vec!["platform-admin".into()],
-                model: Some("opus-5[1m]".into()),
-                model_class: Some("opus".into()),
-            }
-        }
-
-        fn codex() -> Executor {
-            Executor {
-                ids: vec!["agent-codex".into(), "codex@algedonic.dev".into()],
-                roles: vec!["platform-admin".into()],
-                model: Some("gpt-6.1-sol".into()),
-                model_class: Some("sol".into()),
-            }
-        }
-
-        fn sol_pinned_packet() -> Value {
-            let mut packet = unheld_packet(SOL_PINNED, "s-build", "platform-admin", "opus-5-5");
-            packet["workflow_version"] = json!(21);
-            packet
-        }
-
-        fn v21_row() -> Value {
-            json!({
-                "kind": "backlog-item", "version": 21,
-                "steps": [
-                    { "title": "triage", "kind": "task" },
-                    { "title": "build", "kind": "task", "executor": "model:opus|sol",
-                      "agent": { "profile": "builder", "model": "opus-5-5", "budget_usd": 5,
-                                 "effort": "high" } },
-                ],
-            })
-        }
-
-        #[test]
-        fn the_executor_filter_reads_role_model_and_assignee() {
-            let who = claude();
-            let step = |p: &Value| p["steps"][0].clone();
-            let settings = |p: &Value| block_on_step(&step(p)).expect("a block");
-            let none: Demand = Ok(None);
-            assert_eq!(
-                who.refusal(&step(&mine_packet()), &settings(&mine_packet()), &none),
-                None
-            );
-            let mut handed = not_my_role_packet();
-            handed["steps"][0]["assignee_id"] = json!("claude@algedonic.dev");
-            assert_eq!(
-                who.refusal(&step(&handed), &settings(&handed), &none),
-                None,
-                "a step handed to the executor is its own, whatever the role"
-            );
-            assert!(
-                who.refusal(
-                    &step(&not_my_model_packet()),
-                    &settings(&not_my_model_packet()),
-                    &none
-                )
-                .is_some()
-            );
-            let person = Executor {
-                model: None,
-                model_class: None,
-                ..claude()
-            };
-            assert_eq!(
-                person.refusal(
-                    &step(&not_my_model_packet()),
-                    &settings(&not_my_model_packet()),
-                    &none
-                ),
-                None,
-                "a caller no agents row names runs no model, as the claim door reads it"
-            );
-        }
-
-        #[test]
-        fn the_model_half_reads_the_pinned_class_not_the_launch_model() {
-            use boss_jobs::step_executor::ExecutorDemand;
-            let packet = sol_pinned_packet();
-            let step = &packet["steps"][0];
-            let settings = block_on_step(step).expect("a block");
-            let pinned = demand_in_row(step, Some(&v21_row()));
-            assert_eq!(
-                pinned,
-                Ok(Some(ExecutorDemand::Model(vec![
-                    "opus".into(),
-                    "sol".into()
-                ])))
-            );
-            assert_eq!(
-                codex().refusal(step, &settings, &pinned),
-                None,
-                "model:opus|sol admits a robot of class sol, whatever model the block launches"
-            );
-            assert_eq!(claude().refusal(step, &settings, &pinned), None);
-
-            let opus_only: Demand = Ok(Some(ExecutorDemand::Model(vec!["opus".into()])));
-            let why = codex()
-                .refusal(step, &settings, &opus_only)
-                .expect("class sol is not opus");
-            assert!(
-                why.contains("model class opus") && why.contains("sol"),
-                "names what was demanded and what was found: {why}"
-            );
-
-            assert_eq!(
-                demand_in_row(step, None),
-                Ok(None),
-                "no pinned row in hand declares nothing"
-            );
-            assert!(
-                codex().refusal(step, &settings, &Ok(None)).is_some(),
-                "a version that declares no executor keeps the launch-model rule it ran under"
-            );
-            let person = Executor {
-                ids: vec!["emp-david".into()],
-                model: None,
-                model_class: None,
-                ..claude()
-            };
-            assert!(
-                person.refusal(step, &settings, &pinned).is_some(),
-                "a model: step is a robot's, as the claim door judges the kind first"
-            );
-        }
-
-        #[test]
-        fn a_waiting_step_is_ready_nobodys_and_carries_the_model() {
-            assert_eq!(
-                waiting_step(&waiting_packet(), None, None, &claude())
-                    .and_then(|s| s["spec_slug"].as_str()),
-                Some("build")
-            );
-            assert!(
-                waiting_step(&held_packet(), None, None, &claude()).is_none(),
-                "active is not waiting"
-            );
-
-            let mut assigned = waiting_packet();
-            assigned["steps"][1]["assignee_id"] = json!("agent-someone");
-            assert!(
-                waiting_step(&assigned, Some(&row_with_block()), None, &claude()).is_none(),
-                "ready but held by another is not waiting — the claim would 409"
-            );
-            assert_eq!(
-                waiting_step(&mine_packet(), None, None, &claude())
-                    .and_then(|s| s["spec_slug"].as_str()),
-                Some("build"),
-                "ready and nominated to the caller is the caller's to take"
-            );
-
-            let mut no_block = waiting_packet();
-            no_block["steps"][1]["metadata"] = json!({ "authority_role": "platform-admin" });
-            assert!(
-                waiting_step(&no_block, None, None, &claude()).is_none(),
-                "no block on the step and no row in hand is not agent work"
-            );
-        }
-
-        #[test]
-        fn a_step_pinned_before_its_block_waits_when_the_active_row_declares_one() {
-            let pinned = pinned_packet();
-            assert!(waiting_step(&pinned, None, None, &claude()).is_none());
-            assert_eq!(
-                waiting_step(&pinned, Some(&row_with_block()), None, &claude())
-                    .and_then(|s| s["spec_slug"].as_str()),
-                Some("build")
-            );
-        }
-
-        #[test]
-        fn a_pinned_step_whose_fields_differ_is_not_waiting() {
-            let mut row = row_with_block();
-            row["steps"][1]["fields"] = json!([
-                { "name": "evidence", "field_type": "text", "required": true },
-            ]);
-            assert!(waiting_step(&pinned_packet(), Some(&row), None, &claude()).is_none());
-        }
-    }
-
     /// THE BOUNDED START, end to end (design e72dc7c9, backlog 40f0436c),
     /// on a packet STRUCTURALLY IDENTICAL to the one that measured the
     /// defect. `NATIVE_*` is the shape of backlog 2710c8fc as retained on
@@ -20615,7 +23763,14 @@ pub(crate) mod wire_tests {
 
         fn declaring_row() -> Value {
             let mut row = row_with_block();
-            row["metadata"] = json!({ "execution_inputs": { "contract": ei::CONTRACT } });
+            row["metadata"] = json!({ "execution_inputs": {
+                "contract": ei::CONTRACT,
+                "operator_classifiable_job_prefixes": [
+                    "history_", "observation_20261011", "coordinator_", "lan_window_recheck_",
+                    "urgent_capacity_coverage_", "session_lan_window_", "overnight_coordination_",
+                    "finish_ledger_",
+                ],
+            } });
             row
         }
 
@@ -20793,7 +23948,7 @@ pub(crate) mod wire_tests {
 
             assert!(
                 start.contains("--started --local-root \"$PWD\""),
-                "worktree bounded START must bind its source worker: {start}"
+                "worktree bounded START must bind its source worker"
             );
 
             assert!(
@@ -20829,7 +23984,13 @@ pub(crate) mod wire_tests {
             let own = start.find("== THE RUN ==").expect("the own-run section");
             let originals = start.find("== THE ORIGINALS").expect("the manifest");
             assert!(rules < own && own < originals, "rules, run, then originals");
-            assert!(start.contains(&format!("boss dispatch {run_id} --original 1")));
+            // One read command for every numbered original, which each
+            // entry's `[n]` completes (f99ef3bb): it is not repeated per
+            // entry, so the section's run ids do not grow with the list.
+            assert!(start.contains(&format!("boss dispatch {run_id} --original <n>")));
+            assert!(start.contains("  [1] /metadata/input_classifications — "));
+            let (_, inventory) = start.split_at(originals);
+            assert_eq!(inventory.matches(&run_id).count(), 3, "{inventory}");
             assert!(start.contains("NOT claimed read"));
 
             // The run records exactly the START and its manifest.
@@ -20842,6 +24003,27 @@ pub(crate) mod wire_tests {
                 manifest.len(),
                 history_names().len() + 1,
                 "history plus its mandatory classification record"
+            );
+            // BEFORE AND AFTER, in bytes (f99ef3bb): what the per-entry
+            // command cost this START until it was printed once. Measured on
+            // origin/main 8aa0bcbf the START was 129,752 bytes; this START
+            // is that less these bytes plus the one command sentence.
+            let per_entry: usize = manifest
+                .iter()
+                .map(|e| {
+                    format!(
+                        "      read it: boss dispatch {run_id} --original {}\n",
+                        e["n"]
+                    )
+                })
+                .map(|line| line.len())
+                .sum();
+            assert_eq!(per_entry, 1751, "22 entries, one command each");
+            println!(
+                "bounded builder START {} bytes; THE ORIGINALS {} bytes; the per-entry \
+                 command it no longer prints: {per_entry} bytes",
+                start.len(),
+                inventory.len()
             );
             assert_eq!(
                 record["workflow"],
@@ -20912,6 +24094,330 @@ pub(crate) mod wire_tests {
             assert!(legacy.contains("== THE PACKET — verbatim from the system of record"));
         }
 
+        /// A RULE ANOTHER SECTION OF THIS START STATES IS NOT PRINTED
+        /// TWICE (backlog f99ef3bb, design cc50af09's data-defined
+        /// applicability). The native packet is a trust-boundary item, so
+        /// its START prints the exact `--hold` in TRUST BOUNDARY; rule 7
+        /// repeated it in about 1,300 bytes. Every fact a held builder acts on
+        /// must still be in the START, and an item with no recorded area,
+        /// whose section prints `boss mark` and no hold to copy, keeps the
+        /// whole rule.
+        #[tokio::test]
+        async fn a_marked_start_states_its_hold_once() {
+            const RULE: &str = "Never drop the park flags to hold it";
+            let packet = classified(native_packet(), &history_names());
+            let content = crate::attach::tests::store().await;
+            let (base, _, _) = bounded_stub(packet.clone(), declaring_row()).await;
+            let start = dispatch_bounded(&base, &content).await.unwrap().prompt;
+            assert!(!start.contains(RULE), "rule 7 repeats TRUST BOUNDARY");
+            for fact in [
+                "\n    --hold 'trust-boundary car (area machine-door",
+                "MUST carry --hold beside every --park-* flag",
+                "refuses a park-intent gate on this item without --hold",
+                "before anyone can place `boss hold`",
+                "stands at the dock HELD; the operator's `boss release`",
+            ] {
+                assert!(start.contains(fact), "the START lost {fact:?}");
+            }
+            let mut no_area = native_packet();
+            no_area["metadata"]["trust_boundary"] = json!({ "reason": "r".repeat(280) });
+            for job in [None, Some(&no_area)] {
+                let brief = crate::brief::render_with(
+                    &repo(),
+                    job,
+                    None,
+                    "builder",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    brief.contains(RULE),
+                    "a brief with no hold to copy keeps it"
+                );
+            }
+        }
+
+        /// THE HEADROOM A RULE'S AUTHOR READS BEFORE THE GATE (backlog
+        /// f99ef3bb). On 2026-11-16 a 571-byte builder rule took the START
+        /// above to 131,184 bytes, over its 131,072-byte bound, and its
+        /// author learned it from three red tests at gate 2c48eda4's test
+        /// step, after a full build: the pre-flight rendered no START. It
+        /// runs the src/ tests that READ a changed file by literal (gate.sh
+        /// `reader_tests`, 136d6b5b), and the renderer reads the profile
+        /// documents through a const, which ties no test to them. This
+        /// test reads builder-rules.md by name, so `--lint` runs it when
+        /// that file changes; over the bound, the admission's own refusal
+        /// names the START's bytes, its signed headroom and what fills it
+        /// by heading (`start_inputs::bound_refusal`), and within it the
+        /// passing test prints the same (`start_inputs::size_report`) into
+        /// the pre-flight's log. The boss-testing pin
+        /// a_rules_change_runs_the_bounded_start_check_in_the_preflight
+        /// holds it in the gate's reader map. It fails only on the existing
+        /// bound: no new threshold (design cc50af09).
+        // crate pin — the renderer, the run section and this fixture are this
+        // crate's source, and the changed-file map leaves crates/ out: 330
+        // bytes of receipt prose in start_inputs.rs reached gate 88210f08 red.
+        #[tokio::test]
+        async fn a_builder_rules_change_reads_its_bounded_start_headroom_before_the_gate() {
+            let rules = std::fs::read(
+                boss_testing::repo_root().join("infra/platform/documents/builder-rules.md"),
+            )
+            .expect("the builder profile's rules document is authored")
+            .len();
+            bounded_start_within_its_bound("builder", &format!("builder-rules.md is {rules}"))
+                .await;
+        }
+
+        /// THE CHECK PRINTS ITS SIZES, NOT THE START IT MEASURED (backlog
+        /// f99ef3bb). A printed dispatch writes its whole prompt to stdout,
+        /// and it writes to the handle, which libtest does not capture, so
+        /// each check above put a whole START in front of its own size
+        /// lines: measured 2026-12-13 on origin/main a82f1ac29, the four
+        /// checks printed 2,752 lines (486,705 bytes), 40 of them the sizes. Each of
+        /// those STARTs also carries a fixture's `run-marker`, which is
+        /// where `--report`'s meter ends a run's slice of its transcript
+        /// (`transcript_usage::Slice::marked`), so a builder who read the
+        /// output had every later turn dropped from the run's usage. This
+        /// runs the check as its own process, as the pre-flight does.
+        #[test]
+        fn the_size_check_prints_its_sizes_and_never_the_start() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dispatch::wire_tests::bounded_start::\
+                     a_builder_rules_change_reads_its_bounded_start_headroom_before_the_gate",
+                ])
+                .output()
+                .expect("this test binary runs again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Counts only: a failure that quoted the output would print the
+            // marker this refuses.
+            assert!(out.status.success(), "{:?}", out.status);
+            assert!(said.contains("1 passed"), "the filter matched the check");
+            assert_eq!(
+                said.matches("bounded builder START: ").count(),
+                1,
+                "the size line, once"
+            );
+            let marks = crate::transcript_usage::marked_runs(&said).len();
+            assert_eq!(marks, 0, "fixture run markers in {} bytes", said.len());
+            assert!(
+                !said.contains("== THE RULES"),
+                "the START itself is in the check's {} bytes of output",
+                said.len()
+            );
+        }
+
+        /// The same check for the analyst's rules (design cc50af09; run
+        /// 3ca6b08d, 2026-12-11): on origin/main 73abe3d44 no boss-cli
+        /// test read analyst-rules.md at all, so `--lint` rendered no
+        /// analyst START when it changed. The packet is the native shape
+        /// above with its executing step handed to the analyst, so the
+        /// three profiles' STARTs differ only by what each one renders.
+        // crate pin — as the builder's check above is.
+        #[tokio::test]
+        async fn an_analyst_rules_change_reads_its_bounded_start_headroom_before_the_gate() {
+            let rules = std::fs::read(
+                boss_testing::repo_root().join("infra/platform/documents/analyst-rules.md"),
+            )
+            .expect("the analyst profile's rules document is authored")
+            .len();
+            bounded_start_within_its_bound("analyst", &format!("analyst-rules.md is {rules}"))
+                .await;
+        }
+
+        /// ...and for the reviewer's: its one boss-cli reader on origin/main
+        /// 73abe3d44 checked a target path and rendered no START.
+        // crate pin — as the builder's check above is.
+        #[tokio::test]
+        async fn a_reviewer_rules_change_reads_its_bounded_start_headroom_before_the_gate() {
+            let rules = std::fs::read(
+                boss_testing::repo_root().join("infra/platform/documents/reviewer-rules.md"),
+            )
+            .expect("the reviewer profile's rules document is authored")
+            .len();
+            bounded_start_within_its_bound("reviewer", &format!("reviewer-rules.md is {rules}"))
+                .await;
+        }
+
+        /// THE INVARIANT SOURCES render into every START too (design
+        /// cc50af09), each read out of the file named beside it. This test
+        /// reads each by a `.join(` literal, which is what ties it to that
+        /// file in gate.sh's reader map, so `--lint` renders the START when
+        /// one changes. A list typed here could fall behind the renderer
+        /// (CLAUDE.md §9a), so it is held to the START itself: every file
+        /// outside crates/ that the rendered START cites as a source —
+        /// `[<path>]` beside an invariant, `read from <path>` under one —
+        /// must be on it. Crate sources and CLAUDE.md stay out: the map
+        /// skips crates/ paths, whose own crate's checks run instead, and a
+        /// literal without a `/` is not a path to it.
+        #[tokio::test]
+        async fn an_invariant_source_change_reads_its_bounded_start_headroom_before_the_gate() {
+            let root = boss_testing::repo_root();
+            let sources = [
+                root.join("infra/gate-runner/gate-runner.yaml"),
+                root.join("infra/dev/pod-build.env"),
+                root.join("infra/cluster/manifests/boss-dev.yaml"),
+                root.join("infra/dev/as-gate-uid.sh"),
+                root.join("infra/dev/control-tools.py"),
+                root.join("infra/dev/wt-cargo"),
+                root.join("infra/dev/wt-web"),
+                root.join("infra/dev/run-while-held.sh"),
+                root.join("infra/dev/boss"),
+                root.join("infra/lint/a-fixture-path-cannot-be-a-literal.sh"),
+                root.join("infra/lint/rows-still-in-v1-words.sh"),
+                root.join("infra/gate.sh"),
+                root.join("infra/platform/stations/engineering.toml"),
+                root.join("infra/platform/stations/finance.toml"),
+                root.join("infra/platform/stations/operations.toml"),
+            ];
+            let bytes: u64 = sources
+                .iter()
+                .map(|p| {
+                    std::fs::metadata(p)
+                        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                        .len()
+                })
+                .sum();
+            let start = bounded_start_within_its_bound(
+                "builder",
+                &format!("its {} listed invariant sources are {bytes}", sources.len()),
+            )
+            .await;
+            let listed: std::collections::BTreeSet<String> = sources
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+                .collect();
+            let cited = cited_sources(&start);
+            // A control: the extraction reads the sources every START
+            // prints, so an empty or misparsed citation set cannot pass.
+            for always in [
+                "infra/gate-runner/gate-runner.yaml",
+                "infra/dev/pod-build.env",
+                "infra/cluster/manifests/boss-dev.yaml",
+                "infra/gate.sh",
+            ] {
+                assert!(cited.contains(always), "{always} not cited: {cited:?}");
+            }
+            let unlisted: Vec<String> = cited
+                .into_iter()
+                .filter(|p| !p.starts_with("crates/") && p.contains('/'))
+                .filter(|p| root.join(p).is_file())
+                .filter(|p| !listed.contains(p))
+                .collect();
+            assert!(
+                unlisted.is_empty(),
+                "the bounded START cites these invariant sources and this test does not read \
+                 them, so `--lint` renders no START when one changes; add each as a `.join(` \
+                 literal above: {unlisted:?}"
+            );
+        }
+
+        /// Every path the START cites as an invariant's source: the first
+        /// word inside `[...]` on an invariant's own line, and the path
+        /// after `read from ` on a `(... read from <path>)` line.
+        fn cited_sources(start: &str) -> std::collections::BTreeSet<String> {
+            let mut cited = std::collections::BTreeSet::new();
+            for line in start.lines().map(str::trim) {
+                if let Some((_, rest)) = line.rsplit_once(" read from ")
+                    && line.starts_with('(')
+                {
+                    cited.insert(rest.trim_end_matches(')').to_string());
+                } else if let Some((head, rest)) = line.split_once(" [")
+                    && (line.starts_with("invariant:") || head.ends_with("  "))
+                    && let Some(path) = rest.split([' ', ']']).next()
+                {
+                    cited.insert(path.to_string());
+                }
+            }
+            cited
+        }
+
+        /// The native-shaped packet dispatched to `profile` under a row that
+        /// declares the bounded contract: the START it renders, which must
+        /// fit the existing bound — no new threshold (design cc50af09).
+        /// `what` names the source a change to which brought it here.
+        async fn bounded_start_within_its_bound(profile: &str, what: &str) -> String {
+            let mut packet = native_packet();
+            for step in packet["steps"].as_array_mut().unwrap() {
+                if step["spec_slug"] == "build" {
+                    step["metadata"]["agent_profile"] = json!(profile);
+                }
+            }
+            let packet = classified(packet, &history_names());
+            let (base, _, _) = bounded_stub(packet, declaring_row()).await;
+            let content = crate::attach::tests::store().await;
+            let (start, sections) = match dispatch_bounded(&base, &content).await {
+                Ok(d) => (
+                    d.prompt,
+                    d.start_sections.expect("bounded START section sizes"),
+                ),
+                Err(e) => panic!(
+                    "the native-shaped {profile} START no longer fits its bound, so a live \
+                     dispatch of a packet this shape is REFUSED. {what} bytes of source. \
+                     Growth here is a missing structure, not a trim and not a higher bound \
+                     (backlog f99ef3bb, design cc50af09). The refusal:\n{e:#}"
+                ),
+            };
+            assert!(
+                start.contains(&format!("== THE RULES — profile `{profile}`")),
+                "the START this measures carries the {profile} rules"
+            );
+            assert!(
+                start.len() <= ei::START_BYTES,
+                "the {profile} START is {} bytes, headroom {}",
+                start.len(),
+                ei::START_BYTES as i64 - start.len() as i64
+            );
+            assert_eq!(
+                sections.iter().map(|(_, bytes)| bytes).sum::<usize>(),
+                start.len(),
+                "the renderer accounts for every byte of the {profile} START"
+            );
+            for name in [
+                "Packet",
+                "Invariants",
+                "Rules",
+                "Own-run guidance",
+                "Originals manifest",
+                "Framing",
+            ] {
+                assert!(
+                    sections
+                        .iter()
+                        .any(|(section, bytes)| *section == name && *bytes > 0),
+                    "the {profile} START accounts for {name}"
+                );
+            }
+            // SEEN ON A GREEN PRE-FLIGHT TOO (design cc50af09: always print
+            // the exact bound and headroom). A `println!` stood here, and
+            // libtest captures print!/eprintln! output of a PASSING test, so
+            // gate.sh --lint's log, which prints each reader test's whole
+            // output, showed the headroom only once it was negative:
+            // measured 2026-12-11 on origin/main 23b9c7242 by running this
+            // test without --nocapture, which printed no size line. A write
+            // to the stderr handle itself is not captured, so a rule's
+            // author reads the bytes, signed headroom and what fills them
+            // while there is still headroom to read (backlog f99ef3bb).
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(
+                crate::start_inputs::size_report(
+                    &format!("bounded {profile} START"),
+                    start.len(),
+                    &sections,
+                )
+                .as_bytes(),
+            );
+            start
+        }
+
         /// UNCLASSIFIED IS REQUIRED, AND REQUIRED IS NEVER CLIPPED: the
         /// same packet with nothing classified is refused before anything
         /// is filed, naming the observation and its exact size.
@@ -20925,11 +24431,85 @@ pub(crate) mod wire_tests {
                 err.contains("/metadata/observation_20261011 — 836752 bytes"),
                 "{err}"
             );
+            // ...and its signed headroom and what fills it by heading, so a
+            // START pushed over by its rules says so too (f99ef3bb).
+            assert!(err.contains("headroom -"), "{err}");
+            for section in ["Rules", "Own-run guidance", "Originals manifest"] {
+                assert!(err.contains(&format!(" bytes  {section}")), "{err}");
+            }
             // The claim is answered by the caller now (883936f1): handed
             // back, or left as found and said — this stub's packet keeps
             // no claim, so it reads back ready and is left as found.
             assert!(err.contains("no run was filed"), "{err}");
             assert!(filed(&log).is_none(), "no run admitted");
+        }
+
+        /// A START OVER ITS BOUND IS A VERDICT ON THE PACKET (backlog
+        /// 68d70af5): the next pull would claim the packet and be refused
+        /// at the same size. So a station pull's hand-back marks the step
+        /// passed over, as the doors before the brief do.
+        #[tokio::test]
+        async fn a_pull_whose_start_is_over_its_bound_passes_the_step_over() {
+            let actor = "claude@algedonic.dev";
+            let mut packet = native_packet();
+            let step = step_mut(&mut packet, "s-build").unwrap();
+            step["job_id"] = json!(PACKET);
+            step["status"] = json!("active");
+            step["assignee_id"] = json!(actor);
+            // A step still naming a run keeps its claim: another door's case.
+            step["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove(boss_jobs::agent_runs::EDGE_KEY);
+            let original = json!({
+                "version": 1, "actor": actor, "request_id": uuid::Uuid::new_v4(),
+                "station": { "name": "company", "id": "company-row" },
+                "selected": { "job_id": PACKET, "step_id": "s-build" }, "claimed_step": step,
+            });
+            let pulled = Pulled {
+                walk: json!({ "station": "company", "receipt_json": original.to_string(),
+                              "run_id": RUN }),
+                registered: None,
+            };
+            let (base, log, _) = bounded_stub(packet, declaring_row()).await;
+            let content = crate::attach::tests::store().await;
+            let refusal = dispatch_to_with_content(
+                &crate::sor_client::machine_client().unwrap(),
+                &base,
+                &repo(),
+                PACKET,
+                Some("build"),
+                Some(&pulled),
+                &Overrides::default(),
+                false,
+                None,
+                actor,
+                "emp-david",
+                "boss-dev-0",
+                BriefSource::Rendered,
+                None,
+                Some(&content),
+                crate::review_verdict::forge_sha,
+            )
+            .await
+            .unwrap_err();
+            let refusal = format!("{refusal:#}");
+            assert!(
+                refusal.contains("refusing rather than clipping"),
+                "{refusal}"
+            );
+            assert!(filed(&log).is_none(), "no run admitted");
+            let calls = log.calls.lock().unwrap().clone();
+            let released = calls
+                .iter()
+                .find(|(m, p, _)| m == "PATCH" && p.ends_with("/steps/s-build/metadata"))
+                .map(|(_, _, body)| body["released"].clone())
+                .expect("the claim is handed back");
+            assert_eq!(
+                released[boss_jobs::step_release::PULL_REFUSED],
+                json!(true),
+                "the next pull takes other work: {released:#}"
+            );
         }
 
         /// A classification binds the VALUE: after the value changes it is

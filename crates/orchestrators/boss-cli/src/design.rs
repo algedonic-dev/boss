@@ -53,6 +53,8 @@ use serde_json::{Value, json};
 
 use crate::sor_client::api;
 
+pub(crate) mod replaces;
+
 /// One open question, in the shape the tracker reads.
 fn question(anchor: &str, title: &str, proposal: &str) -> Value {
     json!({ "anchor": anchor, "title": title, "proposal": proposal })
@@ -689,7 +691,9 @@ pub async fn run(
     answers: Option<String>,
     exhibits: Vec<String>,
     binds: Vec<String>,
+    replaces: Vec<String>,
 ) -> Result<()> {
+    replaces::refuse_unasked(&replaces, &questions, no_questions)?;
     // Refuse before filing, not after: a doc with neither questions nor
     // the flag is the exact packet this verb exists to stop reaching a
     // reviewer.
@@ -705,7 +709,9 @@ pub async fn run(
              business on the open-source release; our instance runs only the modules \
              it uses; the demo tenant's leftovers cleared out, then cleaned up), write it into \
              the markdown with its reason, and file with --no-questions when none are \
-             left (backlog 4f71e608)."
+             left (backlog 4f71e608).\n\n\
+             {}",
+            replaces::DECLARE_IT
         );
     }
     // The body: read from the file named, or the text given — and a
@@ -757,6 +763,11 @@ pub async fn run(
         bail!("{msg}");
     }
     let http = crate::sor_client::machine_client()?;
+    let wire = crate::steps::Wire::live()?;
+
+    // `--replaces`: each answer this design replaces, read off the design
+    // that records it, and the person to ask when one gave it.
+    let (parsed, asked_of) = replaces::read(&wire, &replaces, &parsed).await?;
 
     // `--answers`: the feedback (or backlog item) this design decides.
     // Read BEFORE filing — the edge needs the full id, and the packet
@@ -951,16 +962,14 @@ pub async fn run(
             })
             .collect()
     };
-    let (method, path, step_md) = review_mirror_write(
+    let mirror = review_mirror_write(
         &id,
         &sid,
         &body,
         doc_path.as_deref().unwrap_or(""),
         &exhibits,
     );
-    api(&http, method, &path, Some(step_md))
-        .await
-        .context("writing the questions onto the review step")?;
+    replaces::open_review(&wire, &id, mirror, asked_of.as_deref()).await?;
 
     println!(
         "boss design: {short} filed with {} open question(s) — review queued",
@@ -971,6 +980,403 @@ pub async fn run(
     for e in &exhibits {
         println!("  exhibit {}", crate::brief::exhibit_line(e));
     }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// `boss design revise` — change a filed design's text while its review is
+// open (backlog 94df1e06).
+//
+// WHY. Filing writes the markdown twice — onto the job and onto the
+// review step, which is what the reviewer reads — and nothing rewrote
+// either afterwards. On 2026-12-03 David asked for decision D9 to be
+// folded into design ac03ddee's text mid-review, and it went in as two
+// hand writes (a step-metadata PATCH and `boss job patch`), kept equal by
+// the writer, with no record that it was a revision, the previous text
+// surviving only in the event log, and nothing telling the reviewer the
+// doc had changed under them. This is the one write that replaces both.
+// ----------------------------------------------------------------------
+
+/// The job's list of revisions, one entry per `boss design revise`.
+/// Each entry is the size of two hashes and a reason, never the text: the
+/// previous text is in the event log the hash names.
+pub(crate) const REVISIONS_KEY: &str = "revisions";
+
+/// The review step's mark that the doc changed after filing: the latest
+/// revision's entry, which the review surface shows above the doc.
+pub(crate) const REVISED_KEY: &str = "revised";
+
+/// A design is revised a handful of times; past this the list is a log
+/// nobody reads on every listing of the job (builder rule 21.1). Refused,
+/// not trimmed: file a new design that supersedes it.
+pub(crate) const REVISIONS_MAX: usize = 50;
+
+/// The reason rides every revision entry, on the job and the step.
+pub(crate) const WHY_MAX_CHARS: usize = 500;
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// What one revision writes: the conditional job write (absent when the
+/// job already holds this text from a revision whose step write failed —
+/// the repair), the step merge, and the entry both carry.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Revision {
+    pub job_write: Option<boss_jobs::conditional_metadata::Command>,
+    pub step_write: StepWrite,
+    pub entry: Value,
+}
+
+/// Judge a revision of `design` (the packet as the jobs GET serves it) to
+/// `markdown`, and build its writes. Pure, so every refusal is pinned.
+///
+/// REFUSED when the review is decided: a completed step is a frozen
+/// record (both merge doors answer 409), and a design whose questions
+/// were answered against one text must not read afterwards as if they
+/// were answered against another. Fails closed on any status that is not
+/// pending, ready or active.
+///
+/// The STEP merge goes first and the job write second, because the step
+/// door is the one that judges the writer (car edb71bb0 review F1). A
+/// review asked of a person (`boss step ask-human`) is that person's
+/// record, and the door refuses an agent every key on it that is not
+/// context — `revised` among them — while the job's conditional door has
+/// no such judgement. Job first, an agent's revision landed on the job,
+/// was refused on the step, and left the copies disagreeing with a
+/// recovery only the person could finish. Step first, that refusal (and
+/// a review completed between the read and the write, 409) leaves both
+/// copies as they were. A step write that lands with its job write lost
+/// is finished by running the same command again: the job still holds
+/// the old text, so the re-run writes both.
+///
+/// The job write is CONDITIONAL on `markdown` and `revisions` as read, so
+/// two revisions racing cannot both record an entry or lose one (rule
+/// 21.5): the second's job write is refused with nothing taken. The
+/// step merge has no such condition, so two racing revisers CAN leave
+/// the copies disagreeing (A's step write, B's step write, A's job
+/// write, B's refused), and that is never silent: the refused reviser
+/// is told, every revision reads both copies back and says which
+/// differs, and either reviser's re-run makes them agree (review F2).
+pub(crate) fn revision_plan(
+    design: &Value,
+    markdown: &str,
+    why: &str,
+    by: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> std::result::Result<Revision, String> {
+    use boss_jobs::conditional_metadata::{Command, Expected};
+    let id = design.get("id").and_then(Value::as_str).unwrap_or("");
+    let short = &id[..8.min(id.len())];
+    let kind = design.get("kind").and_then(Value::as_str).unwrap_or("?");
+    if kind != "design-doc" {
+        return Err(format!(
+            "{short} is a {kind}, not a design-doc — only a design's text is revised here"
+        ));
+    }
+    let status = design.get("status").and_then(Value::as_str).unwrap_or("?");
+    if status != "open" {
+        return Err(format!(
+            "design {short} is {status}; a finished design is a record, not a draft — file a \
+             new design that supersedes it"
+        ));
+    }
+    let review = design
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("kind").and_then(Value::as_str) == Some("review-design"))
+        .ok_or_else(|| format!("design {short} has no review-design step to carry the text"))?;
+    let review_status = review.get("status").and_then(Value::as_str).unwrap_or("?");
+    if !matches!(review_status, "pending" | "ready" | "active") {
+        return Err(format!(
+            "design {short}'s review is {review_status}: its questions were decided against the \
+             text it holds, and that record is frozen. Revise only a design under review; for \
+             a decided one, file a new design that supersedes it"
+        ));
+    }
+    let review_id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("design {short}'s review step has no id"))?;
+    let why = why.trim();
+    if why.is_empty() {
+        return Err(
+            "a revision names why (--why): the record keeps the reason beside the \
+                    hash of the text it replaced"
+                .into(),
+        );
+    }
+    if why.chars().count() > WHY_MAX_CHARS {
+        return Err(format!(
+            "--why is over {WHY_MAX_CHARS} characters; it rides every revision entry — put the \
+             long account in the doc itself"
+        ));
+    }
+    if markdown.trim().is_empty() {
+        return Err(
+            "the revised text is empty — a design with no body has nothing to review".into(),
+        );
+    }
+    let md = design.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let job_text = md.get("markdown").and_then(Value::as_str).unwrap_or("");
+    let step_text = review
+        .get("metadata")
+        .and_then(|m| m.get("markdown"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let revisions: Vec<Value> = md
+        .get(REVISIONS_KEY)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sha = sha256_hex(markdown);
+    let step_write = |entry: &Value| {
+        step_merge(
+            id,
+            review_id,
+            json!({ "markdown": markdown, (REVISED_KEY): entry }),
+        )
+    };
+    if job_text == markdown {
+        if step_text == markdown {
+            return Err(format!(
+                "design {short} already reads this text on the job and on its review — nothing \
+                 to revise"
+            ));
+        }
+        // THE REPAIR: a revision the job records whose text the step does
+        // not hold — a racing reviser's step write landed after ours (see
+        // above), or the step was edited by hand since. The entry is the
+        // one already recorded, so a re-run finishes it rather than
+        // recording it twice.
+        let entry = revisions
+            .last()
+            .filter(|e| e.get("sha256").and_then(Value::as_str) == Some(sha.as_str()))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "design {short}'s job already holds this text but its review step does not, \
+                     and no recorded revision is this text — the copies were changed by hand. \
+                     Revise to the text the review should read"
+                )
+            })?;
+        return Ok(Revision {
+            job_write: None,
+            step_write: step_write(&entry),
+            entry,
+        });
+    }
+    if revisions.len() >= REVISIONS_MAX {
+        return Err(format!(
+            "design {short} has been revised {} times, the most one carries ({REVISIONS_MAX}) — \
+             file a new design that supersedes it",
+            revisions.len()
+        ));
+    }
+    let entry = json!({
+        "revision": revisions.len() + 1,
+        "at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "by": by,
+        "why": why,
+        "previous_sha256": sha256_hex(job_text),
+        "sha256": sha,
+        "chars": markdown.chars().count(),
+    });
+    let as_read = |key: &str| match md.get(key) {
+        Some(value) => Expected {
+            present: true,
+            value: value.clone(),
+        },
+        None => Expected {
+            present: false,
+            value: Value::Null,
+        },
+    };
+    let mut appended = revisions;
+    appended.push(entry.clone());
+    let patch = match json!({ "markdown": markdown, (REVISIONS_KEY): appended }) {
+        Value::Object(patch) => patch,
+        _ => serde_json::Map::new(),
+    };
+    let job_write = Command {
+        contract_version: 2,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected: [
+            ("markdown".to_string(), as_read("markdown")),
+            (REVISIONS_KEY.to_string(), as_read(REVISIONS_KEY)),
+        ]
+        .into_iter()
+        .collect(),
+        patch,
+        immutable_keys: Vec::new(),
+        expected_step: None,
+        guarded_keys: Vec::new(),
+    };
+    Ok(Revision {
+        job_write: Some(job_write),
+        step_write: step_write(&entry),
+        entry,
+    })
+}
+
+/// Revise design `given` (full id, or 8+ characters of an open one) to
+/// `markdown`, and read it back: both copies must then read the new
+/// text. Returns the report the verb prints.
+pub(crate) async fn revise(
+    wire: &crate::steps::Wire,
+    given: &str,
+    markdown: &str,
+    why: &str,
+) -> Result<String> {
+    let design = wire.resolve(given, Some("design-doc")).await?;
+    let id = design
+        .get("id")
+        .and_then(Value::as_str)
+        .context("the design read back with no id")?
+        .to_string();
+    let short = id[..8.min(id.len())].to_string();
+    let by = wire
+        .caller_id()
+        .context("an unnamed revision is refused: the record names who revised the design")?
+        .to_string();
+    let plan = revision_plan(&design, markdown, why, &by, boss_clock_client::wall_now())
+        .map_err(|e| anyhow::anyhow!("boss design revise: {e}"))?;
+    let n = plan
+        .entry
+        .get("revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // The step first: its door judges the writer, and a refusal there
+    // must leave both copies as they were (revision_plan's header).
+    let (method, step_path, md) = plan.step_write;
+    let (status, body) = wire
+        .call_answering(method.clone(), &step_path, Some(md))
+        .await
+        .with_context(|| {
+            format!(
+                "boss design revise: writing revision {n} onto design {short}'s review step \
+                 got no answer, so whether it landed is unknown; the job's copy was NOT \
+                 written. Run the same command again, which finishes it either way"
+            )
+        })?;
+    if !status.is_success() {
+        bail!(
+            "boss design revise: the review step of design {short} refused revision {n}, so \
+             nothing was written — neither the job's copy nor the review's changed. {method} \
+             {step_path} -> {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        );
+    }
+    if let Some(command) = &plan.job_write {
+        let path = format!("/api/jobs/{id}/metadata/conditional");
+        let landed = |what: &str| {
+            format!(
+                "boss design revise: the review step of design {short} READS revision {n} \
+                 (marked revised), but {what}, so the job's copy and its revisions list were \
+                 NOT written"
+            )
+        };
+        let (status, body) = wire
+            .call_answering(
+                reqwest::Method::POST,
+                &path,
+                Some(serde_json::to_value(command)?),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "{} — run the same command again, which records it",
+                    landed("the job write got no answer")
+                )
+            })?;
+        let said = String::from_utf8_lossy(&body);
+        if status == reqwest::StatusCode::CONFLICT {
+            bail!(
+                "{} ({}) — read the design again: running the same command again records \
+                 this text against what the job holds now",
+                landed("the job moved under its write, which took nothing"),
+                said.trim()
+            );
+        }
+        if !status.is_success() {
+            bail!(
+                "{}: POST {path} -> {status}: {} — run the same command again, which records it",
+                landed("the job write was refused"),
+                said.trim()
+            );
+        }
+        let receipt: boss_jobs::conditional_metadata::Receipt = serde_json::from_slice(&body)
+            .context("the revision's job write answered no receipt")?;
+        if receipt.command != *command || receipt.job_id.to_string() != id {
+            bail!("the revision's receipt is not this command's on {id}");
+        }
+    }
+    // Read back, not believed: both copies must hold the text sent.
+    let now = wire.packet(&id).await?;
+    let job_text = now
+        .get("metadata")
+        .and_then(|m| m.get("markdown"))
+        .and_then(Value::as_str);
+    let step_text = now
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("kind").and_then(Value::as_str) == Some("review-design"))
+        .and_then(|s| s.get("metadata"))
+        .and_then(|m| m.get("markdown"))
+        .and_then(Value::as_str);
+    if job_text != Some(markdown) || step_text != Some(markdown) {
+        bail!(
+            "design {short} was written but does not read back as sent (job {}, review {}) — \
+             revision {n} is recorded; inspect the packet before revising again",
+            if job_text == Some(markdown) {
+                "matches"
+            } else {
+                "differs"
+            },
+            if step_text == Some(markdown) {
+                "matches"
+            } else {
+                "differs"
+            },
+        );
+    }
+    Ok(format!(
+        "boss design: {short} revised — revision {n}, {} chars, sha256 {} (was {}); the job and \
+         its review read the new text, and the review is marked revised",
+        plan.entry.get("chars").and_then(Value::as_u64).unwrap_or(0),
+        plan.entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        plan.entry
+            .get("previous_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+    ))
+}
+
+/// `boss design revise`: the text from a file (a whole doc is never an
+/// argv string), the reason from the flag or its file twin.
+pub async fn revise_run(
+    design: String,
+    markdown_file: PathBuf,
+    why: Option<String>,
+    why_file: Option<PathBuf>,
+) -> Result<()> {
+    let markdown = std::fs::read_to_string(&markdown_file)
+        .with_context(|| format!("--markdown-file: reading {}", markdown_file.display()))?;
+    let why = match why_file {
+        Some(path) => std::fs::read_to_string(&path)
+            .with_context(|| format!("--why-file: reading {}", path.display()))?,
+        None => why.unwrap_or_default(),
+    };
+    let wire = crate::steps::Wire::live()?;
+    println!("{}", revise(&wire, &design, &markdown, &why).await?);
     Ok(())
 }
 
@@ -1469,6 +1875,7 @@ mod tests {
             None,
             vec![],
             vec![],
+            vec![],
         )
         .await
         .expect_err("a doc with neither questions nor the flag is refused");
@@ -1810,6 +2217,7 @@ mod tests {
             None,
             vec!["E1|board|/nonexistent/board.html".into()],
             vec![],
+            vec![],
         )
         .await
         .expect_err("refused");
@@ -1836,5 +2244,404 @@ mod tests {
                  step's stored keys wholesale; write through step_merge (e39a9d2a)"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // `boss design revise` (backlog 94df1e06): the pure judgement, then
+    // the whole verb against the REAL jobs router on an in-memory store.
+    // ------------------------------------------------------------------
+
+    const DESIGN: &str = "d9d9d9d9-0000-4000-8000-000000000001";
+    const REVIEW: &str = "d9d9d9d9-0000-4000-8000-0000000000aa";
+
+    fn at() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-05T03:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn open_design(review_status: &str, job_md: Value, step_md: Value) -> Value {
+        json!({
+            "id": DESIGN, "kind": "design-doc", "status": "open",
+            "metadata": job_md,
+            "steps": [{ "id": REVIEW, "kind": "review-design", "status": review_status,
+                        "metadata": step_md }],
+        })
+    }
+
+    #[test]
+    fn a_revision_writes_both_copies_and_records_the_text_it_replaced() {
+        let design = open_design(
+            "active",
+            json!({ "markdown": "# v1" }),
+            json!({ "markdown": "# v1", "resolutions": [] }),
+        );
+        let r = revision_plan(&design, "# v2", "fold D9", "agent-claude", at()).unwrap();
+        assert_eq!(r.entry["revision"], 1);
+        assert_eq!(r.entry["previous_sha256"], json!(sha256_hex("# v1")));
+        assert_eq!(r.entry["sha256"], json!(sha256_hex("# v2")));
+        assert_eq!(r.entry["why"], "fold D9");
+        assert_eq!(r.entry["by"], "agent-claude");
+        let job = r.job_write.expect("the job's copy is written");
+        assert_eq!(job.patch["markdown"], "# v2");
+        assert_eq!(job.patch[REVISIONS_KEY], json!([r.entry.clone()]));
+        // Conditional on the text and the list AS READ (rule 21.5).
+        assert_eq!(job.expected["markdown"].value, "# v1");
+        assert!(!job.expected[REVISIONS_KEY].present);
+        let (method, path, md) = r.step_write;
+        assert_eq!(method, reqwest::Method::PATCH);
+        assert_eq!(path, format!("/api/jobs/{DESIGN}/steps/{REVIEW}/metadata"));
+        assert_eq!(md["markdown"], "# v2");
+        assert_eq!(md[REVISED_KEY], r.entry);
+        assert!(
+            md.get("resolutions").is_none(),
+            "the merge names only its keys"
+        );
+    }
+
+    #[test]
+    fn a_decided_review_is_refused() {
+        for status in ["completed", "skipped", "?"] {
+            let design = open_design(status, json!({"markdown": "a"}), json!({"markdown": "a"}));
+            let e = revision_plan(&design, "b", "why", "x", at()).unwrap_err();
+            assert!(e.contains("frozen"), "{status}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_revision_refuses_what_it_cannot_record() {
+        let design = open_design("ready", json!({"markdown": "a"}), json!({"markdown": "a"}));
+        for (md, why, needle) in [
+            ("b", "  ", "names why"),
+            ("b", &"w".repeat(WHY_MAX_CHARS + 1)[..], "over"),
+            (" \n", "why", "empty"),
+            ("a", "why", "nothing to revise"),
+        ] {
+            let e = revision_plan(&design, md, why, "x", at()).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        let mut not = design.clone();
+        not["kind"] = json!("backlog-item");
+        assert!(
+            revision_plan(&not, "b", "w", "x", at())
+                .unwrap_err()
+                .contains("not a design-doc")
+        );
+        let full: Vec<Value> = (0..REVISIONS_MAX).map(|n| json!({"revision": n})).collect();
+        let crowded = open_design(
+            "ready",
+            json!({"markdown": "a", REVISIONS_KEY: full}),
+            json!({"markdown": "a"}),
+        );
+        assert!(
+            revision_plan(&crowded, "b", "w", "x", at())
+                .unwrap_err()
+                .contains("supersedes")
+        );
+    }
+
+    /// A job write that landed with its step write lost is FINISHED by a
+    /// re-run, from the entry already recorded — never recorded twice.
+    #[test]
+    fn a_rerun_finishes_a_half_written_revision() {
+        let entry = json!({"revision": 1, "sha256": sha256_hex("b")});
+        let design = open_design(
+            "active",
+            json!({"markdown": "b", REVISIONS_KEY: [entry.clone()]}),
+            json!({"markdown": "a"}),
+        );
+        let r = revision_plan(&design, "b", "retry", "x", at()).unwrap();
+        assert!(r.job_write.is_none());
+        assert_eq!(r.entry, entry);
+        assert_eq!(r.step_write.2[REVISED_KEY], entry);
+        // A hand-changed job copy no revision records is refused, naming it.
+        let hand = open_design("active", json!({"markdown": "b"}), json!({"markdown": "a"}));
+        assert!(
+            revision_plan(&hand, "b", "w", "x", at())
+                .unwrap_err()
+                .contains("by hand")
+        );
+    }
+
+    /// The step is written first, so the half-written state a lost job
+    /// write leaves is the step reading the new text and the job the old.
+    /// A re-run writes both, and records the revision once.
+    #[test]
+    fn a_rerun_after_a_lost_job_write_records_the_revision_once() {
+        let lost = json!({"revision": 1, "sha256": sha256_hex("b"), "at": "earlier"});
+        let design = open_design(
+            "active",
+            json!({"markdown": "a"}),
+            json!({"markdown": "b", REVISED_KEY: lost}),
+        );
+        let r = revision_plan(&design, "b", "retry", "x", at()).unwrap();
+        let job = r.job_write.expect("the job's copy is still owed");
+        assert_eq!(job.patch["markdown"], "b");
+        assert_eq!(job.patch[REVISIONS_KEY], json!([r.entry.clone()]));
+        assert_eq!(r.entry["revision"], 1);
+        assert_eq!(r.step_write.2[REVISED_KEY], r.entry);
+    }
+
+    use std::sync::Arc;
+
+    use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
+    use boss_jobs::JobsRepository;
+    use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
+
+    /// The bundled design-doc protocol's review step, as the registry
+    /// reads it: its declared fields (which of them are filer context is
+    /// what the step door judges an agent's write by) and its
+    /// metadata_defaults (`human_presentation` rides every review).
+    /// Read from the bundle, never retyped, so the fixture's step is the
+    /// row's and the door's judgement is the one production makes (car
+    /// edb71bb0 review F3: a field-less fixture step let F1 pass green).
+    fn bundled_review_spec() -> boss_jobs::registry::StepSpec {
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .find(|w| w.kind == "design-doc")
+            .expect("the bundle carries design-doc")
+            .steps
+            .into_iter()
+            .find(|s| s.kind == "review-design")
+            .expect("design-doc carries a review-design step")
+    }
+
+    async fn serve_design(
+        review_status: StepStatus,
+    ) -> (
+        String,
+        Arc<boss_jobs::InMemoryJobs>,
+        Arc<boss_testing::RecordingEventBus>,
+        Job,
+    ) {
+        serve_design_asked(review_status, None).await
+    }
+
+    /// `asked`: who the open review stands asked of, as `boss step
+    /// ask-human` leaves it — the person holds the step and the
+    /// nomination names them. `None` is a review nobody was asked.
+    async fn serve_design_asked(
+        review_status: StepStatus,
+        asked: Option<&str>,
+    ) -> (
+        String,
+        Arc<boss_jobs::InMemoryJobs>,
+        Arc<boss_testing::RecordingEventBus>,
+        Job,
+    ) {
+        let jobs = Arc::new(boss_jobs::InMemoryJobs::new());
+        let job = Job {
+            id: JobId::from_uuid(uuid::Uuid::parse_str(DESIGN).unwrap()),
+            kind: "design-doc".into(),
+            workflow_version: 1,
+            subject: Subject::new("custom", "boss-platform"),
+            title: "A design".into(),
+            owner_id: "emp-1".into(),
+            status: JobStatus::Open,
+            priority: Priority::Standard,
+            opened_on: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            opened_at: None,
+            due_on: None,
+            closed_on: None,
+            metadata: json!({ "title": "A design", "markdown": "# v1\n\nD1 only." }),
+            tags: vec![],
+            partition: boss_core::partition::Partition::Real,
+        };
+        jobs.create_job(&job).await.unwrap();
+        let mut review = Step::new(job.id, "review-design", "Review the design", 0);
+        review.id = StepId::from_uuid(uuid::Uuid::parse_str(REVIEW).unwrap());
+        review.spec_slug = Some("review".into());
+        review.status = review_status;
+        let spec = bundled_review_spec();
+        review.fields = spec.fields.clone();
+        review.metadata = json!({
+            "title": "A design", "markdown": "# v1\n\nD1 only.", "resolutions": [],
+            "questions": [{ "anchor": "D1", "title": "First?", "proposal": "Yes." }],
+            "doc_path": "", "authority_role": "platform-admin",
+            "human_presentation": spec.metadata_defaults["human_presentation"].clone(),
+        });
+        if let Some(person) = asked {
+            review.assignee_id = Some(person.to_string());
+            review.metadata[boss_jobs::human_only::NOMINATION_KEY] = json!({
+                "assignee_id": person, "by": "agent-claude", "why": "the decision is theirs",
+            });
+        }
+        jobs.add_step(&review).await.unwrap();
+
+        let bus = boss_testing::RecordingEventBus::new();
+        let bus_dyn: Arc<dyn boss_core::port::EventBus> = bus.clone();
+        let publisher = boss_core::publisher::DomainPublisher::new(bus_dyn, "jobs");
+        let policy: Arc<dyn PolicyClient> = Arc::new(
+            FakePolicyClient::builder()
+                .allow(
+                    "platform-admin",
+                    Action::Update,
+                    Resource::job(),
+                    Scope::All,
+                )
+                .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+                .allow(
+                    "platform-admin",
+                    Action::Update,
+                    Resource::step(),
+                    Scope::All,
+                )
+                .allow("platform-admin", Action::Read, Resource::step(), Scope::All)
+                .build(),
+        );
+        let app = boss_jobs::http::router(boss_jobs::http::JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            publisher,
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), jobs, bus, job)
+    }
+
+    fn reviser() -> Option<crate::identity::Caller> {
+        Some(crate::identity::Caller {
+            id: "claude@algedonic.dev".into(),
+            source: crate::identity::Source::Env,
+        })
+    }
+
+    /// The packet's finish line: revise an open design, then read the
+    /// event, both copies equal, and the review marked changed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revising_an_open_design_writes_both_copies_records_it_and_marks_the_review() {
+        let (base, jobs, bus, job) = serve_design(StepStatus::Active).await;
+        let wire = crate::steps::Wire::at(base, reviser()).unwrap();
+        let v2 = "# v2\n\nD1, and D9 folded in.";
+        let out = revise(&wire, &DESIGN[..8], v2, "fold D9 at David's direction")
+            .await
+            .expect("revised");
+        assert!(out.contains("revision 1"), "{out}");
+
+        let stored = jobs.get_job(&job.id).await.unwrap().unwrap();
+        let review = jobs
+            .get_step(&StepId::from_uuid(uuid::Uuid::parse_str(REVIEW).unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        // Both copies equal, and equal to what was sent.
+        assert_eq!(stored.metadata["markdown"], v2);
+        assert_eq!(review.metadata["markdown"], v2);
+        // The revision is on the record, naming the text it replaced.
+        let entry = &stored.metadata[REVISIONS_KEY][0];
+        assert_eq!(
+            entry["previous_sha256"],
+            json!(sha256_hex("# v1\n\nD1 only."))
+        );
+        assert_eq!(entry["sha256"], json!(sha256_hex(v2)));
+        assert_eq!(entry["by"], "claude@algedonic.dev");
+        // The review is marked changed, and kept every key it held.
+        assert_eq!(&review.metadata[REVISED_KEY], entry);
+        assert_eq!(review.metadata["authority_role"], "platform-admin");
+        assert_eq!(review.metadata["resolutions"], json!([]));
+        // The event: the audit record carries the revision entry. The
+        // conditional door records it in the write's own transaction
+        // (the in-memory outbox here; the Pg adapter's in-tx recording
+        // in production), the step merge on the bus.
+        let events: Vec<_> = jobs
+            .recorded_events()
+            .into_iter()
+            .chain(bus.events())
+            .collect();
+        let carried = events
+            .iter()
+            .any(|e| e.payload.to_string().contains(&sha256_hex(v2)));
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert!(carried, "no event carries the revision: {kinds:?}");
+
+        // A second revision appends, conditional on the first.
+        let out = revise(&wire, DESIGN, "# v3", "one more")
+            .await
+            .expect("revised again");
+        assert!(out.contains("revision 2"), "{out}");
+        let stored = jobs.get_job(&job.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.metadata[REVISIONS_KEY][1]["previous_sha256"],
+            json!(sha256_hex(v2))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_design_whose_review_completed_is_refused_with_nothing_written() {
+        let (base, jobs, _bus, job) = serve_design(StepStatus::Completed).await;
+        let wire = crate::steps::Wire::at(base, reviser()).unwrap();
+        let err = revise(&wire, DESIGN, "# v2", "too late")
+            .await
+            .expect_err("a decided review is frozen");
+        assert!(err.to_string().contains("completed"), "{err}");
+        let stored = jobs.get_job(&job.id).await.unwrap().unwrap();
+        assert_eq!(stored.metadata["markdown"], "# v1\n\nD1 only.");
+        assert!(stored.metadata.get(REVISIONS_KEY).is_none());
+    }
+
+    fn signed_as(id: &str) -> Option<crate::identity::Caller> {
+        Some(crate::identity::Caller {
+            id: id.into(),
+            source: crate::identity::Source::Env,
+        })
+    }
+
+    async fn both_copies(jobs: &boss_jobs::InMemoryJobs, job: &Job) -> (Value, Value) {
+        let stored = jobs.get_job(&job.id).await.unwrap().unwrap();
+        let review = jobs
+            .get_step(&StepId::from_uuid(uuid::Uuid::parse_str(REVIEW).unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        (stored.metadata, review.metadata)
+    }
+
+    /// Car edb71bb0 review F1, the item's own case: a review asked of a
+    /// person (`boss step ask-human`) is that person's record, and the
+    /// step door refuses an agent every key that is not context. The
+    /// agent's revision must then leave BOTH copies as they were — the
+    /// job written first and the step refused left the job saying
+    /// "revision 1" while the person read the old text unmarked, and the
+    /// printed recovery ("run it again") met the same refusal forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_revision_of_a_review_asked_of_a_person_writes_nothing_on_either_copy() {
+        let (base, jobs, _bus, job) =
+            serve_design_asked(StepStatus::Active, Some("emp-david")).await;
+        let wire = crate::steps::Wire::at(base, signed_as("agent-claude")).unwrap();
+        for attempt in ["first", "re-run, as an operator would"] {
+            let err = revise(&wire, DESIGN, "# v2\n\nD9 folded.", "fold D9")
+                .await
+                .expect_err("the step door refuses an agent the person's record");
+            let said = format!("{err:#}");
+            assert!(said.contains("nothing was written"), "{attempt}: {said}");
+            let (job_md, step_md) = both_copies(&jobs, &job).await;
+            assert_eq!(job_md["markdown"], "# v1\n\nD1 only.", "{attempt}");
+            assert!(job_md.get(REVISIONS_KEY).is_none(), "{attempt}");
+            assert_eq!(step_md["markdown"], "# v1\n\nD1 only.", "{attempt}");
+            assert!(step_md.get(REVISED_KEY).is_none(), "{attempt}");
+        }
+    }
+
+    /// The person a review is asked of revises it like anyone: both
+    /// copies read the new text and the review is marked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_person_a_review_is_asked_of_revises_it() {
+        let (base, jobs, _bus, job) =
+            serve_design_asked(StepStatus::Active, Some("emp-david")).await;
+        let wire = crate::steps::Wire::at(base, signed_as("emp-david")).unwrap();
+        let out = revise(&wire, DESIGN, "# v2\n\nD9 folded.", "fold D9")
+            .await
+            .expect("a person writes their own record");
+        assert!(out.contains("revision 1"), "{out}");
+        let (job_md, step_md) = both_copies(&jobs, &job).await;
+        assert_eq!(job_md["markdown"], "# v2\n\nD9 folded.");
+        assert_eq!(step_md["markdown"], "# v2\n\nD9 folded.");
+        assert_eq!(step_md[REVISED_KEY], job_md[REVISIONS_KEY][0]);
     }
 }

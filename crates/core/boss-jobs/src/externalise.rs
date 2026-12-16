@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 use boss_core::{
     event::Event,
-    evidence::{Encoding, EvidenceError, EvidenceRef},
+    evidence::{Encoding, EvidenceError, EvidenceRef, EvidenceStore},
     job::Job,
     publisher::EventStamp,
 };
@@ -68,6 +68,68 @@ pub enum Disagreement {
     DeclaredKey(String),
     #[error("pinned job metadata contract refused the externalisation: {0}")]
     MetadataContract(String),
+    #[error("key {key:?}'s reference names an artifact the file store refutes: {error}")]
+    Artifact { key: String, error: EvidenceError },
+}
+
+/// What reading an externalisation's moved references back from the
+/// file store found ([`read_back`], backlog 065b9d3c).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadBack {
+    /// Every moved key's file was read and hashes to its reference.
+    Read,
+    /// The store answered for a key, and the answer refutes its
+    /// reference: it holds no such file, or other bytes under it.
+    Refuted(Disagreement),
+    /// No store was given, or one could not be read: nothing is known
+    /// about the artifacts, which is not a pass.
+    Unknown(String),
+}
+
+/// Read each moved key's reference back from `store` and verify the
+/// bytes it returns (backlog 065b9d3c).
+///
+/// WHY. [`judge`] proves a reference names exactly the bytes of the value
+/// it replaced; it never opens the store, so a reference to a file never
+/// stored, detached or collected judged kept, and the replay reported it
+/// verified. Only a read of the file says the original is still there.
+pub async fn read_back(
+    store: Option<&dyn EvidenceStore>,
+    after: &Value,
+    moved: &[String],
+) -> ReadBack {
+    let Some(store) = store else {
+        return ReadBack::Unknown("no file store was given to this replay".into());
+    };
+    // A refutation of any key outweighs an unread one: it is a finding,
+    // and the unread key stays unknown either way.
+    let mut unread = Vec::new();
+    for key in moved {
+        let reference = match json_reference(key, after.get(key)) {
+            Ok(reference) => reference,
+            Err(disagreement) => return ReadBack::Refuted(disagreement),
+        };
+        match reference.read(store).await {
+            Ok(_) => {}
+            Err(EvidenceError::Unreadable { file_id, reason }) => {
+                unread.push(format!("key {key:?} (file {file_id}): {reason}"));
+            }
+            Err(error) => {
+                return ReadBack::Refuted(Disagreement::Artifact {
+                    key: key.clone(),
+                    error,
+                });
+            }
+        }
+    }
+    if unread.is_empty() {
+        ReadBack::Read
+    } else {
+        ReadBack::Unknown(format!(
+            "the file store did not answer for {}",
+            unread.join("; ")
+        ))
+    }
 }
 
 /// The keys an externalisation event's payload lists under
@@ -346,6 +408,8 @@ const RESERVED: &[&str] = &[
     crate::repin::REPINS_KEY,
     crate::opened_by::OPENED_BY_KEY,
     crate::execution_inputs::CLASSIFICATIONS_KEY,
+    crate::flags::FLAGS_KEY,
+    crate::execution_inputs::RUN_RECORD_KEY,
     crate::priority::PRIORITY_CHANGES_KEY,
     crate::resources::RUN_PROFILE_KEY,
     crate::gate_handoff::KEY,
@@ -441,10 +505,29 @@ fn held(protocol: &PinnedProtocol, key: &str) -> Option<DoorRefusal> {
     }
 }
 
-/// What the packet's ordinary state event encodes to now.
+/// `stamp` moved to the last nanosecond of its own second, for MEASURING
+/// a packet, never for an event that is stored. A stored stamp's fraction
+/// is 0, 3, 6 or 9 digits (chrono's AutoSi drops trailing zeros), so an
+/// unchanged packet measured under two live stamps differed by 3 bytes
+/// whenever one landed on a whole microsecond — a survey and the answer
+/// after a move disagreed, and main's full gate went red at 3a92123c
+/// (backlog b20ef71a; the boss-cli twin 2f678bd0). Nine digits is the
+/// widest the stamp ever encodes, so the measure is one number for one
+/// packet and never under what any stamp would store.
+pub(crate) fn at_widest(stamp: &EventStamp) -> EventStamp {
+    use chrono::Timelike;
+    let mut widest = stamp.clone();
+    widest.timestamp = stamp
+        .timestamp
+        .with_nanosecond(999_999_999)
+        .unwrap_or(stamp.timestamp);
+    widest
+}
+
+/// What the packet's ordinary state event encodes to now, measured at
+/// [`at_widest`].
 fn event_bytes(current: &Job, stamp: &EventStamp) -> Result<usize, PreparationError> {
-    let event = stamp
-        .clone()
+    let event = at_widest(stamp)
         .with_partition(current.partition)
         .event(crate::events::JOB_UPDATED, serde_json::to_value(current)?);
     Ok(boss_events::outbox::encoded_len(&event).unwrap_or(usize::MAX))
@@ -802,6 +885,77 @@ mod tests {
         ));
     }
 
+    /// An unchanged packet measures the same whatever instant it is
+    /// measured at. A stored stamp's fraction is 0, 3, 6 or 9 digits
+    /// (chrono's AutoSi drops trailing zeros), so two reads of one
+    /// packet differed by 3 bytes when one stamp landed on a whole
+    /// microsecond: main went red on 307003 against 307006 (backlog
+    /// b20ef71a; the boss-cli twin is 2f678bd0). The door measures at
+    /// the widest fraction, so its number is never under what any
+    /// stamp would store.
+    #[test]
+    fn an_unchanged_packet_measures_the_same_under_every_stamp() {
+        use boss_events::outbox::encoded_len;
+        use chrono::TimeZone;
+
+        let (current, stamp) = job_with_evidence();
+        let protocol = PinnedProtocol {
+            schema: Value::Null,
+            steps: String::new(),
+        };
+        let second = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 12, 6, 57, 40)
+            .unwrap();
+        let stamps = [
+            ("a whole second", second),
+            (
+                "a whole millisecond",
+                second + chrono::Duration::milliseconds(156),
+            ),
+            (
+                "a whole microsecond",
+                second + chrono::Duration::microseconds(156_545),
+            ),
+            (
+                "an odd nanosecond",
+                second + chrono::Duration::nanoseconds(156_545_881),
+            ),
+        ];
+        let stored: Vec<usize> = stamps
+            .iter()
+            .map(|(_, at)| {
+                let event = stamp
+                    .clone()
+                    .with_timestamp(*at)
+                    .with_partition(current.partition)
+                    .event(
+                        crate::events::JOB_UPDATED,
+                        serde_json::to_value(&current).unwrap(),
+                    );
+                encoded_len(&event).unwrap()
+            })
+            .collect();
+        // The mechanism: what a stamp STORES varies with its digits.
+        let widest = stored[3];
+        assert_eq!(
+            [widest - stored[0], widest - stored[1], widest - stored[2]],
+            [10, 6, 3],
+            "{stored:?}"
+        );
+        for (name, at) in stamps {
+            let stamp = stamp.clone().with_timestamp(at);
+            let measured = survey(Some(&protocol), &current, &stamp)
+                .unwrap()
+                .event_bytes;
+            assert_eq!(measured, widest, "the survey, at {name}");
+            assert_eq!(
+                event_bytes(&current, &stamp).unwrap(),
+                widest,
+                "the door's own measure, at {name}"
+            );
+        }
+    }
+
     #[test]
     fn the_write_plan_replaces_only_selected_values_in_key_order() {
         let current = before();
@@ -1081,6 +1235,155 @@ mod tests {
             judge(&before(), &after, &moved(&["receipt", "receipt"])),
             Err(Disagreement::Repeated("receipt".into()))
         );
+    }
+
+    /// The file store in memory: what it holds, and whether it answers.
+    #[derive(Default)]
+    struct Files {
+        held: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<u8>>>,
+        dark: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceStore for Files {
+        async fn put(
+            &self,
+            bytes: &[u8],
+            _: &str,
+        ) -> Result<boss_core::evidence::Stored, boss_core::evidence::PutRefusal> {
+            let file_id = uuid::Uuid::new_v4();
+            self.held.lock().unwrap().insert(file_id, bytes.to_vec());
+            Ok(boss_core::evidence::Stored {
+                file_id,
+                sha256: sha256_hex(bytes),
+                size_bytes: bytes.len() as u64,
+            })
+        }
+        async fn get(
+            &self,
+            file_id: uuid::Uuid,
+        ) -> Result<Vec<u8>, boss_core::evidence::GetRefusal> {
+            if self.dark {
+                return Err(boss_core::evidence::GetRefusal::Unreadable(
+                    "GET /api/files -> 503".into(),
+                ));
+            }
+            self.held
+                .lock()
+                .unwrap()
+                .get(&file_id)
+                .cloned()
+                .ok_or_else(|| {
+                    boss_core::evidence::GetRefusal::Absent("GET /api/files -> 404".into())
+                })
+        }
+    }
+
+    /// `before()` with `keys` swapped for references a writer stored in
+    /// `files`, read back and verified.
+    async fn stored_in(files: &Files, keys: &[&str]) -> Value {
+        let mut after = before();
+        for key in keys {
+            let reference = boss_core::evidence::externalise_json(files, &after[*key])
+                .await
+                .unwrap();
+            after[*key] = reference.to_value();
+        }
+        after
+    }
+
+    #[tokio::test]
+    async fn each_moved_file_that_reads_back_equal_is_read() {
+        let files = Files::default();
+        let after = stored_in(&files, &["receipt", "checkpoint"]).await;
+        let keys = moved(&["receipt", "checkpoint"]);
+        assert_eq!(judge(&before(), &after, &keys), Ok(()));
+        assert_eq!(read_back(Some(&files), &after, &keys).await, ReadBack::Read);
+    }
+
+    /// The defect (backlog 065b9d3c): a reference whose hash names the
+    /// original exactly but whose file was never stored judged kept, and
+    /// nothing read the store to say otherwise.
+    #[tokio::test]
+    async fn a_reference_to_a_file_the_store_does_not_hold_is_refuted_by_name() {
+        let files = Files::default();
+        let mut after = stored_in(&files, &["checkpoint"]).await;
+        after["receipt"] = reference_to(&before()["receipt"]);
+        let keys = moved(&["checkpoint", "receipt"]);
+        assert_eq!(
+            judge(&before(), &after, &keys),
+            Ok(()),
+            "the hash alone cannot see it"
+        );
+        let missing = EvidenceRef::from_value(&after["receipt"])
+            .unwrap()
+            .unwrap()
+            .file_id;
+        let found = read_back(Some(&files), &after, &keys).await;
+        let ReadBack::Refuted(Disagreement::Artifact { key, error }) = &found else {
+            panic!("a file the store does not hold is refuted, not {found:?}");
+        };
+        assert_eq!(key, "receipt");
+        assert_eq!(
+            error,
+            &EvidenceError::Absent {
+                file_id: missing,
+                reason: "GET /api/files -> 404".into()
+            }
+        );
+        let ReadBack::Refuted(said) = found else {
+            unreachable!()
+        };
+        assert!(
+            said.to_string().contains("\"receipt\"")
+                && said.to_string().contains(&missing.to_string()),
+            "the refusal names the key and the file: {said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_holds_other_bytes_is_refuted_as_a_mismatch() {
+        let files = Files::default();
+        let after = stored_in(&files, &["receipt"]).await;
+        let file_id = EvidenceRef::from_value(&after["receipt"])
+            .unwrap()
+            .unwrap()
+            .file_id;
+        files
+            .held
+            .lock()
+            .unwrap()
+            .insert(file_id, b"\"not the original\"".to_vec());
+        let found = read_back(Some(&files), &after, &moved(&["receipt"])).await;
+        assert!(
+            matches!(
+                &found,
+                ReadBack::Refuted(Disagreement::Artifact {
+                    key,
+                    error: EvidenceError::Mismatch { file_id: named, .. },
+                }) if key == "receipt" && *named == file_id
+            ),
+            "{found:?}"
+        );
+    }
+
+    /// An unreadable store, or none at all, says nothing about the
+    /// artifacts: UNKNOWN, never read and never refuted.
+    #[tokio::test]
+    async fn an_unreadable_store_or_none_is_unknown_never_read() {
+        let files = Files::default();
+        let after = stored_in(&files, &["receipt"]).await;
+        let keys = moved(&["receipt"]);
+        let dark = Files {
+            dark: true,
+            ..Files::default()
+        };
+        for found in [
+            read_back(Some(&dark), &after, &keys).await,
+            read_back(None, &after, &keys).await,
+        ] {
+            assert!(matches!(found, ReadBack::Unknown(_)), "{found:?}");
+        }
     }
 
     #[test]

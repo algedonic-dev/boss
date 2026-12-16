@@ -422,9 +422,11 @@ boss_testing::adapters_agree! {
         open_claim_legacy_packet_opening_is_explicitly_null,
         open_claim_missing_run_and_station_are_named_not_inferred,
         open_claim_context_follows_the_latest_holder_and_keeps_the_opening,
+        a_close_over_the_bound_ends_its_packets_claims,
         every_claim_holder_resolves_to_exactly_one_executor_kind,
         unknown_resource_kinds_are_counted_and_make_every_pool_attention,
         both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registry_keys,
+        a_kept_slot_refusal_is_counted_under_its_own_reason_and_never_stops_the_history,
         exact_reservations_and_releases_are_generation_bound_vectors,
         a_changed_original_transaction_is_refused_without_mutating_visible_rows,
         unknown_capacity_is_attention_and_exact_string_capacity_survives_a_republish,
@@ -442,6 +444,7 @@ boss_testing::adapters_agree! {
         an_old_consumer_reads_the_allocations_of_a_live_version_two_claim,
         a_live_version_three_claim_answers_its_split_which_needs_the_reader_of_1867,
         retention_reclaims_a_transaction_group_once_its_last_fact_is_pruned,
+        a_finished_job_goes_whole_once_its_last_step_is_past_retention,
     }
 }
 
@@ -1316,6 +1319,88 @@ async fn open_claim_context_follows_the_latest_holder_and_keeps_the_opening<H: C
     );
 }
 
+/// What an over-bound close records (backlog 0dae5378): a delta, so it
+/// names the packet and its new status and carries none of the row, the
+/// opening included.
+fn close_over_the_bound() -> serde_json::Value {
+    json!({
+        "id": "context-job", "status": "closed", "closed_on": "2027-01-15",
+        "merged": {"outcome": "completed"}, "row_sha256": "0".repeat(64),
+        "row_bytes": 984_000, "whole_row_event_bytes": 984_200, "bound": 983_040,
+    })
+}
+
+/// The close of a packet too large for one event is a close here too
+/// (backlog 0dae5378). The console read only the whole-row kinds, so a
+/// packet closed over the bound kept its last `open` in the projection.
+async fn a_close_over_the_bound_ends_its_packets_claims<H: ClaimsHistory>(history: &H, _: &str) {
+    context_fixture(history, true, Some("run-one")).await;
+    let close = fact(
+        3,
+        boss_jobs::events::JOB_CLOSED_OVER_BOUND,
+        close_over_the_bound(),
+    );
+    let at = close.recorded_at;
+    assert_eq!(
+        history.read(24, at).await.unwrap().claims.len(),
+        1,
+        "the control: the packet's claim is open before its close"
+    );
+    history
+        .materialize(&HistoryBatch {
+            through: 3,
+            through_at: at,
+            facts: vec![close],
+        })
+        .await
+        .unwrap();
+    assert!(
+        history.read(24, at).await.unwrap().claims.is_empty(),
+        "the packet's bounded close did not reach the claims console"
+    );
+}
+
+/// The same close off the audit log (backlog 0dae5378): the native source
+/// selects the kind, and the packet's row takes the close's status beside
+/// the opening the earlier state event recorded, which the delta carries
+/// no copy of. Advanced twice, so the close finds that row in Postgres
+/// rather than in its own batch, then rebuilt in one batch.
+#[tokio::test]
+async fn the_native_source_folds_a_close_over_the_bound_onto_its_packet() {
+    let db = boss_testing::TestDb::new().await;
+    let history = PgClaimsHistory::for_fold_fixture(db.pool.clone());
+    for (kind, payload) in [
+        (
+            boss_jobs::events::JOB_CREATED,
+            json!({"id":"context-job","status":"open","opened_at":"2027-01-14T08:00:00Z"}),
+        ),
+        (
+            boss_jobs::events::JOB_CLOSED_OVER_BOUND,
+            close_over_the_bound(),
+        ),
+    ] {
+        sqlx::query("INSERT INTO audit_log(event_id,timestamp,source,kind,payload) VALUES($1,now(),'jobs',$2,$3)").bind(uuid::Uuid::new_v4()).bind(kind).bind(payload).execute(&db.pool).await.unwrap();
+        boss_jobs::claims_console::source::advance_native_once(&history, &db.pool, 1024)
+            .await
+            .unwrap();
+    }
+    let closed = json!({"status":"closed","packet_opened_at":"2027-01-14T08:00:00Z"});
+    let current = "SELECT c.body FROM jobs_claim_history_current c JOIN jobs_claim_history_head h USING(generation) WHERE c.kind='job' AND c.key='context-job'";
+    let folded: serde_json::Value = sqlx::query_scalar(current)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(folded, closed);
+    boss_jobs::claims_console::source::rebuild_native_with(&history, &db.pool)
+        .await
+        .unwrap();
+    let rebuilt: serde_json::Value = sqlx::query_scalar(current)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, closed);
+}
+
 /// The false-fourth-kind check over the claims history (factory taxonomy
 /// M1, backlog 3ff2ef60): every holder an open claim names resolves to
 /// exactly one executor kind. A claim the door recorded carries its kind
@@ -1595,7 +1680,8 @@ async fn bounded_retention_reclaims_in_passes_without_losing_current_state<H: Cl
         })
         .await
         .unwrap();
-    let current = history.read(24, now).await.unwrap();
+    let mut current = history.read(24, now).await.unwrap();
+    assert_eq!(current.projection.retention, Default::default());
     let cursor = history.cursor().await.unwrap();
     let mut deleted = 0;
     let mut completed = false;
@@ -1613,6 +1699,12 @@ async fn bounded_retention_reclaims_in_passes_without_losing_current_state<H: Cl
         deleted >= 9,
         "four facts, three closed row versions and both closed current entities must actually be reclaimed"
     );
+    // The last pass found nothing expired, and the reading says when.
+    current.projection.retention.drained_at =
+        Some(history.read(24, now).await.unwrap().projection.retention)
+            .and_then(|r| r.drained_at)
+            .filter(|at| (*at - now).abs() < chrono::Duration::milliseconds(1));
+    assert!(current.projection.retention.drained_at.is_some());
     assert_eq!(history.read(24, now).await.unwrap(), current);
     assert!(history.prune(cursor, now, 0).await.is_err());
 }
@@ -2160,12 +2252,99 @@ async fn both_refusal_doors_share_one_attempt_count_and_binding_ties_use_registr
         vec![("ram_gb", 1), ("vcpu", 1)]
     );
     assert_eq!(reading.binding.as_deref(), Some("ram_gb"));
+    let pools = serde_json::to_value(&reading.pools).unwrap();
+    for pool in pools.as_array().unwrap() {
+        assert_eq!(pool["refusals_by_reason"], json!({"capacity-exhausted": 1}));
+    }
     history.materialize(&batch).await.unwrap();
     assert_eq!(
         history.read(24, at).await.unwrap(),
         reading,
         "replay cannot count the same immutable attempt twice"
     );
+}
+
+/// A KEPT SLOT'S REFUSAL MUST NOT DARK THE CLAIMS READ (backlog e88ca65c).
+/// The fold re-judges each refusal from its demands, and this one is
+/// decided on the line's books before any demand is planned, so its
+/// `observed` is empty and its evidence is `kept`. Re-judged by plan()
+/// alone it was an unreadable fact, and the history stops at the batch
+/// that holds one: `GET /api/claims`, and every reader of it, answers
+/// nothing from the first builder refused the slot. It folds, counted
+/// apart from exhaustion; numbers that do not refuse are still unread.
+async fn a_kept_slot_refusal_is_counted_under_its_own_reason_and_never_stops_the_history<
+    H: ClaimsHistory,
+>(
+    history: &H,
+    _: &str,
+) {
+    use boss_events::original_group::{GroupReference, OriginalGroup};
+    let job = uuid::Uuid::from_u128(300);
+    let step = uuid::Uuid::from_u128(301);
+    let refusal = |seq: i64, free: &str| {
+        let reason = json!({"pool":"vcpu","reason":"slot-kept","observed":[],
+            "kept":{"for_profiles":["reviewer","tenant-reviewer"],"free":free,"asks":"2.5"}});
+        let state = json!({"id":step,"job_id":job,"status":"ready",
+            "metadata":{"waiting_on":{"resource":"vcpu","reason":"slot-kept"}}});
+        let mut refused = fact(
+            seq,
+            boss_jobs::flow_resources::REFUSED,
+            json!({"job_id":job,"step_id":step,"reason":reason,"step":state}),
+        );
+        let ids = vec![refused.event_id];
+        refused.original_group = Some(OriginalGroup {
+            reference: GroupReference {
+                id: uuid::Uuid::from_u128(seq as u128),
+                schema_version: 1,
+                event_count: 1,
+                member_hash: OriginalGroup::roster_hash(&ids),
+            },
+            event_ids: ids,
+            audit_sequences: vec![Some(seq)],
+            complete: true,
+        });
+        refused
+    };
+    let batch = |facts: Vec<SequencedFact>| {
+        let last = facts.last().unwrap();
+        HistoryBatch {
+            through: last.seq,
+            through_at: last.recorded_at,
+            facts,
+        }
+    };
+    let kept = refusal(3, "3.5");
+    let at = kept.recorded_at;
+    history
+        .materialize(&batch(vec![
+            fact(
+                1,
+                "jobs.pool.published",
+                pool(json!({"state":"configured","amount":"32"})),
+            ),
+            fact(2, "jobs.job.created", json!({"id":job,"status":"open"})),
+            kept,
+        ]))
+        .await
+        .expect("a kept slot's refusal folds");
+    let reading = history.read(24, at).await.unwrap();
+    let pools = serde_json::to_value(&reading.pools).unwrap();
+    assert_eq!(
+        pools[0]["refusals_by_reason"],
+        json!({"slot-kept": 1}),
+        "{pools}"
+    );
+    // 2.4 free holds no claim of 2.5 and 5 leaves a slot after it: neither
+    // is a kept slot's refusal, so the record is refused, not counted.
+    for free in ["2.4", "5"] {
+        assert!(
+            history
+                .materialize(&batch(vec![refusal(4, free)]))
+                .await
+                .is_err(),
+            "{free} free does not refuse 2.5 for a kept slot"
+        );
+    }
 }
 
 async fn exact_reservations_and_releases_are_generation_bound_vectors<H: ClaimsHistory>(
@@ -2376,7 +2555,7 @@ async fn unbilled_active_steps_are_visible_until_they_exit<H: ClaimsHistory>(his
     );
     assert_eq!(
         wire["claims"][0]["lease_unavailable"],
-        "leases arrive with car 2b"
+        "a claim with no resource acquisition holds no units and has no lease"
     );
     let completed = fact(
         3,
@@ -2588,4 +2767,243 @@ async fn retention_reclaims_a_transaction_group_once_its_last_fact_is_pruned<H: 
     assert_eq!(history.prune(cursor, retained(8), 1024).await.unwrap(), 0);
     let head = history.read(24, retained(8)).await.unwrap();
     assert_eq!((head.as_of, head.as_of_at), (9, at(9)));
+}
+
+/// Backlog b8622460: what retention lets go of, pass by pass, the same in
+/// both adapters. Job A closed and every step of it is old; job B closed at
+/// the same time, but one of its steps was written much later; job C is
+/// open. Superseded versions go for all three. A goes whole, B waits whole
+/// until its late step is past retention too, and C keeps its newest
+/// versions for as long as it is open. The head read never changes.
+async fn a_finished_job_goes_whole_once_its_last_step_is_past_retention<H: ClaimsHistory>(
+    history: &H,
+    _: &str,
+) {
+    let start = fact(1, "ignored", json!({})).recorded_at;
+    let hours = chrono::Duration::hours;
+    let id = |n: u128| uuid::Uuid::from_u128(n);
+    let job = |n: u128, status: &str| json!({"id":id(n),"status":status});
+    let step = |n: u128, of: u128, status: &str| json!({"id":id(n),"job_id":id(of),"status":status,"assignee_id":"emp-a","metadata":{}});
+    let facts: Vec<SequencedFact> = [
+        (0, "jobs.job.created", job(9501, "open")),
+        (0, "jobs.job.created", job(9502, "open")),
+        (0, "jobs.job.created", job(9503, "open")),
+        (1, "jobs.step.updated", step(9511, 9501, "pending")),
+        (1, "jobs.step.updated", step(9521, 9502, "pending")),
+        (1, "jobs.step.updated", step(9531, 9503, "pending")),
+        (2, "jobs.step.updated", step(9511, 9501, "completed")),
+        (2, "jobs.step.updated", step(9531, 9503, "active")),
+        (3, "jobs.job.updated", job(9501, "closed")),
+        (3, "jobs.job.updated", job(9502, "closed")),
+        (50, "jobs.step.updated", step(9521, 9502, "completed")),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, (hour, kind, payload))| {
+        let mut fact = fact(n as i64 + 1, kind, payload);
+        fact.recorded_at = start + hours(hour);
+        fact.event_at = fact.recorded_at;
+        fact
+    })
+    .collect();
+    history
+        .materialize(&HistoryBatch {
+            through: 11,
+            through_at: start + hours(50),
+            facts,
+        })
+        .await
+        .unwrap();
+    let cursor = history.cursor().await.unwrap();
+    let read = history.read(24, start + hours(51)).await.unwrap().claims;
+    assert_eq!(read.len(), 1, "C's step is the one active claim");
+    let retained = |hour: i64| start + hours(168 + hour) + chrono::Duration::seconds(1);
+    let prune = async |hour| history.prune(cursor, retained(hour), 1024).await.unwrap();
+    // The versions superseded by hour 2: A's first step version and C's.
+    assert_eq!((prune(2).await, prune(2).await), (8 + 2, 0), "eight facts");
+    // Hour 3 closes A and B. Two facts and the jobs' two open versions, then
+    // A whole: its job and step, each one row and one current entity.
+    assert_eq!((prune(3).await, prune(3).await), (2 + 2 + 4, 0), "B waits");
+    assert_eq!(prune(49).await, 0, "B still waits for its late step");
+    // B's last fact, its step's first version, then B whole.
+    assert_eq!((prune(50).await, prune(50).await), (1 + 1 + 4, 0));
+    assert_eq!(
+        prune(5000).await,
+        0,
+        "an open job keeps its newest versions"
+    );
+    let after = history.read(24, retained(50)).await.unwrap();
+    assert_eq!(after.claims, read);
+    assert!(after.projection.retention.drained_at.is_some());
+}
+
+/// Backlog b8622460: one rule's failure cost every rule its work, because
+/// the pass was one transaction. Here every delete on the row versions is
+/// refused by the database. The facts and groups the same pass deleted stay
+/// deleted, the pass names the rules that failed, and the reading says so
+/// until a pass drains again.
+#[tokio::test]
+async fn a_refused_retention_rule_keeps_what_the_others_deleted_and_is_read() {
+    let db = boss_testing::TestDb::new().await;
+    let history = PgClaimsHistory::for_fold_fixture(db.pool.clone());
+    retention_reclaims_a_transaction_group_once_its_last_fact_is_pruned(&history, "").await;
+    let at = fact(9, "ignored", json!({})).recorded_at;
+    let now = at + chrono::Duration::hours(169);
+    let cursor = history.cursor().await.unwrap();
+    sqlx::query("INSERT INTO jobs_claim_history_rows VALUES(0,'job','old',1,$1,'{}'),(0,'job','old',2,$1,'{}')")
+        .bind(at - chrono::Duration::hours(1))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION refuse_the_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''planted refusal''; END'",
+        "CREATE TRIGGER refused BEFORE DELETE ON jobs_claim_history_rows FOR EACH ROW EXECUTE FUNCTION refuse_the_delete()",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let facts = async || {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM jobs_claim_history_facts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(facts().await, 1, "control: fact 9 stands, and has expired");
+    for pass in 1..=2 {
+        let error = history.prune(cursor, now, 1024).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("superseded row versions") && error.contains("planted refusal"),
+            "{error}"
+        );
+        assert!(!error.contains("facts:"), "only the refused rule: {error}");
+        assert_eq!(facts().await, 0, "the fact rule's work is kept");
+        let read = history.read(24, now).await.unwrap().projection.retention;
+        assert_eq!(read.refusals, pass);
+        assert!(read.refused_since.is_some());
+        assert!(read.refusal.unwrap().contains("superseded row versions"));
+    }
+    sqlx::query("DROP TRIGGER refused ON jobs_claim_history_rows")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(history.prune(cursor, now, 1024).await.unwrap(), 1);
+    let read = history.read(24, now).await.unwrap().projection.retention;
+    assert_eq!(
+        (read.refused_since, read.refusals, read.refusal),
+        (None, 0, None)
+    );
+    assert!(read.drained_at.is_some());
+}
+
+/// One station claim as the claim door writes it: its packet, its step and
+/// a selection receipt of about `bytes`, conserved in 128 KiB chunks, all in
+/// one producer transaction. Answers how many facts that was.
+async fn claim_with_a_heavy_receipt(db: &boss_testing::TestDb, bytes: usize) -> usize {
+    use sha2::Digest;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::Automation("claims-fixture".into()),
+    );
+    let job = boss_core::job::JobId::new();
+    let mut step = boss_core::job::Step::new(job, "task", "Heavy selection", 0);
+    step.status = boss_core::job::StepStatus::Active;
+    step.assignee_id = Some("agent-one".into());
+    let claim = stamp.event(boss_jobs::events::STATION_CLAIMED, json!({}));
+    let station = json!({"name":"engineering"});
+    let station_hash = hex::encode(sha2::Sha256::digest(boss_core::job::canonical_json_bytes(
+        &station,
+    )));
+    // Quotes, so the text weighs more on the wire than it is long, as a
+    // real receipt's JSON does.
+    let population: Vec<&str> = std::iter::repeat_n("candidate", bytes / 14).collect();
+    let receipt = boss_jobs::station_claim::SelectionReceipt::from_value(json!({
+        "version":2,"request_id":uuid::Uuid::new_v4(),"actor":"agent-one","event_id":claim.id,
+        "event_actor":claim.payload["_actor"],"station":station,"station_hash":station_hash,
+        "selected":{"job_id":job,"step_id":step.id},"claimed_step":step,
+        "selected_at":claim.timestamp,"population":population,
+    }))
+    .unwrap();
+    let mut events = vec![
+        stamp.event("jobs.job.created", json!({"id":job,"status":"open"})),
+        stamp.event("jobs.step.updated", serde_json::to_value(&step).unwrap()),
+    ];
+    events.extend(boss_jobs::selection_evidence::conserve(&receipt, claim, &stamp).unwrap());
+    let mut tx = db.pool.begin().await.unwrap();
+    for event in &events {
+        boss_events::outbox::record_event_in_tx(&mut tx, event)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    events.len()
+}
+
+/// Backlog 8a808611: on 2026-12-15 `/api/claims` stopped at sequence 8913702
+/// and stayed there. Five claims inside six minutes, each with a 2.1 MB
+/// selection receipt, weighed over the source's 8 MiB, which refused the
+/// whole batch and was asked for it again every five seconds. The receipt
+/// is also assembled a second time beside the chunks it came in, so a batch
+/// the tail had cut to 8 MiB still reached the history at 16. One claim here
+/// is over the bound alone, as a longer queue will one day make one.
+#[tokio::test]
+async fn a_stretch_of_heavy_claims_is_folded_in_steps_to_the_same_claims() {
+    use boss_jobs::claims_console::source::advance_native_once;
+    let db = boss_testing::TestDb::new().await;
+    let mut facts = Vec::new();
+    for bytes in [
+        1_800_000, 1_800_000, 5_000_000, 1_800_000, 1_800_000, 1_800_000,
+    ] {
+        facts.push(claim_with_a_heavy_receipt(&db, bytes).await);
+    }
+    let bus: std::sync::Arc<dyn boss_core::port::EventBus> = boss_testing::RecordingEventBus::new();
+    while boss_events::outbox::drain_outbox_once(&db.pool, &bus, 500)
+        .await
+        .unwrap()
+        .delivered
+        > 0
+    {}
+    let history = PgClaimsHistory::for_fold_fixture(db.pool.clone());
+    let mut steps = 0;
+    loop {
+        let from = history.cursor().await.unwrap().through;
+        let caught_up = advance_native_once(&history, &db.pool, 1024)
+            .await
+            .unwrap_or_else(|why| panic!("the fold stopped at {from}: {why}"));
+        assert!(history.cursor().await.unwrap().through > from);
+        steps += 1;
+        if caught_up {
+            break;
+        }
+    }
+    assert!(steps > 1, "the fixture must not fit one batch");
+    let folded = history.read(24, Utc::now()).await.unwrap();
+    assert_eq!(folded.claims.len(), facts.len());
+    assert!(
+        folded
+            .claims
+            .iter()
+            .all(|claim| serde_json::to_value(claim).unwrap()["station"] == "engineering"),
+        "every claim keeps the station its own receipt names: {:?}",
+        folded.claims
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs_claim_history_facts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept as usize,
+        facts.iter().sum::<usize>(),
+        "every fact once"
+    );
+    // One group at a time is the least any batch can hold: the same claims.
+    let single = InMemoryClaimsHistory::default();
+    for rows in &facts {
+        advance_native_once(&single, &db.pool, *rows as i64)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        single.read(24, Utc::now()).await.unwrap().claims,
+        folded.claims
+    );
 }

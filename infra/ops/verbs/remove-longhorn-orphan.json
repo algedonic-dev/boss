@@ -1,0 +1,33 @@
+{
+  "about": "MUTATING — remove ONE named Longhorn replica-data orphan on a Talos node, a control plane included (infra/forge/remove-longhorn-orphan.sh <node> <orphan> <plan_sha256>) through the forge's ops_kubectl door (the admin kubeconfig David placed, infra/estate/ops-credentials.sh). Filed as backlog 7aeae95b: alarm 95ef7f0e (disk_tight:cp-1) has had no reclaim door since 2026-11-10, and node-disk-usage names seven replica orphans on cp-1 beside about 106 GiB of nodefs nothing it reads accounts for (ops c968ecd6, 2026-12-13), each DataCleanable True, its volume whole without it. Deleting an orphans.longhorn.io object is Longhorn's own way to remove the directory: in v1.11.3 the owner's orphan controller deletes the data on the object's finalizer when DataCleanable is True, and otherwise removes the object and leaves the data. AUTHORISED PER RUN BY DAVID'S PASSKEY, as design 3627da44 Q1 decided (David, 2026-11-22: one named object per signed plan, fresh passkey per destructive run, control-plane targets refused until a separate scope decision and ownership evidence are recorded; no cleanup authorized by the decision itself), and as design 649827d1 Q1 then scoped the control planes (David, 2026-11-30: bytes a named controller disowns, such as a replica directory Longhorn lists under no volume; his passkey on each exact plan; one node per run; never while another control-plane member is NotReady; never etcd, Talos system paths or unattributed bytes): it declares requires_approval with the read-only plan-a-longhorn-orphan-removal (this script's --plan) as its plan_verb, so the runner renders the plan onto the request's approve step, runs this only after a passkey on the approvers list signs those bytes, and hands the script sha256 of the SIGNED plan; the script re-renders and deletes nothing unless today's plan hashes to it. Once applied the orphan is gone, so a second run of the same approval is refused: at most once. THE BOUND IS THE SCRIPT'S, NEVER A PARAM: the packet names the node and the orphan, never a disk, path or volume; the node must be a talos-worker or talos-control-plane, judged by the registry before any door opens, whose kind and address the cluster agrees on, and the orphan's own spec.nodeID; on a control plane, every control-plane Node, its own included, reads Ready=True, and each one's Ready is in the signed plan; the orphan is one object named orphan-<64 hex>, not being deleted, of type replica with a pvc-<uuid>-<8 hex> DataName; its controller owner is that node, DataCleanable True, Error not True, the Longhorn node Ready=True and reporting the orphan's non-empty DiskUUID at its DiskPath; no replica anywhere in the cluster names the directory, and none on the node names none; its volume is attached, robustness healthy, with its wanted count (one or more) of active healthy replicas under other named directories; Longhorn reads v1.11.3 — or nothing is done (exit 78). THE WRITE is ONE kubectl delete --raw of the named orphan whose DeleteOptions preconditions carry the uid and resourceVersion the write's own re-read listed, so an orphan replaced or written since is refused by the server, never deleted by name. No file is touched by this script; the directory is the controller's to remove. THE EFFECT IS READ BACK: every 10 s for up to 300 s, the orphan until NotFound; then after a 60 s settle once more, because a directory the controller failed to delete is recorded again under the same name, and a new uid there is a failure saying the data is NOT proven removed; then the volume, which must still read attached and healthy. Nodefs used before and after, from the kubelet's summary, is printed beside the effect and never as its proof: an orphan's bytes were never measured. Timeout 900: the plan's reads again (up to ~320 s with a first image pull and, on a control plane, the control-plane list), the delete (20 s), the 300 s wait, the 60 s settle, the volume and two summary reads (20 s each).",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-longhorn-orphan-removal",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/forge/remove-longhorn-orphan.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "orphan",
+      "pattern": "^orphan-[0-9a-f]{64}$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 900,
+  "effect": "^remove-longhorn-orphan: orphan-[0-9a-f]{64} on [a-z0-9-]+ removed — read back: NotFound, not recorded again after a [0-9]+s settle, and volume [a-z0-9-]+ attached and healthy \\(after [0-9]+s\\)$"
+}

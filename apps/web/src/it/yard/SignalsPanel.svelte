@@ -10,10 +10,11 @@
 
   type Props = Readonly<{
     signals: readonly Signal[];
+    gateRunsUnavailable: boolean;
     opsRequestsUnavailable: boolean;
     onopen: (packetId: string) => void;
   }>;
-  let { signals, opsRequestsUnavailable, onopen }: Props = $props();
+  let { signals, gateRunsUnavailable, opsRequestsUnavailable, onopen }: Props = $props();
 
   /** The instant as `HH:MM` (the header says UTC once), or the raw
    *  stamp when it is not one. */
@@ -25,6 +26,9 @@
   <small>{signals.length} newest · UTC</small>
 </h2>
 <div class="list">
+  {#if gateRunsUnavailable}
+    <span class="empty">Gate signals unavailable</span>
+  {/if}
   {#if opsRequestsUnavailable}
     <span class="empty">Ops request signals unavailable</span>
   {/if}
@@ -36,7 +40,7 @@
       </span>
     </button>
   {/each}
-  {#if signals.length === 0 && !opsRequestsUnavailable}
+  {#if signals.length === 0 && !gateRunsUnavailable && !opsRequestsUnavailable}
     <span class="empty">quiet — no stamped step in the window</span>
   {/if}
 </div>

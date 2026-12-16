@@ -1,7 +1,8 @@
-# A reviewer's CHANGES verdict returns its item's build to the item's
-# station as a repair candidate, rechecked at the claim door
+# A reviewer's CHANGES verdict returns its item's build to the car's
+# builder seat at once, as its repair, rechecked at the claim door
 # (backlog c2b21676, part 2 of eb86a174 "the factory routes stranded
-# work itself").
+# work itself"; the seat since be65f8ef). The name still says station:
+# the build stands ready at its station, nominated to that seat.
 #
 # WHAT HAPPENED. A CHANGES verdict woke one rule,
 # `release-a-held-car-on-its-reviewer-verdict`, whose release door
@@ -24,18 +25,25 @@
 # car's builder run, at the bound review head when present, and naming its
 # item as `backlog_item` or, for one piece of it, `partial_item`
 # (backlog 390f9e55). Then the item's `build`: an ACTIVE build whose
-# run edge names no OPEN run is released to `ready` and nobody's — the
-# state its station holds unplaced work in — with a
-# `returned_for_changes` note naming the review run, the car, the head
-# and its builder; a build already READY gets the note alone.
+# run edge names no OPEN run is released to `ready`, then NOMINATED to
+# the car's builder seat through the conditional nomination door, then
+# given a `returned_for_changes` note naming the review run, the car,
+# the head, its builder and the seat; a build already READY is
+# nominated and noted; one returned already and still nobody's is
+# nominated alone.
 #
-# WHY THE STATION AND NOT THE BUILDER'S NAME. The packet offered either.
-# The dispatcher nominates nobody (backlog e1eaf72b, David 2026-11-11:
-# work sits at the admission queue of a station, not at a name); the
-# builder's session may be gone, and the repair brief carries the
-# findings, the car, its branch and its head, so any builder the claim
-# admits can do the repair. The builder is named in the note for the
-# reader, not as an assignee.
+# WHY THE BUILDER'S SEAT, AT ONCE (be65f8ef, design 077a05c6 §4 #1,
+# David 2026-12-12). Until then the build went back nobody's, for any
+# builder to pull: a separate repair dispatch, and over the 61 CHANGES
+# cars landed in the week to 2026-12-12 it cost CHANGES → repair start
+# a median 50 min, a p90 of 8.8 h, 287 h in all. The seat is the car's
+# latest editor (the agent of the run its `agent_run` names, else
+# `built_by`), as the agents registry spells it; a pull seat takes a
+# step nominated to it where it stands. A builder no registry row names
+# is no seat, and its build stays at its station, nobody's, the note
+# saying why. This is not the matchmaker e1eaf72b retired: one step, to
+# the one seat that built the car it repairs, with the reason recorded
+# and no `automatic_assignment` key.
 #
 # An unbound candidate records requires_forge_head_check: the handler has
 # observed no forge head. Dispatch judges at the matching green when one
@@ -64,14 +72,18 @@ definition can declare it. Measured 2026-11-15 (backlog c2b21676):
 review run cc5a878a asked for changes on car 1d5379b5 at 20:04Z and
 item 76f89301's build stayed active on an actor whose run had closed,
 so the repair the door would admit was reachable only by a conductor
-reading the car. The reaction is a return to the station, never a
-nomination; the repair door (`boss dispatch`) judges the repair when
-the step is pulled. A bound review uses hold_sha; an unbound candidate
-is judged at a matching green, else the door's fresh double forge read.
-The door separately observes and rechecks the forge continuation before
-briefing an owed review repair. This station return grants no repair authority.
+reading the car. The reaction returns the build to the car's builder
+seat at once, a nomination through the conditional door (be65f8ef,
+design 077a05c6 §4 #1: CHANGES to repair start was p90 8.8 h while the
+build waited at its station for any builder); the repair door (`boss
+dispatch`) judges the repair when the step is pulled. A bound review uses
+hold_sha; an unbound candidate is judged at a matching green, else the
+door's fresh double forge read. The door separately observes and
+rechecks the forge continuation before briefing an owed review repair.
+This return grants no repair authority.
 """
-version = 3
+version = 5
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.updated"
 when = 'kind = "agent-run" AND metadata.review.car > "" AND metadata.review.verdict = "changes"'
 [[rule.do]]

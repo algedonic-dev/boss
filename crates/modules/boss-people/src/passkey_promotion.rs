@@ -867,6 +867,7 @@ mod tests {
             status: Some("active".into()),
             certifications: vec![],
             annual_salary_cents: None,
+            stations: None,
         };
         let stamp = EventStamp::new("people", ActorId::Automation("agent-codex".into()));
         let now = chrono::Utc::now();

@@ -780,11 +780,13 @@ mod tests {
             2,
             "still only one short retry"
         );
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
         assert!(
             stub.sent()
                 .iter()
                 .any(|(method, body)| method == "PUT /api/jobs/al-1/priority"
-                    && body["priority"] == "urgent"),
+                    && body["priority"] == urgent),
             "two distinct failed ticks must become urgent through the priority door: {:?}",
             stub.sent()
         );

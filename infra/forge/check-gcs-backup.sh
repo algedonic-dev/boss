@@ -93,6 +93,17 @@ jq_doc_file "$WORK/receipt.json" \
       and (.sha256 | test("^[a-f0-9]{64}$"))
       and .object_bytes > 0 and .downloaded_bytes == .object_bytes
       and .listed_pages >= 1 and .matching_dumps >= 1
-      and (.checked_at | type == "string" and length > 0))' "$WORK/receipt.json" >/dev/null \
+      and (.checked_at | type == "string" and length > 0)
+      and .auth_object == ("boss-auth-" + (.object | ltrimstr("boss-") | rtrimstr(".sql.gz")) + ".tar.gz.age")
+      and (.auth_generation | test("^[1-9][0-9]*$"))
+      and .auth_age_header == true)' "$WORK/receipt.json" >/dev/null \
     || fail 'the check returned no single verified remote archive receipt'
+# The encrypted boss-auth archive stamped beside that dump (backlog
+# c8dd1293) was read back by name and generation; only its age header
+# was read, never decrypted, because no host holds the private key.
+# It is said on a line of its own BEFORE the effect line, which stays
+# byte for byte what its three exact readers hold (review of car
+# c00a39a8, F2): the verb's `effect`, the weekly watch's
+# `verdict_pattern` and the archive-integrity proof observer.
+echo 'check-gcs-backup: READ — the encrypted auth archive beside the dump is an age file (header only, never decrypted)'
 echo 'check-gcs-backup: READ — remote archive integrity verified'

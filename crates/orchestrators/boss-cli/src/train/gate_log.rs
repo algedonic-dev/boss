@@ -592,6 +592,7 @@ pub(super) mod tests {
             created: "2026-10-06T19:00:00Z".into(),
             carrier: true,
             judged_init: false,
+            inputs: Default::default(),
             finished: None,
         };
         let run = json!({"id": "run-1", "kind": "gate-run", "status": "open",

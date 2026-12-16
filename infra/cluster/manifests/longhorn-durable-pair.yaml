@@ -1,0 +1,70 @@
+# Two durable copies on the data node's two drives, and the claim that
+# replaces boss-backups (backlog aa52a676, cars 1 and 2 of 3; designs
+# 4cafc140 Q2 and 9ec9f701 Q1).
+#
+# WHERE THE COPIES STAND. David's plan A (2026-12-04, `decision_20261204`
+# on backlog e24e0dfb) names boss-backups among the volumes that keep
+# "two copies on w-3's two Micron 7400 drives (u-postgres, u-data), each
+# volume with diskSelector [durable] and same-node copies allowed for
+# that volume alone; nightly GCS covers losing w-3". It is later than
+# 9ec9f701 Q2 (2026-12-01), which had put one copy on w-1's u-scratch:
+# w-1 is a build node now, and since 2026-12-06 Longhorn places a volume
+# on a tagged disk only when the volume selects the tag
+# (allow-empty-disk-selector-volume false, ops-request 5b5fb137).
+#
+# WHY A CLASS OF ITS OWN. `longhorn-durable` makes three copies and
+# leaves the same-node rule to Longhorn's setting, so a claim cut from it
+# could not place all its copies on one node. Each rule below is the
+# VOLUME's own, so no global Longhorn setting changes for it (parameter
+# names and the scheduler's reading of them: longhorn-manager v1.11.3,
+# csi/util.go and scheduler/replica_scheduler.go):
+#   diskSelector                 only a disk tagged `durable`. Those are
+#                                w-3's u-data and u-postgres (the disk
+#                                tags read for set-volume-placement
+#                                8a35fb6d, 2026-12-06).
+#   replicaSoftAntiAffinity      `enabled`: two copies may share a node.
+#   replicaDiskSoftAntiAffinity  `disabled`: never a disk. Longhorn's
+#                                setting for this defaults to true, and
+#                                two copies on one drive is one copy.
+# They are what plan A set by hand on the database's volume (8a35fb6d:
+# durable, enabled, disabled). A disk tagged `durable` on another node
+# would be preferred for the second copy; tagging one is a signed act.
+#
+# NOT THE DEFAULT CLASS, and a claim names it on purpose: losing w-3
+# loses both copies, which is right only for data held somewhere else too.
+#
+# Immediate, so Longhorn places both copies when the claim is made and
+# `read-volume-replica-history` can name their disks before the backup
+# depends on them. dev_build_volume_class.rs pins all of it.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-durable-pair
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "2"
+  diskSelector: "durable"
+  replicaSoftAntiAffinity: "enabled"
+  replicaDiskSoftAntiAffinity: "disabled"
+  staleReplicaTimeout: "30"
+  fsType: "ext4"
+---
+# boss-pg-backup WRITES THIS (boss-backup.yaml). It was declared one car
+# earlier, so both copies could be read on w-3's two drives before the
+# backup depended on them (ops-request fac18204, 2026-12-13). The old
+# claim goes only after three verified dumps stand here and in the
+# bucket. 100Gi is boss-backups' size.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: boss-backups-2
+  namespace: boss
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn-durable-pair
+  resources:
+    requests:
+      storage: 100Gi

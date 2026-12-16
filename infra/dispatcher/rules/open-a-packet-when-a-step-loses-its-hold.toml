@@ -42,6 +42,8 @@ standard backlog-item on the queue the kind's owner_role already
 answers for.
 """
 on_event = "jobs.step.hold_lost"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"backlog-item\"", subject_kind = "\"custom\"", subject = "\"calendar\"", title = "\"A step lost its calendar hold to another reservation\"", "metadata.input_channel" = "\"telemetry/monitoring\"", "metadata.area" = "\"calendar\"", "metadata.job_id" = "job_id", "metadata.step_id" = "step_id", "metadata.assignee_id" = "assignee_id", "metadata.window_start" = "window_start", "metadata.window_end" = "window_end", "metadata.held_by_count" = "held_by_count", "metadata.description" = "\"A step that holds its assignee's time lost its calendar hold: re-asserting it after a racing start, the calendar answered that another reservation now holds that window. The step named in step_id (packet job_id) is Active or Completed and holds no time for assignee_id from window_start to window_end. The reservation rows holding it are on the jobs.step.hold_lost event named in triggered_by_event_id. Decide at triage: re-schedule the step, release the other reservation, or accept the overlap.\"" }

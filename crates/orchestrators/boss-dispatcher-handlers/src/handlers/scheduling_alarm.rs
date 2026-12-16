@@ -25,6 +25,10 @@
 //! - `findings` non-empty: raise `capacity:<node>` — the pods, their
 //!   category, how long each has waited and the scheduler's own message.
 //! - an observed run with no findings: clear `capacity:<node>`.
+//! - a pod in `waiting` past its bound whose cause is NOT CPU or memory
+//!   (affinity, volume, taint): raise `placement:<node>`, its own alarm
+//!   with its own cause, never in the capacity count; an observed run
+//!   with none clears it (design e3305085, backlog 9087ed28).
 //! - any run that is not a complete observation — the verb's `unknown`
 //!   line, a failure, a refusal, an output that is not this request's
 //!   observation, or a sample the system of record's clock contradicts:
@@ -33,6 +37,17 @@
 //!   any observed run clears `unknown:`, because the inventory is read
 //!   again. So "the node is full" and "we could not see the node" are two
 //!   alarms that never stand in for each other.
+//!
+//! Every alarm names the request it read and the sha256 of the
+//! observation line it judged (its bytes without the surrounding
+//! whitespace), so the raw evidence is found by id and checked by hash.
+//!
+//! WHAT IT CANNOT SEE. The read is a sample every fifteen minutes. A
+//! gate waits until it is placed, so a gate past its bound is always
+//! read. A builder's pod is retired by dev-build after 300 s, so it is
+//! read only when a sample falls inside its wait, past the observer's
+//! `WORKER_BOUND_SECONDS` (backlog 43b9e416). A builder refused at
+//! BOSS's own resource-claim layer never has a pod and is never here.
 //!
 //! THE CLOCK IS THE SYSTEM OF RECORD'S. The observer's ages are forge
 //! wall-clock arithmetic, labelled so by its own output. This handler
@@ -44,18 +59,33 @@
 //! `recovered_at`) is the request's `opened_at`, never this process's
 //! clock (backlog 2b03a2df).
 //!
-//! THE FENCE. Two requests can close out of order (a slow read behind a
-//! fast one). The stamps above are request admission times, so a reading
-//! older than what an open alarm already records — raised by a later
-//! request, or told recovered by one — is STALE: it neither clears nor
-//! re-raises, and the request's note says which alarm superseded it. A
-//! stamp the alarm carries but that does not parse is read as newer:
-//! the fence fails closed. The fence is an ordering over the record,
-//! not an atomic compare-and-set on the alarm's metadata, which the
-//! packet metadata door does not offer.
+//! THE FENCE. Two requests can close out of order, and the dispatcher
+//! runs firings concurrently, so two readings of different generations
+//! can be judged at once. A reading's generation is its request's
+//! admission stamp and id ([`GENERATION`]). Every reading that acts on an
+//! open alarm — a standing condition included — first records its
+//! generation on the alarm, through the jobs API's conditional door, and
+//! only while the alarm's stamps still read as it judged them; one that
+//! loses reads the alarm again and judges again ([`ATTEMPTS`] times).
+//! A reading older than any stamp the alarm or its steps record is
+//! STALE: it neither clears nor re-raises, and the request's note says
+//! which alarm superseded it. A stamp that does not parse is read as
+//! newer: the fence fails closed.
+//!
+//! A withdrawal closes the alarm on a STEP, which that door does not
+//! judge, so the generation is written on the step too: the clear merges
+//! its withdrawal and completes the step only while the step still holds
+//! the generation it read, and a raise writes its own there, taking back
+//! a withdrawal not yet completed. Whichever lands second is refused and
+//! judges again; a raise that finds its alarm closed under it files a
+//! new one, unless the closed alarm records a newer reading. FILING is
+//! the one write with nothing to compare: the create door has no
+//! precondition, so two first readings can file twice and the next
+//! clean observations withdraw both (backlog a8151276).
 //!
 //! DEDUP AND ROUTING. Raised through `alarm_item::raise`: one open item
-//! per key; a standing condition writes nothing per tick, a changed set
+//! per key; a standing condition appends nothing per tick (it only
+//! advances the generation and its evidence id and hash), a changed set
 //! of waiting pods is appended as a new occurrence (its episode), and a
 //! condition back on an item told RECOVERED is a relapse on it. Filed in
 //! the telemetry lane, so `an-alarm-item-is-nominated-to-its-owning-seat`
@@ -69,8 +99,9 @@
 
 use super::alarm_item::{self, Occurrence};
 use super::common::{
-    RECOVERED_AT, Retraction, api_client, complete_step, get_json, jobs_where, lane_label,
-    owner_for_filing, recovery_note, retraction, row_or_refuse, withdrawal_fields, write_json,
+    Judged, RECOVERED_AT, Retraction, api_client, get_json, jobs_where, lane_label,
+    merge_while_unchanged, owner_for_filing, recovery_note, retraction, row_or_refuse,
+    step_completion_writes, withdrawal_fields, write_json, write_json_expecting,
 };
 use super::jobs_complete_linked_step::step_by_slug;
 use async_trait::async_trait;
@@ -79,7 +110,8 @@ use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, 
 use boss_jobs::channels::InputChannel;
 use boss_jobs::ops_execution::{Execution, classify};
 use chrono::{DateTime, Utc};
-use serde_json::{Value as Json, json};
+use rsa::sha2::{Digest, Sha256};
+use serde_json::{Map, Value as Json, json};
 use std::sync::Arc;
 
 const HANDLER: &str = "ops.scheduling.alarm";
@@ -89,6 +121,18 @@ pub(crate) const VERB: &str = "check-pod-scheduling";
 pub(crate) const ALARM_KEY: &str = "scheduling_alarm";
 /// The note on a judged request.
 pub(crate) const JUDGED: &str = "scheduling_judged";
+/// The newest reading that acted on an alarm, `<opened_at> <request id>`:
+/// on the alarm, and on the step a clear would complete.
+pub(crate) const GENERATION: &str = "scheduling_generation";
+/// The keys a write on an alarm is judged by: every one a reading's
+/// generation could have moved, on a build that writes [`GENERATION`] or
+/// on one that predates it.
+const STAMPS: [&str; 3] = [GENERATION, alarm_item::LAST_SEEN, RECOVERED_AT];
+/// The sha256 of the observation line the newest acting reading judged.
+const SHA256: &str = "observation_sha256";
+/// How often a reading that lost its alarm to another one reads again
+/// before the firing is redelivered.
+const ATTEMPTS: usize = 5;
 /// The largest skew the rule may declare: a reading that needs more is
 /// not a reading of the request it answers.
 const MAX_SKEW_SECONDS: i64 = 600;
@@ -100,10 +144,12 @@ const MESSAGE_BYTES: usize = 240;
 /// What one closed request says about its node.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Reading {
-    /// A complete observation with pods past the bound.
-    Capacity { minutes: u64, findings: Vec<Json> },
-    /// A complete observation with none.
-    Clear,
+    /// A complete observation: the pods past their bound for CPU or
+    /// memory, and those past it for any other cause. Both empty is clear.
+    Observed {
+        capacity: Vec<Json>,
+        placement: Vec<Json>,
+    },
     /// Not a complete observation: where it failed, and why.
     Unknown {
         scope: String,
@@ -115,8 +161,15 @@ pub(crate) enum Reading {
 impl Reading {
     fn word(&self) -> &'static str {
         match self {
-            Self::Capacity { .. } => "capacity",
-            Self::Clear => "clear",
+            Self::Observed {
+                capacity,
+                placement,
+            } => match (capacity.is_empty(), placement.is_empty()) {
+                (true, true) => "clear",
+                (false, true) => "capacity",
+                (true, false) => "placement",
+                (false, false) => "capacity+placement",
+            },
             Self::Unknown { .. } => "unknown",
         }
     }
@@ -128,7 +181,21 @@ pub(crate) struct Observation {
     pub node: String,
     /// The request's admission, as the jobs API stamped it.
     pub opened_at: Option<String>,
+    /// The observation line the reading came from, when there was one.
+    pub sha256: Option<String>,
     pub reading: Reading,
+}
+
+impl Observation {
+    /// The saved evidence, by id and hash.
+    fn evidence(&self, request_id: &str) -> String {
+        format!(
+            "request {request_id}, observation sha256 {}",
+            self.sha256
+                .as_deref()
+                .unwrap_or("none (no observation line)")
+        )
+    }
 }
 
 fn unknown(scope: &str, stage: &str, error: impl Into<String>) -> Reading {
@@ -161,9 +228,9 @@ fn opened_at(request: &Json) -> Option<String> {
 }
 
 /// The observer's line: the LAST line of the output that is a schema-1
-/// JSON object. The runner records both streams merged, and the observer
-/// prints exactly one such line, last.
-fn observation_line(output: &str) -> Option<Json> {
+/// JSON object, with its text. The runner records both streams merged,
+/// and the observer prints exactly one such line, last.
+fn observation_line(output: &str) -> Option<(&str, Json)> {
     output.lines().rev().find_map(|line| {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -172,7 +239,41 @@ fn observation_line(output: &str) -> Option<Json> {
         serde_json::from_str::<Json>(line)
             .ok()
             .filter(|v| v.get("schema") == Some(&json!(1)))
+            .map(|v| (line, v))
     })
+}
+
+fn output_of(request: &Json) -> &str {
+    step_by_slug(request, super::ops_judge::REPORT_STEP)
+        .and_then(|s| s.pointer("/metadata/output"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+}
+
+/// PURE: the waits past their bound whose cause is not CPU or memory —
+/// `findings` holds the others. The bound is the wait's own
+/// `bound_seconds`, or the request's minutes from an observer that
+/// predates it. An entry that cannot be judged is an error, never none.
+fn placement_waits(observation: &Json, minutes: u64) -> Result<Vec<Json>, String> {
+    let waiting = observation["waiting"]
+        .as_array()
+        .ok_or("the observation carries no waiting list")?;
+    let mut past = Vec::new();
+    for wait in waiting {
+        let (Some(capacity), Some(seconds)) = (
+            wait["capacity_cause"].as_bool(),
+            wait["unscheduled_seconds"].as_u64(),
+        ) else {
+            return Err("a waiting pod carries no readable cause or age".into());
+        };
+        let bound = wait["bound_seconds"]
+            .as_u64()
+            .unwrap_or(minutes.saturating_mul(60));
+        if !capacity && seconds > bound {
+            past.push(wait.clone());
+        }
+    }
+    Ok(past)
 }
 
 fn last_line(output: &str) -> &str {
@@ -225,9 +326,16 @@ pub(crate) fn observation(request: &Json, skew_seconds: i64) -> Observation {
         .unwrap_or_else(|| "unattributed".to_string());
     let opened = opened_at(request);
     let reading = read(request, &args, &node, opened.as_deref(), skew_seconds);
+    let sha256 = observation_line(output_of(request)).map(|(line, _)| {
+        Sha256::digest(line.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    });
     Observation {
         node,
         opened_at: opened,
+        sha256,
         reading,
     }
 }
@@ -255,8 +363,8 @@ fn read(
         .and_then(|s| s.get("metadata"))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let output = meta.get("output").and_then(Json::as_str).unwrap_or("");
-    let line = observation_line(output);
+    let output = output_of(request);
+    let line = observation_line(output).map(|(_, v)| v);
     match classify(&meta) {
         Execution::Refused { reason } => unknown(
             "runner",
@@ -318,13 +426,12 @@ fn read(
             if let Err(why) = within_sor_window(&v, opened, execute, skew_seconds) {
                 return unknown("sample", "sor-clock", why);
             }
-            if findings.is_empty() {
-                Reading::Clear
-            } else {
-                Reading::Capacity {
-                    minutes,
-                    findings: findings.clone(),
-                }
+            match placement_waits(&v, minutes) {
+                Ok(placement) => Reading::Observed {
+                    capacity: findings.clone(),
+                    placement,
+                },
+                Err(why) => unknown("output", "unread", why),
             }
         }
     }
@@ -373,40 +480,81 @@ pub(crate) enum Fence {
     Stale(String),
 }
 
-/// PURE: may a reading admitted at `at` act on `alarm`? Every stamp the
-/// alarm records (`last_seen`, `recovered_at`) must be strictly older;
-/// one that does not parse is read as newer, so the fence fails closed.
-pub(crate) fn fence(alarm: &Json, at: Option<&str>) -> Fence {
+/// PURE: this reading's [`GENERATION`], when the SoR stamped its request.
+fn generation(at: Option<&str>, request: &str) -> Option<String> {
+    at.map(|at| format!("{at} {request}"))
+}
+
+/// PURE: may a reading admitted at `at` by `request` act on `alarm`?
+/// Every stamp the alarm records (`last_seen`, `recovered_at`, the
+/// generation on it and on each of its steps) must be strictly older, or
+/// this reading's own from a delivery that did not finish; one that does
+/// not parse is read as newer, so the fence fails closed.
+pub(crate) fn fence(alarm: &Json, at: Option<&str>, request: &str) -> Fence {
     let id = alarm["id"]
         .as_str()
         .unwrap_or("an unnamed alarm")
         .to_string();
-    let Some(at) = at.and_then(instant) else {
+    let Some(now) = at.and_then(instant) else {
         return Fence::Stale(format!(
             "{id}: this reading has no SoR admission stamp to order it by"
         ));
     };
-    for key in [alarm_item::LAST_SEEN, RECOVERED_AT] {
-        match alarm.pointer(&format!("/metadata/{key}")) {
-            None | Some(Json::Null) => {}
-            Some(v) => match v.as_str().and_then(instant) {
-                Some(t) if t < at => {}
-                _ => return Fence::Stale(format!("{id}: its {key} {v} is not older than {at}")),
-            },
+    let mine = generation(at, request);
+    let is_mine = |v: &Json| v.as_str().is_some() && v.as_str() == mine.as_deref();
+    let resumed = is_mine(&alarm["metadata"][GENERATION]);
+    let steps = alarm["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let stamps = [alarm_item::LAST_SEEN, RECOVERED_AT]
+        .iter()
+        .map(|key| (*key, &alarm["metadata"][*key], resumed))
+        .chain(
+            std::iter::once(&alarm["metadata"][GENERATION])
+                .chain(steps.iter().map(|s| &s["metadata"][GENERATION]))
+                .map(|v| (GENERATION, v, is_mine(v))),
+        );
+    for (key, value, own) in stamps {
+        if value.is_null() {
+            continue;
+        }
+        let stamped = value
+            .as_str()
+            .and_then(|s| instant(s.split(' ').next().unwrap_or(s)));
+        match stamped {
+            Some(t) if t < now || (own && t == now) => {}
+            _ => return Fence::Stale(format!("{id}: its {key} {value} is not older than {now}")),
         }
     }
     Fence::Current
 }
 
+/// PURE: the open steps a raise must write its generation on — the one a
+/// clear would complete, and any a clear already wrote to.
+fn fenced_steps(alarm: &Json) -> Vec<&Json> {
+    let target = match retraction(alarm) {
+        Some(Retraction::Complete { step_id, .. }) => Some(step_id),
+        _ => None,
+    };
+    alarm["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| !matches!(s["status"].as_str(), Some("completed" | "skipped")))
+        .filter(|s| s["id"].as_str() == target.as_deref() || !s["metadata"][GENERATION].is_null())
+        .collect()
+}
+
 /// PURE: one waiting pod, in a line.
 fn finding_line(f: &Json) -> String {
     format!(
-        "{} {}/{} unscheduled {}s since {}: {}",
+        "{} {}/{} unscheduled {}s since {} (bound {}s): {}",
         f["category"].as_str().unwrap_or("pod"),
         f["namespace"].as_str().unwrap_or("?"),
         f["pod"].as_str().unwrap_or("?"),
         f["unscheduled_seconds"],
         f["unscheduled_since"].as_str().unwrap_or("?"),
+        f["bound_seconds"]
+            .as_u64()
+            .map_or("unread".into(), |b| b.to_string()),
         alarm_item::clip(f["message"].as_str().unwrap_or("no message"), MESSAGE_BYTES),
     )
 }
@@ -451,103 +599,288 @@ impl SchedulingAlarm {
         self.base.trim_end_matches('/')
     }
 
-    /// Raise `key` for this reading, unless an open alarm for it records
-    /// a newer one. Returns what was done, in words.
-    #[allow(clippy::too_many_arguments)]
-    async fn raise(
-        &self,
-        open: &[Json],
-        key: &str,
-        obs: &Observation,
-        request_id: &str,
-        title: String,
-        description: String,
-        occ: Occurrence,
-        rule: &str,
-    ) -> Result<String, HandlerError> {
-        let item = alarm_item::open_item(open, ALARM_KEY, key);
-        if let Some(item) = item
-            && let Fence::Stale(why) = fence(item, obs.opened_at.as_deref())
-        {
-            return Ok(format!("{key}: stale, not raised ({why})"));
-        }
-        let owner = owner_for_filing(self.owner.as_ref(), rule).await;
-        let body = json!({"kind": "backlog-item", "title": title,
-            "subject": {"subject_kind": "custom", "id": format!("pod-scheduling-{}", obs.node)},
-            "owner_id": owner, "priority": "urgent", "status": "open", "tags": [],
-            "metadata": {"input_channel": lane_label(InputChannel::Telemetry), "area": "platform",
-                "defect_class": "build-node-capacity", ALARM_KEY: key,
-                "scheduling_request": request_id, "description": description, "reporter": HANDLER}});
-        let raised = alarm_item::raise(
+    async fn open_alarms(&self, rule: &str) -> Result<Vec<Json>, HandlerError> {
+        jobs_where(
             &self.client,
             self.base(),
-            item,
-            body,
-            &occ,
-            Default::default(),
+            &format!("kind=backlog-item&status=open&metadata_has={ALARM_KEY}"),
+            rule,
+        )
+        .await
+    }
+
+    async fn alarm(&self, id: &str, rule: &str) -> Result<Json, HandlerError> {
+        let row = get_json(
+            &self.client,
+            &format!("{}/api/jobs/{id}", self.base()),
             rule,
         )
         .await?;
-        Ok(format!("{key}: {raised:?}"))
+        row_or_refuse(row, &format!("GET /api/jobs/{id}")).map_err(HandlerError::Downstream)
     }
 
-    /// Withdraw the open alarm for `key`, if this reading is newer than
-    /// all it records and nobody has been told already.
-    async fn clear(
+    /// Bring the alarm for `turn.key` to what this reading says, judging
+    /// again whenever another reading moved it first. `None` when there
+    /// was nothing to do.
+    async fn settle(
         &self,
         open: &[Json],
-        key: &str,
-        obs: &Observation,
-        request_id: &str,
-        rule: &str,
+        turn: &Turn<'_>,
+        raised: Option<Raise>,
     ) -> Result<Option<String>, HandlerError> {
-        let Some(item) = alarm_item::open_item(open, ALARM_KEY, key) else {
-            return Ok(None);
+        let mut rows = open.to_vec();
+        let mut lost: Option<String> = None;
+        for _ in 0..ATTEMPTS {
+            let item = alarm_item::open_item(&rows, ALARM_KEY, turn.key);
+            let attempt = match &raised {
+                Some(raised) => self.raise(item, lost.as_deref(), turn, raised).await?,
+                None => self.clear(item, turn).await?,
+            };
+            match attempt {
+                Attempt::Done(act) => return Ok(act.map(|act| format!("{}: {act}", turn.key))),
+                Attempt::Moved => {
+                    lost = item.and_then(|i| i["id"].as_str()).map(str::to_string);
+                    rows = self.open_alarms(turn.rule).await?;
+                }
+            }
+        }
+        Err(HandlerError::Downstream(format!(
+            "{}: other readings moved the alarm {ATTEMPTS} times while this one judged it; redeliver",
+            turn.key
+        )))
+    }
+
+    /// Raise for this reading, unless the alarm records a newer one.
+    /// `lost` is the alarm an earlier attempt judged, when it moved.
+    async fn raise(
+        &self,
+        item: Option<&Json>,
+        lost: Option<&str>,
+        turn: &Turn<'_>,
+        raised: &Raise,
+    ) -> Result<Attempt, HandlerError> {
+        let Turn {
+            obs, request, rule, ..
+        } = *turn;
+        let stale = |alarm: &Json| match fence(alarm, obs.opened_at.as_deref(), request) {
+            Fence::Stale(why) => Some(Attempt::Done(Some(format!("stale, not raised ({why})")))),
+            Fence::Current => None,
+        };
+        let generation = generation(obs.opened_at.as_deref(), request);
+        let refresh = Map::from_iter(
+            [
+                (GENERATION, generation.clone()),
+                (SHA256, obs.sha256.clone()),
+                ("scheduling_request", Some(request.to_string())),
+            ]
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.to_string(), Json::String(v?)))),
+        );
+        let owner = owner_for_filing(self.owner.as_ref(), rule).await;
+        let mut body = json!({"kind": "backlog-item", "title": raised.title,
+            "subject": {"subject_kind": "custom", "id": format!("pod-scheduling-{}", obs.node)},
+            "owner_id": owner, "priority": "urgent", "status": "open", "tags": [],
+            "metadata": {"input_channel": lane_label(InputChannel::Telemetry), "area": "platform",
+                "defect_class": raised.defect_class, ALARM_KEY: turn.key,
+                "description": raised.description, "reporter": HANDLER}});
+        for (k, v) in &refresh {
+            body["metadata"][k.as_str()] = v.clone();
+        }
+        let Some(item) = item else {
+            // The alarm this reading was about to write closed under it:
+            // one a newer reading withdrew is not filed again.
+            if let Some(id) = lost
+                && let Some(done) = stale(&self.alarm(id, rule).await?)
+            {
+                return Ok(done);
+            }
+            let done = alarm_item::raise(
+                &self.client,
+                self.base(),
+                None,
+                body,
+                &raised.occ,
+                Map::new(),
+                rule,
+            )
+            .await?;
+            return Ok(Attempt::Done(Some(format!("{done:?}"))));
+        };
+        if let Some(done) = stale(item) {
+            return Ok(done);
+        }
+        let Some(done) = alarm_item::raise_judged(
+            &self.client,
+            self.base(),
+            item,
+            &STAMPS,
+            body,
+            &raised.occ,
+            refresh,
+            rule,
+        )
+        .await?
+        else {
+            return Ok(Attempt::Moved);
+        };
+        for step in fenced_steps(item) {
+            let mut patch = Map::from_iter([(GENERATION.to_string(), json!(generation))]);
+            if step["metadata"]["cleared_by"] == HANDLER {
+                let taken_back = withdrawal_fields("", HANDLER, "");
+                patch.extend(taken_back.into_iter().map(|(k, _)| (k, Json::Null)));
+            }
+            if self.merge_step(item, step, patch, rule).await? == Judged::Moved {
+                return Ok(Attempt::Moved);
+            }
+        }
+        Ok(Attempt::Done(Some(format!("{done:?}"))))
+    }
+
+    /// Merge `patch` into an open alarm's step while it still holds the
+    /// generation it was read with. A step or alarm closed meanwhile is
+    /// the same lost race as a moved generation.
+    async fn merge_step(
+        &self,
+        item: &Json,
+        step: &Json,
+        patch: Map<String, Json>,
+        rule: &str,
+    ) -> Result<Judged, HandlerError> {
+        let (Some(id), Some(sid)) = (item["id"].as_str(), step["id"].as_str()) else {
+            return Err(HandlerError::Downstream(
+                "alarm or step id unread; step not written".into(),
+            ));
+        };
+        let expect =
+            Map::from_iter([(GENERATION.to_string(), step["metadata"][GENERATION].clone())]);
+        let landed = write_json_expecting(
+            &self.client,
+            reqwest::Method::PATCH,
+            &format!("{}/api/jobs/{id}/steps/{sid}/metadata", self.base()),
+            &Json::Object(patch),
+            &expect,
+            rule,
+        )
+        .await;
+        match landed {
+            Err(error) => {
+                let now = self.alarm(id, rule).await?;
+                let step = now["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["id"] == sid);
+                let closed = now["status"] != "open"
+                    || step.is_some_and(|s| {
+                        matches!(s["status"].as_str(), Some("completed" | "skipped"))
+                    });
+                if closed {
+                    Ok(Judged::Moved)
+                } else {
+                    Err(error)
+                }
+            }
+            landed => landed,
+        }
+    }
+
+    /// Withdraw the open alarm, if this reading is newer than all it
+    /// records and nobody has been told already.
+    async fn clear(&self, item: Option<&Json>, turn: &Turn<'_>) -> Result<Attempt, HandlerError> {
+        let Turn {
+            obs, request, rule, ..
+        } = *turn;
+        let done = |act: String| Ok(Attempt::Done(Some(act)));
+        let Some(item) = item else {
+            return Ok(Attempt::Done(None));
         };
         if super::common::told_recovered(item) {
-            return Ok(Some(format!("{key}: already told recovered")));
+            return done("already told recovered".into());
         }
-        if let Fence::Stale(why) = fence(item, obs.opened_at.as_deref()) {
-            return Ok(Some(format!("{key}: stale, not cleared ({why})")));
+        if let Fence::Stale(why) = fence(item, obs.opened_at.as_deref(), request) {
+            return done(format!("stale, not cleared ({why})"));
         }
         let at = obs.opened_at.as_deref().unwrap_or_default();
         let id = item["id"]
             .as_str()
             .ok_or_else(|| HandlerError::Downstream("alarm id unread".into()))?;
+        let mine = json!(generation(Some(at), request));
         let evidence = format!(
-            "check-pod-scheduling request {request_id}, admitted {at}, observed {} with no builder or gate pod past its bound ({}).",
+            "check-pod-scheduling {}, admitted {at}, observed {}: {} ({}).",
+            obs.evidence(request),
             obs.node,
+            turn.gone,
             obs.reading.word()
         );
-        match retraction(item) {
-            Some(Retraction::Complete { step_id, slug }) => {
-                complete_step(
-                    &self.client,
-                    self.base(),
-                    id,
-                    &step_id,
-                    withdrawal_fields(&evidence, HANDLER, at),
-                    rule,
-                )
-                .await?;
-                Ok(Some(format!("{key}: withdrawn at {slug} on {id}")))
-            }
+        let mut claim = Map::from_iter([(GENERATION.to_string(), mine.clone())]);
+        let target = match retraction(item) {
             Some(Retraction::Annotate { why_open }) => {
-                write_json(
-                    &self.client,
-                    reqwest::Method::PATCH,
-                    &format!("{}/api/jobs/{id}/metadata", self.base()),
-                    &json!(recovery_note(&evidence, HANDLER, at, &why_open)),
-                    rule,
-                )
-                .await?;
-                Ok(Some(format!("{key}: told recovered on {id}")))
+                claim.extend(recovery_note(&evidence, HANDLER, at, &why_open));
+                None
             }
-            None => Err(HandlerError::Downstream(format!(
-                "alarm {id} has no retractable step"
-            ))),
+            Some(Retraction::Complete { step_id, slug }) => Some((step_id, slug)),
+            None => {
+                return Err(HandlerError::Downstream(format!(
+                    "alarm {id} has no retractable step"
+                )));
+            }
+        };
+        let claimed =
+            merge_while_unchanged(&self.client, self.base(), item, &STAMPS, claim, rule).await?;
+        if claimed == Judged::Moved {
+            return Ok(Attempt::Moved);
         }
+        let Some((step_id, slug)) = target else {
+            return done(format!("told recovered on {id}"));
+        };
+        let step = item["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["id"] == step_id.as_str())
+            .ok_or_else(|| HandlerError::Downstream(format!("alarm {id} lost step {step_id}")))?;
+        let mut fields = withdrawal_fields(&evidence, HANDLER, at);
+        fields.insert(GENERATION.into(), mine.clone());
+        if self.merge_step(item, step, fields, rule).await? == Judged::Moved {
+            return Ok(Attempt::Moved);
+        }
+        let expect = Map::from_iter([(GENERATION.to_string(), mine)]);
+        for (method, path, body) in step_completion_writes(id, &step_id, Map::new()) {
+            let url = format!("{}{path}", self.base());
+            if write_json_expecting(&self.client, method, &url, &body, &expect, rule).await?
+                == Judged::Moved
+            {
+                return Ok(Attempt::Moved);
+            }
+        }
+        done(format!("withdrawn at {slug} on {id}"))
     }
+}
+
+/// One reading's dealing with one alarm.
+struct Turn<'a> {
+    key: &'a str,
+    obs: &'a Observation,
+    request: &'a str,
+    rule: &'a str,
+    /// What a clear says is no longer so.
+    gone: &'a str,
+}
+
+/// What a raise says.
+struct Raise {
+    title: String,
+    description: String,
+    defect_class: &'static str,
+    occ: Occurrence,
+}
+
+/// One try at an alarm.
+enum Attempt {
+    /// What was done, if anything was.
+    Done(Option<String>),
+    /// Another reading moved the alarm first: read it and judge again.
+    Moved,
 }
 
 #[async_trait]
@@ -588,91 +921,105 @@ impl Handler for SchedulingAlarm {
             return Ok(());
         }
         let obs = observation(&request, skew);
-        let open = jobs_where(
-            &self.client,
-            self.base(),
-            &format!("kind=backlog-item&status=open&metadata_has={ALARM_KEY}"),
-            rule,
-        )
-        .await?;
-        let capacity = format!("capacity:{}", obs.node);
-        let unread = format!("unknown:{}", obs.node);
+        let open = self.open_alarms(rule).await?;
         let at = obs.opened_at.clone();
-        let stamp = |evidence: String, episode: String| match &at {
-            Some(at) => Occurrence::new(at, evidence).in_episode(episode),
-            None => Occurrence::unstamped(evidence).in_episode(episode),
-        };
-        let mut acts: Vec<String> = Vec::new();
-        match &obs.reading {
-            Reading::Capacity { minutes, findings } => {
-                let text = findings_text(findings);
-                let title = format!(
-                    "CAPACITY: {} builder or gate pod(s) unschedulable on {} past {minutes} min",
-                    findings.len(),
-                    obs.node
-                );
-                let description = format!(
-                    "check-pod-scheduling request {request_id} (admitted {}) observed {} pod(s) PodScheduled=False/Unschedulable for CPU or memory on {} for longer than {minutes} minutes: {text}. The scheduler's message is its aggregate refusal, not a per-node diagnosis; read node-pods {} for what holds the node. This alarm clears itself on the next complete observation with none (backlog 2b7c78f8).",
-                    at.as_deref().unwrap_or("unstamped"),
-                    findings.len(),
-                    obs.node,
-                    obs.node
-                );
-                let occ = stamp(text, episode(findings));
-                acts.push(
-                    self.raise(
-                        &open,
-                        &capacity,
-                        &obs,
-                        request_id,
-                        title,
-                        description,
-                        occ,
-                        rule,
-                    )
-                    .await?,
-                );
-                acts.extend(self.clear(&open, &unread, &obs, request_id, rule).await?);
+        let admitted = at.as_deref().unwrap_or("unstamped");
+        let saved = obs.evidence(request_id);
+        // The id and hash lead, so the bounded evidence never cuts them.
+        let stamp = |evidence: String, episode: String| {
+            let evidence = format!("{saved}: {evidence}");
+            match &at {
+                Some(at) => Occurrence::new(at, evidence).in_episode(episode),
+                None => Occurrence::unstamped(evidence).in_episode(episode),
             }
-            Reading::Clear => {
-                acts.extend(self.clear(&open, &capacity, &obs, request_id, rule).await?);
-                acts.extend(self.clear(&open, &unread, &obs, request_id, rule).await?);
+        };
+        // Each alarm this reading speaks for: what it raises, or a clear.
+        let turns: Vec<(&str, &str, Option<Raise>)> = match &obs.reading {
+            Reading::Observed {
+                capacity,
+                placement,
+            } => {
+                let full = (!capacity.is_empty()).then(|| {
+                    let (count, text) = (capacity.len(), findings_text(capacity));
+                    Raise {
+                        title: format!(
+                            "CAPACITY: {count} builder or gate pod(s) unschedulable on {} past their bound",
+                            obs.node
+                        ),
+                        description: format!(
+                            "check-pod-scheduling {saved} (admitted {admitted}) observed {count} pod(s) PodScheduled=False/Unschedulable for CPU or memory on {} for longer than their bound: {text}. The scheduler's message is its aggregate refusal, not a per-node diagnosis; read node-pods {} for what holds the node. This alarm clears itself on the next complete observation with none (backlog 2b7c78f8).",
+                            obs.node, obs.node
+                        ),
+                        defect_class: "build-node-capacity",
+                        occ: stamp(text, episode(capacity)),
+                    }
+                });
+                let unplaced = (!placement.is_empty()).then(|| {
+                    let (count, text) = (placement.len(), findings_text(placement));
+                    Raise {
+                        title: format!(
+                            "PLACEMENT: {count} builder or gate pod(s) bound for {} not placed past their bound, and not for CPU or memory",
+                            obs.node
+                        ),
+                        description: format!(
+                            "check-pod-scheduling {saved} (admitted {admitted}) observed {count} pod(s) bound for {} unplaced for longer than their bound for a cause that is not CPU or memory: {text}. Freeing capacity does not place them; the scheduler's message names the cause (affinity, volume, taint). They are not in the capacity alarm's count. This alarm clears itself on the next complete observation with none (design e3305085, backlog 9087ed28).",
+                            obs.node
+                        ),
+                        defect_class: "build-node-placement",
+                        occ: stamp(text, episode(placement)),
+                    }
+                });
+                vec![
+                    (
+                        "capacity",
+                        "no builder or gate pod past its bound for CPU or memory",
+                        full,
+                    ),
+                    (
+                        "placement",
+                        "no builder or gate pod past its bound for another cause",
+                        unplaced,
+                    ),
+                    ("unknown", "the observation was complete", None),
+                ]
             }
             Reading::Unknown {
                 scope,
                 stage,
                 error,
-            } => {
-                let title = format!(
-                    "SCHEDULING UNKNOWN on {}: the observation failed at {scope}/{stage}",
-                    obs.node
-                );
-                let description = format!(
-                    "check-pod-scheduling request {request_id} (admitted {}) is not a complete observation of {}: scope {scope}, stage {stage}: {error}. An unknown is not healthy and does not clear a capacity alarm; it is not a capacity finding either. The next complete observation clears this alarm (backlog 2b7c78f8, review findings F1/N1 of car 75dc7942).",
-                    at.as_deref().unwrap_or("unstamped"),
-                    obs.node
-                );
-                let occ = stamp(
-                    format!("{scope}/{stage}: {error}"),
-                    format!("{scope}/{stage}"),
-                );
-                acts.push(
-                    self.raise(
-                        &open,
-                        &unread,
-                        &obs,
-                        request_id,
-                        title,
-                        description,
-                        occ,
-                        rule,
-                    )
-                    .await?,
-                );
-            }
+            } => vec![(
+                "unknown",
+                "",
+                Some(Raise {
+                    title: format!(
+                        "SCHEDULING UNKNOWN on {}: the observation failed at {scope}/{stage}",
+                        obs.node
+                    ),
+                    description: format!(
+                        "check-pod-scheduling {saved} (admitted {admitted}) is not a complete observation of {}: scope {scope}, stage {stage}: {error}. An unknown is not healthy and does not clear a capacity or placement alarm; it is not a finding either. The next complete observation clears this alarm (backlog 2b7c78f8, review findings F1/N1 of car 75dc7942).",
+                        obs.node
+                    ),
+                    defect_class: "build-node-capacity",
+                    occ: stamp(
+                        format!("{scope}/{stage}: {error}"),
+                        format!("{scope}/{stage}"),
+                    ),
+                }),
+            )],
+        };
+        let mut acts: Vec<String> = Vec::new();
+        for (kind, gone, raised) in turns {
+            let turn = Turn {
+                key: &format!("{kind}:{}", obs.node),
+                obs: &obs,
+                request: request_id,
+                rule,
+                gone,
+            };
+            acts.extend(self.settle(&open, &turn, raised).await?);
         }
         let note = json!({ JUDGED: {"by": HANDLER, "node": obs.node, "opened_at": at,
-            "reading": obs.reading.word(), "acts": acts} });
+            "observation_sha256": obs.sha256, "reading": obs.reading.word(), "acts": acts} });
         write_json(
             &self.client,
             reqwest::Method::PATCH,
@@ -690,7 +1037,7 @@ mod tests {
     use axum::{
         Json as Body, Router,
         extract::{Path, Query},
-        routing::{get, patch, put},
+        routing::{get, patch, post, put},
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -732,10 +1079,10 @@ mod tests {
         assert_eq!(o.node, "w-1");
         assert_eq!(o.opened_at.as_deref(), Some(OPENED));
         assert!(
-            matches!(&o.reading, Reading::Capacity { minutes: 10, findings } if findings.len() == 1)
+            matches!(&o.reading, Reading::Observed { capacity, placement } if capacity.len() == 1 && placement.is_empty())
         );
         let o = observation(&request(&observed(vec![]), "0", OPENED), 60);
-        assert_eq!(o.reading, Reading::Clear);
+        assert_eq!(o.reading.word(), "clear");
     }
 
     #[test]
@@ -830,7 +1177,7 @@ mod tests {
             early.reading
         );
         let skewed = observation(&request(&observed(vec![]), "0", "2026-11-27T17:00:30Z"), 60);
-        assert_eq!(skewed.reading, Reading::Clear, "inside the declared skew");
+        assert_eq!(skewed.reading.word(), "clear", "inside the declared skew");
         let mut r = request(&observed(vec![]), "0", OPENED);
         r.as_object_mut().unwrap().remove("opened_at");
         assert!(
@@ -852,27 +1199,57 @@ mod tests {
     fn the_fence_refuses_a_reading_not_newer_than_the_alarm() {
         let alarm = |k: &str, v: &str| json!({"id": "a-1", "metadata": {k: v}});
         assert_eq!(
-            fence(&alarm("last_seen", "2026-11-27T16:45:00Z"), Some(OPENED)),
+            fence(
+                &alarm("last_seen", "2026-11-27T16:45:00Z"),
+                Some(OPENED),
+                "r-2"
+            ),
             Fence::Current
         );
         assert!(matches!(
-            fence(&alarm("last_seen", "2026-11-27T17:15:00Z"), Some(OPENED)),
+            fence(
+                &alarm("last_seen", "2026-11-27T17:15:00Z"),
+                Some(OPENED),
+                "r-2"
+            ),
             Fence::Stale(_)
         ));
         assert!(matches!(
-            fence(&alarm("last_seen", OPENED), Some(OPENED)),
+            fence(&alarm("last_seen", OPENED), Some(OPENED), "r-2"),
             Fence::Stale(_)
         ));
         assert!(matches!(
-            fence(&alarm(RECOVERED_AT, "2026-11-27T17:15:00Z"), Some(OPENED)),
+            fence(
+                &alarm(RECOVERED_AT, "2026-11-27T17:15:00Z"),
+                Some(OPENED),
+                "r-2"
+            ),
+            Fence::Stale(_)
+        ));
+        for (stamped, current) in [
+            ("2026-11-27T16:45:00Z r-1", true),
+            ("2026-11-27T17:00:00Z r-2", true),
+            ("2026-11-27T17:00:00Z r-1", false),
+            ("2026-11-27T17:15:00Z r-3", false),
+            ("not a time", false),
+        ] {
+            let on_item = alarm(GENERATION, stamped);
+            let on_step = json!({"id": "a-1", "metadata": {},
+                "steps": [{"id": "t", "metadata": {GENERATION: stamped}}]});
+            for a in [on_item, on_step] {
+                assert_eq!(
+                    fence(&a, Some(OPENED), "r-2") == Fence::Current,
+                    current,
+                    "{a}"
+                );
+            }
+        }
+        assert!(matches!(
+            fence(&alarm("last_seen", "not a time"), Some(OPENED), "r-2"),
             Fence::Stale(_)
         ));
         assert!(matches!(
-            fence(&alarm("last_seen", "not a time"), Some(OPENED)),
-            Fence::Stale(_)
-        ));
-        assert!(matches!(
-            fence(&alarm("last_seen", "2026-11-27T16:45:00Z"), None),
+            fence(&alarm("last_seen", "2026-11-27T16:45:00Z"), None, "r-2"),
             Fence::Stale(_)
         ));
     }
@@ -897,6 +1274,82 @@ mod tests {
     struct Store {
         jobs: HashMap<String, Json>,
         writes: Vec<(String, String, Json)>,
+        hold: Option<Hold>,
+    }
+
+    /// One request of a test's choosing, stopped at the stand-in's door
+    /// until the test lets it through: how two readings are interleaved.
+    struct Hold {
+        method: &'static str,
+        path_ends: &'static str,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn at_the_door(s: &Shared, method: &str, path: &str) {
+        let held = {
+            let mut s = s.lock().unwrap();
+            match &s.hold {
+                Some(h) if h.method == method && path.ends_with(h.path_ends) => s.hold.take(),
+                _ => None,
+            }
+        };
+        if let Some(h) = held {
+            h.reached.notify_one();
+            h.release.notified().await;
+        }
+    }
+
+    fn merged(into: &mut Json, body: &Json) {
+        if !into.is_object() {
+            *into = json!({});
+        }
+        let m = into.as_object_mut().unwrap();
+        for (k, v) in body.as_object().unwrap() {
+            if v.is_null() {
+                m.remove(k);
+            } else {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// The two step doors' precondition, judged as the jobs API judges
+    /// it: the step still open, and every named key still reading so.
+    fn step_refusal(
+        job: &Json,
+        sid: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<(axum::http::StatusCode, Body<Json>)> {
+        use boss_jobs::step_metadata_write as w;
+        let step = job["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == sid)
+            .unwrap();
+        if job["status"] != "open" || step["status"] == "completed" {
+            return Some((
+                axum::http::StatusCode::CONFLICT,
+                Body(json!({"error": "step is completed"})),
+            ));
+        }
+        let expect = w::expectation_from_header(headers.get(w::EXPECT_HEADER)?.as_bytes()).unwrap();
+        (!w::metadata_still_reads(&step["metadata"], &expect)).then(|| {
+            (
+                axum::http::StatusCode::CONFLICT,
+                Body(json!({"error": w::STEP_CHANGED_ERROR, "code": w::STEP_CHANGED_CODE})),
+            )
+        })
+    }
+
+    fn step_of<'a>(job: &'a mut Json, sid: &str) -> &'a mut Json {
+        job["steps"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["id"] == sid)
+            .unwrap()
     }
     type Shared = Arc<Mutex<Store>>;
 
@@ -906,7 +1359,7 @@ mod tests {
                 .into_iter()
                 .map(|j| (j["id"].as_str().unwrap().to_string(), j))
                 .collect(),
-            writes: vec![],
+            ..Store::default()
         }));
         async fn one(
             axum::extract::State(s): axum::extract::State<Shared>,
@@ -965,50 +1418,77 @@ mod tests {
                 format!("/api/jobs/{id}/metadata"),
                 body.clone(),
             ));
-            if let Some(m) = s
-                .jobs
-                .get_mut(&id)
-                .and_then(|j| j["metadata"].as_object_mut())
-            {
-                for (k, v) in body.as_object().unwrap() {
-                    if v.is_null() {
-                        m.remove(k);
-                    } else {
-                        m.insert(k.clone(), v.clone());
-                    }
-                }
+            if let Some(j) = s.jobs.get_mut(&id) {
+                merged(&mut j["metadata"], &body);
             }
             axum::http::StatusCode::NO_CONTENT
+        }
+        async fn conditional(
+            axum::extract::State(s): axum::extract::State<Shared>,
+            Path(id): Path<String>,
+            Body(command): Body<boss_jobs::conditional_metadata::Command>,
+        ) -> axum::http::StatusCode {
+            let path = format!("/api/jobs/{id}/metadata/conditional");
+            at_the_door(&s, "POST", &path).await;
+            command.validate().unwrap();
+            let mut s = s.lock().unwrap();
+            let body = Json::Object(command.patch.clone());
+            let Some(j) = s.jobs.get_mut(&id) else {
+                return axum::http::StatusCode::NOT_FOUND;
+            };
+            let reads = command
+                .expected
+                .iter()
+                .all(|(k, e)| j["metadata"].get(k) == e.present.then_some(&e.value));
+            if j["status"] != "open" || !reads {
+                return axum::http::StatusCode::CONFLICT;
+            }
+            merged(&mut j["metadata"], &body);
+            s.writes.push(("POST".into(), path, body));
+            axum::http::StatusCode::OK
         }
         async fn step_merge(
             axum::extract::State(s): axum::extract::State<Shared>,
             Path((id, sid)): Path<(String, String)>,
+            headers: axum::http::HeaderMap,
             Body(body): Body<Json>,
-        ) -> axum::http::StatusCode {
-            s.lock().unwrap().writes.push((
-                "PATCH".into(),
-                format!("/api/jobs/{id}/steps/{sid}/metadata"),
-                body,
-            ));
-            axum::http::StatusCode::NO_CONTENT
+        ) -> (axum::http::StatusCode, Body<Json>) {
+            let path = format!("/api/jobs/{id}/steps/{sid}/metadata");
+            at_the_door(&s, "PATCH", &path).await;
+            let mut s = s.lock().unwrap();
+            if let Some(refusal) = step_refusal(&s.jobs[&id], &sid, &headers) {
+                return refusal;
+            }
+            merged(
+                &mut step_of(s.jobs.get_mut(&id).unwrap(), &sid)["metadata"],
+                &body,
+            );
+            s.writes.push(("PATCH".into(), path, body));
+            (axum::http::StatusCode::OK, Body(Json::Null))
         }
         async fn step_put(
             axum::extract::State(s): axum::extract::State<Shared>,
             Path((id, sid)): Path<(String, String)>,
+            headers: axum::http::HeaderMap,
             Body(body): Body<Json>,
-        ) -> axum::http::StatusCode {
+        ) -> (axum::http::StatusCode, Body<Json>) {
+            let path = format!("/api/jobs/{id}/steps/{sid}");
+            at_the_door(&s, "PUT", &path).await;
             let mut s = s.lock().unwrap();
-            s.writes
-                .push(("PUT".into(), format!("/api/jobs/{id}/steps/{sid}"), body));
-            if let Some(j) = s.jobs.get_mut(&id) {
-                j["status"] = json!("closed");
+            if let Some(refusal) = step_refusal(&s.jobs[&id], &sid, &headers) {
+                return refusal;
             }
-            axum::http::StatusCode::NO_CONTENT
+            s.writes.push(("PUT".into(), path, body));
+            let j = s.jobs.get_mut(&id).unwrap();
+            j["status"] = json!("closed");
+            step_of(j, &sid)["status"] = json!("completed");
+            (axum::http::StatusCode::OK, Body(Json::Null))
         }
         let app = Router::new()
             .route("/api/jobs/{id}", get(one))
             .route("/api/jobs", get(list).post(create))
             .route("/api/jobs/{id}/metadata", patch(merge))
+            .route("/api/jobs/{id}/metadata/conditional", post(conditional))
             .route("/api/jobs/{id}/steps/{sid}/metadata", patch(step_merge))
             .route("/api/jobs/{id}/steps/{sid}", put(step_put))
             .with_state(store.clone());
@@ -1094,21 +1574,25 @@ mod tests {
         assert_eq!(a["metadata"][ALARM_KEY], "capacity:w-1");
         assert_eq!(a["metadata"]["input_channel"], "telemetry/monitoring");
         assert_eq!(a["metadata"][alarm_item::LAST_SEEN], OPENED);
-        assert!(
-            a["title"]
-                .as_str()
-                .unwrap()
-                .starts_with("CAPACITY: 1 builder or gate pod(s) unschedulable on w-1 past 10 min")
-        );
+        assert!(a["title"].as_str().unwrap().starts_with(
+            "CAPACITY: 1 builder or gate pod(s) unschedulable on w-1 past their bound"
+        ));
         let alarm_id = a["id"].as_str().unwrap().to_string();
 
         let before = store.lock().unwrap().writes.len();
         h.invoke(&rule_args(), &ctx("r-2")).await.unwrap();
         let writes: Vec<_> = store.lock().unwrap().writes[before..].to_vec();
-        assert!(
-            writes.iter().all(|(_, p, _)| !p.contains(&alarm_id)),
-            "the same pods a tick later write nothing to the alarm: {writes:?}"
-        );
+        for (_, p, body) in writes.iter().filter(|(_, p, _)| p.contains(&alarm_id)) {
+            for key in [alarm_item::OCCURRENCES, alarm_item::OCCURRENCE_LOG] {
+                assert!(
+                    body.get(key).is_none(),
+                    "the same pods a tick later append nothing to the alarm: {p} {body}"
+                );
+            }
+        }
+        let held = store.lock().unwrap().jobs[&alarm_id]["metadata"].clone();
+        assert_eq!(held[GENERATION], "2026-11-27T17:00:04Z r-2");
+        assert_eq!(held[alarm_item::LAST_SEEN], OPENED);
 
         h.invoke(&rule_args(), &ctx("r-0")).await.unwrap();
         let note = store.lock().unwrap().jobs["r-0"]["metadata"][JUDGED].clone();
@@ -1127,8 +1611,9 @@ mod tests {
         let merged = s
             .writes
             .iter()
-            .find(|(_, p, _)| {
+            .find(|(_, p, body)| {
                 p == &format!("/api/jobs/{alarm_id}/steps/{alarm_id}-triage/metadata")
+                    && body.get("disposition").is_some()
             })
             .expect("the clear withdraws at triage");
         assert_eq!(merged.2["disposition"], "stale");
@@ -1220,5 +1705,288 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HandlerError::Permanent(_)));
+    }
+
+    fn at(findings: Vec<Json>, opened: &str, id: &str) -> Json {
+        let mut r = with_id(request(&observed(findings), "0", opened), id);
+        r["steps"][0]["completed_at"] = json!("2026-11-27T17:01:50Z");
+        r
+    }
+
+    /// Run `first` up to the named write, run `second` whole, then let
+    /// `first` finish.
+    async fn interleave(
+        h: &Arc<SchedulingAlarm>,
+        store: &Shared,
+        point: (&'static str, &'static str),
+        first: &'static str,
+        second: &'static str,
+    ) {
+        let (held, release) = stopped_at(h, store, point, first).await;
+        h.invoke(&rule_args(), &ctx(second)).await.unwrap();
+        release.notify_one();
+        held.await.unwrap().unwrap();
+    }
+
+    fn open_alarms(s: &Shared) -> Vec<Json> {
+        alarms(s)
+            .into_iter()
+            .filter(|a| a["status"] == "open")
+            .collect()
+    }
+
+    /// Backlog a8151276: two readings of different generations judged at
+    /// once. The older clean one has read the alarm and is about to
+    /// write; the newer one finds the node still full. Whichever write
+    /// of the clear it lands in front of, the capacity alarm stands.
+    #[tokio::test]
+    async fn a_late_clean_reading_never_clears_a_newer_capacity_one() {
+        for point in [
+            ("PUT", "-triage"),
+            ("PATCH", "-triage/metadata"),
+            ("POST", "/metadata/conditional"),
+        ] {
+            for later in ["gate-a", "gate-b"] {
+                let (base, store) = stand_in(vec![
+                    at(vec![finding("gate-a")], OPENED, "r-1"),
+                    at(vec![], "2026-11-27T17:00:04Z", "r-2"),
+                    at(vec![finding(later)], "2026-11-27T17:00:05Z", "r-3"),
+                ])
+                .await;
+                let h = handler(base);
+                h.invoke(&rule_args(), &ctx("r-1")).await.unwrap();
+                interleave(&h, &store, point, "r-2", "r-3").await;
+                let open = open_alarms(&store);
+                assert_eq!(open.len(), 1, "{point:?} {later}: {:?}", alarms(&store));
+                let a = &open[0];
+                assert_eq!(a["metadata"][ALARM_KEY], "capacity:w-1");
+                assert!(a["metadata"].get(RECOVERED_AT).is_none(), "{point:?}: {a}");
+                let step = &a["steps"][0]["metadata"];
+                assert!(
+                    step.get("disposition").is_none() && step.get("cleared_by").is_none(),
+                    "{point:?}: no withdrawal is left on the step: {step}"
+                );
+            }
+        }
+    }
+
+    /// The other order: an older capacity reading held at each of its
+    /// writes while a newer clean one withdraws the alarm does not file
+    /// it again, and one held behind an older clean reading's close does.
+    #[tokio::test]
+    async fn a_lost_raise_is_judged_again_before_it_writes() {
+        for point in [
+            ("POST", "/metadata/conditional"),
+            ("PATCH", "-triage/metadata"),
+        ] {
+            for (held, other, stands) in [("r-2", "r-3", 0), ("r-3", "r-2", 1)] {
+                let older_is_capacity = held == "r-2";
+                let (older, newer) = if older_is_capacity {
+                    (vec![finding("gate-b")], vec![])
+                } else {
+                    (vec![], vec![finding("gate-b")])
+                };
+                let (base, store) = stand_in(vec![
+                    at(vec![finding("gate-a")], OPENED, "r-1"),
+                    at(older, "2026-11-27T17:00:04Z", "r-2"),
+                    at(newer, "2026-11-27T17:00:05Z", "r-3"),
+                ])
+                .await;
+                let h = handler(base);
+                h.invoke(&rule_args(), &ctx("r-1")).await.unwrap();
+                interleave(&h, &store, point, held, other).await;
+                let open = open_alarms(&store);
+                assert_eq!(open.len(), stands, "{point:?} {held}: {:?}", alarms(&store));
+            }
+        }
+    }
+
+    /// Stop `request` at one write: the handle, and the hold's release.
+    async fn stopped_at(
+        h: &Arc<SchedulingAlarm>,
+        store: &Shared,
+        (method, path_ends): (&'static str, &'static str),
+        request: &'static str,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), HandlerError>>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        store.lock().unwrap().hold = Some(Hold {
+            method,
+            path_ends,
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        let h = h.clone();
+        let running = tokio::spawn(async move { h.invoke(&rule_args(), &ctx(request)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{request} never sent {method} …{path_ends}"));
+        (running, release)
+    }
+
+    /// Both readings past their first write: the older clear has its
+    /// generation on the alarm, the newer raise has its own over it, and
+    /// the clear's withdrawal lands on the step before the raise's
+    /// generation does. The raise finds the step moved (or the alarm
+    /// closed) and judges again, so the newer reading stands either way.
+    #[tokio::test]
+    async fn a_raise_whose_step_moved_under_it_judges_again() {
+        for closes_first in [true, false] {
+            let (base, store) = stand_in(vec![
+                at(vec![finding("gate-a")], OPENED, "r-1"),
+                at(vec![], "2026-11-27T17:00:04Z", "r-2"),
+                at(vec![finding("gate-b")], "2026-11-27T17:00:05Z", "r-3"),
+            ])
+            .await;
+            let h = handler(base);
+            let merge = ("PATCH", "-triage/metadata");
+            h.invoke(&rule_args(), &ctx("r-1")).await.unwrap();
+            let (clear, let_clear) = stopped_at(&h, &store, merge, "r-2").await;
+            let (raise, let_raise) = stopped_at(&h, &store, merge, "r-3").await;
+            if closes_first {
+                let_clear.notify_one();
+                clear.await.unwrap().unwrap();
+                assert!(open_alarms(&store).is_empty(), "the clear closed the alarm");
+                let_raise.notify_one();
+                raise.await.unwrap().unwrap();
+            } else {
+                let at_put = Arc::new(tokio::sync::Notify::new());
+                let let_put = Arc::new(tokio::sync::Notify::new());
+                store.lock().unwrap().hold = Some(Hold {
+                    method: "PUT",
+                    path_ends: "-triage",
+                    reached: at_put.clone(),
+                    release: let_put.clone(),
+                });
+                let_clear.notify_one();
+                at_put.notified().await;
+                let_raise.notify_one();
+                raise.await.unwrap().unwrap();
+                let_put.notify_one();
+                clear.await.unwrap().unwrap();
+            }
+            let open = open_alarms(&store);
+            assert_eq!(
+                open.len(),
+                1,
+                "closes_first {closes_first}: {:?}",
+                alarms(&store)
+            );
+            assert_eq!(open[0]["metadata"][GENERATION], "2026-11-27T17:00:05Z r-3");
+            assert!(open[0]["steps"][0]["metadata"].get("disposition").is_none());
+        }
+    }
+
+    /// The capacity alarm already routed to a build somebody started:
+    /// the machine may only write the RECOVERED note, and a late clean
+    /// reading may not write it over a newer capacity one.
+    #[tokio::test]
+    async fn a_late_recovery_note_never_lands_on_a_newer_capacity_reading() {
+        let (base, store) = stand_in(vec![
+            at(vec![finding("gate-a")], OPENED, "r-1"),
+            at(vec![], "2026-11-27T17:00:04Z", "r-2"),
+            at(vec![finding("gate-b")], "2026-11-27T17:00:05Z", "r-3"),
+        ])
+        .await;
+        let h = handler(base);
+        h.invoke(&rule_args(), &ctx("r-1")).await.unwrap();
+        for j in store.lock().unwrap().jobs.values_mut() {
+            if j["kind"] == "backlog-item" {
+                j["steps"] = json!([
+                    {"id": "t", "spec_slug": "triage", "status": "completed", "metadata": {"disposition": "build"}},
+                    {"id": "b", "spec_slug": "build", "status": "active", "metadata": {}}]);
+            }
+        }
+        interleave(&h, &store, ("POST", "/metadata/conditional"), "r-2", "r-3").await;
+        let open = open_alarms(&store);
+        assert_eq!(open.len(), 1);
+        assert!(open[0]["metadata"].get(RECOVERED_AT).is_none(), "{open:?}");
+        assert_eq!(
+            open[0]["metadata"][alarm_item::LAST_SEEN],
+            "2026-11-27T17:00:05Z"
+        );
+    }
+
+    /// Backlog 9087ed28: a wait past its bound for a cause that is not
+    /// CPU or memory raises `placement:<node>`, is never in the capacity
+    /// count, and clears on its own when it is gone. Both alarms name the
+    /// request and the sha256 of the line they judged.
+    #[tokio::test]
+    async fn a_placement_wait_past_its_bound_has_its_own_alarm_and_evidence_hash() {
+        use rsa::sha2::{Digest, Sha256};
+        let wait = |pod: &str, seconds: u64, bound: Json, capacity: bool| {
+            json!({"namespace": "boss-dev", "pod": pod, "category": "gate",
+                "unscheduled_seconds": seconds, "unscheduled_since": "2026-11-27T16:45:00Z",
+                "bound_seconds": bound, "capacity_cause": capacity,
+                "message": "0/6 nodes are available: 6 node(s) had volume node affinity conflict."})
+        };
+        let line = |waiting: Vec<Json>| {
+            let mut v: Json = serde_json::from_str(&observed(vec![])).unwrap();
+            v["waiting"] = json!(waiting);
+            v.to_string()
+        };
+        let stuck = line(vec![
+            wait("gate-stuck", 900, json!(600), false),
+            wait("gate-young", 599, json!(600), false),
+            wait("dev-build-x", 130, json!(120), false),
+            wait("gate-full", 900, json!(600), true),
+            // An observer older than `bound_seconds` is read by the
+            // request's own minutes.
+            wait("gate-old", 601, Json::Null, false),
+        ]);
+        let (base, store) = stand_in(vec![
+            with_id(request(&stuck, "0", OPENED), "r-1"),
+            at(vec![], "2026-11-27T17:00:05Z", "r-2"),
+        ])
+        .await;
+        let h = handler(base);
+        h.invoke(&rule_args(), &ctx("r-1")).await.unwrap();
+        let open = open_alarms(&store);
+        assert_eq!(open.len(), 1, "{open:?}");
+        let a = &open[0];
+        assert_eq!(a["metadata"][ALARM_KEY], "placement:w-1");
+        assert_eq!(a["metadata"]["defect_class"], "build-node-placement");
+        assert!(a["title"].as_str().unwrap().starts_with("PLACEMENT: 3 "));
+        let said = a["metadata"]["description"].as_str().unwrap();
+        for (pod, named) in [
+            ("gate-stuck", true),
+            ("gate-old", true),
+            ("dev-build-x", true),
+            ("gate-young", false),
+            ("gate-full", false),
+        ] {
+            assert_eq!(said.contains(pod), named, "{pod}: {said}");
+        }
+        let sha: String = Sha256::digest(stuck.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(a["metadata"]["observation_sha256"], sha);
+        assert_eq!(a["metadata"]["scheduling_request"], "r-1");
+        assert!(said.contains(&sha) && said.contains("r-1"), "{said}");
+        assert_eq!(
+            store.lock().unwrap().jobs["r-1"]["metadata"][JUDGED]["reading"],
+            "placement"
+        );
+        h.invoke(&rule_args(), &ctx("r-2")).await.unwrap();
+        assert!(open_alarms(&store).is_empty(), "{:?}", alarms(&store));
+    }
+
+    /// A waiting list nobody can read is not an empty one.
+    #[test]
+    fn an_unread_waiting_list_is_unknown() {
+        for waiting in [Json::Null, json!([{"pod": "p"}]), json!("none")] {
+            let mut v: Json = serde_json::from_str(&observed(vec![])).unwrap();
+            v["waiting"] = waiting;
+            let o = observation(&request(&v.to_string(), "0", OPENED), 60);
+            assert!(
+                matches!(&o.reading, Reading::Unknown { scope, stage, .. } if scope == "output" && stage == "unread"),
+                "{:?}",
+                o.reading
+            );
+        }
     }
 }

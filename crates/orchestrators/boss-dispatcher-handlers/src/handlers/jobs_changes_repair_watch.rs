@@ -20,9 +20,18 @@
 //! THE RETURN IS THE VERDICT RULE'S, re-run on age instead of on a write:
 //! `changes_of` reads the verdict off the car's reviewer of record,
 //! `owed_item` asks the repair door's facts of the car, and
-//! `return_build` releases a build whose run edge names no open run and
-//! leaves the `returned_for_changes` note — the same functions, so the
-//! two rules cannot judge one car two ways. One widening, in
+//! `return_build` releases a build whose run edge names no open run,
+//! nominates it to the car's builder seat and leaves the
+//! `returned_for_changes` note — the same functions, so the two rules
+//! cannot judge one car two ways, and there is ONE return, to the
+//! builder (be65f8ef, design 077a05c6 §4 #1): the sweep is its backstop
+//! for the facts no write announces, never a second route. A noted build
+//! still ready and nobody's — returned before the seat, or its
+//! nomination refused — is nominated here, when its car is one this
+//! sweep reads: OPEN and HELD at a CHANGES. A build returned for a car
+//! since closed is not a repair (the repair door admits none), and is
+//! left at its station; on 2026-12-13 07:18Z that was 34 of the 44
+//! returned builds standing ready and nobody's (review 72d0c9c8 F2). One widening, in
 //! [`sweep_plan`]: a build carrying THIS verdict's note and active again
 //! is a repair someone took after the return. The event rule leaves it as
 //! the holder's; the sweep releases it when its run edge names a run that
@@ -36,6 +45,20 @@
 //! A different recorded head owes a re-review. Missing or abbreviated
 //! evidence leaves the obligation unjudged. An open alarm deduplicates
 //! by car, and the alarm records the review, item and build state.
+//!
+//! A DUPLICATE CLOSE SETTLES THE ALARM while nothing it judged has moved
+//! (backlog 1f4fe3a0). The class's triage closes the alarm as a
+//! duplicate of the car's own item, whose ready build is the repair
+//! door, and closing re-armed the watch: car 82cea0a5's alarm was closed
+//! so at ~02:40Z on 2026-12-08 and re-filed at 03:00:01Z with car, head,
+//! review and build all unchanged, and 21 of 22 same-car re-filings over
+//! the three weeks before carried their predecessor's head and review.
+//! So with no open alarm, the car's NEWEST closed alarm holds the next
+//! one when it was closed `duplicate` at this held head and this review
+//! run and the packet it names still reads open ([`settling_original`]).
+//! A new head, a new review or the original closing files again, and so
+//! does every doubt: a closed listing, an original or a recorded head or
+//! review that cannot be read files, as it did before.
 //!
 //! IT TELLS THE OWNER, as `jobs.unheld_review_watch` does: an alarm
 //! assigned to nobody pages nobody (backlog 35dabc3d), so a filing is
@@ -54,11 +77,12 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    api_client, jobs_where_slim, open_jobs_of_kind, owner_for_filing, tell_owner, with_lane,
+    api_client, jobs_where, jobs_where_slim, open_jobs_of_kind, owner_for_filing, tell_owner,
+    with_lane,
 };
 use super::jobs_changes_return_the_build::{
-    Changes, EDGE_KEY, Plan, Returned, build_step, changes_of, note_body, noted, owed_item, plan,
-    read_job, return_build, short, text,
+    Changes, EDGE_KEY, Plan, Returned, build_step, changes_of, nominee_of, note_body, noted,
+    owed_item, plan, read_job, read_roster, return_build, short, text,
 };
 use super::jobs_release_on_review::held_review;
 
@@ -116,8 +140,6 @@ pub fn held_cars(packets: &[Json]) -> Vec<(&Json, &str)> {
         .collect()
 }
 
-/// PURE: when the verdict was recorded (`review.at`, written by `boss
-/// review`), or `None` when it carries no readable stamp.
 /// PURE: the verdict rule's plan for the build ([`plan`]), widened by one
 /// case (module doc): a build this verdict already returned and someone
 /// took again is released when its run edge names a run — the release
@@ -184,15 +206,48 @@ pub fn waited_hours(since: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
     ((now - since).num_seconds() as f64 / 360.0).round() / 10.0
 }
 
+/// PURE: the packet that settles `u`'s next alarm, read off the car's
+/// closed alarms (module doc, backlog 1f4fe3a0): the NEWEST closed alarm
+/// on the car, when it was closed as a duplicate
+/// ([`alarm_item::duplicate_of`]) at `u`'s head and review run. Whether
+/// that packet is still open is the caller's read.
+///
+/// Fail-closed: an alarm with no readable `opened_at` leaves the newest
+/// unknown, and a blank head or review on either side matches nothing,
+/// so each answers `None` and the car is alarmed.
+pub fn settling_original<'a>(closed: &'a [Json], u: &Unrepaired) -> Option<&'a str> {
+    let mut newest: Option<(DateTime<Utc>, &Json)> = None;
+    for alarm in closed.iter().filter(|a| {
+        text(a, "/status") == "closed"
+            && text(a, "/metadata/scope") == SCOPE
+            && text(a, &format!("/metadata/{CAR_KEY}")) == u.car
+    }) {
+        let at = DateTime::parse_from_rfc3339(text(alarm, "/opened_at"))
+            .ok()?
+            .with_timezone(&Utc);
+        if newest.is_none_or(|(seen, _)| at > seen) {
+            newest = Some((at, alarm));
+        }
+    }
+    let (_, alarm) = newest?;
+    let same = |key: &str, now: &str| !now.is_empty() && text(alarm, key) == now;
+    (same("/metadata/reviewed_sha", &u.head) && same("/metadata/review_run", &u.review_run))
+        .then(|| alarm_item::duplicate_of(alarm))
+        .flatten()
+}
+
 /// The alarm one unrepaired car files.
 pub fn alarm_body(u: &Unrepaired, owner: &str, now: DateTime<Utc>, rule: &str) -> Json {
     let detail = format!(
         "Raised by {HANDLER} (rule {rule}, backlog 205ce78a) at {now}: held car {car} ({title}) \
          has stood {h}h at a CHANGES verdict from review run {run}, recorded {at} at head {head}, \
          against a bound of {b}h. The hold on {branch} still records that head. \
-         Its item {item}: {build}. A returned build waits at its station until a builder pulls \
-         it; `boss dispatch {item}` admits it as this car's REPAIR and briefs the findings. While \
-         this alarm stays open the car is not alarmed again, and closing it re-arms the watch.",
+         Its item {item}: {build}. A returned build is nominated to the seat that built the car, \
+         whose pull takes it where it stands; `boss dispatch {item}` admits it as this car's \
+         REPAIR and briefs the findings. While \
+         this alarm stays open the car is not alarmed again. Closed as a duplicate of a packet, \
+         it stays settled while that packet is open and the held head and this review are \
+         unchanged; any other close re-arms the watch.",
         now = now.to_rfc3339(),
         car = u.car,
         title = u.car_title,
@@ -269,12 +324,15 @@ impl JobsChangesRepairWatch {
     }
 
     /// The verdict rule's return, judged again: what it did or found,
-    /// for the alarm's reader.
+    /// for the alarm's reader. `agents` is the registry's reading, read
+    /// once per sweep and only when a car is owed a write: `Err` names
+    /// why it named no seat ([`read_roster`]).
     async fn return_the_build(
         &self,
         car: &Json,
         changes: &Changes,
         now: DateTime<Utc>,
+        agents: &mut Option<Result<Vec<Json>, String>>,
         rule: &str,
     ) -> Result<(String, String), HandlerError> {
         let item_id = match owed_item(car, changes) {
@@ -293,32 +351,117 @@ impl JobsChangesRepairWatch {
             return Ok((item_id, "the item is gone (404)".into()));
         };
         let state = build_state(&item);
+        let plan = sweep_plan(&item, changes);
+        if let Plan::Leave(why) = &plan {
+            return Ok((item_id, format!("{state} — left: {why}")));
+        }
         let at = now.to_rfc3339();
-        let note = |released: Option<&str>| {
-            note_body(car, &item_id, changes, released, Some(at.as_str()), rule)
+        // The roster only names the seat (review 1245c9c4 F1): one that
+        // names none is the note's and the alarm's `unnominated`, never a
+        // stop before the return or the alarm. Read once per sweep.
+        let roster = match agents.take() {
+            Some(roster) => roster,
+            None => read_roster(&self.client, self.base(), rule).await,
+        };
+        let nominee = nominee_of(
+            &self.client,
+            self.base(),
+            car,
+            &roster,
+            changes,
+            rule,
+            Some(at.as_str()),
+        )
+        .await;
+        *agents = Some(roster);
+        let note = |released: Option<&str>, nominated: Result<&str, &str>| {
+            note_body(
+                car,
+                &item_id,
+                changes,
+                released,
+                nominated,
+                Some(at.as_str()),
+                rule,
+            )
         };
         let did = match return_build(
             &self.client,
             self.base(),
             rule,
             &item_id,
-            sweep_plan(&item, changes),
+            plan,
+            Some(&nominee),
             note,
         )
         .await?
         {
             Returned::Left(why) => format!("{state} — left: {why}"),
-            Returned::Noted { released } => {
+            Returned::Noted {
+                released,
+                nominated,
+            } => {
                 tracing::info!(rule, car = %changes.car, item = %item_id,
                     released = released.as_deref().unwrap_or("nobody"),
-                    "{HANDLER}: returned the item's build to its station for the car's repair");
+                    nominated = ?nominated,
+                    "{HANDLER}: returned the item's build to the car's builder for its repair");
+                let to = match &nominated {
+                    Ok(seat) => format!("to its builder's seat {seat}"),
+                    Err(why) => format!("to its station, nominated to nobody ({why})"),
+                };
                 format!(
-                    "returned to its station by this sweep (was {state}; released from {})",
+                    "returned {to} by this sweep (was {state}; released from {})",
                     released.as_deref().unwrap_or("nobody, it was waiting")
                 )
             }
+            Returned::Nominated(seat) => {
+                tracing::info!(rule, car = %changes.car, item = %item_id, seat = %seat,
+                    "{HANDLER}: nominated a returned build to the car's builder");
+                format!("nominated to its builder's seat {seat} by this sweep (was {state})")
+            }
         };
         Ok((item_id, did))
+    }
+
+    /// The open packet a duplicate close of `u`'s car settles its next
+    /// alarm on, or `None` to file it (module doc, backlog 1f4fe3a0).
+    /// Every failed or doubtful read answers `None`: it is logged and the
+    /// car is alarmed, never held on a guess. The read is per car, by the
+    /// subject every alarm names, so it grows with one car's closed
+    /// alarms rather than with all of them.
+    async fn settled_by(&self, u: &Unrepaired, rule: &str) -> Option<String> {
+        let filter = format!(
+            "kind=backlog-item&status=closed&subject_id={}&metadata_has={CAR_KEY}",
+            u.car
+        );
+        let closed = match jobs_where(&self.client, self.base(), &filter, rule).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(rule, car = %u.car,
+                    "{HANDLER}: the car's closed alarms are unreadable, so no settle holds: {e}");
+                return None;
+            }
+        };
+        let original = settling_original(&closed, u)?;
+        match read_job(&self.client, self.base(), original).await {
+            Ok(Some(row)) if text(&row, "/status") == "open" => Some(original.to_string()),
+            Ok(Some(row)) => {
+                tracing::info!(rule, car = %u.car, original,
+                    status = text(&row, "/status"),
+                    "{HANDLER}: the original a duplicate close named is no longer open");
+                None
+            }
+            Ok(None) => {
+                tracing::info!(rule, car = %u.car, original,
+                    "{HANDLER}: the original a duplicate close named is gone (404)");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(rule, car = %u.car, original,
+                    "{HANDLER}: the original a duplicate close named is unreadable: {e}");
+                None
+            }
+        }
     }
 }
 
@@ -353,6 +496,7 @@ impl Handler for JobsChangesRepairWatch {
         let mut unrepaired: Vec<Unrepaired> = Vec::new();
         let mut undated = 0usize;
         let mut unjudged_head = 0usize;
+        let mut agents: Option<Result<Vec<Json>, String>> = None;
         for (car, reviewer) in &held {
             let Some(run) = read_job(&self.client, self.base(), reviewer).await? else {
                 continue;
@@ -361,7 +505,9 @@ impl Handler for JobsChangesRepairWatch {
             let Some(changes) = changes_of(&run).filter(|c| c.car == text(car, "/id")) else {
                 continue;
             };
-            let (item, build) = self.return_the_build(car, &changes, now, rule).await?;
+            let (item, build) = self
+                .return_the_build(car, &changes, now, &mut agents, rule)
+                .await?;
             if !changes.run.eq_ignore_ascii_case(reviewer)
                 || car_release::builder_run(car) == Some(changes.run.as_str())
             {
@@ -445,8 +591,18 @@ impl Handler for JobsChangesRepairWatch {
         }
         let owner = owner_for_filing(self.owner.as_ref(), rule).await;
         let mut filed = 0usize;
+        let mut settled = 0usize;
         for u in &unrepaired {
             let held = alarm_item::open_item(&open, CAR_KEY, &u.car);
+            if held.is_none()
+                && let Some(original) = self.settled_by(u, rule).await
+            {
+                settled += 1;
+                tracing::info!(rule, car = %u.car, review = %u.review_run, original,
+                    "{HANDLER}: the car's last alarm was closed as a duplicate of an open \
+                     packet at this head and review; not re-filed");
+                continue;
+            }
             let occ = Occurrence::new(
                 now.to_rfc3339(),
                 format!(
@@ -487,6 +643,7 @@ impl Handler for JobsChangesRepairWatch {
             undated,
             unjudged_head,
             filed,
+            settled,
             "{HANDLER}: read {} open {} packet(s)",
             packets.len(),
             decl.kind
@@ -613,8 +770,11 @@ mod tests {
         ));
         let by_hand = item("active", Some("emp-david"), None, true);
         assert!(matches!(sweep_plan(&by_hand, &changes), Plan::Leave(_)));
+        // Returned and still nobody's: owed its nomination (be65f8ef).
         let waiting = item("ready", None, Some(BUILDER), true);
-        assert!(matches!(sweep_plan(&waiting, &changes), Plan::Leave(_)));
+        assert!(matches!(sweep_plan(&waiting, &changes), Plan::Nominate(_)));
+        let named = item("ready", Some("agent-codex"), Some(BUILDER), true);
+        assert!(matches!(sweep_plan(&named, &changes), Plan::Leave(_)));
     }
 
     // -- end to end, against the stub jobs API ---------------------------
@@ -624,6 +784,16 @@ mod tests {
         "/api/jobs?kind=backlog-item&status=open&metadata_has=changes_unrepaired_car";
     const PUT_BUILD: &str = "PUT /api/jobs/56b81861-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000b1d";
     const PATCH_BUILD: &str = "PATCH /api/jobs/56b81861-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000b1d/metadata";
+    const NOMINATE_BUILD: &str = "POST /api/jobs/56b81861-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000b1d/nominate-if-unassigned";
+    const AGENTS: &str = "/api/agents";
+
+    /// The agents registry: each seat by its row id, its login an alias.
+    fn agents() -> Json {
+        listing(vec![
+            json!({"id": "agent-claude", "aliases": ["claude@algedonic.dev"]}),
+            json!({"id": "agent-codex", "aliases": ["codex@algedonic.dev"]}),
+        ])
+    }
 
     const GATE_ROUTE: &str = "/api/jobs?kind=gate-run&metadata=%7B%22branch%22%3A%22feat%2Fjob-convert-cohort-mode%22%7D";
 
@@ -658,6 +828,19 @@ mod tests {
         runs: Vec<Json>,
         gates: Vec<Json>,
     ) -> listing_stub::Stub {
+        serve_roster(car, verdict, item, runs, gates, Some(agents())).await
+    }
+
+    /// …with the agents registry answering `roster`, or refusing the read
+    /// (404) when it is `None` (review 1245c9c4 F1).
+    async fn serve_roster(
+        car: Json,
+        verdict: Json,
+        item: Json,
+        runs: Vec<Json>,
+        gates: Vec<Json>,
+        roster: Option<Json>,
+    ) -> listing_stub::Stub {
         let mut answers = vec![
             (OPEN, listing(vec![car])),
             (by_id(REVIEWER), verdict),
@@ -665,6 +848,9 @@ mod tests {
             (GATE_ROUTE, listing(gates)),
             (ALARMS, listing_stub::empty_listing()),
         ];
+        if let Some(roster) = roster {
+            answers.push((AGENTS, roster));
+        }
         for r in runs {
             let id = text(&r, "/id").to_string();
             answers.push((by_id(&id), r));
@@ -674,14 +860,14 @@ mod tests {
 
     /// THE CASE (d59e29b5, 2026-11-13): a CHANGES eight days old, the
     /// build active on a builder run that closed after the verdict and a
-    /// matching recorded hold. One sweep returns the build to its station AND
-    /// files one alarm naming the car.
+    /// matching recorded hold. One sweep returns the build to its
+    /// builder's seat (be65f8ef) AND files one alarm naming the car.
     #[tokio::test]
     async fn an_eight_day_old_changes_on_a_closed_run_is_returned_and_alarmed() {
         let stub = serve(
             held_car(H1),
             verdict("changes", H1, "2026-11-13T04:34:24Z"),
-            item("active", Some("agent-claude"), Some(BUILDER), false),
+            item("active", Some("agent-codex"), Some(BUILDER), false),
             vec![run(BUILDER, "closed")],
             vec![gate("g-1", "2026-11-12T01:11:36Z")],
         )
@@ -692,9 +878,19 @@ mod tests {
             .iter()
             .position(|w| w == PUT_BUILD)
             .expect("released");
+        let nominate = writes
+            .iter()
+            .position(|w| w == NOMINATE_BUILD)
+            .expect("nominated");
         let patch = writes.iter().position(|w| w == PATCH_BUILD).expect("noted");
-        assert!(put < patch, "the release first, then the note: {writes:?}");
+        assert!(
+            put < nominate && nominate < patch,
+            "the release, the nomination, then the note: {writes:?}"
+        );
         let sent = stub.sent();
+        let record = &sent.iter().find(|s| s.0 == NOMINATE_BUILD).unwrap().1;
+        assert_eq!(record["assignee_id"], "agent-claude", "built_by's seat");
+        assert_eq!(record["at"], NOW);
         let alarm = &sent
             .iter()
             .find(|s| s.0 == "POST /api/jobs")
@@ -706,10 +902,10 @@ mod tests {
         assert_eq!(alarm["priority"], "urgent");
         let build = alarm["metadata"]["build"].as_str().unwrap();
         assert!(
-            build.contains("returned to its station by this sweep"),
+            build.contains("returned to its builder's seat agent-claude by this sweep"),
             "{build}"
         );
-        assert!(build.contains("agent-claude"), "{build}");
+        assert!(build.contains("released from agent-codex"), "{build}");
         let title = alarm["title"].as_str().unwrap();
         assert!(
             title.starts_with("UNREPAIRED CHANGES: car d59e29b5"),
@@ -723,11 +919,58 @@ mod tests {
         assert_eq!(msg.1["recipient_id"], "emp-owner");
     }
 
-    /// The seven routed and never pulled (b0eb9188 et al.): the build is
-    /// ready with this verdict's note. Nothing is written to it again,
-    /// and the car is alarmed.
+    /// Car 360f2842 (backlog ab1b663a, 2026-12-10): the reviewer's claim
+    /// was freed after its CHANGES, so the step is ready and names the run
+    /// only as `released.from_run`. The sweep reads that run as the
+    /// reviewer of record, and the return now reads it the same way: the
+    /// build goes back to its station, and the alarm says so instead of
+    /// "not returned: … dispatched to (none)".
     #[tokio::test]
-    async fn a_returned_build_never_pulled_is_alarmed_and_not_rewritten() {
+    async fn a_changes_whose_reviewer_claim_was_freed_is_returned_and_alarmed() {
+        let mut car = held_car(H1);
+        let step = &mut car["steps"][0];
+        step["status"] = json!("ready");
+        step["metadata"]["agent_run"] = Json::Null;
+        step["metadata"][boss_jobs::step_release::KEY] = json!({
+            "by": "claude@algedonic.dev", "from": "agent-claude-b",
+            boss_jobs::step_release::FROM_RUN: REVIEWER});
+        let stub = serve(
+            car,
+            verdict("changes", H1, "2026-11-13T04:34:24Z"),
+            item("active", Some("agent-claude"), Some(BUILDER), false),
+            vec![run(BUILDER, "closed")],
+            vec![],
+        )
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        let writes = stub.writes();
+        assert!(
+            writes.iter().any(|w| w == PUT_BUILD),
+            "released: {writes:?}"
+        );
+        assert!(writes.iter().any(|w| w == PATCH_BUILD), "noted: {writes:?}");
+        let sent = stub.sent();
+        let alarm = &sent
+            .iter()
+            .find(|s| s.0 == "POST /api/jobs")
+            .expect("alarm")
+            .1;
+        let build = alarm["metadata"]["build"].as_str().unwrap();
+        assert!(
+            build.contains("returned to its builder's seat agent-claude by this sweep"),
+            "{build}"
+        );
+    }
+
+    /// The seven routed and never pulled (b0eb9188 et al.), and any
+    /// returned build of a HELD open car still standing ready and nobody's
+    /// (of 44 on 2026-12-13 07:18Z, 34 named a car no longer open, which
+    /// this sweep never reads; review 72d0c9c8 F2): the
+    /// build is ready with this verdict's note. It is NOMINATED to the
+    /// builder's seat, the one write on it — no release, no second note
+    /// — and the car is alarmed.
+    #[tokio::test]
+    async fn a_returned_build_never_pulled_is_nominated_and_alarmed() {
         let stub = serve(
             held_car(H1),
             verdict("changes", H1, "2026-11-19T13:45:33Z"),
@@ -739,9 +982,167 @@ mod tests {
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            vec!["POST /api/jobs", "POST /api/messages/send"],
-            "the alarm and its message, nothing on the build"
+            vec![NOMINATE_BUILD, "POST /api/jobs", "POST /api/messages/send"],
+            "the nomination, then the alarm and its message"
         );
+        let sent = stub.sent();
+        let alarm = &sent.iter().find(|s| s.0 == "POST /api/jobs").unwrap().1;
+        let build = alarm["metadata"]["build"].as_str().unwrap();
+        assert!(
+            build.contains("nominated to its builder's seat agent-claude by this sweep"),
+            "{build}"
+        );
+    }
+
+    /// REVIEW 1245c9c4 F1 (2026-12-13): the backstop is not stopped by
+    /// the roster it reads only to name a seat. An empty registry (which
+    /// `read_agents` refuses for good) or a refused read leaves the
+    /// closed-run build released and noted at its station, nominated to
+    /// nobody with the roster named as why, and the eight-day CHANGES is
+    /// still alarmed.
+    #[tokio::test]
+    async fn an_empty_or_unreadable_roster_still_returns_and_alarms() {
+        for roster in [Some(listing_stub::empty_listing()), None] {
+            let stub = serve_roster(
+                held_car(H1),
+                verdict("changes", H1, "2026-11-13T04:34:24Z"),
+                item("active", Some("agent-codex"), Some(BUILDER), false),
+                vec![run(BUILDER, "closed")],
+                vec![gate("g-1", "2026-11-12T01:11:36Z")],
+                roster.clone(),
+            )
+            .await;
+            handler(&stub)
+                .invoke(&args(), &ctx())
+                .await
+                .unwrap_or_else(|e| panic!("{roster:?}: the sweep is not stopped: {e}"));
+            let writes = stub.writes();
+            assert!(
+                !writes.iter().any(|w| w == NOMINATE_BUILD),
+                "{roster:?}: {writes:?}"
+            );
+            let put = writes.iter().position(|w| w == PUT_BUILD);
+            let patch = writes.iter().position(|w| w == PATCH_BUILD);
+            assert!(
+                put.is_some() && put < patch,
+                "{roster:?}: released, then noted: {writes:?}"
+            );
+            let sent = stub.sent();
+            let note = &sent.iter().find(|s| s.0 == PATCH_BUILD).unwrap().1;
+            let unnamed = note[NOTE_KEY]["unnominated"].as_str().unwrap();
+            assert!(unnamed.contains("agents registry"), "{roster:?}: {unnamed}");
+            let alarm = &sent
+                .iter()
+                .find(|s| s.0 == "POST /api/jobs")
+                .unwrap_or_else(|| panic!("{roster:?}: alarmed: {writes:?}"))
+                .1;
+            let build = alarm["metadata"]["build"].as_str().unwrap();
+            assert!(
+                build.contains("to its station, nominated to nobody")
+                    && build.contains("agents registry"),
+                "{roster:?}: {build}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_roster_error_does_not_bloat_the_alarm() {
+        let stub = serve(
+            held_car(H1),
+            verdict("changes", H1, "2026-11-13T04:34:24Z"),
+            item("active", Some("agent-codex"), Some(BUILDER), false),
+            vec![run(BUILDER, "closed")],
+            vec![gate("g-1", "2026-11-12T01:11:36Z")],
+        )
+        .await;
+        stub.refuse_read_with_body(AGENTS, "x".repeat(1024 * 1024));
+
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+
+        assert!(stub.writes().iter().any(|write| write == PUT_BUILD));
+        let sent = stub.sent();
+        let alarm = sent
+            .iter()
+            .find(|(path, _)| path == "POST /api/jobs")
+            .unwrap();
+        let build = alarm.1["metadata"]["build"].as_str().unwrap();
+        assert!(build.contains("agents registry") && build.contains("503"));
+        assert!(
+            build.len() < 4096,
+            "unbounded build diagnostic: {} bytes",
+            build.len()
+        );
+        let detail = alarm.1["metadata"]["detail"].as_str().unwrap();
+        assert!(
+            detail.len() < 8192,
+            "unbounded alarm detail: {} bytes",
+            detail.len()
+        );
+        let notification = sent
+            .iter()
+            .find(|(path, _)| path == "POST /api/messages/send")
+            .unwrap();
+        assert_eq!(notification.1["recipient_id"], "emp-owner");
+    }
+
+    /// Review a470cb30 F4: the same 1 MiB refusal on the OTHER exit — a
+    /// build that already carries this verdict's note and stands ready
+    /// and nobody's, so the return only nominates (`Plan::Nominate`). Its
+    /// reason is bounded there too: nothing is released, and neither the
+    /// alarm's `build` nor its `detail` carries the roster body.
+    #[tokio::test]
+    async fn an_oversized_roster_error_on_a_returned_build_does_not_bloat_the_alarm() {
+        let stub = serve(
+            held_car(H1),
+            verdict("changes", H1, "2026-11-13T04:34:24Z"),
+            item("ready", None, Some(BUILDER), true),
+            vec![],
+            vec![gate("g-1", "2026-11-12T01:11:36Z")],
+        )
+        .await;
+        stub.refuse_read_with_body(AGENTS, "x".repeat(1024 * 1024));
+
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+
+        assert!(!stub.writes().iter().any(|write| write == PUT_BUILD));
+        assert!(!stub.writes().iter().any(|write| write == NOMINATE_BUILD));
+        let sent = stub.sent();
+        let alarm = sent
+            .iter()
+            .find(|(path, _)| path == "POST /api/jobs")
+            .unwrap_or_else(|| panic!("alarmed: {:?}", stub.writes()));
+        let build = alarm.1["metadata"]["build"].as_str().unwrap();
+        assert!(
+            build.contains("agents registry") && build.contains("503"),
+            "{build}"
+        );
+        assert!(
+            build.len() < 4096,
+            "unbounded build diagnostic: {} bytes",
+            build.len()
+        );
+        let detail = alarm.1["metadata"]["detail"].as_str().unwrap();
+        assert!(
+            detail.len() < 8192,
+            "unbounded alarm detail: {} bytes",
+            detail.len()
+        );
+    }
+
+    /// A noted build someone already holds — nominated by a hand, say —
+    /// is left whole: no second nomination over it.
+    #[tokio::test]
+    async fn a_returned_build_someone_holds_is_not_renominated() {
+        let stub = serve(
+            held_car(H1),
+            verdict("changes", H1, "2026-11-21T12:50:18Z"),
+            item("ready", Some("agent-codex"), Some(BUILDER), true),
+            vec![],
+            vec![],
+        )
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        assert!(stub.writes().is_empty(), "{:?}", stub.writes());
     }
 
     #[tokio::test]
@@ -773,14 +1174,18 @@ mod tests {
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            vec!["POST /api/jobs", "POST /api/messages/send"]
+            vec![NOMINATE_BUILD, "POST /api/jobs", "POST /api/messages/send"]
         );
         assert_eq!(stub.read_count(GATE_ROUTE), 0);
     }
 
     #[tokio::test]
     async fn a_missing_or_abbreviated_held_head_leaves_eligibility_unjudged() {
-        for held_head in ["", "b9c34453"] {
+        // No held head is an unbound candidate the return still owes its
+        // builder (the verdict rule returns it, `requires_forge_head_check`),
+        // so the waiting build is nominated; an abbreviated one is a head
+        // the verdict did not read, and nothing is owed. Neither is alarmed.
+        for (held_head, writes) in [("", vec![NOMINATE_BUILD]), ("b9c34453", vec![])] {
             let stub = serve(
                 held_car(held_head),
                 verdict("changes", H1, "2026-11-18T09:57:39Z"),
@@ -790,7 +1195,7 @@ mod tests {
             )
             .await;
             handler(&stub).invoke(&args(), &ctx()).await.unwrap();
-            assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+            assert_eq!(stub.writes(), writes, "held head {held_head:?}");
         }
     }
 
@@ -809,8 +1214,8 @@ mod tests {
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            vec![PUT_BUILD, PATCH_BUILD],
-            "returned, not alarmed"
+            vec![PUT_BUILD, NOMINATE_BUILD, PATCH_BUILD],
+            "returned to its builder, not alarmed"
         );
 
         let stub = serve(
@@ -846,11 +1251,160 @@ mod tests {
             (by_id(REPAIR), run(REPAIR, "open")),
             (GATE_ROUTE, listing(vec![])),
             (ALARMS, listing(vec![open_alarm])),
+            (AGENTS, agents()),
         ])
         .await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(stub.writes(), vec!["POST /api/messages/send"]);
         assert_eq!(stub.sent()[0].1["id"], "changes-unrepaired:al-1:emp-owner");
+    }
+
+    // -- a duplicate close settles the alarm (backlog 1f4fe3a0) ---------
+
+    const ORIG: &str = "3347506e-0000-4000-8000-000000000000";
+    const CLOSED_ALARMS: &str = "/api/jobs?kind=backlog-item&status=closed&subject_id=d59e29b5-0000-4000-8000-000000000000&metadata_has=changes_unrepaired_car";
+
+    /// A closed alarm on the car, at `head` and `review`, answered as a
+    /// duplicate of `dup_of` — or, with `None`, routed `build`.
+    fn closed_alarm(
+        id: &str,
+        head: &str,
+        review: &str,
+        opened_at: &str,
+        dup_of: Option<&str>,
+    ) -> Json {
+        let triage = match dup_of {
+            Some(of) => json!({"disposition": "duplicate", "duplicate_of": of,
+                               "evidence": "the car's own item holds the repair"}),
+            None => json!({"disposition": "build", "evidence": "a real repair"}),
+        };
+        json!({"id": id, "kind": "backlog-item", "status": "closed", "opened_at": opened_at,
+               "subject": {"subject_kind": "custom", "id": CAR},
+               "metadata": {"scope": SCOPE, CAR_KEY: CAR, "car": CAR,
+                            "reviewed_sha": head, "review_run": review},
+               "steps": [{"id": format!("{id}-triage"), "spec_slug": "triage",
+                          "status": "completed", "metadata": triage}]})
+    }
+
+    /// The live shape of 82cea0a5 (2026-12-08): an aged CHANGES at the
+    /// held head, its build returned and waiting, with the car's closed
+    /// alarms and the original they name answered as given (`None` is
+    /// no route: a 404).
+    async fn serve_settle(closed: Option<Vec<Json>>, original: Option<Json>) -> listing_stub::Stub {
+        let mut answers = vec![
+            (OPEN, listing(vec![held_car(H1)])),
+            (
+                by_id(REVIEWER),
+                verdict("changes", H1, "2026-11-19T13:45:33Z"),
+            ),
+            (by_id(ITEM), item("ready", None, Some(BUILDER), true)),
+            (ALARMS, listing_stub::empty_listing()),
+            (AGENTS, agents()),
+        ];
+        if let Some(rows) = closed {
+            answers.push((CLOSED_ALARMS, listing(rows)));
+        }
+        if let Some(o) = original {
+            answers.push((by_id(ORIG), o));
+        }
+        listing_stub::serve(answers).await
+    }
+
+    fn original(status: &str) -> Json {
+        json!({"id": ORIG, "kind": "backlog-item", "status": status, "steps": []})
+    }
+
+    fn alarm_filed(stub: &listing_stub::Stub) -> bool {
+        stub.writes().iter().any(|w| w == "POST /api/jobs")
+    }
+
+    /// 70109309 then 35989542 on car 82cea0a5: the first alarm was
+    /// closed duplicate of the car's open item, and nothing changed
+    /// before the next pass. That pass files nothing.
+    #[tokio::test]
+    async fn a_duplicate_close_at_the_same_head_and_review_is_not_refiled() {
+        let stub = serve_settle(
+            Some(vec![closed_alarm(
+                "al-0",
+                H1,
+                REVIEWER,
+                "2026-11-21T02:00:01Z",
+                Some(ORIG),
+            )]),
+            Some(original("open")),
+        )
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        assert_eq!(
+            stub.writes(),
+            vec![NOMINATE_BUILD],
+            "the build goes to its builder, and no alarm is filed"
+        );
+        assert_eq!(stub.read_count(by_id(ORIG)), 1, "the original was read");
+    }
+
+    /// Every new fact re-arms the watch, and so does every doubt: a
+    /// settle that cannot be read is no settle.
+    #[tokio::test]
+    async fn a_new_fact_or_an_unreadable_read_refiles() {
+        let dup = |head: &str, review: &str| {
+            closed_alarm("al-0", head, review, "2026-11-21T02:00:01Z", Some(ORIG))
+        };
+        let cases: Vec<(&str, Option<Vec<Json>>, Option<Json>)> = vec![
+            (
+                "a new head",
+                Some(vec![dup(H2, REVIEWER)]),
+                Some(original("open")),
+            ),
+            (
+                "a new review",
+                Some(vec![dup(H1, REPAIR)]),
+                Some(original("open")),
+            ),
+            (
+                "the original closed",
+                Some(vec![dup(H1, REVIEWER)]),
+                Some(original("closed")),
+            ),
+            ("the original gone", Some(vec![dup(H1, REVIEWER)]), None),
+            (
+                "the original unreadable",
+                Some(vec![dup(H1, REVIEWER)]),
+                Some(json!({"error": "not a job"})),
+            ),
+            ("the closed alarms unreadable", None, Some(original("open"))),
+            (
+                "the closed alarm's head unread",
+                Some(vec![dup("", REVIEWER)]),
+                Some(original("open")),
+            ),
+            (
+                "the closed alarm's review unread",
+                Some(vec![dup(H1, "")]),
+                Some(original("open")),
+            ),
+            (
+                "the newest close is not a duplicate",
+                Some(vec![
+                    dup(H1, REVIEWER),
+                    closed_alarm("al-1", H1, REVIEWER, "2026-11-21T03:00:01Z", None),
+                ]),
+                Some(original("open")),
+            ),
+            (
+                "a close with no instant",
+                Some(vec![
+                    dup(H1, REVIEWER),
+                    closed_alarm("al-1", H1, REVIEWER, "", Some(ORIG)),
+                ]),
+                Some(original("open")),
+            ),
+        ];
+        for (case, closed, orig) in cases {
+            let stub = serve_settle(closed, orig).await;
+            handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+            assert!(alarm_filed(&stub), "{case}: {:?}", stub.writes());
+        }
     }
 
     #[tokio::test]

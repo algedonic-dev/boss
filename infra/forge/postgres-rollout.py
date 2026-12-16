@@ -54,6 +54,43 @@ CONTAINER_CREATING_SECONDS = 300
 # defaults fields no rendering names and foreign writers' edits must survive.
 PLACEMENT_FIELDS = ('affinity', 'nodeSelector', 'tolerations')
 
+CLIENT_KINDS = {'Deployment': 'deployment', 'StatefulSet': 'statefulset'}
+CLIENT_ENV = {'DATABASE_URL', 'BOSS_POSTGRES_URL'}
+DRAIN_MARKER = 'boss.dev/postgres-drain'
+
+# How many times one head may restore its clients after a drain that did
+# not finish before it is quarantined (review e17740a6 F2). Each deferral
+# takes the system of record to zero for grace + 60 s and pays a boot, and
+# an unstamped head re-runs on every ten-minute tick, so an unbounded retry
+# is the loop FAILED_FILE exists to stop. Main moving clears it: the
+# quarantine is per head.
+DRAIN_DEFERRALS = 2
+
+# The outcomes in which the drain, not PostgreSQL, stopped the forward.
+DRAIN_OUTCOMES = ('drain-deferred', 'drain-quarantined', 'drain-refused')
+
+# Phases a pod never leaves: a scale to zero removes neither, and the
+# ReplicaSet keeps an Evicted (Failed) pod while it survives at 0 replicas.
+TERMINAL_PHASES = ('Succeeded', 'Failed')
+
+
+def workload_selector(spec):
+    selector = spec.get('selector', {})
+    terms = []
+    for key, value in sorted(selector.get('matchLabels', {}).items()):
+        terms.append('%s=%s' % (key, value))
+    for expr in selector.get('matchExpressions', []):
+        key, op, values = expr['key'], expr['operator'], expr.get('values', [])
+        if op in ('In', 'NotIn') and values:
+            terms.append('%s %s (%s)' % (key, op.lower(), ','.join(values)))
+        elif op in ('Exists', 'DoesNotExist') and not values:
+            terms.append(('!' if op == 'DoesNotExist' else '') + key)
+        else:
+            raise ValueError('unread PostgreSQL client pod selector')
+    if not terms:
+        raise ValueError('missing PostgreSQL client pod selector')
+    return ','.join(terms)
+
 
 def tolerates(toleration, taint):
     """One toleration against one taint, by the scheduler's matching rule."""
@@ -298,7 +335,16 @@ def journal_digest(attempt):
                                                  'rollback_target', 'forward_inverse')}
     except (KeyError, TypeError) as error:
         raise ValueError('PostgreSQL active journal digest fields are unread') from error
+    if 'drained_clients' in attempt:
+        identity['drained_clients'] = attempt['drained_clients']
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def document_reader():
+    spec = importlib.util.spec_from_file_location('claim_documents', Path(__file__).with_name('standalone-pvc.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class Recovery:
@@ -310,8 +356,9 @@ class Recovery:
                        'outcome': 'not-completed', 'postgres_present': None, 'postgres_failure': None}
         self.active_reference = None
         self.named_source_seconds = NAMED_SOURCE_SECONDS
+        self.prior_deferrals = 0
 
-    def run(self, argv, body=None, check=True, timeout=480, env=None):
+    def run(self, argv, body=None, check=True, timeout=480, env=None, digest_only=False):
         try:
             result = subprocess.run(argv, input=body, capture_output=True, text=True, timeout=timeout, env=env)
             event = {'argv': argv, 'exit_code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr}
@@ -320,9 +367,18 @@ class Recovery:
                 return value.decode(errors='replace') if isinstance(value, bytes) else value or ''
             event = {'argv': argv, 'exit_code': 124, 'stdout': text(error.stdout), 'stderr': text(error.stderr), 'timed_out': True}
         stored = copy.deepcopy(event)
-        stored['stdout'], omitted = receipt_stdout(event['stdout'])
+        if digest_only:
+            # A drain poll repeats every 3 s for up to grace + 60 s, and the
+            # receipt rides the converge step, whose metadata boss-step.sh
+            # drops whole above 2 MiB (review e17740a6 F5). The poll keeps
+            # its size and digest; what it decided is in the outcome.
+            stored['stdout'], omitted = '', True
+            stored['stdout_omitted'] = 'drain poll: size and digest only'
+        else:
+            stored['stdout'], omitted = receipt_stdout(event['stdout'])
+            if omitted:
+                stored['stdout_omitted'] = 'Kubernetes metadata.managedFields only'
         if omitted:
-            stored['stdout_omitted'] = 'Kubernetes metadata.managedFields only'
             stored['stdout_original_bytes'] = len(event['stdout'].encode())
             stored['stdout_original_sha256'] = hashlib.sha256(event['stdout'].encode()).hexdigest()
         self.record['commands'].append(stored)
@@ -331,8 +387,9 @@ class Recovery:
             raise ValueError('command failed: ' + json.dumps(stored))
         return event
 
-    def kubectl(self, argv, body=None, check=True, timeout=480):
-        return self.run((self.write if body is not None else self.read) + argv, body, check, timeout=timeout)
+    def kubectl(self, argv, body=None, check=True, timeout=480, digest_only=False):
+        return self.run((self.write if body is not None else self.read) + argv, body, check,
+                        timeout=timeout, digest_only=digest_only)
 
     def live(self):
         event = self.kubectl(['get', 'sts/postgres', '-n', self.args.namespace, '--ignore-not-found', '-o', 'json', '--request-timeout=30s'])
@@ -407,14 +464,257 @@ class Recovery:
         # so this head is not quarantined and may try again once a node can
         # take the pod (76f89301).
         self.placement(merged)
+        # A database that is not ready commits nothing, so its clients have
+        # no clean end to state through it: the forward goes ahead without
+        # a drain, as it did before the drain existed. Refusing it instead
+        # left a PostgreSQL whose pin fits no node or whose image will not
+        # pull unrepairable by the train that fixes its template, refused on
+        # every tick (review e17740a6 F1; the 9123d811/76f89301 class).
+        if self.ready(obj):
+            drained = self.client_plan()
+            # Before anything is journaled or written: a pod no scale-down
+            # removes would time the drain out on every tick (F2).
+            self.refuse_undrainable(drained)
+        else:
+            drained = []
+            self.record['client_drain'] = 'skipped: PostgreSQL is not ready, so its clients commit nothing'
         # Journal the precise inverse before a lost ACK or process exit can
         # hide which additions must be removed (not merely merged away).
         atomic(Path(self.args.receipt), self.record)
+        if drained:
+            self.journal_forward(obj['metadata']['uid'], drained)
+            try:
+                self.drain_clients(drained)
+                # Readiness is not asked again: a database that fell while
+                # its clients drained is repaired forward like one that was
+                # down before (F1). Its identity and spec still fence it.
+                current = self.fence(obj)
+                if current['spec'] != obj['spec']:
+                    raise ValueError('PostgreSQL changed during client drain; forward refused')
+                obj = current
+            except Exception:
+                # Any failure, not only a refusal: a spawn failure or an
+                # unread pod left the clients at zero until the next
+                # deploying tick (review e17740a6 F4).
+                self.record['postgres_failure'] = False
+                self.settle_deferred_drain(drained, self.args.head)
+                raise
+            journal = json.loads(self.quarantine.read_text())
+            atomic(self.quarantine, dict(journal, state='attempting'))
+            self.record['forward_issued'] = True
+        else:
+            self.journal_forward(obj['metadata']['uid'])
         operations = [{'op': 'test', 'path': '/metadata/uid', 'value': obj['metadata']['uid']},
                       {'op': 'test', 'path': '/metadata/resourceVersion', 'value': obj['metadata']['resourceVersion']},
                       {'op': 'replace', 'path': '/spec', 'value': merged}]
-        self.journal_forward(obj['metadata']['uid'])
         self.kubectl(['patch', 'sts/postgres', '-n', self.args.namespace, '--type=json', '-p', json.dumps(operations), '--request-timeout=60s'])
+
+    def rendered_clients(self):
+        clients = []
+        for row in document_reader().documents(self.args.directory):
+            if not any(kind in row['kinds'] for kind in ('kind: Deployment', 'kind: StatefulSet')):
+                continue
+            answer = self.kubectl(['create', '--dry-run=client', '-f', '-', '-o', 'json'], row['body'])
+            obj = json.loads(answer['stdout'])
+            metadata, spec = obj['metadata'], obj['spec']
+            if obj['kind'] == 'StatefulSet' and metadata.get('name') == 'postgres':
+                continue
+            pod = spec['template']['spec']
+            if not any(env['name'] in CLIENT_ENV for c in pod['containers'] for env in c.get('env', [])):
+                continue
+            if (metadata.get('namespace') != self.args.namespace
+                    or row['kinds'] != ['kind: ' + obj['kind']]):
+                raise ValueError('rendered PostgreSQL client namespace or kind is unread')
+            clients.append({'kind': obj['kind'], 'name': metadata.get('name'),
+                            'replicas': spec.get('replicas', 1),
+                            'grace': pod.get('terminationGracePeriodSeconds', 30)})
+        return clients
+
+    def client_plan(self):
+        clients = self.rendered_clients()
+        self.validate_clients(clients, require_uid=False)
+        plan = []
+        for client in clients:
+            observed = self.read_client(client, starting=True)
+            plan.append(dict(client, uid=observed['metadata']['uid'],
+                             selector=workload_selector(observed['spec'])))
+        return plan
+
+    def validate_clients(self, clients, require_uid=True):
+        names = set()
+        for client in clients:
+            identity = (client.get('kind'), client.get('name'))
+            if (identity[0] not in CLIENT_KINDS or not isinstance(identity[1], str)
+                    or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}', identity[1])
+                    or identity in names or identity == ('StatefulSet', 'postgres')
+                    or any(type(client.get(key)) is not int or client[key] < 0 for key in ('grace', 'replicas'))
+                    or (require_uid and (not isinstance(client.get('uid'), str) or not client['uid']
+                                         or not isinstance(client.get('selector'), str) or not client['selector']))):
+                raise ValueError('PostgreSQL drain client identity or configuration unread')
+            names.add(identity)
+
+    def client_target(self, client):
+        return CLIENT_KINDS[client['kind']] + '/' + client['name']
+
+    def read_client(self, client, starting=False, poll=False):
+        target = self.client_target(client)
+        obj = json.loads(self.kubectl(['get', target, '-n', self.args.namespace,
+                                      '-o', 'json', '--request-timeout=10s'], timeout=15,
+                                      digest_only=poll)['stdout'])
+        metadata, spec = obj['metadata'], obj['spec']
+        if (obj.get('kind') != client['kind'] or metadata.get('name') != client['name']
+                or metadata.get('namespace') != self.args.namespace or not metadata.get('resourceVersion')
+                or not metadata.get('uid') or metadata['uid'] != client.get('uid', metadata['uid'])
+                or ('selector' in client and workload_selector(spec) != client['selector'])
+                or type(metadata.get('generation')) is not int
+                or type(spec.get('replicas')) is not int):
+            raise ValueError('PostgreSQL drain client identity changed: ' + target)
+        if starting and (spec['replicas'] != client['replicas'] or DRAIN_MARKER in metadata.get('annotations', {})):
+            raise ValueError('PostgreSQL drain client is not at its rendered replicas: ' + target)
+        return obj
+
+    def write_client(self, client, obj, replicas, source):
+        metadata = obj['metadata']
+        annotations = dict(metadata.get('annotations', {}))
+        if source is None:
+            del annotations[DRAIN_MARKER]
+        else:
+            annotations[DRAIN_MARKER] = source
+        operations = [
+            {'op': 'test', 'path': '/metadata/uid', 'value': metadata['uid']},
+            {'op': 'test', 'path': '/metadata/resourceVersion', 'value': metadata['resourceVersion']},
+            {'op': 'add', 'path': '/metadata/annotations', 'value': annotations},
+            {'op': 'replace', 'path': '/spec/replicas', 'value': replicas},
+        ]
+        body = json.dumps(operations)
+        self.kubectl(['patch', self.client_target(client), '-n', self.args.namespace, '--type=json',
+                      '-p', body, '--request-timeout=30s'], body, timeout=35)
+
+    def client_pods(self, clients, poll=False):
+        pods = {}
+        for client in clients:
+            # Select by the observed immutable workload selector. A terminating
+            # pod can outlive its ReplicaSet and no longer be traceable by owner.
+            argv = ['get', 'pods', '-n', self.args.namespace, '-l', client['selector'],
+                    '-o', 'json', '--request-timeout=10s']
+            obj = json.loads(self.kubectl(argv, timeout=15, digest_only=poll)['stdout'])
+            # kubectl prints any list as kind List; PodList is the raw API's
+            # name for it, and requiring that refused every drain (8dda428f).
+            if obj.get('kind') not in ('List', 'PodList') or not isinstance(obj.get('items'), list):
+                raise ValueError('PostgreSQL drain cannot read pods for ' + self.client_target(client))
+            for pod in obj['items']:
+                metadata = pod.get('metadata') or {}
+                if metadata.get('namespace') != self.args.namespace or not metadata.get('uid'):
+                    raise ValueError('PostgreSQL drain pod identity unread')
+                # A terminal pod holds no connection and no scale-down removes
+                # it, so counting it timed every drain out (review e17740a6 F2).
+                if (pod.get('status') or {}).get('phase') in TERMINAL_PHASES:
+                    continue
+                pods[metadata['uid']] = pod
+        return list(pods.values())
+
+    def refuse_undrainable(self, clients):
+        """Refuse, before any write, a drain no scale-down can finish.
+
+        Review e17740a6 F2: a pod already Terminating past its grace, or
+        one on a node that is not Ready (whose kubelet cannot confirm the
+        exit), does not leave when its workload scales to zero, so the
+        drain would take the system of record to zero for grace + 60 s,
+        restore it and fail, on every tick. Nothing is journaled yet, so
+        this head is not quarantined and tries again once the pod is gone.
+        """
+        pods = self.client_pods(clients)
+        if not pods:
+            return
+        nodes = json.loads(self.kubectl(['get', 'nodes', '-o', 'json', '--request-timeout=30s'])['stdout'])
+        if not isinstance(nodes, dict) or not isinstance(nodes.get('items'), list):
+            raise ValueError('unread node list; PostgreSQL client drain refused')
+        ready = {(row.get('metadata') or {}).get('name') for row in nodes['items']
+                 if any(c.get('type') == 'Ready' and c.get('status') == 'True'
+                        for c in (row.get('status') or {}).get('conditions') or [])}
+        now = datetime.now(timezone.utc)
+        stuck = {}
+        for pod in pods:
+            metadata, spec = pod['metadata'], pod.get('spec') or {}
+            name = metadata.get('name') or metadata['uid']
+            deleting = metadata.get('deletionTimestamp')
+            if deleting is not None:
+                # deletionTimestamp is the deletion request plus the pod's
+                # grace: the moment the kubelet should already have ended it.
+                try:
+                    deadline = datetime.strptime(deleting, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    stuck[name] = 'deletionTimestamp unread: %r' % (deleting,)
+                    continue
+                if now >= deadline:
+                    stuck[name] = 'terminating past its grace since ' + deleting
+                    continue
+            if spec.get('nodeName') and spec['nodeName'] not in ready:
+                stuck[name] = 'on node %s, which is not Ready' % spec['nodeName']
+        if stuck:
+            self.record['client_drain_refused'] = stuck
+            self.record['postgres_failure'] = False
+            self.record['outcome'] = 'drain-refused'
+            atomic(Path(self.args.receipt), self.record)
+            raise ValueError('PostgreSQL client drain refused before any write; a pod would not leave: '
+                             + '; '.join('%s: %s' % row for row in sorted(stuck.items())))
+
+    def drain_clients(self, clients):
+        observed = self.client_pods(clients)
+        graces = [(pod.get('spec') or {}).get('terminationGracePeriodSeconds', 30) for pod in observed]
+        if any(type(grace) is not int or grace < 0 for grace in graces):
+            raise ValueError('PostgreSQL drain pod termination grace unread')
+        grace = max([c['grace'] for c in clients] + graces)
+        for client in clients:
+            live = self.read_client(client, starting=True)
+            self.write_client(client, live, 0, self.args.head)
+        until = time.monotonic() + grace + 60
+        while True:
+            pending = []
+            for client in clients:
+                live = self.read_client(client, poll=True)
+                meta = live['metadata']
+                if (live['spec']['replicas'] != 0
+                        or meta.get('annotations', {}).get(DRAIN_MARKER) != self.args.head):
+                    raise ValueError('PostgreSQL drain client changed: ' + self.client_target(client))
+                if live.get('status', {}).get('observedGeneration', 0) < meta['generation']:
+                    pending.append(self.client_target(client))
+            pending.extend(pod['metadata']['name'] for pod in self.client_pods(clients, poll=True))
+            if not pending:
+                return
+            if time.monotonic() >= until:
+                raise ValueError('PostgreSQL drain timed out waiting for: ' + ', '.join(sorted(pending)))
+            time.sleep(min(3, max(0, until - time.monotonic())))
+
+    def restore_clients(self, clients, source):
+        self.validate_clients(clients)
+        refused = {}
+        for client in clients:
+            try:
+                live = self.read_client(client)
+                marker = live['metadata'].get('annotations', {}).get(DRAIN_MARKER)
+                replicas = live['spec']['replicas']
+                if marker is None and replicas == client['replicas']:
+                    continue
+                if marker != source or replicas not in (0, client['replicas']):
+                    raise ValueError('drain ownership or replica count changed')
+                self.write_client(client, live, client['replicas'], None)
+            except (ValueError, OSError) as error:
+                refused[self.client_target(client)] = str(error)
+        if refused:
+            self.record['client_restore_refused'] = refused
+            raise ValueError('PostgreSQL client restore refused: ' + ', '.join(sorted(refused)))
+
+    def settle_deferred_drain(self, clients, source):
+        self.restore_clients(clients, source)
+        journal = json.loads(self.quarantine.read_text())
+        # Each deferral cost the clients a drain and a boot; the bound turns
+        # the next one into a quarantine of this head (review e17740a6 F2).
+        deferrals = journal.get('deferrals', 0) + 1
+        state = 'drain-deferred' if deferrals < DRAIN_DEFERRALS else 'drain-quarantined'
+        atomic(self.quarantine, dict(journal, state=state, deferrals=deferrals))
+        self.clear_active()
+        self.record['outcome'] = state
 
     def placement(self, spec):
         """Refuse a forward whose pod template no Ready node can take.
@@ -443,12 +743,17 @@ class Recovery:
             raise ValueError('PostgreSQL pin fits no Ready node; forward refused before any write: '
                              + '; '.join('%s: %s' % row for row in sorted(reasons.items())))
 
-    def journal_forward(self, uid):
+    def journal_forward(self, uid, drained=None):
         # This record survives the per-run receipt and precedes even a lost ACK.
         attempt = {'source': self.args.head, 'namespace': self.args.namespace,
                    'name': 'postgres', 'uid': uid, 'forward_uid': uid, 'state': 'attempting',
                    'rollback_target': self.record['rollback_target'],
                    'forward_inverse': self.record.get('forward_inverse')}
+        if drained:
+            # The deferral count rides outside the digest: it is an
+            # observation of earlier attempts, not the inverse's identity.
+            attempt.update(state='draining', drained_clients=drained, deferrals=self.prior_deferrals)
+            self.record['drained_clients'] = drained
         if self.active_path.exists():
             raise ValueError('PostgreSQL active journal is already present; forward refused')
         atomic(self.quarantine, attempt)
@@ -457,7 +762,8 @@ class Recovery:
         atomic(self.active_path, reference)
         self.active_reference = reference
         atomic(Path(self.args.receipt), self.record)
-        self.record['forward_issued'] = True
+        if not drained:
+            self.record['forward_issued'] = True
 
     def clear_active(self):
         if self.active_reference is None:
@@ -484,7 +790,7 @@ class Recovery:
         previous = json.loads(quarantine.read_text())
         if (not isinstance(previous, dict) or any(previous.get(key) != reference[key] for key in ('source', 'namespace', 'name'))
                 or previous.get('forward_uid') != reference['uid']
-                or previous.get('state') not in ('attempting', 'failed', 'ready')
+                or previous.get('state') not in ('draining', 'drain-deferred', 'drain-quarantined', 'attempting', 'failed', 'ready')
                 or journal_digest(previous) != reference.get('inverse_digest')):
             raise ValueError('PostgreSQL active journal digest/identity changed; recovery refused')
         self.active_reference = reference
@@ -511,6 +817,7 @@ class Recovery:
             if not isinstance(good.get('spec'), dict) or self.merged_spec(live, good['spec']) != live['spec']:
                 raise ValueError('PostgreSQL recorded forward spec changed; recovery refused')
             self.wait(live['metadata']['uid'])
+            self.restore_clients(previous.get('drained_clients', []), reference['source'])
             state = 'failed' if previous['state'] == 'failed' else 'ready'
             atomic(quarantine, dict(previous, state=state, uid=live['metadata']['uid'], reconciliation='forward-verified-ready'))
             self.clear_active()
@@ -585,6 +892,14 @@ class Recovery:
             before.append(present == change['before_present'] and (not present or value == change.get('before')))
             after.append(present == change['after_present'] and (not present or value == change.get('after')))
         self.record.update(rollback_target=good, forward_inverse=inverse)
+        drained = previous.get('drained_clients', [])
+        if previous['state'] in ('draining', 'drain-deferred', 'drain-quarantined'):
+            self.record['postgres_failure'] = False
+            if not all(before):
+                raise ValueError('PostgreSQL changed during interrupted client drain; recovery refused')
+            self.wait(live['metadata']['uid'])
+            self.settle_deferred_drain(drained, previous['source'])
+            raise ValueError('PostgreSQL interrupted client drain restored; current candidate was not attempted')
         try:
             if all(before):
                 self.wait(live['metadata']['uid'])
@@ -593,6 +908,7 @@ class Recovery:
             else:
                 raise ValueError('PostgreSQL spec moved independently; interrupted rollback refused')
             self.save_ready(good)
+            self.restore_clients(drained, previous['source'])
             self.record['rollback'] = 'ready'
             self.clear_active()
         except Exception as error:
@@ -605,9 +921,7 @@ class Recovery:
         raise ValueError('PostgreSQL quarantined interrupted forward reconciled; candidate remains failed')
 
     def extract(self, directory, remove=False):
-        module_spec = importlib.util.spec_from_file_location('claim_documents', Path(__file__).with_name('standalone-pvc.py'))
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
+        module = document_reader()
         selected, groups = [], {}
         for row in module.documents(directory):
             is_postgres = False
@@ -819,17 +1133,30 @@ class Recovery:
             previous = json.loads(quarantine.read_text())
             if (isinstance(previous, dict) and previous.get('source') == self.args.head
                     and previous.get('namespace') == self.args.namespace and previous.get('name') == 'postgres'
-                    and previous.get('state') == 'attempting'):
+                    and previous.get('state') in ('attempting', 'draining')):
                 self.reconcile(previous, live)
-            if (isinstance(previous, dict) and previous.get('source') == self.args.head
-                    and previous.get('namespace') == self.args.namespace and previous.get('name') == 'postgres'
-                    and previous.get('state') == 'failed' and live is None and self.bootstrap_journal(previous)):
+            this_head = (isinstance(previous, dict) and previous.get('source') == self.args.head
+                         and previous.get('namespace') == self.args.namespace and previous.get('name') == 'postgres')
+            if this_head and previous.get('state') == 'drain-quarantined':
+                # Refused before the dependency apply and before any client
+                # is read or written. Both deferrals restored the clients and
+                # left PostgreSQL untouched, so this is not a PostgreSQL
+                # failure (review e17740a6 F2). Main moving clears it.
+                self.record['postgres_failure'] = False
+                self.record['outcome'] = 'drain-quarantined'
+                raise ValueError('PostgreSQL forward of this head deferred its client drain twice; '
+                                 'quarantined until main moves: ' + str(quarantine))
+            if this_head and previous.get('state') == 'drain-deferred':
+                self.prior_deferrals = previous.get('deferrals', 1)
+                if type(self.prior_deferrals) is not int or self.prior_deferrals < 1:
+                    raise ValueError('PostgreSQL drain deferral count unread; forward refused')
+            if this_head and previous.get('state') == 'failed' and live is None and self.bootstrap_journal(previous):
                 # A bootstrap that created nothing left nothing a failed
                 # rollout could have hurt: this head may try the create
                 # again (bd5964f2). Its first attempt stays in that run's receipt.
                 self.record['bootstrap_retry'] = previous.get('reconciliation') or previous.get('failure')
             elif (not isinstance(previous, dict) or previous.get('source') != self.args.head or previous.get('namespace') != self.args.namespace
-                    or previous.get('name') != 'postgres' or previous.get('state') != 'ready'
+                    or previous.get('name') != 'postgres' or previous.get('state') not in ('ready', 'drain-deferred')
                     or live is None or previous.get('uid') != live['metadata']['uid']):
                 raise ValueError('PostgreSQL namespace/head quarantined by an unfinished or failed attempt')
         good = None
@@ -870,12 +1197,12 @@ class Recovery:
                              'uid': current['metadata']['uid'], 'spec': desired['spec']})
             journal = json.loads(quarantine.read_text()) if self.record.get('forward_issued') else attempt
             atomic(quarantine, dict(journal, state='ready', uid=current['metadata']['uid']))
-            self.clear_active()
-            self.record['outcome'] = 'ready'
-            self.record['postgres_failure'] = False
+            if not self.record.get('drained_clients'):
+                self.clear_active()
         except Exception as error:
             self.record['primary_failure'] = str(error)
-            self.record['outcome'] = 'failed'
+            if self.record.get('outcome') not in DRAIN_OUTCOMES:
+                self.record['outcome'] = 'failed'
             if self.record.get('forward_issued'):
                 journal = json.loads(quarantine.read_text())
                 atomic(quarantine, dict(journal, state='failed', failure=str(error)))
@@ -883,6 +1210,7 @@ class Recovery:
                 try:
                     self.rollback(live)
                     self.save_ready(good)
+                    self.restore_clients(self.record.get('drained_clients', []), self.args.head)
                     self.record['rollback'] = 'ready'
                     self.clear_active()
                 except Exception as rollback:
@@ -890,6 +1218,15 @@ class Recovery:
             raise
         finally:
             atomic(Path(self.args.receipt), self.record)
+        # The new database is durably ready. A refused client restore is
+        # reconciled from this journal without rolling under restored clients.
+        if self.record.get('drained_clients'):
+            self.record['postgres_failure'] = False
+            self.record['outcome'] = 'client-restore-pending'
+            self.restore_clients(self.record['drained_clients'], self.args.head)
+            self.clear_active()
+        self.record['outcome'] = 'ready'
+        self.record['postgres_failure'] = False
 
 
 def main():
@@ -900,7 +1237,10 @@ def main():
     recovery = Recovery(args)
     try:
         recovery.execute()
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    # KeyError too: an object read without a key the code expected (a pod
+    # without spec) used to escape here with no failure in the receipt
+    # (review e17740a6 F4).
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         recovery.record['failure'] = str(error)
         if recovery.record['postgres_present'] is True and recovery.record['postgres_failure'] is not False:
             recovery.record['postgres_failure'] = True

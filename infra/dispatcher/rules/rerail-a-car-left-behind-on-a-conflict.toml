@@ -55,7 +55,8 @@ step transition. Measured 2026-09-28 (ff4ae3d2): two cars sat refused
 on conflicts until an operator ran `boss rerail` by hand, one of them
 13 trains in a row, while the alarm that named them went unread.
 """
-version = 1
+version = 2
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.updated"
 when = "kind = \"ship-a-change\" AND metadata.skips = 3 AND starts_with(metadata.skip_reason, \"conflict:\") AND NOT open_job_exists(\"rerail-a-car\", subject.id)"
 [[rule.do]]

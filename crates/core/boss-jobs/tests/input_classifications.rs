@@ -70,6 +70,12 @@ fn build_app() -> (Router, Arc<InMemoryJobs>) {
         policy
             .allow(
                 "platform-admin",
+                Action::Update,
+                Resource::step(),
+                Scope::All,
+            )
+            .allow(
+                "platform-admin",
                 Action::Publish,
                 Resource::workflow(),
                 Scope::All,
@@ -158,6 +164,128 @@ fn request(pointer: &str, value: &Value) -> Value {
 
 fn uri() -> String {
     format!("/api/jobs/{ID}/input-classifications")
+}
+
+async fn open_run(jobs: &Arc<InMemoryJobs>, metadata: Value) -> Job {
+    let run = Job {
+        status: JobStatus::Open,
+        metadata,
+        ..Job::new(
+            "agent-run",
+            Subject::new("custom", "/it/backlog"),
+            "Execution fixture",
+            "emp-david",
+            Priority::Standard,
+            NaiveDate::from_ymd_opt(2026, 10, 15).unwrap(),
+        )
+    };
+    jobs.create_job(&run).await.unwrap();
+    run
+}
+
+#[tokio::test]
+async fn an_open_executing_principal_cannot_classify_inputs_on_its_packet() {
+    let (app, jobs) = build_app();
+    seed(&jobs).await;
+    open_run(&jobs, json!({"packet":ID,"agent":"emp-david"})).await;
+    let admin = user("emp-david", "platform-admin");
+    let (status, body) = send(
+        &app,
+        &admin,
+        "POST",
+        &uri(),
+        Some(request(
+            "/metadata/coordinator_observation_20261011",
+            &observation(),
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("open run on this packet"));
+    assert!(
+        jobs.recorded_events()
+            .iter()
+            .all(|event| event.kind != "jobs.job.input_classified")
+    );
+}
+
+#[tokio::test]
+async fn execution_inputs_are_a_first_run_record_across_both_metadata_doors() {
+    let (app, jobs) = build_app();
+    let admin = user("emp-david", "platform-admin");
+    let run = open_run(&jobs, json!({})).await;
+    let uri = format!("/api/jobs/{}", run.id);
+    let metadata_uri = format!("{uri}/metadata");
+    let stored = json!({"manifest":[]});
+    let (status, body) = send(
+        &app,
+        &admin,
+        "PATCH",
+        &metadata_uri,
+        Some(json!({"execution_inputs":stored})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    for replacement in [Value::Null, json!({"manifest":[1]})] {
+        let (status, body) = send(
+            &app,
+            &admin,
+            "PATCH",
+            &metadata_uri,
+            Some(json!({"execution_inputs":replacement})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("execution_inputs"));
+    }
+    let mut replacement = serde_json::to_value(&run).unwrap();
+    replacement["metadata"] = json!({"execution_inputs":{"manifest":[2]}});
+    let (status, body) = send(&app, &admin, "PUT", &uri, Some(replacement)).await;
+    assert!(status.is_success(), "{body}");
+    let after = jobs.get_job(&run.id).await.unwrap().unwrap();
+    assert_eq!(after.metadata["execution_inputs"], stored);
+}
+
+#[tokio::test]
+async fn legacy_start_expectations_can_write_until_schema_three_is_bound() {
+    let (app, jobs) = build_app();
+    let admin = user("emp-david", "platform-admin");
+    for schema in [1, 2] {
+        let run = open_run(&jobs, json!({})).await;
+        let mut build = Step::new(run.id, "task", "Building", 0);
+        build.spec_slug = Some("building".into());
+        build.status = StepStatus::Active;
+        build.metadata = json!({"worker_start_expectation":{"schema":1,"minutes":15}});
+        jobs.add_step(&build).await.unwrap();
+        let uri = format!("/api/jobs/{}/steps/{}/metadata", run.id, build.id);
+        let previous = json!({"schema":schema,"minutes":20});
+        let anchored = boss_jobs::execution_inputs::start_expectation("START", &json!([]), 20);
+        for expected in [previous, anchored.clone(), anchored.clone()] {
+            let (status, body) = send(
+                &app,
+                &admin,
+                "PATCH",
+                &uri,
+                Some(json!({"worker_start_expectation":expected})),
+            )
+            .await;
+            assert!(status.is_success(), "{body}");
+        }
+        for expected in [json!({"schema":1}), Value::Null] {
+            let (status, body) = send(
+                &app,
+                &admin,
+                "PATCH",
+                &uri,
+                Some(json!({"worker_start_expectation":expected})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.to_string().contains("worker_start_expectation"));
+        }
+        let after = jobs.get_step(&build.id).await.unwrap().unwrap();
+        assert_eq!(after.metadata["worker_start_expectation"], anchored);
+    }
 }
 
 #[tokio::test]

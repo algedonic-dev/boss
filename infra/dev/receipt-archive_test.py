@@ -8,6 +8,7 @@ a live controller store.
 """
 import base64
 import contextlib
+import datetime
 import errno
 import hashlib
 import importlib.util
@@ -122,7 +123,673 @@ class ReceiptArchive(unittest.TestCase):
     def assertNothingLeft(self, out):
         self.assertEqual(sorted(p.name for p in out.iterdir()), [], "no artifact and no temporary may remain")
 
+    def roll_up_fixture(self):
+        root = self.store()
+        self.mod.save_record(root / (self.SESSION + ".run-owner.json"),
+                             {"run": self.RUN, "session": self.SESSION,
+                              "local_root": "/work/tree"})
+        packet = {"id": self.RUN, "kind": "agent-run", "partition": "real", "status": "closed",
+                  "closed_on": "2026-11-30",
+                  "metadata": {"closed_at": "2026-11-30T00:00:00Z", "outcome": "refused"}}
+        return root, packet
+
+    CLOSING_EVENT = "2dd92557-b022-4c0e-81ae-38bca2e1c5e1"
+
+    VERSION = "45fda741858205af22da022583fcdacb666a72d10abc6dcae8658029e5a5a41c"
+
+    def receipt(self, at="2026-11-30T00:00:00Z", event=CLOSING_EVENT, version=VERSION):
+        """What GET /api/agent-runs/{id}/closure serves for a closed run
+        (boss-jobs agent_runs/closure.rs RunClosure, backlog 76754cd7)."""
+        return {"run": self.RUN, "evidence": "established", "run_version": version,
+                "closure": {"closing_event": event, "closed_at": at}}
+
+    def jobs(self, packet, status=200, closure=None):
+        """The jobs GET port: the run's packet and its closure receipt.
+
+        `closure` answers each receipt read in turn, the last one for good: a
+        body served 200, a (status, body), or an error the read raises. Any
+        other path fails the test, the per-job history page included.
+        """
+        answers = list(closure) if isinstance(closure, list) else [closure or self.receipt()]
+
+        def read(path):
+            if path == "/api/jobs/" + self.RUN:
+                return status, packet
+            self.assertEqual(path, "/api/agent-runs/%s/closure" % self.RUN)
+            answer = answers.pop(0) if len(answers) > 1 else answers[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer if isinstance(answer, tuple) else (200, answer)
+        return read
+
+    def roll_up_plan(self, root, packet, now="2026-12-07T00:00:00Z", status=200, closure=None):
+        return self.mod.plan_exec_roll_up(root, self.RUN, self.jobs(packet, status, closure),
+                                          datetime.datetime.fromisoformat(now))
+
+    def no_receipt(self):
+        """{case: (answer, why)} for each way a closure receipt is absent or wrong."""
+        whole = self.receipt()
+
+        def closure(**change):
+            return {**whole, "closure": {**whole["closure"], **change}}
+
+        def without(body, key):
+            return {name: value for name, value in body.items() if name != key}
+
+        def ineligible(reason, **more):
+            return {"run": self.RUN, "evidence": "ineligible", "reason": reason, "detail": "why it is", **more}
+        moved = {"event_id": self.CLOSING_EVENT, "kind": "jobs.job.status_changed", "at": "2026-11-30T00:00:00Z",
+                 "source": "jobs", "job_id": self.RUN,
+                 "payload": {"id": self.RUN, "old_status": "open", "new_status": "closed"}}
+        cases = {
+            "denied": ((403, None), "answered HTTP 403"),
+            "a service without the door": ((404, None), "answered HTTP 404"),
+            "a whole receipt under an error": ((503, whole), "answered HTTP 503"),
+            "a read that failed": (TimeoutError("injected: timed out"), "injected"),
+            "the legacy history page": ({"data": [moved]}, "no closure receipt for this run"),
+            "an empty object": ({}, "no closure receipt for this run"),
+            "no object": ((200, None), "no closure receipt for this run"),
+            "a list": ([whole], "no closure receipt for this run"),
+            "another run's": ({**whole, "run": "7bfdc63f-47ee-45be-bfec-a37d3d04a8c3"},
+                              "no closure receipt for this run"),
+            "no run named": (without(whole, "run"), "no closure receipt for this run"),
+            "ineligible beside a closure": ({**whole, "evidence": "ineligible", "reason": "missing", "detail": "d"},
+                                            "ineligible .*missing"),
+            "ineligible without a reason": ({"run": self.RUN, "evidence": "ineligible"}, "ineligible"),
+            "established beside a reason": ({**whole, "reason": "ambiguous"}, "malformed"),
+            "no evidence": (without(whole, "evidence"), "malformed"),
+            "unknown evidence": ({**whole, "evidence": "likely"}, "malformed"),
+            "no version": (without(whole, "run_version"), "malformed"),
+            "a version that is no digest": ({**whole, "run_version": "18"}, "malformed"),
+            "a version that is no text": ({**whole, "run_version": 18}, "malformed"),
+            "no closure": (without(whole, "closure"), "malformed"),
+            "a closure that is no object": ({**whole, "closure": "2026-11-30T00:00:00Z"}, "malformed"),
+            "no closing event": ({**whole, "closure": without(whole["closure"], "closing_event")}, "malformed"),
+            "an event that is no id": (closure(closing_event="closed"), "malformed"),
+            "no instant": ({**whole, "closure": without(whole["closure"], "closed_at")}, "precise UTC instant"),
+            "a day and no instant": (closure(closed_at="2026-11-30"), "precise UTC instant"),
+            "a local instant": (closure(closed_at="2026-11-30T00:00:00-07:00"), "precise UTC instant"),
+            "an instant without a zone": (closure(closed_at="2026-11-30T00:00:00"), "precise UTC instant"),
+            "no such day": (closure(closed_at="2026-11-31T00:00:00Z"), "day is out of range|malformed"),
+        }
+        for reason in ("not_closed", "missing", "ambiguous", "version_unmatched", "unreadable"):
+            cases["ineligible " + reason] = (ineligible(reason), "ineligible .*%s.*why it is" % reason)
+        return cases
+
+    def test_roll_up_plans_exact_files_at_seven_days_even_for_refused_run(self):
+        root, packet = self.roll_up_fixture()
+        exec_id = self.exec_in(root, stdout=b"original output", code=2)
+        files = {path.name: path.read_bytes() for path in root.iterdir() if ".exec-" in path.name}
+        before = {path.name for path in root.iterdir()}
+        plan = self.roll_up_plan(root, packet)
+        self.assertEqual((plan["closed_at"], plan["closing_event"]), ("2026-11-30T00:00:00Z", self.CLOSING_EVENT))
+        self.assertEqual(plan["archive"], str(root / "archive" / "2026-11" / (self.RUN + ".tar.gz")))
+        self.assertEqual(plan["source_bytes"], sum(map(len, files.values())))
+        self.assertEqual({Path(entry["path"]).name: entry["sha256"] for entry in plan["members"]},
+                         {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()})
+        self.assertEqual({path.name for path in root.iterdir()}, before)
+        self.assertEqual(self.path(root, exec_id).read_bytes(), files[self.path(root, exec_id).name])
+
+    def test_roll_up_requires_exact_controller_ownership(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        path = root / (self.SESSION + ".run-owner.json")
+        owner = json.loads(path.read_bytes())
+        for field, replacement in (
+            ("run", "7bfdc63f-47ee-45be-bfec-a37d3d04a8c3"),
+            ("session", "dev-build-fedcba0987654321"),
+            ("local_root", "/work/other-tree"),
+            ("schema", 1),
+        ):
+            with self.subTest(field=field):
+                self.replace(path, json.dumps({**owner, field: replacement}).encode())
+                with self.assertRaisesRegex(ValueError, "owner record does not bind"):
+                    self.roll_up_plan(root, packet)
+
+    def test_roll_up_names_the_missing_controller_owner_record(self):
+        _, packet = self.roll_up_fixture()
+        root = self.store()
+        with self.assertRaisesRegex(ValueError, "cannot read controller owner record.*run-owner.json"):
+            self.roll_up_plan(root, packet)
+
+    def test_roll_up_refuses_before_using_receipts_without_an_aged_real_run(self):
+        root, packet = self.roll_up_fixture()
+        invalid = (
+            ({**packet, "status": "open"}, 200, "closed"),
+            ({**packet, "id": "other"}, 200, "packet"),
+            ({**packet, "partition": "simulated"}, 200, "packet"),
+            (packet, 403, "HTTP 403"),
+        )
+        with mock.patch.object(self.mod, "run_sessions", side_effect=AssertionError("read receipts too early")):
+            for body, status, reason in invalid:
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    self.roll_up_plan(root, body, status=status)
+
+    # Design c70e1f02 Q1 and review e94afb61 F2: the seven days run from the
+    # closure receipt the jobs service serves, and from nothing else.
+    # metadata.closed_at and closed_on describe the close, and any metadata
+    # writer can make them say otherwise (review ec13c939 F1).
+
+    def test_the_seven_days_run_from_the_closure_receipt_and_not_the_descriptive_close(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        # The same UTC day, eighteen hours later than metadata.closed_at says.
+        later = self.receipt("2026-11-30T18:00:00.25Z")
+        for now in ("2026-12-07T00:00:00Z", "2026-12-07T18:00:00.249999Z"):
+            with self.subTest(now=now), self.assertRaisesRegex(ValueError, "seven days"):
+                self.roll_up_plan(root, packet, now, closure=later)
+        plan = self.roll_up_plan(root, packet, "2026-12-07T18:00:00.25Z", closure=later)
+        self.assertEqual((plan["closed_at"], plan["closing_event"], plan["run_version"]),
+                         ("2026-11-30T18:00:00.25Z", self.CLOSING_EVENT, self.VERSION))
+        # What the packet says of its own close neither ages nor holds a run
+        # whose receipt establishes the closure.
+        for closed_at in ("2026-12-06T00:00:00Z", "2026-11-01", None):
+            described = {**packet, "closed_on": "2026-12-06", "metadata": {"closed_at": closed_at}}
+            with self.subTest(closed_at=closed_at):
+                self.assertEqual(self.roll_up_plan(root, described)["closed_at"], "2026-11-30T00:00:00Z")
+        for at in ("2026-11-30T00:00:00.000000001Z", "2026-12-08T00:00:00Z"):
+            with self.subTest(at=at), self.assertRaisesRegex(ValueError, "seven days"):
+                self.roll_up_plan(root, packet, closure=self.receipt(at))
+
+    def test_a_missing_or_wrong_closure_receipt_keeps_the_run_out_of_the_plan(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        with mock.patch.object(self.mod, "run_sessions", side_effect=AssertionError("read receipts too early")):
+            for name, (answer, why) in self.no_receipt().items():
+                for reads in ([answer], [self.receipt(), answer]):
+                    with self.subTest(name, read=len(reads)), self.assertRaisesRegex((ValueError, OSError), why):
+                        self.roll_up_plan(root, packet, closure=reads)
+
+    def changed_receipts(self):
+        """{case: receipt} of the same run, each whole and old enough, none the first one."""
+        return {"another version of the run": self.receipt(version="0" * 64),
+                "another closing event": self.receipt(event="0c5d5b3e-58e7-4b0a-9a50-6b0b5f0a7f11"),
+                "another instant": self.receipt("2026-11-29T00:00:00Z")}
+
+    def test_a_receipt_about_another_version_than_the_packet_read_keeps_the_run_out(self):
+        # The packet is read between two equal receipts, so the version they
+        # name is the one it was read at (design c70e1f02: the current state
+        # and the receipt describe the same version of the run).
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        for name, later in self.changed_receipts().items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "changed while it was read"):
+                self.roll_up_plan(root, packet, closure=[self.receipt(), later])
+
+    def test_roll_up_never_selects_a_partial_run_or_collects_beyond_its_bound(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.started_only(root)
+        with self.assertRaisesRegex(ValueError, "started and terminal"):
+            self.roll_up_plan(root, packet)
+        with mock.patch.object(self.archive_mod, "MAX_ROLL_UP_SOURCE_FILES", 2), \
+                mock.patch.object(self.mod, "receipt_archive_module", return_value=self.archive_mod):
+            with self.assertRaisesRegex(ValueError, "file bound"):
+                self.roll_up_plan(root, packet)
+        self.assertFalse((root / "archive").exists())
+
+    def test_roll_up_refuses_when_restore_evidence_already_exists(self):
+        root, packet = self.roll_up_fixture()
+        exec_id = self.exec_in(root)
+        artifact = self.store_archive(root)
+        before = artifact.read_bytes()
+        self.path(root, exec_id).unlink()
+        with self.assertRaisesRegex(ValueError, "archive already exists"):
+            self.roll_up_plan(root, packet)
+        self.assertEqual(artifact.read_bytes(), before)
+
+    # --- the roll-up that releases (design bb3b00c6 car 3, exec half) ----
+    # Backlog ca0349c1: the same store serves the workers builders use now,
+    # so each test below pins one thing a live worker or binding needs.
+
+    def retire(self, root):
+        self.mod.save_record(root / (self.SESSION + ".retire-intent.json"),
+                             {"session": {"job": self.SESSION, "job_uid": "job-uid"},
+                              "state": "retirement requested; execution disabled"})
+
+    def roll_up(self, root, packet, now="2026-12-07T00:00:00Z", closure=None):
+        return self.mod.roll_up_exec_receipts(root, self.RUN, self.jobs(packet, closure=closure),
+                                              datetime.datetime.fromisoformat(now))
+
+    def flat(self, root):
+        return {path.name: path.read_bytes() for path in root.iterdir() if ".exec-" in path.name}
+
+    @contextlib.contextmanager
+    def after_the_copy(self, act):
+        """Run `act` once, right after the archive is linked and verified."""
+        real = self.archive_mod.archive
+
+        def copy(*args, **named):
+            answer = real(*args, **named)
+            act()
+            return answer
+        with mock.patch.object(self.mod, "receipt_archive_module", return_value=self.archive_mod), \
+                mock.patch.object(self.archive_mod, "archive", copy):
+            yield
+
+    def test_a_retired_closed_runs_exec_receipts_leave_only_once_the_reader_finds_them_archived(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root, stdout=b"kept output\n", code=2)
+        self.exec_in(root, stderr=b"a warning\n")
+        self.retire(root)
+        originals, summary = self.flat(root), self.mod.exec_receipts(root, self.RUN)
+        joins = {path.name: path.read_bytes() for path in root.iterdir()
+                 if path.is_file() and ".exec-" not in path.name}
+
+        answer = self.roll_up(root, packet)
+        self.assertEqual(answer["action"], "released")
+        self.assertEqual(sorted(answer["released"]), sorted(originals))
+        self.assertEqual((answer["retained"], answer["absent"], answer["resumed"]), ([], [], False))
+        self.assertEqual(answer["archive"], str(root / "archive" / "2026-11" / (self.RUN + ".tar.gz")))
+        self.assertEqual((answer["closed_at"], answer["closing_event"], answer["run_version"]),
+                         ("2026-11-30T00:00:00Z", self.CLOSING_EVENT, self.VERSION))
+        self.assertEqual(set(answer["disk_before"]), {"bytes_free", "inodes_free"})
+        self.assertEqual(self.flat(root), {})
+        archived = self.archive_mod.lookup_records(root, self.RUN, [self.SESSION])
+        self.assertEqual({path.name: raw for path, raw in archived.items()}, originals)
+        # The reader answers the same rows from the archive alone, and every
+        # record a binding, claim or owner join reads is where it was.
+        self.assertEqual(self.mod.exec_receipts(root, self.RUN), summary)
+        self.assertEqual({name: (root / name).read_bytes() for name in joins}, joins)
+
+    def test_a_worker_without_retirement_requested_keeps_every_exec_receipt(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        originals = self.flat(root)
+        answer = self.roll_up(root, packet)
+        self.assertEqual((answer["action"], answer["released"]), ("archived", []))
+        self.assertEqual({row["name"] for row in answer["retained"]}, set(originals))
+        self.assertTrue(all("no retirement requested" in row["reason"] for row in answer["retained"]))
+        self.assertEqual(self.flat(root), originals)
+        # Retired later, the next pass resumes at the standing archive.
+        self.retire(root)
+        again = self.roll_up(root, packet)
+        self.assertTrue(again["resumed"])
+        self.assertEqual(sorted(again["released"]), sorted(originals))
+        self.assertEqual(self.flat(root), {})
+
+    def test_an_exec_published_after_the_copy_keeps_its_whole_session(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.retire(root)
+        originals = self.flat(root)
+        with self.after_the_copy(lambda: self.exec_in(root, stdout=b"late\n")):
+            answer = self.roll_up(root, packet)
+        self.assertEqual(answer["released"], [])
+        self.assertEqual({row["name"] for row in answer["retained"]}, set(originals))
+        self.assertTrue(all("not in the archive" in row["reason"] for row in answer["retained"]))
+        flat = self.flat(root)
+        self.assertEqual(len(flat), 4)
+        self.assertEqual({name: flat[name] for name in originals}, originals)
+
+    def test_a_writer_holding_the_publication_lock_keeps_the_session(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.retire(root)
+        originals = self.flat(root)
+        with self.mod.receipt_publication_lock(root, self.SESSION):
+            answer = self.roll_up(root, packet)
+        self.assertEqual(answer["released"], [])
+        self.assertTrue(all("publication lock" in row["reason"] for row in answer["retained"]))
+        self.assertEqual(self.flat(root), originals)
+
+    def test_a_session_adopted_by_another_run_after_the_copy_releases_nothing(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.retire(root)
+        originals = self.flat(root)
+        owner = root / (self.SESSION + ".run-owner.json")
+        adopted = {"run": "7bfdc63f-47ee-45be-bfec-a37d3d04a8c3", "session": self.SESSION,
+                   "local_root": "/work/tree"}
+        with self.after_the_copy(lambda: self.replace(owner, json.dumps(adopted).encode())), \
+                self.assertRaisesRegex(ValueError, "does not bind.*no original was released"):
+            self.roll_up(root, packet)
+        self.assertEqual(self.flat(root), originals)
+        self.assertTrue((root / "archive" / "2026-11" / (self.RUN + ".tar.gz")).exists())
+
+    def ready_to_release(self, resumed):
+        """A retired closed run, and with `resumed` its archive from an earlier pass."""
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        if resumed:
+            self.assertEqual(self.roll_up(root, packet)["action"], "archived")
+        self.retire(root)
+        return root, packet, self.flat(root), root / "archive" / "2026-11" / (self.RUN + ".tar.gz")
+
+    # A pass reads the receipt four times: either side of the packet before
+    # the copy, and either side of it again before the release.
+
+    def test_a_receipt_missing_or_wrong_at_any_read_of_a_pass_releases_nothing(self):
+        for resumed in (False, True):
+            for name, (answer, why) in self.no_receipt().items():
+                for good in range(4):
+                    with self.subTest(name, resumed=resumed, good_reads_before=good):
+                        root, packet, originals, artifact = self.ready_to_release(resumed)
+                        kept = "(?:%s).*no original was released" % why if good >= 2 else why
+                        with self.assertRaisesRegex((ValueError, OSError), kept):
+                            self.roll_up(root, packet, closure=[self.receipt()] * good + [answer])
+                        self.assertEqual(self.flat(root), originals)
+                        self.assertEqual(artifact.exists(), resumed or good >= 2)
+
+    def test_a_run_or_closure_that_changed_before_the_release_keeps_every_original(self):
+        # Review ec13c939 F1 and design c70e1f02 delivery 3: a release needs
+        # the run and the closure the pass began with, not others that are
+        # also old enough.
+        for resumed in (False, True):
+            for name, later in self.changed_receipts().items():
+                with self.subTest(name, resumed=resumed):
+                    root, packet, originals, artifact = self.ready_to_release(resumed)
+                    with self.assertRaisesRegex(ValueError, "run, its closure or its sessions changed.*"
+                                                            "no original was released"):
+                        self.roll_up(root, packet, closure=[self.receipt(), self.receipt(), later])
+                    self.assertEqual(self.flat(root), originals)
+                    self.assertTrue(artifact.exists())
+
+    def test_a_change_still_in_the_outbox_keeps_the_originals_until_a_later_pass(self):
+        behind = {"run": self.RUN, "evidence": "ineligible", "reason": "version_unmatched",
+                  "detail": "a committed change to the run has not reached the audit log yet"}
+        root, packet, originals, artifact = self.ready_to_release(False)
+        with self.assertRaisesRegex(ValueError, "version_unmatched.*a later pass may find it established.*"
+                                                "no original was released"):
+            self.roll_up(root, packet, closure=[self.receipt(), self.receipt(), behind])
+        self.assertEqual(self.flat(root), originals)
+        self.assertTrue(artifact.exists())
+        # The change was an annotation: another version of the run, closed by
+        # the same event.
+        answer = self.roll_up(root, packet, closure=self.receipt(version="0" * 64))
+        self.assertEqual((answer["resumed"], answer["run_version"]), (True, "0" * 64))
+        self.assertEqual(sorted(answer["released"]), sorted(originals))
+
+    def test_an_original_that_differs_from_its_archived_bytes_stays(self):
+        root, packet = self.roll_up_fixture()
+        exec_id = self.exec_in(root, code=2)
+        self.roll_up(root, packet)
+        self.edit(self.path(root, exec_id), lambda record: record.update(exit=17))
+        self.retire(root)
+        answer = self.roll_up(root, packet)
+        self.assertEqual(answer["released"], [self.path(root, exec_id, True).name])
+        [kept] = answer["retained"]
+        self.assertEqual(kept["name"], self.path(root, exec_id).name)
+        self.assertIn("differs from its archived bytes", kept["reason"])
+        self.assertEqual(json.loads(self.path(root, exec_id).read_bytes())["exit"], 17)
+
+    # Review cd932f4c F1 (2026-12-14): a readable archive is not a durable
+    # one. A resume used to take the first for the second, so a crash could
+    # lose the archive's unsynced name after the originals' removals held.
+
+    def publication(self, root):
+        """The run's archive and every directory that names it, to the store."""
+        artifact = root / "archive" / "2026-11" / (self.RUN + ".tar.gz")
+        return artifact, artifact.parent, root / "archive", root
+
+    def at_sync_of(self, path, act):
+        """Run `act` in place of the fsync of the file or directory at `path`."""
+        real = os.fsync
+
+        def fsync(fd):
+            if path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+                return act()
+            return real(fd)
+        return mock.patch.object(self.mod.os, "fsync", fsync)
+
+    def failing_sync(self):
+        raise OSError(errno.EIO, "injected: sync failed")
+
+    def test_an_interrupted_publication_keeps_every_original_until_the_archive_is_durable(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root, stdout=b"kept output\n")
+        self.retire(root)
+        originals = self.flat(root)
+        with self.at_sync_of(self.publication(root)[1], self.failing_sync), \
+                self.assertRaisesRegex(ValueError, "not complete, confirmed and durable.*no original was released"):
+            self.roll_up(root, packet)
+        # What that pass left is the trap: whole, readable, not durable.
+        archived = self.archive_mod.lookup_records(root, self.RUN, [self.SESSION])
+        self.assertEqual({path.name: raw for path, raw in archived.items()}, originals)
+        for path in self.publication(root):
+            with self.subTest(unsynced=path.name), self.at_sync_of(path, self.failing_sync):
+                with self.assertRaisesRegex(ValueError, "cannot be confirmed durable.*injected.*"
+                                                        "no original was released"):
+                    self.roll_up(root, packet)
+                self.assertEqual(self.flat(root), originals)
+        answer = self.roll_up(root, packet)
+        self.assertTrue(answer["resumed"])
+        self.assertEqual(sorted(answer["released"]), sorted(originals))
+
+    def test_a_copy_and_an_ordinary_resume_sync_the_archive_and_its_path_before_any_release(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                root, packet = self.roll_up_fixture()
+                self.exec_in(root)
+                originals = self.flat(root)
+                if resumed:
+                    self.assertEqual(self.roll_up(root, packet)["action"], "archived")
+                else:
+                    # A pass killed after its mkdir leaves these unsynced.
+                    (root / "archive").mkdir(mode=0o700)
+                    (root / "archive" / "2026-11").mkdir(mode=0o700)
+                self.retire(root)
+                events, real_fsync, real_unlink = [], os.fsync, os.unlink
+
+                def fsync(fd):
+                    real_fsync(fd)
+                    events.append(os.fstat(fd).st_ino)
+
+                def unlink(path, **named):
+                    real_unlink(path, **named)
+                    if ".exec-" in os.fspath(path):
+                        events.append("release")
+                with mock.patch.object(self.mod.os, "fsync", fsync), \
+                        mock.patch.object(self.mod.os, "unlink", unlink):
+                    answer = self.roll_up(root, packet)
+                self.assertEqual(answer["resumed"], resumed)
+                self.assertEqual(sorted(answer["released"]), sorted(originals))
+                synced = events[:events.index("release")]
+                self.assertEqual([path.name for path in self.publication(root)
+                                  if path.stat().st_ino not in synced], [])
+
+    def test_a_resume_releases_only_against_the_archive_it_synced_at_the_runs_own_path(self):
+        def moved_shard(artifact):
+            artifact.parent.rename(artifact.parent.with_name("2026-10"))
+            return contextlib.nullcontext()
+
+        def displaced(artifact):
+            def swap():
+                other = artifact.with_name("other")
+                shutil.copy2(artifact, other)
+                other.replace(artifact)
+            return self.at_sync_of(artifact, swap)
+
+        for case in (moved_shard, displaced):
+            with self.subTest(case.__name__):
+                root, packet = self.roll_up_fixture()
+                self.exec_in(root)
+                self.roll_up(root, packet)
+                self.retire(root)
+                originals = self.flat(root)
+                with case(self.publication(root)[0]), \
+                        self.assertRaisesRegex(ValueError, "cannot be confirmed durable.*no original was released"):
+                    self.roll_up(root, packet)
+                self.assertEqual(self.flat(root), originals)
+
+    def test_the_roll_up_writes_nothing_for_a_run_not_seven_days_closed_or_while_another_pass_runs(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root)
+        self.retire(root)
+        originals = self.flat(root)
+        # Review ec13c939 F1: seven days on metadata.closed_at, not yet on the
+        # audited closure of the same UTC day.
+        for at, now in (("2026-11-30T18:00:00Z", "2026-12-07T00:00:00Z"),
+                        ("2026-11-30T00:00:00Z", "2026-12-06T23:59:59Z")):
+            with self.subTest(at=at, now=now), self.assertRaisesRegex(ValueError, "seven days"):
+                self.roll_up(root, packet, now, closure=self.receipt(at))
+        with self.mod.controller_lock(root / self.mod.EXEC_ROLL_UP_LOCK), \
+                self.assertRaisesRegex(ValueError, "another exec roll-up"):
+            self.roll_up(root, packet)
+        self.assertFalse((root / "archive").exists())
+        self.assertEqual(self.flat(root), originals)
+
     # --- the exact valid round trip -------------------------------------
+
+    def store_archive(self, root):
+        shard = root / "archive" / "2026-12"
+        shard.parent.mkdir(mode=0o700)
+        shard.mkdir(mode=0o700)
+        artifact = shard / (self.RUN + ".tar.gz")
+        code, _, err = self.cli(root, "--archive", str(artifact))
+        self.assertEqual(code, 0, err)
+        return artifact
+
+    def test_receipt_summary_matches_when_verified_archive_members_replace_flat_files(self):
+        root = self.store()
+        exec_id = self.exec_in(root, stdout=b"\x00result\xff", stderr=b"warning", code=2)
+        code, before, err = self.cli(root, "--head", "b" * 40)
+        self.assertEqual(code, 0, err)
+        self.store_archive(root)
+
+        # The roll-up can be interrupted after removing only one of these
+        # names. Both intermediate and final reads must preserve the row.
+        for started in (False, True):
+            self.path(root, exec_id, started).unlink()
+            code, after, err = self.cli(root, "--head", "b" * 40)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(after), json.loads(before))
+
+    def test_receipt_summary_refuses_an_unreadable_archive_instead_of_answering_empty(self):
+        root = self.store()
+        exec_id = self.exec_in(root)
+        artifact = self.store_archive(root)
+        artifact.write_bytes(artifact.read_bytes()[:24])
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("archive", err)
+
+    def test_receipt_summary_refuses_a_month_shard_it_cannot_open(self):
+        # The shard holds the only copy here, so reading its failure as
+        # absence would answer an empty run.
+        root = self.store()
+        exec_id = self.exec_in(root)
+        self.store_archive(root)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+        real_open = os.open
+
+        def failing_open(path, flags, *rest, **named):
+            if path == "2026-12" and flags & os.O_DIRECTORY:
+                raise OSError(errno.EIO, "injected: shard open failed", path)
+            return real_open(path, flags, *rest, **named)
+
+        with mock.patch.object(self.archive_mod.os, "open", failing_open):
+            code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("REFUSED receipt archive lookup", err)
+
+    def test_receipt_summary_refuses_two_archives_of_one_run(self):
+        root = self.store()
+        self.exec_in(root)
+        artifact = self.store_archive(root)
+        other = root / "archive" / "2026-11"
+        other.mkdir(mode=0o700)
+        shutil.copy2(artifact, other / artifact.name)
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("more than one archive", err)
+
+    def test_receipt_summary_survives_a_release_between_its_listing_and_its_read(self):
+        # The roll-up may publish the archive and release the originals after
+        # this reader listed the flat names and found no archive. Its first
+        # missing name looks once more instead of answering unproven.
+        root = self.store()
+        exec_id = self.exec_in(root, stdout=b"known original\n", code=2)
+        code, before, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        real_load, released = self.mod.load_record, []
+
+        def load(path, **named):
+            if path == self.path(root, exec_id, True) and not released:
+                released.append(path)
+                self.store_archive(root)
+                self.path(root, exec_id, True).unlink()
+                self.path(root, exec_id).unlink()
+            return real_load(path, **named)
+
+        with mock.patch.object(self.mod, "load_record", load):
+            code, after, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(released), 1)
+        self.assertEqual(json.loads(after), json.loads(before))
+
+    def test_receipt_summary_uses_the_literal_record_when_both_copies_stand(self):
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        self.store_archive(root)
+        self.edit(self.path(root, exec_id), lambda record: record.update(exit=17))
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 0, err)
+        [row] = json.loads(output)["receipts"]
+        self.assertEqual((row["state"], row["exit"]), ("observed", 17))
+
+    def test_receipt_summary_rejects_changed_member_bytes_in_a_readable_archive(self):
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        artifact = self.store_archive(root)
+        entries = self.members(artifact)
+        terminal = "records/" + self.path(root, exec_id).name
+        record = json.loads(entries[terminal])
+        record["exit"] = 17
+        entries[terminal] = json.dumps(record).encode()
+        with tarfile.open(artifact, "w:gz") as tar:
+            for name, raw in entries.items():
+                self.archive_mod.member(tar, name, raw)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("disagrees with its manifest", err)
+
+    def test_receipt_summary_refuses_an_archive_row_for_a_session_the_run_never_held(self):
+        # 36efe424 A1: the archive verifies whole, but the store's run claims
+        # no longer bind its session, so no row of it may answer for the run.
+        # It is also why a roll-up leaves the files run_sessions() reads.
+        root = self.store()
+        exec_id = self.exec_in(root, code=2)
+        self.store_archive(root)
+        self.path(root, exec_id).unlink()
+        self.path(root, exec_id, True).unlink()
+        intent = self.mod.run_worker_path(root, self.RUN, "intent.json")
+        self.edit(intent, lambda record: record.update(session="dev-build-fedcba0987654321"))
+
+        code, output, err = self.cli(root)
+        self.assertEqual(code, 75)
+        self.assertEqual(output, "")
+        self.assertIn("names an unbound session", err)
+
+    def test_a_run_id_that_is_not_canonical_is_refused_and_the_help_says_so(self):
+        # 36efe424 A2: an empty list here would read as a run with no receipts.
+        root = self.store()
+        self.exec_in(root)
+        for run in (self.RUN.upper(), self.RUN.replace("-", ""), "not-a-run"):
+            with self.subTest(run=run):
+                code, output, err = self.cli(root, "--run", run)
+                self.assertEqual(code, 75, err)
+                self.assertEqual(output, "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            self.mod.parse_arguments(["receipt", "--help"])
+        said = " ".join(out.getvalue().split())
+        self.assertIn("exit 75 and no list", said)
+        self.assertIn("not canonical", said)
 
     def test_a_valid_run_archives_exact_record_bytes_and_decoded_streams_and_round_trips(self):
         root = self.store()
@@ -475,16 +1142,24 @@ class ReceiptArchive(unittest.TestCase):
     # retry and no removal.
 
     def test_a_directory_failure_after_the_link_names_the_standing_artifact_as_unconfirmed(self):
-        real_open, real_fsync = os.open, os.fsync
+        # The fault is armed by the link itself. The receipt reader opens the
+        # run's archive directories before the link (ca0349c1), so a fault on
+        # every directory open fails that read first: a refusal with nothing
+        # standing, which is the next test's case and not this one's.
+        real_open, real_fsync, real_link = os.open, os.fsync, os.link
+
+        def arming_link(source, target, *rest, **named):
+            real_link(source, target, *rest, **named)
+            linked.append(target)
 
         def failing_open(path, flags, *rest, **named):
-            if flags & os.O_DIRECTORY:
+            if linked and flags & os.O_DIRECTORY:
                 calls.append(path)
                 raise OSError(errno.EIO, "injected: directory open failed")
             return real_open(path, flags, *rest, **named)
 
         def failing_fsync(fd):
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
+            if linked and stat.S_ISDIR(os.fstat(fd).st_mode):
                 calls.append(fd)
                 raise OSError(errno.EIO, "injected: directory sync failed")
             return real_fsync(fd)
@@ -496,10 +1171,12 @@ class ReceiptArchive(unittest.TestCase):
                 self.exec_in(root, stdout=b"known original\n")
                 out = self.out_dir()
                 artifact = out / "originals.tar.gz"
-                calls = []
-                with mock.patch.object(self.archive_mod.os, name, fault):
+                calls, linked = [], []
+                with mock.patch.object(self.archive_mod.os, "link", arming_link), \
+                        mock.patch.object(self.archive_mod.os, name, fault):
                     code, printed, err = self.cli(root, "--archive", str(artifact))
                 self.assertEqual(code, 4, err)
+                self.assertEqual(linked, [artifact], "the fault was armed by this archive's link")
                 self.assertEqual(len(calls), 1, "the failed step is not retried")
                 answer = json.loads(printed)
                 raw = artifact.read_bytes()
@@ -516,6 +1193,38 @@ class ReceiptArchive(unittest.TestCase):
                 self.assertIs(self.manifest(artifact)["complete"], True)
                 self.assertEqual(sorted(p.name for p in out.iterdir()), ["originals.tar.gz"],
                                  "the artifact stands, not removed, and no temporary is left")
+
+    def test_a_directory_failure_in_the_archive_lookup_refuses_and_nothing_stands(self):
+        # The same fault one phase earlier. `--archive` reads the receipts
+        # twice before its link, and each read looks for the run's archive;
+        # one it cannot open is unread, never absent, so the door refuses
+        # and leaves neither an artifact nor its temporary.
+        real_open = os.open
+        for read in (1, 2):
+            with self.subTest(lookup=read):
+                root = self.store()
+                self.exec_in(root, stdout=b"known original\n")
+                out = self.out_dir()
+                temporaries, calls = [], []
+
+                def failing_open(path, flags, *rest, **named):
+                    if os.fspath(path) == str(root / "archive"):
+                        calls.append(path)
+                        temporaries[:] = [p.name for p in out.iterdir()]
+                        if len(calls) == read:
+                            raise OSError(errno.EIO, "injected: directory open failed", os.fspath(path))
+                    return real_open(path, flags, *rest, **named)
+
+                with mock.patch.object(self.archive_mod.os, "open", failing_open):
+                    code, printed, err = self.cli(root, "--archive", str(out / "originals.tar.gz"))
+                self.assertEqual(code, 75, err)
+                self.assertEqual(printed, "")
+                self.assertIn("REFUSED receipt archive lookup", err)
+                self.assertIn("Errno 5", err)
+                self.assertNotIn("PUBLISHED", err)
+                self.assertEqual(len(calls), read, "a failed lookup is not retried")
+                self.assertEqual(len(temporaries), read - 1, "the second read is the one made beside the temporary")
+                self.assertNothingLeft(out)
 
     def test_a_temporary_that_cannot_be_removed_after_the_link_is_named_with_the_artifact(self):
         root = self.store()

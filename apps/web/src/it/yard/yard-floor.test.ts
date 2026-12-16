@@ -45,7 +45,7 @@ const yardOf = (over: Partial<YardState> = {}): YardState => ({
   awaitingProof: [],
   publishing: [],
   cars: [],
-  packets: { trains: [], gateRuns: [] },
+  packets: { trains: [], gateRuns: [], gateRunsUnavailable: false },
   day: null,
   ...over,
 });
@@ -62,6 +62,7 @@ const statusOf = (over: Partial<YardStatus> = {}): YardStatus => ({
     threshold_met: false,
     summary: '',
     held_because: null,
+    board_in_progress: false,
     cooldown_remaining_minutes: null,
     last_board_at: null,
     last_board_reading: 'read',
@@ -888,7 +889,7 @@ describe('the approach siding', () => {
       metadata: { branch: 'feat/x', sha: 'a'.repeat(40), rerailed_to: 'feat/x-rerail' },
       steps: [{ title: 'Record the receipt', status: 'completed', metadata: { verdict: 'green' } }],
     };
-    const s = scene(yardOf({ packets: { trains: [], gateRuns: [rerailed] } }), statusOf(), NOW);
+    const s = scene(yardOf({ packets: { trains: [], gateRuns: [rerailed], gateRunsUnavailable: false } }), statusOf(), NOW);
     expect(s.wagons).toEqual([]);
     expect(s.machines.approach.label).toBe('clear');
   });
@@ -1184,7 +1185,7 @@ describe('the inspection shed', () => {
       opened_on: '2026-09-18',
       metadata: { branch: 'fix/x', sha: 'abc', flake_of: 'p1', flaky_checks: ['test'] },
     };
-    const s = scene(yardOf({ packets: { trains: [], gateRuns: [flaked] } }), statusOf(), NOW);
+    const s = scene(yardOf({ packets: { trains: [], gateRuns: [flaked], gateRunsUnavailable: false } }), statusOf(), NOW);
     expect(s.machines.inspection.flakes).toEqual([{ check: 'test', count: 1 }]);
     expect(s.machines.inspection.flakeLabel).toBe('flakes · test: 1');
   });
@@ -1572,6 +1573,49 @@ describe('the machines', () => {
     // An older server that sends no hold: the count, and no guess.
     expect(scene(yardOf(), statusOf(), NOW).machines.dock.label).toBe('empty');
     expect(scene(yardOf({ dock: [car('d1', 'x')] }), statusOf(), NOW).machines.dock.label).toBe('1 parked');
+  });
+
+  // 5b392fd4: the board records its firing a minute before its train
+  // exists, and the dock read "empty · cooldown 30 min" — a board that
+  // left nothing. While it runs, the dock says so in the server's words.
+  test('a board in progress names itself ahead of the cooldown it started', () => {
+    const boarding = {
+      ...statusOf().boarding,
+      board_in_progress: true,
+      held_because: 'boarding in progress since 19:42Z (no outcome recorded yet)',
+      cooldown_remaining_minutes: 30,
+      next_board: 'when the board in progress records its outcome',
+    };
+    expect(scene(yardOf(), statusOf({ boarding }), NOW).machines.dock.label).toBe(
+      'empty · boarding in progress since 19:42Z (no outcome recorded yet)',
+    );
+    expect(scene(yardOf({ dock: [car('d1', 'x')] }), statusOf({ boarding }), NOW).machines.dock.label).toBe(
+      '1 parked · boarding in progress since 19:42Z (no outcome recorded yet)',
+    );
+  });
+
+  // Review 4eb4ac93 on car 5f1cd0b8: the dock's `held` field feeds the
+  // production panel's stop list (FloorDeck hands it over as dockHold
+  // whenever parked > 0), so a board in progress served there read
+  // "dock held: boarding in progress since …" — a machine stop, the
+  // false reading this item exists to remove. A board at work is not a
+  // hold: with a car on the dock, the field is empty.
+  test('a board in progress is not handed to the stop list as a dock hold', () => {
+    const boarding = {
+      ...statusOf().boarding,
+      board_in_progress: true,
+      held_because: 'boarding in progress since 19:42Z (no outcome recorded yet)',
+      cooldown_remaining_minutes: 30,
+      next_board: 'when the board in progress records its outcome',
+    };
+    const dock = scene(yardOf({ dock: [car('d1', 'x')] }), statusOf({ boarding }), NOW).machines.dock;
+    expect(dock.parked).toBe(1);
+    expect(dock.held).toBeNull();
+    // The control: a real hold with a car parked still reaches the field.
+    const track = { ...statusOf().boarding, held_because: 'track occupied (1 open train)' };
+    expect(scene(yardOf({ dock: [car('d1', 'x')] }), statusOf({ boarding: track }), NOW).machines.dock.held).toBe(
+      'track occupied (1 open train)',
+    );
   });
 
   test('a dock the station queue could not serve reads as NO READING, never as empty', () => {

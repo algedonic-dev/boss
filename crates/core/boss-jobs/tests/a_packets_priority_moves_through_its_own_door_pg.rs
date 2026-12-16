@@ -234,3 +234,231 @@ async fn postgres_moves_a_priority_on_the_record() {
     let db = boss_testing::TestDb::new().await;
     priority_contract(&boss_jobs::PgJobs::new(db.pool.clone())).await;
 }
+
+// A RAISED BUNDLE MEMBER RAISES ITS WAITING PARENT (backlog 227e8b8a).
+// Review 36572ee6 of car 51bd8574 measured that an approved bundle
+// parent kept its old rank when a member was raised after approval: the
+// door moved one row, and nothing re-judged the parent the member waits
+// on. The door now raises that parent in the member's own write, never
+// lowering it, and only when the caller names the parent it was
+// authorised to raise.
+
+/// A bundle in the shape `boss bundle` writes it: the parent records the
+/// member in `bundle.members`; the member names the parent in
+/// `bundled_into` and waits on the whole parent through the block door.
+async fn bundle(jobs: &dyn JobsRepository, parent_priority: Priority) -> (Job, Job) {
+    let mut member = Job::new(
+        "user-feedback",
+        Subject::new("custom", "member"),
+        "Member",
+        "agent-test",
+        Priority::Standard,
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+    );
+    member.status = JobStatus::Open;
+    let mut parent = Job::new(
+        "user-feedback",
+        Subject::new("custom", "parent"),
+        "Parent",
+        "agent-test",
+        parent_priority,
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+    );
+    parent.status = JobStatus::Open;
+    parent.metadata = json!({"bundle": {
+        "members": [member.id.to_string()], "why": "one change",
+        "approved_by": "agent-test", "at": "2026-12-06T00:00:00Z"}});
+    jobs.create_job(&parent).await.unwrap();
+    member.metadata = json!({
+        "bundled_into": parent.id.to_string(),
+        "waiting_on": parent.id.to_string(),
+        "waiting_on_step": "",
+    });
+    jobs.create_job(&member).await.unwrap();
+    (parent, member)
+}
+
+async fn row(jobs: &dyn JobsRepository, job: &Job) -> Job {
+    jobs.get_job(&job.id).await.unwrap().unwrap()
+}
+
+async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
+    // The raise: the parent rises with its member, in the same write,
+    // with a record of its own naming the member and why.
+    let (parent, member) = bundle(jobs, Priority::Standard).await;
+    let moved = jobs
+        .set_priority_raising_parent_at(
+            &member.id,
+            Priority::Urgent,
+            "operator raised it",
+            None,
+            Some(&parent.id),
+            &stamp(),
+        )
+        .await
+        .unwrap();
+    assert!(moved.changed);
+    let raised = moved.parent.expect("the parent rose with its member");
+    assert_eq!(raised.from, Priority::Standard);
+    let stored = row(jobs, &parent).await;
+    assert_eq!(stored, raised.job, "the answer is the parent's row");
+    assert_eq!(stored.priority, Priority::Urgent);
+    assert_eq!(stored.metadata["bundle"], parent.metadata["bundle"]);
+    let list = stored.metadata["priority_changes"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["from"], "standard");
+    assert_eq!(list[0]["to"], "urgent");
+    assert_eq!(list[0]["by"], stamp().actor().to_string());
+    let why = list[0]["why"].as_str().unwrap();
+    assert!(
+        why.contains(&member.id.to_string()),
+        "names the member: {why}"
+    );
+    assert_eq!(row(jobs, &member).await.priority, Priority::Urgent);
+
+    // A member LOWERED moves nothing on the parent.
+    let lowered = jobs
+        .set_priority_raising_parent_at(
+            &member.id,
+            Priority::Scheduled,
+            "hold",
+            None,
+            Some(&parent.id),
+            &stamp(),
+        )
+        .await
+        .unwrap();
+    assert!(lowered.changed && lowered.parent.is_none());
+    assert_eq!(row(jobs, &parent).await, stored, "never lowered");
+
+    // A raise to a rank the parent already beats moves nothing on it.
+    let ahead = jobs
+        .set_priority_raising_parent_at(
+            &member.id,
+            Priority::Standard,
+            "back to work",
+            None,
+            Some(&parent.id),
+            &stamp(),
+        )
+        .await
+        .unwrap();
+    assert!(ahead.changed && ahead.parent.is_none());
+    assert_eq!(row(jobs, &parent).await, stored);
+
+    // Unauthorised: a raise the parent must follow, with no parent (or
+    // another packet) named as authorised, is refused whole.
+    let (parent, member) = bundle(jobs, Priority::Standard).await;
+    let stranger = open(jobs, json!({})).await;
+    for authorised in [None, Some(&stranger.id)] {
+        let refused = jobs
+            .set_priority_raising_parent_at(
+                &member.id,
+                Priority::Urgent,
+                "w",
+                None,
+                authorised,
+                &stamp(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(JobsError::JobChanged { id }) if id == member.id),
+            "{refused:?}"
+        );
+        assert_eq!(row(jobs, &member).await, member, "nothing written");
+        assert_eq!(row(jobs, &parent).await, parent, "nothing written");
+        assert_eq!(row(jobs, &stranger).await, stranger, "nothing written");
+    }
+    // The legacy door names no parent, so it refuses the same raise.
+    assert!(matches!(
+        jobs.set_priority_at(&member.id, Priority::Urgent, "w", &stamp())
+            .await,
+        Err(JobsError::JobChanged { .. })
+    ));
+    assert_eq!(row(jobs, &parent).await, parent);
+
+    // A parent already more pressing is not touched, and needs no
+    // authority.
+    let (parent, member) = bundle(jobs, Priority::Emergency).await;
+    let moved = jobs
+        .set_priority_at(&member.id, Priority::Urgent, "w", &stamp())
+        .await
+        .unwrap();
+    assert!(moved.changed && moved.parent.is_none());
+    assert_eq!(row(jobs, &parent).await, parent);
+
+    // A closed parent is not raised, and nothing is refused.
+    let (parent, member) = bundle(jobs, Priority::Standard).await;
+    let mut closed = parent.clone();
+    closed.status = JobStatus::Closed;
+    jobs.update_job_at(&closed, JobStatus::Open, chrono::Utc::now(), &[])
+        .await
+        .unwrap();
+    let closed = row(jobs, &parent).await;
+    let moved = jobs
+        .set_priority_at(&member.id, Priority::Urgent, "w", &stamp())
+        .await
+        .unwrap();
+    assert!(moved.changed && moved.parent.is_none());
+    assert_eq!(row(jobs, &parent).await, closed);
+
+    // A parent whose record does not list the member, and a member
+    // waiting on one STEP of its parent, are not bundle waits.
+    for stepwise in [false, true] {
+        let (parent, member) = bundle(jobs, Priority::Standard).await;
+        let parent_before = if stepwise {
+            let mut waits_on_a_step = member.clone();
+            waits_on_a_step.metadata["waiting_on_step"] = json!("build");
+            jobs.update_job_at(&waits_on_a_step, JobStatus::Open, chrono::Utc::now(), &[])
+                .await
+                .unwrap();
+            parent.clone()
+        } else {
+            let mut unlisted = parent.clone();
+            unlisted.metadata = json!({"bundle": {"members": [], "why": "w"}});
+            jobs.update_job_at(&unlisted, JobStatus::Open, chrono::Utc::now(), &[])
+                .await
+                .unwrap();
+            row(jobs, &parent).await
+        };
+        let moved = jobs
+            .set_priority_at(&member.id, Priority::Urgent, "w", &stamp())
+            .await
+            .unwrap();
+        assert!(moved.changed && moved.parent.is_none());
+        assert_eq!(row(jobs, &parent).await, parent_before);
+    }
+
+    // A member raise and a move of its parent, concurrently: the two
+    // writes take their locks in one fixed order, so neither deadlocks
+    // and both land.
+    for _ in 0..8 {
+        let (parent, member) = bundle(jobs, Priority::Standard).await;
+        let (member_stamp, parent_stamp) = (stamp(), stamp());
+        let (left, right) = tokio::join!(
+            jobs.set_priority_raising_parent_at(
+                &member.id,
+                Priority::Urgent,
+                "raise",
+                None,
+                Some(&parent.id),
+                &member_stamp,
+            ),
+            jobs.set_priority_at(&parent.id, Priority::Emergency, "parent", &parent_stamp)
+        );
+        left.unwrap();
+        right.unwrap();
+        assert_eq!(row(jobs, &parent).await.priority, Priority::Emergency);
+    }
+}
+
+#[tokio::test]
+async fn memory_a_raised_bundle_member_raises_its_waiting_parent() {
+    bundle_parent_contract(&InMemoryJobs::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_a_raised_bundle_member_raises_its_waiting_parent() {
+    let db = boss_testing::TestDb::new().await;
+    bundle_parent_contract(&boss_jobs::PgJobs::new(db.pool.clone())).await;
+}

@@ -521,6 +521,7 @@ pub(crate) fn write_command(job: &Value, value: Value) -> Command {
             .collect(),
         patch: Map::from_iter([(KEY.to_string(), value)]),
         immutable_keys: Vec::new(),
+        expected_step: None,
         guarded_keys: Vec::new(),
     }
 }

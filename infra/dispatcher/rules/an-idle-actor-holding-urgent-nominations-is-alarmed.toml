@@ -32,8 +32,17 @@
 #     a packet must also remain open and cannot name this packet or a
 #     work-session. Person identities must exist in the employee registry.
 #     Old versions without a declared wait bound do not suppress waits.
-#     This is STEP metadata, not
-#     the existing scalar JOB waiting_on edge (backlog 8bc040f6).
+#     This is STEP metadata (backlog 8bc040f6). The JOB's own waiting_on
+#     block (`boss block`) is read too (backlog e83a95c6), and has no
+#     bound here: it counts only while its blocker is open, the dispatcher
+#     clears it when that ends, and the urgent-pin alarm lists the step
+#     with its blocker however long it stands.
+#   - refile_hours, 24 (v6, backlog e83a95c6): how long a CLOSED alarm
+#     answers for the nominations it named. Measured 2026-12-01: one held
+#     set was filed at 15:50Z, 16:00Z and 16:20Z, because closing re-armed
+#     the watch at once. A day, as wait_minutes is: long enough that a
+#     close holds through a working day, short enough that the same stall
+#     is said again the next one.
 #   - hold_days, 7 (v4, backlog 595e32f6, THE HOLD decided by David
 #     2026-11-17 on f4b0ad41): a recovery does not close the alarm. It is
 #     held OPEN with a RECOVERED note for this many days and drops to
@@ -48,8 +57,15 @@
 # ceiling) is never read as nominations gone, but run movement still
 # clears it. Only the quiet hold_days window withdraws it; closing it by
 # hand inside the window defeats the hold, which is what the hold note
-# says. A withdrawn or closed alarm re-arms the watch, so the next idle
-# stretch files again.
+# says. A withdrawn alarm re-arms the watch, so the next idle stretch
+# files again. One closed before it was read recovered is not filed again
+# for the same nominations inside refile_hours; a set that changed files
+# at once.
+#
+# NOT IDLE WORK (backlog e83a95c6): a nomination whose packet waits on an
+# open packet, and a `build` an open car already carries, gated and owed
+# no repair. A car returned for changes or a dock red, a partial car, and
+# any read that failed leave the nomination counted.
 #
 # EVERY FIVE MINUTES: the bound is minutes, and an hourly tick would let
 # the stall run up to twice its bound before anything spoke. The steady
@@ -74,14 +90,17 @@ next tick. The machine recovers it — an own open run, run movement, or
 a complete queue with no actionable nominations — and holds it OPEN
 and RECOVERED, lowered to scheduled, for hold_days; a relapse appends
 to it and restores its priority, and only a quiet window withdraws it.
+Version6 declares refile_hours (e83a95c6): a closed alarm answers for the
+same held set that long, and a changed set files at once.
 Version4 declares hold_days (595e32f6) rather than inheriting it.
 Version3 records the original wait through the existing immutable STEP
 record door and bounds both target kinds from that server observation.
 Changing the declaration cannot renew the bound. The original waiting_on
 field remains the owner's declaration; the watch writes only its own receipt.
 """
-version = 4
+version = 6
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-19" }
 [[rule.do]]
 handler = "jobs.idle_actor_watch"
-args = { priorities = "\"urgent,emergency\"", idle_minutes = "30", wait_minutes = "1440", hold_days = "7" }
+args = { priorities = "\"urgent,emergency\"", idle_minutes = "30", wait_minutes = "1440", hold_days = "7", refile_hours = "24" }

@@ -1709,6 +1709,168 @@ fn boot_skips_an_off_or_excepted_seat_and_never_starts_one_unidentified() {
     }
 }
 
+#[test]
+fn boot_preserves_exclusion_and_off_state_across_the_claude_seat_rename() {
+    for (seat, peer) in [
+        ("conductor", "claude-factory"),
+        ("claude-factory", "conductor"),
+    ] {
+        for (label, sessions, excluded, off, expect) in [
+            ("running", peer, None, false, "signs as the same agent"),
+            (
+                "excepted",
+                "",
+                Some(peer),
+                false,
+                "the boot left the drain in tmux dev",
+            ),
+            ("off", "", None, true, "off - "),
+            (
+                "exact",
+                &format!("{peer}-extra"),
+                Some("conductor-extra"),
+                false,
+                "started ",
+            ),
+        ] {
+            let f = Fixture::new(&format!("boot-rename-{seat}-{label}"), &["claude"]);
+            login_stub(&f, "claude", 0);
+            let rows = f.root.join("seats.tsv");
+            std::fs::write(
+                &rows,
+                format!("{seat} claude claude@algedonic.dev infra/dev/factory-drain.md 600 - -\n"),
+            )
+            .expect("seat row");
+            let off_dir = Path::new(&f.home()).join(".config/boss/seat-off");
+            create_dir(&off_dir);
+            let marker = off_dir.join(if off {
+                peer.to_owned()
+            } else {
+                format!("{peer}-extra")
+            });
+            std::fs::write(&marker, "").expect("off switch");
+            let mut command = f.cmd(sessions, &[("BOSS_DEV_SEATS", rows.to_str().unwrap())]);
+            command.arg("--boot");
+            if let Some(excluded) = excluded {
+                command.args(["--except", excluded]);
+            }
+            let (rc, out) = collect(
+                command
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("run dev-session.sh"),
+            );
+            assert_eq!(rc, 0, "{label}: {out}");
+            assert!(out.contains(expect), "{label} for {seat}: {out}");
+            if off {
+                assert!(out.contains(marker.to_str().unwrap()), "{out}");
+            }
+            assert_eq!(
+                f.log()
+                    .lines()
+                    .filter(|l| l.starts_with("ATTACHED "))
+                    .count(),
+                usize::from(label == "exact"),
+                "{label} for {seat}: {}",
+                f.log()
+            );
+        }
+    }
+}
+
+/// The name the pod's boot hands `--except` when it leaves the drain in
+/// tmux `dev`, read out of boss-dev.yaml.
+fn the_boots_excepted_seat() -> String {
+    let manifest =
+        std::fs::read_to_string(repo_root().join("infra/cluster/manifests/boss-dev.yaml"))
+            .expect("infra/cluster/manifests/boss-dev.yaml");
+    let (_, rest) = manifest
+        .split_once("|| boot+=(--except ")
+        .expect("dev-factory.sh excepts a seat when the drain is in dev");
+    rest.split(')')
+        .next()
+        .expect("the array closes")
+        .to_string()
+}
+
+/// The manifest and the checkout reach the pod apart, so during the
+/// rename of claude@'s seat (821193b9) they can hold different names for
+/// it. Against the list this tree ships: the seat the boot excepts is
+/// claude@'s whichever name its row has, so nothing starts beside a
+/// drain in `dev`; a boot that excepts nobody starts claude@ exactly
+/// once, so a roll never leaves it without a seat; and a loop already
+/// running under either name is never joined by a second.
+#[test]
+fn the_boots_own_seat_name_reaches_the_shipped_list_in_every_rename_window() {
+    let excepted = the_boots_excepted_seat();
+    let names = ["conductor", "claude-factory"];
+    assert!(names.contains(&excepted.as_str()), "{excepted}");
+    for (label, sessions, except, starts) in [
+        ("left-in-dev", "dev", true, 0),
+        ("seated", "dev", false, 1),
+        ("old-name-live", "dev conductor", false, 0),
+        ("new-name-live", "dev claude-factory", false, 0),
+    ] {
+        let f = Fixture::new(&format!("rename-window-{label}"), &["codex", "claude"]);
+        login_stub(&f, "codex", 0);
+        login_stub(&f, "claude", 0);
+        let mut command = f.cmd(sessions, &[]);
+        command.arg("--boot");
+        if except {
+            command.args(["--except", &excepted]);
+        }
+        let out = command
+            .stdin(Stdio::null())
+            .output()
+            .expect("run dev-session.sh");
+        let (rc, out) = collect(out);
+        assert_eq!(rc, 0, "{label}: {out}");
+        let said: Vec<&str> = out
+            .lines()
+            .filter(|l| names.iter().any(|n| l.starts_with(&format!("seat {n}: "))))
+            .collect();
+        assert_eq!(said.len(), 1, "{label}: one line for the one seat: {out}");
+        let log = f.log();
+        let started = log
+            .lines()
+            .filter(|l| l.starts_with("ATTACHED "))
+            .filter(|l| names.iter().any(|n| l.contains(&format!(" -s {n} "))))
+            .count();
+        assert_eq!(started, starts, "{label}: {out}\n{log}");
+    }
+}
+
+#[test]
+fn boot_does_not_treat_a_different_account_as_the_renamed_seat() {
+    let f = Fixture::new("boot-rename-other-account", &["claude"]);
+    login_stub(&f, "claude", 0);
+    let rows = f.root.join("seats.tsv");
+    std::fs::write(
+        &rows,
+        "claude-factory claude claude-b@algedonic.dev infra/dev/factory-drain.md 600 - -\n",
+    )
+    .expect("seat row");
+    let off_dir = Path::new(&f.home()).join(".config/boss/seat-off");
+    create_dir(&off_dir);
+    std::fs::write(off_dir.join("conductor"), "").expect("old seat's off switch");
+    let (rc, out) = collect(
+        f.cmd("conductor", &[("BOSS_DEV_SEATS", rows.to_str().unwrap())])
+            .args(["--boot", "--except", "conductor"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run dev-session.sh"),
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("seat claude-factory: started "), "{out}");
+    assert_eq!(
+        f.log()
+            .lines()
+            .filter(|l| l.starts_with("ATTACHED "))
+            .count(),
+        1
+    );
+}
+
 /// Run `--boot` on a fixture whose CLIs are installed and logged in, with
 /// `dev` running, and `env` on top.
 fn boot(f: &Fixture, env: &[(&str, &str)]) -> (i32, String) {

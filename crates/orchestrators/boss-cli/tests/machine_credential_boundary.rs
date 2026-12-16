@@ -59,6 +59,21 @@ fn native_station_pull_with_discarded_stdout_sends_no_request() {
     }
 }
 
+/// `boss station pending` with nothing pending asks the estate nothing,
+/// from the shipped executable (backlog b1b5c0aa).
+#[test]
+fn the_pending_pull_view_with_nothing_pending_sends_no_request() {
+    let token = Some("synthetic-fixture-credential");
+    let (output, requests) = candidate(token, &["station", "pending"], Stdio::piped());
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("no pending station pull"),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(requests.is_empty(), "the view sent {requests:?}");
+}
+
 fn candidate(
     token: Option<&str>,
     args: &[&str],

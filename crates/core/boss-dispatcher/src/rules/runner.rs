@@ -6,6 +6,7 @@
 //! matchmaker was retired (backlog e1eaf72b), and a ready step now
 //! stands at its station until an executor pulls it.
 
+use super::attribution::stamped;
 use super::dead_letter::{
     DeadLetterClass, DeadLetterNote, DeadLetterSink, HandlerFailure, annotation_target,
 };
@@ -700,10 +701,16 @@ impl RulesRunner {
                 rule: rule.clone(),
                 fired_on: topic.to_string(),
                 fired_at,
-                detail: serde_json::json!({
-                    "event_id": event_id,
-                    "simulated": simulated,
-                }),
+                // Design 3d91184f D2: the record names the dispatcher
+                // row of the station the rule runs for. Attribution
+                // only — the write itself signed rule:<name> (D3).
+                detail: stamped(
+                    serde_json::json!({
+                        "event_id": event_id,
+                        "simulated": simulated,
+                    }),
+                    self.registry.executed_by(rule),
+                ),
                 outcome: Outcome::Fired,
             })
             .collect();
@@ -761,13 +768,16 @@ impl RulesRunner {
                 rule: rule.to_string(),
                 fired_on: note.topic.clone(),
                 fired_at: recorded_at,
-                detail: serde_json::json!({
-                    "event_id": note.event_id,
-                    "attempts": note.attempts,
-                    "class": note.class.as_str(),
-                    "failures": failures,
-                    "simulated": note.simulated,
-                }),
+                detail: stamped(
+                    serde_json::json!({
+                        "event_id": note.event_id,
+                        "attempts": note.attempts,
+                        "class": note.class.as_str(),
+                        "failures": failures,
+                        "simulated": note.simulated,
+                    }),
+                    self.registry.executed_by(rule),
+                ),
                 outcome: Outcome::DeadLetter,
             })
             .collect();
@@ -2085,6 +2095,57 @@ handler = "h.invoice"
         assert_eq!(
             rows[0].detail.get("event_id").and_then(|v| v.as_str()),
             Some("evt-7")
+        );
+        // An unattributed registry stamps no machine: the row keeps the
+        // shape it had before design 3d91184f rather than naming one.
+        assert_eq!(
+            rows[0]
+                .detail
+                .get(crate::rules::attribution::EXECUTED_BY_KEY),
+            None
+        );
+    }
+
+    /// Design 3d91184f D2: the firing record names the dispatcher row of
+    /// the station its rule runs for, read off the station tree and the
+    /// automation rows — Engineering's row for a rule standing in
+    /// Engineering.
+    #[tokio::test]
+    async fn a_firing_is_recorded_with_its_stations_dispatcher_row() {
+        let firings = RecordingFirings::new();
+        let mut runner = runner_with(
+            vec![("h.ok", || Ok(()))],
+            r#"
+[[rule]]
+name = "r-ok"
+on_event = "step.done.x"
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+[[rule.do]]
+handler = "h.ok"
+"#,
+        );
+        let stations = boss_jobs::seed_loader::load_stations(
+            boss_jobs::station_seed::platform_stations_path(),
+        )
+        .expect("the station bundle parses");
+        let automations = boss_jobs::agents::automations::load_automations_dir(
+            std::path::Path::new(boss_jobs::agents::automations::platform_automations_path()),
+        )
+        .expect("the automation bundle parses");
+        let (registry, refused) = runner.registry.clone().attributed(&stations, &automations);
+        assert!(refused.is_empty(), "{refused:?}");
+        runner.registry = registry;
+        runner.firings = Some(firings.clone());
+        runner
+            .handle("step.done.x", "evt-8", &serde_json::json!({}), FIRST, None)
+            .await;
+        let rows = firings.recorded.lock().await.clone();
+        assert_eq!(
+            rows[0]
+                .detail
+                .get(crate::rules::attribution::EXECUTED_BY_KEY)
+                .and_then(|v| v.as_str()),
+            Some("automation:dispatcher-engineering")
         );
     }
 

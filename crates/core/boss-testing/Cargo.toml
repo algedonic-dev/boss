@@ -76,7 +76,9 @@ boss-policy-client = { path = "../boss-policy-client" }
 # `boss_jobs::step_metadata_write::STEP_CHANGED_CODE`, so the stubs speak
 # that constant rather than a copy of it, and the two runners' shell
 # copies are held to it (CLAUDE.md §9a; backlog 2aa2b19e). boss-jobs
-# dev-depends on boss-testing in turn; both edges are dev-only.
+# dev-depends on boss-testing in turn; both edges are dev-only. And for
+# `factory_loop_sh.rs`: its limit reader stub answers the reset hint
+# `compiled_seat_limit_wordings` captures, not a typed copy (2d79f0f3).
 boss-jobs = { path = "../boss-jobs" }
 # Test-only, for `the_break_glass_patch_is_image_only.rs`: the admission
 # policy that narrows the break-glass operator's patch is CEL, and a pin

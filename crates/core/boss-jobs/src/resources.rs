@@ -85,6 +85,17 @@ pub struct ResourceBill {
     /// it never admits a worker no box was asked about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workerless_profiles: Vec<String>,
+    /// The run profiles one claim of this bill's `vcpu` is KEPT for
+    /// (backlog e88ca65c; David 2026-12-08, option B: "always keep one
+    /// host:w-1 worker slot for reviews"). A claim of any other profile —
+    /// or of none — is placed only where, after it, some host its line
+    /// may draw on still has room for one more claim of this `vcpu`, so a
+    /// reviewer never waits behind a fourth build. Read at the claim by
+    /// [`crate::flow_resources::waive_workerless`] and
+    /// [`crate::flow_resources::resolve_host`], which record the bill with
+    /// the list consumed — a claim never carries it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_slot_profiles: Vec<String>,
 }
 
 /// Where a claim placed a run's vCPU: the estate node and the station
@@ -145,8 +156,8 @@ pub const MODEL_FROM_RUN: &str = "from-run";
 /// requires it).
 pub const RUN_MODEL_KEY: &str = "model";
 
-/// The packet metadata key [`ResourceBill::workerless_profiles`] is read
-/// against: the execution `profile` `boss dispatch` writes on every
+/// The packet metadata key [`ResourceBill::workerless_profiles`] and
+/// [`ResourceBill::kept_slot_profiles`] are read against: the execution `profile` `boss dispatch` writes on every
 /// `agent-run` (backlog db88f6a9). Written once: see
 /// [`profile_write_refused`].
 pub const RUN_PROFILE_KEY: &str = "profile";
@@ -154,7 +165,7 @@ pub const RUN_PROFILE_KEY: &str = "profile";
 /// What the job metadata PATCH answers a refused [`RUN_PROFILE_KEY`]
 /// write with.
 pub const PROFILE_PATCH_REFUSAL: &str = "a packet's `profile` decides its bill at the claim \
-     (workerless_profiles), so it is written once: a packet that records one keeps it, and \
+     (workerless_profiles, kept_slot_profiles), so it is written once: a packet that records one keeps it, and \
      no later write may change or erase it — re-sending the same value is admitted";
 
 /// Whether a metadata write that sends [`RUN_PROFILE_KEY`] as `sent`
@@ -162,7 +173,10 @@ pub const PROFILE_PATCH_REFUSAL: &str = "a packet's `profile` decides its bill a
 ///
 /// WHY. The claim reads the key against the bill's `workerless_profiles`
 /// and a listed profile draws no host ([`crate::flow_resources`]
-/// `waive_workerless`); `boss dispatch --started` reads it again to
+/// `waive_workerless`), and against its `kept_slot_profiles`, where an
+/// unlisted profile must leave the slot kept for the listed ones (backlog
+/// e88ca65c: a builder rewritten to `reviewer` would take it);
+/// `boss dispatch --started` reads it again to
 /// refuse a worker under such a claim. Both read ordinary job metadata,
 /// and the run's own actor — the writer the policy rightly admits to
 /// annotate its packet — could PATCH it between the two: claimed as
@@ -229,6 +243,20 @@ impl ResourceBill {
         if self.workerless_profiles.iter().any(|p| !token(p)) {
             return Err(
                 "resources.workerless_profiles must name lowercase run profiles, for example \"analyst\""
+                    .into(),
+            );
+        }
+        // A kept slot is one claim of this bill's vCPU (backlog e88ca65c):
+        // a bill billing none has no slot to keep.
+        if !self.kept_slot_profiles.is_empty() && self.vcpu.is_none() {
+            return Err(
+                "resources.kept_slot_profiles keeps one claim of vcpu, so the bill must bill vcpu"
+                    .into(),
+            );
+        }
+        if self.kept_slot_profiles.iter().any(|p| !token(p)) {
+            return Err(
+                "resources.kept_slot_profiles must name lowercase run profiles, for example \"reviewer\""
                     .into(),
             );
         }

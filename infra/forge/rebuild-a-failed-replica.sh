@@ -47,7 +47,13 @@
 #     the volume while the third is rebuilt;
 #   * every replica BUT the named one is healthy as Longhorn counts it
 #     (healthyAt set, failedAt empty, spec.active true) AND reads RW in the
-#     engine's replicaModeMap, on N-1 distinct nodes;
+#     engine's replicaModeMap, on N-1 distinct PLACES — distinct nodes,
+#     or distinct disks for a volume whose placement rule allows two
+#     copies on one node (lh_rule and lh_place, infra/lib/longhorn-ledger.sh,
+#     read with the volume every time; backlog f50996f0: set-volume-placement
+#     steered the system of record onto two disks of w-3, and a count by
+#     node read that settled volume as a rebuild STALLED). A rule whose
+#     settings do not read as true or false cannot answer;
 #   * the named replica is the sole copy that is not: its engine mode is
 #     not RW (WO, ERR, or absent from the map) and Longhorn does not count
 #     it healthy;
@@ -100,7 +106,8 @@
 #      copy that goes or stops reading RW and healthy stops the watch
 #      loudly — there is nothing further this verb would do;
 #   5. read back for BOSS_REBUILD_READBACK_S (default 1200): N replicas,
-#      each healthy and RW, on N distinct nodes, the retained ones the
+#      each healthy and RW, on N distinct places under the signed
+#      placement rule, the retained ones the
 #      same objects, spec.numberOfReplicas still N, robustness healthy,
 #      the modes read from the one engine and it running (no_evidence).
 #      Only then is the line the verb file declares as `effect` printed.
@@ -110,7 +117,10 @@
 #      BOSS_REBUILD_PROGRESS_S (default 600) — the line names the volume,
 #      and a dispatcher rule files `read-a-replica-rebuild` (--read-back
 #      below) to read it on to PROVEN or STALLED; or STALLED, exit 1,
-#      when nothing moved that long. Either way the delete stands.
+#      when nothing moved that long. A volume that SETTLED — every copy
+#      healthy and RW, nothing rebuilding, robustness healthy — and fails
+#      only its placement count is neither: NOT PROVEN, settled, exit 1,
+#      naming that clause. Either way the delete stands.
 #
 #   rebuild-a-failed-replica.sh --read-back <volume>
 #
@@ -230,6 +240,29 @@ read_all() {
             return 1
         fi
     done
+    # The placement rule's four settings (lh_rule, longhorn-ledger.sh;
+    # backlog f50996f0): whether this volume's copies count on distinct
+    # nodes or on distinct disks. Read with the volume every time, so a
+    # judgement never stands on a rule read at another moment.
+    local s
+    for s in allow-empty-disk-selector-volume allow-empty-node-selector-volume \
+        replica-soft-anti-affinity replica-disk-soft-anti-affinity; do
+        file="$WORK/$p-pl-$s.json"
+        # shellcheck disable=SC2086 # K is one line the door prints to be word-split
+        if ! $K get settings.longhorn.io "$s" -n "$LH" -o json --request-timeout=20s > "$file" 2> "$WORK/$p.err"; then
+            echo "settings.longhorn.io $s: $(tr '\n' ' ' < "$WORK/$p.err" | cut -c1-300)" > "$WORK/$p.why"
+            return 1
+        fi
+        if ! typed_doc_file "$file" setting 2>> "$WORK/$p.err"; then
+            echo "settings.longhorn.io $s did not read back as one setting (its first 200 bytes: '$(head -c 200 "$file" | tr '\n' ' ')')" > "$WORK/$p.why"
+            return 1
+        fi
+    done
+    if ! jq -n '[inputs | {key: (.metadata.name // ""), value: (.value | tostring)}] | from_entries' \
+        "$WORK/$p"-pl-*.json > "$WORK/$p-pl.json" 2> "$WORK/$p.err"; then
+        echo "the placement settings would not parse: $(tr '\n' ' ' < "$WORK/$p.err" | cut -c1-200)" > "$WORK/$p.why"
+        return 1
+    fi
 }
 
 # facts <prefix> — one JSON object judged from the reads, into
@@ -244,6 +277,10 @@ def state_of: if lh_deleting then "being deleted" elif lh_failed then "failed"
               elif (.spec.healthyAt // "") != "" and lh_inactive then "healthy but not active"
               else "not healthy (healthyAt empty)" end;
 $v[0] as $V
+# The rule that says what counts as two copies (backlog f50996f0): null
+# when its settings did not read as true or false, and then no count of
+# places is evidence of anything (no_evidence; the plan cannot answer).
+| lh_rule($V; $pl[0]) as $rule
 | [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
 | [$engs[0].items[] | select(.spec.volumeName == $vol)] as $E
 | (if ($E | length) == 1 then $E[0] else null end) as $e
@@ -252,13 +289,26 @@ $v[0] as $V
 | ([$mine[] | select(.metadata.name == $rep)] | .[0] // null) as $R
 | [$mine[] | {name: .metadata.name, uid: (.metadata.uid // ""), node: (.spec.nodeID // ""),
               disk: (.spec.diskID // ""), mode: mode_in($modes), healthy: lh_healthy,
-              deleting: lh_deleting, state: state_of}] as $all
+              deleting: lh_deleting, state: state_of,
+              # The place the copy occupies under the rule, and how a
+              # line names it: its node, or its node/disk.
+              place: (if $rule == null then "" else lh_place($rule) end),
+              where: (if $rule != null and $rule.place == "disk"
+                      then "\(.spec.nodeID // "")/\(.spec.diskID // "")"
+                      else (.spec.nodeID // "") end)}] as $all
 | [$all[] | select(.name != $rep)] as $keep
 | [$keep[] | select(.mode == "RW" and .healthy)] as $ok
 | (if $R == null then null else
      ([$tt[$rep], $R.spec.failedAt, $R.spec.lastFailedAt, $R.spec.lastHealthyAt]
       | map(select(type == "string" and length > 0)) | max) end) as $since
 | {vuid: ($V.metadata.uid // ""),
+   rule: $rule,
+   place: ($rule.place // null),
+   place_word: ($rule.place_word // null),
+   # Known places only: an unreported node or disk is "", and "" is no
+   # place (review run f7c634e8, B1).
+   distinct: ([$all[] | .place | select(. != "")] | unique | length),
+   wheres: ([$all[] | select(.place != "") | .where] | unique),
    size: ($V.spec.size // "unreported"),
    current: ($V.spec.numberOfReplicas // null),
    claim: (($V.status.kubernetesStatus // {}) as $k
@@ -290,8 +340,8 @@ $v[0] as $V
    deleting: [$all[] | select(.deleting) | .name],
    keep: [$keep[] | {name, uid, node, disk}],
    keep_ok: ($ok | length),
-   keep_distinct: ([$ok[] | .node] | unique | length),
-   keep_nodes: ([$keep[] | .node] | sort),
+   keep_distinct: ([$ok[] | .place | select(. != "")] | unique | length),
+   keep_places: ([$keep[] | .where] | sort),
    keep_bad: [$keep[] | select((.mode == "RW" and .healthy) | not)
               | "\(.name) on \(.node) (mode \(.mode), \(.state))"],
    replicas: [$all[] | "replica \(.name) (uid \(.uid)) on \(.node) (disk \(.disk)): mode \(.mode), \(.state)\(if .name == $rep then " — TO REBUILD" else "" end)"],
@@ -308,6 +358,7 @@ facts() {
         --slurpfile v "$WORK/$1-vol.json" \
         --slurpfile reps "$WORK/$1-reps.json" \
         --slurpfile engs "$WORK/$1-engs.json" \
+        --slurpfile pl "$WORK/$1-pl.json" \
         "$LONGHORN_LEDGER_JQ$FACTS_JQ" > "$WORK/$1.json" 2> "$WORK/$1.err"
 }
 
@@ -327,6 +378,10 @@ render() {
     q() { jq -r "$1" "$f"; }
     N="$(q '.current // "none"')"
     case "$N" in '' | *[!0-9]*) unread "volume $VOL reports no spec.numberOfReplicas ('$N')" ;; esac
+    [ "$(q '.rule != null')" = true ] \
+        || unread "the placement settings did not read as true or false: $(jq -c . "$WORK/plan-pl.json") — no rule says whether the copies of $VOL count on nodes or on disks"
+    WORD="$(q .place_word)"
+    PLACE="$(q .place)"
     [ "$(q '.rep != null')" = true ] \
         || refuse "$REP is not a replica of $VOL — its replicas are: $(q '.replicas | join("; ")')"
     [ "$(q .assigned)" = true ] \
@@ -348,7 +403,7 @@ render() {
     [ "$(q .rep.healthy)" = false ] \
         || refuse "Longhorn counts $REP healthy (healthyAt set, failedAt empty, active) — it is not the failed copy: $(q '.replicas | join("; ")')"
     if [ "$(q .keep_ok)" != "$((N - 1))" ] || [ "$(q .keep_distinct)" != "$((N - 1))" ]; then
-        refuse "every replica of $VOL but $REP must read RW and healthy, one per node, or $REP is not the sole failed copy and deleting it costs more than it rebuilds — $(q .keep_ok) of $((N - 1)) do, on $(q .keep_distinct) distinct node(s); not RW and healthy: $(q '.keep_bad | if . == [] then "none (two share a node)" else join("; ") end')"
+        refuse "every replica of $VOL but $REP must read RW and healthy, one per $PLACE, or $REP is not the sole failed copy and deleting it costs more than it rebuilds — $(q .keep_ok) of $((N - 1)) do, on $(q .keep_distinct) distinct $PLACE(s); not RW and healthy: $(jq -r --arg p "$PLACE" '.keep_bad | if . == [] then "none (two share a \($p))" else join("; ") end' "$f")"
     fi
     [ "$(q '.rebuilding | length')" -eq 0 ] \
         || refuse "the engine reads a rebuild in progress ($(q '.rebuilding | join(", ")')) — a copy being rebuilt is not stalled, and deleting it throws that work away"
@@ -374,12 +429,13 @@ render() {
         echo "numberOfReplicas: $N -> $N — unchanged: this verb never changes the declared count"
         echo "rebuild: replica $REP (uid $REP_UID) on $(q .rep.node) (disk $(q .rep.disk)): mode $(q .rep.mode), $(q .rep.state) — healthyAt '$(q .rep.healthy_at)', failedAt '$(q .rep.failed_at)', lastHealthyAt '$(q .rep.last_healthy_at)', lastFailedAt '$(q .rep.last_failed_at)', engine transition '$(q .rep.transition)'"
         echo "stalled: not RW since $(q .rep.since) at the latest, past the stall bound of ${STALL_S}s"
-        echo "remain: $((N - 1)) RW healthy replicas on $((N - 1)) distinct nodes ($(q '.keep_nodes | join(", ")'))"
+        echo "remain: $((N - 1)) RW healthy replicas on $((N - 1)) $WORD ($(q '.keep_places | join(", ")'))"
+        echo "placement: $(q '.rule | "diskSelector \(.sel | tojson), same-node copies \(if .node_soft then "allowed" else "refused" end), same-disk copies \(if .disk_soft then "allowed" else "refused" end) — copies count on \(.place_word)"')"
         echo "step 1: re-render this plan; nothing is written unless it hashes to the approved one"
-        echo "step 2: immediately before the delete, re-read the volume, its engine and its replicas: volume uid $(q .vuid) still attached and degraded, spec.numberOfReplicas $N, the one engine still $(q .engine.name) (uid $(q .engine.uid)) and running, exactly the replicas below with their uids, nodes, disks and modes, $REP still not RW and not healthy with its history marks as signed above and still past the stall bound of ${STALL_S}s, every other RW and healthy on distinct nodes, no rebuild in progress, none deleting — any difference or unread answer stops the run with nothing deleted"
+        echo "step 2: immediately before the delete, re-read the volume, its engine and its replicas: volume uid $(q .vuid) still attached and degraded, spec.numberOfReplicas $N, the one engine still $(q .engine.name) (uid $(q .engine.uid)) and running, exactly the replicas below with their uids, nodes, disks and modes, $REP still not RW and not healthy with its history marks as signed above and still past the stall bound of ${STALL_S}s, every other RW and healthy on $WORD, the placement rule as above, no rebuild in progress, none deleting — any difference or unread answer stops the run with nothing deleted"
         echo "step 3: kubectl delete --raw /apis/longhorn.io/v1beta2/namespaces/$LH/replicas/$REP with preconditions.uid $REP_UID — that object and no other; the count stays $N, so Longhorn builds one replacement"
         echo "step 4: watch for up to ${START_S}s: $REP gone and one new replica of $VOL listed, the retained replicas still RW and healthy"
-        echo "step 5: read back for up to ${READBACK_S}s: $N replicas, each healthy and RW, on $N distinct nodes, the retained replicas the same objects, spec.numberOfReplicas $N, robustness healthy"
+        echo "step 5: read back for up to ${READBACK_S}s: $N replicas, each healthy and RW, on $N $WORD, the retained replicas the same objects, spec.numberOfReplicas $N, robustness healthy"
         echo "placement: which node and disk the replacement lands on is Longhorn's scheduler's choice, not this plan's"
         echo
         echo "== replicas of $VOL ($(q .n)) =="
@@ -403,10 +459,32 @@ no_evidence() {
     jq -r --arg vol "$VOL" '
         if .assigned != true then
             "a replica of \($vol) reports no uid, node or disk: \(.replicas | join("; "))"
+        elif .rule == null then
+            "the placement settings did not read as true or false — no rule says whether the copies of \($vol) count on nodes or on disks"
         elif .engines != 1 then
             "\($vol) has \(.engines) engines, not exactly one running — no engine answers which copies are RW, so their recorded modes are not a current answer"
         elif (.engine.state // "") != "running" then
             "the engine \(.engine.name) of \($vol) reads \(.engine.state), not running — its cached replica modes are not a current answer"
+        else empty end' "$1"
+}
+
+# settled_why <facts file> — on stdout, when a read that could look and
+# did not prove is SETTLED, failing nothing but its placement: the count
+# matches, every copy reads healthy and RW from the one running engine,
+# none is being deleted, nothing is rebuilding and robustness reads
+# healthy, yet the copies stand on fewer distinct places than the count.
+# Nothing, otherwise. Such a volume is not a rebuild still moving and not
+# a rebuild that stopped: the answer says the clause it fails, by name
+# (backlog f50996f0; alarm b39b6c18 read a finished volume as STALLED).
+SETTLED=""
+settled_why() {
+    jq -r --arg vol "$VOL" '
+        if (.current | type == "number") and .n == .current and .assigned and .rule != null
+           and .engines == 1 and .engine.state == "running"
+           and all(.all[]; .mode == "RW" and .healthy and (.deleting | not))
+           and (.rebuilding | length) == 0 and .robustness == "healthy"
+           and .distinct != .current
+        then "every copy of \($vol) reads healthy and RW, nothing is rebuilding and robustness reads healthy, but its \(.n) copies stand on \(.distinct) \(.place_word) (\(.wheres | join(", "))) and its placement rule counts \(.place_word)"
         else empty end' "$1"
 }
 
@@ -424,6 +502,14 @@ at_the_bound() {
     quiet=$(($(date -u +%s) - $2))
     [ "$ok" = 1 ] \
         || fail "CANNOT ANSWER — the rebuild of $VOL is NOT proven after ${elapsed}s and the last read could not look: $why. $after"
+    # A volume that finished — every copy healthy and RW, nothing
+    # rebuilding — and fails only its placement is neither in progress
+    # nor stalled: the answer names the one clause (backlog f50996f0,
+    # alarm b39b6c18 called such a volume STALLED). SETTLED is the last
+    # read's settled_why.
+    if [ -n "$SETTLED" ]; then
+        fail "NOT PROVEN, settled: $SETTLED (after ${elapsed}s). $after"
+    fi
     if [ "$quiet" -lt "$PROGRESS_S" ]; then
         echo "$ME: IN PROGRESS — volume $VOL is still rebuilding after ${elapsed}s, last moved ${quiet}s ago: $why — not yet proven; nothing more is written, and read-a-replica-rebuild $VOL reads it again"
         exit 75
@@ -446,7 +532,8 @@ at_the_bound() {
 #
 # PROVEN is the volume at its own declared count N: N replicas, each
 # healthy and RW as its one RUNNING engine reports them, on N distinct
-# nodes, robustness healthy; a read that cannot see that much cannot
+# places under its placement rule (nodes, or disks where two copies may
+# share a node), robustness healthy; a read that cannot see that much cannot
 # answer (no_evidence). It knows no
 # plan, so it holds the volume to its spec, which the write never
 # changes. It writes nothing, ever.
@@ -457,6 +544,7 @@ read_back() {
     while :; do
         NOW="$(date -u +%s)"
         ok=0
+        SETTLED=""
         read_all rb
         rc=$?
         if [ "$rc" = 2 ]; then
@@ -485,12 +573,13 @@ read_back() {
                       and .n == .current and .assigned
                       and .engines == 1 and .engine.state == "running"
                       and all(.all[]; .mode == "RW" and .healthy and (.deleting | not))
-                      and ([.all[] | .node | select(. != "")] | unique | length) == .current
+                      and .distinct == .current
                       and .robustness == "healthy"' "$f" > /dev/null; then
-                echo "$ME: $VOL has $(jq -r .n "$f") healthy RW replicas on $(jq -r .n "$f") distinct nodes ($(jq -r '[.all[] | .node] | unique | join(", ")' "$f")) — spec.numberOfReplicas=$(jq -r .current "$f"), robustness healthy: the rebuild is proven (after $(($(date -u +%s) - start))s)"
+                echo "$ME: $VOL has $(jq -r .n "$f") healthy RW replicas on $(jq -r .n "$f") $(jq -r .place_word "$f") ($(jq -r '.wheres | join(", ")' "$f")) — spec.numberOfReplicas=$(jq -r .current "$f"), robustness healthy: the rebuild is proven (after $(($(date -u +%s) - start))s)"
                 exit 0
             else
-                why="spec.numberOfReplicas $(jq -r .current "$f"), robustness $(jq -r .robustness "$f"), replicas $(jq -r '[.all[] | "\(.name) on \(.node) (mode \(.mode), \(.state))"] | if . == [] then "none" else join(", ") end' "$f"); rebuilding: $(jq -r '.rebuild_progress | if . == [] then "none" else join(", ") end' "$f")"
+                why="spec.numberOfReplicas $(jq -r .current "$f"), robustness $(jq -r .robustness "$f"), replicas $(jq -r '[.all[] | "\(.name) on \(.where) (mode \(.mode), \(.state))"] | if . == [] then "none" else join(", ") end' "$f"); rebuilding: $(jq -r '.rebuild_progress | if . == [] then "none" else join(", ") end' "$f")"
+                SETTLED="$(settled_why "$f")"
             fi
         fi
         elapsed=$(($(date -u +%s) - start))
@@ -554,11 +643,14 @@ observe() {
            new: [$new[] | {name, node, mode, healthy, state}],
            n: (.all | length),
            all_ok: all(.all[]; .mode == "RW" and .healthy and (.deleting | not)),
-           # Known placements only: an unreported node is "" in facts,
-           # and "" is no node (review run f7c634e8, B1).
-           distinct: ([.all[] | .node | select(. != "")] | unique | length),
-           nodes: ([.all[] | .node | select(. != "")] | unique),
-           names: [.all[] | "\(.name) on \(.node) (mode \(.mode), \(.state))"],
+           # Known places only, counted by the placement rule of the volume
+           # (facts: distinct nodes or distinct disks, backlog f50996f0);
+           # an unreported node or disk is "" and "" is no place (review
+           # run f7c634e8, B1). The rule itself is held to the signed one.
+           distinct: .distinct,
+           wheres: .wheres,
+           rule_same: (.rule != null and .rule == $p.rule),
+           names: [.all[] | "\(.name) on \(.where) (mode \(.mode), \(.state))"],
            # The plan exactly as signed, re-judged: what step 2 asks. Each
            # fact that moved is named, so a stop says what it stopped on.
            # The ENGINE is held to the one the plan signed — its name, its
@@ -580,8 +672,10 @@ observe() {
               then "replicas \(.all | reps), signed \($p.all | reps)" else empty end),
              (if (.rep.mode // "RW") == "RW" or (.rep.healthy // false)
               then "\($p.rep.name) no longer reads not-RW and not healthy (mode \(.rep.mode // "absent"), \(.rep.state // "not listed"))" else empty end),
+             (if .rule != $p.rule
+              then "placement rule \(if .rule == null then "unread" else "counts \(.rule.place_word) (diskSelector \(.rule.sel | tojson))" end), signed counting \($p.rule.place_word) (diskSelector \($p.rule.sel | tojson))" else empty end),
              (if .keep_ok != ($p.current - 1) or .keep_distinct != ($p.current - 1)
-              then "retained RW and healthy: \(.keep_ok) on \(.keep_distinct) distinct node(s), signed \($p.current - 1)" else empty end),
+              then "retained RW and healthy: \(.keep_ok) on \(.keep_distinct) \($p.rule.place_word), signed \($p.current - 1)" else empty end),
              (if (.rebuilding | length) > 0 then "rebuild in progress (\(.rebuilding | join(", ")))" else empty end),
              (if (.deleting | length) > 0 then "being deleted: \(.deleting | join(", "))" else empty end),
              # The HISTORY of the named copy as the plan signed it, and the
@@ -659,6 +753,7 @@ moved="$start"
 last_sig=""
 while :; do
     ok=0
+    SETTLED=""
     if observe back; then
         ok=1
         sig="$(jq -r .moving "$WORK/back.json")"
@@ -682,12 +777,14 @@ while :; do
             && [ "$(j .kept_all back)" = true ] && [ "$(j .kept_same back)" = true ] \
             && [ "$(j '.kept_unwell | length' back)" = 0 ] && [ "$(j '.new | length' back)" = 1 ] \
             && [ "$(j .n back)" = "$N" ] && [ "$(j .spec back)" = "$N" ] \
-            && [ "$(j .all_ok back)" = true ] && [ "$(j .distinct back)" = "$N" ] \
+            && [ "$(j .all_ok back)" = true ] && [ "$(j .rule_same back)" = true ] \
+            && [ "$(j .distinct back)" = "$N" ] \
             && [ "$(j .robustness back)" = healthy ]; then
-            echo "$ME: $VOL has $N healthy RW replicas on $N distinct nodes ($(j '.nodes | join(", ")' back)) — $REP is gone, rebuilt as $(j '.new[0].name' back) on $(j '.new[0].node' back) — read back: spec.numberOfReplicas=$N unchanged, robustness healthy (after $(($(date -u +%s) - start))s)"
+            echo "$ME: $VOL has $N healthy RW replicas on $N $WORD ($(j '.wheres | join(", ")' back)) — $REP is gone, rebuilt as $(j '.new[0].name' back) on $(j '.new[0].node' back) — read back: spec.numberOfReplicas=$N unchanged, robustness healthy (after $(($(date -u +%s) - start))s)"
             exit 0
         else
-            why="spec.numberOfReplicas $(j .spec back), robustness $(j .robustness back), replicas $(none .names back); retained not RW and healthy: $(none .kept_unwell back); retained gone: $(none .kept_gone back); rebuilding: $(jq -r '.rebuild_progress | if . == [] then "none" else join(", ") end' "$WORK/back.json")"
+            why="spec.numberOfReplicas $(j .spec back), robustness $(j .robustness back), replicas $(none .names back); placement rule $(if [ "$(j .rule_same back)" = true ]; then echo "as signed ($WORD)"; else echo "NOT as signed ($WORD)"; fi); retained not RW and healthy: $(none .kept_unwell back); retained gone: $(none .kept_gone back); rebuilding: $(jq -r '.rebuild_progress | if . == [] then "none" else join(", ") end' "$WORK/back.json")"
+            SETTLED="$(settled_why "$WORK/back.json")"
         fi
     else
         why="$(cat "$WORK/back.why")"

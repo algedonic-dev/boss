@@ -397,8 +397,13 @@ fn rank(
 /// account name. Empty result means the dispatcher hasn't run
 /// yet — the watchlist degrades to an empty list rather than
 /// running an on-demand recompute.
+///
+/// `a.name` is nullable — an account can be opened from an id alone
+/// (22-accounts.sql) — so it decodes as `Option` and an unnamed account
+/// is listed under its id. Decoded as `String`, one such row failed the
+/// whole read and /watchlist answered 500 (backlog 3a418696).
 async fn read_latest_predictions(pool: &PgPool) -> Result<Vec<Prediction>, String> {
-    let rows: Vec<(String, String, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
         "SELECT a.id, a.name, p.payload, p.created_at \
          FROM ( \
              SELECT DISTINCT ON (entity_id) entity_id, payload, created_at \
@@ -430,8 +435,8 @@ async fn read_latest_predictions(pool: &PgPool) -> Result<Vec<Prediction>, Strin
             .unwrap_or("healthy")
             .to_string();
         out.push(Prediction {
+            account_name: name.unwrap_or_else(|| id.clone()),
             account_id: id,
-            account_name: name,
             score,
             top_factor,
             factors,

@@ -281,11 +281,16 @@ fn sidecar_evidence_is_bounded_and_never_guesses_on_missing_input() {
     }
 }
 
-/// The collector, with no data volume and the host's real cgroup unless
-/// the caller says otherwise.
+/// The collector, with no data volume, no gate Postgres and the host's
+/// real cgroup unless the caller says otherwise. A gate pod hands every
+/// process BOSS_TEST_POSTGRES_ADMIN_URL, and a `runner-finish` sample
+/// reads the server it names (4d3550a8), so it is removed here too.
 fn collector(args: &[&str]) -> Command {
     let mut cmd = Command::new("python3");
-    cmd.arg(helper()).args(args).env_remove("BOSS_GATE_PGDATA");
+    cmd.arg(helper())
+        .args(args)
+        .env_remove("BOSS_GATE_PGDATA")
+        .env_remove("BOSS_TEST_POSTGRES_ADMIN_URL");
     cmd
 }
 
@@ -702,4 +707,284 @@ fn the_receipt_tells_a_watcher_that_never_started_from_one_that_failed() {
         note.contains("The watcher started and recorded no reading") && note.contains("failed"),
         "{note}"
     );
+}
+
+// THE POSTGRES SIDECAR'S OWN MEMORY PEAK, READ THROUGH ITS OWN SERVER
+// (backlog 4d3550a8; design f9cad6eb D3). The gate container cannot see
+// the sidecar's cgroup and holds no Pod API token, but a Postgres
+// backend runs IN the sidecar's cgroup, and pg_read_file of
+// /sys/fs/cgroup/memory.peak there is the kernel's own lifetime peak of
+// that container. These tests never reach a server: the collector runs
+// the psql that BOSS_GATE_SIDECAR_PSQL names, a script written here.
+
+// No credential in it: the fake psql only records the URL it was given.
+const SIDECAR_URL: &str = "postgres://127.0.0.1:5432/postgres";
+
+/// A stand-in for psql: writes its argv beside itself, prints `out` on
+/// stdout and `err` on stderr, and exits `code`.
+fn fake_psql(dir: &Path, name: &str, out: &str, err: &str, code: i32) -> PathBuf {
+    let path = dir.join(name);
+    boss_testing::write_exec(
+        &path,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nprintf '%s' '{out}'\n\
+             printf '%s' '{err}' >&2\nexit {code}\n"
+        ),
+    );
+    path
+}
+
+/// What psql prints for the collector's one query: the server's JSON,
+/// each cgroup file's text verbatim, its newline included.
+fn sidecar_answer(peak: u64, max: &str) -> String {
+    format!(
+        "{{\"memory.peak\" : \"{peak}\\n\", \"memory.max\" : \"{max}\\n\", \
+         \"postmaster_started_at\" : \"2026-10-08T00:00:01.000000Z\"}}\n"
+    )
+}
+
+fn sampled_sidecar(journal: &Path, label: &str, psql: &Path) {
+    ok(collector(&["sample", journal.to_str().unwrap(), label])
+        .env("BOSS_TEST_POSTGRES_ADMIN_URL", SIDECAR_URL)
+        .env("BOSS_GATE_SIDECAR_PSQL", psql)
+        .env("GATE_RUN_JOB_ID", GATE_RUN)
+        .env("POD_UID", POD_UID)
+        .output()
+        .unwrap());
+}
+
+/// The `runner-finish` sample — after every check, while the sidecar still
+/// runs — reads the sidecar's memory.peak and memory.max through the
+/// server the gate's tests used, and the receipt carries them verbatim
+/// beside the numbers, the identity of the run, and when it was read.
+#[test]
+fn the_runner_finish_sample_reads_the_sidecars_own_cgroup_through_its_server() {
+    let dir = scratch_dir("sidecar-evidence-read");
+    let journal = dir.join("samples.jsonl");
+    let psql = fake_psql(
+        &dir,
+        "psql",
+        &sidecar_answer(SIDECAR_PEAK, &SIDECAR_LIMIT.to_string()),
+        "",
+        0,
+    );
+    let args = dir.join("psql.args");
+
+    // A check boundary is not the end of the tests: no server is asked.
+    sampled_sidecar(&journal, "check-finish:test", &psql);
+    assert!(!args.exists(), "a check boundary asked the sidecar");
+
+    sampled_sidecar(&journal, "runner-finish", &psql);
+    let asked = std::fs::read_to_string(&args).expect("runner-finish asked the sidecar");
+    assert!(asked.lines().any(|l| l == SIDECAR_URL), "{asked}");
+    for file in ["/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory.max"] {
+        assert!(asked.contains(file), "the query reads {file}: {asked}");
+    }
+
+    let sidecar = &report(&journal)["postgres_sidecar"];
+    assert_eq!(sidecar["state"], "measured", "{sidecar}");
+    assert_eq!(sidecar["container"], "postgres");
+    assert_eq!(sidecar["gate_run"], GATE_RUN);
+    assert_eq!(sidecar["pod_uid"], POD_UID);
+    assert_eq!(sidecar["label"], "runner-finish");
+    assert_eq!(sidecar["peak_bytes"], SIDECAR_PEAK);
+    assert_eq!(sidecar["limit_bytes"], SIDECAR_LIMIT);
+    assert_eq!(sidecar["headroom_bytes"], GIB);
+    assert_eq!(
+        sidecar["cgroup"]["memory.peak"],
+        format!("{SIDECAR_PEAK}\n")
+    );
+    assert_eq!(
+        sidecar["cgroup"]["memory.max"],
+        format!("{SIDECAR_LIMIT}\n")
+    );
+    assert_eq!(
+        sidecar["postmaster_started_at"],
+        "2026-10-08T00:00:01.000000Z"
+    );
+    // RFC 3339 in UTC with a Z, the shape postgres-sidecar-evidence.py
+    // compares against the test check's finish.
+    let at = sidecar["captured_at"].as_str().unwrap();
+    assert!(at.ends_with('Z') && at.len() == 27, "{at}");
+
+    // It rides the merged receipt, and the verdict is untouched.
+    let value = merged(&journal, &dir.join("receipt.json"), "green");
+    assert_only_evidence_was_added(&value, "green", "sidecar reading");
+    assert_eq!(
+        value["runtime_evidence"]["postgres_sidecar"]["peak_bytes"],
+        SIDECAR_PEAK
+    );
+
+    // An unlimited container is a peak with no limit, never a zero limit.
+    let open = dir.join("open.jsonl");
+    let unlimited = fake_psql(&dir, "psql-open", &sidecar_answer(GIB, "max"), "", 0);
+    sampled_sidecar(&open, "runner-finish", &unlimited);
+    let sidecar = &report(&open)["postgres_sidecar"];
+    assert_eq!(sidecar["state"], "measured", "{sidecar}");
+    assert_eq!(sidecar["peak_bytes"], GIB);
+    assert!(sidecar["limit_bytes"].is_null(), "{sidecar}");
+    assert!(sidecar["headroom_bytes"].is_null(), "{sidecar}");
+}
+
+/// ABSENT IS NOT ZERO, for the sidecar too: every way the reading can be
+/// missing says which, in the words of whatever failed, and carries no
+/// number.
+#[test]
+fn a_sidecar_reading_that_cannot_be_taken_is_unavailable_never_zero() {
+    let dir = scratch_dir("sidecar-evidence-absent");
+    let unavailable = |journal: &Path, said: &str| {
+        let sidecar = report(journal)["postgres_sidecar"].clone();
+        assert_eq!(sidecar["state"], "unavailable", "{said}: {sidecar}");
+        assert!(sidecar["peak_bytes"].is_null(), "{said}: {sidecar}");
+        let reason = sidecar["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains(said), "{said}: {sidecar}");
+    };
+
+    // No runner-finish sample ran at all.
+    let never = dir.join("never.jsonl");
+    ok(
+        collector(&["sample", never.to_str().unwrap(), "runner-start"])
+            .output()
+            .unwrap(),
+    );
+    unavailable(&never, "runner-finish");
+
+    // A process that names no gate Postgres.
+    let unnamed = dir.join("unnamed.jsonl");
+    ok(
+        collector(&["sample", unnamed.to_str().unwrap(), "runner-finish"])
+            .output()
+            .unwrap(),
+    );
+    unavailable(&unnamed, "BOSS_TEST_POSTGRES_ADMIN_URL");
+
+    // psql failed: its exit and its own words.
+    let refused = dir.join("refused.jsonl");
+    let psql = fake_psql(&dir, "psql-refused", "", "connection refused", 2);
+    sampled_sidecar(&refused, "runner-finish", &psql);
+    unavailable(&refused, "exited 2");
+    unavailable(&refused, "connection refused");
+
+    // No psql at all.
+    let missing = dir.join("missing.jsonl");
+    sampled_sidecar(&missing, "runner-finish", &dir.join("no-such-psql"));
+    unavailable(&missing, "psql");
+
+    // An answer that is not the reading.
+    let garbled = dir.join("garbled.jsonl");
+    let psql = fake_psql(&dir, "psql-garbled", "not json", "", 0);
+    sampled_sidecar(&garbled, "runner-finish", &psql);
+    unavailable(&garbled, "malformed");
+
+    // A peak that is not a counter is no peak.
+    let wrong = dir.join("wrong.jsonl");
+    let answer = "{\"memory.peak\" : \"lots\", \"memory.max\" : \"max\\n\"}";
+    let psql = fake_psql(&dir, "psql-wrong", answer, "", 0);
+    sampled_sidecar(&wrong, "runner-finish", &psql);
+    unavailable(&wrong, "memory.peak");
+}
+
+/// THE TWO HALVES OF ONE SAMPLE. The gate's reading names its pod from
+/// the downward API; the conductor's `recorded_by` names the pod and the
+/// sidecar's container incarnation from the kubelet. `sample` joins them
+/// into the shape the qualifier reads, and refuses when they name two
+/// different pods.
+fn projected(receipt: &Value, expected_exit: i32) -> Value {
+    let mut child = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo_root().join("infra/gate-runner/postgres-sidecar-evidence.py"))
+        .arg("sample")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    feed_stdin(&mut child, receipt.to_string().as_bytes());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_exit),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn recorded_receipt(gate_pod: &str, restarts: u64) -> Value {
+    json!({
+        "verdict": "green",
+        "runtime_evidence": {"postgres_sidecar": {
+            "state": "measured", "container": "postgres",
+            "gate_run": GATE_RUN, "pod_uid": gate_pod, "label": "runner-finish",
+            "captured_at": "2026-10-08T00:00:59.100002Z",
+            "cgroup": {
+                "memory.peak": format!("{SIDECAR_PEAK}\n"),
+                "memory.max": format!("{SIDECAR_LIMIT}\n"),
+            },
+            "peak_bytes": SIDECAR_PEAK, "limit_bytes": SIDECAR_LIMIT,
+        }},
+        "recorded_by": {
+            "pod_uid": POD_UID,
+            "containers": {"postgres": {
+                "container_id": CONTAINER, "restart_count": restarts,
+                "started_at": "2026-10-08T00:00:00Z",
+            }},
+        },
+    })
+}
+
+#[test]
+fn a_recorded_receipt_projects_the_sample_the_qualifier_reads() {
+    let sample = projected(&recorded_receipt(POD_UID, 0), 0);
+    assert_eq!(sample["gate_run"], GATE_RUN);
+    assert_eq!(sample["pod_uid"], POD_UID);
+    assert_eq!(sample["container"], "postgres");
+    assert_eq!(sample["container_id"], CONTAINER);
+    assert_eq!(sample["restart_count"], 0);
+    assert_eq!(sample["cgroup"]["memory.peak"], format!("{SIDECAR_PEAK}\n"));
+    let measured = sidecar_report(&sample.to_string(), 0);
+    assert_eq!(measured["state"], "measured", "{measured}");
+    assert_eq!(measured["peak_bytes"], SIDECAR_PEAK);
+    assert_eq!(measured["container_id"], CONTAINER);
+
+    // A restart is projected as the kubelet recorded it; the qualifier
+    // refuses it, since the peak then covers only the last incarnation.
+    let restarted = projected(&recorded_receipt(POD_UID, 1), 0);
+    let report = sidecar_report(&restarted.to_string(), 75);
+    assert!(
+        report["reason"].as_str().unwrap().contains("restart count"),
+        "{report}"
+    );
+
+    let refused = |receipt: Value, said: &str| {
+        let report = projected(&receipt, 75);
+        assert_eq!(report["state"], "unavailable", "{said}: {report}");
+        assert!(
+            report["reason"].as_str().unwrap().contains(said),
+            "{said}: {report}"
+        );
+        assert!(report.get("cgroup").is_none(), "{said}: {report}");
+    };
+    // The gate read one pod and the recorder another.
+    refused(recorded_receipt(GATE_RUN, 0), "different pods");
+    // No reading, or the gate's own account of why there is none.
+    let mut none = recorded_receipt(POD_UID, 0);
+    none["runtime_evidence"]
+        .as_object_mut()
+        .unwrap()
+        .remove("postgres_sidecar");
+    refused(none, "runtime_evidence.postgres_sidecar");
+    let mut failed = recorded_receipt(POD_UID, 0);
+    failed["runtime_evidence"]["postgres_sidecar"] =
+        json!({"state": "unavailable", "reason": "psql exited 2: connection refused"});
+    refused(failed, "connection refused");
+    // No recorder's account of the sidecar's container.
+    let mut unrecorded = recorded_receipt(POD_UID, 0);
+    unrecorded["recorded_by"]
+        .as_object_mut()
+        .unwrap()
+        .remove("containers");
+    refused(unrecorded, "recorded_by");
+    refused(json!([]), "receipt");
 }

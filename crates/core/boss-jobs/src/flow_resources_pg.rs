@@ -79,13 +79,13 @@ pub(crate) async fn occupancy(
     }).await.map_err(|_| storage("snapshot deadline exceeded; no partial total"))?
 }
 
-pub(crate) async fn finish_write(
+pub(crate) async fn finish_write<T>(
     tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    outcome: Result<(), JobsError>,
+    outcome: Result<T, JobsError>,
     label: &str,
-) -> Result<(), JobsError> {
+) -> Result<T, JobsError> {
     match outcome {
-        Ok(()) => tx.commit().await.map_err(|error| {
+        Ok(written) => tx.commit().await.map(|()| written).map_err(|error| {
             storage(format!(
                 "{label} COMMIT acknowledgement failed; effect uncertain: {error}"
             ))
@@ -163,6 +163,7 @@ async fn levels_in(
             pool: pool.into(),
             reason: format!("line-unreadable: {why}"),
             observed: Vec::new(),
+            kept: None,
         })
     })
 }
@@ -232,23 +233,27 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             pool: "acquisition".into(),
             reason: "packet-not-open".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
     refresh(tx, budget).await.map_err(storage)?;
-    let prior: Option<(i64, bool, Value)> =
-        sqlx::query_as("SELECT generation,active,body FROM step_resource_claims WHERE step_id=$1")
-            .bind(*step.id.inner().as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?;
-    if let Some((_, true, body)) = &prior {
+    let prior: Option<(i64, bool, Value, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT generation,active,body,lease_until FROM step_resource_claims WHERE step_id=$1",
+    )
+    .bind(*step.id.inner().as_uuid())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage)?;
+    if let Some((_, true, body, stored)) = &prior {
         let claim: Claim = serde_json::from_value(body.clone()).map_err(storage)?;
         claim.validate().map_err(storage)?;
         if claim.holder == actor
             && step.status == StepStatus::Active
             && step.metadata.get(flow::TOKEN_KEY) == Some(body)
         {
-            if claim.lease_until.is_some_and(|until| until <= now) {
+            if crate::resource_leases::live_deadline(&claim, *stored)
+                .is_some_and(|until| until <= now)
+            {
                 return Err(crate::resource_leases::error("resource-lease-expired"));
             }
             return Ok(Some(claim));
@@ -257,6 +262,7 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             pool: "acquisition".into(),
             reason: "active-generation-mismatch".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
     if step.status == StepStatus::Active {
@@ -264,13 +270,16 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             pool: "acquisition".into(),
             reason: "active-step-untracked".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
     // THE RUN'S OWN METADATA, READ ONCE (backlogs af5dd547, db88f6a9): a
     // from-run bill reads its `model` below, and a bill naming workerless
     // profiles reads its `profile` HERE, before the host is placed — a run
     // that binds no worker has no vCPU to place.
-    let run: Option<Value> = if bill.takes_model_from_run() || !bill.workerless_profiles.is_empty()
+    let run: Option<Value> = if bill.takes_model_from_run()
+        || !bill.workerless_profiles.is_empty()
+        || !bill.kept_slot_profiles.is_empty()
     {
         refresh(tx, budget).await.map_err(storage)?;
         Some(
@@ -283,7 +292,35 @@ pub(crate) async fn reserve_flow_vector_in_tx(
     } else {
         None
     };
-    let bill = &flow::waive_workerless(bill, run.as_ref());
+    let (resolved, demands) =
+        plan_bill(tx, bill, run.as_ref(), actor, station, budget, true).await?;
+    reserve_planned(
+        tx,
+        step,
+        actor,
+        workflow,
+        resolved,
+        demands,
+        prior.map(|p| p.0),
+        budget,
+        now,
+    )
+    .await
+    .map(Some)
+}
+
+// Advisory reads run the same planner in a read-only snapshot. The
+// reservation path locks each pool and judges it on a fresh statement.
+async fn plan_bill(
+    tx: &mut sqlx::PgConnection,
+    bill: &crate::resources::ResourceBill,
+    metadata: Option<&Value>,
+    actor: &str,
+    station: Option<&str>,
+    budget: Option<StatementBudget>,
+    lock_pools: bool,
+) -> Result<(flow::ResolvedBill, Vec<Demand>), JobsError> {
+    let bill = &flow::waive_workerless(bill, metadata);
     // EVERY POOL IS JUDGED ON THE CLAIM STATION'S LINE (backlog 30c1efe8):
     // the station rows are read once here, and each pool's books along
     // the line are read beside its held amount.
@@ -322,15 +359,19 @@ pub(crate) async fn reserve_flow_vector_in_tx(
     // THE CLASS IS THE CLAIMANT'S, ELSE READ OFF THE RUN (backlogs
     // 7750d37d, af5dd547): a from-run bill reads the claimant's agents
     // row, then this packet's `model` and the active robot pools that
-    // list models; any other bill reads nothing more. The pools are read
-    // before their lineage lock, so the one chosen is re-judged under it
-    // below.
-    let (bill, run_model) = if bill.takes_model_from_run() {
+    // list models; any other bill reads nothing more. An active account
+    // row naming the claimant's agent comes before both (backlog
+    // e97cb864). The pools are read before their lineage lock, so the one
+    // chosen is re-judged under it below.
+    let mut claimant_agent: Option<String> = None;
+    let resolved = if bill.takes_model_from_run() {
         refresh(tx, budget).await.map_err(storage)?;
         let rows: Vec<sqlx::types::Json<Box<serde_json::value::RawValue>>> = sqlx::query_scalar(
-            "SELECT spec FROM resource_pools WHERE status='active' AND starts_with(name,$1)",
+            "SELECT spec FROM resource_pools WHERE status='active' \
+             AND (starts_with(name,$1) OR starts_with(name,$2))",
         )
         .bind(crate::resources::ROBOTS_PREFIX)
+        .bind(flow::ACCOUNT_POOL_PREFIX)
         .fetch_all(&mut *tx)
         .await
         .map_err(storage)?;
@@ -343,40 +384,52 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         // (backlog 7750d37d): its agents row, by id or by an alias the
         // row carries, as the claim door reads it.
         refresh(tx, budget).await.map_err(storage)?;
-        let class: Option<String> = sqlx::query_scalar(
-            "SELECT model_class FROM agents WHERE id = $1 \
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, model_class FROM agents WHERE id = $1 \
              OR id = (SELECT actor_id FROM actor_aliases WHERE alias = $1) LIMIT 1",
         )
         .bind(actor)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(storage)?
-        .flatten();
-        flow::resolve_bill(bill, run.as_ref(), class.as_deref(), &pools)
-            .map_err(JobsError::ResourceRefused)?
+        .map_err(storage)?;
+        let claimant = row.as_ref().and_then(|(agent, class)| {
+            let class = class.as_deref()?;
+            Some(flow::Claimant { agent, class })
+        });
+        let resolved = flow::resolve_claim(bill, metadata, claimant, &pools)
+            .map_err(JobsError::ResourceRefused)?;
+        claimant_agent = row.map(|(agent, _)| agent);
+        resolved
     } else {
-        (bill.clone(), None)
+        flow::ResolvedBill {
+            bill: bill.clone(),
+            run_model: None,
+            account_pool: None,
+        }
     };
-    let mut requested = bill.pools();
+    let mut requested = resolved.pools();
     requested.sort_by(|a, b| a.0.cmp(&b.0));
-    let run_pool = run_model
+    let run_pool = resolved
+        .run_model
         .as_ref()
-        .and(bill.model.as_deref())
+        .and(resolved.bill.model.as_deref())
         .map(crate::resources::robot_pool);
     let mut demands = Vec::new();
     for (name, quantity) in requested {
         let amount = quantity.amount().map_err(storage)?;
         // Same lineage fence used by publication; a fresh statement after the
         // lock observes reservations committed by its previous holder.
-        crate::declared_version::lock_and_read_newest_with_budget(
-            tx,
-            "resource_pools",
-            "name",
-            &name,
-            budget,
-        )
-        .await
-        .map_err(storage)?;
+        if lock_pools {
+            crate::declared_version::lock_and_read_newest_with_budget(
+                tx,
+                "resource_pools",
+                "name",
+                &name,
+                budget,
+            )
+            .await
+            .map_err(storage)?;
+        }
         refresh(tx, budget).await.map_err(storage)?;
         let spec: Option<sqlx::types::Json<Box<serde_json::value::RawValue>>> =
             sqlx::query_scalar("SELECT spec FROM resource_pools WHERE name=$1 AND status='active'")
@@ -392,7 +445,7 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         // once its lineage is locked: a publish that dropped the model in
         // between moved the class, and the claim says so rather than
         // holding a slot no declaration now names.
-        if let (Some(pool), Some(model), Some(spec)) = (&run_pool, &run_model, &spec)
+        if let (Some(pool), Some(model), Some(spec)) = (&run_pool, &resolved.run_model, &spec)
             && *pool == name
             && !spec.models.iter().any(|served| served == model)
         {
@@ -400,6 +453,22 @@ pub(crate) async fn reserve_flow_vector_in_tx(
                 pool: name,
                 reason: "run-model-class-moved".into(),
                 observed: Vec::new(),
+                kept: None,
+            }));
+        }
+        // So must the account still be the claimant's own: a publish that
+        // moved it to another agent in between is said, never billed.
+        if resolved.account_pool.as_deref() == Some(name.as_str())
+            && let Some(spec) = &spec
+            && !claimant_agent
+                .as_ref()
+                .is_some_and(|agent| spec.draws.contains(agent))
+        {
+            return Err(JobsError::ResourceRefused(Refusal {
+                pool: name,
+                reason: "claimant-account-moved".into(),
+                observed: Vec::new(),
+                kept: None,
             }));
         }
         let held = held_in(tx, &name, budget).await?;
@@ -416,15 +485,28 @@ pub(crate) async fn reserve_flow_vector_in_tx(
             levels,
         });
     }
+    Ok((resolved, demands))
+}
+
+async fn reserve_planned(
+    tx: &mut sqlx::PgConnection,
+    step: &Step,
+    actor: &str,
+    workflow: WorkflowSpec,
+    resolved: flow::ResolvedBill,
+    demands: Vec<Demand>,
+    previous_generation: Option<i64>,
+    budget: Option<StatementBudget>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Claim, JobsError> {
     let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
-    let generation = prior
-        .map(|p| p.0)
+    let generation = previous_generation
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| storage("resource generation exhausted"))?;
     let duration = flow::resolved_duration_ms(&workflow, step)?;
     let claim = Claim {
-        version: flow::CLAIM_VERSION,
+        version: resolved.claim_version(),
         id: uuid::Uuid::new_v4(),
         step_id: step.id,
         job_id: step.job_id,
@@ -432,7 +514,8 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         holder: actor.into(),
         workflow_kind: workflow.kind,
         workflow_version: workflow.version,
-        bill,
+        bill: resolved.bill,
+        account_pool: resolved.account_pool,
         allocations,
         observed: demands,
         claimed_at: Some(now),
@@ -465,7 +548,31 @@ pub(crate) async fn reserve_flow_vector_in_tx(
         .await
         .map_err(storage)?;
     }
-    Ok(Some(claim))
+    Ok(claim)
+}
+
+pub(crate) async fn observe_dispatch_demands(
+    pool: &sqlx::PgPool,
+    bill: &crate::resources::ResourceBill,
+    metadata: &Value,
+    actor: &str,
+    station: Option<&str>,
+    lease_budget: crate::resource_leases_pg::LeaseBudget,
+) -> Result<Vec<Demand>, JobsError> {
+    let deadline = lease_budget.deadline();
+    let budget = Some(StatementBudget::until(deadline));
+    tokio::time::timeout_at(deadline, async {
+        let mut tx = pool.begin().await.map_err(storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let planned = plan_bill(&mut tx, bill, Some(metadata), actor, station, budget, false).await;
+        tx.rollback().await.map_err(storage)?;
+        planned.map(|(_, demands)| demands)
+    })
+    .await
+    .map_err(|_| storage("dispatch capacity snapshot deadline exceeded"))?
 }
 
 pub(crate) async fn record_flow_resource_refusal_in_tx(
@@ -503,13 +610,13 @@ pub(crate) async fn release(
     cancelled: bool,
 ) -> Result<(), JobsError> {
     flow::preserve_token(&current.metadata, &next.metadata)?;
-    let body: Option<(Value, bool)> =
-        sqlx::query_as("SELECT body,active FROM step_resource_claims WHERE step_id=$1")
+    let body: Option<(Value, bool, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT body,active,lease_until FROM step_resource_claims WHERE step_id=$1")
             .bind(*current.id.inner().as_uuid())
             .fetch_optional(&mut **tx)
             .await
             .map_err(storage)?;
-    let Some((body, active)) = body else {
+    let Some((body, active, stored)) = body else {
         return Ok(());
     };
     let claim: Claim = serde_json::from_value(body).map_err(storage)?;
@@ -523,7 +630,10 @@ pub(crate) async fn release(
         return Ok(());
     }
     let mut event = flow::exit_event(&claim, next, events, cancelled)?;
-    flow::note_lapsed_lease(&claim, &mut event);
+    flow::note_lapsed_lease(
+        crate::resource_leases::live_deadline(&claim, stored),
+        &mut event,
+    );
     for allocation in &claim.allocations {
         crate::declared_version::lock_and_read_newest(
             tx,

@@ -24,6 +24,7 @@ pub mod platform_owner;
 pub mod port;
 pub mod presence;
 pub mod primitives;
+pub mod priority;
 pub mod publish;
 pub mod publisher;
 pub mod rebuild;

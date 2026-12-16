@@ -148,9 +148,13 @@
     <p class="empty load-failed" role="alert" style="margin:0 24px 12px">{liveError}</p>
   {/if}
   {#if ledger.kind === 'failed'}
-    <!-- Unknown, so no kind is drawn as never run (112c0535, 5eacf6db). -->
+    <!-- Unknown, so no kind is drawn as never run (112c0535, 5eacf6db).
+         A 401/403 is the server saying no to THIS session — a guest
+         holding workflow Read meets it on every visit — so it says that,
+         not that the history is down (de6ad265). -->
     <p class="empty load-failed" role="alert" style="margin:0 24px 12px">
-      Packet history unavailable — {ledger.error}. Version lag and never-run kinds are not shown.
+      {ledger.refused ? 'Packet history is not available to this session' : 'Packet history unavailable'}
+      — {ledger.error}. Version lag and never-run kinds are not shown.
     </p>
   {/if}
 

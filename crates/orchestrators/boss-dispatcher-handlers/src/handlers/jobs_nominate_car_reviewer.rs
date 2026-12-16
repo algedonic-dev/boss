@@ -51,7 +51,25 @@
 //! nominates after ours, and whose nomination is returned too, buys one
 //! more from this rule, so a repeat always costs a hand's act. A step
 //! left here waits at its station for a pull, and the unheld-review
-//! watch alarms it on its bound. Every refusal to judge (`nominate`'s
+//! watch alarms it on its bound. A return whose note says `builder` is
+//! not a loop but a new round with a new editor (L10, be65f8ef): this
+//! rule never nominates a car's latest editor, so its own nomination
+//! comes back for `builder` only when the reviewer it named has since
+//! edited the car, typically by repairing it after asking for changes,
+//! and the review is nominated again, at once, to another seat. A
+//! repaired CHANGES round whose reviewer did not repair it never comes
+//! here: it stays nominated to that reviewer (be65f8ef replaced the
+//! `repaired` return of 802e207d, which re-nominated every round).
+//! A held `review` that owes no source review is left too, neither
+//! nominated nor alarmed: one reserved to an operator stop or a named
+//! releaser, or one whose reviewer of record already returned RELEASE or
+//! CHANGES at its `hold_sha` — the readings the held-review age watch
+//! skips by, shared in `boss_jobs::car_release` (backlog bf4fb1bd). Car
+//! 909a8593, decided by agent-codex at its held head and reserved to
+//! codex@algedonic.dev, drew five NO ELIGIBLE REVIEWER alarms from this
+//! rule as its step went back to its station; a verdict at an EARLIER
+//! head decides nothing, so that review is still nominated.
+//! Every refusal to judge (`nominate`'s
 //! `Err`: no hold, a held step, an unread builder run, an incoherent
 //! roster) writes nothing.
 //!
@@ -114,14 +132,22 @@ pub fn left_by_payload(payload: &Value) -> Option<String> {
 
 /// PURE: is `step`'s nomination this handler's own — the one standing,
 /// or the one the stranded-review return last retracted into its note?
+///
+/// A note whose reason is `builder` does not count (L10, be65f8ef): the
+/// reviewer this rule named is now the car's latest editor, because it
+/// repaired the car, so the return is a new round with a new editor,
+/// not a nomination nobody claimed. Left, the round waited for a pull
+/// (car 6b373b45, about an hour). A return of the NEXT nomination, if it
+/// then goes unclaimed, writes reason `unclaimed` and is this rule's own
+/// again, so the loop guard holds.
 pub fn nominated_by_rule(step: &Value) -> bool {
-    let returned = format!("/metadata/{RETURN_NOTE}/nomination/by");
-    ["/metadata/nomination_requested/by", returned.as_str()]
-        .iter()
-        .any(|at| {
-            let by = text(step, at);
-            RULES.iter().any(|rule| by == format!("rule:{rule}"))
-        })
+    let by_rule = |at: &str| {
+        let by = text(step, at);
+        RULES.iter().any(|rule| by == format!("rule:{rule}"))
+    };
+    let new_editor = text(step, &format!("/metadata/{RETURN_NOTE}/reason")) == "builder";
+    by_rule("/metadata/nomination_requested/by")
+        || (!new_editor && by_rule(&format!("/metadata/{RETURN_NOTE}/nomination/by")))
 }
 
 /// PURE: the `nomination_requested` record, in `boss step nominate`'s
@@ -188,6 +214,40 @@ impl JobsNominateCarReviewer {
         get_json(&self.client, &format!("{}{path}", self.base()), rule).await
     }
 
+    /// One packet, refusing a body that is not one (backlog 602640e1):
+    /// a car read as "not a car" was left without a word.
+    async fn job(&self, id: &str, rule: &str) -> Result<Value, HandlerError> {
+        super::common::get_row(
+            &self.client,
+            &format!("{}/api/jobs/{id}", self.base()),
+            rule,
+        )
+        .await
+    }
+
+    /// Does the held `review` owe NO source review — reserved to an
+    /// operator stop or a named releaser, or already decided at its
+    /// `hold_sha` by its reviewer of record? The age watch's readings,
+    /// from `boss_jobs::car_release` (backlog bf4fb1bd). An unreadable
+    /// reviewer run is an error, never "not decided": read that way it
+    /// would nominate, or alarm, a review that may be decided.
+    async fn owes_no_review(
+        &self,
+        car: &Value,
+        step: &Value,
+        rule: &str,
+    ) -> Result<bool, HandlerError> {
+        use boss_jobs::car_release::{decided_at, hold_sha, review_reserved, reviewer_of_record};
+        if review_reserved(&step["metadata"]) {
+            return Ok(true);
+        }
+        let (Some(head), Some(reviewer)) = (hold_sha(car), reviewer_of_record(car)) else {
+            return Ok(false);
+        };
+        let run = self.job(reviewer, rule).await?;
+        Ok(decided_at(car, &run, head))
+    }
+
     async fn post_nomination(
         &self,
         job_id: &str,
@@ -249,7 +309,17 @@ impl Handler for JobsNominateCarReviewer {
             )));
         }
         let payload = &ctx.event_payload;
-        let (job_id, step_id) = (text(payload, "/job_id"), text(payload, "/step_id"));
+        let job_id = text(payload, "/job_id");
+        // Resource claims can serialize the stored Step without the marker
+        // alias. Only a jobs review update can use the row's id (2fa0f797).
+        let step_id = if ctx.triggering_topic == boss_jobs::events::STEP_UPDATED
+            && payload.get("step_id").is_none()
+            && text(payload, "/spec_slug") == "review"
+        {
+            text(payload, "/id")
+        } else {
+            text(payload, "/step_id")
+        };
         if job_id.is_empty() || step_id.is_empty() {
             return Err(HandlerError::Permanent(format!(
                 "{HANDLER}: the event names no job_id and step_id"
@@ -260,7 +330,7 @@ impl Handler for JobsNominateCarReviewer {
             return Ok(());
         }
         // THE CAR AS IT STANDS NOW: the event's row may be a write behind.
-        let car = self.get(&format!("/api/jobs/{job_id}"), rule).await?;
+        let car = self.job(job_id, rule).await?;
         if text(&car, "/kind") != CAR_KIND
             || text(&car, "/status") != "open"
             || !matches!(text(&car, "/partition"), "" | "real")
@@ -282,8 +352,15 @@ impl Handler for JobsNominateCarReviewer {
             );
             return Ok(());
         }
+        if slug == boss_jobs::car::REVIEW_SLUG && self.owes_no_review(&car, step, rule).await? {
+            tracing::debug!(
+                rule, packet = %job_id, step = %step_id,
+                "left: the held review is reserved, or decided at its hold_sha"
+            );
+            return Ok(());
+        }
         let builder_run = match boss_jobs::car_release::builder_run(&car) {
-            Some(run) => Some(self.get(&format!("/api/jobs/{run}"), rule).await?),
+            Some(run) => Some(self.job(run, rule).await?),
             None => None,
         };
         let listing = self.get("/api/agents", rule).await?;
@@ -572,10 +649,81 @@ mod tests {
         );
     }
 
-    /// MIXED AUTHORSHIP: `built_by` names one agent and the builder run
-    /// another (a repair re-stamped it); neither is nominated.
     #[tokio::test]
-    async fn a_mixed_author_cars_landed_review_skips_both_builders() {
+    async fn a_held_review_step_row_without_step_id_reaches_the_nomination_door() {
+        let mut row = review("review", json!({}));
+        row["job_id"] = json!(CAR);
+        let stub = serve(
+            car(Some("agent-claude"), row.clone()),
+            run("agent-claude"),
+            agents(&[]),
+            vec![],
+        )
+        .await;
+
+        handler(&stub)
+            .invoke(&args(), &ctx(RULES[1], row))
+            .await
+            .expect("jobs.step.updated can carry the review step's id as a row");
+
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert_eq!(sent[0].0, NOMINATE);
+        assert_eq!(sent[0].1["assignee_id"], "agent-claude-b");
+    }
+
+    #[tokio::test]
+    async fn a_resource_claim_row_on_a_held_review_is_left_held() {
+        let mut row = review("review", json!({}));
+        row["job_id"] = json!(CAR);
+        row["status"] = json!("active");
+        row["assignee_id"] = json!("agent-claude");
+        let stub = listing_stub::serve(vec![]).await;
+
+        handler(&stub)
+            .invoke(&args(), &ctx(RULES[1], row))
+            .await
+            .expect("the authoritative row leaves an existing claim alone");
+
+        assert_eq!(stub.read_count(CAR_PATH), 0);
+        assert!(stub.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_ready_cannot_use_a_row_id_and_an_explicit_marker_stays_authoritative() {
+        let mut row = review("review", json!({}));
+        row["job_id"] = json!(CAR);
+        let stub = listing_stub::serve(vec![]).await;
+        let mut ready = ctx(RULES[0], row.clone());
+        ready.triggering_topic = "step.ready.sign-off".into();
+        assert!(matches!(
+            handler(&stub).invoke(&args(), &ready).await,
+            Err(HandlerError::Permanent(_))
+        ));
+
+        row["spec_slug"] = json!("build");
+        assert!(matches!(
+            handler(&stub)
+                .invoke(&args(), &ctx(RULES[1], row.clone()))
+                .await,
+            Err(HandlerError::Permanent(_))
+        ));
+
+        row["spec_slug"] = json!("review");
+        row["step_id"] = Value::Null;
+        assert!(matches!(
+            handler(&stub).invoke(&args(), &ctx(RULES[1], row)).await,
+            Err(HandlerError::Permanent(_))
+        ));
+        assert!(stub.sent().is_empty());
+    }
+
+    /// MIXED AUTHORSHIP: `built_by` names one agent and the builder run
+    /// another (a repair re-stamped it); the run's agent, the latest
+    /// editor, is skipped and the earlier editor is nominated (backlog
+    /// 72756166, decision 197882a9).
+    #[tokio::test]
+    async fn a_mixed_author_cars_landed_review_skips_only_its_latest_editor() {
         let stub = serve(
             car(
                 Some("agent-claude-b"),
@@ -589,7 +737,7 @@ mod tests {
         let sent = fire(&stub, RULES[0]).await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert_eq!(sent[0].0, NOMINATE);
-        assert_eq!(sent[0].1["assignee_id"], "agent-codex");
+        assert_eq!(sent[0].1["assignee_id"], "agent-claude-b");
     }
 
     /// TRUST BOUNDARY: an UNHELD pre-board review is owed by nobody, so
@@ -697,14 +845,27 @@ mod tests {
     /// review return: ITS two writes, not a copy of them, so this state
     /// cannot drift from the one production leaves (review 3c6ed082,
     /// finding 1: the copy kept a record the return deletes).
-    fn stranded_return(mut step: Value, record: Value) -> Value {
+    fn stranded_return(step: Value, record: Value) -> Value {
+        returned_for(
+            step,
+            record,
+            &jobs_return_stranded_review::Reason::Unclaimed { minutes: 121 },
+        )
+    }
+
+    /// [`stranded_return`] for any of the return's reasons.
+    fn returned_for(
+        mut step: Value,
+        record: Value,
+        reason: &jobs_return_stranded_review::Reason,
+    ) -> Value {
         let holder = text(&record, "/assignee_id").to_string();
         step["assignee_id"] = json!(holder);
         step["metadata"]["nomination_requested"] = record;
         let merge = jobs_return_stranded_review::return_body(
             &step,
             &holder,
-            &jobs_return_stranded_review::Reason::Unclaimed { minutes: 121 },
+            reason,
             Some("agent-claude"),
             None,
             &jobs_return_stranded_review::Declaration {
@@ -780,6 +941,200 @@ mod tests {
         .await;
         let sent = fire(&stub, RULES[1]).await;
         assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert_eq!(sent[0].0, NOMINATE);
+    }
+
+    /// L10, THE LATEST EDITOR NEVER REVIEWS, AND THE RE-REVIEW STILL
+    /// MOVES (be65f8ef, design 077a05c6 §4 #1). This rule nominated
+    /// agent-claude-b; it asked for changes and then repaired the car
+    /// itself, so the car's run now names it, the latest editor. The
+    /// stranded-review sweep takes the review off it (reason `builder`),
+    /// and the copy of this rule's nomination in that note must not make
+    /// the step this rule's own: nominate() could never have chosen the
+    /// latest editor, so a `builder` return of its nomination is a new
+    /// round with a new editor, never the loop the guard is for. It is
+    /// nominated at once to another seat, and never to agent-claude-b.
+    /// (Car 6b373b45 waited about an hour that way, its reviewer holding
+    /// the review of a car it had repaired.)
+    #[tokio::test]
+    async fn a_review_its_reviewer_repaired_is_nominated_to_another_seat() {
+        for nominating in RULES {
+            let record = nomination_record(
+                "agent-claude-b",
+                &["agent-claude-b".into(), "agent-codex".into()],
+                CAR,
+                "review",
+                nominating,
+                None,
+            );
+            let returned = returned_for(
+                review("review", json!({})),
+                record,
+                &jobs_return_stranded_review::Reason::Builder,
+            );
+            assert_eq!(returned["metadata"][RETURN_NOTE]["reason"], "builder");
+            assert!(!nominated_by_rule(&returned), "{nominating}");
+            for firing in RULES {
+                let stub = serve(
+                    car(Some("agent-codex"), returned.clone()),
+                    run("claude-b@algedonic.dev"),
+                    agents(&[]),
+                    vec![],
+                )
+                .await;
+                let sent = fire(&stub, firing).await;
+                assert_eq!(
+                    sent.len(),
+                    1,
+                    "{firing} left the review of a car its reviewer repaired \
+                     ({nominating}'s nomination): {sent:#?}"
+                );
+                assert_eq!(sent[0].0, NOMINATE);
+                let named = text(&sent[0].1, "/assignee_id");
+                assert_ne!(named, "agent-claude-b", "the latest editor never reviews");
+                assert!(!named.is_empty(), "{:#?}", sent[0].1);
+            }
+        }
+    }
+
+    /// The `repaired` reason is gone from the guard (be65f8ef): a review
+    /// whose CHANGES was repaired by someone else stays with its reviewer
+    /// (`jobs_return_stranded_review`), so it never reaches this rule as
+    /// a return to re-nominate. An `unclaimed` return of this rule's own
+    /// nomination is still this rule's own, whatever round it was.
+    #[test]
+    fn only_a_builder_return_reopens_this_rules_nomination() {
+        let record = nomination_record(
+            "agent-claude-b",
+            &["agent-claude-b".into()],
+            CAR,
+            "review",
+            RULES[1],
+            None,
+        );
+        let unclaimed = stranded_return(review("review", json!({})), record.clone());
+        assert!(nominated_by_rule(&unclaimed));
+        let mut repaired = unclaimed.clone();
+        repaired["metadata"][RETURN_NOTE]["reason"] = json!("repaired");
+        assert!(nominated_by_rule(&repaired), "no `repaired` exception");
+    }
+
+    /// The head car 909a8593 was held at when its review was decided.
+    const HEAD: &str = "037590d5ab3ee9f12e5e58ae97ede1c0a6459087";
+    const REVIEWER: &str = "3fdce11b-0000-4000-8000-000000000000";
+    const REVIEWER_PATH: &str = "/api/jobs/3fdce11b-0000-4000-8000-000000000000";
+
+    /// Car 909a8593 as it stood on 2026-12-09 (backlog bf4fb1bd): built
+    /// by claude@algedonic.dev with builder run agent-claude-b, held at
+    /// `HEAD`, its release reserved to codex@algedonic.dev, and a hand's
+    /// nomination of agent-codex returned unclaimed after two hours. The
+    /// return's step PUT fired the hold rule, which read a step no rule
+    /// had nominated and either nominated it again or, with no eligible
+    /// row, filed a NO ELIGIBLE REVIEWER alarm: five such alarms for a
+    /// review agent-codex had already decided at that head.
+    fn reserved_909a8593() -> Value {
+        let hand = json!({"assignee_id": "agent-codex", "why": "distinct fresh review",
+                          "by": "claude@algedonic.dev", "at": "2026-12-09T00:43:35Z"});
+        stranded_return(
+            review(
+                "review",
+                json!({"hold_sha": HEAD, "releaser": "codex@algedonic.dev"}),
+            ),
+            hand,
+        )
+    }
+
+    /// A review whose release is reserved to a named releaser owes no
+    /// source review: neither a nomination (a row is eligible) nor the
+    /// third-principal alarm (none is). CONTROL: the same step without
+    /// the releaser is nominated, and alarmed when nobody is eligible.
+    #[tokio::test]
+    async fn a_review_reserved_to_a_named_releaser_is_neither_nominated_nor_alarmed() {
+        for (off, write) in [
+            (&[][..], NOMINATE),
+            // The run's agent (agent-claude-b) is the latest editor; the
+            // earlier editor and the third seat out of rotation leave
+            // nobody (backlog 72756166).
+            (&["agent-codex", "agent-claude"][..], "POST /api/jobs"),
+        ] {
+            let stub = serve(
+                car(Some("claude@algedonic.dev"), reserved_909a8593()),
+                run("agent-claude-b"),
+                agents(off),
+                vec![],
+            )
+            .await;
+            let sent = fire(&stub, RULES[1]).await;
+            assert!(sent.is_empty(), "rotation off {off:?}: {sent:#?}");
+
+            let mut unreserved = reserved_909a8593();
+            if let Some(metadata) = unreserved["metadata"].as_object_mut() {
+                metadata.remove("releaser");
+            }
+            let stub = serve(
+                car(Some("claude@algedonic.dev"), unreserved),
+                run("agent-claude-b"),
+                agents(off),
+                vec![],
+            )
+            .await;
+            let sent = fire(&stub, RULES[1]).await;
+            assert_eq!(sent.len(), 1, "control, rotation off {off:?}: {sent:#?}");
+            assert_eq!(sent[0].0, write);
+        }
+    }
+
+    /// The step's reviewer of record, recording `verdict` on this car at
+    /// `reviewed`.
+    fn reviewer_run(verdict: &str, reviewed: &str) -> Value {
+        json!({"id": REVIEWER, "kind": "agent-run", "metadata": {"agent": "agent-codex",
+               "review": {"car": CAR, "verdict": verdict, "reviewed_sha": reviewed}}})
+    }
+
+    async fn serve_reviewed(step: Value, reviewer: Value, off: &[&str]) -> listing_stub::Stub {
+        listing_stub::serve(vec![
+            (CAR_PATH, car(Some("claude@algedonic.dev"), step)),
+            (RUN_PATH, run("agent-claude-b")),
+            (REVIEWER_PATH, reviewer),
+            ("/api/agents", agents(off)),
+            (SPEC_PATH, spec()),
+            (ALARMS, json!({"data": [], "total": 0})),
+        ])
+        .await
+    }
+
+    /// A review whose run of record already returned RELEASE or CHANGES
+    /// at the held head is decided there: no nomination, no alarm. A
+    /// verdict at an EARLIER head still leaves a review owed at this one.
+    #[tokio::test]
+    async fn a_review_decided_at_its_hold_sha_is_neither_nominated_nor_alarmed() {
+        let step = || review("review", json!({"hold_sha": HEAD, "agent_run": REVIEWER}));
+        for verdict in ["release", "changes"] {
+            for off in [&[][..], &["agent-codex"][..]] {
+                let stub = serve_reviewed(step(), reviewer_run(verdict, HEAD), off).await;
+                let sent = fire(&stub, RULES[1]).await;
+                assert!(
+                    sent.is_empty(),
+                    "{verdict}, rotation off {off:?}: {sent:#?}"
+                );
+            }
+        }
+        // Returned unclaimed since (car 360f2842, backlog 6d28de49): the
+        // step names no run, the release record still does.
+        let returned = review(
+            "review",
+            json!({"hold_sha": HEAD,
+                   boss_jobs::step_release::KEY: {
+                       boss_jobs::step_release::FROM: "agent-codex",
+                       boss_jobs::step_release::FROM_RUN: REVIEWER}}),
+        );
+        let stub = serve_reviewed(returned, reviewer_run("changes", HEAD), &[]).await;
+        let sent = fire(&stub, RULES[1]).await;
+        assert!(sent.is_empty(), "returned unclaimed: {sent:#?}");
+        let older = "6200c9d629864fb59cb338612edd9728c5c3f9de";
+        let stub = serve_reviewed(step(), reviewer_run("release", older), &[]).await;
+        let sent = fire(&stub, RULES[1]).await;
+        assert_eq!(sent.len(), 1, "a verdict at an older head: {sent:#?}");
         assert_eq!(sent[0].0, NOMINATE);
     }
 

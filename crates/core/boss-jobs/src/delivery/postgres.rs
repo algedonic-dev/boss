@@ -24,7 +24,7 @@ const COLUMNS: &str = "name, version, max_red_trains, stall_hours, \
                        consist_budget_secs, consist_output_budget, consist_files_named, \
                        skip_reason_file_budget, blip_cause_budget, ci_host_floor_gb, \
                        gate_queue_owner, channels, car_gate_age_bound_mins, \
-                       held_review_bound";
+                       held_review_bound, gate_queue_floor";
 
 pub struct PgDeliveryPolicy {
     pool: PgPool,
@@ -56,6 +56,7 @@ fn row_of(row: &sqlx::postgres::PgRow) -> Result<DeliveryPolicyRow, DeliveryPoli
         channels: row.try_get("channels").map_err(storage)?,
         car_gate_age_bound_mins: row.try_get("car_gate_age_bound_mins").map_err(storage)?,
         held_review_bound: row.try_get("held_review_bound").map_err(storage)?,
+        gate_queue_floor: row.try_get("gate_queue_floor").map_err(storage)?,
     })
 }
 
@@ -169,7 +170,8 @@ impl DeliveryPolicyRegistry for PgDeliveryPolicy {
         let r = &spec.row;
         sqlx::query(&format!(
             "INSERT INTO delivery_policy (status, created_at, {COLUMNS}) \
-             VALUES ('active', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
+             VALUES ('active', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
+                     $15, $16)"
         ))
         .bind(spec.created_at)
         .bind(&r.name)
@@ -186,6 +188,7 @@ impl DeliveryPolicyRegistry for PgDeliveryPolicy {
         .bind(&r.channels)
         .bind(r.car_gate_age_bound_mins)
         .bind(r.held_review_bound)
+        .bind(r.gate_queue_floor)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

@@ -1,0 +1,16 @@
+[[rule]]
+name = "a-stalled-gate-feed-is-alarmed"
+version = 1
+station = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+why = """
+Design 09bf454d D7 and 44e1e770 C9, backlog 22d20e93. If the gates'
+served feed is at or above its published limit and the complete
+terminal gate-run record shows no car left for two hours, file one open
+signal at the gates. Train and main gates are outside the car feed and
+their closure cannot clear it. Unread evidence is a failed observation.
+This signal has no effect on admission.
+"""
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-12-12" }
+[[rule.do]]
+handler = "jobs.station_feed_alarm"
+args = { hours = "2" }

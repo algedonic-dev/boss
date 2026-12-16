@@ -37,8 +37,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use boss_core::port::EventBus;
-use boss_core::publisher::DomainPublisher;
+use boss_core::publish::PublishMode;
+use boss_core::publisher::{DomainPublisher, EventStamp};
 use boss_jobs::InMemoryJobs;
+use boss_jobs::agents::{AgentsRegistry, InMemoryAgents};
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::pools::{InMemoryPools, PoolRegistry, PoolSpec};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
@@ -70,6 +72,10 @@ fn row(version: i32, amount: &str) -> Value {
 }
 
 fn app() -> (axum::Router, Arc<InMemoryPools>) {
+    app_with_agents(None)
+}
+
+fn app_with_agents(agents: Option<Arc<dyn AgentsRegistry>>) -> (axum::Router, Arc<InMemoryPools>) {
     let pools = Arc::new(InMemoryPools::default());
     let policy: Arc<dyn PolicyClient> = Arc::new(
         FakePolicyClient::builder()
@@ -98,6 +104,7 @@ fn app() -> (axum::Router, Arc<InMemoryPools>) {
     let state = JobsApiState {
         pools: Some(pools.clone() as Arc<dyn PoolRegistry>),
         stations: Some(Arc::new(boss_jobs::InMemoryStations::new())),
+        agents,
         ..JobsApiState::minimal(
             Arc::new(InMemoryJobs::new()),
             bus,
@@ -317,6 +324,69 @@ async fn validate_and_publish_run_the_same_lint() {
     assert_eq!(st, StatusCode::OK, "{dry}");
     assert_eq!(dry["ok"], false, "{dry}");
     assert!(dry.to_string().contains("progam"), "{dry}");
+}
+
+/// An account row moves the agent it names, and the claim door reads no
+/// account for one with no agents row or no model class (backlog
+/// e97cb864, F2 of car f06a32e4's review). Until 2026-12-16 such a row
+/// published cleanly and moved nobody, in silence.
+#[tokio::test]
+async fn an_account_row_naming_an_agent_the_claim_door_cannot_move_is_refused() {
+    let agents = Arc::new(InMemoryAgents::new());
+    let declared = |id: &str, class: Option<&str>| {
+        let mut row = json!({"id": id, "display_name": id, "default_model": "opus-5-5"});
+        if let Some(class) = class {
+            row["model_class"] = json!(class);
+        }
+        serde_json::from_value(row).expect("agent")
+    };
+    agents
+        .publish(
+            &[
+                declared("agent-claude", Some("opus")),
+                declared("agent-unclassed", None),
+            ],
+            PublishMode::InsertIfAbsent,
+            &EventStamp::new(
+                "jobs",
+                boss_core::actor::ActorId::Automation("pools-door-test".into()),
+            ),
+        )
+        .await
+        .expect("agents");
+    let (app, pools) = app_with_agents(Some(agents));
+    let admin = "platform-admin";
+    let account = |agent: &str| {
+        json!({"name": "account:anthropic:one", "version": 1, "status": "active",
+            "unit": "slot", "kind": "flow", "shape": "capacity",
+            "capacity": {"state": "configured", "amount": "3"},
+            "draws": [agent], "capacity_from": "the pools door test"})
+    };
+    let publish = "/api/pools/account:anthropic:one/publish";
+    for (agent, why) in [
+        ("agent-absent", "no agents row"),
+        ("agent-unclassed", "no model class"),
+    ] {
+        let (st, dry) = call(
+            &app,
+            "POST",
+            "/api/pools/_validate",
+            admin,
+            Some(account(agent)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dry}");
+        assert_eq!(dry["ok"], false, "{dry}");
+        for said in [agent, why] {
+            assert!(dry.to_string().contains(said), "{said}: {dry}");
+        }
+        let (st, refused) = call(&app, "POST", publish, admin, Some(account(agent))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused, dry, "the refusal is the dry run's body");
+    }
+    assert!(kinds(&pools).is_empty(), "a refusal writes nothing");
+    let (st, landed) = call(&app, "POST", publish, admin, Some(account("agent-claude"))).await;
+    assert_eq!(st, StatusCode::OK, "{landed}");
 }
 
 #[tokio::test]

@@ -101,7 +101,7 @@ pub(crate) fn prepare(
     step: &Step,
     protocol: Option<&WorkflowSpec>,
     actor: &str,
-    claimant_class: Option<&str>,
+    claimant: Option<flow::Claimant<'_>>,
     stations: &[crate::stations::StationSpec],
     station: Option<&str>,
     job: Option<&boss_core::job::Job>,
@@ -136,6 +136,7 @@ pub(crate) fn prepare(
             pool: "acquisition".into(),
             reason: "packet-not-open".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
     let prior = state.claims.get(&step.id.to_string());
@@ -145,7 +146,7 @@ pub(crate) fn prepare(
             && step.status == StepStatus::Active
             && step.metadata.get(flow::TOKEN_KEY) == Some(&serde_json::json!(claim))
         {
-            if claim.lease_until.is_some_and(|until| until <= now) {
+            if live_deadline(state, claim).is_some_and(|until| until <= now) {
                 return Err(crate::resource_leases::error("resource-lease-expired"));
             }
             return Ok(Some(claim.clone()));
@@ -154,6 +155,7 @@ pub(crate) fn prepare(
             pool: "acquisition".into(),
             reason: "active-generation-mismatch".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
     if step.status == StepStatus::Active {
@@ -161,9 +163,60 @@ pub(crate) fn prepare(
             pool: "acquisition".into(),
             reason: "active-step-untracked".into(),
             observed: Vec::new(),
+            kept: None,
         }));
     }
-    // The class a from-run bill holds is the claimant's recorded class
+    let (resolved, mut demands) = plan_bill(
+        state,
+        bill,
+        job.map(|job| &job.metadata),
+        claimant,
+        stations,
+        station,
+    )?;
+    let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
+    let generation = prior
+        .map(|(c, _)| c.generation)
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| storage("resource generation exhausted"))?;
+    demands.sort_by(|a, b| a.pool.cmp(&b.pool));
+    let duration = flow::resolved_duration_ms(workflow, step)?;
+    let claim = Claim {
+        version: resolved.claim_version(),
+        id: uuid::Uuid::new_v4(),
+        step_id: step.id,
+        job_id: step.job_id,
+        generation,
+        holder: actor.into(),
+        workflow_kind: workflow.kind.clone(),
+        workflow_version: workflow.version,
+        bill: resolved.bill,
+        account_pool: resolved.account_pool,
+        allocations,
+        observed: demands,
+        claimed_at: Some(now),
+        resolved_duration_ms: Some(duration),
+        lease_until: Some(flow::lease_until(now, duration)?),
+    };
+    claim.validate().map_err(storage)?;
+    // Judged against the packet budget before any write (review 7f932036
+    // P2): the caller applies nothing until this returns.
+    flow::admit_claim(&claim, step, now)?;
+    Ok(Some(claim))
+}
+
+pub(crate) fn plan_bill(
+    state: &State,
+    bill: &crate::resources::ResourceBill,
+    metadata: Option<&serde_json::Value>,
+    claimant: Option<flow::Claimant<'_>>,
+    stations: &[crate::stations::StationSpec],
+    station: Option<&str>,
+) -> Result<(flow::ResolvedBill, Vec<Demand>), JobsError> {
+    // A claimant whose agent an active account row names draws that
+    // account's slot (backlog e97cb864). For every other claim the class a
+    // from-run bill holds is the claimant's recorded class
     // (backlog 7750d37d), else the one read off this packet (backlog
     // af5dd547), against the pools under this same lock; any other bill
     // is unchanged. The claim records the resolved bill.
@@ -173,7 +226,7 @@ pub(crate) fn prepare(
     // `from-run`; the slot's class is then named on that placed bill. A
     // run whose profile binds no worker has no vCPU to place (backlog
     // db88f6a9), so the waiver is read before anything else.
-    let bill = &flow::waive_workerless(bill, job.map(|job| &job.metadata));
+    let bill = &flow::waive_workerless(bill, metadata);
     // Every pool is judged on the claim station's LINE (backlog 30c1efe8):
     // the station the door resolved and its parents, each pool's books
     // read off the station rows and the running draws under this lock.
@@ -186,6 +239,7 @@ pub(crate) fn prepare(
                 pool: pool.into(),
                 reason: format!("line-unreadable: {why}"),
                 observed: Vec::new(),
+                kept: None,
             })
         })
     };
@@ -226,14 +280,9 @@ pub(crate) fn prepare(
         Vec::new()
     };
     let placed = flow::resolve_host(bill, &candidates).map_err(JobsError::ResourceRefused)?;
-    let (bill, _) = flow::resolve_bill(
-        &placed,
-        job.map(|job| &job.metadata),
-        claimant_class,
-        state.rows.values(),
-    )
-    .map_err(JobsError::ResourceRefused)?;
-    let requested = bill.pools();
+    let resolved = flow::resolve_claim(&placed, metadata, claimant, state.rows.values())
+        .map_err(JobsError::ResourceRefused)?;
+    let requested = resolved.pools();
     let mut demands = Vec::new();
     for (name, quantity) in requested {
         let (version, capacity, stock) = capacity_of(&name)?;
@@ -248,35 +297,7 @@ pub(crate) fn prepare(
             share: None,
         });
     }
-    let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
-    let generation = prior
-        .map(|(c, _)| c.generation)
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| storage("resource generation exhausted"))?;
-    demands.sort_by(|a, b| a.pool.cmp(&b.pool));
-    let duration = flow::resolved_duration_ms(workflow, step)?;
-    let claim = Claim {
-        version: flow::CLAIM_VERSION,
-        id: uuid::Uuid::new_v4(),
-        step_id: step.id,
-        job_id: step.job_id,
-        generation,
-        holder: actor.into(),
-        workflow_kind: workflow.kind.clone(),
-        workflow_version: workflow.version,
-        bill,
-        allocations,
-        observed: demands,
-        claimed_at: Some(now),
-        resolved_duration_ms: Some(duration),
-        lease_until: Some(flow::lease_until(now, duration)?),
-    };
-    claim.validate().map_err(storage)?;
-    // Judged against the packet budget before any write (review 7f932036
-    // P2): the caller applies nothing until this returns.
-    flow::admit_claim(&claim, step, now)?;
-    Ok(Some(claim))
+    Ok((resolved, demands))
 }
 
 pub(crate) fn attach(step: &mut Step, claim: Option<&Claim>) -> Result<bool, JobsError> {
@@ -291,13 +312,30 @@ pub(crate) fn attach(step: &mut Step, claim: Option<&Claim>) -> Result<bool, Job
     object.remove("waiting_on");
     Ok(fresh)
 }
+/// The deadline the step's lease holds to now: the expiry index's entry,
+/// which a renewal moved, else the claim's frozen `lease_until` (the Pg
+/// adapter's `step_resource_claims.lease_until` column, design 4b7a304d).
+pub(crate) fn live_deadline(state: &State, claim: &Claim) -> Option<chrono::DateTime<chrono::Utc>> {
+    let key = claim.step_id.to_string();
+    let indexed = state
+        .lease_expiry
+        .iter()
+        .find(|(_, k)| *k == key)
+        .map(|(until, _)| *until);
+    crate::resource_leases::live_deadline(claim, indexed)
+}
+
+/// Move a live lease's deadline to `until` (a renewal by the sweep).
+pub(crate) fn renew(state: &mut State, claim: &Claim, until: chrono::DateTime<chrono::Utc>) {
+    let key = claim.step_id.to_string();
+    state.lease_expiry.retain(|(_, k)| *k != key);
+    state.lease_expiry.insert((until, key));
+}
+
 pub(crate) fn apply(state: &mut State, claim: &Claim) {
     let key = claim.step_id.to_string();
-    if let Some((old, _)) = state.claims.get(&key)
-        && let Some(until) = old.lease_until
-    {
-        state.lease_expiry.remove(&(until, key.clone()));
-    }
+    // Every entry the step's earlier claim left, renewed or frozen.
+    state.lease_expiry.retain(|(_, k)| *k != key);
     if let Some(until) = claim.lease_until {
         state.lease_expiry.insert((until, key));
     }
@@ -332,7 +370,7 @@ pub(crate) fn exit_plan(
         return Ok(None);
     }
     let mut event = flow::exit_event(claim, next, events, cancelled)?;
-    flow::note_lapsed_lease(claim, &mut event);
+    flow::note_lapsed_lease(live_deadline(state, claim), &mut event);
     let obligations = crate::resource_leases::obligations_for(
         claim,
         state.identities.get(&claim.id).map(|b| b.identity.clone()),
@@ -354,11 +392,8 @@ pub(crate) fn release(
             obligation.clone(),
         );
     }
-    if let Some(until) = claim.lease_until {
-        state
-            .lease_expiry
-            .remove(&(until, claim.step_id.to_string()));
-    }
+    let key = claim.step_id.to_string();
+    state.lease_expiry.retain(|(_, k)| *k != key);
     state
         .claims
         .insert(claim.step_id.to_string(), (claim.clone(), false));

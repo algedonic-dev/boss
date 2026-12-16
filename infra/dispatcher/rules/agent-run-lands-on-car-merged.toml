@@ -33,7 +33,8 @@ arrived by any path other than its first green stayed at `building`
 until the silence rule aged it out as died — a run that landed,
 recorded as one that did not.
 """
-version = 2
+version = 3
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"ship-a-change\" AND outcome = \"merged\""
 [[rule.do]]

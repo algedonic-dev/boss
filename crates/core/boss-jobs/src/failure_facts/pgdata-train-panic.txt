@@ -1,0 +1,1 @@
+test: rebuild_reproduces_tracking_scans_byte_identical - panicked at crates/core/boss-testing/src/test_db.rs:633:27: CREATE DATABASE test_boss_1796894906_eb499fb315f8 TEMPLATE boss_tmpl_b1370fc615394af1: error returned from database: could not extend file "base/37012/2610_fsm": No space left on device

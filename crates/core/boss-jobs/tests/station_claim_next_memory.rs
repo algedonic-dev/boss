@@ -349,6 +349,10 @@ async fn a_competing_original_receipt_survives_owner_retirement_before_lock_acqu
     let mut step = Step::new(job.id, "task", "Work", 0);
     step.status = StepStatus::Ready;
     step.spec_slug = Some("work".into());
+    // Freed still naming its holder's finished run, which the claim keeps
+    // (review 1ab829a7 F1).
+    step.assignee_id = Some("emp-worker".into());
+    step.metadata = serde_json::json!({ "agent_run": "finished" });
     repo.create_job(&job).await.unwrap();
     repo.add_step(&step).await.unwrap();
     let mut station = StationSpec::draft(
@@ -429,6 +433,17 @@ async fn a_competing_original_receipt_survives_owner_retirement_before_lock_acqu
         boss_jobs::station_claim::SelectionResult::Claimed { receipt, .. } => receipt,
         _ => panic!("the competing writer must create the first record"),
     };
+    // The claim left its request on the step (design 928cb553 D1), and the
+    // original says so, as the Postgres adapter's does.
+    let key = boss_jobs::agent_runs::claim_request::CLAIM_REQUEST_KEY;
+    let stamped = serde_json::json!(context.request_id);
+    assert_eq!(original["claimed_step"]["metadata"][key], stamped);
+    let row = repo
+        .get_step(&context.validated_step.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.metadata[key], stamped);
     let events = serde_json::to_value(repo.recorded_events()).unwrap();
     stations
         .retire(
@@ -448,6 +463,26 @@ async fn a_competing_original_receipt_survives_owner_retirement_before_lock_acqu
         serde_json::to_value(repo.recorded_events()).unwrap(),
         events
     );
+
+    // The claim's own tie, over that run, keeps its request; another run
+    // put over the tied one takes it off, though its writer judged both.
+    let id = context.validated_step.id;
+    for (over, run, kept) in [("finished", "tied", true), ("tied", "taken", false)] {
+        let judged = serde_json::json!({ "agent_run": over, key: context.request_id });
+        let patch = serde_json::json!({ "agent_run": run });
+        let row = repo
+            .merge_step_metadata_guarded_at(
+                &id,
+                patch.as_object().unwrap(),
+                &stamp,
+                None,
+                judged.as_object(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.metadata["agent_run"], run);
+        assert_eq!(row.metadata.get(key).is_some(), kept, "{}", row.metadata);
+    }
 }
 
 struct NativeRepositoryPolicy(std::sync::Arc<boss_policy_client::InMemoryPolicy>);

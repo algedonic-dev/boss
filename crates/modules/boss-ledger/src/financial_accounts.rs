@@ -154,7 +154,23 @@ fn balances(payload: &Json) -> Option<Vec<Balance>> {
 /// One account at `now`, from its sensor's state. Pure.
 pub fn project(g: &GaugeState, now: DateTime<Utc>) -> FinancialAccount {
     let observed_at = g.latest.as_ref().map(|r| r.observed_at);
-    let stated = g.latest.as_ref().map(|r| balances(&r.payload));
+    // Only an affirmative flag establishes that this is the company's
+    // Stripe balance. Keep the observation time even when amounts are withheld.
+    let mode_issue = g.latest.as_ref().and_then(|reading| {
+        if g.source.provider != "stripe" {
+            return None;
+        }
+        match reading.payload.get("livemode").and_then(Json::as_bool) {
+            Some(true) => None,
+            Some(false) => Some("The Stripe reading is marked as test mode."),
+            None => Some("The Stripe reading has no valid live mode flag."),
+        }
+    });
+    let stated = g
+        .latest
+        .as_ref()
+        .filter(|_| mode_issue.is_none())
+        .map(|r| balances(&r.payload));
     let stale =
         observed_at.is_none_or(|at| now - at > Duration::minutes(2 * g.every_minutes.max(0)));
     let alarm = format!("sensor_unreadable:{}", g.sensor_id);
@@ -170,6 +186,8 @@ pub fn project(g: &GaugeState, now: DateTime<Utc>) -> FinancialAccount {
                 .map(|p| format!(" at {}", p.to_rfc3339()))
                 .unwrap_or_default()
         ))
+    } else if let Some(reason) = mode_issue {
+        Some(reason.to_string())
     } else if matches!(stated, Some(None)) {
         Some(format!(
             "the newest reading of {} is not a balance (no available and pending lists)",
@@ -362,12 +380,64 @@ mod tests {
             &gauge(
                 Some("2026-11-18T02:15:00Z"),
                 Some("2026-11-18T02:15:00Z"),
-                json!({"available": [{"currency": "usd"}], "pending": []}),
+                json!({"available": [{"currency": "usd"}], "pending": [], "livemode": true}),
             ),
             at("2026-11-18T02:16:00Z"),
         );
         assert!(a.balances.is_empty());
         assert!(a.unreadable.unwrap().contains("not a balance"));
+    }
+
+    #[test]
+    fn a_stripe_read_without_live_mode_evidence_withholds_the_amounts() {
+        let mut missing = payload();
+        missing.as_object_mut().unwrap().remove("livemode");
+        for (reading, reason) in [
+            (
+                json!({
+                    "available": [{"currency": "usd", "amount_cents": 50}],
+                    "pending": [],
+                    "livemode": false,
+                }),
+                "marked as test mode",
+            ),
+            (missing, "no valid live mode flag"),
+            (
+                json!({
+                    "available": [{"currency": "usd", "amount_cents": 50}],
+                    "pending": [],
+                    "livemode": "true",
+                }),
+                "no valid live mode flag",
+            ),
+        ] {
+            let mut gauge = gauge(
+                Some("2026-11-18T02:15:00Z"),
+                Some("2026-11-18T02:15:01Z"),
+                reading,
+            );
+            let account = project(&gauge, at("2026-11-18T02:16:00Z"));
+            assert!(account.balances.is_empty(), "{account:?}");
+            assert!(
+                account
+                    .unreadable
+                    .as_deref()
+                    .is_some_and(|actual| actual.contains(reason)),
+                "{account:?}"
+            );
+            assert_eq!(account.observed_at, Some(at("2026-11-18T02:15:01Z")));
+
+            gauge.last_polled_at = Some(at("2026-11-18T02:30:00Z"));
+            let failed_poll = project(&gauge, at("2026-11-18T02:31:00Z"));
+            assert!(failed_poll.balances.is_empty(), "{failed_poll:?}");
+            assert!(
+                failed_poll
+                    .unreadable
+                    .as_deref()
+                    .is_some_and(|actual| actual.contains("sensor_unreadable:stripe-balance")),
+                "{failed_poll:?}"
+            );
+        }
     }
 
     #[tokio::test]

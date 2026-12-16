@@ -20,10 +20,20 @@
 //! move a car is. A WORLD wait is nobody's act: it is left exactly where
 //! its assignee holds it. An ACTIVE `proven` step was claimed by
 //! somebody, and a claim is an explicit act, so it stays with its holder.
+//!
+//! A RESERVED RELEASE IS THE SAME KIND OF ACT (backlog ee9a627a). A held
+//! car whose release `boss hold --releaser` reserved for a person waits
+//! on that person, while its review step stays assigned to the reviewer:
+//! on 2026-12-15 car 7e0a5c09 stood RELEASE-reviewed for emp-david and
+//! no read of his work named it. [`release_wait`] is the words its row
+//! carries; the judgement is [`crate::car_release::Decision`], never a
+//! second one. Unlike a proof, the step is not taken off its holder's
+//! queue: the reviewer still holds the review.
 
 use boss_core::job::{Job, JobId, JobStatus, StepStatus};
 
 use crate::car::{OwnedWait, WaitOwner, owned_wait};
+use crate::car_release::{Decision, RELEASE};
 use crate::port::{AssignmentRow, JobFilter, JobsError, JobsRepository};
 use crate::regions::CAR_KIND;
 
@@ -48,12 +58,10 @@ pub struct ActorWait {
     pub wait: OwnedWait,
 }
 
-/// Every open car whose wait a named actor owns. Pages to the store's
-/// total: a truncated page would answer a smaller question and put an
-/// act back on the wrong queue in silence.
-pub async fn actor_waits<R: JobsRepository + ?Sized>(
-    repo: &R,
-) -> Result<Vec<ActorWait>, JobsError> {
+/// Every open car. Pages to the store's total: a truncated page would
+/// answer a smaller question and put an act back on the wrong queue in
+/// silence.
+pub(crate) async fn open_cars<R: JobsRepository + ?Sized>(repo: &R) -> Result<Vec<Job>, JobsError> {
     let filter = JobFilter {
         kind: Some(CAR_KIND.to_string()),
         status: Some(JobStatus::Open),
@@ -69,7 +77,15 @@ pub async fn actor_waits<R: JobsRepository + ?Sized>(
             break;
         }
     }
-    Ok(cars
+    Ok(cars)
+}
+
+/// Every open car whose wait a named actor owns.
+pub async fn actor_waits<R: JobsRepository + ?Sized>(
+    repo: &R,
+) -> Result<Vec<ActorWait>, JobsError> {
+    Ok(open_cars(repo)
+        .await?
         .into_iter()
         .filter_map(|car| {
             let wait = owned_wait(&car.metadata)?;
@@ -79,6 +95,72 @@ pub async fn actor_waits<R: JobsRepository + ?Sized>(
             Some(ActorWait { car, actor, wait })
         })
         .collect())
+}
+
+/// How much of a hold's reason the act's words repeat. The whole reason
+/// rides beside them, under `release.hold`.
+const HOLD_WORDS: usize = 160;
+
+/// PURE: what `car`'s row says on its releaser's queue, under
+/// [`ROW_KEY`]: the `{owner, on, car}` every owned wait carries, and the
+/// facts of the release under `release`. `decision` is the release
+/// door's own reading asked as the releaser; `reviewed_at` is when the
+/// reviewer's run recorded its verdict. `run_read` is false when the
+/// review step names a run that could not be read.
+///
+/// `waits_on` is whose move comes first: `release` (a RELEASE stands at
+/// the held head, so the act is the releaser's), `repair` (a CHANGES
+/// does), `review` (no verdict stands there) or `unread` (the run was
+/// not readable, which is never evidence of no verdict). `refusal` is
+/// the door's reason when a standing RELEASE would still be refused.
+pub fn release_wait(
+    car: &str,
+    releaser: &str,
+    hold: &str,
+    decision: &Decision,
+    run_read: bool,
+    reviewed_at: Option<&str>,
+) -> serde_json::Value {
+    let head = decision.head.as_deref().unwrap_or("an unrecorded head");
+    let at: String = match head.len() {
+        40 | 64 => head.chars().take(8).collect(),
+        _ => head.to_string(),
+    };
+    let waits_on = match (decision.verdict_stands, decision.verdict.as_deref()) {
+        (true, Some(RELEASE)) => "release",
+        (true, _) => "repair",
+        (false, _) if decision.review.is_some() && !run_read => "unread",
+        (false, _) => "review",
+    };
+    let ready = waits_on == "release";
+    let refusal = decision.refusal.as_deref().filter(|_| ready);
+    let words = match (waits_on, refusal) {
+        ("release", None) => format!("your release: RELEASE stands at {at}"),
+        ("release", Some(why)) => {
+            format!("your release: RELEASE stands at {at}, but the door refuses it now ({why})")
+        }
+        ("repair", _) => format!("the repair of its CHANGES at {at} first, then your release"),
+        ("unread", _) => "your release, and its review could not be read for you".to_string(),
+        _ => format!("its review at {at} first, then your release"),
+    };
+    let mut why: String = hold.chars().take(HOLD_WORDS).collect();
+    if why.len() < hold.len() {
+        why.push_str("...");
+    }
+    serde_json::json!({
+        "owner": releaser,
+        "on": format!("{words}. Held: {why}"),
+        "car": car,
+        "release": {
+            "waits_on": waits_on,
+            "verdict": decision.verdict,
+            "head": decision.head,
+            "hold": hold,
+            "review": decision.review,
+            "since": reviewed_at.filter(|_| ready),
+            "refusal": refusal,
+        },
+    })
 }
 
 /// Is this row the `proven` step an actor's wait holds?

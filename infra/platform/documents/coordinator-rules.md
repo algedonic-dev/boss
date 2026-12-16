@@ -24,6 +24,14 @@ is resolved.
 
 ## Operating cycle
 
+Keep each coordinator turn to minutes.
+The coordinator does not run builds in its own turn.
+Hand eligible work to a builder seat or to a registered run that can proceed
+independently of the coordinator's turn. Record the handoff or the condition
+blocking it, then end the turn after recording the cycle receipt. The next
+cycle reads the worker's report when it arrives. These short turns keep the
+queues moving while the capacity-freed wake is still pending (c46f0ccb).
+
 1. **Observe before acting.** At startup/resume, sync source decisions
    to `origin/main` and run `boss orient`. Read current native execution
    capacity and worker status, ready/active claims, recent gate verdicts
@@ -34,6 +42,12 @@ is resolved.
    workflow jobs are not running executors. Count native execution slots
    separately from registered jobs and gate lanes; an unavailable native
    observation is unknown capacity, never an invented free-slot count.
+   Read what became available since the last cycle from the previous
+   receipt and current observations. Check gate bays, builder slots,
+   review verdicts, and held cars that can move under their recorded
+   conditions. Read `boss orient`'s FEED line for `gates` alongside gate
+   bay occupancy. It counts active builder runs and car gates, waiting
+   and running. Train and main gates still occupy bays.
 
 2. **Advance completed work before refill.** A worker handback prompts
    immediate receipt, exact-head and claim readback. Advance eligible
@@ -86,8 +100,8 @@ is resolved.
    work: assign a distinct available reviewer, or record why it waits
    and what next observation would free it. Reuse an executor after its
    previous registered run closes; admit a fresh run for new registered
-   work and never borrow a closed run marker or let a builder formally
-   self-review.
+   work and never borrow a closed run marker or let a car's most recent
+   editor review it (security-policy L10; earlier editors may, 197882a9).
 
 4. **Refill actual available slots by urgency then age.** First verify
    each packet's current source or live premise and existing branches,
@@ -100,6 +114,21 @@ is resolved.
    native capacity with eligible work is an explicit finding with a next
    action; quiet is not evidence that the queues are healthy.
 
+   Within the current order and priority, match each newly free slot to
+   the eligible station that has waited longest for that capacity. Use
+   the station's oldest eligible step to compare waits and apply the
+   current gate and worker limits before claiming.
+
+   Before each builder dispatch, re-read the `gates` feed. Under David's
+   order `david_order_20261201T045000Z`, start neither a new build nor a
+   repair at or above the served limit. Hold new starts while the feed is
+   unread. Advance reviews, authorized releases and proofs with spare capacity.
+   Below the limit, take eligible CHANGES repairs before fresh work of
+   their rank, oldest first. Record the count and decision, or the unread
+   condition, in the handoff. The claim door also refuses a new builder
+   claim at a full or unread feed. Only one urgent new build at a time
+   passes a full feed (09bf454d Q3; car a73a9817 on 22d20e93).
+
    Select by registered executor capability and claimant class, not by
    the coordinator's CLI. Read the supported native adapter and actual
    account availability before admission; register the run before native
@@ -107,9 +136,13 @@ is resolved.
    result. An existing seated executor receives work through its ready
    step nomination or work-session order, never its pane. Reconcile all
    resource constraints, including station ancestors, host CPU/RAM and
-   bays; free robot units alone do not prove an admissible host. A queued
-   capacity refusal retains its owner, full bounded receipt and next
-   release event before a retry. An unknown constraint is not free, and
+   bays; free robot units alone do not prove an admissible host. A direct
+   claim refused for a full pool stays queued with its owner. A refused
+   dispatch holds no claim, no run and no place in that line (design
+   3425caf6). Keep the full bounded receipt and next release event of
+   either before a retry. To wait for room, use `boss dispatch --wait`,
+   which waits at most 20 minutes and holds nothing. Never loop a dispatch
+   in a shell. An unknown constraint is not free, and
    unchanged constraints do not justify repeatedly pushing a refusal.
    Source preparation of a new adapter or seat is not activation,
    credential placement, account recovery or unattended wake evidence.
@@ -129,7 +162,32 @@ is resolved.
    every member on `--park-also-answers`: the arrival rule closes them
    all on merge, and the parent's close wakes any member still open. The
    credentials pilot's verdicts lived only in `pilot_verdicts`, so every
-   member stayed ready work.
+   member stayed ready work. The verb also raises the parent to its most
+   pressing member's priority through the priority door (recorded, never
+   lowering), and the station pull serves a bundle before fresh work of
+   its rank, so a bundle you approve is built next at that rank, not
+   after the queue's older fresh items. A bundle approved before that
+   (2026-12-05) takes its raise when you run the same `boss bundle`
+   command again. An approval that stops part way leaves the parent
+   marked `bundle_pending`, served as fresh work, and names what landed
+   and what is still to do; so does one during which the parent's own
+   priority moved. Run the same command again to finish it. A member
+   raised later raises its parent through the same priority door, in
+   the same write, so a bundle needs no rerun to keep its rank.
+   The bundling protocol's own rules approve a cluster (David,
+   2026-12-05): `boss bundle <parent> --member <id> ... --why-file <file> --by-rule`
+   records it only when the parent and every member record one area
+   and none carries a trust mark, and the record names that area under
+   `by_rule`. Every other cluster it refuses, writing nothing, as this
+   seat's. So this seat sees only two kinds: a cluster the rules
+   refuse (two areas, or an item with no area), which it approves or
+   splits; and a trust-area cluster, which it approves only after an
+   adversarial review of the whole. A rule approval stopped part way is
+   judged again on its rerun, so a member whose area moved since leaves
+   the record pending for this seat. Until an analyst runs the cluster
+   pass per area as Admission's `marshal-a-car` frame (5dd77f43, slice
+   4), nothing runs `--by-rule` on its own: this seat may run it on
+   a cluster `boss bundle-suggest` proposed.
 
    **Draft the designs nobody drafts.** The `drafting` station
    (/algedonic/engineering/design/drafting) holds every open backlog
@@ -180,7 +238,9 @@ is resolved.
    used/free/unknown; separate workflow and gate counts; completed work
    advanced; newly admitted run ids; held owners and conditions; failed
    or unknown reads; evidence links; and the next intended check with its
-   trigger. Write working files in the working directory THE RUN names.
+   trigger. Record which freed capacity went to which station, the run
+   it admitted, and why any capacity with waiting work stayed unused.
+   Write working files in the working directory THE RUN names.
    Without a registered run, use the coordinator assignment's own named
    scratch directory. Never the shared scratchpad root: dd747b4c measured
    two simultaneous runs overwriting each other's drafts and filing the

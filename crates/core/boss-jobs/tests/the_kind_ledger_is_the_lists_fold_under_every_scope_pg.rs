@@ -79,6 +79,22 @@ const PACKETS: &[Row] = &[
         JobStatus::Closed,
         21,
     ),
+    // An ASSET whose subject_id is an account id (backlog de6ad265).
+    // `AccountIn` reaches packets about an account or an employee, not
+    // whatever else shares the id string, so this row is outside the
+    // AccountIn scope below — and a copy of the scope SQL that dropped
+    // the `subject_kind` guard would take it in. Closed on the 19th, so
+    // it is never brew-day's newest terminal and the fixture's other
+    // answers stand.
+    (
+        "brew-day",
+        1,
+        "emp-d",
+        "asset",
+        "acct-1",
+        JobStatus::Closed,
+        19,
+    ),
 ];
 
 fn job(n: usize, (kind, version, owner, sk, sid, status, closed): Row) -> Job {
@@ -136,7 +152,7 @@ async fn the_ledger_is_the_fold_of_the_lists_rows_under_every_scope_in_postgres(
     let kinds: Vec<&str> = all.iter().map(|r| r.kind.as_str()).collect();
     assert_eq!(kinds, ["brew-day", "cellar-check", "sale"]);
     let brew = &all[0];
-    assert_eq!(brew.packets, 6, "cancelled counts toward packets ever");
+    assert_eq!(brew.packets, 7, "cancelled counts toward packets ever");
     assert_eq!(brew.open, 3);
     assert_eq!(
         brew.open_by_version,
@@ -156,6 +172,24 @@ async fn the_ledger_is_the_fold_of_the_lists_rows_under_every_scope_in_postgres(
         brew.newest_terminal.as_ref().map(|t| t.id.as_str()),
         Some("112c0535-0000-0000-0001-000000000003"),
         "the newest terminal the caller may read, not the store's"
+    );
+    // The guard, asserted on its own answer rather than through the
+    // list: the list and the ledger read one scope fragment, so a guard
+    // dropped from it would leave them equal to each other and wrong
+    // together (backlog de6ad265). acct-1's sale packets and emp-a's
+    // cellar check are in; the asset that shares acct-1's id is not.
+    let accounts = repo
+        .kind_ledger(&JobScope::AccountIn(vec!["acct-1".into(), "emp-a".into()]))
+        .await
+        .expect("ledger");
+    let kinds: Vec<(&str, i64)> = accounts
+        .iter()
+        .map(|r| (r.kind.as_str(), r.packets))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("cellar-check", 1), ("sale", 2)],
+        "AccountIn reaches account and employee subjects only"
     );
     assert!(
         repo.kind_ledger(&JobScope::None)

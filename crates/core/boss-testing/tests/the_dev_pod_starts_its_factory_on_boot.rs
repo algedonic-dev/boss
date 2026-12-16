@@ -73,8 +73,8 @@ struct Pod {
     detached_door: bool,
     /// The checkout's dev-session.sh carries `--boot` (backlog b513514c).
     boot_door: bool,
-    /// The postStart gave the drain to the conductor's seat:
-    /// `/work/drain-seat` reads `conductor` (review ce8970ce N2).
+    /// The postStart seated claude@ rather than tmux `dev`:
+    /// `/work/drain-seat` reads `claude-factory` (review ce8970ce N2).
     drain_in_seat: bool,
     /// What the stub door exits with: 0 started, 1 refused.
     door_exit: i32,
@@ -90,8 +90,8 @@ const READY: Pod = Pod {
     door_exit: 0,
 };
 
-/// A checkout that carries `--boot`, on a boot that gave the drain to
-/// the conductor's seat: every seat of infra/dev/seats.tsv.
+/// A checkout that carries `--boot`, on a boot that seated claude@:
+/// every seat of infra/dev/seats.tsv.
 const SEATED: Pod = Pod {
     boot_door: true,
     drain_in_seat: true,
@@ -131,7 +131,7 @@ fn boot(pod: Pod) -> Booted {
         );
     }
     if pod.drain_in_seat {
-        write_file(&at("drain-seat"), "conductor\n");
+        write_file(&at("drain-seat"), "claude-factory\n");
     }
     let mut marker = String::new();
     if pod.boot_door {
@@ -338,7 +338,7 @@ fn the_post_start_runs_it_detached_after_sshd_and_the_dev_session() {
 /// Every seat, from data (backlog b513514c): a checkout whose door has
 /// `--boot` is asked for that and nothing else, whatever codex's state —
 /// the door checks each seat's CLI and login itself — so a pod roll
-/// brings back the conductor and Claude B as well as Codex, and a new
+/// brings back claude@ and Claude B as well as Codex, and a new
 /// seat is a row of infra/dev/seats.tsv, never an edit here.
 #[test]
 fn a_seated_checkout_starts_every_seat_through_the_boot_door() {
@@ -389,10 +389,10 @@ fn a_seated_checkout_starts_every_seat_through_the_boot_door() {
 /// One drain, decided once (review ce8970ce N2): when the postStart
 /// left the drain in tmux `dev` — its checkout predated `--boot`, and
 /// the reclaim sidecar fast-forwarded it before this script ran — the
-/// door that now has `--boot` is asked to start every seat EXCEPT the
-/// conductor's, so the conductor never drains beside `dev`.
+/// door that now has `--boot` is asked to start every seat EXCEPT
+/// claude@'s, so its loop never runs beside `dev`.
 #[test]
-fn a_boot_that_left_the_drain_in_dev_never_starts_the_conductors_seat() {
+fn a_boot_that_left_the_drain_in_dev_never_starts_the_claude_seat() {
     let b = boot(Pod {
         drain_in_seat: false,
         ..SEATED
@@ -403,7 +403,7 @@ fn a_boot_that_left_the_drain_in_dev_never_starts_the_conductors_seat() {
             &[
                 "--boot".to_string(),
                 "--except".to_string(),
-                "conductor".to_string()
+                "claude-factory".to_string()
             ][..]
         ),
         "{}",
@@ -411,7 +411,7 @@ fn a_boot_that_left_the_drain_in_dev_never_starts_the_conductors_seat() {
     );
     assert!(
         b.log
-            .contains("factory: dev-session.sh --boot --except conductor started the seats"),
+            .contains("factory: dev-session.sh --boot --except claude-factory started the seats"),
         "{}",
         b.log
     );

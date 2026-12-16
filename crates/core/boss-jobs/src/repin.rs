@@ -565,6 +565,7 @@ mod tests {
             executor_class: None,
             audience: None,
             agent: None,
+            eligibility: Vec::new(),
             metadata_defaults: json!({}),
         }
     }
@@ -703,9 +704,16 @@ mod tests {
         let v2 = wf(2, vec![with_procedure("file", "File it, with the page.")]);
         let mut rows = admitted(&v1, &j, &[]);
         rows[0].metadata["evidence"] = json!("half done");
+        // A conversion takes neither the run edge nor the station request
+        // that lives and dies with it (design 928cb553 D1).
+        rows[0].metadata["agent_run"] = json!("run-1");
+        rows[0].metadata["claim_request"] = json!("request-1");
 
         let p = plan(&v1, &v2, &j, &rows).expect("planned");
-        assert_eq!(named(&p, "file").step.metadata["evidence"], "half done");
+        let moved = &named(&p, "file").step.metadata;
+        assert_eq!(moved["evidence"], "half done");
+        assert_eq!(moved["agent_run"], "run-1");
+        assert_eq!(moved["claim_request"], "request-1");
     }
 
     /// The row's completion contract moves with it: completion

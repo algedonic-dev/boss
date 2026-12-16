@@ -5,6 +5,7 @@ category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
 description = "Drop a deployment's database and rebuild it: schema, seed, backfilled history, then live. The Subject is the deployment, so \"what regens has this box had, and why\" answers from Subject history. Two steps are gated on a person \u2014 declaring why it is happening, and the destructive reset itself \u2014 and the rest record what was done at each stage. Note the bootstrap gap: a deployment cannot run the Workflow that regenerates it, so the Job lives wherever the operator is."
+# department stays until boss_jobs::department reads the station owner.
 metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin" }
 
 [[workflow.step]]
@@ -17,6 +18,7 @@ metadata_defaults = { trigger_kind = "operator", trigger_name = "operator-reques
 [[workflow.step]]
 title = "scope"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.requested.done"
 title_template = "Why, and what it destroys"
 authority_role = "platform-admin"
@@ -32,6 +34,7 @@ required = true
 [[workflow.step]]
 title = "build"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.scope.done"
 title_template = "Build release artifacts"
 [[workflow.step.fields]]
@@ -42,6 +45,7 @@ required = true
 [[workflow.step]]
 title = "artifacts"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.build.done"
 title_template = "Prove the built thing is the deployed thing"
 [[workflow.step.fields]]
@@ -52,6 +56,7 @@ required = true
 [[workflow.step]]
 title = "deploy"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.artifacts.done"
 title_template = "Install"
 [[workflow.step.fields]]
@@ -62,6 +67,7 @@ required = true
 [[workflow.step]]
 title = "reset"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.deploy.done"
 title_template = "Drop and reseed"
 authority_role = "platform-admin"
@@ -73,6 +79,7 @@ required = true
 [[workflow.step]]
 title = "backfill"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.reset.done"
 title_template = "Backfill, then go live"
 [[workflow.step.fields]]
@@ -83,6 +90,7 @@ required = true
 [[workflow.step]]
 title = "verify"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.backfill.done"
 title_template = "Verify the new world"
 [[workflow.step.fields]]

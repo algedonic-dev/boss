@@ -16,9 +16,10 @@
 //!   409 in the HTTP layer; this module returns the error so the
 //!   handler can decide.
 //! - `active → skipped` → `calendar.cancel_by_reason(...)`, AFTER the
-//!   step write landed ([`after_step_written`]). Errors logged but not
-//!   surfaced — cancellation should never block a step transition (the
-//!   cleanup is best-effort).
+//!   step write landed ([`after_step_written`]), and for the steps a
+//!   station frame's return skipped, after it ([`after_frame_returned`]).
+//!   Errors logged but not surfaced — cancellation should never block a
+//!   step transition (the cleanup is best-effort).
 //!
 //! Every undo here undoes only what its OWN attempt did (the review of
 //! car 983696b5, backlog 558396ff, 2026-09-25). A refused write hands
@@ -354,15 +355,65 @@ pub async fn after_step_written(
     if !(old.status == StepStatus::Active && stored.status == StepStatus::Skipped) {
         return HookOutcome::NoOp;
     }
+    release_skipped_step(calendar, stored, actor).await
+}
+
+/// The calendar half of a station frame's RETURN (backlog debd5560,
+/// review eac65f9f of a93be1ef): `frame_steps` are the returned frame's
+/// steps as stored after it, and every one the return left Skipped has
+/// its holds released, as [`after_step_written`] releases an Active
+/// step's on a step-door skip. The return skips the frame's open steps
+/// in its own transaction, so no step write ever ran this half, and an
+/// Active sibling's executor stayed booked for work that would never
+/// happen.
+///
+/// EVERY SKIPPED STEP OF THE FRAME, ON EVERY ANSWER — the first return
+/// and each retry that reads its recorded pop. The store cannot say
+/// which of them were Active before, and need not: a skipped step holds
+/// nothing it should keep, a release of a step that holds nothing
+/// cancels nothing, and a release the calendar refused stays owed until
+/// the retry settles it. A Completed step keeps its hold as the record
+/// of past work, and no other step's hold is touched.
+///
+/// Best-effort, as [`after_step_written`]: the frame has already
+/// returned. Answers how many holds were released.
+pub async fn after_frame_returned(
+    calendar: Option<&Arc<dyn CalendarClient>>,
+    frame_steps: &[Step],
+    actor: &str,
+) -> usize {
+    let Some(calendar) = calendar else {
+        return 0;
+    };
+    let mut released = 0;
+    for step in frame_steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Skipped)
+    {
+        if let HookOutcome::Cancelled { count } = release_skipped_step(calendar, step, actor).await
+        {
+            released += count;
+        }
+    }
+    released
+}
+
+/// Release every hold keyed on `skipped`; a failure is logged and
+/// reported as nothing released.
+async fn release_skipped_step(
+    calendar: &Arc<dyn CalendarClient>,
+    skipped: &Step,
+    actor: &str,
+) -> HookOutcome {
     match calendar
-        .cancel_by_reason(reason::JOB_STEP, &stored.id.to_string(), actor)
+        .cancel_by_reason(reason::JOB_STEP, &skipped.id.to_string(), actor)
         .await
     {
         Ok(count) => HookOutcome::Cancelled { count },
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                step_id = %stored.id,
+                step_id = %skipped.id,
                 "calendar cancel-by-reason failed; ignoring"
             );
             HookOutcome::Cancelled { count: 0 }
@@ -817,6 +868,34 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(out, HookOutcome::Conflict { .. }));
+    }
+
+    /// A frame's return releases the holds of its Skipped steps and of
+    /// no other (backlog debd5560): a Completed step keeps its hold as
+    /// the record of past work, and an open one is not the return's.
+    #[tokio::test]
+    async fn a_returned_frame_releases_only_its_skipped_steps() {
+        let fake = Arc::new(FakeCalendarClient::new());
+        fake.set_cancel_by_reason_count(1);
+        let cal: Arc<dyn CalendarClient> = fake.clone();
+        let steps = [
+            step_with(StepStatus::Skipped, None, None, None),
+            step_with(StepStatus::Completed, None, None, None),
+            step_with(StepStatus::Active, None, None, None),
+            step_with(StepStatus::Skipped, None, None, None),
+        ];
+
+        assert_eq!(after_frame_returned(None, &steps, "test").await, 0);
+        assert_eq!(after_frame_returned(Some(&cal), &steps, "test").await, 2);
+        let released: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .map(|call| match call {
+                FakeCall::CancelByReason(kind, id, _) if kind == reason::JOB_STEP => id,
+                other => panic!("only releases by step: {other:?}"),
+            })
+            .collect();
+        assert_eq!(released, [steps[0].id.to_string(), steps[3].id.to_string()]);
     }
 
     #[tokio::test]

@@ -9,15 +9,39 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use boss_policy_client::{CurrentUser, controls};
+use boss_policy_client::{CurrentUser, Decision, PolicyClient, Scope, User, controls};
 
 use super::InventoryApiState;
 use crate::port::{InventoryError, InventoryRepository};
 use crate::procurement::signer::{Claimed, signed_write};
 
+/// Stock reads have no ownership predicate (backlog cda177ef).
+pub(super) async fn require_stock_read(
+    policy: &dyn PolicyClient,
+    user: &User,
+) -> Result<(), Response> {
+    match policy.ask(user, controls::READ_PART).await {
+        Ok(Decision::Allow { scope: Scope::All }) => Ok(()),
+        Ok(Decision::Allow { scope }) => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "read on part at scope {} has no implemented row predicate; scope all is required",
+                scope.to_db_string(),
+            ),
+        )
+            .into_response()),
+        Ok(Decision::Deny { reason }) => Err((StatusCode::FORBIDDEN, reason).into_response()),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
 pub(super) async fn list_items<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(response) = require_stock_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match state.inventory.all_items().await {
         Ok(items) => Json(items).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -27,7 +51,11 @@ pub(super) async fn list_items<R: InventoryRepository + 'static>(
 pub(super) async fn get_item<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     Path(part_sku): Path<String>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(response) = require_stock_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match state.inventory.item_by_sku(&part_sku).await {
         Ok(Some(item)) => Json(item).into_response(),
         Ok(None) => (

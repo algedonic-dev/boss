@@ -8,9 +8,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 mod attempt;
 pub(super) mod bay;
+mod disk_floor;
 #[cfg(test)]
 mod identity_tests;
 pub(super) mod line_order;
+mod observer;
 mod settlement;
 mod source_claim;
 mod staging;
@@ -66,7 +68,7 @@ pub(super) async fn launch_for_conductor(
     mode: &str,
     manifest: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<String> {
+) -> Result<super::ControlledLaunch> {
     let doors = Doors::conductor(http, jobs)?;
     launch_legacy_on(&doors, packet, namespace, head, mode, manifest, now).await
 }
@@ -79,7 +81,8 @@ async fn launch_legacy_on(
     mode: &str,
     manifest: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<String> {
+) -> Result<super::ControlledLaunch> {
+    use super::ControlledLaunch;
     let policy = staging::policy_on(doors).await?;
     let row = read_on(doors, packet).await?;
     if staging::legacy_on(doors, &row, &policy).await? {
@@ -125,22 +128,47 @@ async fn launch_legacy_on(
                 stdout_error: None,
                 stderr_error: None,
                 ..
-            } => Ok(String::from_utf8(stdout)
-                .context("legacy native response is not UTF-8")?
-                .trim()
-                .to_owned()),
+            } => {
+                String::from_utf8(stdout).context("legacy native response is not UTF-8")?;
+                Ok(ControlledLaunch::Started)
+            }
             _ => bail!(
                 "legacy native create outcome UNKNOWN or refused; no protected/legacy fallback or automatic resend"
             ),
         };
     }
     capability_on(doors).await?;
-    if let Some(name) = existing_on(doors, namespace, packet).await? {
-        return Ok(name);
+    if existing_on(doors, namespace, packet).await?.is_some() {
+        return Ok(ControlledLaunch::Started);
     }
     renew_on(doors, packet, now).await?;
-    let (intent, bytes) = prepare_on(doors, packet, namespace, head, mode, manifest).await?;
-    create_on(doors, &intent, &bytes, now).await
+    let (intent, bytes) = prepare_on(doors, packet, namespace, head, mode, manifest, now).await?;
+    match create_on(doors, &intent, &bytes, now).await {
+        Ok(_) => Ok(ControlledLaunch::Started),
+        Err(error)
+            if super::no_gate_bay(&error)
+                && row
+                    .get("metadata")
+                    .is_some_and(boss_jobs::stranded::is_train_gate) =>
+        {
+            // The reservation happens before a guarded sending claim.
+            // Only this typed denial can hand the existing intent over.
+            let policy = crate::gate::resident_policy(policy)
+                .context("a full bay requires the resident gate queue")?;
+            submission::submit_on(
+                doors,
+                &intent,
+                &json!({
+                    "mode": intent.mode,
+                    "gate_queue_policy": policy,
+                    "gate_queue_selection": line_order::TRAIN_FULL_BAY,
+                }),
+            )
+            .await?;
+            Ok(ControlledLaunch::Queued)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A durable place in the gate line for a gate the conductor files itself
@@ -163,7 +191,7 @@ pub(super) async fn queue_for_conductor(
     let policy = crate::gate::resident_policy(staging::policy_on(&doors).await?)?;
     capability_on(&doors).await?;
     renew_on(&doors, packet, now).await?;
-    let (intent, _) = prepare_on(&doors, packet, namespace, head, mode, manifest).await?;
+    let (intent, _) = prepare_on(&doors, packet, namespace, head, mode, manifest, now).await?;
     let row = read_on(&doors, packet).await?;
     let relaunch = row
         .get("metadata")
@@ -204,32 +232,7 @@ pub(super) async fn submit(
 }
 
 pub(super) async fn observe(http: &crate::machine_http::MachineClient, packet: &str) -> Result<()> {
-    let doors = Doors::live(http)?;
-    loop {
-        let row = read_on(&doors, packet).await?;
-        if row.pointer("/metadata/gate_submission").is_some() {
-            let (_, receipt) = submission::original_on(&doors, packet).await?;
-            eprintln!(
-                "boss gate: resident owns {packet}; accepted {} by {}",
-                receipt.applied_at, receipt.actor
-            );
-        } else {
-            eprintln!(
-                "boss gate: {packet} has legacy ownership; this observer cannot renew or adopt it"
-            );
-        }
-        if let Some(verdict) = own_verdict(packet, &row)? {
-            println!("{}", verdict_line(&verdict, packet, &row));
-            if verdict != "green" {
-                bail!(
-                    "gate verdict: {verdict}; {}",
-                    red_verdict_detail(&row).unwrap_or_default()
-                );
-            }
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-    }
+    observer::observe(http, packet).await
 }
 
 /// Why the resident supervisor will not launch a request, read off the
@@ -318,8 +321,18 @@ pub(super) async fn prepare(
     head: &str,
     mode: &str,
     manifest: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(LaunchIntent, Vec<u8>)> {
-    prepare_on(&Doors::live(http)?, packet, namespace, head, mode, manifest).await
+    prepare_on(
+        &Doors::live(http)?,
+        packet,
+        namespace,
+        head,
+        mode,
+        manifest,
+        now,
+    )
+    .await
 }
 pub(super) async fn capability(http: &crate::machine_http::MachineClient) -> Result<()> {
     capability_on(&Doors::live(http)?).await
@@ -1098,7 +1111,7 @@ pub(super) fn execution_mode(mode: &str) -> Result<(String, String)> {
 /// is the `seed-refresh` helper, so a reader of `containers` alone finds
 /// the helper. A lone regular container that declares nothing is still
 /// taken, as before, unless an init container is named `gate`.
-pub(super) fn gate_executor(job: &Value) -> Result<String> {
+pub(crate) fn gate_executor(job: &Value) -> Result<String> {
     let spec = job
         .pointer("/spec/template/spec")
         .context("native gate request has no containers")?;
@@ -1183,6 +1196,13 @@ fn bind_execution(
     Ok(())
 }
 
+pub(super) fn is_full_head(head: &str) -> bool {
+    head.len() == 40
+        && head
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 async fn prepare_on(
     http: &Doors<'_>,
     packet: &str,
@@ -1190,12 +1210,9 @@ async fn prepare_on(
     head: &str,
     mode: &str,
     manifest: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(LaunchIntent, Vec<u8>)> {
-    if head.len() != 40
-        || !head
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !is_full_head(head) {
         bail!(
             "a native gate request requires one full lowercase commit SHA; no symbolic fallback is executable"
         );
@@ -1235,6 +1252,13 @@ async fn prepare_on(
     }
     let mut desired = client_document(http, packet, namespace, manifest).await?;
     bind_execution(&mut desired, md, head, &argument)?;
+    // THE NODE IS CHOSEN HERE, AT SUBMISSION (design f0a10a23 car 2, as
+    // amended 2026-12-10): these bytes are immutable from now on and the
+    // bay is taken later against them, so the request carries its node
+    // and its host's claim, and its bay is then one of that host's.
+    if let Some(host) = bay::choose_on(http, namespace, now).await? {
+        crate::gate::node_binding::bind(&mut desired, &host)?;
+    }
     let name = job_name(packet)?;
     finish_request(&mut desired, &name, namespace)?;
     let bytes = serde_json::to_vec(&desired)?;
@@ -1459,12 +1483,20 @@ async fn verify_previous_no_child(
     let mut sending = previous.clone();
     sending.state = attempt::State::Sending;
     sending.no_child = None;
+    // Two outcomes prove no child: the OS refused the spawn, or the send
+    // was withheld at its last judgement before any spawn (review
+    // ce17eda5). Each must name why.
+    let why = match value.pointer("/outcome/kind").and_then(Value::as_str) {
+        Some("not_spawned") => "/outcome/os_error",
+        Some(WITHHELD) => "/outcome/reason",
+        _ => "",
+    };
     if value.get("operation").and_then(Value::as_str) != Some("native-create")
         || value.get("intent") != Some(&serde_json::to_value(intent)?)
         || value.get("attempt") != Some(&serde_json::to_value(sending)?)
-        || value.pointer("/outcome/kind").and_then(Value::as_str) != Some("not_spawned")
+        || why.is_empty()
         || value
-            .pointer("/outcome/os_error")
+            .pointer(why)
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
     {
@@ -1480,6 +1512,26 @@ async fn create_on(
     intent: &LaunchIntent,
     bytes: &[u8],
     now: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
+    create_judged_on(http, intent, bytes, now, &|| Ok(())).await
+}
+
+/// A launch decision that must hold at the send itself, not when its
+/// caller began: run after every read below and before the bay is taken
+/// or anything is sent, so a refusal leaves nothing to give back or
+/// reconcile (review 4c66f724: a trial arm's 06:00-14:00Z window).
+pub(super) type AtSend<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+
+/// The no-child outcome of a send its last [`AtSend`] judgement refused
+/// after the bay and the attempt claim were taken (review ce17eda5).
+const WITHHELD: &str = "withheld";
+
+async fn create_judged_on(
+    http: &Doors<'_>,
+    intent: &LaunchIntent,
+    bytes: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+    at_send: AtSend<'_>,
 ) -> Result<String> {
     if bytes.len() as u64 != intent.size_bytes
         || hex::encode(Sha256::digest(bytes)) != intent.sha256
@@ -1568,6 +1620,7 @@ async fn create_on(
     // reconcile; given back on every path below that sends nothing.
     let desired: Value =
         serde_json::from_slice(bytes).context("native request bytes are not a Job document")?;
+    at_send()?;
     let (bay, bay_record) =
         bay::reserve_on(http, &intent.namespace, &intent.packet, &desired, now).await?;
     let permit = async {
@@ -1586,6 +1639,39 @@ async fn create_on(
     // Spending consumes this non-serializable value even when spawn
     // fails. No post-spawn error path can obtain it a second time.
     let sending = permit.spend();
+    // THE DECISION AGAIN, AFTER THE LAST WAIT (review ce17eda5): the bay
+    // reservation and the attempt claim above are both awaited, so a
+    // window open at the first check may have closed by now. Judged here,
+    // at the native send, with nothing awaited between this and the
+    // spawn. A claim that can no longer send is recorded as a terminal
+    // no-child attempt with its retained proof, and its bay given back,
+    // exactly as a proved spawn refusal is; the refusal is returned as it
+    // came so its caller settles it.
+    if let Err(refused) = at_send() {
+        let evidence = json!({"operation":"native-create","intent":intent,"attempt":sending,
+            "outcome":{"kind":WITHHELD,"reason":format!("{refused:#}")}});
+        let artifact = retain(http, &intent.packet, &serde_json::to_vec(&evidence)?).await?;
+        eprintln!(
+            "boss gate: withheld send observation file {} sha256 {}",
+            artifact.file_id, artifact.sha256
+        );
+        bay::release_on(http, &intent.namespace, &bay, now).await;
+        let row = read_on(http, &intent.packet).await?;
+        let md = row
+            .get("metadata")
+            .context("packet unavailable after a withheld send")?;
+        let command = attempt::no_child_command(
+            md,
+            &sending,
+            attempt::Proof {
+                file_id: artifact.file_id,
+                sha256: artifact.sha256,
+                size_bytes: artifact.size_bytes,
+            },
+        )?;
+        apply_on(http, &intent.packet, &command).await?;
+        return Err(refused);
+    }
     let mut command = native_command(http, &intent.namespace);
     // The live constructor fixes this to the supported kubectl door.
     // Explicit qualification dependencies exercise the actual OS spawn

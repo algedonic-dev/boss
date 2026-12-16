@@ -11,13 +11,15 @@
 
 use super::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 
 use crate::JobsError;
+use crate::selection_phases::Phase;
 use crate::station_projection::derived_stations;
 use crate::station_queue::{StationQueue, evaluate_station};
+use crate::station_routes::StationRouteSet;
 use crate::stations::{StationError, StationRegistry, StationSpec};
 
 // This macro is used only by the two native read-preparation surfaces.
@@ -26,13 +28,13 @@ macro_rules! prepare_selection {
     ($ingress:expr, $read:expr) => {{
         match $ingress {
             Some(ingress) => match {
-                #[cfg(all(test, feature = "postgres"))]
-                let mut trace = crate::native_selection_store::SelectionPhase::start(
+                #[cfg(test)]
+                let mut trace = crate::selection_phases::SelectionPhase::start(
                     stringify!($read).to_string(),
                     ingress.started(),
                 );
                 let result = ingress.prepare($read).await;
-                #[cfg(all(test, feature = "postgres"))]
+                #[cfg(test)]
                 trace.finish(if result.is_ok() {
                     "returned"
                 } else {
@@ -103,6 +105,12 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     }
     let admitted_ingress = ingress.as_ref().map(|extension| extension.0.clone());
     let preparation = admitted_ingress.as_ref();
+    let enter = |phase| {
+        if let Some(ingress) = preparation {
+            ingress.enter(phase);
+        }
+    };
+    enter(Phase::IdentityPolicyRead);
     let native_read = match ingress.as_ref() {
         Some(ingress) => match state
             .jobs
@@ -110,7 +118,10 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             .await
         {
             Ok(read) => read,
-            Err(error) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
+            Err(error) => {
+                let error = ingress.0.name_phases(error);
+                return (StatusCode::CONFLICT, error.to_string()).into_response();
+            }
         },
         None => None,
     };
@@ -141,6 +152,12 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             {
                 return (StatusCode::CONFLICT, error.to_string()).into_response();
             }
+            // An Empty original names no packet to judge scope by: the
+            // replay identity above (actor, station, request) is its whole
+            // bound, as at the receipt door (design ecc45bb1 Q1).
+            if receipt.is_empty_pull() {
+                return selection_receipt_response(receipt);
+            }
             let id = receipt
                 .pointer("/selected/job_id")
                 .and_then(serde_json::Value::as_str)
@@ -169,7 +186,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     }
-    let native_authority = match ingress {
+    let mut native_authority = match ingress {
         Some(ingress) if native_read.is_some() => match state
             .jobs
             .prepare_native_selection(ingress.0, request.request_id, &name)
@@ -183,7 +200,13 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                 )
                     .into_response();
             }
-            Err(error) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
+            Err(error) => {
+                let error = match preparation {
+                    Some(ingress) => ingress.name_phases(error),
+                    None => error,
+                };
+                return (StatusCode::CONFLICT, error.to_string()).into_response();
+            }
         },
         _ => None,
     };
@@ -205,10 +228,12 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Ok(registry) => registry,
         Err(response) => return response,
     };
+    enter(Phase::StationRowRead);
     let row = match prepare_selection!(preparation, station_by_name(&state, registry, &name)) {
         Ok(row) => row,
         Err(response) => return response,
     };
+    enter(Phase::ProtocolRowsRead);
     let Some(station) = row.bind_self(self_id(&user)) else {
         return (StatusCode::UNAUTHORIZED, "selection requires a bound actor").into_response();
     };
@@ -234,16 +259,23 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                 .into_response();
         }
     };
-    let packets = match prepare_selection!(
-        preparation,
-        resolved_open_packets(&state, scope.clone(), &std::collections::BTreeMap::new(),)
-    ) {
-        Ok(packets) => packets,
+    enter(Phase::OpenPacketsRead);
+    let population = match prepare_selection!(preparation, selection_population(&state, &scope)) {
+        Ok(population) => population,
         Err(error) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
         }
     };
+    // The claim checks these rows by version under its locks, and loads
+    // again only those that moved (backlog 312c9917).
+    if let (Some(authority), Population::Versioned(prepared)) =
+        (native_authority.as_mut(), &population)
+    {
+        Arc::make_mut(authority).population = Some(prepared.clone());
+    }
+    let packets = population.packets();
     let tree_selection = if station.id.is_some() {
+        enter(Phase::TreeInputsRead);
         let prepared = async {
             let stations = registry
                 .list_active()
@@ -252,19 +284,11 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             let kinds = state.kind_registry.as_ref().ok_or_else(|| {
                 JobsError::SelectionConflict("tree selection protocol owner unavailable".into())
             })?;
-            let pins: std::collections::BTreeSet<_> = packets
+            let pins = packets
                 .iter()
                 .map(|(job, _)| (job.kind.clone(), job.workflow_version))
                 .collect();
-            let mut protocols = Vec::with_capacity(pins.len());
-            for (kind, version) in pins {
-                protocols.push(
-                    kinds
-                        .get_version(&kind, version)
-                        .await
-                        .map_err(|error| JobsError::SelectionConflict(error.to_string()))?,
-                );
-            }
+            let protocols = prepare_tree_protocols(kinds.as_ref(), pins).await?;
             let executor = if let Some(observation) = &native_authority {
                 observation.pull_executor()
             } else {
@@ -282,6 +306,26 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                         .iter()
                         .find(|row| row.id == user.id || row.aliases.contains(&user.id)),
                 )
+            };
+            // The runs the candidate reviews' cars name, read once, so the
+            // pull judges each review by its car's latest editor exactly as
+            // the claim door does (backlog 74515a2c, design efb0e44d car 1):
+            // a pull that offered a review its door refuses would end the
+            // pull and hand the seat the same head next time.
+            let review_cars = packets.iter().filter_map(|(job, steps)| {
+                (job.kind == crate::regions::CAR_KIND
+                    && steps.iter().any(|step| {
+                        step.status == StepStatus::Ready && crate::eligibility::is_review(step)
+                    }))
+                .then_some(job)
+            });
+            let executor = crate::station_claim::PullExecutor {
+                run_agents: Some(
+                    review_run_agents(state.jobs.as_ref(), review_cars)
+                        .await
+                        .map_err(|error| JobsError::SelectionConflict(error.to_string()))?,
+                ),
+                ..executor
             };
             Ok::<_, JobsError>(crate::station_claim::TreeSelection {
                 inputs: crate::station_claim::TreePullInputs {
@@ -308,6 +352,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     } else {
         None
     };
+    enter(Phase::HeadChoice);
     // The instant a claim's stamp reads, minted the way the claim's own
     // stamp is: the adapter judges the head again at that stamp, under its
     // lock (design 11c82c25). Not the clock port, whose simulated time is
@@ -322,16 +367,38 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             &station,
             &scope,
             &active,
-            &packets,
+            packets,
             &tree.inputs,
             &tree.executor,
             now,
         ),
-        None => crate::station_claim::head(&station, &scope, &active, &packets, now),
+        None => crate::station_claim::head(&station, &scope, &active, packets, now),
     };
     let candidate = match selected {
         Ok(Some(candidate)) => candidate,
-        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => {
+            return empty_pull_response(
+                &state,
+                preparation,
+                &station,
+                &name,
+                &user,
+                request.request_id,
+                &request.declined,
+            )
+            .await;
+        }
+        // 204 says the station is empty, and this one is not (review
+        // 4467fdcf F1). A 409, not a 2xx: a CLI that predates the body
+        // prints it and ends the pull, where any success it does not know
+        // would pin its journal to a request that claimed nothing.
+        Err(JobsError::WithheldForUrgent(withheld)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(withheld.answer(request.request_id)),
+            )
+                .into_response();
+        }
         Err(error) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
     };
     let context = crate::station_claim::SelectionContext {
@@ -347,6 +414,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         validated_job: candidate.0,
         validated_step: candidate.1,
     };
+    enter(Phase::ClaimChecks);
     super::steps::claim_step_with_selection(
         State(state),
         Path((
@@ -359,6 +427,199 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Some(context),
     )
     .await
+}
+
+/// A pull that found no ready step answers 204, and at a station that
+/// serves an Empty recheck it first stores the Empty original under its
+/// request (design ecc45bb1 Q1, item 2ae53ee2). Before this the store kept
+/// nothing, the receipt door answered 404 and the pool runner, which
+/// settles a pull only on its request's own original, pulled again on
+/// every tick. A station serving no interval stores nothing and answers
+/// 204 alone, as before ([`crate::station_claim::empty_pull`] says why).
+///
+/// 204 only once the original is stored: a pull whose receipt did not
+/// commit answers 500, naming that nothing was claimed, because a 204
+/// without its original is the unsettled answer this exists to end. One
+/// whose budget ran out before the write could commit answers 409 with the
+/// phases, as any expired pull does (review 0f96725c F4). A
+/// request that already holds an original (a concurrent replay) answers
+/// as that original does, under the replay identity rule.
+async fn empty_pull_response<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    ingress: Option<&crate::station_claim::AuthenticatedSelectionIngress>,
+    station: &crate::stations::StationSpec,
+    name: &str,
+    user: &boss_policy_client::types::User,
+    request_id: uuid::Uuid,
+    declined: &BTreeSet<uuid::Uuid>,
+) -> Response {
+    let actor = user
+        .ambient_actor()
+        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    let (receipt, event) =
+        match crate::station_claim::empty_pull(station, &user.id, request_id, declined, &stamp) {
+            Ok(Some(written)) => written,
+            Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "`{name}` has no ready step for request {request_id}, and its Empty \
+                         receipt could not be written: {error}; nothing was claimed"
+                    ),
+                )
+                    .into_response();
+            }
+        };
+    if let Some(ingress) = ingress {
+        ingress.enter(Phase::EmptyReceiptWrite);
+    }
+    match state
+        .jobs
+        .record_empty_pull(ingress, request_id, receipt, event)
+        .await
+    {
+        Ok(original) if original.is_empty_pull() => {
+            match crate::station_claim::replay(&original, &user.id, name, request_id) {
+                Ok(()) => selection_receipt_response(original),
+                Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+            }
+        }
+        // Another answer committed under this request first; its packet's
+        // read scope is the receipt door's to judge, not this one's.
+        Ok(_) => (
+            StatusCode::CONFLICT,
+            format!(
+                "request {request_id} already holds a claimed or refused original; read it at \
+                 GET /api/stations/claims/{request_id}"
+            ),
+        )
+            .into_response(),
+        Err(error) => {
+            let error = match ingress {
+                Some(ingress) => ingress.name_phases(error),
+                None => error,
+            };
+            let status = match error {
+                JobsError::SelectionConflict(_) => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                format!(
+                    "`{name}` has no ready step for request {request_id}, and its Empty receipt \
+                     was not stored: {error}; nothing was claimed"
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// What a pull chooses its head from.
+enum Population {
+    /// From an adapter that says which version of each row it read.
+    Versioned(Arc<crate::selection_population::PreparedPopulation>),
+    /// From the list, by an adapter that keeps no row versions.
+    Listed(Vec<crate::selection_population::Packet>),
+}
+
+impl Population {
+    fn packets(&self) -> &[crate::selection_population::Packet] {
+        match self {
+            Self::Versioned(prepared) => prepared.packets(),
+            Self::Listed(packets) => packets,
+        }
+    }
+}
+
+/// Every open packet `scope` admits, with its steps as stored.
+async fn selection_population<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    scope: &JobScope,
+) -> Result<Population, JobsError> {
+    if let Some(prepared) = state.jobs.prepared_population(scope).await? {
+        return Ok(Population::Versioned(Arc::new(prepared)));
+    }
+    resolved_open_packets(state, scope.clone(), &BTreeMap::new())
+        .await
+        .map(Population::Listed)
+}
+
+/// The agent of the run each candidate review's car names, by car id
+/// (backlog 74515a2c, design efb0e44d): the caller selects its review
+/// cars; their runs are read in one batch. A run absent from that
+/// successful batch contributes no editor fact.
+pub(super) async fn review_run_agents<'a, R: JobsRepository + ?Sized>(
+    jobs: &R,
+    cars: impl IntoIterator<Item = &'a Job>,
+) -> Result<BTreeMap<String, String>, JobsError> {
+    let wanted: Vec<(String, boss_core::job::JobId)> = cars
+        .into_iter()
+        .filter_map(|job| {
+            let run = crate::eligibility::car_run(job)?;
+            let run = uuid::Uuid::parse_str(run).ok()?;
+            Some((job.id.to_string(), boss_core::job::JobId::from_uuid(run)))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids: Vec<boss_core::job::JobId> = wanted.iter().map(|(_, run)| *run).collect();
+    let runs: BTreeMap<String, String> = jobs
+        .get_jobs(&ids)
+        .await?
+        .into_iter()
+        .filter_map(|run| {
+            let agent = run.metadata.get("agent")?.as_str()?.trim().to_string();
+            (!agent.is_empty()).then(|| (run.id.to_string(), agent))
+        })
+        .collect();
+    Ok(wanted
+        .into_iter()
+        .filter_map(|(car, run)| runs.get(&run.to_string()).map(|agent| (car, agent.clone())))
+        .collect())
+}
+
+/// The refusal body every door returns for `not-the-reviewer`, so the
+/// claim and nomination doors say the same thing.
+pub(super) fn reviewer_refusal_body(
+    refused: crate::eligibility::ReviewerRefusal<'_>,
+    step: &boss_core::job::Step,
+    holder: &str,
+) -> serde_json::Value {
+    let mut body = match refused {
+        crate::eligibility::ReviewerRefusal::IsTheReviewer { actor, run } => serde_json::json!({
+            "error": "the seat that reviewed this car cannot hold its release",
+            "reviewer": actor,
+            "reviewer_run": run,
+        }),
+        crate::eligibility::ReviewerRefusal::NoReviewerRecorded => serde_json::json!({
+            "error": "this car records no reviewer whose agent could be read, so no seat may \
+                      hold its release",
+        }),
+    };
+    body["step_id"] = serde_json::json!(step.id);
+    body["holder"] = serde_json::json!(holder);
+    body["rule"] = serde_json::json!("not-the-reviewer");
+    body
+}
+
+async fn prepare_tree_protocols(
+    kinds: &dyn WorkflowRegistry,
+    pins: BTreeSet<(String, i32)>,
+) -> Result<Vec<WorkflowSpec>, JobsError> {
+    let mut protocols = Vec::with_capacity(pins.len());
+    for (kind, version) in pins {
+        match kinds.get_version(&kind, version).await {
+            Ok(protocol) => protocols.push(protocol),
+            // A known missing exact version leaves its packets ineligible.
+            Err(WorkflowError::NotFound(_)) => {}
+            Err(error) => return Err(JobsError::SelectionConflict(error.to_string())),
+        }
+    }
+    Ok(protocols)
 }
 
 /// THE RECEIPT DOOR — what the store holds for one station pull's request
@@ -374,7 +635,8 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
 ///
 /// 200 is the stored original, under the replay's identity rule (the
 /// receipt's actor is the caller) and the caller's current read scope on
-/// its packet. 404 says the store holds nothing for the id, and names the
+/// its packet; an Empty pull's original names no packet and goes to its
+/// actor alone (design ecc45bb1). 404 says the store holds nothing for the id, and names the
 /// id in a JSON body, so a server without this route — whose 404 is bare —
 /// can never be read as "no receipt". A failed read is a 500. A committed
 /// selection stores its receipt in its claim's transaction, so a 404
@@ -422,6 +684,18 @@ pub(super) async fn station_claim_receipt_read<R: JobsRepository, B: EventBus>(
         )
             .into_response();
     }
+    // An Empty pull's original names no packet whose read scope could
+    // judge it (design ecc45bb1 Q1, item 2ae53ee2). The actor check above
+    // already confines it to the caller that made the request, which is
+    // no wider than a claimed receipt's reach.
+    if receipt.is_empty_pull() {
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            receipt.into_json(),
+        )
+            .into_response();
+    }
     let Some(id) = receipt
         .pointer("/selected/job_id")
         .and_then(serde_json::Value::as_str)
@@ -453,6 +727,13 @@ pub(super) async fn station_claim_receipt_read<R: JobsRepository, B: EventBus>(
 pub(super) fn selection_receipt_response(
     receipt: crate::station_claim::SelectionReceipt,
 ) -> Response {
+    // A replayed Empty original answers as its pull did, 204, so a pull
+    // whose answer was lost ends where it would have; its original is the
+    // receipt door's to serve (design ecc45bb1 Q1, item 2ae53ee2). A 201
+    // would read as a claim to a CLI, which asks it for a claimed step.
+    if receipt.is_empty_pull() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     (
         if receipt["outcome"] == "resource-refused" {
             StatusCode::CONFLICT
@@ -909,7 +1190,9 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
 /// builder runs in progress at the stations that feed it plus this row's
 /// own `depth`, the limit, the room, and what each number counted, or why
 /// it was not read ([`crate::station_feed`]). Every other row's `feed` is
-/// null. It refuses nothing.
+/// null. It refuses nothing. Such a row's members, and so its `depth`, are
+/// its queue's, predicate or tree address (backlog 98a38ff6); every other
+/// row's are its predicate's alone.
 ///
 /// Cost: paged packet reads plus one batched step read, shared across
 /// every station's predicate evaluation, and the open runs with theirs
@@ -958,28 +1241,60 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
         Ok(p) => p,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    // The held cars owed a repair, which the feeds name beside their count
+    // and never in it (6e5570d0), off the same packets (backlog f70c4726).
+    let feed_owed = match stations.iter().any(|s| s.feed_limit.is_some()) {
+        true => owed_repairs(&state, &scope, &packets).await,
+        false => Ok(Vec::new()),
+    };
 
     let now = boss_clock_client::now_from(&state.clock).await;
     let today = now.date_naive();
     // Membership first, rows second: a row's `also_elsewhere` needs every
     // station's members before any row can be written.
-    let memberships: Vec<(
+    //
+    // A ROW THAT DECLARES A FEED LIMIT IS COUNTED AS ITS QUEUE COUNTS IT
+    // (backlog 98a38ff6): its predicate OR its tree address
+    // ([`at_station`]), because the limit is judged against this depth
+    // and the feed says it read `GET /api/stations/<name>/queue`. The
+    // review station's tagged predicate holds no packet, and a car stands
+    // there by its step's address: on 2026-12-05 11:45Z its queue held 20
+    // and this read served 0, which a limit of six reads as room for six.
+    // Every other row keeps its predicate alone, which is cheap; placing
+    // a packet by address reads its pinned protocol. A row whose members
+    // cannot be placed keeps its predicate's count and its feed says why,
+    // never a count of what could be placed.
+    let mut memberships: Vec<(
         StationSpec,
         Vec<&(boss_core::job::Job, Vec<boss_core::job::Step>)>,
-    )> = stations
+    )> = Vec::new();
+    let mut unplaced: BTreeMap<String, String> = BTreeMap::new();
+    let mut protocols = BTreeMap::new();
+    // A per-actor station binds to the caller, exactly as its own queue
+    // endpoint does; an unbindable one holds nothing rather than
+    // everything.
+    for bound in stations
         .iter()
-        // A per-actor station binds to the caller, exactly as its own
-        // queue endpoint does; an unbindable one holds nothing rather
-        // than everything.
         .filter_map(|spec| spec.bind_self(self_id(&user)))
-        .map(|bound| {
-            let members = packets
+    {
+        let by_predicate = || -> Vec<_> {
+            packets
                 .iter()
                 .filter(|(job, steps)| bound.predicate.matches(job, steps))
-                .collect();
-            (bound, members)
-        })
-        .collect();
+                .collect()
+        };
+        let members = match bound.feed_limit.is_some() && bound.id.is_some() {
+            false => by_predicate(),
+            true => match queue_members(&state, reg, &bound, &packets, &mut protocols).await {
+                Ok(members) => members,
+                Err(why) => {
+                    unplaced.insert(bound.name.clone(), why);
+                    by_predicate()
+                }
+            },
+        };
+        memberships.push((bound, members));
+    }
     // STATIONS OVERLAP, so the depths do not add up to the work. A
     // packet stands at every station whose predicate it matches: on
     // 2026-09-23 the marshalling sidings summed to 517 over 303 distinct
@@ -1034,6 +1349,14 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             .flatten()
             .filter_map(|id| ready_since.get(id))
             .min();
+        // A dead-end watch judges only whole views of queues whose step
+        // predicate sees both ready work and current claims.
+        let work_watch = whole(&scope).ok().and_then(|()| {
+            if unplaced.contains_key(&bound.name) {
+                return None;
+            }
+            body_for_work_watch(bound, members, &ready_since, &state.step_registry)
+        });
         rows.push(serde_json::json!({
             "station": bound.name,
             "kind": bound.kind,
@@ -1055,6 +1378,7 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
             "ready_steps": ready.as_ref().map(Vec::len),
             "oldest_ready_since": oldest_ready,
             "oldest_ready_age_days": oldest_ready.map(|t| (now - *t).num_days().max(0)),
+            "work_watch": work_watch,
             // Packets this station's own predicate CANNOT see — absent,
             // not deprioritised, because a projected key never reached
             // their step (backlog abda9ab4). `depth + unreachable` is
@@ -1068,13 +1392,18 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
                 bound,
                 &stations,
                 &feed_runs,
-                whole(&scope).map(|()| depth),
+                whole(&scope).and_then(|()| match unplaced.get(&bound.name) {
+                    Some(why) => Err(why.clone()),
+                    None => Ok(members.as_slice()),
+                }),
+                &feed_owed,
                 boss_clock_client::wall_now(),
             ),
         }));
     }
     let total = rows.len();
     Json(serde_json::json!({
+        "as_of": now,
         "data": rows,
         "total": total,
         // Distinct packets across every row's members — what the depth
@@ -1082,6 +1411,114 @@ pub(super) async fn stations_load<R: JobsRepository + 'static, B: EventBus + 'st
         "distinct_packets": standings.len(),
     }))
     .into_response()
+}
+
+/// One station's worker-eligible backlog. A missing ready stamp leaves
+/// the age unread. A blocked packet's old wait cannot carry over a
+/// recent unblock. An active step counts even if it is human work.
+fn body_for_work_watch(
+    station: &StationSpec,
+    packets: &[&(boss_core::job::Job, Vec<boss_core::job::Step>)],
+    ready_since: &BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    step_types: &crate::step_registry::StepRegistry,
+) -> Option<serde_json::Value> {
+    use super::jobs::{ExpectedExecutor, expected_executor};
+    use boss_core::actor::{ActorId, ExecutorKind};
+    use boss_core::job::StepStatus::{Active, Ready};
+
+    let matcher = station.predicate.step.as_ref()?;
+    let statuses = &matcher.status_in;
+    if !(statuses.is_empty() || statuses.contains(&Active) && statuses.contains(&Ready)) {
+        return None;
+    }
+    let mut eligible_ready = 0;
+    let mut active = 0;
+    let mut oldest = None;
+    let mut age_unread = false;
+    for (job, steps) in packets {
+        for step in steps.iter().filter(|step| matcher.matches(step)) {
+            if step.status == Active && step.assignee_id.is_some() {
+                active += 1;
+            }
+            if step.status != Ready
+                || crate::block::waits_on(&job.metadata).is_some()
+                || crate::held_for_resources::held(step.status, &step.metadata).is_some()
+                || step
+                    .assignee_id
+                    .as_ref()
+                    .and_then(|id| id.parse::<ActorId>().ok())
+                    .is_some_and(|actor| actor.executor_kind() == ExecutorKind::Human)
+                || !matches!(
+                    expected_executor(step, step_types.get(&step.kind)),
+                    ExpectedExecutor::Agent | ExpectedExecutor::Automation
+                )
+            {
+                continue;
+            }
+            eligible_ready += 1;
+            match ready_since.get(&step.id.to_string()) {
+                Some(ready_at) => {
+                    let since = crate::block::cleared_at(&job.metadata)
+                        .map_or(*ready_at, |unblocked_at| unblocked_at.max(*ready_at));
+                    oldest = Some(oldest.map_or(since, |earlier| since.min(earlier)));
+                }
+                None => age_unread = true,
+            }
+        }
+    }
+    Some(serde_json::json!({
+        "eligible_ready": eligible_ready,
+        "active": active,
+        "oldest_eligible_since": oldest.filter(|_| !age_unread),
+    }))
+}
+
+/// The packets of `packets` standing at `spec` as its own queue counts
+/// them, predicate or tree address ([`at_station`]), or why they could
+/// not all be placed (backlog 98a38ff6). `protocols` caches each pinned
+/// Workflow row across the rows of one load read.
+async fn queue_members<'p, R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    reg: &Arc<dyn StationRegistry>,
+    spec: &StationSpec,
+    packets: &'p [(boss_core::job::Job, Vec<boss_core::job::Step>)],
+    protocols: &mut BTreeMap<(String, i32), crate::registry::WorkflowSpec>,
+) -> Result<Vec<&'p (boss_core::job::Job, Vec<boss_core::job::Step>)>, String> {
+    let inside = match tree_addresses(reg, spec).await {
+        Ok(inside) => inside,
+        Err(refused) => {
+            return Err(format!(
+                "the station tree could not be read: {}",
+                said(refused).await
+            ));
+        }
+    };
+    let mut members = Vec::new();
+    for packet in packets {
+        let (job, steps) = packet;
+        match at_station(state, spec, inside.as_ref(), job, steps, protocols).await {
+            Ok(true) => members.push(packet),
+            Ok(false) => {}
+            Err(refused) => {
+                return Err(format!(
+                    "packet {} could not be placed: {}",
+                    job.id,
+                    said(refused).await
+                ));
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// What a refusal said, status and body, so the reason travels as text
+/// into a field that is not itself a response.
+async fn said(refused: Response) -> String {
+    let status = refused.status();
+    match axum::body::to_bytes(refused.into_body(), 64 * 1024).await {
+        Ok(body) => format!("{status}: {}", String::from_utf8_lossy(&body)),
+        Err(e) => format!("{status} (its body could not be read: {e})"),
+    }
 }
 
 /// Whether `scope` reads every packet. A narrower one reads some of a
@@ -1098,33 +1535,80 @@ fn whole(scope: &JobScope) -> Result<(), String> {
 async fn open_runs<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     scope: &JobScope,
-) -> Result<Vec<(boss_core::job::Job, Vec<boss_core::job::Step>)>, String> {
+) -> Result<Vec<crate::station_feed::OpenFeedRun>, String> {
     whole(scope)?;
-    let filter = JobFilter {
-        kind: Some(crate::agent_budget::RUN_KIND.into()),
-        status: Some(JobStatus::Open),
-        scope: scope.clone(),
-        ..Default::default()
-    };
-    let runs = crate::list_every::list_every(state.jobs.as_ref(), &filter, MAX_LIMIT)
+    state
+        .jobs
+        .open_feed_runs()
         .await
-        .map_err(|e| e.to_string())?;
-    let ids: Vec<_> = runs.iter().map(|job| job.id).collect();
-    let mut steps: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    let read = state.jobs.list_steps_for_jobs(&ids).await;
-    for step in read.map_err(|e| e.to_string())? {
-        steps
-            .entry(*step.job_id.inner().as_uuid())
-            .or_default()
-            .push(step);
-    }
-    Ok(runs
+        .map_err(|error| error.to_string())
+}
+
+/// Every held car of `packets` the yard reads owed a repair
+/// ([`crate::yard::held_car_owed`] on the run its review step names), for
+/// the feeds to name beside their count, never in it (backlogs f70c4726,
+/// 6e5570d0): whole, or why it was not. A reviewer run the record does not
+/// hold makes the list unread, never a car not owed.
+async fn owed_repairs<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    scope: &JobScope,
+    packets: &[(boss_core::job::Job, Vec<boss_core::job::Step>)],
+) -> Result<Vec<crate::station_feed::OwedRepair>, String> {
+    whole(scope)?;
+    let held: Vec<(serde_json::Value, boss_core::job::JobId)> = packets
+        .iter()
+        .filter(|(job, _)| job.kind == crate::regions::CAR_KIND)
+        .map(|(job, steps)| {
+            serde_json::to_value(JobDetail::new(job.clone(), steps.clone()))
+                .map_err(|e| format!("car {}: {e}", job.id))
+        })
+        .filter_map(|car| match car {
+            Ok(car) if crate::car_release::held_review(&car).is_some() => {
+                let run = crate::car_release::dispatched_reviewer(&car).and_then(parse_job_id)?;
+                Some(Ok((car, run)))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<Result<_, _>>()?;
+    let ids: Vec<boss_core::job::JobId> = held.iter().map(|(_, run)| *run).collect();
+    let runs: BTreeMap<String, serde_json::Value> = state
+        .jobs
+        .get_jobs(&ids)
+        .await
+        .map_err(|e| format!("the reviewer runs: {e}"))?
         .into_iter()
         .map(|job| {
-            let steps = steps.remove(job.id.inner().as_uuid()).unwrap_or_default();
-            (job, steps)
+            let id = job.id.to_string();
+            serde_json::to_value(JobDetail::new(job, Vec::new()))
+                .map(|run| (id, run))
+                .map_err(|e| e.to_string())
         })
-        .collect())
+        .collect::<Result<_, _>>()?;
+    held.iter()
+        .filter_map(|(car, run)| {
+            let car_id = car.get("id").and_then(serde_json::Value::as_str)?;
+            let Some(run) = runs.get(&run.to_string()) else {
+                return Some(Err(format!(
+                    "car {car_id}: its reviewer run {run} is not in the record"
+                )));
+            };
+            (crate::yard::held_car_owed(car, run) == Some(crate::yard::HeldCarOwed::Repair)).then(
+                || {
+                    let text = |key: &str| {
+                        car.pointer(&format!("/metadata/{key}"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    };
+                    Ok(crate::station_feed::OwedRepair {
+                        car: car_id.to_string(),
+                        item: crate::car::build_packet(car).map(str::to_string),
+                        branch: text("branch"),
+                    })
+                },
+            )
+        })
+        .collect()
 }
 
 /// The window `GET /api/stations/flow` counts over when the caller
@@ -1571,26 +2055,13 @@ pub(super) async fn at_station<R: JobsRepository, B: EventBus>(
             })?;
         entry.insert(protocol);
     }
-    Ok(
-        crate::station_queue::addressed_here(&inside.members, &protocols[&key], steps)
-            || steps.iter().any(|step| {
-                matches!(
-                    step.status,
-                    boss_core::job::StepStatus::Ready | boss_core::job::StepStatus::Active
-                ) && crate::station_tree::claim_station(
-                    &inside.rows,
-                    Some(&protocols[&key]),
-                    job,
-                    step,
-                )
-                .is_some_and(|station| {
-                    station
-                        .id
-                        .as_ref()
-                        .is_some_and(|id| inside.members.contains(id))
-                })
-            }),
-    )
+    Ok(crate::station_queue::matches_addresses(
+        &inside.members,
+        &inside.rows,
+        &protocols[&key],
+        job,
+        steps,
+    ))
 }
 
 /// `GET /api/stations/{name}/queue` — the station's evaluated,
@@ -1602,20 +2073,78 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     CurrentUser(user): CurrentUser,
     Path(name): Path<String>,
 ) -> Response {
-    let reg = match stations_or_503(&state) {
-        Ok(r) => r,
+    let read = match evaluate_queue(&state, &user, &name).await {
+        Ok(read) => read,
         Err(r) => return r,
     };
+    let role_steps = role_queue_steps(&read.spec, &read.queue, &read.steps, &state.step_registry);
+    let held_for_resources = held_steps(&read.queue, &read.steps);
+    let aboard = aboard_members(&read.queue);
+    Json(QueueRead {
+        queue: &read.queue,
+        role_steps,
+        held_for_resources,
+        aboard,
+        release_phase: read.release_phase,
+    })
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct SummaryQuery {
+    head: Option<usize>,
+}
+
+/// `GET /api/stations/{name}/queue/summary?head=N` — the same queue, in
+/// what a floor draws of it ([`crate::station_summary`], backlog
+/// c66a9009): the whole read was 7.1 MB for the build station's 1366
+/// packets on 2026-12-01, and the floor took one per part after every
+/// burst of moves. The same membership, order, scope and refusals.
+pub(super) async fn station_queue_summary<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path(name): Path<String>,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    use crate::station_summary::{HEAD_DEFAULT, HEAD_LIMIT, summarize};
+    let head = query.head.unwrap_or(HEAD_DEFAULT);
+    if head > HEAD_LIMIT {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("head={head}: a summary's head is at most {HEAD_LIMIT} members"),
+        )
+            .into_response();
+    }
+    match evaluate_queue(&state, &user, &name).await {
+        Ok(read) => Json(summarize(&read.queue, &read.steps, head, read.now)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// One station's queue as this caller reads it: its members in order, and
+/// each member's steps as recorded, where the station reads steps.
+struct EvaluatedQueue {
+    spec: StationSpec,
+    queue: StationQueue,
+    steps: BTreeMap<String, Vec<boss_core::job::Step>>,
+    release_phase: Vec<crate::yard::DockReleaseRow>,
+    now: chrono::DateTime<chrono::Utc>,
+}
+
+async fn evaluate_queue<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    name: &str,
+) -> Result<EvaluatedQueue, Response> {
+    let reg = stations_or_503(state)?;
     // Authored first, then the projection. A station that /api/stations
     // lists must have a queue that answers, or the registry advertises
     // doors that open onto nothing — so the lookup consults exactly the
     // same two sources the listing does, in the same order, through the
     // one resolver the claim door also uses.
-    let row = match station_by_name(&state, reg, &name).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let today = boss_clock_client::now_from(&state.clock).await.date_naive();
+    let row = station_by_name(state, reg, name).await?;
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let today = now.date_naive();
 
     // Bind the self placeholder ONCE, here, before any packet is
     // compared — a per-actor station is one registry row whose queue
@@ -1625,32 +2154,26 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     // `data` and a 200 — the same bytes as "you have filed nothing",
     // a claim about the caller the server cannot make (backlog
     // c11e9d3c). It still never falls back to the unbound row.
-    let Some(spec) = row.bind_self(self_id(&user)) else {
-        return (
+    let Some(spec) = row.bind_self(self_id(user)) else {
+        return Err((
             StatusCode::UNAUTHORIZED,
             format!(
                 "station {name} is per-actor (@me) and this request names no actor to bind it to"
             ),
         )
-            .into_response();
+            .into_response());
     };
 
     // One policy path with /api/jobs: scope predicate → JobScope,
     // pushed into the adapter query — and a scope that admits nothing
     // is refused, not evaluated into an empty queue.
-    let predicate = match readable_predicate(&state, &user).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let scope = JobScope::from_predicate(&user, &predicate);
+    let predicate = readable_predicate(state, user).await?;
+    let scope = JobScope::from_predicate(user, &predicate);
 
     // Tree stations hold addressed work as well as their declared
     // predicate queue. A container's legacy tag never described its
     // protocol steps (5a2556fe), so it cannot narrow this read in SQL.
-    let inside = match tree_addresses(reg, &spec).await {
-        Ok(inside) => inside,
-        Err(r) => return r,
-    };
+    let inside = tree_addresses(reg, &spec).await?;
 
     // EVERY page of every read, to the total: this read once took one
     // MAX_LIMIT page and dropped the total, so past 1000 candidates the
@@ -1664,7 +2187,9 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
                 page.into_iter()
                     .filter(|job| seen.insert(job.id.to_string())),
             ),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+            }
         }
     }
 
@@ -1681,7 +2206,7 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     // 47 page-audit packets sat three days absent from the agent
     // station). One registry read per queue, only when steps are read.
     let active = if needs_steps {
-        active_rows(&state).await
+        active_rows(state).await
     } else {
         BTreeMap::new()
     };
@@ -1690,6 +2215,7 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     // decides membership, it is never shown as what the packet holds.
     let mut recorded: BTreeMap<String, Vec<boss_core::job::Step>> = BTreeMap::new();
     let mut protocols = BTreeMap::new();
+    let mut release_phase = Vec::new();
     for job in jobs {
         let steps = if needs_steps {
             // A failed read is NOT an empty step list. Taken as one
@@ -1700,16 +2226,21 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
             let steps = match state.jobs.list_steps(&job.id).await {
                 Ok(s) => s,
                 Err(e) => {
-                    return (
+                    return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!(
                             "cannot evaluate station {name} — steps of packet {} unreadable: {e}",
                             job.id
                         ),
                     )
-                        .into_response();
+                        .into_response());
                 }
             };
+            if name == "loading-dock"
+                && let Some(row) = crate::yard::dock_release_row_for(&spec.predicate, &job, &steps)
+            {
+                release_phase.push(row);
+            }
             let resolved = crate::agent_spec::resolved_steps(&steps, active.get(&job.kind));
             recorded.insert(job.id.to_string(), steps);
             resolved
@@ -1717,10 +2248,8 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
             Vec::new()
         };
         // The claim door asks this same function (1e7f5372).
-        match at_station(&state, &spec, inside.as_ref(), &job, &steps, &mut protocols).await {
-            Ok(true) => packets.push((job, steps)),
-            Ok(false) => {}
-            Err(r) => return r,
+        if at_station(state, &spec, inside.as_ref(), &job, &steps, &mut protocols).await? {
+            packets.push((job, steps));
         }
     }
 
@@ -1729,19 +2258,18 @@ pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'st
     let mut membership = spec.clone();
     membership.predicate = Default::default();
     let mut queue = evaluate_station(&membership, packets, today);
-    for (id, steps) in queue.steps.iter_mut() {
-        if let Some(as_recorded) = recorded.remove(id) {
-            *steps = as_recorded;
+    for (id, steps) in &mut queue.steps {
+        if let Some(as_recorded) = recorded.get(id) {
+            steps.clone_from(as_recorded);
         }
     }
-    let role_steps = role_queue_steps(&spec, &queue, &recorded, &state.step_registry);
-    let held_for_resources = held_steps(&queue, &recorded);
-    Json(QueueRead {
-        queue: &queue,
-        role_steps,
-        held_for_resources,
+    Ok(EvaluatedQueue {
+        spec,
+        queue,
+        steps: recorded,
+        release_phase,
+        now,
     })
-    .into_response()
 }
 
 #[derive(serde::Serialize)]
@@ -1752,6 +2280,29 @@ struct QueueRead<'a> {
     role_steps: BTreeMap<String, Vec<RoleQueueStep<'a>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     held_for_resources: BTreeMap<String, Vec<HeldStep<'a>>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    aboard: BTreeMap<String, &'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    release_phase: Vec<crate::yard::DockReleaseRow>,
+}
+
+/// The member cars an open train carries, each with the train that has it
+/// (backlog 5ea4b485), read through [`crate::car::aboard`], the predicate
+/// both station pulls pass such a car over by. Boarding leaves a car's
+/// review step ready, so without this the review station listed car
+/// 5c8007d3 as ready review work for the 40 minutes train 8703d1b9
+/// carried it (2026-12-14), and the review door refused it. Like a
+/// resource hold it is a state, not a place: order and membership are
+/// not touched, and a car the train leaves behind is named by none.
+fn aboard_members(queue: &StationQueue) -> BTreeMap<String, &str> {
+    queue
+        .data
+        .iter()
+        .filter_map(|job| {
+            let train = crate::car::aboard(&job.kind, &job.metadata)?;
+            Some((job.id.to_string(), train))
+        })
+        .collect()
 }
 
 /// One ready step of a member that could not get its resources.
@@ -1874,6 +2425,317 @@ pub(super) async fn create_station<R: JobsRepository + 'static, B: EventBus + 's
     }
 }
 
+/// Reserve an immutable version for a platform-admin seat. Resolve the
+/// authenticated ingress identity against current registry rows before
+/// asking policy. The caller's asserted role cannot reserve a version.
+pub(super) async fn stage_station_routing_draft<
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    estate: Option<axum::Extension<boss_core::machine_gate::VerifiedEstate>>,
+    Json(draft): Json<StationRouteSet>,
+) -> Response {
+    let actor = match routing_admin_seat(&state, user, estate.is_some(), "routing drafts").await {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let reg = match stations_or_503(&state) {
+        Ok(reg) => reg,
+        Err(response) => return response,
+    };
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    match reg.stage_routing_draft(&draft, &stamp).await {
+        Ok(event_id) => {
+            Json(serde_json::json!({"state": "draft", "event_id": event_id})).into_response()
+        }
+        Err(error) => station_err_response(error),
+    }
+}
+
+/// The canonical actor of a registered platform-admin seat over verified
+/// estate ingress with unrestricted workflow update. The caller's asserted
+/// role never counts: the seat's role is read from the current registry.
+async fn routing_admin_seat<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: boss_policy_client::User,
+    verified_estate: bool,
+    what: &str,
+) -> Result<boss_core::actor::ActorId, Response> {
+    use boss_core::actor::ActorId;
+    use boss_core::role_of_record::RoleLookupError;
+    use boss_core::roles::PLATFORM_ADMIN_ROLE;
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "idiomatic axum Response error; crate-wide Box<Response> cleanup tracked separately"
+    )]
+    let refuse = |status: StatusCode, why: String| Err((status, why).into_response());
+    if !verified_estate {
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            format!("{what} require verified estate ingress"),
+        );
+    }
+    if user.id.trim().is_empty() || user.id == boss_policy_client::User::ANONYMOUS_ID {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!("{what} require a named seat"),
+        );
+    }
+    let Some(roles) = &state.routing_draft_roles else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "routing role registry unavailable".into(),
+        );
+    };
+    let record = match roles.role_for(&user.id).await {
+        Ok(Some(record)) if record.role.as_deref() == Some(PLATFORM_ADMIN_ROLE) => record,
+        Ok(_) | Err(RoleLookupError::Ambiguous(_)) => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                format!("{what} require a registered platform-admin seat"),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not read the routing author's registry role");
+            return refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "routing role registry unavailable".into(),
+            );
+        }
+    };
+    let user = boss_policy_client::User {
+        id: record.actor_id,
+        role: PLATFORM_ADMIN_ROLE.into(),
+        ..user
+    };
+    let Some(actor @ (ActorId::Human(_) | ActorId::RegisteredAgent(_))) = user.ambient_actor()
+    else {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!("{what} require a human or agent seat"),
+        );
+    };
+    match state.policy.ask(&user, controls::UPDATE_WORKFLOW).await {
+        Ok(Decision::Allow {
+            scope: boss_policy_client::Scope::All,
+        }) => Ok(actor),
+        Ok(Decision::Allow { .. }) => refuse(
+            StatusCode::FORBIDDEN,
+            format!("{what} require unrestricted workflow update"),
+        ),
+        Ok(Decision::Deny { reason }) => refuse(StatusCode::FORBIDDEN, reason),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PublishStationRouting {
+    draft_event: uuid::Uuid,
+}
+
+/// `POST /api/stations/routing-drafts/{parent}/{version}/publish` — a
+/// registered platform-admin seat makes the exact draft its parent's live
+/// route set (aae79d4d). A draft routing into a protected destination is
+/// refused: only David's release activates it.
+pub(super) async fn publish_station_routing<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    estate: Option<axum::Extension<boss_core::machine_gate::VerifiedEstate>>,
+    Path((parent, version)): Path<(String, i32)>,
+    Json(body): Json<PublishStationRouting>,
+) -> Response {
+    let actor =
+        match routing_admin_seat(&state, user, estate.is_some(), "routing publications").await {
+            Ok(actor) => actor,
+            Err(response) => return response,
+        };
+    let reg = match stations_or_503(&state) {
+        Ok(reg) => reg,
+        Err(response) => return response,
+    };
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    match reg
+        .publish_routing(&parent, version, body.draft_event, &stamp)
+        .await
+    {
+        Ok(event_id) => Json(serde_json::json!({
+            "state": "live",
+            "event_id": event_id,
+            "standing_without_route": standing_without_route(&state, &parent).await,
+        }))
+        .into_response(),
+        Err(error) => station_err_response(error),
+    }
+}
+
+/// What a route set that just went live answers about the packets
+/// already standing at its parent with no route on (design a46cd727
+/// points 3 and 4): the publication moved none of them, so the publisher
+/// is told which. Read after the set is live, so a failed read cannot
+/// take the publication back; it says the set is live and the read
+/// failed, never that nobody stands there.
+async fn standing_without_route<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    parent: &str,
+) -> serde_json::Value {
+    match state.jobs.standing_without_route(parent).await {
+        Ok(standing) => serde_json::to_value(standing).unwrap_or_else(|error| {
+            serde_json::json!({"read_failed": format!("could not render the read: {error}")})
+        }),
+        Err(error) => serde_json::json!({
+            "read_failed": format!(
+                "the route set is live; the packets standing at `{parent}` were not read: {error}"
+            ),
+        }),
+    }
+}
+
+/// `GET /api/stations/{parent}/routes` — the parent's live route set and
+/// the receipt that published it; `live: null` when none was published.
+pub(super) async fn live_station_routes<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path(parent): Path<String>,
+) -> Response {
+    if let Err(response) = station_policy_check(&state, &user, controls::READ_WORKFLOW).await {
+        return response;
+    }
+    let reg = match stations_or_503(&state) {
+        Ok(reg) => reg,
+        Err(response) => return response,
+    };
+    match reg.live_routing(&parent).await {
+        Ok(Some((event_id, live))) => Json(serde_json::json!({
+            "parent": parent,
+            "live": live,
+            "event_id": event_id,
+        }))
+        .into_response(),
+        Ok(None) => Json(serde_json::json!({"parent": parent, "live": null})).into_response(),
+        Err(error) => station_err_response(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HoldStationRoutingPublication {
+    draft_event: uuid::Uuid,
+}
+
+/// Record a protected publication for the exact draft under station
+/// authoring policy. Only a held receipt is available through this door.
+pub(super) async fn hold_station_routing_publication<
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path((parent, version)): Path<(String, i32)>,
+    Json(body): Json<HoldStationRoutingPublication>,
+) -> Response {
+    if let Err(response) = station_policy_check(&state, &user, controls::UPDATE_WORKFLOW).await {
+        return response;
+    }
+    let Some(actor) = user.ambient_actor() else {
+        return (
+            StatusCode::FORBIDDEN,
+            "held routing publications need a named actor",
+        )
+            .into_response();
+    };
+    let reg = match stations_or_503(&state) {
+        Ok(reg) => reg,
+        Err(response) => return response,
+    };
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    match reg
+        .hold_routing_publication(&parent, version, body.draft_event, &stamp)
+        .await
+    {
+        Ok(event_id) => {
+            Json(serde_json::json!({"state": "held", "event_id": event_id})).into_response()
+        }
+        Err(error) => station_err_response(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReleaseStationRoutingPublication {
+    draft_event: uuid::Uuid,
+    /// The `ops-request` whose `approve` step David's passkey signed for
+    /// verb `release-held-parent-routing` and exactly this release.
+    approval: uuid::Uuid,
+}
+
+/// `POST /api/stations/routing-drafts/{parent}/{version}/release` — make
+/// a HELD route set live (D9(d) of design ac03ddee, aae79d4d). The
+/// authority is the passkey on the named approval, judged in the write's
+/// own transaction against `crate::publish_passkey::approvers()`, never
+/// the caller: `x-boss-user` is asserted by any machine-token holder, so
+/// the caller is held only to workflow update and recorded as the actor.
+pub(super) async fn release_station_routing_publication<
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path((parent, version)): Path<(String, i32)>,
+    Json(body): Json<ReleaseStationRoutingPublication>,
+) -> Response {
+    use crate::station_route_release::RoutingRelease;
+
+    if let Err(response) = station_policy_check(&state, &user, controls::UPDATE_WORKFLOW).await {
+        return response;
+    }
+    let Some(actor) = user.ambient_actor() else {
+        return (StatusCode::FORBIDDEN, "routing releases need a named actor").into_response();
+    };
+    let reg = match stations_or_503(&state) {
+        Ok(reg) => reg,
+        Err(response) => return response,
+    };
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    let approvers = crate::publish_passkey::approvers();
+    match reg
+        .release_routing_publication(
+            &parent,
+            version,
+            body.draft_event,
+            body.approval,
+            &approvers,
+            &stamp,
+        )
+        .await
+    {
+        Ok(RoutingRelease::Live {
+            event_id,
+            released_by,
+        }) => Json(serde_json::json!({
+            "state": "live",
+            "event_id": event_id,
+            "released_by": released_by,
+            "standing_without_route": standing_without_route(&state, &parent).await,
+        }))
+        .into_response(),
+        Ok(RoutingRelease::NotApproved(why)) => (
+            StatusCode::FORBIDDEN,
+            format!(
+                "approval {} is not David's release of `{parent}` routing v{version}: {why}. \
+                 A held route set goes live only on his passkey approval (D9(d)); nothing was \
+                 written",
+                body.approval
+            ),
+        )
+            .into_response(),
+        Err(error) => station_err_response(error),
+    }
+}
+
 /// `POST /api/stations/_validate` — author-time dry run. Lints a spec
 /// WITHOUT persisting, calling the same `stations::gate_publish` the
 /// publish path enforces, so an editor showing "no problems"
@@ -1906,9 +2768,15 @@ pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 
         Ok(ids) => ids,
         Err(e) => return station_err_response(e),
     };
-    let problems = crate::stations::gate_publish(&spec, &active, &registered)
+    let mut problems = crate::stations::gate_publish(&spec, &active, &registered)
         .err()
         .unwrap_or_default();
+    if spec.admits_with.is_some() {
+        match reg.admission_problem(&spec).await {
+            Ok(problem) => problems.extend(problem),
+            Err(e) => return station_err_response(e),
+        }
+    }
     (StatusCode::OK, Json(lint_result_json(&problems))).into_response()
 }
 
@@ -2104,6 +2972,34 @@ fn metadata_containment(
             .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tree_pull_pin_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preparation_skips_an_absent_exact_version_but_refuses_an_unreadable_registry() {
+        let kinds = crate::registry::InMemoryWorkflows::for_fixture();
+        let active = WorkflowSpec::platform_seed("fixture", "Fixture", "test", vec![], vec![]);
+        kinds.seed(active.clone()).unwrap();
+        let pins = BTreeSet::from([
+            (active.kind.clone(), active.version),
+            (active.kind.clone(), active.version + 1),
+        ]);
+        assert_eq!(
+            prepare_tree_protocols(&kinds, pins.clone()).await.unwrap(),
+            vec![active.clone()],
+        );
+
+        // The same second pin now answers a storage error, after the
+        // first one was successfully read. That is a refused preparation.
+        kinds.fail_version_read_after(&active.kind, 1);
+        assert!(matches!(
+            prepare_tree_protocols(&kinds, pins).await,
+            Err(JobsError::SelectionConflict(error)) if error.contains("unreadable")
+        ));
+    }
 }
 
 #[cfg(test)]

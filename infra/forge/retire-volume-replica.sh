@@ -85,18 +85,21 @@
 #     against diskStatus[].diskUUID), or the read cannot answer.
 #
 # THE PLAN (stdout; sha256 on stderr as `plan-sha256:`, since a hash
-# cannot be inside what it hashes) names the volume, its size, the three
-# settings that would let Longhorn trim, the replica to retire and its
-# disk's ledger, the count's path N -> N-1 and the floor, the replicas
+# cannot be inside what it hashes) names the volume and its uid, its
+# size, the three settings that would let Longhorn trim, the replica to
+# retire, its uid and its disk's ledger (the uids: review c08384ab — a
+# volume or replica recreated under its name after the approval is not
+# the object approved, and its plan hashes otherwise), the count's path N -> N-1 and the floor, the replicas
 # that remain and the growth their disks' ledgers admit, every step, and
 # every replica. No clock and no LIVE free space in the bytes. The count
 # and the replicas before are IN the bytes, so a second run of an applied
 # plan re-renders to a refusal: at most once.
 #
 # THE WRITE, in this order, each step only when the one before read back:
-#   1. one `kubectl patch volumes.longhorn.io --type=json` that TESTS
-#      spec.numberOfReplicas is still N and replaces it with N-1 — the
-#      compare-and-set set-volume-replicas makes;
+#   1. one `kubectl patch volumes.longhorn.io --type=json` that TESTS the
+#      volume's signed uid and that spec.numberOfReplicas is still N, and
+#      replaces it with N-1 — the compare-and-set set-volume-replicas
+#      makes;
 #   2. for BOSS_RETIRE_SETTLE_S (default 30) watch the replicas. If the
 #      named replica goes by anything else — gone, or still listed with
 #      its deletionTimestamp set, as a replica held by its finalizer reads
@@ -105,7 +108,15 @@
 #      reading healthy, the named replica is NOT deleted and nothing more
 #      is: the run exits 1 naming it. Otherwise, straight off the last
 #      read, the count, trim settings and robustness must still hold,
-#      then `kubectl delete replicas.longhorn.io <replica>` BY NAME.
+#      then ONE delete of the named replica whose DeleteOptions
+#      preconditions carry the uid and the resourceVersion that last read
+#      listed for it (review 6cb8e17b): the server deletes exactly the
+#      object judged, or refuses — a replica replaced under the same name,
+#      or written in any way (placed anew included) since that read, is
+#      not deleted. The plan refuses a replica read without either. The
+#      retained replicas and the volume's rule are other objects, which
+#      one delete cannot hold a condition on; the last read judged them
+#      immediately before, and the read-back judges them again.
 #      LOWER FIRST, THEN DELETE: Longhorn v1.11.3's replenish count
 #      (getReplenishReplicasCount) counts a replica still terminating, so
 #      a delete under a count of N would build a replacement the moment
@@ -328,9 +339,11 @@ facts() {
         --slurpfile nodes "$WORK/lhnodes.json" \
         --slurpfile op "$WORK/overprov.json" \
         --slurpfile ma "$WORK/minavail.json" \
-        --slurpfile ab "$WORK/autobalance.json" "$LONGHORN_LEDGER_JQ$STATE_JQ"'
+        --slurpfile ab "$WORK/autobalance.json" \
+        --slurpfile pl "$WORK/placement.json" "$LONGHORN_LEDGER_JQ$STATE_JQ"'
         def gibs: if . % 1073741824 == 0 then "\(. / 1073741824) GiB" else "~\(. / 1073741824 | floor) GiB" end;
         $v[0] as $V
+        | lh_rule($V; $pl[0]) as $rule
         | ($V.spec.size | lh_num) as $size
         | if $size == null then {size: null} else (
           ($op[0].value | lh_num) as $opct
@@ -338,7 +351,12 @@ facts() {
         | [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
         | lh_disks($nodes[0].items) as $all
         | [$all[] | . + {room: lh_room($opct), limit: lh_limit($opct)}] as $all
-        | ([$mine[] | select(.metadata.name == $rep)] | .[0] // null) as $R
+        # Where a copy is, as the rule counts it: its node, or its disk
+        # named <node>/<disk>.
+        | ($all | map(select(.uuid != null) | {key: .uuid, value: "\(.node)/\(.name)"}) | from_entries) as $dn
+        | def where: if $rule.place == "node" then (.spec.nodeID // "no node")
+                     else ($dn[.spec.diskID // ""] // "disk \(.spec.diskID // "none")") end;
+          ([$mine[] | select(.metadata.name == $rep)] | .[0] // null) as $R
         | [$mine[] | select(.metadata.name != $rep)] as $keep
         | trim_state($V; $mine; $nodes[0].items; $all; ($ab[0].value // "unreported" | tostring)) as $trim
         | ($keep | room_of($all; $opct; $mpct; $grow)) as $kd
@@ -348,6 +366,8 @@ facts() {
             | sort_by(.node) as $known
         | (if $R == null then null else ($R | disk_of($all)) end) as $rd
         | {size: $size, opct: $opct, mpct: $mpct,
+           rule: $rule,
+           vol_uid: ($V.metadata.uid // ""),
            size_gib: ($size | gibs),
            current: ($V.spec.numberOfReplicas // null),
            claim: (($V.status.kubernetesStatus // {}) as $k
@@ -366,18 +386,19 @@ facts() {
                            and (.spec.diskID | type) == "string" and (.spec.diskID | length) > 0
                            and any($all[]; .node == $r.spec.nodeID and .uuid == $r.spec.diskID)),
            nhealthy: ([$mine[] | select(lh_healthy)] | length),
-           distinct: ([$mine[] | select(lh_healthy) | .spec.nodeID] | unique | length),
+           distinct: ([$mine[] | select(lh_healthy) | lh_place($rule)] | unique | length),
            deleting: [$mine[] | select(lh_deleting) | .metadata.name],
            keep_healthy: ([$keep[] | select(lh_healthy)] | length),
-           keep_distinct: ([$keep[] | select(lh_healthy) | .spec.nodeID] | unique | length),
+           keep_distinct: ([$keep[] | select(lh_healthy) | lh_place($rule)] | unique | length),
            names: [$mine[] | .metadata.name],
            keep: [$keep[] | .metadata.name],
            keep_placements: [$keep[] | {name: .metadata.name, node: .spec.nodeID, disk: .spec.diskID}],
-           keep_nodes: ([$keep[] | .spec.nodeID // "no node"] | sort),
+           keep_nodes: ([$keep[] | where] | sort),
            replicas: [$mine[] | "replica \(.metadata.name) on \(.spec.nodeID // "no node") (disk \(.spec.diskID // "none")): \(state_of)\(if .metadata.name == $rep then " — TO RETIRE" else "" end)"],
            rep: (if $R == null then null
                  else {node: ($R.spec.nodeID // "no node"), disk: ($R.spec.diskID // "none"),
-                       healthy: ($R | lh_healthy), state: ($R | state_of)} end),
+                       healthy: ($R | lh_healthy), state: ($R | state_of),
+                       uid: ($R.metadata.uid // ""), rv: ($R.metadata.resourceVersion // "")} end),
            rep_line: (if $R == null then null
                       elif $rd == null or $rd.room == null then "disk \($R.spec.diskID // "none") on \($R.spec.nodeID // "no node"): the retired replica'"'"'s disk — no node reports its ledger"
                       else "disk \($R.spec.diskID) (\($rd.name) on \($rd.node)): the retired replica'"'"'s disk — \($rd | ledger_line($opct)); the retirement frees \($size) bytes of it" end),
@@ -402,6 +423,16 @@ render() {
     read_obj unread overprov.json settings.longhorn.io storage-over-provisioning-percentage -n "$LH"
     read_obj unread minavail.json settings.longhorn.io storage-minimal-available-percentage -n "$LH"
     read_obj unread autobalance.json settings.longhorn.io replica-auto-balance -n "$LH"
+    # The placement rule's settings (lh_rule, longhorn-ledger.sh; backlog
+    # f50996f0): whether this volume's copies count by node or by disk.
+    local s
+    for s in allow-empty-disk-selector-volume allow-empty-node-selector-volume \
+        replica-soft-anti-affinity replica-disk-soft-anti-affinity; do
+        read_obj unread "pl-$s.json" settings.longhorn.io "$s" -n "$LH"
+    done
+    jq -n '[inputs | {key: (.metadata.name // ""), value: (.value | tostring)}] | from_entries' \
+        "$WORK"/pl-*.json > "$WORK/placement.json" 2> "$WORK/placement.err" \
+        || unread "the placement settings would not parse: $(tr '\n' ' ' < "$WORK/placement.err")"
     if ! facts > "$WORK/facts.json"; then
         unread "Longhorn's answer would not parse: $(tr '\n' ' ' < "$WORK/facts.err")"
     fi
@@ -415,8 +446,25 @@ render() {
     case "$SIZE" in '' | *[!0-9]*) unread "volume $VOL reports no spec.size ('$SIZE')" ;; esac
     case "$N" in '' | *[!0-9]*) unread "volume $VOL reports no spec.numberOfReplicas ('$N')" ;; esac
     case "$OPCT$MPCT" in '' | *[!0-9]*) unread "Longhorn's storage-over-provisioning-percentage or storage-minimal-available-percentage did not read as a number" ;; esac
+    [ "$(q '.rule != null')" = true ] \
+        || unread "the placement settings did not read as true or false: $(jq -c . "$WORK/placement.json")"
+    RULE="$(jq -c .rule "$f")"
+    WORD="$(q .rule.place_word)"
+    PLACE="$(q .rule.place)"
     [ "$(q '.rep != null')" = true ] \
         || refuse "$REP is not a replica of $VOL — its replicas are: $(q '.replicas | join("; ")')"
+    # The delete is bound to the replica the last read judged, by its uid
+    # and resourceVersion (review 6cb8e17b); a read without them leaves
+    # nothing to bind it to, so there is nothing to sign.
+    local ident
+    for ident in uid:uid rv:resourceVersion; do
+        [ "$(q ".rep.${ident%%:*} | type == \"string\" and length > 0")" = true ] \
+            || refuse "the read of $REP names no metadata.${ident#*:} — its delete is bound to the replica judged by its uid and resourceVersion, and without one it cannot be; nothing is retired"
+    done
+    # The volume's uid is signed too (review c08384ab): the lower is bound
+    # to the volume the passkey approved, never to whatever holds the name.
+    [ "$(q '.vol_uid | type == "string" and length > 0')" = true ] \
+        || refuse "the read of $VOL names no metadata.uid — the plan signs the volume by its uid, and the lower tests it, so without one there is nothing to bind; nothing is retired"
     [ "$(q .state)" = attached ] \
         || refuse "$VOL is $(q .state), not attached — only an attached volume reports the health this retirement stands on"
     n_reps="$(q .n)"
@@ -433,18 +481,18 @@ render() {
             RESUME=1
             N="$n_reps"
         else
-            refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct node(s) — a count its replicas do not match is no count to lower; resuming requires exactly one extra healthy replica on a distinct node, robustness healthy: $(q '.replicas | join("; ")')"
+            refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct ${PLACE}(s) — a count its replicas do not match is no count to lower; resuming requires exactly one extra healthy replica on a distinct $PLACE, robustness healthy: $(q '.replicas | join("; ")')"
         fi
     fi
     [ "$(q '.deleting | length')" -eq 0 ] \
         || refuse "$(q '.deleting | join(", ")') is being deleted already — a volume mid-removal is no volume to remove from: $(q '.replicas | join("; ")')"
     if [ "$(q .keep_healthy)" != "$((N - 1))" ] || [ "$(q .keep_distinct)" != "$((N - 1))" ]; then
-        refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct node(s) — every replica but the one retired must be healthy, one per node, or retiring it leaves fewer healthy than the count: $(q '.replicas | join("; ")')"
+        refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct ${PLACE}(s) — every replica but the one retired must be healthy, one per $PLACE, or retiring it leaves fewer healthy than the count: $(q '.replicas | join("; ")')"
     fi
     if [ "$(q .rep.healthy)" = true ]; then
         MODE=retire
         [ "$nh" = "$N" ] && [ "$dist" = "$N" ] \
-            || refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct node(s) — two share a node: $(q '.replicas | join("; ")')"
+            || refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy on $dist distinct ${PLACE}(s) — two share a $PLACE: $(q '.replicas | join("; ")')"
         [ "$rob" = healthy ] \
             || refuse "$VOL reads robustness $rob with every replica healthy — only a healthy volume retires a healthy copy: $(q '.replicas | join("; ")')"
     else
@@ -479,6 +527,13 @@ render() {
     {
         echo "plan: retire-volume-replica"
         echo "volume: $VOL"
+        # The uids of the two objects the write changes are in the signed
+        # bytes (review c08384ab): a volume or replica deleted and
+        # recreated under its name after the approval is another object,
+        # and re-renders to a hash the write refuses before its first
+        # patch. Their resourceVersions are not — status churn would spend
+        # the approval — and are write-time preconditions instead.
+        echo "volume uid: $(q .vol_uid)"
         echo "claim: $(q .claim)"
         echo "size: $SIZE bytes ($(q .size_gib))"
         echo "state: $(q .state)$( [ -n "$(q .on)" ] && echo " on $(q .on)")"
@@ -494,13 +549,15 @@ render() {
         else
             echo "retire: replica $REP on $(q .rep.node) (disk $(q .rep.disk)): $(q .rep.state) — the one replica not healthy now; it may rebuild healthy before the delete, which then costs that healthy copy (the door back down after a raised count)"
         fi
+        echo "retire uid: $(q .rep.uid)"
         if [ "$RESUME" -eq 1 ]; then
             echo "numberOfReplicas: $DOWN -> $DOWN — the floor is $FLOOR, and never below 2"
-            echo "replicas before: $N healthy replicas on $N distinct nodes; one named removal remains"
+            echo "replicas before: $N healthy replicas on $N $WORD; one named removal remains"
         else
             echo "numberOfReplicas: $N -> $DOWN — the floor is $FLOOR, and never below 2"
         fi
-        echo "remain: $DOWN healthy replicas on $DOWN distinct nodes ($(q '.keep_nodes | join(", ")'))"
+        echo "placement: $(q '.rule | "diskSelector \(.sel | tojson), same-node copies \(if .node_soft then "allowed" else "refused" end), same-disk copies \(if .disk_soft then "allowed" else "refused" end) — copies count on \(.place_word)"')"
+        echo "remain: $DOWN healthy replicas on $DOWN $WORD ($(q '.keep_nodes | join(", ")'))"
         if [ "$MODE" = retire ]; then
             echo "after: every remaining replica's disk admits the volume's growth by at least $GIB bytes (1 GiB); their ledgers admit growth to $(q .after_fit) bytes ($(q .after_fit_gib))"
             echo "physical space: each remaining disk's live storageAvailable holds that growth by ValidateDiskAvailableForExpansion and IsSchedulableToDisk (Longhorn v1.11.3) — judged at this render and again at the write's and the read-back's; the figures ride stderr, not these bytes"
@@ -508,14 +565,14 @@ render() {
             echo "after: the retired replica is not healthy, so the room on the remaining disks is not a bound; their ledgers admit growth to $(q .after_fit) bytes ($(q .after_fit_gib))"
         fi
         if [ "$RESUME" -eq 1 ]; then
-            echo "resume: count already lowered to $DOWN, with $N healthy replicas on $N distinct nodes — a new plan and approval, never the old authorization"
+            echo "resume: count already lowered to $DOWN, with $N healthy replicas on $N $WORD — a new plan and approval, never the old authorization"
             echo "step 1: kubectl patch volumes.longhorn.io $VOL -n $LH --type=json — test-only: spec.numberOfReplicas is still $DOWN; no replace and no further lower"
         else
             echo "step 1: kubectl patch volumes.longhorn.io $VOL -n $LH --type=json — test that spec.numberOfReplicas is still $N, replace it with $DOWN"
         fi
         echo "before delete: re-read spec.numberOfReplicas $DOWN, the named and remaining replicas on their signed nodes and disks, data locality disabled, replica auto-balance disabled, no eviction, and robustness $( [ "$MODE" = retire ] && echo healthy || echo 'healthy or degraded') — an unreadable judgement stops the run"
-        echo "step 2: watch the replicas for ${SETTLE_S}s: if $REP goes by anything else, nothing is deleted; if any other replica goes, a new one appears or another stops reading healthy, $REP is NOT deleted and the run stops naming it; otherwise kubectl delete replicas.longhorn.io $REP -n $LH (lowered first: a replica deleted under a count of $N is replaced once its finalizer clears)"
-        echo "step 3: read back for up to ${READBACK_S}s: $REP gone, spec.numberOfReplicas $DOWN, exactly the $DOWN replicas below but $REP, each healthy, on $DOWN distinct nodes, robustness healthy$( [ "$MODE" = retire ] && echo ", and every remaining disk with room for the next GiB")"
+        echo "step 2: watch the replicas for ${SETTLE_S}s: if $REP goes by anything else, nothing is deleted; if any other replica goes, a new one appears or another stops reading healthy, $REP is NOT deleted and the run stops naming it; otherwise kubectl delete replicas.longhorn.io $REP -n $LH, preconditioned on the uid and resourceVersion that last read lists for it, so a replica replaced or written since is not deleted (lowered first: a replica deleted under a count of $N is replaced once its finalizer clears)"
+        echo "step 3: read back for up to ${READBACK_S}s: $REP gone, spec.numberOfReplicas $DOWN, exactly the $DOWN replicas below but $REP, each healthy, on $DOWN $WORD, robustness healthy$( [ "$MODE" = retire ] && echo ", and every remaining disk with room for the next GiB")"
         echo
         echo "== replicas of $VOL ($(q .n)) =="
         q '.replicas[]'
@@ -539,7 +596,7 @@ fi
 # --- the write --------------------------------------------------------------
 if [ "$HASH" != "$APPROVED" ]; then
     cat "$WORK/plan" >&2
-    refuse "today's plan for $VOL (above) hashes to $HASH, not the approved plan $APPROVED — its count, its replicas, a setting or a disk's ledger moved since the plan was signed (or this plan already ran). Nothing was changed; render and approve it again"
+    refuse "today's plan for $VOL (above) hashes to $HASH, not the approved plan $APPROVED — the volume's or the replica's uid (one recreated under its name), its count, its replicas, a setting or a disk's ledger moved since the plan was signed (or this plan already ran). Nothing was changed; render and approve it again"
 fi
 cat "$WORK/plan"
 echo
@@ -547,6 +604,8 @@ ORIG="$(jq -c '.names' "$WORK/planned.json")"
 KEEP="$(jq -c '.keep' "$WORK/planned.json")"
 KEEP_PLACEMENTS="$(jq -c '.keep_placements' "$WORK/planned.json")"
 REP_PLACEMENT="$(jq -c '.rep | {node, disk}' "$WORK/planned.json")"
+REP_UID="$(jq -r '.rep.uid' "$WORK/planned.json")"
+VOL_UID="$(jq -r '.vol_uid' "$WORK/planned.json")"
 
 # cas <from> <to> — the compare-and-set on spec.numberOfReplicas.
 cas() {
@@ -558,6 +617,11 @@ cas() {
     fi
     if [ -n "$LOWER_CONTEXT" ]; then
         patch="$(jq -c --argjson patch "$patch" '[{op:"test",path:"/metadata/uid",value:.volume_uid}] + $patch' "$LOWER_CONTEXT")" || return 1
+    else
+        # The signed volume uid (review c08384ab): the hash proved it
+        # before this write, and the server proves it AT the write, so a
+        # volume recreated in between is not lowered.
+        patch="$(jq -c -n --argjson patch "$patch" --arg uid "$VOL_UID" '[{op:"test",path:"/metadata/uid",value:$uid}] + $patch')" || return 1
     fi
     # shellcheck disable=SC2086 # K is one line the door prints to be word-split
     $K patch volumes.longhorn.io "$VOL" -n "$LH" --type=json --request-timeout=20s \
@@ -571,8 +635,14 @@ cas() {
 snapshot() {
     local r shape
     : > "$WORK/snap.why"
-    for r in "volumes.longhorn.io $VOL:s-vol.json" "replicas.longhorn.io:s-reps.json" "nodes.longhorn.io:s-nodes.json" "settings.longhorn.io replica-auto-balance:s-ab.json"; do
-        case "${r##*:}" in s-vol.json) shape=volume;; s-ab.json) shape=setting;; *) shape=list;; esac
+    rm -f "$WORK"/s-pl-*.json
+    # The placement rule's four settings are read again with the volume
+    # (review c5c5ffd2): the rule the plan was signed with is only the rule
+    # to count by while the volume still has it.
+    for r in "volumes.longhorn.io $VOL:s-vol.json" "replicas.longhorn.io:s-reps.json" "nodes.longhorn.io:s-nodes.json" "settings.longhorn.io replica-auto-balance:s-ab.json" \
+        "settings.longhorn.io allow-empty-disk-selector-volume:s-pl-1.json" "settings.longhorn.io allow-empty-node-selector-volume:s-pl-2.json" \
+        "settings.longhorn.io replica-soft-anti-affinity:s-pl-3.json" "settings.longhorn.io replica-disk-soft-anti-affinity:s-pl-4.json"; do
+        case "${r##*:}" in s-vol.json) shape=volume;; s-ab.json | s-pl-*.json) shape=setting;; *) shape=list;; esac
         # shellcheck disable=SC2086
         if ! $K get ${r%%:*} -n "$LH" -o json --request-timeout=30s > "$WORK/${r##*:}" 2> "$WORK/snap.err" \
             || ! typed_doc_file "$WORK/${r##*:}" "$shape" 2>> "$WORK/snap.err"; then
@@ -580,21 +650,38 @@ snapshot() {
             return 1
         fi
     done
+    if ! jq -n '[inputs | {key: (.metadata.name // ""), value: (.value | tostring)}] | from_entries' \
+            "$WORK"/s-pl-*.json > "$WORK/s-placement.json" 2> "$WORK/snap.err"; then
+        echo "the placement settings would not parse: $(tr '\n' ' ' < "$WORK/snap.err" | cut -c1-200)" > "$WORK/snap.why"
+        return 1
+    fi
     jq -n --arg vol "$VOL" --arg rep "$REP" --argjson orig "$ORIG" --argjson keep "$KEEP" --argjson placements "$KEEP_PLACEMENTS" \
-        --argjson rep_placement "$REP_PLACEMENT" \
+        --argjson rep_placement "$REP_PLACEMENT" --arg rep_uid "$REP_UID" \
         --argjson opct "$OPCT" --argjson mpct "$MPCT" --argjson grow "$GIB" \
+        --argjson rule "$RULE" \
         --slurpfile v "$WORK/s-vol.json" --slurpfile reps "$WORK/s-reps.json" --slurpfile nodes "$WORK/s-nodes.json" \
-        --slurpfile ab "$WORK/s-ab.json" \
+        --slurpfile ab "$WORK/s-ab.json" --slurpfile pl "$WORK/s-placement.json" \
         "$LONGHORN_LEDGER_JQ$STATE_JQ"'
-        [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
+        # The placement rule of the volume NOW: null when a setting does not
+        # read true or false. Every count below is by the signed rule, so
+        # it stands only while the two are the same.
+        lh_rule($v[0]; $pl[0]) as $live
+        | [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
         | [$mine[] | select(lh_healthy)] as $h
         | [$mine[] | .metadata.name] as $names
         | [lh_disks($nodes[0].items)[] | . + {room: lh_room($opct), limit: lh_limit($opct)}] as $all
-        | ([$mine[] | select(.metadata.name != $rep)] | room_of($all; $opct; $mpct; $grow)) as $kd
+        # Counted by the rule the plan was signed with: node, or disk.
+        | ($all | map(select(.uuid != null) | {key: .uuid, value: "\(.node)/\(.name)"}) | from_entries) as $dn
+        | def where: if $rule.place == "node" then (.spec.nodeID // "no node")
+                     else ($dn[.spec.diskID // ""] // "disk \(.spec.diskID // "none")") end;
+          ([$mine[] | select(.metadata.name != $rep)] | room_of($all; $opct; $mpct; $grow)) as $kd
         | {spec: ($v[0].spec.numberOfReplicas // "unreported"),
+           rule_match: ($live != null and $live == $rule),
+           rule_now: (if $live == null then "unread: a placement setting did not read as true or false"
+                      else "\($live.place_word) (same-node copies \(if $live.node_soft then "allowed" else "refused" end), diskSelector \($live.sel | tojson))" end),
            robustness: ($v[0].status.robustness // "unreported"),
            trim: trim_state($v[0]; $mine; $nodes[0].items; $all; ($ab[0].value // "unreported" | tostring)),
-           keep_distinct: ([$mine[] | select(.metadata.name != $rep and lh_healthy) | .spec.nodeID] | unique | length),
+           keep_distinct: ([$mine[] | select(.metadata.name != $rep and lh_healthy) | lh_place($rule)] | unique | length),
            names: $names,
            keep_exact: ($names == $keep),
            keep_placements_match: ([$mine[] | select(.metadata.name != $rep)
@@ -603,12 +690,22 @@ snapshot() {
            # A stable CR name does not authorize deleting it elsewhere.
            rep_placement_match: any($mine[]; .metadata.name == $rep and
                                    {node: .spec.nodeID, disk: .spec.diskID} == $rep_placement),
+           # The object the delete is bound to (review 6cb8e17b): the uid
+           # the plan read, and the resourceVersion of THIS read, which the
+           # delete carries as its preconditions.
+           rep_identity: ([$mine[] | select(.metadata.name == $rep)] as $r
+                          | if ($r | length) == 1
+                               and ($r[0].metadata.uid | type) == "string" and $r[0].metadata.uid == $rep_uid
+                               and ($r[0].metadata.resourceVersion | type) == "string"
+                               and ($r[0].metadata.resourceVersion | length) > 0
+                            then {uid: $r[0].metadata.uid, rv: $r[0].metadata.resourceVersion}
+                            else null end),
            rep_present: ($names | index($rep) != null),
            # A replica being torn down stamps its deletionTimestamp and is
            # held on a finalizer: leaving, though still listed.
            rep_leaving: ([$mine[] | select(.metadata.name == $rep and lh_deleting)] != []),
            nhealthy: ($h | length),
-           healthy_nodes: ([$h[] | .spec.nodeID // "no node"] | unique),
+           healthy_nodes: ([$h[] | where] | unique),
            others_gone: [$orig[] | select(. != $rep) | . as $n
                          | select(($names | index($n) == null)
                                   or ([$mine[] | select(.metadata.name == $n and lh_deleting)] != []))],
@@ -647,7 +744,9 @@ while :; do
     if ! judgement="$(jq -er --arg mode "$MODE" --argjson down "$DOWN" '
         if (.others_gone | length) > 0 then "others-gone"
         elif .rep_present == false or .rep_leaving == true then "named-left"
+        elif .rep_identity == null then "named-replaced"
         elif (.others_unwell | length) > 0 or (.new | length) > 0 then "replicas-moved"
+        elif .rule_match != true then "rule-moved"
         elif .spec != $down or .keep_distinct != $down or .keep_placements_match != true
              or .rep_placement_match != true
              or .trim.locality != "disabled" or .trim.autobalance != "disabled"
@@ -666,8 +765,14 @@ while :; do
         echo "$ME: something other than this run removed (or is removing) $REP on the lowered count — nothing to delete"
         break
     fi
+    if [ "$judgement" = named-replaced ]; then
+        fail "after spec.numberOfReplicas was lowered to $DOWN, the replica listed as $REP is not the one the plan read (uid $REP_UID), or reads no resourceVersion to bind a delete to — $REP is NOT deleted; the lowered count stands. Read it again with plan-a-volume-replica-retirement"
+    fi
     if [ "$judgement" = replicas-moved ]; then
         fail "after spec.numberOfReplicas was lowered to $DOWN, $VOL no longer holds the replicas it was signed with (not healthy: $(none .others_unwell); new: $(none .new); healthy on $(none .healthy_nodes)) — $REP is NOT deleted, and nothing more is. Read it again with plan-a-volume-replica-retirement"
+    fi
+    if [ "$judgement" = rule-moved ]; then
+        fail "after spec.numberOfReplicas was lowered to $DOWN, the placement rule of $VOL is no longer the one the plan was signed with (signed: copies count on $WORD; now: $(n .rule_now)) — the copies it keeps are not judged by a rule the volume still has, so $REP is NOT deleted; the lowered count stands. Read it again with plan-a-volume-replica-retirement"
     fi
     [ "$judgement" = safe ] || fail "the count, signed replica placements, remaining distinct healthy replicas, trim settings or robustness moved before deleting $REP: $(cat "$WORK/now.json") — $REP is NOT deleted; the lowered count stands. Read the volume again with plan-a-volume-replica-retirement"
     [ $(($(date -u +%s) - start)) -ge "$SETTLE_S" ] && break
@@ -676,42 +781,56 @@ done
 if [ -z "$trimmed" ]; then
     lower_guard before-delete || fail "the lower door's fresh runtime witness refused; the lowered count stands and the named replica is NOT deleted"
     # Straight off the read above: every replica but the named one
-    # healthy, the named one still there.
-    # shellcheck disable=SC2086
+    # healthy, the named one still there. The delete is bound to the
+    # object that read judged — its uid and resourceVersion ride as the
+    # DeleteOptions preconditions (review 6cb8e17b), so a replica replaced
+    # or written since is refused by the server, never deleted by name.
+    if [ -z "$LOWER_CONTEXT" ]; then
+        jq -c '{apiVersion: "v1", kind: "DeleteOptions",
+                preconditions: {uid: .rep_identity.uid, resourceVersion: .rep_identity.rv}}
+               | select(.preconditions.uid != null and .preconditions.resourceVersion != null)' \
+            "$WORK/now.json" > "$WORK/delete-options.json" 2> "$WORK/delete.err" \
+            && [ -s "$WORK/delete-options.json" ] \
+            || fail "the last read gives no uid and resourceVersion to bind the delete of $REP to — $REP is NOT deleted; the lowered count stands. Read the volume again with plan-a-volume-replica-retirement"
+        KI="$(ops_kubectl --stdin)"
+    fi
     delete_named() {
         if [ -n "$LOWER_CONTEXT" ]; then
             python3 "$HERE/lower-volume-replicas.py" --delete "$LOWER_CONTEXT"
         else
-            # shellcheck disable=SC2086
-            $K delete replicas.longhorn.io "$REP" -n "$LH" --wait=false --request-timeout=20s
+            # shellcheck disable=SC2086 # KI is one line the door prints to be word-split
+            $KI delete --raw "/apis/longhorn.io/v1beta2/namespaces/$LH/replicas/$REP" -f - \
+                --request-timeout=20s < "$WORK/delete-options.json"
         fi
     }
     if ! delete_named > "$WORK/delete.out" 2> "$WORK/delete.err"; then
         sed 's/^/    /' "$WORK/delete.err" >&2
-        fail "kubectl delete replicas.longhorn.io $REP did not succeed (its words above) — spec.numberOfReplicas is $DOWN with $N replicas, $REP among them; read the volume again with plan-a-volume-replica-retirement"
+        fail "the delete of $REP, preconditioned on the uid and resourceVersion its last read listed, did not succeed (its words above): a precondition the server refused means $REP is NOT deleted, and any other failure leaves the delete's effect unread. spec.numberOfReplicas is $DOWN; read the volume again with plan-a-volume-replica-retirement before anything else"
     fi
     sed 's/^/    /' "$WORK/delete.out"
-    echo "$ME: deleted $REP — reading it back (up to ${READBACK_S}s: $REP gone, $DOWN healthy replicas on $DOWN distinct nodes)"
+    echo "$ME: deleted $REP — reading it back (up to ${READBACK_S}s: $REP gone, $DOWN healthy replicas on $DOWN $WORD)"
 fi
 
 # --- step 3: read back -----------------------------------------------------------
 start="$(date -u +%s)"
 while :; do
     if snapshot; then
+        # Counted on the places of the signed rule, so proven only while the
+        # volume still has that rule (review c5c5ffd2).
         if [ "$(n .rep_present)" = false ] && [ "$(n .spec)" = "$DOWN" ] && [ "$(n .keep_exact)" = true ] \
-            && [ "$(n .keep_placements_match)" = true ] \
+            && [ "$(n .keep_placements_match)" = true ] && [ "$(n .rule_match)" = true ] \
             && [ "$(n .nhealthy)" = "$DOWN" ] && [ "$(n '.healthy_nodes | length')" = "$DOWN" ] \
             && [ "$(n .robustness)" = healthy ]; then
             if [ "$MODE" = retire ]; then
                 if ! jq_doc_file "$WORK/now.json" || ! jq -e '.short | type == "array" and length == 0' "$WORK/now.json" > "$WORK/room.out" 2> "$WORK/room.err"; then
                     cat "$WORK/room.err" >&2
-                    fail "$REP is gone and $VOL has $DOWN healthy replicas on $DOWN distinct nodes ($(n '.healthy_nodes | join(", ")')), but NOT every remaining replica's disk has proven room for the next GiB of growth now: $(n '.short | join("; ")'). The retirement stands; the growth it was for does not fit yet"
+                    fail "$REP is gone and $VOL has $DOWN healthy replicas on $DOWN $WORD ($(n '.healthy_nodes | join(", ")')), but NOT every remaining replica's disk has proven room for the next GiB of growth now: $(n '.short | join("; ")'). The retirement stands; the growth it was for does not fit yet"
                 fi
             fi
-            echo "$ME: $VOL has $DOWN healthy replicas on $DOWN distinct nodes ($(n '.healthy_nodes | join(", ")')) — $REP is gone — read back: spec.numberOfReplicas=$DOWN, robustness healthy (after $(($(date -u +%s) - start))s)"
+            echo "$ME: $VOL has $DOWN healthy replicas on $DOWN $WORD ($(n '.healthy_nodes | join(", ")')) — $REP is gone — read back: spec.numberOfReplicas=$DOWN, robustness healthy (after $(($(date -u +%s) - start))s)"
             exit 0
         fi
-        why="$REP $(if [ "$(n .rep_present)" = true ]; then echo "still present"; else echo gone; fi), spec.numberOfReplicas $(n .spec), robustness $(n .robustness), healthy on $(none .healthy_nodes), replicas $(none .names) (planned to remain: $(jq -r 'join(", ")' <<<"$KEEP")); not healthy: $(none .others_unwell)"
+        why="$REP $(if [ "$(n .rep_present)" = true ]; then echo "still present"; else echo gone; fi), spec.numberOfReplicas $(n .spec), robustness $(n .robustness), placement rule $(if [ "$(n .rule_match)" = true ]; then echo "as signed ($WORD)"; else echo "MOVED from the signed $WORD to $(n .rule_now)"; fi), healthy on $(none .healthy_nodes), replicas $(none .names) (planned to remain: $(jq -r 'join(", ")' <<<"$KEEP")); not healthy: $(none .others_unwell)"
     else
         why="$(cat "$WORK/snap.why")"
     fi

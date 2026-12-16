@@ -39,6 +39,7 @@
 // says so.
 
 import { fetchRemote, type Remote } from '../data/remote';
+import { priorityNumber } from '../jobs/priority';
 import { parseJob, type Job, type Step } from '../jobs/types';
 import { lensNow, waitedText, type StepWaits } from '../jobs/queueAge';
 
@@ -158,11 +159,13 @@ export function parseJobsPage(raw: unknown): JobsPage {
       || (env.data.length === 0 && env.total !== 0)) {
     throw new Error('the department jobs read answered an invalid counted envelope');
   }
+  // A priority is today's stored word or the number 0..1000 the next car
+  // serves (design 67f17da0 D1, car 2b-2b-1): a string alone refused it.
   const rows = env.data.map((rawRow) => {
     const row = parseJob('the department jobs read', rawRow);
     if (!row.id.trim() || typeof row.kind !== 'string' || !row.kind.trim() || typeof row.title !== 'string'
         || !['draft', 'open', 'closed', 'cancelled'].includes(row.status)
-        || typeof row.priority !== 'string' || typeof row.opened_on !== 'string' || !row.opened_on.trim()
+        || (typeof row.priority !== 'string' && priorityNumber(row.priority) === null) || typeof row.opened_on !== 'string' || !row.opened_on.trim()
         || (row.closed_on !== null && typeof row.closed_on !== 'string')
         || typeof row.subject.id !== 'string' || !row.subject.id.trim()
         || typeof row.subject.subject_kind !== 'string' || !row.subject.subject_kind.trim()

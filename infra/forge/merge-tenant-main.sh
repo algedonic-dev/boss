@@ -198,7 +198,7 @@ render() {
     g log --reverse --format='%H %s' "$MAIN..$MERGE"
     echo
     echo "== merges, and how each was resolved =="
-    local merges c parents p1 p2 auto names
+    local merges c parents p1 p2 auto names mt_rc
     merges=$(g rev-list --reverse --merges "$MAIN..$MERGE")
     [ -n "$merges" ] || echo "none — every commit is a plain commit"
     for c in $merges; do
@@ -209,8 +209,16 @@ render() {
         echo "  parent 2: $p2"
         # merge-tree exits 1 on a conflict and still writes the tree it
         # would have produced, markers included — that tree is the
-        # baseline the resolution is judged against.
-        auto=$(g merge-tree --write-tree --name-only --no-messages "$p1" "$p2" || true)
+        # baseline the resolution is judged against. Any OTHER exit (128:
+        # a bad object, a repo it cannot read) wrote no tree, and used to
+        # read as "clean" below (backlog f280dd01 item 2): a failure,
+        # never a plan.
+        mt_rc=0
+        auto=$(g merge-tree --write-tree --name-only --no-messages "$p1" "$p2") || mt_rc=$?
+        case "$mt_rc" in
+            0 | 1) ;;
+            *) fail "git merge-tree of merge $c's parents exited $mt_rc, so the automatic merge its resolution is judged against was never computed; no plan is rendered from a merge that was not read" ;;
+        esac
         names=$(tail -n +2 <<< "$auto" | sed '/^$/d' | sort -u)
         if [ -z "$names" ]; then
             echo "  clean — the automatic merge had no conflict"

@@ -203,6 +203,25 @@ export function mergeStepMetadata(
   );
 }
 
+/// One POST per click. Repeating an ambiguous withdrawal could reach
+/// another stamp for the same role, so it uses writeStep's POST rule.
+export function withdrawStepSignature(
+  jobId: string,
+  stepId: string,
+  role: string,
+): Promise<StepWriteResult> {
+  return writeStep(
+    `/api/jobs/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/sign-offs/withdrawals`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    },
+  );
+}
+
 /// A step write that carries METADATA, through the two doors (backlog
 /// e39a9d2a): the metadata keys through the step merge door
 /// ([`mergeStepMetadata`]), then everything else — status, notes,

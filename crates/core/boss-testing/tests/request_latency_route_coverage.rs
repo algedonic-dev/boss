@@ -111,6 +111,27 @@ const NON_PACKET_WRITES: &[(&str, &str, &str)] = &[
         "/api/jobs/step-plugins/{kind}/retire",
         "retire supporting registry version",
     ),
+    // A lifecycle observer grant: one root_lifecycle_observer_grants row
+    // and its fact (design 38d4db5b Q2, backlog 7bfa8db1), no Job or Step.
+    (
+        "POST",
+        "/api/jobs/observer-grants",
+        "record a lifecycle observer grant",
+    ),
+    // A lifecycle attestation: one root_lifecycle_attestations row, its
+    // pin and its fact (design 89530c55, backlog 7bfa8db1), no Job or Step.
+    (
+        "POST",
+        "/api/jobs/root-attestations",
+        "file a lifecycle attestation",
+    ),
+    // A factory seat's launch record: one root_factory_pod_launches row
+    // and its fact (design b1a57de0, backlog 7bfa8db1), no Job or Step.
+    (
+        "POST",
+        "/api/jobs/root-launches",
+        "file a factory seat launch record",
+    ),
 ];
 
 fn missing(routes: &Routes, classify: impl Fn(&str, &str) -> Option<Class>) -> Vec<String> {

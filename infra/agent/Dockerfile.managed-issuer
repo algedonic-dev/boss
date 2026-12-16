@@ -1,0 +1,22 @@
+# Optional source recipe, never the default OSS runtime. The publisher must
+# qualify BOTH immutable linux/amd64 platform-image inputs and this exact recipe.
+ARG AGENT_IMAGE
+ARG BOSS_RUNTIME_IMAGE
+FROM ${AGENT_IMAGE} AS issuer-software
+USER 0:0
+# Passed from image-witness.py source_inputs, never a second version constant.
+ARG CODEX_REQUIRED_VERSION
+COPY infra/agent/managed-issuer-runtime.py /tmp/managed-issuer-runtime.py
+RUN --network=none python3 -I /tmp/managed-issuer-runtime.py \
+    --modules /usr/local/lib/node_modules --witness /usr/share/boss-agent \
+    --output /opt/boss-managed-issuer --required-version "${CODEX_REQUIRED_VERSION}" \
+    && mkdir -m 0700 /tmp/boss-issuer-witness-home \
+    && env -i HOME=/tmp/boss-issuer-witness-home CODEX_HOME=/tmp/boss-issuer-witness-home /opt/boss-managed-issuer/codex --version > /opt/boss-managed-issuer/version.txt \
+    && grep -Fx "${CODEX_REQUIRED_VERSION}" /opt/boss-managed-issuer/version.txt \
+    && env -i HOME=/tmp/boss-issuer-witness-home CODEX_HOME=/tmp/boss-issuer-witness-home /opt/boss-managed-issuer/codex app-server --help > /opt/boss-managed-issuer/app-server-help.txt \
+    && env -i HOME=/tmp/boss-issuer-witness-home CODEX_HOME=/tmp/boss-issuer-witness-home /opt/boss-managed-issuer/codex app-server generate-json-schema --out /opt/boss-managed-issuer/schema \
+    && python3 -I /tmp/managed-issuer-runtime.py --manifest /opt/boss-managed-issuer
+FROM ${BOSS_RUNTIME_IMAGE}
+COPY --from=issuer-software /opt/boss-managed-issuer /opt/boss-managed-issuer
+# No activation environment, login, state/cache, Node or credentials are copied.
+# Deployment selection and exact publisher witness qualification remain held.

@@ -26,6 +26,9 @@ fn every_delivery_planner_control_runs_and_passes() {
             "test_delivery_*.py",
             "-v",
         ])
+        // Mirror PR #268 (09d0f12e): the outer job declares no trunk.
+        // The Python fixture's checkout must still use the step's own trunk.
+        .env("BOSS_TRUNK", "none")
         .current_dir(repo_root())
         .output()
         .expect("start the actual delivery planner controls");

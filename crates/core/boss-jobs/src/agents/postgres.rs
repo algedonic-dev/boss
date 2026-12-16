@@ -550,12 +550,13 @@ impl AgentsRegistry for PgAgents {
         why: &str,
         stamp: &EventStamp,
     ) -> Result<TierRecord, AgentsError> {
-        use super::tier_approval::{APPROVE_STEP, ApproveStep, TierApproval, judge};
+        use super::tier_approval::judge;
         let mut tx = self.pool.begin().await.map_err(storage)?;
         // The row first, then the approval, each held to the commit
         // (design 308ccde1 Q1): a concurrent record of the same row waits
-        // on the row, and an edit or void of the approve step waits on
-        // the step, so what is judged is what is written. A refusal
+        // on the row, an edit or void of the approve step waits on the
+        // step, and a cancellation of the packet waits on its job row
+        // (review 78c70f85 F1), so what is judged is what is written. A refusal
         // returns before any write; the dropped transaction rolls back.
         let held: Option<AutomationDbRow> =
             sqlx::query_as(&format!("{SELECT_AUTOMATIONS} WHERE id = $1 FOR UPDATE"))
@@ -570,57 +571,13 @@ impl AgentsRegistry for PgAgents {
         if let Some(old) = before.access_tier {
             return Ok(TierRecord::AlreadyRecorded(old));
         }
-        let job: Option<(String, String)> =
-            sqlx::query_as("SELECT kind, status FROM jobs WHERE id = $1")
-                .bind(approval)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage)?;
-        let Some((kind, status)) = job else {
+        let packet = crate::passkey_approval::read_in(&mut tx, approval)
+            .await
+            .map_err(storage)?;
+        let Some(packet) = packet else {
             return Ok(TierRecord::NotApproved(format!(
                 "approval {approval} names no packet"
             )));
-        };
-        type StepRow = (
-            String,
-            String,
-            Option<String>,
-            serde_json::Value,
-            serde_json::Value,
-            serde_json::Value,
-        );
-        let step: Option<StepRow> = sqlx::query_as(
-            "SELECT title, status, assurance_required, sign_offs_required, sign_offs, metadata \
-             FROM steps WHERE job_id = $1 AND spec_slug = $2 ORDER BY sort_order LIMIT 1 \
-             FOR UPDATE",
-        )
-        .bind(approval)
-        .bind(APPROVE_STEP)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage)?;
-        let approve = step.map(
-            |(title, status, assurance_required, required, sign_offs, metadata)| ApproveStep {
-                title,
-                status,
-                assurance_required,
-                sign_offs_required: required
-                    .as_array()
-                    .map(|r| {
-                        r.iter()
-                            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                sign_offs,
-                metadata,
-            },
-        );
-        let packet = TierApproval {
-            id: approval,
-            kind,
-            status,
-            approve,
         };
         let approved_by = match judge(&packet, id, None, new, approvers) {
             Ok(by) => by,

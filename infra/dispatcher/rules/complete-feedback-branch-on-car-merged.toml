@@ -98,7 +98,8 @@ into forge CI.)
 # items (5994de6d, cab50f4c) were dispatched to builders who spent a run
 # each rediscovering a landing. A car with no list is answered exactly
 # as v4 answered it.
-version = 5
+version = 6
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"ship-a-change\" AND outcome = \"merged\""
 [[rule.do]]

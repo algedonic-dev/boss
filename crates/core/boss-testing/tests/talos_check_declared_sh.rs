@@ -50,9 +50,9 @@ struct Live {
     /// `(imageGCHighThresholdPercent, imageGCLowThresholdPercent)`.
     image_gc: Option<(u32, u32)>,
     mirror: bool,
-    /// An extra mount the declaration does not name — the shape of the
-    /// `- rw` David's grep showed on every control plane before its
-    /// `extraConfig:`.
+    /// Longhorn's `/var/lib/longhorn` bind — the shape of the `- rw`
+    /// David's grep showed on every control plane before its
+    /// `extraConfig:`. No control plane declares it; w-1 and w-4 do.
     other_mount: bool,
     /// The kubelet bind for the gate volume at /var/mnt/gate (backlog
     /// 52ea56ac, declared 2026-09-30 for w-1's second NVMe).
@@ -74,6 +74,10 @@ struct Live {
     /// fixture's `install.disk` carries (design ae40927c, backlog
     /// 25d682bd): the install disk chosen by what it is.
     install_model: Option<&'static str>,
+    /// w-4's gate directory (design f0a10a23 car 3, backlog 739d417d):
+    /// its `machine.files` marker under /var/local/gate and the kubelet
+    /// bind of /var/local/gate, both live.
+    gate_dir: bool,
 }
 
 /// The model design ae40927c selects w-1's install disk by, exact: its
@@ -145,7 +149,7 @@ fn machine_section(live: &Live) -> String {
     s.push_str("        token: REDACTED\n");
     s.push_str("        kubelet:\n");
     s.push_str("            image: ghcr.io/siderolabs/kubelet:v1.33.0\n");
-    if live.seed_mount || live.other_mount || live.gate_mount {
+    if live.seed_mount || live.other_mount || live.gate_mount || live.gate_dir {
         s.push_str("            extraMounts:\n");
         if live.other_mount {
             s.push_str(
@@ -180,6 +184,17 @@ fn machine_section(live: &Live) -> String {
                  \x20                   - rw\n",
             );
         }
+        if live.gate_dir {
+            s.push_str(
+                "                - destination: /var/local/gate\n\
+                 \x20                 type: bind\n\
+                 \x20                 source: /var/local/gate\n\
+                 \x20                 options:\n\
+                 \x20                   - bind\n\
+                 \x20                   - rshared\n\
+                 \x20                   - rw\n",
+            );
+        }
     }
     if let Some((high, low)) = live.image_gc {
         s.push_str("            extraConfig:\n");
@@ -206,7 +221,7 @@ fn machine_section(live: &Live) -> String {
         s.push_str("            diskSelector:\n");
         s.push_str(&format!("                model: {model}\n"));
     }
-    if live.seed_file_copies > 0 {
+    if live.seed_file_copies > 0 || live.gate_dir {
         s.push_str("        files:\n");
         for _ in 0..live.seed_file_copies {
             s.push_str(
@@ -214,6 +229,15 @@ fn machine_section(live: &Live) -> String {
                  \x20               local PV gate-seed-w-1 (infra/cluster/manifests/gate-seed-local.yaml) mounts this directory\n\
                  \x20             permissions: 0o644\n\
                  \x20             path: /var/local/gate-seed/.declared-by-talos\n\
+                 \x20             op: create\n",
+            );
+        }
+        if live.gate_dir {
+            s.push_str(
+                "            - content: |\n\
+                 \x20               local PV gate-w-4 (infra/cluster/manifests/gate-seed-local.yaml) mounts this directory\n\
+                 \x20             permissions: 0o644\n\
+                 \x20             path: /var/local/gate/.declared-by-talos\n\
                  \x20             op: create\n",
             );
         }
@@ -317,8 +341,9 @@ fn live_yaml(node_ip: &str, live: &Live) -> String {
 }
 
 /// w-1 exactly as read on 2026-09-15: the seed file entry twice, the
-/// seed mount once, the mirror, another mount the declaration does not
-/// name.
+/// seed mount once, the mirror, and Longhorn's /var/lib/longhorn bind,
+/// which every read since 2026-11-12 found live and which the
+/// declaration names since backlog 1d3d97f6.
 fn w1_as_found() -> Live {
     Live {
         hostname: Some("w-1"),
@@ -326,12 +351,13 @@ fn w1_as_found() -> Live {
         seed_mount: true,
         image_gc: None,
         mirror: true,
-        other_mount: false,
+        other_mount: true,
         gate_mount: false,
         gate_volume: None,
         scratch_volume: None,
         longhorn_tag: false,
         install_model: None,
+        gate_dir: false,
     }
 }
 
@@ -472,8 +498,8 @@ fn w1_deduped_equals_the_declaration_and_exits_0() {
     );
     assert_eq!(
         lines_with(&out, "MATCH").len(),
-        9,
-        "file, the seed mount, the two GC keys, mirror, the Longhorn tag, the install model, the gate and scratch volumes:\n{t}"
+        10,
+        "file, the seed and Longhorn mounts, the two GC keys, mirror, the Longhorn tag, the install model, the gate and scratch volumes:\n{t}"
     );
     assert!(
         t.contains("MATCH      UserVolumeConfig[gate]"),
@@ -497,7 +523,7 @@ fn the_stored_config_reads_like_the_resource_and_finds_the_gate_volume() {
     let out = run(&["w-1"], &raw_config(&w1_as_declared()), None, None);
     let t = text(&out);
     assert_eq!(code(&out), 0, "{t}");
-    assert_eq!(lines_with(&out, "MATCH").len(), 9, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 10, "{t}");
     assert!(t.contains("MATCH      UserVolumeConfig[gate]"), "{t}");
     assert!(t.contains("MATCH      UserVolumeConfig[scratch]"), "{t}");
     assert!(t.contains("id=(raw)"), "says which document it read:\n{t}");
@@ -521,7 +547,7 @@ fn before_the_apply_the_gate_volume_reads_absent() {
             .any(|l| l.contains("UserVolumeConfig[gate]") && l.contains("500u * GB")),
         "ABSENT prints the declared document:\n{t}"
     );
-    assert_eq!(lines_with(&out, "MATCH").len(), 8, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 9, "{t}");
     assert_eq!(code(&out), 1, "{t}");
 }
 
@@ -545,7 +571,7 @@ fn before_its_converge_the_scratch_volume_reads_absent_and_narrows_to_itself() {
             && absent[0].contains("KINGSTON SNV3S1000G"),
         "ABSENT prints the declared document:\n{t}"
     );
-    assert_eq!(lines_with(&out, "MATCH").len(), 8, "{t}");
+    assert_eq!(lines_with(&out, "MATCH").len(), 9, "{t}");
     assert_eq!(code(&out), 1, "{t}");
 
     let out = run(
@@ -891,6 +917,7 @@ fn absent_prints_only_the_declared_entries_absent_live_in_canonical_form() {
         "  files:\n    - content: |\n",
         "      path: /var/local/gate-seed/.declared-by-talos\n",
         "    extraMounts:\n      - destination: /var/local/gate-seed\n",
+        "      - destination: /var/lib/longhorn\n",
         "    extraConfig:\n      imageGCHighThresholdPercent: ",
         "  nodeAnnotations:\n    node.longhorn.io/default-node-tags: '[\"dev-build\"]'\n",
         "  install:\n    diskSelector:\n      model: Samsung SSD 980 PRO 1TB\n",
@@ -928,7 +955,7 @@ fn absent_prints_only_the_declared_entries_absent_live_in_canonical_form() {
         None,
     );
     assert!(
-        lines_with(&narrowed, "MATCH").is_empty() && lines_with(&narrowed, "ABSENT").len() == 8,
+        lines_with(&narrowed, "MATCH").is_empty() && lines_with(&narrowed, "ABSENT").len() == 9,
         "read against the same node, every entry of the fragment is ABSENT: {}",
         text(&narrowed)
     );
@@ -1736,8 +1763,24 @@ const MIRROR_NOT_DECLARED: &[&str] = &["w-2"];
 #[test]
 fn the_tree_declares_every_node_the_registry_names_as_a_talos_machine() {
     // The patches directory is the declaration; every Talos node the
-    // estate declares has a file there.
-    for node in talos_nodes() {
+    // estate declares has a file there, and no file names a node the
+    // estate does not declare (backlog a4f981e4: the two sets are held
+    // equal both ways, so a node joined without its row, or a row
+    // retired without its patch, is a red here naming it).
+    let mut nodes = talos_nodes();
+    let mut patches: Vec<String> = std::fs::read_dir(patches_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("yaml"))
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_string())
+        .collect();
+    nodes.sort_unstable();
+    patches.sort_unstable();
+    assert_eq!(
+        patches, nodes,
+        "infra/cluster/talos/patches/ and the estate's Talos nodes name the same machines"
+    );
+    for node in nodes {
         let f = patches_dir().join(format!("{node}.yaml"));
         assert!(f.is_file(), "no declaration at {}", f.display());
         let body = std::fs::read_to_string(&f).unwrap();
@@ -1775,6 +1818,376 @@ fn the_tree_declares_every_node_the_registry_names_as_a_talos_machine() {
     assert!(
         !manifest.contains("extraMounts:"),
         "the manifest no longer restates the fragment"
+    );
+}
+
+/// THE SECOND BUILD NODE (backlog a4f981e4; join-a-node 780e99f4). w-4,
+/// the Dell Precision 3660 at 10.20.0.18, joined on 2026-12-04 and every
+/// forge door that names a node refused it — node-status ops-request
+/// 57e41388 answered `the estate registry holds 0 node(s) with id w-4` —
+/// because the estate declared no such node. It is declared once, at its
+/// own address, as a build worker, and its patch is one node-converge can
+/// read back: every entry in a class `--only-read-classes` admits.
+///
+/// Its one NVMe is the install disk, and Talos gives all of it past the
+/// boot partitions to EPHEMERAL, where Longhorn's default disk lives; so
+/// it declares NO user volume. David decided on 2026-12-04 (14:52Z,
+/// recorded on the item) that the whole disk is build scratch: the
+/// scratch disk here is that default disk, tagged `scratch` by the
+/// disk-tag door (infra/cluster/talos/README.md, w-4's sequence), not a
+/// Talos volume as w-1's Kingston is.
+#[test]
+fn the_second_build_node_is_declared_once_and_its_patch_is_one_converge_reads() {
+    let estate: toml::Value = toml::from_str(
+        &std::fs::read_to_string(repo_root().join("infra/estate/estate.toml")).unwrap(),
+    )
+    .unwrap();
+    let nodes = estate["node"].as_array().expect("[[node]] tables");
+    let rows: Vec<&toml::Value> = nodes
+        .iter()
+        .filter(|n| n["id"].as_str() == Some("w-4"))
+        .collect();
+    assert_eq!(rows.len(), 1, "the estate declares w-4 once");
+    let row = rows[0];
+    assert_eq!(row["role"].as_str(), Some("talos-worker"));
+    let address = row["address"].as_str().expect("an address");
+    assert_eq!(address, "10.20.0.18", "the address the join recorded");
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n["address"].as_str() == Some(address))
+            .count(),
+        1,
+        "no other node holds w-4's address"
+    );
+    assert!(
+        row["notes"]
+            .as_str()
+            .unwrap_or("")
+            .contains("(boss.dev/purpose=build)"),
+        "w-4 is declared a build node, the label David chose at the join"
+    );
+    let out = run(&["--only-read-classes", "w-4"], "", None, None);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+    let body = std::fs::read_to_string(patches_dir().join("w-4.yaml")).unwrap();
+    assert!(
+        !body.contains("kind: UserVolumeConfig"),
+        "w-4's one disk is EPHEMERAL whole; its scratch disk is Longhorn's default disk"
+    );
+}
+
+/// W-4'S FIRST READ, WITH THE BIND DOUBLED (review c7b397e6 finding 2,
+/// car ebb82025). The join applied its patch on top of base-worker.yaml,
+/// so if the base already carried Longhorn's `/var/lib/longhorn` bind the
+/// node holds it twice, and the README's w-4 entry says the first read
+/// can say DOUBLED. Step 1 of w-4's scratch sequence asks for every entry
+/// MATCH, and check-declared exits 1 on any DOUBLED, so an operator
+/// reading that step met a stop the step never named. This holds the two
+/// together: the read is measured here (one DOUBLED naming the bind, no
+/// DRIFT, so both copies are the declared value, and exit 1), and step 1
+/// must name that exact finding as a stop, never a converge, and what
+/// the read must show before step 2.
+#[test]
+fn w4s_doubled_longhorn_bind_is_a_stop_its_sequence_names() {
+    let live = Live {
+        hostname: Some("w-4"),
+        image_gc: Some((50, 40)),
+        mirror: true,
+        other_mount: true,
+        longhorn_tag: true,
+        // Declared after the join (design f0a10a23 car 3) and set live
+        // here so this case isolates the bind, as w1_before_the_gc_pair
+        // isolates the GC pair; its own read is
+        // w4_declares_its_gate_directory_and_its_converge_narrows_to_it.
+        gate_dir: true,
+        ..Live::default()
+    };
+    let once = live_yaml("10.20.0.18", &live);
+    // The control: the applied patch read back once is every entry MATCH.
+    let clean = run(&["w-4"], &once, None, None);
+    assert_eq!(
+        code(&clean),
+        0,
+        "w-4 as applied, bind once:\n{}",
+        text(&clean)
+    );
+    // The base worker's copy of the bind, then the patch's: the same entry
+    // twice in each printed resource.
+    let start = once
+        .find("                - destination: /var/lib/longhorn\n")
+        .expect("the fixture carries the Longhorn bind");
+    let end = start
+        + once[start..]
+            .find("- rw\n")
+            .expect("the bind's last option")
+        + 5;
+    let bind = &once[start..end];
+    let doubled = once.replace(bind, &format!("{bind}{bind}"));
+    let out = run(&["w-4"], &doubled, None, None);
+    let t = text(&out);
+    let found = lines_with(&out, "DOUBLED");
+    assert_eq!(found.len(), 1, "one DOUBLED finding expected:\n{t}");
+    assert!(
+        found[0].contains("machine.kubelet.extraMounts[/var/lib/longhorn]")
+            && found[0].contains("2 copies"),
+        "DOUBLED names the bind and its count:\n{t}"
+    );
+    assert!(
+        lines_with(&out, "DRIFT").is_empty() && lines_with(&out, "ABSENT").is_empty(),
+        "both copies are the declared bind, and nothing else is a finding:\n{t}"
+    );
+    assert_eq!(code(&out), 1, "a DOUBLED read is exit 1, a stop:\n{t}");
+
+    // The README's step 1, read as one line: its prose wraps.
+    let readme =
+        std::fs::read_to_string(repo_root().join("infra/cluster/talos/README.md")).unwrap();
+    let section = readme
+        .split("## w-4's default disk becomes a scratch disk: the sequence")
+        .nth(1)
+        .expect("the README carries w-4's scratch sequence");
+    let step1 = section
+        .split("\n1. The join finishes first")
+        .nth(1)
+        .and_then(|s| s.split("\n2. Read before writing").next())
+        .expect("step 1 of w-4's sequence, before step 2");
+    let step1 = step1.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needed in [
+        "`DOUBLED`",
+        "`machine.kubelet.extraMounts[/var/lib/longhorn]`",
+        "exits 1",
+        "no `DRIFT`",
+        "never a converge",
+        "on the join packet",
+    ] {
+        assert!(
+            step1.contains(needed),
+            "step 1 of w-4's sequence must name the doubled-bind stop and the evidence \
+             it needs before step 2 ({needed:?} missing):\n{step1}"
+        );
+    }
+}
+
+/// W-4 DECLARES ITS GATE DIRECTORY, AND ITS CONVERGE IS THOSE TWO
+/// ENTRIES (design f0a10a23 D2 and car 3, backlog 739d417d; David's
+/// option A, 2026-12-09 ~01:05Z: w-4's bay keeps its seed and workspaces
+/// in a directory on w-4's own build-scratch EPHEMERAL). A local PV
+/// refuses a path that does not exist and boss-dev's `baseline` refuses
+/// the hostPath that could make one, so the node makes it: a
+/// `machine.files` marker under /var/local/gate, and a kubelet bind so
+/// the kubelet can see it (w-1's seed directory, measured 2026-09-12).
+/// The PV gate-w-4 and its claim name the same path, on w-4 only.
+///
+/// Applying it is David's signed node-converge. Read against w-4 as the
+/// join left it, the two entries are the ONLY findings (ABSENT; every
+/// entry the join applied still MATCH), so the plan narrows to exactly
+/// them and never re-sends the live Longhorn bind; read after, it is
+/// every entry MATCH.
+#[test]
+fn w4_declares_its_gate_directory_and_its_converge_narrows_to_it() {
+    const MARKER: &str = "machine.files[/var/local/gate/.declared-by-talos]";
+    const BIND: &str = "machine.kubelet.extraMounts[/var/local/gate]";
+    let before = Live {
+        hostname: Some("w-4"),
+        image_gc: Some((50, 40)),
+        mirror: true,
+        other_mount: true,
+        longhorn_tag: true,
+        ..Live::default()
+    };
+    let out = run(&["w-4"], &live_yaml("10.20.0.18", &before), None, None);
+    let t = text(&out);
+    let absent = lines_with(&out, "ABSENT");
+    assert_eq!(
+        absent.len(),
+        2,
+        "the gate directory's two entries read ABSENT before the converge:\n{t}"
+    );
+    for want in [MARKER, BIND] {
+        assert!(
+            absent.iter().any(|l| l.contains(want)),
+            "{want} reads ABSENT:\n{t}"
+        );
+    }
+    assert!(
+        lines_with(&out, "DRIFT").is_empty() && lines_with(&out, "DOUBLED").is_empty(),
+        "nothing the join applied changes:\n{t}"
+    );
+    assert_eq!(code(&out), 1, "{t}");
+
+    // The narrowed patch the plan applies: those two entries, nothing live.
+    let patch = run(
+        &["--absent", "w-4"],
+        &live_yaml("10.20.0.18", &before),
+        None,
+        None,
+    );
+    assert_eq!(code(&patch), 0, "{}", text(&patch));
+    let frag = String::from_utf8_lossy(&patch.stdout);
+    for want in [
+        "path: /var/local/gate/.declared-by-talos",
+        "destination: /var/local/gate\n",
+        "source: /var/local/gate\n",
+        "- rshared",
+    ] {
+        assert!(
+            frag.contains(want),
+            "the narrowed patch carries {want:?}:\n{frag}"
+        );
+    }
+    for live_already in [
+        "/var/lib/longhorn",
+        "imageGC",
+        "10.20.0.15:3000",
+        "default-node-tags",
+    ] {
+        assert!(
+            !frag.contains(live_already),
+            "a live entry is never re-applied ({live_already}):\n{frag}"
+        );
+    }
+
+    // After David's converge: every declared entry MATCH.
+    let after = Live {
+        gate_dir: true,
+        ..before
+    };
+    let out = run(&["w-4"], &live_yaml("10.20.0.18", &after), None, None);
+    let t = text(&out);
+    for want in [MARKER, BIND] {
+        assert!(
+            lines_with(&out, "MATCH").iter().any(|l| l.contains(want)),
+            "{want} reads MATCH once applied:\n{t}"
+        );
+    }
+    assert_eq!(code(&out), 0, "{t}");
+
+    // The PV and claim, beside w-1's: the bind's path, on w-4 only,
+    // pre-bound both ways so no other claim of the class takes it.
+    let local: String =
+        std::fs::read_to_string(repo_root().join("infra/cluster/manifests/gate-seed-local.yaml"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+    let doc = |kind: &str| -> String {
+        local
+            .split("\n---\n")
+            .find(|d| d.contains(&format!("kind: {kind}\n")) && d.contains("name: gate-w-4\n"))
+            .unwrap_or_else(|| panic!("gate-seed-local.yaml declares {kind} gate-w-4:\n{local}"))
+            .to_string()
+    };
+    let pv = doc("PersistentVolume");
+    for want in [
+        "path: /var/local/gate\n",
+        "persistentVolumeReclaimPolicy: Retain",
+        "storageClassName: gate-seed-local",
+        "claimRef: {namespace: boss-dev, name: gate-w-4}",
+        r#"{key: kubernetes.io/hostname, operator: In, values: ["w-4"]}"#,
+    ] {
+        assert!(pv.contains(want), "PV gate-w-4 carries {want:?}:\n{pv}");
+    }
+    let pvc = doc("PersistentVolumeClaim");
+    for want in [
+        "namespace: boss-dev",
+        "storageClassName: gate-seed-local",
+        "volumeName: gate-w-4",
+    ] {
+        assert!(
+            pvc.contains(want),
+            "claim gate-w-4 carries {want:?}:\n{pvc}"
+        );
+    }
+}
+
+/// The `/var/lib/longhorn` extraMounts entry a patch declares, its lines
+/// trimmed, from its `- destination:` line through the last option: the
+/// entry alone, so two patches that indent it differently compare equal.
+fn longhorn_bind(node: &str) -> Vec<String> {
+    let body = std::fs::read_to_string(patches_dir().join(format!("{node}.yaml"))).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.trim() == "- destination: /var/lib/longhorn")
+        .unwrap_or_else(|| panic!("{node}.yaml declares the /var/lib/longhorn bind"));
+    let indent = lines[start].len() - lines[start].trim_start().len();
+    lines[start..]
+        .iter()
+        .enumerate()
+        .take_while(|(i, l)| {
+            *i == 0 || (l.len() - l.trim_start().len() > indent && !l.trim().starts_with('#'))
+        })
+        .map(|(_, l)| l.trim().to_string())
+        .collect()
+}
+
+/// W-1'S LONGHORN BIND IS DECLARED (backlog 1d3d97f6). Every
+/// check-declared read of w-1 since 2026-11-12 says `UNDECLARED
+/// machine.kubelet.extraMounts[/var/lib/longhorn]` (node-converge
+/// 39d5861c, then plan 07d12a49 on 2026-11-28): the bind is live and
+/// load-bearing — Longhorn's default disk on w-1 is /var/lib/longhorn —
+/// but w-1.yaml did not name it, so a node rebuilt from the tree would
+/// come up without it. The plan withholds live values by design, so the
+/// tuple is not read off w-1: it is the one w-4's join applied and
+/// patches/w-4.yaml declares (car ebb82025). Declared, a live bind of
+/// that tuple reads MATCH; a different one would read DRIFT, which
+/// node-converge refuses rather than applies, so the declaration cannot
+/// change w-1. And the narrowed patch never carries it while it is live:
+/// Talos's merge appends list entries, and a second copy is a DOUBLED.
+#[test]
+fn w1_declares_longhorns_bind_with_the_tuple_w4_declares() {
+    let w4 = longhorn_bind("w-4");
+    assert_eq!(
+        longhorn_bind("w-1"),
+        w4,
+        "w-1 declares the bind exactly as w-4 does"
+    );
+    for want in [
+        "type: bind",
+        "source: /var/lib/longhorn",
+        "- bind",
+        "- rshared",
+        "- rw",
+    ] {
+        assert!(
+            w4.iter().any(|l| l == want),
+            "the tuple names {want:?}: {w4:?}"
+        );
+    }
+
+    // The bind live once, as every w-1 read since 2026-11-12 found it:
+    // MATCH, and no UNDECLARED left.
+    let live = w1_as_declared();
+    assert!(live.other_mount, "w-1's fixture carries the live bind");
+    let out = run(&["w-1"], &live_yaml("10.20.0.14", &live), None, None);
+    let t = text(&out);
+    assert!(
+        lines_with(&out, "MATCH")
+            .iter()
+            .any(|l| l.contains("machine.kubelet.extraMounts[/var/lib/longhorn]")),
+        "the live bind reads MATCH:\n{t}"
+    );
+    assert!(lines_with(&out, "UNDECLARED").is_empty(), "{t}");
+    assert_eq!(code(&out), 0, "{t}");
+
+    // Live but nothing else missing: the narrowed patch leaves it out.
+    let absent = run(
+        &["--absent", "w-1"],
+        &live_yaml(
+            "10.20.0.14",
+            &Live {
+                install_model: None,
+                ..live
+            },
+        ),
+        None,
+        None,
+    );
+    let frag = String::from_utf8_lossy(&absent.stdout);
+    assert_eq!(code(&absent), 0, "{}", text(&absent));
+    assert!(
+        frag.contains("diskSelector") && !frag.contains("/var/lib/longhorn"),
+        "a live bind is never re-applied:\n{frag}"
     );
 }
 

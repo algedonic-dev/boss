@@ -58,6 +58,7 @@ boss_testing::adapters_agree! {
     cases {
         an_exhausted_claim_answers_its_position_and_the_step_stays_ready,
         a_closed_packets_step_leaves_the_line,
+        dispatch_room_reads_the_claim_ledger_without_writing_a_wait,
     }
 }
 
@@ -121,6 +122,7 @@ fn app<J: JobsRepository + 'static>(f: &Fixture<J>) -> axum::Router {
                 Scope::All,
             )
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+            .allow("own-reader", Action::Read, Resource::job(), Scope::Self_)
             .build(),
     );
     router(JobsApiState {
@@ -143,6 +145,69 @@ async fn claim(app: &axum::Router, step: &Step, who: &str) -> (StatusCode, serde
         .await;
     let body = serde_json::from_slice(&response.body_bytes).unwrap_or(serde_json::Value::Null);
     (response.status, body)
+}
+
+async fn dispatch_room_reads_the_claim_ledger_without_writing_a_wait<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = seed(f).await;
+    let spec: WorkflowSpec = serde_json::from_value(json!({
+        "kind":"agent-run","label":"Run","category":"test","version":1,"status":"active",
+        "subject_kinds":["custom"],"owning_team":"platform","created_at":stamp.timestamp,
+        "steps":[
+            {"title":"start","kind":"trigger","ready_when":"true"},
+            {"title":"building","kind":"task","duration_hours":1,"ready_when":"steps.start.done",
+                "resources":{"vcpu":"1","workerless_profiles":["analyst"]}},
+            {"title":"done","kind":"outcome","ready_when":"steps.building.done",
+                "terminal":{"outcome":"done"}}
+        ]
+    }))
+    .unwrap();
+    f.workflows
+        .publish_authored(spec, JobId::new(), stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    let held = ready_work(f, &stamp).await;
+    let candidate = ready_work(f, &stamp).await;
+    let app = app(f);
+    TestRequest::get("/api/claims/room?step=malformed")
+        .as_user("emp-reader", "own-reader")
+        .send(&app)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    let room = |profile: &'static str| {
+        let app = &app;
+        let step = candidate.id;
+        async move {
+            let answer = TestRequest::get(format!(
+                "/api/claims/room?holder=emp-two&model=opus-5-5&profile={profile}&step={step}"
+            ))
+            .as_user("emp-reader", "platform-admin")
+            .send(app)
+            .await;
+            answer.assert_status(StatusCode::OK);
+            answer.assert_json::<serde_json::Value>()
+        }
+    };
+
+    assert_eq!(room("builder").await["room"], true);
+    assert_eq!(claim(&app, &held, "emp-one").await.0, StatusCode::OK);
+    let full = room("builder").await;
+    assert_eq!(full["room"], false);
+    assert_eq!(full["pool"], "vcpu");
+    assert_eq!(full["why"], "capacity-exhausted");
+    assert_eq!(room("analyst").await["room"], true);
+    assert!(the_line(&app).await.is_empty());
+    let step = f.jobs.get_step(&candidate.id).await.unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Ready);
+    assert!(step.assignee_id.is_none());
+    assert!(step.metadata.get("waiting_on").is_none());
+    let (status, refusal) = claim(&app, &candidate, "emp-two").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refusal["waiting_on"]["reason"], full["why"]);
 }
 
 async fn the_line(app: &axum::Router) -> Vec<String> {

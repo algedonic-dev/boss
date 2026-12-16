@@ -16,7 +16,8 @@
 # checks-answered) follows to the step on failure.
 [[rule]]
 name = "read-publish-checks-on-read-checks-ready"
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A CROSS-PROTOCOL REACTOR spanning publish-to-github -> ops-request ->
 a verb on the forge host, which no single Workflow consequence can

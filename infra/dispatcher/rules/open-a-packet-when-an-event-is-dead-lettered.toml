@@ -47,7 +47,8 @@ answers for.
 # v2 (backlog 732c3cf9, 2026-09-29): the `do` args were edited at v1
 # after the row was seeded, so the seed kept the v1 row and the edit was
 # not live. A content edit is a version bump.
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "events.outbox.dead_lettered"
 [[rule.do]]
 handler = "jobs.spawn"

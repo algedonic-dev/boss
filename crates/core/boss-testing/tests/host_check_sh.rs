@@ -555,6 +555,7 @@ fn system_state() -> String {
         "/etc/passwd",
         "/etc/systemd/system",
         "/etc/sudoers.d",
+        "/etc/sysctl.d",
         "/usr/local/libexec/boss",
         "/usr/local/bin/kubectl",
         "/usr/local/bin/talosctl",
@@ -1075,6 +1076,59 @@ fn the_probe_accounts_ensure_refuses_with_one_seam_forgotten() {
     }
 }
 
+/// The forge's ARP settings (backlog 0258a5a3): a drop-in under
+/// /etc/sysctl.d and a `sysctl -p` of it. With either seam left at the
+/// host's own default, `ensure` on a machine that is not the forge exits
+/// 78 before it writes the file or applies anything. A `sysctl` tripwire
+/// stands first on PATH, so a check that is gone shows as a logged call
+/// and a wrong exit code, never as this machine's own kernel changed.
+#[test]
+fn the_forge_arp_sysctls_ensure_refuses_with_one_seam_forgotten() {
+    let script = infra().join("forge/arp-sysctl.sh");
+    for seam in ["INSTALL_SYSCTL_D", "INSTALL_SYSCTL"] {
+        let (dir, _sweep) = swept("host-check-arp-sysctl");
+        create_dir(&dir.join("bin"));
+        let tripwire = format!(
+            "#!/bin/sh\necho \"sysctl $*\" >> '{}'\nexit 0\n",
+            dir.join("tripwire.log").display()
+        );
+        write_exec(&dir.join("bin/sysctl"), &tripwire);
+        write_exec(&dir.join("stub-sysctl"), &tripwire);
+        let before = system_state();
+        let mut c = harmless(&dir, &script, &["ensure"]);
+        c.env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("INSTALL_SYSCTL_D", dir.join("sysctl.d"))
+        .env("INSTALL_SYSCTL", dir.join("stub-sysctl"))
+        .env_remove("BOSS_FIRST_INSTALL_AS")
+        .env_remove("BOSS_HOST_CHECK_ESTATE")
+        .env_remove(seam);
+        let o = c.output().unwrap();
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(78), "{seam} forgotten: {out}");
+        assert!(
+            out.contains(&format!("arp-sysctl: {REFUSED_FORGE}")),
+            "{out}"
+        );
+        assert!(out.contains(seam), "{out}");
+        assert!(
+            !dir.join("sysctl.d").exists(),
+            "{seam}: refused before the first write: {out}"
+        );
+        assert!(
+            !dir.join("tripwire.log").exists(),
+            "{seam}: nothing was applied: {out}"
+        );
+        assert_eq!(system_state(), before, "{seam}");
+    }
+}
+
 /// The account commands have no seam but PATH. With every path seam
 /// named and NO stub ahead of the system's own useradd, `ensure` would
 /// make a real account on this machine — as it did on the dev pod.
@@ -1424,6 +1478,7 @@ const GATED: &[(&str, &str)] = &[
     ("forge/root-tree.sh", "forge"),
     ("forge/probe-account.sh", "forge"),
     ("forge/netboot.sh", "forge"),
+    ("forge/arp-sysctl.sh", "forge"),
     ("forge/machine-token-deposit.sh", "forge"),
     ("forge/probe-reader-deposit.sh", "forge"),
     ("forge/registry-token-deposit.sh", "forge"),

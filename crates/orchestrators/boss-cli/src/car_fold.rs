@@ -563,139 +563,53 @@ async fn confirm(
 /// record, the car left at the dock still held.
 pub(crate) async fn undo(given: &str, why: &str, dry_run: bool) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
-    let actor = if dry_run {
-        "dry-run".to_string()
-    } else {
-        crate::identity::sign(&reqwest::Method::PATCH, "/api/jobs")?
-    };
     let (car, branch) = crate::rerail::find_car(&http, given).await?;
-    let id = id_of(&car)?;
-    let at = crate::sor_client::stamp(boss_clock_client::wall_now());
-    undo_via(
-        &crate::car_retire::Http(&http),
-        &id,
-        &branch,
-        &actor,
-        &at,
-        why,
-        dry_run,
-    )
-    .await
+    let door = crate::car_retire::Http(&http);
+    undo_via(&door, &id_of(&car)?, &branch, why, dry_run).await
 }
 
-/// The undo's writes, on `door`, in the order that keeps a fold safe
-/// (review c975bf9e P2): the car's MARK cleared first, judged on the
-/// carrier it read, then the car's claim withdrawn from that carrier.
-/// The other order would leave, for a moment or for good, a folded car
-/// its carrier no longer claims — and a carrier that could be folded.
-/// Run on a car whose undo cleared the mark but not the claim, it
-/// withdraws the claim its `unfolded` record names, and nothing else.
-pub(crate) async fn undo_via(
-    door: &dyn Door,
-    id: &str,
-    branch: &str,
-    by: &str,
-    at: &str,
-    why: &str,
-    dry_run: bool,
-) -> Result<()> {
+/// Ask the jobs API's unfold door (`POST /api/jobs/{car}/unfold`, backlog
+/// 6e6ab9ac) to undo the fold this verb reads on the car. The door owns
+/// the judgement, both writes, their order and the read back, and the
+/// yard's control asks the same one; this verb names the fold it read,
+/// so a car folded elsewhere since keeps the newer fold. A server that
+/// predates the door answers 404 and nothing is written.
+async fn undo_via(door: &dyn Door, id: &str, branch: &str, why: &str, dry_run: bool) -> Result<()> {
     let car = read_via(door, id).await?;
-    let review_md = boss_jobs::car_release::review_step(&car)
-        .and_then(|s| s.get("metadata"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let Some(into) = car_fold::folded_into(&car) else {
-        let from = review_md
-            .pointer(&format!("/{}/from", car_fold::UNFOLDED))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let claim = review_md
-            .pointer(&format!("/{}/claim", car_fold::UNFOLDED))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !from.is_empty() && !claim.is_empty() && !dry_run {
-            let carrier = read_via(door, &from).await?;
-            if car_fold::claim_tokens(&carrier, id).contains(&claim) {
-                withdraw(door, &from, id, &claim).await.with_context(|| {
-                    format!(
-                        "car {} is unfolded, and withdrawing its claim on car {} failed",
-                        short(id),
-                        short(&from)
-                    )
-                })?;
-                println!(
-                    "boss car fold --undo: car {} was already unfolded; the claim on car {} its \
-                     fold rested on is now withdrawn too",
-                    short(id),
-                    short(&from)
-                );
-                return Ok(());
-            }
-        }
-        bail!(
-            "boss car fold --undo: REFUSED — car {} carries no fold — there is nothing to undo",
-            short(id)
-        );
-    };
-    let body = car_fold::unfold_body(&car, by, at, why)
-        .map_err(|e| anyhow!("boss car fold --undo: REFUSED — {e}"))?;
+    // The fold standing on the car, else the one its last undo ended:
+    // asked again, the door withdraws a claim that undo left.
+    let into = car_fold::folded_into(&car).or_else(|| {
+        boss_jobs::car_release::review_step(&car)?
+            .pointer(&format!("/metadata/{}/from", car_fold::UNFOLDED))?
+            .as_str()
+            .map(str::to_string)
+    });
+    let into = into.unwrap_or_default();
+    let path = format!("/api/jobs/{id}/unfold");
+    let ask = serde_json::json!({ "why": why, "folded_into": into });
     if dry_run {
-        println!(
-            "boss car fold --undo: DRY — would write {body}, then withdraw its claim on car {}",
-            short(&into)
-        );
+        // The car's half of the door's judgement; the carrier's is judged
+        // where it is read, at the door.
+        car_fold::undo_owed(&car, &into)
+            .map_err(|e| anyhow!("boss car fold --undo: REFUSED — {e}"))?;
+        println!("boss car fold --undo: DRY — would POST {path} with {ask}");
         return Ok(());
     }
-    let review = boss_jobs::car_release::review_step(&car)
-        .and_then(|s| s.get("id"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("car {} has no review step to undo the fold on", short(id)))?;
-    // Judged on the fold as read — its carrier AND the claim it rests on —
-    // so the claim withdrawn next is the one this mark recorded.
-    let token = car_fold::fold_claim(&car).unwrap_or_default();
-    let mut expect = serde_json::Map::new();
-    for key in [car_fold::FOLDED_INTO, car_fold::FOLD_CLAIM] {
-        expect.insert(
-            key.into(),
-            review_md.get(key).cloned().unwrap_or(Value::Null),
-        );
-    }
-    match patch_step_metadata_expecting(door, id, review, body, &expect)
-        .await
-        .context("undoing the fold (nothing was written)")?
-    {
-        Judged::Written => {}
-        Judged::Moved => bail!(
-            "boss car fold --undo: REFUSED — car {}'s fold changed since it was read; nothing \
-             was written. Read the packet, then undo again",
-            short(id)
-        ),
-    }
-    let after = read_via(door, id).await?;
-    if let Some(still) = car_fold::folded_into(&after) {
-        bail!(
-            "the write was answered but car {} still reads folded into {still}",
-            short(id)
-        );
-    }
-    withdraw(door, &into, id, &token).await.with_context(|| {
-        format!(
-            "car {} is unfolded — confirmed by reading it back — but withdrawing its claim on \
-             car {} failed, which stops car {} being folded until it goes: run `boss car fold \
-             {branch} --undo --why <reason>` again to withdraw it",
-            short(id),
-            short(&into),
-            short(&into)
-        )
-    })?;
+    let answer = door
+        .send(reqwest::Method::POST, &path, Some(ask))
+        .await?
+        .context("boss car fold --undo: the unfold door answered with no body")?;
+    let said = |key: &str| answer[key].as_str().unwrap_or_default().to_string();
     println!(
-        "boss car fold --undo: car {} ({branch}) is no longer folded, and the claim on car {} \
-         its fold rested on is withdrawn — confirmed by reading both back\n  it stays held at \
-         the dock; it releases as any held car does: `boss release {branch}`",
+        "boss car fold --undo: car {} ({branch}) is no longer folded — read back by the door\n  \
+         its claim on car {}: {}\n  held for: {}\n  it releases as any held car does: `boss \
+         release {branch}`",
         short(id),
-        short(&into)
+        short(&said("carrier")),
+        said("claim"),
+        answer["hold"]
+            .as_str()
+            .unwrap_or("NO HOLD — read the packet"),
     );
     Ok(())
 }
@@ -1460,7 +1374,7 @@ mod tests {
         );
 
         // The live fold ends through its own undo; then B carries nothing.
-        undo_via(&door, &a, "fix/a", "emp-david", "t", "recover", false)
+        undo_via(&door, &a, "fix/a", "recover", false)
             .await
             .unwrap();
         assert!(
@@ -1556,18 +1470,14 @@ mod tests {
             race: None,
             raced: std::sync::atomic::AtomicBool::new(false),
         };
+        // A dry run judges and writes nothing: no fold yet, then this one.
+        assert!(undo_via(&door, &a, "fix/a", "why", true).await.is_err());
         land(&door, &a, &b, &proof(), false).await.unwrap();
-        undo_via(
-            &door,
-            &a,
-            "fix/a",
-            "emp-david",
-            "t",
-            "no longer paired",
-            false,
-        )
-        .await
-        .unwrap();
+        undo_via(&door, &a, "fix/a", "why", true).await.unwrap();
+        assert!(car_fold::folded_into(&read_via(&door, &a).await.unwrap()).is_some());
+        undo_via(&door, &a, "fix/a", "no longer paired", false)
+            .await
+            .unwrap();
         let a_after = read_via(&door, &a).await.unwrap();
         assert_eq!(car_fold::folded_into(&a_after), None);
         assert!(car_fold::carries(&read_via(&door, &b).await.unwrap()).is_empty());
@@ -1600,11 +1510,9 @@ mod tests {
             vec![a.clone()],
             "the claim still stands on {b_review}"
         );
-        undo_via(&door, &a, "fix/a", "emp-david", "t", "finish", false)
-            .await
-            .unwrap();
+        undo_via(&door, &a, "fix/a", "finish", false).await.unwrap();
         assert!(car_fold::carries(&read_via(&door, &b).await.unwrap()).is_empty());
-        let refused = undo_via(&door, &a, "fix/a", "emp-david", "t", "again", false)
+        let refused = undo_via(&door, &a, "fix/a", "again", false)
             .await
             .unwrap_err();
         assert!(

@@ -705,6 +705,61 @@ fn a_build_behind_origin_main_warns_on_a_read_and_refuses_a_write() {
     assert!(out.contains("ran=build-debug"), "{out}");
 }
 
+/// `boss rule show`, `boss rule drift` and `boss rule classify-seat-limit` only GET the
+/// rule's lineage, so a CLI behind origin/main runs them under the read
+/// warning — never the write leg's install wait (up to 900 s) or its
+/// exit-78 refusal. factory-loop.sh calls classify on EVERY turn; with
+/// `rule` absent from the read verbs each turn behind main paid that
+/// wait or fell back to the compiled wordings (269ef05b
+/// evidence_shim_read_verbs, run 15102628). `rule publish` and
+/// `rule revert` write the registry and stay on the write leg.
+#[test]
+fn rule_show_and_classify_run_as_reads_and_rule_publish_stays_a_write() {
+    let f = Fixture::new("rule-reads");
+    let main = main_sha();
+    let behind = behind_sha();
+    f.build("debug", &behind);
+
+    for read in [
+        vec!["rule", "show", "seat-limit-wordings"],
+        vec!["rule", "drift", "seat-limit-wordings.toml"],
+        vec!["rule", "classify-seat-limit", "claude", "1", "turn.out"],
+    ] {
+        let (rc, out) = f.run(&read, &[]);
+        assert_eq!(rc, 0, "a rule read runs behind main ({read:?}): {out}");
+        assert!(
+            out.lines().any(|l| l.contains("WARNING")) && out.contains(short(&main)),
+            "it runs under the read warning ({read:?}): {out}"
+        );
+        assert!(
+            out.contains("ran=build-debug"),
+            "the read ran ({read:?}): {out}"
+        );
+        let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg=")).collect();
+        assert_eq!(args, read, "argv intact ({read:?}): {out}");
+    }
+    assert!(
+        f.install_log().is_empty(),
+        "a rule read installs nothing: {}",
+        f.install_log()
+    );
+
+    for write in [
+        vec!["rule", "publish", "seat-limit-wordings", "row.toml"],
+        vec!["rule", "revert", "seat-limit-wordings", "--to", "1"],
+    ] {
+        let (rc, out) = f.run(&write, &[]);
+        assert_eq!(
+            rc, 78,
+            "a rule write behind main is refused ({write:?}): {out}"
+        );
+        assert!(
+            !out.contains("ran="),
+            "nothing is exec'd ({write:?}): {out}"
+        );
+    }
+}
+
 /// An image CLI that is itself behind (the hourly pass has not caught
 /// up) is weighed the same way as a build: read with a warning, write
 /// refused. With both candidates behind, the newer by ancestry answers.

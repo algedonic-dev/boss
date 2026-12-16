@@ -174,11 +174,20 @@
 #   - $SRC is mounted as the move's bind of /forgejo-data on the drive,
 #     and fstab carries exactly the move's bind line and the drive's own
 #     by-UUID line;
-#   - the served marker is the record a move writes, and it is at least
-#     SOAK_HOURS (24) old — the move's rollback window. 24 h because the
+#   - the served marker is the record a move writes, and SOAK_HOURS (24)
+#     have passed since the LATER of the marker and the running
+#     Forgejo's StartedAt — the move's rollback window. 24 h because the
 #     root disk is the alarm this move answers, and a day of real pushes,
 #     trains and registry pulls off the new drive is the evidence the
-#     rollback exists to wait for;
+#     rollback exists to wait for. The marker is written BEFORE the
+#     rename, so on its own it dates a copy not yet served, and a
+#     Forgejo whose move proof failed and that restart-forgejo started
+#     days later would have had its soak counted from the marker; the
+#     container's StartedAt, with the legs proving it serves the moved
+#     copy now, dates the serving itself (review of 192a9003, finding 6);
+#   - $SRC carries exactly one mount — the table lists it once and
+#     findmnt --mountpoint names one — so a mount stacked on the bind
+#     is never judged by the first of two (finding 2);
 #   - no move or rollback still holds the converge (each releases its
 #     hold only once its proof passes, so a hold of theirs is a run that
 #     may still need this copy);
@@ -187,13 +196,24 @@
 #     the only one: a second pre-move-* is refused, not chosen among;
 #     a real directory on /, not a mount, nothing mounted beneath it, no
 #     running container mounting it and no host process holding it.
-# The act: rename it to $SRC.deleting-<8 hex> (atomic — from here no
-# rollback plan finds a pre-move copy, so a copy half deleted is never
-# put back), rm -rf --one-file-system that name, then prove it gone,
-# that / grew by its measured size less a slack, and read the proof
-# again. Forgejo is never stopped or started and the converge is never
-# held. A delete stopped part-way leaves only the deleting- name, and
-# the same plan verb renders the delete that finishes it.
+# The act: hold the converge; read the mount table AGAIN and refuse if
+# the mounts at $SRC, the drive and the copy are not the ones judged —
+# the first read is taken before du and find walk ~25 GB, and
+# --one-file-system only bounds what a mount appearing meanwhile would
+# cost (finding 1); rename it to $SRC.deleting-<8 hex> (atomic — from
+# here no rollback plan finds a pre-move copy, so a copy half deleted is
+# never put back), rm -rf --one-file-system that name, then prove it
+# gone, that / grew by its measured size less a slack, and read the
+# proof again; release the hold. The hold is there because a converge
+# restarting Forgejo mid-delete would red the proof read after it, once
+# the copy is gone (finding 3); it is released whether the run passes or
+# fails, since the delete never stops or starts Forgejo and leaves
+# nothing a converge must not touch. The slack is the larger of a tenth
+# of the copy and SLACK_FLOOR, and never more than half the copy, and
+# the environment may only LOWER the floor: a floor raised from the
+# runner's environment made the growth proof require nothing (finding
+# 4). A delete stopped part-way leaves only the deleting- name, and the
+# same plan verb renders the delete that finishes it.
 #
 # THE MOUNTPOINT IS IMMUTABLE (chattr +i). The fstab line carries
 # nofail, so a bind that cannot mount at boot does not stop the forge
@@ -218,7 +238,8 @@
 #   BOSS_MOVE_HEALTH_WAIT     seconds to wait for healthz after a start
 #   BOSS_MOVE_PROC_DIR        the process table read for host holders (/proc)
 #   BOSS_MOVE_RETRY_SLEEP     seconds between umount tries and free-space reads (default 5)
-#   BOSS_MOVE_DELETE_SLACK_FLOOR  bytes the delete's free-space proof forgives at least (2 GiB)
+#   BOSS_MOVE_DELETE_SLACK_FLOOR  bytes the delete's free-space proof forgives at least
+#                             (2 GiB, which is also the most it may be set to)
 set -uo pipefail
 
 ME="move-forgejo-data"
@@ -284,9 +305,11 @@ MARGIN_GIB=16
 HEALTH_WAIT="${BOSS_MOVE_HEALTH_WAIT:-180}"
 # The delete's rollback window after the move went live, and what its
 # free-space proof forgives for whatever else writes to / meanwhile: the
-# larger of a tenth of the copy and this floor.
+# larger of a tenth of the copy and this floor. The environment is a test
+# seam that may lower the floor, never raise it past the default.
 SOAK_HOURS=24
-SLACK_FLOOR="${BOSS_MOVE_DELETE_SLACK_FLOOR:-$((2 * GIB))}"
+SLACK_FLOOR_MAX=$((2 * GIB))
+SLACK_FLOOR="${BOSS_MOVE_DELETE_SLACK_FLOOR:-$SLACK_FLOOR_MAX}"
 # Forgejo runs on the SYSTEM daemon; a DOCKER_HOST inherited from the
 # converge's rootless one answers "no such container" about a running
 # one (forge-backup.sh).
@@ -428,7 +451,9 @@ HEALTHZ="$BOSS_FORGE_URL/api/healthz"
 # needs neither the login nor the stamp: a recovery verb that refused
 # for a missing login would leave the forge down for a reason of its
 # own. The rollback proves the STAMP ITS MOVE RECORDED, never the
-# current one, so only the move reads the stamp file (finding 1).
+# current one, so only the move and the delete require the stamp file
+# (finding 1); the rollback reads it, when it can, only to say whether
+# the running image is lost (backlog a4710bb8).
 case "$MODE" in
     plan|move|plan-rollback|rollback|plan-delete|delete)
         [ -n "${BOSS_FORGE_REGISTRY:-}${REGISTRY:-}${BOSS_FORGE_REGISTRY_HOST:-}" ] \
@@ -761,6 +786,48 @@ observe_rollback() {
         fi
     fi
 
+    # WHAT THE ROLLBACK LOSES, named for the approver (backlog a4710bb8).
+    # The copy put back has neither the commits nor the images pushed
+    # since the move went live — and after any converge since, that
+    # includes the converge's current stamp: the image the cluster runs
+    # and cluster-watchdog rolls back to BY NAME, which a pod reschedule
+    # or a watchdog rollback could not pull while the rollback stands.
+    # Main is read off the pre-move copy's own disk (nothing serves it,
+    # so it is stable) and the rollback's proof holds Forgejo to it. The
+    # running image is judged against the stamp the move recorded: equal,
+    # the move proved that manifest off this very copy; different, the
+    # image was built after it and pushed only into the moved copy; no
+    # record or no stamp, it cannot be said. Only that verdict is signed,
+    # never the current stamp itself, so a later train does not void the
+    # plan — but a flip from kept to lost does, and the write refuses.
+    # A failed read is named as one (an-ops-guard-fails-closed), and the
+    # plan says main is not compared rather than signing an empty sha.
+    local main_unread=0
+    PRE_MAIN=$(host_main_sha "$PRE${FORGE_REPO#"$SRC"}") || main_unread=1
+    PRE_MAIN_WHY=""
+    if [ "$main_unread" = 1 ]; then
+        PRE_MAIN=""
+        PRE_MAIN_WHY="host git could not read refs/heads/main of $PRE${FORGE_REPO#"$SRC"} ($(head -c 200 "$WORK/git.err"))"
+    fi
+    local current=""
+    if [ -r "$STAMP_FILE" ]; then
+        current=$(awk 'NR == 1 { print $1 }' "$STAMP_FILE" 2> /dev/null)
+        [[ "$current" =~ ^[0-9a-f]{7,64}$ ]] || current=""
+    fi
+    if [ -z "$PROVE_STAMP" ]; then
+        RUNNING_IMAGE=unjudged
+        RUNNING_IMAGE_WHY="there is no record of the stamp the move proved: $PROVE_WHY"
+    elif [ -z "$current" ]; then
+        RUNNING_IMAGE=unjudged
+        RUNNING_IMAGE_WHY="the converge's stamp $STAMP_FILE cannot be read as a sha, so which image the cluster runs cannot be said"
+    elif [ "$current" = "$PROVE_STAMP" ]; then
+        RUNNING_IMAGE=kept
+        RUNNING_IMAGE_WHY="no converge has stamped an image since the move: the running image is $PROVE_STAMP, which the move proved off this copy"
+    else
+        RUNNING_IMAGE=lost
+        RUNNING_IMAGE_WHY="a converge has stamped an image since the move, so the image the cluster runs was pushed only into the moved copy"
+    fi
+
     FSTAB_LINE=""
     TGT=""
     case "$SRC_LINES" in
@@ -971,6 +1038,33 @@ containers_under() {
     cat "$WORK/under"
 }
 
+# delete_mounts <table> — the lines of a `findmnt -rno TARGET` table the
+# delete depends on: $SRC (once per mount there), the drive's $MNT, and
+# $VICTIM and anything under it.
+delete_mounts() {
+    awk -v s="$SRC" -v m="$MNT" -v v="$VICTIM" '$0 == s || $0 == m || $0 == v || index($0, v "/") == 1' "$1"
+}
+
+# mounts_unmoved — the table, and the mount at $SRC, read AGAIN and equal
+# to what observe_delete judged (review of 192a9003, finding 1). The
+# first read is taken at startup, before du and find walk the whole copy;
+# --one-file-system bounds what a mount appearing meanwhile would cost,
+# and this refuses it. rc 1 with $MOUNTS_WHY set.
+mounts_unmoved() {
+    MOUNTS_WHY=""
+    findmnt -rno TARGET > "$WORK/mounts-now" 2> "$WORK/findmnt.err" \
+        || { MOUNTS_WHY="findmnt could not list the mount table again before the rename ($(head -c 300 "$WORK/findmnt.err"))"; return 1; }
+    delete_mounts "$WORK/mounts-now" > "$WORK/delete-mounts-now" \
+        || { MOUNTS_WHY="cannot read the mount table read again before the rename"; return 1; }
+    cmp -s "$WORK/delete-mounts" "$WORK/delete-mounts-now" \
+        || { MOUNTS_WHY="the mounts at $SRC, $MNT and under $VICTIM changed since they were judged: [$(tr '\n' ' ' < "$WORK/delete-mounts")] then, [$(tr '\n' ' ' < "$WORK/delete-mounts-now")] now"; return 1; }
+    findmnt -nro UUID,FSROOT --mountpoint "$SRC" > "$WORK/src-mount-now" 2> "$WORK/findmnt.err" \
+        || { MOUNTS_WHY="findmnt could not read the mount at $SRC again before the rename ($(head -c 300 "$WORK/findmnt.err"))"; return 1; }
+    cmp -s "$WORK/src-mount" "$WORK/src-mount-now" \
+        || { MOUNTS_WHY="the mount at $SRC changed since it was judged: '$(tr '\n' ';' < "$WORK/src-mount")' then, '$(tr '\n' ';' < "$WORK/src-mount-now")' now"; return 1; }
+    echo "$ME: the mount table, read again before the rename, is as it was judged"
+}
+
 observe_delete() {
     [ "$RUNNING" = true ] \
         || refuse "$SERVICE is not running — the delete proves Forgejo serves the moved copy before it deletes the other one, and a stopped Forgejo proves nothing"
@@ -978,7 +1072,7 @@ observe_delete() {
     # The bind, exactly as the move writes it, and mounted as that bind.
     [ "$SRC_LINES" = 1 ] \
         || refuse "$FSTAB has $SRC_LINES entries for $SRC, not the one bind line the move writes — with no move made there is no pre-move copy"
-    local line fsroot seen on
+    local line fsroot seen on n
     line=$(awk -v s="$SRC" '$1 !~ /^#/ && $2 == s' "$FSTAB") || refuse "cannot read $FSTAB"
     TGT=$(printf '%s\n' "$line" | awk '{ print $1 }')
     MNT=$(printf '%s\n' "$line" | awk '{ print $4 }' | tr ',' '\n' | sed -n 's/^x-systemd.requires-mounts-for=//p')
@@ -990,8 +1084,17 @@ observe_delete() {
         || { sed 's/^/    /' "$WORK/verify-out" >&2; refuse "$FSTAB does not verify clean (above)"; }
     is_mounted "$SRC" \
         || refuse "$SRC is not mounted — the bind in $FSTAB is not up, so Forgejo is not serving the moved copy through it"
-    read -r TUUID fsroot < <(findmnt -nro UUID,FSROOT --mountpoint "$SRC" 2> "$WORK/findmnt.err") \
+    # EXACTLY ONE mount at $SRC, by both readings (review of 192a9003,
+    # finding 2): `read` takes the first line of findmnt's answer, so a
+    # mount stacked on the bind was judged by the bind beneath it while
+    # Forgejo's next start would see the one on top.
+    n=$(grep -cxF -- "$SRC" "$WORK/mounts")
+    [ "$n" = 1 ] || refuse "the mount table lists $n mounts at $SRC, not exactly one — a mount stacked on the bind is not the bind the move made"
+    findmnt -nro UUID,FSROOT --mountpoint "$SRC" > "$WORK/src-mount" 2> "$WORK/findmnt.err" \
         || refuse "findmnt could not read the mount at $SRC ($(head -c 300 "$WORK/findmnt.err"))"
+    n=$(grep -c . "$WORK/src-mount")
+    [ "$n" = 1 ] || refuse "findmnt names $n mounts at $SRC, not exactly one: $(tr '\n' ';' < "$WORK/src-mount")"
+    read -r TUUID fsroot < "$WORK/src-mount" || refuse "findmnt's line for the mount at $SRC did not read"
     [ "$fsroot" = "/$TGT_NAME" ] || refuse "$SRC is mounted from '$fsroot', not the /$TGT_NAME bind the move makes"
     [[ "$TUUID" =~ ^[0-9a-f-]{8,64}$ ]] || refuse "the mount at $SRC names UUID '$TUUID', which is not one this verb can name"
     [ "$TUUID" != "$ROOT_UUID" ] || refuse "the bind at $SRC is on the root filesystem ($TUUID) — nothing has moved off it"
@@ -1013,15 +1116,33 @@ observe_delete() {
     [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || refuse "$MARKER is not a regular file, so it is not the record a move writes"
     read_marker "$MARKER" \
         || refuse "$MARKER does not read as the record a move writes (three lines: plan <sha256>, stamp <sha>, manifest <sha256>)"
-    local now
+    local now facts started serving_at
     MARKED_AT=$(stat -c %Y -- "$MARKER" 2> "$WORK/stat.err") || refuse "cannot read $MARKER's time ($(head -c 300 "$WORK/stat.err"))"
     now=$(date +%s) || refuse "date could not read the clock"
     [[ "$MARKED_AT" =~ ^[0-9]+$ ]] && [[ "$now" =~ ^[0-9]+$ ]] || refuse "the marker's time or the clock did not read as seconds"
-    DELETABLE_FROM=$((MARKED_AT + SOAK_HOURS * 3600))
-    MARKED_ISO=$(date -u -d "@$MARKED_AT" +%Y-%m-%dT%H:%M:%SZ) && DELETABLE_ISO=$(date -u -d "@$DELETABLE_FROM" +%Y-%m-%dT%H:%M:%SZ) \
-        || refuse "date could not render the marker's time"
+    # THE SOAK COUNTS FROM SERVING (review of 192a9003, finding 6). The
+    # marker goes down BEFORE the rename, so it dates a copy not yet
+    # served; a move whose proof stopped Forgejo, started again by
+    # restart-forgejo days later, had its soak already spent. The running
+    # container's StartedAt dates its serving, and delete_legs proves it
+    # serves the moved copy now — a running container keeps the binds it
+    # started with — so the soak runs from the LATER of the two. Stable
+    # while Forgejo runs, so the plan carries it; a restart between the
+    # signature and the write voids the plan, which is right: the soak
+    # starts again.
+    facts=$(container_facts "$CID") || refuse "docker could not read when $SERVICE started ($(head -c 300 "$WORK/docker.err"))"
+    read -r _ started _ <<< "$facts"
+    STARTED_AT=$(date -u -d "$started" +%s 2> /dev/null)
+    [[ "${STARTED_AT:-}" =~ ^[0-9]+$ ]] && [ "$STARTED_AT" -gt 0 ] \
+        || refuse "$SERVICE's StartedAt reads '${started:0:80}', not a time, so when it began serving the moved copy cannot be said"
+    serving_at=$MARKED_AT
+    [ "$STARTED_AT" -le "$serving_at" ] || serving_at=$STARTED_AT
+    DELETABLE_FROM=$((serving_at + SOAK_HOURS * 3600))
+    MARKED_ISO=$(date -u -d "@$MARKED_AT" +%Y-%m-%dT%H:%M:%SZ) && STARTED_ISO=$(date -u -d "@$STARTED_AT" +%Y-%m-%dT%H:%M:%SZ) \
+        && SERVING_ISO=$(date -u -d "@$serving_at" +%Y-%m-%dT%H:%M:%SZ) && DELETABLE_ISO=$(date -u -d "@$DELETABLE_FROM" +%Y-%m-%dT%H:%M:%SZ) \
+        || refuse "date could not render the marker's or the start's time"
     [ "$now" -ge "$DELETABLE_FROM" ] \
-        || refuse "the move went live at $MARKED_ISO ($MARKER), and the $SOAK_HOURS h soak — the window in which roll-back-forgejo-data-move may still need the copy on / — runs until $DELETABLE_ISO"
+        || refuse "the move went live at $MARKED_ISO ($MARKER) and $SERVICE has served since $STARTED_ISO; the $SOAK_HOURS h soak from the later, $SERVING_ISO — the window in which roll-back-forgejo-data-move may still need the copy on / — runs until $DELETABLE_ISO"
 
     # A move or a rollback that has not finished may still need it.
     local hold
@@ -1081,13 +1202,34 @@ observe_delete() {
     find "$VICTIM" -mindepth 1 -maxdepth 1 -printf '%y %f\n' > "$WORK/top" 2> "$WORK/find.err" \
         || refuse "cannot list $VICTIM ($(head -c 300 "$WORK/find.err"))"
     LC_ALL=C sort -o "$WORK/top" "$WORK/top"
-    ENTRIES=$(jq -Rsc 'split("\n") | map(select(length > 0) | capture("^(?<type>.) (?<name>.*)$"))' "$WORK/top") \
-        || refuse "the top-level listing of $VICTIM did not read as a list"
-    [[ "$SLACK_FLOOR" =~ ^[0-9]+$ ]] || refuse "the slack floor '$SLACK_FLOOR' is not a number of bytes"
+    # Every line is one entry, or the listing is refused: `capture` on a
+    # line it cannot match yields nothing, so a name carrying a newline
+    # used to drop out of the signed plan in silence (review of 192a9003,
+    # finding 5). Counted as well, because such a name can also split
+    # into two lines that each parse.
+    ENTRIES=$(jq -Rsc 'split("\n") | map(select(length > 0)
+        | if test("^. ") then capture("^(?<type>.) (?<name>.*)$") else error("a line of the listing is not <type> <name>") end)' "$WORK/top" 2> "$WORK/jq.err") \
+        || refuse "the top-level listing of $VICTIM did not read as one entry per line ($(head -c 300 "$WORK/jq.err")) — a name carries a newline, so the plan could not name what it deletes"
+    n=$(find "$VICTIM" -mindepth 1 -maxdepth 1 -printf . 2> "$WORK/find.err" | wc -c) \
+        || refuse "cannot count the top-level entries of $VICTIM ($(head -c 300 "$WORK/find.err"))"
+    [ "$(jq length <<< "$ENTRIES")" = "$n" ] \
+        || refuse "the top-level listing of $VICTIM names $(jq length <<< "$ENTRIES") entries and $n stand there — a name carries a newline, so the plan could not name what it deletes"
+    # The slack (finding 4): the environment may lower the floor, never
+    # raise it past SLACK_FLOOR_MAX, and the slack never exceeds half the
+    # copy — so no floor makes the growth proof require nothing.
+    [[ "$SLACK_FLOOR" =~ ^[0-9]{1,18}$ ]] || refuse "the slack floor '$SLACK_FLOOR' is not a number of bytes"
+    [ "$SLACK_FLOOR" -le "$SLACK_FLOOR_MAX" ] \
+        || refuse "the slack floor $SLACK_FLOOR (BOSS_MOVE_DELETE_SLACK_FLOOR) is above $SLACK_FLOOR_MAX bytes — the environment may lower what the free-space proof forgives, never raise it"
     local slack=$((VICTIM_BYTES / 10))
     [ "$slack" -ge "$SLACK_FLOOR" ] || slack=$SLACK_FLOOR
+    [ "$slack" -le $((VICTIM_BYTES / 2)) ] || slack=$((VICTIM_BYTES / 2))
     NEED=$((VICTIM_BYTES - slack))
-    [ "$NEED" -ge 0 ] || NEED=0
+
+    # The mounts the act depends on, as judged here: $SRC, the drive's
+    # mount, and the copy and anything under it. delete_write reads the
+    # table again and compares, just before the rename (finding 1).
+    delete_mounts "$WORK/mounts" > "$WORK/delete-mounts" \
+        || refuse "cannot read the mount table for the mounts the delete depends on"
 
     if [ "$VICTIM" = "$PRE" ]; then RENAME=(mv -T -- "$PRE" "$DOOMED"); else RENAME=(); fi
     REMOVE=(rm -rf --one-file-system -- "$DOOMED")
@@ -1126,6 +1268,8 @@ render_rollback() {
           --arg repo_host "$FORGE_REPO" --arg repo_from "$FORGE_REPO_FROM" \
           --arg record "$RB_MARKER" --arg prove_stamp "$PROVE_STAMP" \
           --arg prove_manifest "$PROVE_MANIFEST" --arg prove_why "$PROVE_WHY" \
+          --arg pre_main "$PRE_MAIN" --arg pre_main_why "$PRE_MAIN_WHY" \
+          --arg running_image "$RUNNING_IMAGE" --arg running_image_why "$RUNNING_IMAGE_WHY" \
           -f "$HERE/move-forgejo-data.rollback.plan.jq" > "$WORK/plan"
 }
 render_restart() {
@@ -1157,7 +1301,9 @@ render_delete() {
           --arg uuid_line "$UUID_LINE" --arg fstab_line "$FSTAB_LINE" --arg fstab "$FSTAB" \
           --arg marker "$MARKER" --arg marker_plan "$PROVE_PLAN" --arg marker_stamp "$PROVE_STAMP" \
           --arg marker_manifest "$PROVE_MANIFEST" --arg marked_at "$MARKED_ISO" \
+          --arg started_at "$STARTED_ISO" --arg serving_from "$SERVING_ISO" \
           --arg soak_hours "$SOAK_HOURS" --arg deletable_from "$DELETABLE_ISO" \
+          --arg hold_file "$HOLD_FILE" \
           --arg compose "$FORGE_COMPOSE" --arg service "$SERVICE" \
           --arg healthz "$HEALTHZ" --arg repo "$REPO_IN_CONTAINER" --arg registry "$REGISTRY" \
           --arg repo_host "$FORGE_REPO" --arg repo_from "$FORGE_REPO_FROM" \
@@ -1427,7 +1573,12 @@ finish() {
             say "  / has $(root_avail) bytes free; it had $ROOT_BEFORE before the delete"
             s=$(running_state "$CID") || s="unknown (docker did not say)"
             say "  $SERVICE running: $s — this verb never stops or starts it"
+            release_own_hold
             [ "$rc" != 0 ] || rc=1 ;;
+        # A hold placed and then refused before anything moved — the
+        # delete's second read of the mount table, or a signal between a
+        # hold and the first mutation — is released: nothing changed.
+        idle) release_own_hold ;;
     esac
     [ -n "$NEWTAB" ] && rm -f -- "$NEWTAB"
     rm -rf -- "$WORK"
@@ -1689,6 +1840,14 @@ rollback_write() {
     real_start
     wait_healthy || proof_fail "$HEALTHZ did not pass within ${HEALTH_WAIT}s of the start"
     main_after=$(main_sha) || proof_fail "git inside $SERVICE could not read refs/heads/main after the start ($(head -c 300 "$WORK/git.err"))"
+    # Main is COMPARED, not only printed (backlog a4710bb8): it must be
+    # the pre-move copy's own, read off its disk for the signed plan.
+    if [ -n "$PRE_MAIN" ]; then
+        [ "$main_after" = "$PRE_MAIN" ] \
+            || proof_fail "refs/heads/main reads $main_after after the start; the pre-move copy's own, read off its disk for the plan, is $PRE_MAIN"
+    else
+        say "FINDING — main is not compared: $PRE_MAIN_WHY (the signed plan says so)"
+    fi
     serves_from "$SRC" || proof_fail "Forgejo's /data is not $SRC, the copy this rollback put back (above)"
     echo "$ME: the container's /data is $SRC (same device and inode)"
     # The registry leg proves the stamp THE MOVE recorded, read off this
@@ -1706,7 +1865,8 @@ rollback_write() {
         say "FINDING — the registry leg is not proved: $PROVE_WHY (the signed plan says so)"
         registry_said="registry not proved ($PROVE_WHY)"
     fi
-    echo "$ME: proof: healthz passes; main $main_after (was ${main_before:-not read} on the moved copy); $registry_said"
+    echo "$ME: proof: healthz passes; main $main_after, the pre-move copy's (was ${main_before:-not read} on the moved copy); $registry_said"
+    echo "$ME: lost by this rollback, as the signed plan says: every commit and image pushed since the move; the running image: $RUNNING_IMAGE ($RUNNING_IMAGE_WHY)"
     release_own_hold
     STAGE=done
     echo "$ME: OK — Forgejo serves from $SRC on the root filesystem again; $TGT is left in place"
@@ -1762,12 +1922,21 @@ restart_write() {
 # proof was read by the observation this run just made, as refusals;
 # from the rename on, nothing is a refusal. The rename goes first and is
 # atomic: from it on no rollback plan finds a pre-move copy, so a copy
-# half deleted is never put back (backlog 192a9003). It never stops,
-# starts or holds anything — the moved copy is not touched.
+# half deleted is never put back (backlog 192a9003). It never stops or
+# starts Forgejo — the moved copy is not touched. It HOLDS the converge
+# from before the second read of the mount table until the proof read
+# after the delete, because a converge restarting Forgejo mid-delete
+# reds that proof once the copy is gone (review of 192a9003, finding 3);
+# the EXIT trap releases a hold of its own on every path, since nothing
+# the delete leaves needs the converge kept off.
 delete_write() {
     local after grown tries=0
     [[ "$ROOT_BEFORE" =~ ^[0-9]+$ ]] || refuse "df gave no free-space figure for / ('$ROOT_BEFORE'), so the space the delete frees could not be proved"
     echo "$ME: before: / has $ROOT_BEFORE bytes free; $VICTIM ($VICTIM_STATE) uses $VICTIM_BYTES bytes in $VICTIM_ENTRIES entries"
+    place_hold "forgejo-data-delete-$HASH12" || refuse "could not hold the converge (above)"
+    # A refusal here releases the hold this run placed (the EXIT trap's
+    # idle branch): nothing was renamed or deleted.
+    mounts_unmoved || refuse "$MOUNTS_WHY"
     STAGE=deleting
     if [ "${#RENAME[@]}" != 0 ]; then
         "${RENAME[@]}" || fail "could not rename $PRE to $DOOMED; nothing was deleted"
@@ -1790,6 +1959,7 @@ delete_write() {
     done
     echo "$ME: / has grown by $grown bytes ($ROOT_BEFORE free before, $after after; the copy measured $VICTIM_BYTES, and at least $NEED was required)"
     delete_legs || fail "the copy is deleted, but the proof read after it fails: $LEG_WHY"
+    release_own_hold
     STAGE=done
     echo "$ME: OK — $VICTIM is deleted; Forgejo serves $TGT through $SRC, and that copy is now the only one"
 }

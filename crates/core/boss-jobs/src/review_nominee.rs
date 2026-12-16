@@ -22,30 +22,33 @@
 //! squares both with the station pull (`the_dispatcher_nominates_nobody`,
 //! backlog e1eaf72b) and with the two-hour return of an unclaimed
 //! nomination (`a-stranded-review-nomination-returns-to-its-station`):
-//! it never nominates a step it nominated once.
+//! it does not nominate a step it nominated once, unless that step came
+//! back for `builder` — its nominee has since edited the car, a new
+//! round (L10, be65f8ef).
 //!
 //! WHICH PREDICATES, AND WHY NO NEW ONE. A nominee is a registry row
 //! that every door its review passes through would admit:
 //!
 //! - in factory rotation (`AgentRow::factory_rotation`, whose absence
 //!   "never grants factory eligibility", 694c4ba8);
-//! - not the car's builder in any spelling the registry ties to it
+//! - not the car's latest editor in any spelling the registry ties to it
 //!   ([`BuilderActor::ties`], the spellings [`BuilderActor::independent`]
-//!   refuses at the release door and [`reviews_its_own_build`] at the
-//!   claim);
+//!   refuses at `boss review` and the release door, and
+//!   [`crate::eligibility::review_refusal`] at the claim);
 //! - admitted by the step's authority role and pinned executor demand
 //!   ([`PullExecutor::refusal`], the station pull's own filter);
 //! - for the held `review`, able to meet the pinned executor-provenance
 //!   requirement the release door asks ([`executor_review_eligibility`]).
 //!
-//! MIXED AUTHORSHIP refuses MORE, never less. A car can name two
-//! builders: its `built_by`, and the agent of the run its `agent_run`
-//! names when a later green (a repair) re-stamped it. The release door
-//! reads the run only when `built_by` is absent; the nominator excludes
-//! BOTH, the rule [`BuilderActor::of`] already applies to an ambiguous
-//! alias. A nominee that built any part of the car is no independent
-//! reading of it, and the door's narrower test would admit nothing this
-//! excludes.
+//! MIXED AUTHORSHIP excludes the LATEST editor only (backlog 72756166,
+//! decision 197882a9: "a change's reviewer may not be its most recent
+//! editor; earlier editors may"). A car can name two editors: its
+//! `built_by`, and the agent of the run its `agent_run` names when a
+//! later green (a repair) re-stamped it. Until this car the nominator
+//! excluded BOTH, so a car built by one seat and repaired by the other
+//! had no nominee while two seats existed, and waited on a person; the
+//! claim, verdict and release doors now all admit the earlier editor
+//! ([`crate::eligibility::latest_editor_of`]), and so does this.
 //!
 //! FAILS CLOSED (builder rule 21.2). An empty registry or one with
 //! invalid or repeated IDs, a builder run the caller did not read or
@@ -58,8 +61,6 @@
 //!
 //! [`BuilderActor::ties`]: crate::car_release::BuilderActor::ties
 //! [`BuilderActor::independent`]: crate::car_release::BuilderActor::independent
-//! [`BuilderActor::of`]: crate::car_release::BuilderActor::of
-//! [`reviews_its_own_build`]: crate::station_claim::reviews_its_own_build
 //! [`PullExecutor::refusal`]: crate::station_claim::PullExecutor::refusal
 //! [`executor_review_eligibility`]: crate::car_release::executor_review_eligibility
 
@@ -214,7 +215,8 @@ pub fn nominate(
             .map(|(b, _)| b)
         {
             Some(format!(
-                "is {builder} in the agents registry, and {builder} built this car"
+                "is {builder} in the agents registry, and {builder} last edited this car \
+                 (decision 197882a9)"
             ))
         } else if let Some(why) = &provenance {
             Some(why.clone())
@@ -246,7 +248,7 @@ pub fn nominate(
     let branch = text(car, "/metadata/branch");
     let requirement = format!(
         "car {car_id} ({branch}) has no eligible reviewer for `{slug}`: it needs an agents \
-         registry row in factory rotation, tied by id or alias to none of its builders ({}), \
+         registry row in factory rotation, not tied by id or alias to its latest editor ({}), \
          that the step admits ({}{role}){}. Of {total} rows read, none qualifies; registering \
          or rotating in such an agent, or a person's review, satisfies it.",
         builders.join(", "),
@@ -263,54 +265,48 @@ pub fn nominate(
     })
 }
 
-/// Every actor that built `car`: its `built_by`, then the agent of the
-/// run its `agent_run` names (MIXED AUTHORSHIP, see the module head),
-/// deduplicated. Fails closed when the run is named but was not read,
-/// when the named run records no agent (whatever `built_by` says), and
-/// when the car records no builder at all.
+/// The actor `car` may not be reviewed by: its LATEST editor, the
+/// agent of the run its `agent_run` names, else its `built_by`
+/// ([`crate::eligibility::latest_editor_of`], MIXED AUTHORSHIP in the
+/// module head). One name, in a list so the third-principal alarm keeps
+/// its shape. Fails closed when the run is named but was not read, when
+/// the named run records no agent (whatever `built_by` says: stricter
+/// than the doors, which then read `built_by`, so it can only nominate
+/// less), and when the car records no editor at all.
 fn builders(car: &Value, builder_run: Option<&Value>) -> Result<Vec<String>, String> {
+    use crate::eligibility::{RunFact, latest_editor_of};
     let car_id = short(text(car, "/id"));
-    let mut out: Vec<String> = crate::car_release::builder_actor(car, None)
-        .map(|b| b.trim().to_string())
-        .into_iter()
-        .filter(|b| !b.is_empty())
-        .collect();
-    if let Some(run) = crate::car_release::builder_run(car) {
+    let mut run = RunFact::NotRead;
+    if let Some(id) = crate::car_release::builder_run(car) {
         let packet = builder_run
-            .filter(|p| text(p, "/id").eq_ignore_ascii_case(run))
+            .filter(|p| text(p, "/id").eq_ignore_ascii_case(id))
             .ok_or_else(|| {
                 format!(
-                    "car {car_id} names builder run {run}, which was not read, so a second \
-                     author cannot be ruled out"
+                    "car {car_id} names builder run {id}, which was not read, so its latest \
+                     editor is unknown"
                 )
             })?;
         // A run named but naming no agent leaves its author unresolved,
         // so the car's independence is undetermined even when
         // `built_by` names one builder: judged on that one identity, the
-        // run's co-author could be the nominee (review run 371490c9,
+        // run's author could be the nominee (review run 371490c9,
         // finding 2).
         let agent = text(packet, "/metadata/agent").trim();
         if agent.is_empty() {
             return Err(format!(
-                "car {car_id} names builder run {run}, which records no agent, so a second \
-                 author cannot be ruled out"
+                "car {car_id} names builder run {id}, which records no agent, so its latest \
+                 editor is unknown"
             ));
         }
-        out.push(agent.to_string());
+        run = RunFact::Read(Some(agent));
     }
-    if out.is_empty() {
-        return Err(format!(
+    match latest_editor_of(car.get("metadata").unwrap_or(&Value::Null), run) {
+        Some(editor) => Ok(vec![editor.actor.to_string()]),
+        None => Err(format!(
             "car {car_id} records no builder (no built_by, and no builder run naming an \
              agent), so a nominee cannot be told from it"
-        ));
+        )),
     }
-    let mut seen: Vec<String> = Vec::new();
-    out.retain(|b| {
-        let fresh = !seen.iter().any(|s| s.eq_ignore_ascii_case(b));
-        seen.push(b.clone());
-        fresh
-    });
-    Ok(out)
 }
 
 /// The station pull's executor for one registry row, built as
@@ -329,6 +325,7 @@ fn executor(row: &Value) -> crate::station_claim::PullExecutor {
         roles: some("/role").into_iter().collect(),
         model: some("/default_model"),
         model_class: some("/model_class"),
+        run_agents: None,
     }
 }
 
@@ -461,11 +458,14 @@ mod tests {
         }
     }
 
-    /// A MIXED-AUTHOR car — built_by one actor, its run re-stamped by a
-    /// repair of another — excludes BOTH; and when the only row left is
-    /// out of rotation, the third-principal case names both builders.
+    /// A REPAIRED car — built_by one actor, its run re-stamped by a
+    /// repair of another — excludes only its LATEST editor, the run's
+    /// agent (backlog 72756166, decision 197882a9): its earlier editor
+    /// is nominated as the claim, verdict and release doors admit it.
+    /// When every other row is out of rotation, the third-principal case
+    /// names the latest editor alone.
     #[test]
-    fn a_mixed_author_car_excludes_every_builder() {
+    fn a_repaired_car_excludes_only_its_latest_editor() {
         let car = car(
             Some("agent-claude"),
             review_step("landed-review", json!({})),
@@ -480,11 +480,14 @@ mod tests {
         assert_eq!(
             got,
             Ok(Nomination::Nominate {
-                agent: "agent-claude-b".into(),
-                eligible: vec!["agent-claude-b".into()],
+                agent: "agent-claude".into(),
+                eligible: vec!["agent-claude".into(), "agent-claude-b".into()],
             })
         );
-        let rows = without_rotation(registry(), "agent-claude-b");
+        let rows = without_rotation(
+            without_rotation(registry(), "agent-claude-b"),
+            "agent-claude",
+        );
         let Ok(Nomination::NoneEligible {
             builders,
             requirement,
@@ -497,27 +500,22 @@ mod tests {
             &either_family(),
         )
         else {
-            panic!("no row left may review a car both other agents built");
+            panic!("no row in rotation but the latest editor");
         };
-        assert_eq!(builders, vec!["agent-claude", "codex@algedonic.dev"]);
-        for needle in [
-            "c0ffee00",
-            "agent-claude",
-            "codex@algedonic.dev",
-            "factory rotation",
-        ] {
+        assert_eq!(builders, vec!["codex@algedonic.dev"]);
+        for needle in ["c0ffee00", "codex@algedonic.dev", "factory rotation"] {
             assert!(requirement.contains(needle), "{needle} in {requirement}");
         }
         assert_eq!(refused.len(), 3);
         assert!(
             refused
                 .iter()
-                .any(|r| r.agent == "agent-claude-b" && r.why.contains("factory rotation"))
+                .any(|r| r.agent == "agent-claude" && r.why.contains("factory rotation"))
         );
         assert!(
             refused
                 .iter()
-                .any(|r| r.agent == "agent-codex" && r.why.contains("built"))
+                .any(|r| r.agent == "agent-codex" && r.why.contains("last edited"))
         );
     }
 

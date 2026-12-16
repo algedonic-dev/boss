@@ -103,11 +103,71 @@
 # 11Gi, four workers at 5Gi and the dev pod's 8.6 are 61.6 of w-1's
 # 62.2Gi allocatable, so a fifth worker needs a measured worker memory
 # peak first (58a9910e measures the gates'). Nothing else changed.
+#
+# Version 10 (backlog a4f981e4 step 6, infra/cluster/talos/README.md "w-4's
+# default disk becomes a scratch disk"; David approved 2026-12-05T21:38Z,
+# cockpit proposal "Double the build and review workers: finish w-4";
+# bumped from the LIVE newest, v9, read 2026-12-05 on GET
+# /api/stations/engineering/versions): engineering reserves host:w-4 = 10,
+# a builder float of FOUR worker claims at agent-run's 2.5 (w-1's float
+# again), and borrows none of the root's remainder of it. The gates hold
+# none of w-4 (no gate volume there yet; a fourth bay is design 121f44a1).
+# What else w-4's 20 holds, read 2026-12-05 21:05Z with node-pods w-4:
+# 2.59 vCPU and 0.26Gi requested on 7 pods (Longhorn's instance manager
+# 2.39, the conductor 0.1, cilium 0.1), 0.22 vCPU used, of 19.95 vCPU and
+# 30.5Gi allocatable. So 10 + 2.59 = 12.59 of 19.95 vCPU, and four workers
+# at 5Gi are 20 of 30.5Gi. dev-build's WORKER_VOLUME_LIMIT rises 6 -> 8 in
+# the same car, so the two floats' eight claims each have a worker volume
+# (the_worker_volume_limit_admits_every_worker_claim_engineering_floats).
+# THIS CAR IS HELD at the dock until steps 2-5 read clean: no durable
+# replica on w-4, its default disk tagged [scratch]. Nothing else changed.
+#
+# Version 11 (design f0a10a23 D4 and D5 car 5; backlog d20e2f1f; bumped
+# from the LIVE newest, v10, read 2026-12-10 on GET
+# /api/stations/engineering/versions): host:w-4 10 -> 15. The gates
+# station, engineering's child, takes host:w-4 = 5 for w-4's one gate bay
+# in the same car, so the builders keep their 10 (four claims at 2.5) and
+# the bay's 5 comes from the 10 vCPU of w-4's 20 not yet reserved, leaving
+# 5 for the kubelet, Longhorn and the system pods (2.59 requested when
+# read 2026-12-05). THIS CAR IS HELD at the dock until w-4's gate volume
+# is proven live. Nothing else changed.
+#
+# The check lane (item 0ce148fc; this row's data is unchanged, so no
+# version): the `checks` station, engineering's child, takes 5 of the
+# builders' 10 on host:w-4, so their float there is 5, two claims at 2.5,
+# not the four versions 10 and 11 count. checks.toml says why.
+#
+# Memory and the platform's own pods (backlog ef0c2ab9; this row's data is
+# unchanged, so no version): version 10's reading of w-4 predates the dev
+# pod, which has stood there since 2026-12-12 12:38Z and which no station
+# holds a share of w-4 for (the estate holds its share of w-1). What each
+# build host can hold, and whether what this row and its children admit
+# fits it, is infra/estate/build-host-load.toml, held to the rows and
+# manifests by a_build_host_holds_what_its_rows_admit.rs. As of 2026-12-13
+# it does not fit on w-4 while the dev pod stands there.
+#
+# Version 12 (backlog 9161d217, design b1559f5f Q1, David approved
+# 2026-12-13T23:27Z; bumped from the LIVE newest, v11, read 2026-12-15 on
+# GET /api/stations/engineering/versions): the check lane moves to w-2.
+#   - host:w-2 = 3, borrow_limit 0: taken from the root's 4 of the utility
+#     host w-2 only to hand whole to `checks` v2, which reserves all 3, so
+#     none of it floats and no builder or reviewer worker is placed there.
+#     w-2 is no build node; the pin every_build_node_is_a_host_engineering_
+#     reserves_for_builders admits it on exactly that condition
+#     (builder_hosts, design 1d289a57). The two rows publish as one linked
+#     write (station_seed, backlog 58ee2187).
+#   - host:w-4 15 -> 10: the lane's 5 there return to the root, so w-4's
+#     reserved total falls from 15 to 10 of 20. The builders' float stays
+#     10 - 5 (the gates' bay) = 5, two worker claims at agent-run's 2.5,
+#     the trial of run ff09b672 (2026-12-15). With the check gone from
+#     w-4, the dev pod fits there beside everything the rows admit, by
+#     infra/estate/build-host-load.toml's arithmetic (29.57 of 30.5Gi).
+# Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "engineering"
-version = 9
+version = 12
 status = "active"
 title = "Engineering — makes the change"
 kind = "group"
@@ -116,8 +176,8 @@ id = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 mode = "standing"
 placement = { x = 120, y = 120, w = 600, h = 420 }
-allocation = { "host:w-1" = 23, "robots:opus" = 0, "robots:sol" = 0 }
-borrow_limit = { "host:w-1" = 0 }
+allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = 10, "robots:opus" = 0, "robots:sol" = 0 }
+borrow_limit = { "host:w-1" = 0, "host:w-2" = 0, "host:w-4" = 0 }
 line = "engineering"
 
 [station.predicate]

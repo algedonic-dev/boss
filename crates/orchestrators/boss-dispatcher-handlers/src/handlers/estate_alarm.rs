@@ -380,6 +380,12 @@ pub(super) const BLIND_CLASSES: [(&str, &str); 4] = [
 /// The prefix of a blind class's keys (`blind:<hard field>/<id>`).
 const BLIND: &str = "blind";
 
+/// Is `key` a blind reading's, not a hard finding's? One of them is
+/// weather, for the raise and for a relapse (`estate.recover`, 657ef05a).
+pub(super) fn is_blind_key(key: &str) -> bool {
+    key.split_once(':').is_some_and(|(p, _)| p == BLIND)
+}
+
 /// The prefix of the silence sweep's keys (`unobserved:<series>`).
 const UNOBSERVED: &str = "unobserved";
 
@@ -533,8 +539,9 @@ pub(super) fn hard_finding_keys(comparison: &Value) -> BTreeSet<String> {
 /// host A's evidence (`host: None` matches the cluster scope's
 /// host-less rows). `comparisons` arrives newest-first (the API's
 /// order); fewer than `n` same-series rows means not enough evidence,
-/// so nothing persists.
-fn persistent_keys(
+/// so nothing persists. `estate.recover` judges a blind relapse by this
+/// same test, so the raise and the relapse cannot disagree (657ef05a).
+pub(super) fn persistent_keys(
     comparisons: &[Value],
     scope: &str,
     host: Option<&str>,
@@ -1034,7 +1041,7 @@ impl Handler for EstateAlarm {
                         .collect();
                     for key in persistent_keys(&payloads, scope, host, PERSIST_N) {
                         let entry = hard.iter().find(|(k, _)| *k == key).map(|(_, e)| e);
-                        let body = if key.split_once(':').is_some_and(|(p, _)| p == BLIND) {
+                        let body = if is_blind_key(&key) {
                             blind_body(
                                 &key,
                                 scope,

@@ -188,10 +188,20 @@
 # infra/lint/timers-leave-a-packet.sh names this CronJob as exempt with
 # that sentence, so the debt is written where the rule is.
 #
-# PINNED TO THE BUILD NODE by the label the estate declares it by
-# (infra/estate/estate.toml: w-1, boss.dev/purpose=build), the key the
-# gate runner and the dev pod already select on. The two paths are
-# w-1's; on any other node the pod would not start.
+# PINNED TO w-1, BY NAME AND BY LABEL. The two paths are w-1's (its
+# Talos patch binds /var/local/gate-seed; the gate volume's PV is on it),
+# and on any other node the pod would not start. Until 2026-12-04 the
+# selector was the build label alone (infra/estate/estate.toml: w-1,
+# boss.dev/purpose=build), which then named one node. w-4 joined that
+# day carrying the same label and neither directory; the next trim was
+# placed there, its pod never started, and Job boss-node-trim-29939800
+# failed DeadlineExceeded with no pod left to say why (backlog
+# 6abc79e0). So the pod names its node: `kubernetes.io/hostname: w-1`,
+# the key the gate volume's PV already pins w-1 by, beside the build
+# label, so it lands only on a node that carries both. Whether w-4 needs
+# a trim of its own is w-4's question (backlog a4f981e4), not this pod's.
+# Held by the_pod_is_pinned_to_the_node_that_has_its_directories in the
+# line pin, which reads the node named here against those two files.
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -238,6 +248,7 @@ spec:
           hostIPC: false
           nodeSelector:
             boss.dev/purpose: build
+            kubernetes.io/hostname: w-1
           securityContext:
             runAsNonRoot: false
             runAsUser: 0

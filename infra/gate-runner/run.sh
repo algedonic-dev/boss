@@ -686,21 +686,34 @@ empty_workspace() {
 # every pod — the 2026-08-24 crossed-receipts shape that `boss gate`'s
 # discriminator cannot see, because it reads only the manifest's text.
 # Prints the reason and returns 1 to refuse.
+#
+# A SHARED-SCRATCH HOST ASSERTS THE OPPOSITE DEVICE (design f0a10a23 D2,
+# car 4; backlog 739d417d). GATE_DISK=shared-scratch is a gate host whose
+# claim is a directory on the node's own EPHEMERAL, shared with builds —
+# w-4's /var/local/gate, David's option A of 2026-12-09 ~01:05Z — so there
+# EPHEMERAL is not a missing disk but the declared one, and the claim on
+# ANY OTHER device refuses: a w-4 gate never lands on a different disk
+# unnoticed. The rest holds as for a gate drive: the proof marker (an
+# emptyDir or any unproven directory is on EPHEMERAL too, so the device
+# alone cannot tell it from the host's gate directory), POD_NAME, seed
+# and workspace on one filesystem (the reflink), and the workspace this
+# pod's own runs/$POD_NAME. The disk is shared, so such a gate also
+# starts only above its host row's floor: gate_scratch_floor below.
 gate_disk_guard() { # <GATE_DISK> <runs dir> <seed> <workspace> <a file on EPHEMERAL> <POD_NAME>
     local d_s d_t d_e own ws
-    if [ "$1" != required ]; then
+    if [ "$1" != required ] && [ "$1" != shared-scratch ]; then
         if [ -d "$2" ]; then
-            echo "REFUSED: $2 is mounted (the gate-volume layout) but GATE_DISK is '${1}', not 'required' — the manifest mounts claim gate without arming this guard"
+            echo "REFUSED: $2 is mounted (the gate-volume layout) but GATE_DISK is '${1}', not 'required' or 'shared-scratch' — the manifest mounts a gate claim without arming this guard"
             return 1
         fi
         return 0
     fi
     if [ ! -d "$2" ]; then
-        echo "REFUSED: GATE_DISK=required but $2 is not mounted — the runner is not on the gate-volume layout it declares"
+        echo "REFUSED: GATE_DISK=$1 but $2 is not mounted — the runner is not on the gate-volume layout it declares"
         return 1
     fi
     if [ ! -f "$2/.gate-volume" ]; then
-        echo "REFUSED: $2/.gate-volume is absent — nothing has proven this is the gate disk (run the gate-volume proof Job, backlog 52ea56ac)"
+        echo "REFUSED: $2/.gate-volume is absent — nothing has proven this is the gate disk (GATE_DISK=$1; run the gate-volume proof Job, backlog 52ea56ac)"
         return 1
     fi
     if [ -z "${6:-}" ]; then
@@ -718,7 +731,12 @@ gate_disk_guard() { # <GATE_DISK> <runs dir> <seed> <workspace> <a file on EPHEM
         echo "REFUSED: $3 (device $d_s) and $4 (device $d_t) are on different filesystems — the gate volume is not one mount, and the seeding copy could not be a reflink"
         return 1
     fi
-    if [ "$d_t" = "$d_e" ]; then
+    if [ "$1" = shared-scratch ]; then
+        if [ "$d_t" != "$d_e" ]; then
+            echo "REFUSED: GATE_DISK=shared-scratch but $4 (device $d_t) is not on $5's filesystem (device $d_e), the pod's EPHEMERAL — a shared-scratch gate directory lives on the node's scratch filesystem, and this claim is some other disk"
+            return 1
+        fi
+    elif [ "$d_t" = "$d_e" ]; then
         echo "REFUSED: $4 is on the same filesystem as $5 (device $d_t), which is the pod's EPHEMERAL — the gate volume is not mounted on this node, and this gate would write its seed and workspace to the install disk"
         return 1
     fi
@@ -726,6 +744,62 @@ gate_disk_guard() { # <GATE_DISK> <runs dir> <seed> <workspace> <a file on EPHEM
     own=$(stat -c %d:%i "$2/$6" 2>/dev/null || true)
     if [ -z "$ws" ] || [ "$ws" != "$own" ]; then
         echo "REFUSED: $4 (${ws:-unreadable}) is not this pod's own directory $2/$6 (${own:-absent}) — the workspace is not the marked gate disk's runs/\$(POD_NAME)"
+        return 1
+    fi
+    return 0
+}
+
+# THE SHARED-SCRATCH FLOOR (design f0a10a23 D4, car 4). A gate on a disk
+# shared with builds starts only while that filesystem has at least
+# <min_free_gb> GiB plus <keep_free_pct> percent of the disk free, so a
+# gate cannot push the node into disk pressure (the kubelet would evict
+# builders) or below Longhorn's scheduling floor. Both numbers are the
+# host row's `min_free_gb` and `keep_free_pct` (infra/platform/stations/
+# gates.toml, judged by the seed loader), carried here by the Job's env;
+# this script holds no default of its own (backlog 33fbff95), so a value
+# missing or malformed refuses rather than guessing. Prints the reason
+# and returns 1 to refuse.
+# SIZING (review 04c0bcca F5): the floor is judged ONCE, here, against
+# the free space before this gate writes anything, and every bay on the
+# host reads the same pre-write figure. So it keeps the node out of disk
+# pressure only when min_free_gb covers the host's bays times one gate's
+# own growth on the disk (car 4's own gate wrote 78 GB to its target
+# device in `test build`) on top of the room the builds need; the row
+# that sets w-4's values (car 5, d20e2f1f) sizes them by that rule.
+# AT MOST TEN DIGITS (review 097ecdd5 F2): bash arithmetic is 64-bit and
+# wraps silently, so a min_free_gb of 2^43 or more made the GiB-to-KiB
+# product negative and the floor passed every disk — a malformed value
+# failing OPEN. The seed loader bounds the row to u32 (ten digits), so
+# only a hand-set Job env reaches this; it refuses before the arithmetic.
+gate_scratch_floor() { # <min_free_gb> <keep_free_pct> <a path on the claim>
+    local size avail need
+    case "${1:-}" in
+        '' | *[!0-9]* | ???????????*)
+            echo "REFUSED: GATE_DISK=shared-scratch but the host row's min_free_gb reached the runner as '${1:-}', not a whole number of GiB of at most ten digits — the floor of a disk shared with builds has no value to judge against"
+            return 1
+            ;;
+    esac
+    case "${2:-}" in
+        '' | *[!0-9]* | ???????????*)
+            echo "REFUSED: GATE_DISK=shared-scratch but the host row's keep_free_pct reached the runner as '${2:-}', not a whole percent of at most ten digits — the floor of a disk shared with builds has no value to judge against"
+            return 1
+            ;;
+    esac
+    if [ "$2" -ge 100 ]; then
+        echo "REFUSED: the host row's keep_free_pct is $2; no disk is ever that free"
+        return 1
+    fi
+    size=$(df -Pk "$3" 2>/dev/null | awk 'NR == 2 {print $2}' || true)
+    avail=$(df -Pk "$3" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
+    case "${size:-x}${avail:-x}" in
+        *[!0-9]*)
+            echo "REFUSED: could not read the size and free space of $3 — the gate cannot tell whether the shared disk has room"
+            return 1
+            ;;
+    esac
+    need=$((10#$1 * 1048576 + size * 10#$2 / 100))
+    if [ "$avail" -lt "$need" ]; then
+        echo "REFUSED: $3 has $((avail / 1048576)) GiB free of $((size / 1048576)) GiB, under this host's floor of $((need / 1048576)) GiB (min_free_gb $1 plus keep_free_pct $2 of the disk) — a gate here would crowd the builds it shares the disk with; this gate is refused; re-gate when the disk has room (design f0a10a23 D4)"
         return 1
     fi
     return 0
@@ -744,10 +818,11 @@ if ! GATE_DISK_REFUSAL=$(gate_disk_guard "${GATE_DISK:-}" /gate-runs /gate-seed 
     settle_early refused "$GATE_DISK_RECEIPT" "$GATE_DISK_RECEIPT" || true
     exit 2
 fi
-# Only on the declared gate-volume layout, and only once the guard has
-# passed: the workspace is then this pod's own directory of the gate
-# disk, and emptying it at exit is what an emptyDir did by dying.
-if [ "${GATE_DISK:-}" = required ]; then
+# Only on a declared gate-volume layout — a gate drive (required) or a
+# shared-scratch directory — and only once the guard has passed: the
+# workspace is then this pod's own directory of the claim, and emptying
+# it at exit is what an emptyDir did by dying.
+if [ "${GATE_DISK:-}" = required ] || [ "${GATE_DISK:-}" = shared-scratch ]; then
     trap 'retain_runtime_raw; empty_workspace' EXIT
 fi
 
@@ -773,6 +848,26 @@ sweep_dead_workspaces() { # <runs dir> <this pod's own name>
 }
 # --- workspace-sweep (end) ---
 sweep_dead_workspaces /gate-runs "${POD_NAME:-}"
+# A shared-scratch host's gate (car 4 of design f0a10a23): its floor is
+# judged before this gate writes anything of its own, refused in the
+# device guard's receipt shape. AFTER THE SWEEP (review 097ecdd5 F1):
+# the sweep is the only reclaimer of a dead run's runs/<pod>, so a floor
+# judged before it counted a killed gate's workspace (car 4's own gate
+# wrote 78 GB) as used, refused, never swept — and every later gate on
+# the host refused the same way until a hand deletion on the node. The
+# sweep removes only directories idle an hour and unlockable, and writes
+# nothing of this run's. The EXIT trap above is already armed, so a
+# refused gate still empties its own workspace on the way out.
+if [ "${GATE_DISK:-}" = shared-scratch ]; then
+    if ! GATE_DISK_REFUSAL=$(gate_scratch_floor "${GATE_HOST_MIN_FREE_GB:-}" "${GATE_HOST_KEEP_FREE_PCT:-}" /gate-runs); then
+        echo "=================================================================="
+        echo "gate-runner: $GATE_DISK_REFUSAL"
+        echo "=================================================================="
+        GATE_DISK_RECEIPT=$(jq -nc --arg w "gate disk: $GATE_DISK_REFUSAL" '{verdict:"refused",refused_because:$w}')
+        settle_early refused "$GATE_DISK_RECEIPT" "$GATE_DISK_RECEIPT" || true
+        exit 2
+    fi
+fi
 # Which filesystem this run's I/O lands on, on every run's log: the
 # workspace and the seed must be ONE (a reflink cannot cross two), and
 # on w-1 that is the gate disk, not the install disk's /var.
@@ -952,8 +1047,33 @@ if [ -n "$GATE_SHA" ]; then
 else
     GATE_WANT="+refs/heads/$GATE_BRANCH:refs/remotes/origin/$GATE_BRANCH"
 fi
-git fetch --depth 50 origin "+refs/heads/main:refs/remotes/origin/main" "$GATE_WANT" \
-    || fail_lost "could not fetch main and ${GATE_SHA:-the head of $GATE_BRANCH} from the forge (a gated sha the forge no longer has, or a forge that did not answer)"
+GATE_FETCH_STATUS=0
+GATE_FETCH_OUTPUT=$(LC_ALL=C git fetch --depth 50 origin "+refs/heads/main:refs/remotes/origin/main" "$GATE_WANT" 2>&1) \
+    || GATE_FETCH_STATUS=$?
+if [ -n "$GATE_FETCH_OUTPUT" ]; then
+    printf '%s\n' "$GATE_FETCH_OUTPUT" >&2
+fi
+if [ "$GATE_FETCH_STATUS" -ne 0 ]; then
+    # The source was never judged. Use Git's local HTTP transport diagnostic
+    # for a refusal, and leave missing refs and ambiguous failures as lost.
+    while IFS= read -r GATE_FETCH_LINE; do
+        case "$GATE_FETCH_LINE" in
+            "fatal: unable to access '"*"': "*) GATE_FETCH_CAUSE=${GATE_FETCH_LINE#*"': "} ;;
+            *) continue ;;
+        esac
+        case "$GATE_FETCH_CAUSE" in
+            "Failed to connect to "*|"Could not resolve host: "*|"Connection timed out"*|\
+            "Operation timed out"*|"The requested URL returned error: 50"[234])
+                GATE_FETCH_REFUSAL="gate fetch: forge transport unavailable ($GATE_FETCH_CAUSE)"
+                GATE_FETCH_RECEIPT=$(early_receipt refused refused_because "$GATE_FETCH_REFUSAL")
+                retain_runtime_raw
+                settle_early refused "$GATE_FETCH_RECEIPT" "$GATE_FETCH_RECEIPT" || true
+                exit 2
+                ;;
+        esac
+    done <<< "$GATE_FETCH_OUTPUT"
+    fail_lost "could not fetch main and ${GATE_SHA:-the head of $GATE_BRANCH} from the forge (a gated sha the forge no longer has, or a forge that did not answer)"
+fi
 FORGE_FETCHES=1
 GATE_TREE=$(git rev-parse --verify "${GATE_SHA:-origin/$GATE_BRANCH}^{commit}") \
     || fail_lost "fetched $GATE_BRANCH but ${GATE_SHA:-origin/$GATE_BRANCH} is not a commit"

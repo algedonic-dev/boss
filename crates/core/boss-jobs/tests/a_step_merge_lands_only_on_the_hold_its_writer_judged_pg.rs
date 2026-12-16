@@ -254,7 +254,8 @@ async fn the_rules<R: JobsRepository + 'static>(jobs: Arc<R>) -> Vec<String> {
         app(jobs.clone()),
         &job,
         &step,
-        json!({"releaser": "automation:train-conductor"}),
+        // A clear: a new name would first be asked who it names (c3e83668).
+        json!({"releaser": null}),
         Some(expectation_header(&map(json!({"hold_sha": "df139b70"})))),
     )
     .await;

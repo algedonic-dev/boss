@@ -17,10 +17,9 @@ fn normalised(name: &str) -> String {
     name.to_ascii_lowercase().replace('-', "_")
 }
 
-/// The jobs PostgreSQL StatefulSet's database container, the one place both
-/// its start-up settings and the memory it requests are read from, so the
-/// two cannot be read off different containers.
-pub fn postgres_container(manifest: &str) -> Result<yaml_serde::Value, String> {
+/// The jobs PostgreSQL StatefulSet's pod spec: its volumes and its one
+/// container are read from the same document.
+pub fn postgres_pod(manifest: &str) -> Result<yaml_serde::Value, String> {
     let docs: Vec<yaml_serde::Value> = yaml_serde::Deserializer::from_str(manifest)
         .map(|doc| serde::Deserialize::deserialize(doc).map_err(|e| e.to_string()))
         .collect::<Result<_, _>>()?;
@@ -28,7 +27,15 @@ pub fn postgres_container(manifest: &str) -> Result<yaml_serde::Value, String> {
         .iter()
         .find(|doc| doc["kind"] == "StatefulSet" && doc["metadata"]["name"] == "postgres")
         .ok_or("no postgres StatefulSet")?;
-    let containers = postgres["spec"]["template"]["spec"]["containers"]
+    Ok(postgres["spec"]["template"]["spec"].clone())
+}
+
+/// The jobs PostgreSQL StatefulSet's database container, the one place both
+/// its start-up settings and the memory it requests are read from, so the
+/// two cannot be read off different containers.
+pub fn postgres_container(manifest: &str) -> Result<yaml_serde::Value, String> {
+    let pod = postgres_pod(manifest)?;
+    let containers = pod["containers"]
         .as_sequence()
         .ok_or("the postgres StatefulSet declares no containers")?;
     match containers.as_slice() {

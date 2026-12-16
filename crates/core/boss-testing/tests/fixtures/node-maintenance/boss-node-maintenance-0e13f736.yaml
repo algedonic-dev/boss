@@ -53,6 +53,7 @@ spec:
           hostIPC: false
           nodeSelector:
             boss.dev/purpose: build
+            kubernetes.io/hostname: w-1
           securityContext:
             runAsNonRoot: false
             runAsUser: 0

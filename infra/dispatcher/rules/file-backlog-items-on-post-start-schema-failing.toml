@@ -54,6 +54,8 @@ Nothing about how the pass applies schema changes.
 """
 on_event = "step.done.task"
 when = 'workflow_kind = "maintenance-post-start-schema" AND spec_slug = "run" AND (metadata.result = "failed" OR metadata.result = "ok")'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "maintenance.verdict.streak"
 args = { step = "\"run\"", field = "\"result\"", value = "\"failed\"", n = "5", evidence = "\"output\"", route = "\"post-start-schema/failing\"", title = "\"The post-start schema pass keeps failing\"", design = "\"f93bdee4\"", area = "\"infra/postgres\"" }

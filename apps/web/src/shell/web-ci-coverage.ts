@@ -90,7 +90,8 @@ const softwareLane = (root: Record<string, unknown>, web: Record<string, unknown
   // The route must be emitted by the selected-plan step, not a literal
   // output on a similarly named job. The bootstrap is separately executed
   // against adversarial git trees; this recognizes its output wire only.
-  const output = 'printf \'route=%s\\n\' "$(python3 -c \'import json; print(json.load(open("delivery-plan.json"))["route"])\')" >> "$GITHUB_OUTPUT"';
+  // The plan is read from $RUNNER_TEMP, outside the checkout (8e124ab9).
+  const output = 'printf \'route=%s\\n\' "$(python3 -c \'import json, sys; print(json.load(open(sys.argv[1]))["route"])\' "$RUNNER_TEMP/delivery-plan.json")" >> "$GITHUB_OUTPUT"';
   return producer.run.trimEnd().endsWith(output)
     && producer.run.split('GITHUB_OUTPUT').length === 2;
 };

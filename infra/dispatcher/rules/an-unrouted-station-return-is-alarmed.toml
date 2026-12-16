@@ -1,0 +1,59 @@
+# A station returned a packet with an outcome its parent does not route,
+# and the alarm seat hears about it (design ac03ddee position 3, backlog
+# aae79d4d build point 2: such an outcome "leaves the packet standing at
+# the parent with a named wait and an alarm, never dropped and never
+# routed by a default").
+#
+# THE WAIT HAD NO READER. The return transaction already refuses to
+# guess: it records the pop with `parent_route.destination.kind =
+# "unrouted"` and writes `held_for_parent_route` on the returned terminal
+# (car 84e31fec). Measured on origin/main cb9e6b2485: nothing reads that
+# key, and no rule listens to the pop.
+#
+# HOW IT CAN HAPPEN AT ALL. A route set that leaves an outcome of a
+# child's CURRENT contract unrouted is refused at publish, and a child's
+# changed contract is refused until the live routes cover it. A frame
+# pinned to an OLDER protocol version can still return an outcome the
+# newer routes no longer name (station_frame_return_pg.rs,
+# an_unmatched_pinned_outcome_names_the_parent_wait_once). The next
+# packet pinned to that version meets the same gap, so it is urgent.
+#
+# WHAT IT CANNOT SEE. A frame admitted by an `at-station` hand-off step
+# also completes that step on return, whatever the routes say, so the
+# parent's own protocol may carry the packet on (e9f31d01). The pop does
+# not name the hand-off; the item's text asks its reader to look first.
+#
+# READ FROM THE POP, NOT FROM THE WAIT. The pop records the decision once
+# and its payload carries the whole of it, so one unmatched return is one
+# event. The wait is a key on a step row, repeated by every later write
+# to that step, and it is never cleared (review b1e66c02, A1): a watch on
+# it would have to judge each one against the live frame stack.
+#
+# ONE ITEM PER RETURN, AT ANY REDELIVERY. A frame returns once, so
+# `id_from = frame_id` names the same item however often the event is
+# delivered, and an item someone closed is not filed again.
+#
+# NO parent_route, NO ALARM. A return under a parent that has published
+# no routes omits the key; an absent operand compares false and the rule
+# stays quiet. That parent has not adopted routing, so nothing is missing.
+[[rule]]
+name = "an-unrouted-station-return-is-alarmed"
+why = """
+A CROSS-PROTOCOL REACTOR: the cause is a frame return judged against the
+PARENT station's route registry, which the child's protocol cannot name
+(no protocol owns an itinerary, ac03ddee D3), and the effect is a packet
+of another kind, which no protocol consequence can open. Measured on
+origin/main cb9e6b2485 (backlog aae79d4d): an unmatched outcome is
+recorded on the pop and on the returned step, and nothing reads either,
+so a packet can wait where nothing reports it. No authority widened and
+nothing routed: the only write is one backlog-item, in the alarm lane
+whose reader an-alarm-item-is-nominated-to-its-owning-seat names. What
+the route should be stays with a platform-admin seat and the publish door.
+"""
+on_event = "jobs.job.station_frame_popped"
+when = 'parent_route.destination.kind = "unrouted"'
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = "\"backlog-item\"", id_from = "frame_id", subject_kind = "\"custom\"", subject = "job_id", priority = "\"urgent\"", title = "\"A station returned a packet with an outcome its parent does not route\"", "metadata.input_channel" = "\"telemetry/monitoring\"", "metadata.area" = "\"jobs\"", "metadata.job_id" = "job_id", "metadata.step_id" = "terminal_step_id", "metadata.frame_id" = "frame_id", "metadata.outcome" = "outcome", "metadata.parent_station" = "parent_route.parent", "metadata.publication" = "parent_route.publication", "metadata.route_version" = "parent_route.version", "metadata.description" = "\"A station finished with the packet named in job_id and returned the outcome named in outcome, and the routes its parent station has live (parent_station, at route_version) name no destination for it. BOSS chose no default: the packet was sent to no station. The returned step named in step_id carries the wait under held_for_parent_route, with the child station that returned it. Decide at triage: read the packet's open frames and steps first, since a hand-off step in the parent's own protocol resumes on any outcome and may already have carried the packet on. If it still stands, say here how it should continue. A platform-admin seat can publish a parent route set that names this outcome, which covers later returns from packets pinned to the same version; it does not move this packet, because its return is already recorded.\"" }

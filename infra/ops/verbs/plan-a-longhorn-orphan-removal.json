@@ -1,0 +1,23 @@
+{
+  "about": "READ-ONLY: renders what `remove-longhorn-orphan` WOULD do to remove ONE named Longhorn replica-data orphan, and does nothing (infra/forge/remove-longhorn-orphan.sh --plan <node> <orphan>; backlog 7aeae95b, design 3627da44 Q1: one named object per signed plan; design 649827d1 Q1, David 2026-11-30, scoped the control planes: never while another control-plane member is NotReady). It runs every bound the write runs — the node is one the estate registry declares as a talos-worker or talos-control-plane, judged before any door opens, whose kind and address the cluster agrees on; on a control plane, every control-plane Node, its own included, reads Ready=True, and the plan names each one's Ready; the orphan is one orphans.longhorn.io object named orphan-<64 hex> whose spec.nodeID is that node, not being deleted, of type replica, its DataName a replica directory pvc-<uuid>-<8 hex>; its controller owner is that node, DataCleanable reads True and Error not True, the Longhorn node reads Ready=True and reports the orphan's non-empty DiskUUID at its DiskPath; no replica anywhere in the cluster names the directory and none on the node names no directory; the volume the DataName begins with is attached, robustness healthy, with its spec.numberOfReplicas (one or more) replicas active and healthy by their record under other named directories; and Longhorn's current-longhorn-version is v1.11.3 — and then prints the plan: the orphan and its uid, the node, its address, role and Node uid, the disk and the directory, the controller's owner and conditions, the volume and the replicas that keep it whole, the one preconditioned delete and the read-back. No clock, no resourceVersion and no live figure in the bytes (the resourceVersion and nodefs used ride stderr); its sha256 is printed on stderr as `plan-sha256:`, and that hash is what David's passkey signs (design 17835005 q1). Every read goes through the forge's ops_kubectl door; a read that could not look is CANNOT ANSWER (exit 1), never a plan. Any refusal renders no plan (exit 78). Timeout 300: the registry read (15 s), a bounded first pull of the door's image (120 s), and six reads (the orphan, the Node, the Longhorn node, the volume, the replicas, the version setting), on a control plane the control-plane Nodes, and the kubelet summary at 20-30 s each.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/remove-longhorn-orphan.sh",
+    "--plan",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "orphan",
+      "pattern": "^orphan-[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 300
+}

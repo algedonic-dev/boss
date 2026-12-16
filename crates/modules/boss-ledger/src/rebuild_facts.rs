@@ -589,6 +589,17 @@ impl ProjectionRules {
             .filter(move |r| r.when_matches(payload))
     }
 
+    /// Every rule that gives a fact of `fact_kind`, whatever its event.
+    pub(crate) fn giving<'a>(
+        &'a self,
+        fact_kind: &'a str,
+    ) -> impl Iterator<Item = &'a ProjectionRule> + 'a {
+        self.by_kind
+            .values()
+            .flatten()
+            .filter(move |r| r.fact_kind == fact_kind)
+    }
+
     /// The distinct event kinds the registry names, sorted.
     pub fn event_kinds(&self) -> Vec<String> {
         let mut kinds: Vec<String> = self.by_kind.keys().cloned().collect();

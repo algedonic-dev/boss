@@ -2,7 +2,7 @@
 // as list_assignments, including filtering the own-only read before paging.
 type Assignment = Readonly<{
   recovery_window?: unknown;
-  owned_wait?: Readonly<{ owner: string }>;
+  owned_wait?: Readonly<{ owner: string; release?: unknown }>;
   step: Readonly<{ id: string; assignee_id?: string | null; spec_slug?: string | null; status?: string }>;
 }>;
 
@@ -23,6 +23,9 @@ export function assignmentPage<T extends Assignment>(
   // their actual assignee is another actor or nobody.
   const selected = projected.filter(row => {
     const routed = row.step.spec_slug === 'proven' && row.step.status === 'ready' && row.owned_wait;
+    // A release reserved for the viewer adds the review to their queue
+    // and takes it off nobody else's (boss-jobs reserved_for_assignee).
+    if (row.owned_wait?.release && ids.includes(row.owned_wait.owner)) return true;
     if (routed) return ids.includes(routed.owner);
     return !own || ids.includes(row.step.assignee_id ?? '');
   });

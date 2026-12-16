@@ -371,6 +371,70 @@ async fn automatic_assignment_compares_instants_and_preserves_same_target_retrie
     }
 }
 
+/// A USED nomination holds nobody off (backlog 6b33e3d6): every record of
+/// a claim that ended after it spends it here as it does for the CHANGES
+/// return. Until then this door read the hand's `released` alone. Two it
+/// does not spend, so neither is lost: one the release handed the step
+/// back to, and an ask of a person an agent's claim did not answer.
+#[tokio::test]
+async fn a_nomination_whose_claim_ended_holds_no_automatic_pick_off() {
+    let asked = "2026-11-28T14:29:14Z";
+    let ended = "2026-11-29T09:00:00Z";
+    let unrun = serde_json::json!({"from_assignee": "agent-codex", "from_run": null, "at": ended});
+    let closed = serde_json::json!({"from_run": "r-1", "at": ended});
+    let mut kept = closed.clone();
+    kept["returned_to"] = serde_json::json!("agent-codex");
+    let ask = serde_json::json!({"action": "Open the step", "ask": "Generate the key pair"});
+    for (case, nominee, record, ask, expected) in [
+        (
+            "the urgent watch",
+            "agent-codex",
+            ("released_unrun", unrun),
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "a closed run",
+            "agent-codex",
+            ("released_on_run_close", closed.clone()),
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "handed back to it",
+            "agent-codex",
+            ("released_on_run_close", kept),
+            None,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "a person's ask",
+            "emp-other",
+            ("released_on_run_close", closed),
+            Some(ask),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (app, jobs) = seed(StepStatus::Ready, None).await;
+        let id = StepId::from_uuid(Uuid::parse_str(STEP).unwrap());
+        let mut step = jobs.get_step(&id).await.unwrap().unwrap();
+        step.metadata["nomination_requested"] =
+            serde_json::json!({"assignee_id": nominee, "at": asked});
+        step.metadata[record.0] = record.1;
+        if let Some(ask) = ask {
+            step.metadata["human_presentation"] = ask;
+        }
+        jobs.update_step(&step).await.unwrap();
+        let (status, body) = put_step(
+            &app,
+            "automation:dispatcher",
+            r#"{"assignee_id":"agent-dispatcher-pick","automatic_assignment":true}"#,
+        )
+        .await;
+        assert_eq!(status, expected, "{case}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn an_explicit_dispatcher_handler_assignment_is_not_an_automatic_pick() {
     let (app, jobs) = seed(StepStatus::Ready, None).await;

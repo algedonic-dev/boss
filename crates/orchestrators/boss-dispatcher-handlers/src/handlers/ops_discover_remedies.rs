@@ -651,7 +651,7 @@ impl OpsDiscoveredRemedies {
             .ok_or_else(|| fault("completion has no job_id"))?;
         uuid::Uuid::parse_str(job_id)
             .map_err(|_| fault("completion job_id is not a native UUID"))?;
-        let job = get_json(
+        let job = super::common::get_row(
             &self.handler.client,
             &format!("{}/api/jobs/{job_id}", self.handler.base()),
             &ctx.rule_name,

@@ -1,0 +1,22 @@
+[[rule]]
+name = "a-claims-history-retention-that-does-not-drain-is-alarmed"
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+why = """
+Backlog 604eae6d. Car cfe4a85b records each claims-history retention
+pass on the head row GET /api/claims serves as projection.retention,
+and filed no alarm. On 2026-12-14 the finished-jobs rule was refused
+from 21:05:57Z, at least eleven times, until a pass drained by
+22:08:02Z, and nobody was told. File one telemetry item when a refusal
+has stood longer than age_hours, naming the refusal text, which names
+the refused rule; or when the last drain is older than age_hours with
+no refusal recorded, because a pass that stopped running reads that
+way. Three hours is longer than the one-hour episode of that first
+evening, whose cause is not known, so a first run on cold disk does not
+file. A drain within the bound holds the item open RECOVERED for a day
+and then withdraws it. An unread reading files and clears nothing.
+"""
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-12-15" }
+[[rule.do]]
+handler = "jobs.claims_retention_watch"
+args = { age_hours = "3", hold_days = "1" }

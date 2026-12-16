@@ -674,9 +674,11 @@ async fn postgres_first_record_conserves_original_evidence() {
     );
 }
 
+/// Record `value`, relay, rebuild, and require the same receipt: the whole
+/// record and the exact text of its projection row. `with_canonical` puts
+/// the event in the shape every event staged before backlog a00e812b has.
 #[cfg(feature = "postgres")]
-#[tokio::test]
-async fn postgres_first_receipt_and_exact_value_survive_audit_rebuild() {
+async fn a_first_receipt_survives_rebuild(value: serde_json::Value, with_canonical: bool) {
     let db = boss_testing::TestDb::new().await;
     let repo = boss_jobs::PgJobs::new(db.pool.clone());
     let job = Job::new(
@@ -710,13 +712,34 @@ async fn postgres_first_receipt_and_exact_value_survive_audit_rebuild() {
     )
     .await
     .unwrap();
-    let value =
-        serde_json::json!({"floating":1.0,"integer":1,"é":null,"encoded:key,":[true,false]});
     let original = repo
         .record_step_metadata_at(&step.id, "evidence", &value, &stamp)
         .await
         .unwrap();
     let before = repo.get_step(&step.id).await.unwrap().unwrap();
+    let receipt = "SELECT receipt FROM step_first_records";
+    let projected: String = sqlx::query_scalar(receipt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let carries = "SELECT payload->'record' ? 'canonical' FROM event_outbox WHERE kind=$1";
+    let staged: bool = sqlx::query_scalar(carries)
+        .bind(boss_jobs::events::STEP_FIRST_RECORDED)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(!staged, "the event carries its canonical bytes as numbers");
+    if with_canonical {
+        // The projection row keeps the full record, so it supplies the bytes.
+        let stored = "UPDATE event_outbox SET payload=jsonb_set(payload,'{record,canonical}',\
+             (SELECT receipt::jsonb->'canonical' FROM step_first_records)) WHERE kind=$1";
+        let changed = sqlx::query(stored)
+            .bind(boss_jobs::events::STEP_FIRST_RECORDED)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
     let bus: std::sync::Arc<dyn boss_core::port::EventBus> = boss_testing::RecordingEventBus::new();
     boss_events::outbox::drain_outbox_once(&db.pool, &bus, 500)
         .await
@@ -743,12 +766,67 @@ async fn postgres_first_receipt_and_exact_value_survive_audit_rebuild() {
         original, replay,
         "receipt identity, scalar spelling and provenance survive rebuild"
     );
+    let rebuilt: String = sqlx::query_scalar(receipt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, projected, "the projected receipt is the same text");
+}
+
+#[cfg(feature = "postgres")]
+fn exact_value() -> serde_json::Value {
+    serde_json::json!({"floating":1.0,"integer":1,"é":null,"encoded:key,":[true,false]})
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_first_receipt_and_exact_value_survive_audit_rebuild() {
+    a_first_receipt_survives_rebuild(exact_value(), false).await;
+}
+
+/// The log is never rewritten: its older events rebuild to the same receipt.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_first_receipt_stored_with_its_canonical_bytes_survives_audit_rebuild() {
+    a_first_receipt_survives_rebuild(exact_value(), true).await;
+}
+
+/// Backlog a00e812b: car 7e0a5c09's source attestation is 150,234 canonical
+/// bytes, and its event encoded to 984,968 of a permitted 983,040.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_a_review_sized_first_record_is_staged_and_rebuilt() {
+    let manifest = "        - name: boss-jobs\n          image: \"boss\"\n".repeat(1_500);
+    let value = serde_json::json!({"manifest":manifest,"base_manifest":manifest,"diff":"-a\n+b\n"});
+    let attested = boss_core::job::canonical_json_bytes(&value).len();
+    assert!(attested > 150_234, "{attested} canonical bytes");
+    a_first_receipt_survives_rebuild(value, false).await;
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_rebuild_refuses_corrupt_receipt_and_later_erasure_atomically() {
-    for corruption in ["receipt", "later-erasure"] {
+    // Corrupt the unrelayed fixture, never the immutable audit log. With the
+    // canonical bytes derived, `every-copy` is what only the digest refuses.
+    let corrupt = |corruption: &str| match corruption {
+        "receipt" => Some("'{record,value_json}','\"null\"'::jsonb)"),
+        "canonical" => Some("'{record,canonical}','[0]'::jsonb)"),
+        "canonical-null" => Some("'{record,canonical}','null'::jsonb)"),
+        "digest" => Some("'{record,digest}','\"00\"'::jsonb)"),
+        "every-copy" => Some(
+            "'{record,value_json}','\"null\"'::jsonb),'{record,value}','null'::jsonb),\
+             '{step,metadata,evidence}','null'::jsonb)",
+        ),
+        _ => None,
+    };
+    for corruption in [
+        "receipt",
+        "canonical",
+        "canonical-null",
+        "digest",
+        "every-copy",
+        "later-erasure",
+    ] {
         let db = boss_testing::TestDb::new().await;
         let repo = boss_jobs::PgJobs::new(db.pool.clone());
         let stamp = EventStamp::new("jobs", ActorId::Automation("test".into()));
@@ -787,10 +865,16 @@ async fn postgres_rebuild_refuses_corrupt_receipt_and_later_erasure_atomically()
             .await
             .unwrap();
         let before = repo.get_step(&step.id).await.unwrap().unwrap();
-        if corruption == "receipt" {
-            // Corrupt the unrelayed fixture, never the immutable audit log.
-            sqlx::query("UPDATE event_outbox SET payload=jsonb_set(payload,'{record,value_json}','\"null\"'::jsonb) WHERE kind=$1")
-                .bind(boss_jobs::events::STEP_FIRST_RECORDED).execute(&db.pool).await.unwrap();
+        if let Some(change) = corrupt(corruption) {
+            let sets = "jsonb_set(".repeat(change.matches("::jsonb)").count());
+            let changed = sqlx::query(&format!(
+                "UPDATE event_outbox SET payload={sets}payload,{change} WHERE kind=$1"
+            ))
+            .bind(boss_jobs::events::STEP_FIRST_RECORDED)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
         } else {
             let mut erased = before.clone();
             erased.metadata = serde_json::json!({});

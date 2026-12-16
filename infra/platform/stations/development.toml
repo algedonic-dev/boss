@@ -1,0 +1,75 @@
+# ---------------------------------------------------------------------------
+# development — where code changes in a workspace: build and repair alike,
+# with review as a zone inside it (design d3870570 E2, David 2026-12-03,
+# approving the cockpit's proposal "Where work happens — Engineering's
+# zones, and the boat"; backlog b6c74d34, which David's decision of
+# 2026-12-09 18:49Z made Engineering's first initiative to finish).
+# Its address is /algedonic/engineering/development, derived from
+# `parent` and stored nowhere.
+#
+# WHY. Engineering's stations were drawn by the steps of ship-a-change and
+# pr-train, not by where the work happens. Measured 2026-12-06 and again
+# 2026-12-07 22:31Z on GET /api/stations: build and review stood as
+# separate stations under engineering, repair under operations, and no
+# row was named development. David on the design: "let's start with
+# Review as a Zone in Development; that will also potentially let
+# reviewers access warm dev environments."
+#
+# WHAT STANDS IN IT, each moved by its `parent` alone, so its name and its
+# `id` stay and every reader of either still finds it: the step addresses
+# (`at`) of agent-run, ship-a-change, agent-execution and rerail-a-car,
+# the seats naming `review`, `GET /api/stations/<name>/queue`, the load
+# and orient's FEED lines, and `boss dispatch --station`:
+#   - build (build.toml v8), the builders' queue and their robot slots;
+#   - repair (repair.toml v8), the red trains, which d3870570 E7 retires
+#     into Development; it stands here as a row until the repair frame of
+#     the station stack (design ac03ddee D8, items 074cb7c8 and after)
+#     takes its work;
+#   - review (review.toml v4), Development's REVIEW ZONE, holding the
+#     landed-review queue. Its own protocol, the verdict-and-findings
+#     contract, is backlog 9555b9cf's, not this row's.
+#
+# CAPACITY IS THE BUILDER SLOTS: build's seats, the robot slots it can
+# borrow (6 opus + 8 sol, robots+*.toml), held equal to build's by
+# development_is_where_code_changes_and_holds_build_repair_and_its_review_zone
+# and build's to the pools by
+# the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds.
+# A pool's slots change in its pool row, then here and in build.toml, each
+# with a version, and the pins refuse a bundle where they disagree.
+# Declared and drawn; no claim is refused by it.
+#
+# ALLOCATION: the robot pools at zero, because build names them and a
+# child holds a pool only from a parent that names it (validate_station_
+# tree). No host pool and no borrow limit, so a builder's claim at build
+# rises through this row unchanged to engineering's float, exactly as
+# before (a_run_floats_in_its_owners_share_of_the_build_node).
+#
+# A CONTAINER, NOT A QUEUE: the tagged predicate holds no packet (see
+# algedonic.toml). Its admission queue is its subtree's, by the step
+# addresses of the rows in it.
+#
+# PLACEMENT on engineering's floor: the free bay between gates and the old
+# review box, overlapping no sibling before or after the move. The seed
+# judges each write against the live floor, and build and review still
+# stand at their old boxes when this row is written first
+# (development_publishes_over_the_live_tree_before_the_rows_that_move_into_it).
+#
+# To change this station, bump `version`; `id` never changes.
+# ---------------------------------------------------------------------------
+
+[[station]]
+name = "development"
+version = 1
+status = "active"
+title = "Development — code changed in a workspace: build, repair, and review as its zone"
+kind = "group"
+discipline = ["priority", "age"]
+id = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+mode = "standing"
+placement = { x = 590, y = 320, w = 230, h = 240 }
+capacity = 14
+allocation = { "robots:opus" = 0, "robots:sol" = 0 }
+
+[station.predicate]
+tags_any = ["station:development"]

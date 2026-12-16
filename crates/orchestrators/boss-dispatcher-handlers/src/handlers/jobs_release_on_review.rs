@@ -251,10 +251,19 @@ pub(crate) fn hold_placement(events: &Json, step: &Json) -> Result<Placement, St
 /// their head, 3 of them then released by a person on that same verdict
 /// (cars 048df940, 4a19d6a9, c1c19d5e). A hand hold and a red-train hold
 /// bind no head, and a re-hold at the head already held binds no NEW one
-/// — the other 17 — so none of them is ever that.
+/// — the other 17 — so none of them is ever that. Nor is a hold bound to
+/// a head the verdict's review CARRIES to (backlog aedf1a8d): the gate's
+/// clean rebase replayed the very commits the verdict read, and the
+/// car's replay record says so ([`boss_jobs::review_carry::carried`]).
 ///
-/// `run` is the reviewer's agent-run as the jobs API serves it.
-pub(crate) fn not_after_the_hold(run: &Json, events: &Json, step: &Json) -> Option<String> {
+/// `car` is the car as the handler read it, `run` the reviewer's
+/// agent-run as the jobs API serves it.
+pub(crate) fn not_after_the_hold(
+    car: &Json,
+    run: &Json,
+    events: &Json,
+    step: &Json,
+) -> Option<String> {
     if boss_jobs::car::has_operator_stop(step.get("metadata").unwrap_or(&Json::Null)) {
         return Some(
             "operator_stop requires an explicit authorized release; the review rule leaves it held"
@@ -287,6 +296,19 @@ pub(crate) fn not_after_the_hold(run: &Json, events: &Json, step: &Json) -> Opti
         &format!("/metadata/{}/reviewed_sha", car_release::REVIEW_KEY),
     );
     if !read.is_empty() && placement.binds.as_deref() == Some(read) {
+        return None;
+    }
+    // The same, across the gate's own clean rebase (backlog aedf1a8d): a
+    // hold bound to a head the car's replay record names with the same
+    // ordered patch-ids as the head the verdict read is the review hold of
+    // the change that verdict judged. The door carries the review there
+    // by the same record (`review_carry::carried`); without this the rule
+    // skipped it and a person released the car on that verdict.
+    if placement
+        .binds
+        .as_deref()
+        .is_some_and(|bound| boss_jobs::review_carry::carried(car, read, bound).is_some())
+    {
         return None;
     }
     let placed = placement.at;
@@ -473,10 +495,16 @@ impl JobsReleaseOnReview {
                 format!("GET {url} returned {status}: {text}"),
             ));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))?;
+        // Every read here is one packet: a 200 that is not one is a bad
+        // answer, never "a car with no held review" (backlog 602640e1).
+        // Only the 404 above means absent.
+        super::common::row_or_refuse(body, &format!("GET {url}"))
             .map(Some)
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} is not JSON: {e}")))
+            .map_err(HandlerError::Downstream)
     }
 
     /// THE HOLD WAKE (backlog 60993cda). A verdict the dispatched reviewer
@@ -570,7 +598,7 @@ impl JobsReleaseOnReview {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {events_url} is not JSON: {e}")))?;
-        if let Some(why) = not_after_the_hold(run, &events, step) {
+        if let Some(why) = not_after_the_hold(car, run, &events, step) {
             return self.record_refusal(ctx, car, step, review, &why).await;
         }
         let run = review;
@@ -683,10 +711,21 @@ mod tests {
 
     #[async_trait::async_trait]
     impl car_release::ExecutorRecordReader for Advisory {
+        async fn review_runs(&self, _: &str) -> anyhow::Result<Vec<Json>> {
+            Ok(Vec::new())
+        }
         // An empty agents registry: the car's builder is told from its
         // reviewer by spelling alone (backlog 8e97a4ec).
         async fn release_actor_rows(&self) -> anyhow::Result<Vec<Json>> {
             Ok(vec![])
+        }
+        // The car's last green's run, whose agent is its latest editor
+        // (backlog 72756166): the builder that signed it.
+        async fn job_packet(&self, id: &str) -> anyhow::Result<Option<Json>> {
+            Ok((id == BUILDER).then(|| {
+                json!({"id": BUILDER, "kind": "agent-run",
+                       "metadata": {"agent": "builder@login.example"}})
+            }))
         }
         async fn protocol_version(&self, kind: &str, version: i64) -> anyhow::Result<Option<Json>> {
             Ok(Some(
@@ -1526,6 +1565,97 @@ mod tests {
         let why = str_at(&recorded(&api), "/why").to_string();
         assert!(why.contains("not after the hold"), "{why}");
         assert_eq!(api.sent(PATCH_REVIEW).len(), 1, "recorded once");
+    }
+
+    /// The car's replay record (`boss_jobs::review_carry::REPLAYED`), as
+    /// `boss gate --rebase` writes it: `from` → `to`, with the ordered
+    /// patch-id list of the car's commits at each.
+    fn replayed(from: &str, to: &str, ids_from: &[&str], ids_to: &[&str]) -> Json {
+        json!([{"from": from, "to": to, "patch_ids_from": ids_from,
+                "patch_ids_to": ids_to, "by": "boss gate --rebase",
+                "at": "2026-10-16T19:10:00Z"}])
+    }
+
+    const P1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const P2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// The verdict at H1, the head the builder pushed (19:00), given while
+    /// the gate's own clean rebase to H2 was still gating; that green then
+    /// held the car for review at H2 (19:30), as backlog aedf1a8d's
+    /// remainder measured (2026-12-10 06:15Z): the door carries the review
+    /// to H2, but the rule asked nothing, because the verdict predates a
+    /// hold bound to a head it did not read. `replay` is the car's record.
+    fn rebased_after_the_verdict(replay: Json) -> (Json, Vec<Json>) {
+        let reason = "trust-boundary car (area policy)";
+        let mut car = held_car(json!({"hold": reason, "hold_sha": H2}));
+        car["metadata"][boss_jobs::review_carry::REPLAYED] = replay;
+        let history = vec![step_event("2026-10-16T19:30:00Z", review_hold(reason, H2))];
+        (car, history)
+    }
+
+    /// A REVIEW CARRIED ACROSS THE GATE'S CLEAN REBASE RELEASES THE HOLD
+    /// THAT REBASE'S GREEN PLACED (backlog aedf1a8d). The hold was bound
+    /// to H2, a head whose commits the car's replay record names with the
+    /// same ordered patch-ids as H1, the head the verdict read: it is the
+    /// review hold of the change the verdict judged, so the door is asked,
+    /// from either trigger, and releases at H2 naming both heads.
+    #[tokio::test]
+    async fn a_hold_bound_to_a_clean_replay_of_the_head_a_verdict_read_is_that_verdicts() {
+        let (car, history) = rebased_after_the_verdict(replayed(H1, H2, &[P1, P2], &[P1, P2]));
+        for wake in ["hold", "run"] {
+            let api = api_with(
+                car.clone(),
+                run(REVIEWER, H1, "release"),
+                None,
+                history.clone(),
+            )
+            .await;
+            match wake {
+                "hold" => fire_on_hold(&api).await,
+                _ => fire(&api, run(REVIEWER, H1, "release")).await,
+            }
+            .expect("released");
+            assert_eq!(
+                api.sent(POST_RELEASE).len(),
+                1,
+                "{wake}: {:?}",
+                api.requests()
+            );
+            let md = api.review_md();
+            assert!(md.get("hold").is_none(), "{wake}: {md}");
+            assert_eq!(
+                md[boss_jobs::car::RELEASE]["sha"],
+                json!(H2),
+                "{wake}: {md}"
+            );
+        }
+    }
+
+    /// Anything but the same ordered list at both heads is no carry, and
+    /// the hold stays a person's, recorded as before: a conflict-resolved
+    /// replay (a differing id), a commit added or dropped, a reordered
+    /// pair, and a record of another replay than H1 → H2.
+    #[tokio::test]
+    async fn a_hold_bound_to_a_replay_that_changed_the_commits_is_not_lifted_on_an_older_verdict() {
+        let p3 = "cccccccccccccccccccccccccccccccccccccccc";
+        let h3 = "3333333333333333333333333333333333333333";
+        for (case, replay) in [
+            ("conflict", replayed(H1, H2, &[P1, P2], &[P1, p3])),
+            ("added", replayed(H1, H2, &[P1, P2], &[P1, P2, p3])),
+            ("dropped", replayed(H1, H2, &[P1, P2], &[P1])),
+            ("reordered", replayed(H1, H2, &[P1, P2], &[P2, P1])),
+            ("another replay", replayed(h3, H2, &[P1, P2], &[P1, P2])),
+        ] {
+            let (car, history) = rebased_after_the_verdict(replay);
+            let api = api_with(car, run(REVIEWER, H1, "release"), None, history).await;
+            fire_on_hold(&api).await.expect("recorded");
+            assert!(
+                api.sent(POST_RELEASE).is_empty(),
+                "{case}: the door is not asked"
+            );
+            let why = str_at(&recorded(&api), "/why").to_string();
+            assert!(why.contains("not after the hold"), "{case}: {why}");
+        }
     }
 
     /// The hold wake asks only about a verdict the dispatched reviewer

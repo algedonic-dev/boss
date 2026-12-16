@@ -727,11 +727,30 @@ gate_floor_repair() {
 
 # The nearest existing ancestor: a cold worktree's target dir does not
 # exist until its first build, and df answers only for a path that does.
+# Only a MISSING path walks up (backlog e9599816, review 5b87e9e7): `[ -e ]`
+# is false for a path this account may not stat as well, and the walk then
+# handed df the unreadable directory's readable parent, so the floor
+# recorded the parent's volume as the path's. Below an ancestor this
+# account cannot search, missing and denied look alike, so the path goes
+# to df as itself: df gives no row, and the floor refuses it by name.
+# A symbolic link that does not resolve is not missing either (review
+# 7ea9fd07 F1): `[ -e ]` follows it, and the directory holding the link is
+# on the link's filesystem, not its target's. So the walk stops there with
+# the path itself. `[ -L link/ ]` follows the link as well, hence no
+# trailing slash on the component it asks about.
 gate_existing_path() {
     local p="$1"
+    while [ "$p" != / ] && [ "$p" != "${p%/}" ]; do p="${p%/}"; done
     while [ ! -e "$p" ] && [ "$p" != / ] && [ "$p" != . ]; do
+        if [ -L "$p" ]; then
+            printf '%s\n' "$1"
+            return 0
+        fi
         p="$(dirname "$p")"
     done
+    if [ "$p" != "$1" ] && [ -d "$p" ] && [ ! -x "$p" ]; then
+        p="$1"
+    fi
     printf '%s\n' "$p"
 }
 
@@ -2362,23 +2381,64 @@ tree_wide_unreported() { # <log> <name>...
     done
 }
 
-# Run the records in TREE_WIDE: prepare crates with several selected
-# targets in one `cargo test --no-run`, then run their targets several at
-# a time. A crate with one selected target builds and runs it in the same
-# package-scoped Cargo command. Unit-test binaries take their named pins as
-# filters. Every run's output is captured and printed whole, in order, once
-# all have ended — a filtered run has to be READ to know it ran anything.
+# Run declared pins: build every pin package and target in ONE `cargo
+# test --no-run` (`build_declared_pins`), then run their binaries several
+# at a time out of that build. Unit-test binaries take their named pins
+# as filters. Every run's output is captured and printed whole, in order,
+# once all have ended — a filtered run has to be READ to know it ran
+# anything.
+#
+# ONE BUILD, ONE FEATURE RESOLUTION (backlog e06ae1eb). Cargo unifies
+# features over the packages ONE command names, so a `cargo test -p
+# <crate> --all-features` per pin package resolved the shared core crates
+# differently for each and rebuilt them under each: measured 2026-11-27
+# over 11 retained gate logs, a scoped car gate's pins took 5-10 min
+# against about 1 on a train, whose scope had already built them, and
+# gate e60e7563 compiled boss-core 4 times in 13 commands. So the build
+# names every pin package with `-p` and the union of their selectors,
+# with every feature each declares (`--all-features`, as before), and
+# each binary then starts from cargo's own JSON listing of that build
+# through `infra/cargo-test-wide.sh exec`, exactly as the gate's test
+# runner starts every test binary (package root, cargo's runtime
+# environment). Running one with `cargo test -p` again would resolve for
+# that one package and build again. Cargo applies `--lib`, `--bin` and
+# `--test` to every package it names, so a named package's own lib tests
+# compile with the rest when another package has a lib pin; the listing
+# names them and nothing runs them. The features a pin sees are its
+# package's own, as before, plus whatever its co-built packages enable in
+# shared dependencies — a subset of what the full and train gates build
+# the whole workspace with, where every pin already runs.
+#
+# AND ONE BUILD FOR A WHOLE PRE-FLIGHT (backlog 0ce148fc). The crate pins
+# and the reader tests kept a build per package until 2026-12-12, for the
+# `--list` each module filter reads first, so `--lint` still paid what
+# the paragraph above measured. Over a car that changes this script, in a
+# build worker and from cargo's own artifact list: after the tree-wide
+# pins' build of 499 units, the crate pins' package built 96 more and the
+# reader packages 41, 29 and 8. Ten of those 174 were new test targets;
+# the other 164 were units the first build had already made, under other
+# features (boss-jobs without `postgres`, sqlx without `rust_decimal`).
+# And every further `cargo test -p boss-cli` compiled that binary again
+# (77 s), because its build script runs on each cargo invocation. So
+# `--lint` derives all three sets first, builds them once as `pin build`,
+# and hands the listing to each run as PIN_LISTING; a module filter's
+# inventory is asked of the built binary. The gate's own `tree-wide pins`
+# has no other set to share with and builds its own.
+#
+# A SHARED BUILD THAT FAILS IS NOT SHARED. `cargo test` stops building at
+# the first target that does not compile — `--no-fail-fast` keeps the
+# RUNS going, not the build (measured 2026-12-12: one broken reader left
+# another package's reader unbuilt) — so one broken reader would take the
+# pins' runs with it. A red `pin build` therefore hands over no listing,
+# and each set builds as it did before: the pins together, the crate pins
+# and the readers a package at a time.
 #
 # SEVERAL AT A TIME (backlog 19347752). Run one after another, the pins
 # were the slowest check a scoped gate or `--lint` paid for nothing:
 # measured on the dev pod 2026-10-18, 64 pins took 276 s warm (573 s
 # cold) and all but ~2 s of the warm run was the binaries' own time, a
 # handful of ~30 s scans and dozens of short ones. The floor is the
-# slowest single pin. Each run is still `cargo test` — cargo starts the
-# binary in its package root with its own environment and prints its
-# own `to rerun pass` line, and a fresh target costs it a fingerprint
-# check, not a build: concurrent `cargo test`s over a built target do
-# not wait on each other's lock (two ~30 s pins together: 34 s).
+# slowest single pin.
 #
 # THE WIDTH is CARGO_BUILD_JOBS — the gate's cgroup CPU quota
 # (infra/gate-runner/run.sh), wt-cargo's bound in a linked worktree
@@ -2392,11 +2452,14 @@ tree_wide_unreported() { # <log> <name>...
 # A RUN THAT LEFT NO STATUS FAILED. The worker writes its status last
 # and by rename, as the lint roster's does; a run with no `.done` was
 # killed or could not record one, and no evidence is not a pass.
+#
+# A run's argv is the wide runner's (`exec …`, a binary out of the one
+# build); the worker's log opens with the command it ran.
 # shellcheck disable=SC2016 # expanded by the worker's bash, not here
 TREE_WIDE_WORKER='
 dir=$1 at=$2 argv=()
 while IFS= read -r -d "" a; do argv+=("$a"); done < "$dir/$at.argv"
-cargo "${argv[@]}" < /dev/null > "$dir/$at.log" 2>&1
+{ echo "+ infra/cargo-test-wide.sh ${argv[*]}"; infra/cargo-test-wide.sh "${argv[@]}"; } < /dev/null > "$dir/$at.log" 2>&1
 status=$?
 printf "%s %s\n" "$status" "$SECONDS" > "$dir/$at.part" && mv "$dir/$at.part" "$dir/$at.done"
 '
@@ -2415,49 +2478,76 @@ run_reader_tests() {
     run_declared_pins "reader test" module ${READERS[@]+"${READERS[@]}"}
 }
 
+# Build <record>s' packages and targets in one cargo invocation, its JSON
+# list of them added to <listing>. Every package, then the union of
+# selectors: the lib, each bin, each test target, once each.
+build_declared_pins() { # <label> <listing> <crate selector name>...
+    local label="$1" listing="$2" crate sel sels
+    shift 2
+    local -a build=()
+    for crate in $(printf '%s\n' "$@" | cut -d' ' -f1 | sort -u); do build+=(-p "$crate"); done
+    sels=$(printf '%s\n' "$@" | cut -d' ' -f2 | sort -u)
+    case $'\n'"$sels"$'\n' in *$'\nlib\n'*) build+=(--lib) ;; esac
+    for sel in $(printf '%s\n' "$sels" | grep '^bin:'); do build+=(--bin "${sel#bin:}"); done
+    for sel in $(printf '%s\n' "$sels" | grep '^test:'); do build+=(--test "${sel#test:}"); done
+    echo "gate: ${label}s build once, in one feature resolution: cargo test ${build[*]} --all-features --no-fail-fast --no-run"
+    # Cargo's JSON on stdout is the listing each run starts from; its
+    # diagnostics render to stderr, into the log.
+    if ! cargo test "${build[@]}" --all-features --no-fail-fast --no-run --message-format json-render-diagnostics >> "$listing"; then
+        echo "gate: ${label}s did not all build — a run below that needs a binary no build listed is named as not run" >&2
+        return 1
+    fi
+}
+
+# The pre-flight's one build of everything it will run: the tree-wide
+# pins, the crate pins and the reader tests (see ONE BUILD above).
+run_pin_build() {
+    build_declared_pins "declared pin and reader test" "$PIN_LISTING" \
+        ${TREE_WIDE[@]+"${TREE_WIDE[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"} ${READERS[@]+"${READERS[@]}"}
+}
+
 # <grouping> says how a tests/ file grouped into a larger boss-testing
 # binary runs. `whole` runs the binary: test-targets.py refuses a group
 # that mixes tree-wide pins with other tests, so a pin group is all
 # pins. `module` selects native test names rooted at `<file>::`, because a crate pin or a
 # reader shares its group with tests nobody declared — some of them
 # slow, any of them free to need what this host does not have.
+#
+# PIN_LISTING, when set, is the build these run from; unset, they build:
+# a `whole` set at once, a `module` set a package at a time.
+PIN_LISTING=""
 run_declared_pins() { # <label> <whole|module> <crate selector name>...
     local label="$1" grouping="$2"
     shift 2
     local -a recs=("$@")
-    local rc=0 crate rec c sel name target dir at=0 i width status took sum=0 t0=$SECONDS missing
-    local -a sels targets names labels filters test_targets test_runs modules exact
+    local rc=0 crate rec c sel name target dir at=0 i width status took sum=0 t0=$SECONDS missing listing
+    local -a targets names labels filters test_runs modules exact
     width=${CARGO_BUILD_JOBS:-1}
     case ${width:-empty} in empty|*[!0-9]*|0) width=1 ;; esac
     dir="$(mktemp -d)" || { echo "gate.sh: ${label}s cannot make a temp dir" >&2; return 1; }
+    listing=${PIN_LISTING:-}
+    if [ -z "$listing" ]; then
+        listing="$dir/listing.json"
+        if [ "$grouping" = whole ] && [ "${#recs[@]}" -gt 0 ]; then
+            build_declared_pins "$label" "$listing" "${recs[@]}" || rc=1
+        fi
+    fi
     for crate in $(printf '%s\n' "${recs[@]}" | cut -d' ' -f1 | sort -u); do
-        sels=()
         targets=()
-        test_targets=()
         test_runs=()
         for rec in "${recs[@]}"; do
             read -r c sel name <<< "$rec"
             [ "$c" = "$crate" ] || continue
-            case "$sel" in test:*)
-                case " ${test_targets[*]:-} " in *" $sel "*) continue ;; esac
-                test_targets+=("$sel")
-                sels+=(--test "${sel#test:}")
-                continue ;;
-            esac
+            case "$sel" in test:*) continue ;; esac
             case " ${targets[*]:-} " in *" $sel "*) continue ;; esac
             targets+=("$sel")
-            if [ "$sel" = lib ]; then sels+=(--lib); else sels+=(--bin "${sel#bin:}"); fi
         done
-        # Module filters need their inventory. Multi-target packages keep
-        # a shared build, with --no-fail-fast exposing each build failure.
-        # A whole pin with one selector has neither reason for another
-        # Cargo invocation, even when several pins name the same binary.
-        if [ "$grouping" = module ] || (( ${#targets[@]} + ${#test_targets[@]} > 1 )); then
-            if ! cargo test -p "$crate" "${sels[@]}" --all-features --no-fail-fast --no-run; then
-                echo "gate: ${label}s in ${crate} did not build, so none of them ran: $(printf '%s\n' "${recs[@]}" | awk -v c="$crate" '$1 == c { printf "%s ", $3 }')" >&2
-                rc=1
-                continue
-            fi
+        if [ "$grouping" = module ] && [ -z "${PIN_LISTING:-}" ]; then
+            names=()
+            for rec in "${recs[@]}"; do
+                if [ "${rec%% *}" = "$crate" ]; then names+=("$rec"); fi
+            done
+            build_declared_pins "$label" "$listing" "${names[@]}" || rc=1
         fi
         # The unit-test binaries first: one is often the longest run
         # (boss-dispatcher-handlers' lib, ~27 s), so it starts early.
@@ -2468,11 +2558,7 @@ run_declared_pins() { # <label> <whole|module> <crate selector name>...
                 if [ "$c" = "$crate" ] && [ "$sel" = "$target" ]; then names+=("$name"); fi
             done
             at=$((at + 1))
-            if [ "$target" = lib ]; then
-                printf '%s\0' test -p "$crate" --lib --all-features -- "${names[@]}" > "$dir/$at.argv"
-            else
-                printf '%s\0' test -p "$crate" --bin "${target#bin:}" --all-features -- "${names[@]}" > "$dir/$at.argv"
-            fi
+            printf '%s\0' exec "$listing" "$crate" "$target" "${names[@]}" > "$dir/$at.argv"
             labels[at]="${names[*]} (${crate} ${target})"
             filters[at]="${names[*]}"
         done
@@ -2514,7 +2600,7 @@ run_declared_pins() { # <label> <whole|module> <crate selector name>...
                 # selected test must later leave its own passing line.
                 local inventory line test_name module found
                 inventory="$dir/inventory.log"
-                if ! cargo test -p "$crate" --test "${sel#test:}" --all-features --no-fail-fast -- --list > "$inventory" 2>&1; then
+                if ! infra/cargo-test-wide.sh exec "$listing" "$crate" "$sel" --list > "$inventory" 2>&1; then
                     cat "$inventory"
                     echo "gate: ${label} ${names[*]} (${crate} ${sel}) native test inventory failed — none ran" >&2
                     rc=1
@@ -2537,11 +2623,11 @@ run_declared_pins() { # <label> <whole|module> <crate selector name>...
                     continue
                 fi
                 at=$((at + 1))
-                printf '%s\0' test -p "$crate" --test "${sel#test:}" --all-features -- --exact "${exact[@]}" > "$dir/$at.argv"
+                printf '%s\0' exec "$listing" "$crate" "$sel" --exact "${exact[@]}" > "$dir/$at.argv"
                 filters[at]="${exact[*]}"
             else
                 at=$((at + 1))
-                printf '%s\0' test -p "$crate" --test "${sel#test:}" --all-features > "$dir/$at.argv"
+                printf '%s\0' exec "$listing" "$crate" "$sel" > "$dir/$at.argv"
                 filters[at]=""
             fi
             labels[at]="${names[*]} (${crate} ${sel})"
@@ -2554,7 +2640,7 @@ run_declared_pins() { # <label> <whole|module> <crate selector name>...
             | xargs -0 -n 1 -P "$width" bash -c "$TREE_WIDE_WORKER" tree-wide-worker "$dir"
     fi
     for ((i = 1; i <= at; i++)); do
-        echo "gate: ${label} run ${i}/${at}: ${labels[i]}: cargo $(tr '\0' ' ' < "$dir/$i.argv")"
+        echo "gate: ${label} run ${i}/${at}: ${labels[i]}"
         cat "$dir/$i.log" 2>/dev/null
         if [ ! -f "$dir/$i.done" ]; then
             echo "gate: ${label} ${labels[i]} failed: its run left no status — killed, or the record could not be written, and a run that did not finish is not a pass" >&2
@@ -4970,6 +5056,28 @@ if [ "$LINT" -eq 1 ]; then
     fi
     refuse_untracked_files
     run_preflight
+    # A RED AT THE CHEAP CHECKS STOPS HERE (backlog 51555fc4). fmt and the
+    # lint roster — every build-free lint, the wording and vocabulary ones
+    # among them — answer in two or three minutes; what follows takes
+    # twenty to thirty. Measured on car 4's repair (run 4d5fc254,
+    # 2026-12-11): pre-flight 1 logged `GATE FAIL: factory-vocabulary`
+    # 1m51s in, then ran clippy (4m03s), the tree-wide pins (9m20s), the
+    # crate pins, the reader tests (15m02s) and the web unit suite before
+    # exiting 1 at 31m54s; its only other red was the tree-wide pin on the
+    # same word. A red here is the builder's to fix whatever the compiled
+    # checks would say, and the fix is a commit the next run judges whole,
+    # so running them on a tree already known red buys nothing. `check`
+    # still runs every check of the stage it is in; only the next stage
+    # waits. A roster that passes runs exactly what it ran before, and the
+    # gate proper is untouched: it still runs everything.
+    if [ "${#FAILED[@]}" -gt 0 ]; then
+        echo ""
+        note_uncommitted_modifications
+        gh_annotate_rest
+        echo "pre-flight: ${#FAILED[@]} check(s) failed: ${FAILED[*]}" >&2
+        echo "pre-flight: stopped after fmt and the lint roster — clippy, the tree-wide pins, the crate pins, the reader tests and the web unit suite did NOT run and are still owed; fix these and run it again." >&2
+        exit 1
+    fi
     LINT_CRATES=$(crates_from_paths)
     # NO BASE IS NOT "NO CHANGE" (backlog d472aeaf). Without a merge-base
     # against the trunk the car's commits are unknowable, so an empty map
@@ -5020,11 +5128,6 @@ if [ "$LINT" -eq 1 ]; then
     while read -r tw_crate tw_sel tw_test; do
         [ -n "$tw_crate" ] && TREE_WIDE+=("${tw_crate} ${tw_sel} ${tw_test}")
     done <<< "$tw_records"
-    if [ "${#TREE_WIDE[@]}" -gt 0 ]; then
-        echo ""
-        echo "pre-flight: ${#TREE_WIDE[@]} tree-wide pin(s), the set every scoped gate runs"
-        check "tree-wide pins" run_tree_wide_pins
-    fi
     # AND THE IMPLIED CRATES' CRATE PINS (backlog e2d091f7). The gate's
     # scoped `cargo test -p` runs every test of the crates this tree
     # implies; the `// crate pin` ones (see `crate_pins`) read only their
@@ -5038,22 +5141,22 @@ if [ "$LINT" -eq 1 ]; then
         cp_crates=$(printf '%s\n' crates/*/*/src | cut -d/ -f3)
     else
         cp_crates=$LINT_CRATES
+        # The bounded START tests live in boss-cli, but the shared input
+        # contract (including its byte bound) lives in boss-jobs. The reader
+        # map skips crates/, so select those crate pins on this path too
+        # (f99ef3bb, cc50af09). The gate's suite scope stays as derived.
+        cp_changed=$(changed_paths) || { echo "gate: cannot read paths for pre-flight crate pins" >&2; exit 1; }
+        case $'\n'"$cp_changed"$'\n' in
+            *$'\ncrates/core/boss-jobs/src/execution_inputs.rs\n'*)
+                cp_crates=$(printf '%s\n' "$cp_crates" boss-cli | sort -u)
+                ;;
+        esac
     fi
     # shellcheck disable=SC2086 # crate names are words by construction
     cp_records=$(crate_pins $cp_crates) || { echo "gate: cannot resolve crate pin membership" >&2; exit 1; }
     while read -r cp_crate cp_sel cp_test; do
         [ -n "$cp_crate" ] && CRATE_PINS+=("${cp_crate} ${cp_sel} ${cp_test}")
     done <<< "$cp_records"
-    if [ "${#CRATE_PINS[@]}" -gt 0 ]; then
-        cp_in=$(printf '%s\n' "${CRATE_PINS[@]}" | cut -d' ' -f1 | sort -u | tr '\n' ' ')
-        cp_names=$(printf '%s\n' "${CRATE_PINS[@]}" | cut -d' ' -f3 | tr '\n' ' ')
-        echo ""
-        echo "pre-flight: ${#CRATE_PINS[@]} crate pin(s) in ${cp_in% }: ${cp_names% } — the rest of each crate's tests is still the gate's"
-        check "crate pins" run_crate_pins
-    elif [ -n "$LINT_CRATES" ]; then
-        echo ""
-        echo "pre-flight: no crate pin declared in ${lint_scope} — every test of those crates is still the gate's"
-    fi
     # THE TESTS THAT READ A CHANGED FILE (backlog 136d6b5b; see
     # `reader_tests`). A pin above is run because it declared itself; a
     # reader is run because the literal naming the changed file sits in
@@ -5080,12 +5183,39 @@ if [ "$LINT" -eq 1 ]; then
             unread) rd_unread+="${rd_unread:+, }${rd_a} (${rd_b} declares ${rd_c})" ;;
         esac
     done <<< "$rd_rows"
+    # ONE BUILD, THEN THE THREE SETS RUN OUT OF IT (backlog 0ce148fc; see
+    # ONE BUILD at `run_tree_wide_pins`). Its own check, so a target that
+    # does not compile is named as the build's failure and timed as the
+    # build's time.
+    if [ $((${#TREE_WIDE[@]} + ${#CRATE_PINS[@]} + ${#READERS[@]})) -gt 0 ]; then
+        PIN_LISTING=$(mktemp) || { echo "gate: cannot make a temp file for the pin build's target list" >&2; exit 1; }
+        echo ""
+        check "pin build" run_pin_build
+        # Red, it is no build to share: each set below builds its own.
+        if [ "$CHECK_STATUS" -ne 0 ]; then rm -f "$PIN_LISTING"; PIN_LISTING=""; fi
+    fi
+    if [ "${#TREE_WIDE[@]}" -gt 0 ]; then
+        echo ""
+        echo "pre-flight: ${#TREE_WIDE[@]} tree-wide pin(s), the set every scoped gate runs"
+        check "tree-wide pins" run_tree_wide_pins
+    fi
+    if [ "${#CRATE_PINS[@]}" -gt 0 ]; then
+        cp_in=$(printf '%s\n' "${CRATE_PINS[@]}" | cut -d' ' -f1 | sort -u | tr '\n' ' ')
+        cp_names=$(printf '%s\n' "${CRATE_PINS[@]}" | cut -d' ' -f3 | tr '\n' ' ')
+        echo ""
+        echo "pre-flight: ${#CRATE_PINS[@]} crate pin(s) in ${cp_in% }: ${cp_names% } — the rest of each crate's tests is still the gate's"
+        check "crate pins" run_crate_pins
+    elif [ -n "$LINT_CRATES" ]; then
+        echo ""
+        echo "pre-flight: no crate pin declared in ${lint_scope} — every test of those crates is still the gate's"
+    fi
     if [ "${#READERS[@]}" -gt 0 ]; then
         rd_names=$(printf '%s\n' "${READERS[@]}" | cut -d' ' -f3 | tr '\n' ' ')
         echo ""
         echo "pre-flight: ${#READERS[@]} reader test(s) of the changed files: ${rd_names% }"
         check "reader tests" run_reader_tests
     fi
+    [ -z "$PIN_LISTING" ] || rm -f "$PIN_LISTING"
     if [ -n "$rd_held" ]; then
         echo ""
         echo "pre-flight: reader test(s) of the changed files NOT run here, because each opens a test database in its code and on this pod 127.0.0.1 may be production — still the gate's: ${rd_held}"

@@ -74,37 +74,66 @@
 //! old value is still what every consumer on the host reads until the
 //! deposit runs. So the scope firing stops after verify, and the host
 //! completes the packet's `delivered` step (`credential-delivery`) with
-//! the last eight of the value it installed; a second rule fires this
+//! the fingerprint of the value it installed; a second rule fires this
 //! handler on that step, which re-plans (the Secret already holds this
 //! packet's token — a delivery firing never mints), checks the host's
-//! last eight against the Secret's, and only then revokes.
+//! fingerprint against the Secret's, and only then revokes. A delivery
+//! that names the value by its last eight alone is refused. Every one did
+//! until car 97f9697e (2026-12-09), whose writers recorded both names,
+//! and none has since 2026-12-12, when the hosts stopped the last eight.
 //!
-//! The scoper may name the old token by `old_token_last_eight` — the
-//! identifier the forge shows beside each token, computed on the host so
-//! nobody has to hold the name or the value. It is resolved against the
-//! issuer's ledger ONCE, and refused when it matches no token, several,
-//! this rotation's own replacement, or a token the rule's `spare`
-//! declares to another consumer — before anything is minted. The name it
-//! resolved to is recorded on the packet (`old_token_resolved`), and
-//! every later firing judges the old token by that name: absent from the
-//! ledger is a token already revoked, so a retry after the DELETE lands
-//! its event and its step, and a redelivered finished rotation is a
-//! no-op (review F1 of car 85b7b55f — re-resolving on every firing made
-//! the retry refuse a last eight that no longer matched anything).
-//! That record is ordinary job metadata, so it is never trusted as
-//! written: every firing judges it against the ledger at the resolve
-//! point and again before the DELETE, and an absent name reads as
-//! "already revoked" only while no live token but the replacement ends
-//! in its eight (`judge_recorded`, review F1b of the re-review of
-//! 5ef6db0b). Forging or deleting it can make a rotation refuse; it
-//! cannot make one record a revoke of a token that is still live.
+//! The scoper names the old token twice, on the passkey-signed scope step:
+//! by `old_token`, its name at the forge, and by `old_token_id`, its numeric
+//! id there (design aa8eea32, David 2026-12-14, choice A). A name is not an
+//! identity, because the forge may give it to another token once the first
+//! is gone; an id alone would let a mistyped digit delete an unrelated
+//! token. Both, or neither: one without the other is refused, and so is an
+//! id that is not a whole number, before the forge or the Secret is read.
+//! That includes every packet admitted under live v11 or before, whose
+//! scope step has no id field ([`signed_old_token`]).
 //!
-//! Round 3 of that review (of 3ee1bb0c) found the three ways the judgement
-//! could still be fooled, and each is now closed where it lived:
+//! The pair is judged against the issuer's WHOLE ledger before anything is
+//! minted, on every firing after, and on a fresh listing right before the
+//! DELETE ([`revoke_target`]): the live row under that id must carry that
+//! name. It is refused when the forge lists either half apart from the
+//! other, when the token is this rotation's own replacement or one the
+//! rule's `spare` declares to another consumer, and, on a firing before
+//! this packet's replacement is installed, when neither half is listed
+//! (backlog 95dc0521). Neither listed after the install is a token already
+//! revoked, so a retry after the DELETE lands its event and its step. A
+//! completed `revoke` step ends the rotation: an event redelivered after it
+//! reads the packet and nothing else.
+//!
+//! Nothing else on the packet says which token goes. Both halves are read
+//! off the packet's own scope step, never off the event that fired, and
+//! only from a step that is completed and `human_only`: the jobs API
+//! completes such a step on a passkey ticket bound to its content, and no
+//! door writes a completed step. Earlier heads of car 2111f159 resolved the
+//! name on every firing, and then saved the id the broker resolved on the
+//! packet; its reviews found a reissued name revoked (5ce5f8e6), the save
+//! edited (0cef6f4f) and the save made first by someone else (f528ca36).
+//! There is no save now, and an `old_token_id` in job metadata is read by
+//! nobody.
+//!
+//! Until 2026-12-13 a scope could name the old token by
+//! `old_token_last_eight` instead, the identifier the forge shows its
+//! admin beside each token (design 1c90d183 D3). What a person types on a
+//! step stays on the record, so the rotate-a-credential row stopped
+//! offering it at v11 (published 2026-12-13T14:55Z, with no rotation
+//! open), and the broker stopped resolving it: the resolution, the
+//! `old_token_resolved` record it left on the packet and its judgement
+//! are gone (backlog 0d9a9b86, design c55a1862 D4). A scope that still
+//! carries it is refused by [`refuse_retired_scope_naming`], on every
+//! firing and before any side effect: ignored, it would let a rotation
+//! mint and then revoke nothing while its scoper expects the old token
+//! dead.
+//!
+//! Round 3 of the review of car 85b7b55f (of 3ee1bb0c) found three ways
+//! the judgement could be fooled, and each is now closed where it lived:
 //!   - F1c: the ledger was one page of fifty. `list_tokens` now reads the
 //!     forge's listing to an empty page and refuses a partial one, so every
-//!     judgement — the resolve, the record's, the after-DELETE absence —
-//!     reads the whole ledger.
+//!     judgement — the first firing's, the after-DELETE absence — reads
+//!     the whole ledger.
 //!   - F1d: the DELETE put a string from metadata into the URL path, where
 //!     `../../../../repos/david/boss` reached the repository with the
 //!     broker's admin root token — and on main the scope step's `old_token`
@@ -112,7 +141,8 @@
 //!     numeric id (`revoke_target`), and the issuer port takes nothing
 //!     else; a reference no row answers to is simply absent.
 //!   - F1e: a last eight shared by two live tokens named whichever the
-//!     record said. It now names exactly one, or nothing is revoked by it.
+//!     record said. Closed for good on 2026-12-13: nothing names a token
+//!     by its last eight any more.
 //!
 //! ## Two kinds, one rotation
 //!
@@ -135,11 +165,16 @@
 //! and the listing's count to every page (796d8e64), and holds `forge_user`
 //! to the forge's username grammar before it enters an admin URL
 //! (cd2745b2).
+//!
+//! What was typed as `old_token` stays on the scope step. A name the ledger
+//! holds is written as the ledger row's; text no row answers to may be a
+//! pasted value, so every refusal and record names the field instead
+//! (backlog f63545d4).
 
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
-use boss_jobs::credentials::RotationPhase;
+use boss_jobs::credentials::{RotationPhase, credential_fingerprint};
 use serde_json::{Value as JsonValue, json};
 use std::sync::Arc;
 
@@ -148,6 +183,9 @@ use super::credential_issuer::{
     ForgeTokenIssuer, SecretStore, TokenInfo, forge_username, registry_image,
 };
 use super::credential_subject::{judge_event, judge_packet};
+use super::credential_verification::{
+    VerifyMethod, mark_verified_recorded, verification_event, verified_recorded, verify_fields,
+};
 
 // ---------------------------------------------------------------------------
 // Pure planning — the decision under test
@@ -223,7 +261,7 @@ pub enum Delivery {
     /// its own schedule — the forge host's deposit, up to one converge
     /// period later. Revoking in that gap breaks every consumer until
     /// the next pass, so the revoke waits for the host to complete the
-    /// packet's `delivered` step with the last eight it installed.
+    /// packet's `delivered` step with the fingerprint of what it installed.
     OffHost,
 }
 
@@ -250,162 +288,125 @@ fn delivery_arg(args: &[(String, Value)]) -> Result<Delivery, HandlerError> {
     }
 }
 
-/// The old token named by its LAST EIGHT — the identifier Forgejo shows
-/// beside each token's name, computed on the host that holds the value
-/// so the value never travels (design 1c90d183, D3). Exactly one token
-/// in the issuer's ledger must end in it, and it must not be this
-/// rotation's own replacement: zero matches is a typo or a token already
-/// gone, several is a guess, and the replacement is the one token that
-/// must survive. Each refusal names what it saw, never a value.
-pub fn resolve_last_eight<'a>(
-    tokens: &'a [TokenInfo],
-    last8: &str,
-    replacement: &str,
-) -> Result<&'a TokenInfo, String> {
-    let matches: Vec<&TokenInfo> = tokens
-        .iter()
-        .filter(|t| t.token_last_eight == last8)
-        .collect();
-    match matches.as_slice() {
-        [] => Err(format!(
-            "no token in the issuer's ledger ends in {last8}; nothing to revoke by that name"
-        )),
-        [one] if one.name == replacement => Err(format!(
-            "the token ending in {last8} is {replacement}, this rotation's own replacement"
-        )),
-        [one] => Ok(one),
-        many => Err(format!(
-            "{} tokens end in {last8} ({}); name the old one by old_token instead",
-            many.len(),
-            many.iter()
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+/// The scope step's retired name for the old value, spelled once for
+/// every broker (the ratchet in
+/// crates/core/boss-testing/tests/no_host_script_names_a_credential_by_its_last_eight.rs
+/// holds it to this one line).
+const RETIRED_SCOPE_NAMING: &str = "old_token_last_eight";
+
+/// What a scope field says: a null or blank one says nothing.
+fn filled<'a>(scope: &'a serde_json::Map<String, JsonValue>, key: &str) -> Option<&'a JsonValue> {
+    scope.get(key).filter(|v| match v {
+        JsonValue::Null => false,
+        JsonValue::String(s) => !s.trim().is_empty(),
+        _ => true,
+    })
 }
 
-/// The packet-level metadata key that records what the scope step's
-/// `old_token_last_eight` resolved to — `{name, id, last_eight}`,
-/// identifiers only. Written once, before anything is minted; read by
-/// every later firing, which then judges the old token by NAME (review
-/// F1 of car 85b7b55f, 2026-09-26).
-pub const OLD_TOKEN_RESOLVED_KEY: &str = "old_token_resolved";
-
-/// What a last eight resolved to, as the packet records it under
-/// [`OLD_TOKEN_RESOLVED_KEY`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedOld {
-    pub name: String,
-    pub id: i64,
-    pub last_eight: String,
+/// Refuse a scope that still names the old value by its last eight
+/// characters. The rotate-a-credential row stopped offering that field at
+/// v11 (published 2026-12-13T14:55Z, with no rotation open), and no broker
+/// resolves it any more (backlog 0d9a9b86, design c55a1862 D4). Ignored,
+/// it would let a rotation mint and then revoke nothing while its scoper
+/// expects the value it named dead, so anything filled in there refuses
+/// the firing, before any side effect. The refusal names the field, never
+/// what was typed in it (f63545d4); `instead` says what a scope does now.
+pub fn refuse_retired_scope_naming(
+    scope: &serde_json::Map<String, JsonValue>,
+    instead: &str,
+) -> Result<(), String> {
+    if filled(scope, RETIRED_SCOPE_NAMING).is_none() {
+        return Ok(());
+    }
+    Err(format!(
+        "the scope step names the old value by {RETIRED_SCOPE_NAMING}, which the \
+         rotate-a-credential row stopped offering at v11 and no broker reads: those \
+         characters are part of the secret (backlog 0d9a9b86). This firing mints and \
+         revokes nothing; scope a new rotation and {instead}"
+    ))
 }
 
-impl ResolvedOld {
-    pub fn from_json(v: &JsonValue) -> Option<Self> {
-        Some(Self {
-            name: v.get("name")?.as_str()?.to_string(),
-            id: v.get("id")?.as_i64()?,
-            last_eight: v.get("last_eight")?.as_str()?.to_string(),
-        })
-    }
+/// The scope step's two names for the old token: its name at the forge, and
+/// the numeric id the forge gave it.
+const OLD_TOKEN: &str = "old_token";
+const OLD_TOKEN_ID: &str = "old_token_id";
 
-    pub fn to_json(&self) -> JsonValue {
-        json!({ "name": self.name, "id": self.id, "last_eight": self.last_eight })
-    }
+/// Whether a scope names an old token at all, by either half. The brokers
+/// whose issuer gives a token no name and no id refuse one that does.
+pub fn names_an_old_token(scope: &serde_json::Map<String, JsonValue>) -> bool {
+    filled(scope, OLD_TOKEN).is_some() || names_an_old_token_by_id(scope)
 }
 
-/// A recorded resolution judged against the issuer's ledger as it
-/// stands NOW. The record is ordinary job metadata — the filer, or
-/// anyone with job write, can set or delete it — so it is a claim, never
-/// a fact (review F1b of car 85b7b55f, re-review of 5ef6db0b,
-/// 2026-09-26: a pre-seeded `{name: "no-such-token", last_eight:
-/// "1eaked01"}` recorded a revoke that never happened while the token
-/// ending 1eaked01 stayed live). What the ledger itself says decides:
+/// Whether a scope fills in the old token's numeric id, which only a forge
+/// token has.
+pub fn names_an_old_token_by_id(scope: &serde_json::Map<String, JsonValue>) -> bool {
+    filled(scope, OLD_TOKEN_ID).is_some()
+}
+
+/// The old token as the signed scope step names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OldToken<'a> {
+    name: &'a str,
+    id: i64,
+}
+
+/// What ends a packet whose signed scope cannot be acted on: a completed
+/// step is not edited, so the next naming is a new rotation's.
+const SCOPE_AGAIN: &str = "Set job metadata abandoned = \"true\" to close this packet and open a \
+     new rotation whose scope step gives both, or neither to leave the revoke to a person";
+
+/// PURE: which token the scope step names for revocation, or `None` when it
+/// names none (a first issue, or a revoke left to a person).
 ///
-/// - the recorded name is LISTED: it must still end in the recorded
-///   eight, or the name has come to mean some other token;
-/// - the recorded name is ABSENT: that reads as "already revoked" only
-///   while no live token but this rotation's replacement ends in the
-///   recorded eight. The honest case is a retry after the DELETE, where
-///   that holds; a stale or forged record naming an absent token while
-///   the token the scoper named is live is refused, naming both.
-///
-/// So forging or deleting the record can only make a rotation refuse;
-/// it can never make one record a revoke of a token that is still live.
-///
-/// And a last eight names ONE token or none (round-3 review, F1e, of
-/// 3ee1bb0c): if more than one live token other than the replacement
-/// ends in it, nothing is revoked by it, whichever of them the record
-/// names — the scoper named the eight, not the name, so a record picking
-/// one of two is a guess. A listed name must also still carry the id it
-/// was recorded with, or the name has been reissued to another token.
-///
-/// Returns the live ledger row the record resolves to — the only thing
-/// the revoke may DELETE, by its numeric id (F1d) — or `None` when the
-/// named token is already gone.
-pub fn judge_recorded<'a>(
-    ledger: &'a [TokenInfo],
-    recorded: &ResolvedOld,
-    replacement: &str,
-) -> Result<Option<&'a TokenInfo>, String> {
-    let l8 = &recorded.last_eight;
-    let carriers: Vec<&TokenInfo> = ledger
-        .iter()
-        .filter(|t| t.name != replacement && t.token_last_eight == *l8)
-        .collect();
-    let carrier_names = || {
-        carriers
-            .iter()
-            .map(|t| format!("{} (id {})", t.name, t.id))
-            .collect::<Vec<_>>()
-            .join(", ")
+/// The scope step is the only place this is read from, and it is believed
+/// only as a SIGNED record: completed, so no door writes it again, and
+/// `human_only`, so the jobs API completed it on a passkey ticket bound to
+/// the fields read here (design aa8eea32). A packet admitted under
+/// rotate-a-credential v11 or before could give only the name, and the name
+/// alone is never used.
+fn signed_old_token(scope: &StepView) -> Result<Option<OldToken<'_>>, String> {
+    let (name, id) = (
+        filled(&scope.metadata, OLD_TOKEN),
+        filled(&scope.metadata, OLD_TOKEN_ID),
+    );
+    let missing = match (name, id) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => Some((OLD_TOKEN, OLD_TOKEN_ID)),
+        (None, Some(_)) => Some((OLD_TOKEN_ID, OLD_TOKEN)),
+        (Some(_), Some(_)) => None,
     };
-    if carriers.len() > 1 {
+    if let Some((given, absent)) = missing {
         return Err(format!(
-            "{} live tokens end in {l8} ({}); a last eight that names several tokens names \
-             none, and the record's {} is a guess among them — old token NOT revoked. Rotate \
-             by old_token naming the one meant",
-            carriers.len(),
-            carrier_names(),
-            recorded.name
+            "the scope step fills in {given} but not {absent}. A token is revoked only when the \
+             signed scope names it by both, its name and its numeric id at the forge, because a \
+             forge may give a name to a later token; one alone is never used, and a packet opened \
+             under rotate-a-credential v11 or before has no {OLD_TOKEN_ID} to give. This firing \
+             mints and revokes nothing. {SCOPE_AGAIN}"
         ));
     }
-    let Some(t) = ledger.iter().find(|t| t.name == recorded.name) else {
-        if carriers.is_empty() {
-            return Ok(None);
-        }
+    // Neither half is repeated: what was typed may be a pasted value.
+    let digits = id.and_then(JsonValue::as_str).map(str::trim);
+    let parsed = digits
+        .filter(|d| d.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|d| d.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    let (Some(name), Some(id)) = (name.and_then(JsonValue::as_str).map(str::trim), parsed) else {
         return Err(format!(
-            "the packet records last eight {l8} as resolved to {}, which the issuer's ledger \
-             does not list, yet {} still ends in {l8}; a record that names an absent token \
-             while a live one carries its eight is stale or forged, and nothing is revoked by \
-             it. Set job metadata {OLD_TOKEN_RESOLVED_KEY} = null to have the next firing \
-             resolve the last eight afresh",
-            recorded.name,
-            carrier_names()
+            "the scope step's {OLD_TOKEN_ID} is not a token's numeric id, a whole number written \
+             in digits alone, or its {OLD_TOKEN} is not text; this firing mints and revokes \
+             nothing. {SCOPE_AGAIN}"
         ));
     };
-    if t.name == replacement {
+    let human_only = JsonValue::Object(scope.metadata.clone());
+    if !boss_jobs::human_only::declared(&human_only) {
         return Err(format!(
-            "the packet records last eight {l8} as resolved to {replacement}, this rotation's \
-             own replacement; old token NOT revoked"
+            "the scope step names an old token but is not {}, so no passkey signed for it; this \
+             firing mints and revokes nothing. Open the rotation under the rotate-a-credential \
+             protocol, whose scope step a person signs",
+            boss_jobs::human_only::KEY
         ));
     }
-    if t.token_last_eight != *l8 {
-        return Err(format!(
-            "token {} now ends in {}, not the {l8} the scope step named; old token NOT revoked",
-            recorded.name, t.token_last_eight
-        ));
-    }
-    if t.id != recorded.id {
-        return Err(format!(
-            "token {} is listed as id {}, not the id {} it was recorded with; the name now \
-             means another token, and nothing is revoked by it",
-            recorded.name, t.id, recorded.id
-        ));
-    }
-    // Not the replacement and ends in the eight, so it is the one carrier.
-    Ok(Some(t))
+    Ok(Some(OldToken { name, id }))
 }
 
 /// The rule's optional `spare` arg: token names this rotation must never
@@ -442,25 +443,28 @@ pub enum RevokeGate {
 
 pub fn revoke_gate(
     delivery: Delivery,
-    delivered_l8: Option<&str>,
-    installed_l8: &str,
+    delivered_fingerprint: Option<&str>,
+    installed_fingerprint: &str,
 ) -> RevokeGate {
-    match (delivery, delivered_l8) {
+    match (delivery, delivered_fingerprint) {
         (Delivery::Mount, _) => RevokeGate::Open,
         (Delivery::OffHost, None) => RevokeGate::AwaitDelivery,
-        (Delivery::OffHost, Some(d)) if d == installed_l8 => RevokeGate::Open,
+        (Delivery::OffHost, Some(d)) if d == installed_fingerprint => RevokeGate::Open,
         // A completed step cannot be re-recorded, so this packet cannot
         // finish: the way out is its `abandoned` terminal and a fresh
         // rotation, and the refusal says so rather than leave the reader
         // to derive it. The deposit re-reads the Secret after it finds
         // the packet and records nothing when the value moved under it
         // (review F3), so a mismatch here is not the ordinary race.
-        (Delivery::OffHost, Some(d)) => RevokeGate::Refused(format!(
-            "the host recorded delivery of a value ending in {d}, but the Secret holds one \
-             ending in {installed_l8}; old token NOT revoked. A completed `delivered` step \
+        // What the host recorded is not echoed: it is whatever string
+        // the completer wrote, and it is already on its own step.
+        (Delivery::OffHost, Some(_)) => RevokeGate::Refused(
+            "the host recorded delivery of a value whose fingerprint is not that of the \
+             value the Secret holds; old token NOT revoked. A completed `delivered` step \
              cannot be recorded again: set job metadata abandoned = \"true\" to close this \
              packet on its `abandoned` terminal, and open a new rotation"
-        )),
+                .to_string(),
+        ),
     }
 }
 
@@ -508,10 +512,10 @@ impl Proof {
     }
 
     /// The `method` the verify step and event record.
-    fn method(self) -> &'static str {
+    fn method(self) -> VerifyMethod {
         match self {
-            Self::RepoRead => "api",
-            Self::RegistryPush => "registry-push",
+            Self::RepoRead => VerifyMethod::Api,
+            Self::RegistryPush => VerifyMethod::RegistryPush,
         }
     }
 }
@@ -543,88 +547,92 @@ fn meta_str<'a>(m: &'a serde_json::Map<String, JsonValue>, key: &str) -> Option<
         .filter(|s| !s.is_empty())
 }
 
-/// What the scope step names for revocation, judged against the issuer's
-/// WHOLE ledger as it stands: by `old_token` (a name or numeric id), by
-/// `old_token_last_eight` (already resolved: [`ResolvedOld`], judged by
-/// [`judge_recorded`]), or both, which must then agree.
+/// The token the signed scope names, judged against the issuer's WHOLE
+/// ledger as it stands.
 ///
-/// Returns the LIVE ROW to revoke, or `None` when there is nothing live to
-/// revoke — nothing named, or the named token already gone. The revoke
-/// deletes that row by its numeric id and by nothing else: a string from
-/// the scope step or the packet's metadata never reaches the forge (round-3
-/// review of car 85b7b55f, F1d — on main the scope step's `old_token` went
-/// into the DELETE path as spelled, so `../../../../repos/david/boss`
-/// there was a DELETE of the repository, signed with the broker's admin
-/// root token). A reference no row answers to is absent here; the caller
-/// believes that absence only once this packet has installed its
-/// replacement, and refuses it on any earlier firing (backlog 95dc0521).
+/// Returns the LIVE ROW to revoke: the one under the signed id, and only
+/// while it carries the signed name. `None` is neither half listed, a token
+/// already gone; the caller believes that absence only once this packet has
+/// installed its replacement, and refuses it on any earlier firing (backlog
+/// 95dc0521). One half listed without the other is refused: a name given to
+/// a later token, a token renamed, or a mistyped id.
 ///
-/// Called before any side effect — a self-naming, spared or ambiguous
-/// target refuses the whole rotation, so a typo costs nothing rather than
-/// a minted token that can never finish — and again on a fresh listing
-/// right before the DELETE.
+/// The revoke deletes that row by its numeric id and by nothing else: a
+/// string from the scope step never reaches the forge (round-3 review of
+/// car 85b7b55f, F1d — on main the scope step's `old_token` went into the
+/// DELETE path as spelled, so `../../../../repos/david/boss` there was a
+/// DELETE of the repository, signed with the broker's admin root token).
+///
+/// Called before any side effect, so a typo costs nothing rather than a
+/// minted token that can never finish, and again on a fresh listing right
+/// before the DELETE.
 fn revoke_target<'a>(
     ledger: &'a [TokenInfo],
-    old_token: Option<&str>,
-    by_last8: Option<&ResolvedOld>,
+    old: OldToken<'_>,
     replacement: &str,
     spare: &[String],
 ) -> Result<Option<&'a TokenInfo>, String> {
     // By name, before the replacement exists to be listed: the first
     // firing refuses it before the mint.
-    if old_token == Some(replacement) || by_last8.is_some_and(|r| r.name == replacement) {
+    if old.name == replacement {
         return Err(format!(
             "the old token is named as {replacement}, this rotation's own replacement"
         ));
     }
-    let row = match (old_token, by_last8) {
-        (None, None) => return Ok(None),
-        (Some(n), Some(r)) if n != r.name && n != r.id.to_string() => {
+    let row = match ledger.iter().find(|t| t.id == old.id) {
+        Some(t) if t.name == old.name => t,
+        // The names said are the ledger's; what was typed is not repeated.
+        listed => {
+            let apart = match listed {
+                Some(t) => format!(
+                    "the forge lists id {} as {}, which is not the name the scope step's \
+                     {OLD_TOKEN} gives",
+                    t.id, t.name
+                ),
+                None => match ledger.iter().find(|t| t.name == old.name) {
+                    Some(t) => format!(
+                        "the forge lists the name the scope step's {OLD_TOKEN} gives under id {}, \
+                         not the signed id {}",
+                        t.id, old.id
+                    ),
+                    None => return Ok(None),
+                },
+            };
             return Err(format!(
-                "old_token {n:?} and old_token_last_eight {} name different tokens ({})",
-                r.last_eight, r.name
+                "{apart}. A token is revoked only when it answers to both, so nothing is \
+                 revoked, and nothing is minted if this packet has not minted yet. Read the \
+                 forge's token list: if id {} is gone and the revoke step is ready, complete that \
+                 step by hand naming the id. Otherwise: {SCOPE_AGAIN}",
+                old.id
             ));
         }
-        (_, Some(r)) => judge_recorded(ledger, r, replacement)?,
-        (Some(n), None) => {
-            let rows: Vec<&TokenInfo> = ledger
-                .iter()
-                .filter(|t| t.name == n || t.id.to_string() == n)
-                .collect();
-            match rows.as_slice() {
-                [] => None,
-                [one] => Some(*one),
-                many => {
-                    return Err(format!(
-                        "old_token {n:?} answers to {} tokens ({}): a name of one and the id \
-                         of another; name the old token unambiguously",
-                        many.len(),
-                        many.iter()
-                            .map(|t| format!("{} (id {})", t.name, t.id))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-            }
-        }
     };
-    let Some(t) = row else {
-        return Ok(None);
-    };
-    if t.name == replacement {
-        return Err(format!(
-            "old token {} (id {}) is this rotation's own replacement",
-            t.name, t.id
-        ));
-    }
-    if is_spared(&t.name, spare) {
+    if is_spared(&row.name, spare) {
         return Err(format!(
             "old token {} is declared to another consumer (the rule's `spare`); \
              this rotation does not revoke it — rotate that credential first",
-            t.name
+            row.name
         ));
     }
-    Ok(Some(t))
+    Ok(Some(row))
+}
+
+/// The tokens a scoper could have meant, each by both halves of its name:
+/// every one [`revoke_target`] would take, the first ten as the forge lists
+/// them. A refusal offers these in place of what was typed (backlog
+/// f63545d4).
+fn names_on_offer(ledger: &[TokenInfo], replacement: &str, spare: &[String]) -> String {
+    const MOST: usize = 10;
+    let names: Vec<String> = ledger
+        .iter()
+        .filter(|t| t.name != replacement && !is_spared(&t.name, spare))
+        .map(|t| format!("{} (id {})", t.name, t.id))
+        .collect();
+    match names.len() {
+        0 => "none".to_string(),
+        n if n > MOST => format!("{} and {} more", names[..MOST].join(", "), n - MOST),
+        _ => names.join(", "),
+    }
 }
 
 impl CredentialRotateForgejo {
@@ -699,6 +707,10 @@ impl CredentialRotateForgejo {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let body = super::common::row_or_refuse(body, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&body, credential_id)?;
         let mut out = std::collections::HashMap::new();
         for s in body
@@ -733,28 +745,6 @@ impl CredentialRotateForgejo {
             .cloned()
             .unwrap_or_default();
         Ok((out, job_meta))
-    }
-
-    /// Record on the packet what the scope's last eight resolved to,
-    /// through the job merge door — once, before anything is minted, so
-    /// every later firing (a retry after the forge DELETE, a delivery
-    /// firing, a redelivery of a finished rotation) judges the old token
-    /// by this NAME and reads its absence as "already revoked" rather
-    /// than as a last eight that matches nothing (review F1).
-    async fn record_resolution(
-        &self,
-        rule_name: &str,
-        job_id: &str,
-        resolved: &ResolvedOld,
-    ) -> Result<(), HandlerError> {
-        super::common::write_json(
-            &self.client,
-            reqwest::Method::PATCH,
-            &format!("{}/api/jobs/{job_id}/metadata", self.jobs()),
-            &json!({ OLD_TOKEN_RESOLVED_KEY: resolved.to_json() }),
-            rule_name,
-        )
-        .await
     }
 
     /// Complete one packet step with evidence fields: the fields
@@ -898,24 +888,48 @@ impl Handler for CredentialRotateForgejo {
         // recording ledger both share: a phase whose step is recorded
         // had its event recorded first (events land before steps), so
         // a completed step means "already on the log — do not re-emit".
+        // The converse does not hold: an open step may sit behind a flip
+        // the jobs API refused, so `verified` also reads the packet's own
+        // mark (`credential_verification::verified_recorded`, f82a6534).
         let (steps, job_meta) = self.fetch_packet(ev.job_id, credential_id).await?;
         let step_done = |slug: &str| steps.get(slug).is_some_and(|s| s.status == "completed");
 
-        // The scope step's fields: off the event when the scope step
-        // fired, off the packet when the delivered step did.
-        let no_metadata = serde_json::Map::new();
-        let scope_meta = if delivery_firing {
-            steps.get("scope").map_or(&no_metadata, |s| &s.metadata)
-        } else {
-            ev.metadata
-        };
-        // Per-rotation facts off the scope step: the old token's NAME
-        // OR ID, or its LAST EIGHT — never its value.
-        let old_token = meta_str(scope_meta, "old_token");
-        let old_last8 = meta_str(scope_meta, "old_token_last_eight");
+        // The revoke is the last phase and lands last, so its completed
+        // step is a finished rotation: no redelivery mints, deletes or
+        // records again, whatever the ledger lists by now.
+        if step_done("revoke") {
+            tracing::info!(
+                job_id = ev.job_id,
+                credential_id,
+                "the revoke step is completed: this rotation is finished"
+            );
+            return Ok(());
+        }
 
-        // The host's delivery evidence: the last eight it installed,
-        // read off its own file (identifier, never the value).
+        // Which token to revoke, off the packet's own scope step on either
+        // firing: the record a person signed, never the event that says it
+        // was completed. Judged before the forge or the Secret is read. A
+        // scope that names the old token by its last eight is refused here
+        // too (backlog 0d9a9b86).
+        let scope = steps
+            .get("scope")
+            .filter(|s| s.status == "completed")
+            .ok_or_else(|| {
+                HandlerError::Permanent(format!(
+                    "packet {} has no completed scope step, so no one has signed for this \
+                     rotation; nothing is minted or revoked",
+                    ev.job_id
+                ))
+            })?;
+        refuse_retired_scope_naming(
+            &scope.metadata,
+            "name the old token by old_token and old_token_id",
+        )
+        .map_err(HandlerError::Permanent)?;
+        let old_token = signed_old_token(scope).map_err(HandlerError::Permanent)?;
+
+        // The host's delivery evidence: the fingerprint of the value it
+        // installed, read off its own file (identifier, never the value).
         //
         // WHO MAY RECORD IT is, today, whoever the step API admits to
         // complete a step on this packet: `credential-delivery` declares
@@ -923,29 +937,32 @@ impl Handler for CredentialRotateForgejo {
         // x-boss-user (review F4 of car 85b7b55f). What bounds a forged
         // record is this comparison — a value the Secret does not hold
         // revokes nothing — so its worst cost is a packet that must be
-        // abandoned, or (a forger who knew the new last eight) the old
+        // abandoned, or (a forger who knew the new fingerprint) the old
         // token revoked up to one converge pass early, which the next
         // deposit repairs because it owes nothing to the forge token.
         // Never a wrong token revoked: the target is the live ledger row
-        // the scope's naming resolves to, deleted by its numeric id.
+        // under the id and the name the scope step signed for.
         // Binding the record to the host's machine identity is the step
         // API's work, not this handler's.
-        let delivered_l8 = if delivery_firing {
-            let l8 = meta_str(ev.metadata, "delivered_last_eight");
-            if l8.is_none() {
-                return Err(HandlerError::Permanent(
-                    "the delivered step carries no delivered_last_eight; a delivery \
-                     without its evidence is a claim, not a record"
-                        .into(),
-                ));
-            }
-            l8
+        let delivered_metadata = if delivery_firing {
+            Some(ev.metadata)
         } else {
             steps
                 .get("delivered")
                 .filter(|s| s.status == "completed")
-                .and_then(|s| meta_str(&s.metadata, "delivered_last_eight"))
+                .map(|s| &s.metadata)
         };
+        let delivered_fingerprint =
+            delivered_metadata.and_then(|meta| meta_str(meta, "delivered_fingerprint"));
+        // A recorded delivery that names no fingerprint identifies nothing,
+        // and a completed step cannot be recorded again: refused on either
+        // firing, never waited on.
+        if delivered_metadata.is_some() && delivered_fingerprint.is_none() {
+            return Err(HandlerError::Permanent(
+                "the delivered step carries no usable delivered_fingerprint; nothing is revoked"
+                    .into(),
+            ));
+        }
 
         // Plan against the issuer's ledger + the installed value.
         let existing = self
@@ -959,85 +976,39 @@ impl Handler for CredentialRotateForgejo {
             .await
             .map_err(HandlerError::Downstream)?;
 
-        // The old token's last eight, resolved to a NAME exactly once.
-        // The first firing resolves it against the ledger (refusing zero
-        // matches, several, or the replacement) and records the name on
-        // the packet; every later firing reads that record instead,
-        // because once the DELETE has run the ledger no longer holds a
-        // token ending in those eight — and a retry that re-resolved
-        // then refused would strand a revoke that already happened
-        // without its event or its step (review F1 of car 85b7b55f).
-        let recorded = job_meta
-            .get(OLD_TOKEN_RESOLVED_KEY)
-            .and_then(ResolvedOld::from_json);
-        let (resolved, newly_resolved) = match (old_last8, recorded) {
-            (None, _) => (None, false),
-            // A record is a claim anyone with job write can make: judged
-            // against the ledger by `revoke_target` below, before anything
-            // is minted, and again before the DELETE (review F1b).
-            (Some(l8), Some(r)) if r.last_eight == l8 => (Some(r), false),
-            (Some(l8), Some(r)) => {
-                return Err(HandlerError::Permanent(format!(
-                    "packet {} records last eight {} as resolved to {}, but its scope step \
-                     names {l8}; nothing is revoked on a disagreement",
-                    ev.job_id, r.last_eight, r.name
-                )));
-            }
-            (Some(l8), None) => {
-                let t = resolve_last_eight(&existing, l8, &token_name)
-                    .map_err(HandlerError::Permanent)?;
-                (
-                    Some(ResolvedOld {
-                        name: t.name.clone(),
-                        id: t.id,
-                        last_eight: l8.to_string(),
-                    }),
-                    true,
-                )
-            }
-        };
-
+        // The installed value's last eight are compared with the ledger in
+        // memory and never written (design c55a1862 D4).
         let plan = plan_rotation(&existing, installed.as_deref().map(last_eight), &token_name);
 
-        // The revoke target, judged before anything is minted. The row it
-        // finds here is not kept: the DELETE is decided on a fresh listing.
-        let live_now = revoke_target(&existing, old_token, resolved.as_ref(), &token_name, &spare)
-            .map_err(HandlerError::Permanent)?
-            .is_some();
-        let names_an_old_token = old_token.is_some() || resolved.is_some();
+        // The revoke target, judged before anything is minted; the DELETE
+        // judges a fresh listing again.
+        let live_now = match old_token {
+            None => None,
+            Some(old) => revoke_target(&existing, old, &token_name, &spare)
+                .map_err(HandlerError::Permanent)?,
+        };
         // A named old token the ledger does not hold reads as "already
         // revoked" only on a firing AFTER the one that found it live and
         // then minted and installed this packet's replacement — the plan
         // then reads AlreadyInstalled. On any other plan nothing of this
         // packet's has reached the install, and the revoke runs only after
         // it, so nothing of this packet's can have deleted that token: the
-        // absence is a typo, a stale reference or a forged record, and it is
-        // refused, named, before anything is minted (backlog 95dc0521,
-        // round-4 review of car c4cbc6b5 — until then a mistyped old_token
-        // recorded a revoke while the token the scoper meant stayed live).
-        if names_an_old_token && !live_now && !matches!(plan, RotationPlan::AlreadyInstalled { .. })
+        // absence is a typo or a stale reference, and it is refused, by
+        // field, before anything is minted (backlog 95dc0521, round-4
+        // review of car c4cbc6b5 — until then a mistyped old_token recorded
+        // a revoke while the token the scoper meant stayed live).
+        if old_token.is_some()
+            && live_now.is_none()
+            && !matches!(plan, RotationPlan::AlreadyInstalled { .. })
         {
-            let named = old_token
-                .map(|n| format!("old_token {n:?}"))
-                .into_iter()
-                .chain(resolved.as_ref().map(|r| {
-                    format!(
-                        "old_token_last_eight {}, recorded as {:?} (id {})",
-                        r.last_eight, r.name, r.id
-                    )
-                }))
-                .collect::<Vec<_>>()
-                .join(" and ");
             return Err(HandlerError::Permanent(format!(
-                "the scope step names {named}, which {forge_user}'s token ledger does not \
-                 hold; this packet has not installed its replacement, so none of its firings \
-                 can have revoked that token, and nothing is minted or revoked. Name the old \
-                 token as the forge lists it, or, if it was revoked by hand, rotate without \
-                 naming one"
+                "the scope step names a token by old_token and old_token_id that {forge_user}'s \
+                 token ledger does not hold; this packet has not installed its replacement, so \
+                 none of its firings can have revoked that token, and nothing is minted or \
+                 revoked. Name the old token as the forge lists it (it could be: {}), or, if it \
+                 was revoked by hand, rotate without naming one",
+                names_on_offer(&existing, &token_name, &spare)
             )));
-        }
-        if newly_resolved && let Some(r) = &resolved {
-            self.record_resolution(&ctx.rule_name, ev.job_id, r).await?;
         }
 
         if delivery_firing && !matches!(plan, RotationPlan::AlreadyInstalled { .. }) {
@@ -1159,17 +1130,29 @@ impl Handler for CredentialRotateForgejo {
                 ),
             }));
         }
-        if !step_done("verify") {
+        // Keyed on the packet's own mark as well as the step: a flip
+        // refused after this point leaves the step open (f82a6534).
+        if !verified_recorded(step_done("verify"), &job_meta) {
             self.record_phase(
                 &ctx.rule_name,
                 credential_id,
                 RotationPhase::Verified,
-                json!({
-                    "job_id": ev.job_id,
-                    "token_name": token_name,
-                    (self.proof.target_arg()): verify_target,
-                    "method": self.proof.method(),
-                }),
+                verification_event(
+                    self.proof.method(),
+                    json!({
+                        "job_id": ev.job_id,
+                        "token_name": token_name,
+                        (self.proof.target_arg()): verify_target,
+                    }),
+                ),
+            )
+            .await?;
+            mark_verified_recorded(
+                &self.client,
+                self.jobs(),
+                ev.job_id,
+                self.proof.method(),
+                &ctx.rule_name,
             )
             .await?;
         }
@@ -1178,46 +1161,45 @@ impl Handler for CredentialRotateForgejo {
         // for an off-host credential only once the host has recorded
         // delivery of exactly the value the Secret holds.
         let mut revoke_evidence: Option<(String, String)> = None;
-        let gate = revoke_gate(delivery, delivered_l8, last_eight(&token_value));
+        let installed_fingerprint = credential_fingerprint(&token_value);
+        let gate = revoke_gate(delivery, delivered_fingerprint, &installed_fingerprint);
         if let RevokeGate::Refused(why) = &gate {
             return Err(HandlerError::Permanent(why.clone()));
         }
-        let revoke_now = if gate == RevokeGate::AwaitDelivery {
+        let revoke = if gate == RevokeGate::AwaitDelivery {
             tracing::info!(
                 job_id = ev.job_id,
                 credential_id,
                 "off-host delivery: the revoke waits for the host's `delivered` step"
             );
-            false
+            None
         } else {
-            names_an_old_token
+            old_token
         };
-        if revoke_now {
+        if let Some(old) = revoke {
+            let old_id = old.id;
             // Judged again against the WHOLE ledger as it stands NOW
-            // (`revoke_target`): a recorded name that is absent, with no
-            // live token but the replacement ending in the named eight, is
-            // a token already revoked (a retry, a redelivery); present, it
-            // must be the one live carrier of that eight under the id it
-            // was recorded with (review F1b, round-3 F1e). What comes back
-            // is a LEDGER ROW, deleted by its numeric id and nothing else
-            // (round-3 F1d).
+            // (`revoke_target`): absent from it here, after this packet's
+            // install, is a token already revoked (a retry). What comes
+            // back is a LEDGER ROW, deleted by its numeric id and nothing
+            // else (round-3 F1d).
             let now = self
                 .issuer
                 .list_tokens(forge_user)
                 .await
                 .map_err(HandlerError::Downstream)?;
-            let target = revoke_target(&now, old_token, resolved.as_ref(), &token_name, &spare)
-                .map_err(HandlerError::Permanent)?
-                .cloned();
+            let target =
+                revoke_target(&now, old, &token_name, &spare).map_err(HandlerError::Permanent)?;
             // What the scope named, for the record: the live row's name
-            // when there is one, else the reference that is now absent.
-            let label = match (&target, &resolved, old_token) {
-                (Some(t), _, _) => t.name.clone(),
-                (None, Some(r), _) => r.name.clone(),
-                (None, None, Some(n)) => n.to_string(),
-                (None, None, None) => String::new(),
-            };
-            let deleted = match &target {
+            // when there is one. An absent `old_token` has none, and what
+            // was typed is not a name the ledger vouches for, so the record
+            // points at the field and gives the signed id.
+            let label = target.map(|t| t.name.as_str());
+            let named = label.map_or_else(
+                || format!("the token the scope step's old_token names (id {old_id})"),
+                |name| format!("forgejo token {name} (id {old_id})"),
+            );
+            let deleted = match target {
                 Some(t) => {
                     if t.id == token_id {
                         return Err(HandlerError::Permanent(format!(
@@ -1245,51 +1227,46 @@ impl Handler for CredentialRotateForgejo {
                 }
                 None => false,
             };
-            let confirmed_dead = match (&target, &resolved) {
-                (Some(t), _) => format!(
-                    "issuer token list for {forge_user} no longer contains {} (id {})",
-                    t.name, t.id
-                ),
-                (None, Some(r)) => format!(
-                    "issuer token list for {forge_user} no longer contains {label}, and no \
-                     token but the replacement ends in {}",
-                    r.last_eight
-                ),
-                (None, None) => {
-                    format!("issuer token list for {forge_user} no longer contains {label}")
-                }
-            };
+            let confirmed_dead =
+                format!("issuer token list for {forge_user} no longer contains {named}");
             // The event records the confirmed absence, whichever run
             // performed the deletion — `deleted_now` says which kind
-            // of observation this record is.
-            if !step_done("revoke") {
-                self.record_phase(
-                    &ctx.rule_name,
-                    credential_id,
-                    RotationPhase::Revoked,
-                    json!({
-                        "job_id": ev.job_id,
-                        "old_token": label,
-                        "old_token_id": target.as_ref().map(|t| t.id),
-                        "old_token_last_eight": old_last8,
-                        "delivery": delivery.as_str(),
-                        "delivered_last_eight": delivered_l8,
-                        "deleted_now": deleted,
-                        "confirmed_dead": confirmed_dead,
-                    }),
-                )
-                .await?;
-            }
-            let named_by = old_last8
-                .map(|l8| format!(" (named by its last eight, {l8})"))
-                .unwrap_or_default();
+            // of observation this record is. Tokens are named by name, id
+            // and fingerprint, never by their last eight (backlog 0d9a9b86,
+            // design c55a1862). `old_token_named_by` is always `old_token`
+            // since 2026-12-13; events before it may say a last eight did.
+            //
+            // The fingerprint here is the INSTALLED value's, hashed by the
+            // broker from the Secret, and `delivery_witness` names the key
+            // of the host's attestation that it holds that value, checked
+            // equal above. Events before 2026-12-12 may name the legacy
+            // `delivered_last_eight` there: only a suffix matched, which is
+            // weaker evidence (review b300cd49 F2, car b664c4d9).
+            let off_host = matches!(delivery, Delivery::OffHost);
+            let installed_fingerprint = off_host.then_some(&installed_fingerprint);
+            let delivery_witness = off_host.then_some("delivered_fingerprint");
+            self.record_phase(
+                &ctx.rule_name,
+                credential_id,
+                RotationPhase::Revoked,
+                json!({
+                    "job_id": ev.job_id,
+                    "old_token": label,
+                    "old_token_id": old_id,
+                    "old_token_named_by": "old_token",
+                    "delivery": delivery.as_str(),
+                    "installed_fingerprint": installed_fingerprint,
+                    "delivery_witness": delivery_witness,
+                    "deleted_now": deleted,
+                    "confirmed_dead": confirmed_dead,
+                }),
+            )
+            .await?;
             revoke_evidence = Some((
-                match &target {
-                    Some(t) if deleted => format!(
-                        "forgejo token {label} (id {}){named_by} deleted via admin API",
-                        t.id
-                    ),
-                    _ => format!("forgejo token {label}{named_by} was already absent"),
+                if deleted {
+                    format!("{named} deleted via admin API")
+                } else {
+                    format!("{named} was already absent")
                 },
                 confirmed_dead,
             ));
@@ -1353,22 +1330,18 @@ impl Handler for CredentialRotateForgejo {
             ev.job_id,
             &steps,
             "verify",
-            &[
-                (
-                    "verified",
-                    match self.proof {
-                        Proof::RepoRead => format!(
-                            "GET /api/v1/repos/{verify_target} authenticated with the new token"
-                        ),
-                        Proof::RegistryPush => format!(
-                            "POST /v2/{verify_target}/blobs/uploads/ as {forge_user} with the \
-                             new token: the registry opened a push session (202), cancelled \
-                             unused"
-                        ),
-                    },
-                ),
-                ("method", self.proof.method().to_string()),
-            ],
+            &verify_fields(
+                match self.proof {
+                    Proof::RepoRead => format!(
+                        "GET /api/v1/repos/{verify_target} authenticated with the new token"
+                    ),
+                    Proof::RegistryPush => format!(
+                        "POST /v2/{verify_target}/blobs/uploads/ as {forge_user} with the \
+                         new token: the registry opened a push session (202), cancelled unused"
+                    ),
+                },
+                self.proof.method(),
+            ),
         )
         .await?;
         if let Some((revoked, confirmed_dead)) = revoke_evidence {
@@ -1399,7 +1372,7 @@ impl Handler for CredentialRotateForgejo {
 mod tests {
     use super::*;
     use crate::handlers::credential_issuer::MintedToken;
-    use crate::handlers::credential_subject::stub::{About, steerings};
+    use crate::handlers::credential_subject::stub::{About, PASTED, assert_unechoed, steerings};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -1473,6 +1446,12 @@ mod tests {
         proofs: Mutex<Vec<String>>,
         /// The registry refuses every push (a token without the scope).
         registry_refuses: Mutex<bool>,
+        /// The value the next mint returns, when a test needs one with no
+        /// coincidental overlap with the records it searches; else the
+        /// readable `sha1-of-<name>-<id>`.
+        next_value: Mutex<Option<String>>,
+        /// Every id a DELETE named, in order, whether or not it was listed.
+        deleted: Mutex<Vec<i64>>,
     }
 
     impl FakeIssuer {
@@ -1497,7 +1476,12 @@ mod tests {
         ) -> Result<MintedToken, String> {
             let mut id = self.next_id.lock().unwrap();
             *id += 1;
-            let sha1 = format!("sha1-of-{name}-{}", *id);
+            let sha1 = self
+                .next_value
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| format!("sha1-of-{name}-{}", *id));
             self.tokens.lock().unwrap().push(TokenInfo {
                 id: *id,
                 name: name.to_string(),
@@ -1514,6 +1498,7 @@ mod tests {
             Ok(MintedToken { id: *id, sha1 })
         }
         async fn delete_token(&self, _user: &str, token_id: i64) -> Result<bool, String> {
+            self.deleted.lock().unwrap().push(token_id);
             let mut toks = self.tokens.lock().unwrap();
             let before = toks.len();
             toks.retain(|t| t.id != token_id);
@@ -1619,7 +1604,8 @@ mod tests {
     /// wrote — the only way a retry or a redelivery is tested as the
     /// broker meets it. `fail_once` names writes the API refuses 503
     /// exactly once (`<credential>/<phase>` at the rotation door,
-    /// `step-<slug>` for a step's status PUT): the jobs-API blip the
+    /// `step-<slug>` for a step's status PUT, `job/metadata` at the job
+    /// merge door): the jobs-API blip the
     /// review of car 85b7b55f (F1) put between the forge DELETE and its
     /// record.
     struct StubApi {
@@ -1668,9 +1654,34 @@ mod tests {
                 json!("forge-registry-push-token"),
             );
         }
+        /// What anyone who may edit the packet can do: write `old_token_id`
+        /// through the ordinary merge door, `null` to delete it.
+        async fn an_editor_writes_old_token_id(&self, job_id: &str, value: JsonValue) {
+            let answer = super::super::common::api_client()
+                .patch(format!("{}/api/jobs/{job_id}/metadata", self.url))
+                .header("x-boss-user", an_editor())
+                .json(&json!({ "old_token_id": value }))
+                .send()
+                .await
+                .unwrap();
+            assert!(answer.status().is_success(), "{}", answer.status());
+        }
         fn fail_once(&self, key: &str) {
             self.fail_once.lock().unwrap().push(key.to_string());
         }
+    }
+
+    /// A caller with job write who is not the broker.
+    fn an_editor() -> String {
+        json!({
+            "id": "emp-editor",
+            "role": "platform-admin",
+            "access_tier": "operator",
+            "territory_account_ids": [],
+            "direct_report_ids": [],
+            "department": "platform",
+        })
+        .to_string()
     }
 
     fn take_failure(fail: &Mutex<Vec<String>>, key: &str) -> bool {
@@ -1722,6 +1733,7 @@ mod tests {
         let (merge_cap, st_merge) = (captured.clone(), steps.clone());
         let (rot, fail_rot) = (rotations.clone(), fail_once.clone());
         let (jp, jm_patch) = (job_patches.clone(), job_meta.clone());
+        let fail_patch = fail_once.clone();
         let jobs = Router::new()
             .route(
                 "/api/jobs/{id}",
@@ -1751,7 +1763,11 @@ mod tests {
                 "/api/jobs/{id}/metadata",
                 axum::routing::patch(move |Json(body): Json<JsonValue>| {
                     let (jp, jm) = (jp.clone(), jm_patch.clone());
+                    let fail = fail_patch.clone();
                     async move {
+                        if take_failure(&fail, "job/metadata") {
+                            return StatusCode::SERVICE_UNAVAILABLE;
+                        }
                         let mut m = jm.lock().unwrap();
                         for (k, v) in body.as_object().cloned().unwrap_or_default() {
                             if v.is_null() {
@@ -1862,8 +1878,11 @@ mod tests {
         .collect()
     }
 
-    fn scope_done_ctx(old_token: Option<&str>) -> InvocationContext {
+    /// The signed scope step's fields: the old token by name and, as every
+    /// ledger in these tests lists it, id 7.
+    fn scope_metadata(old_token: Option<&str>) -> JsonValue {
         let mut metadata = json!({
+            "human_only": true,
             "credential": "boss-dev-forge-token",
             "reason": "transcript exposure",
             "locations": "k8s secret boss-dev/boss-dev-forge-token",
@@ -1871,7 +1890,35 @@ mod tests {
         });
         if let Some(old) = old_token {
             metadata["old_token"] = json!(old);
+            metadata["old_token_id"] = json!("7");
         }
+        metadata
+    }
+
+    /// A mount rotation's steps as its scope step completes.
+    fn scoped(scope: JsonValue) -> Vec<(&'static str, &'static str, JsonValue)> {
+        with_scope(PENDING_PHASES, scope)
+    }
+
+    fn with_scope(
+        phases: &'static [(&'static str, &'static str)],
+        scope: JsonValue,
+    ) -> Vec<(&'static str, &'static str, JsonValue)> {
+        phases
+            .iter()
+            .map(|(slug, status)| match *slug {
+                "scope" => (*slug, *status, scope.clone()),
+                _ => (*slug, *status, json!({})),
+            })
+            .collect()
+    }
+
+    /// The event that scope step's completion published.
+    fn scope_done_ctx(old_token: Option<&str>) -> InvocationContext {
+        scope_done_with(scope_metadata(old_token))
+    }
+
+    fn scope_done_with(metadata: JsonValue) -> InvocationContext {
         InvocationContext {
             event_timestamp: None,
             rule_name: "broker-rotates-the-boss-dev-forge-token".into(),
@@ -1907,7 +1954,8 @@ mod tests {
             .unwrap()
             .insert("the-old-write-token".into(), "old-value".into());
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, captured, rotations) = stub_jobs_api(PENDING_PHASES).await;
+        let (jobs_url, captured, rotations) =
+            stub_jobs_api_with(scoped(scope_metadata(Some("the-old-write-token")))).await;
 
         let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets.clone());
         h.invoke(
@@ -2040,6 +2088,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_flip_after_the_proof_records_credential_verified_once() {
+        // Backlog f82a6534 (review 16374d06 of car 2efc70d1): the guard
+        // keyed on the verify STEP, which a refused flip leaves open, so
+        // every redelivery proved the token again and recorded another
+        // `credential.verified` — sixteen for one rotation. Each flip the
+        // firing makes after the event: issue's and verify's.
+        for refused in ["step-issue", "step-verify"] {
+            let issuer = FakeIssuer::with_tokens(vec![]);
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(
+                PENDING_PHASES
+                    .iter()
+                    .map(|(slug, status)| (*slug, *status, json!({})))
+                    .collect(),
+            )
+            .await;
+            let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets);
+
+            api.fail_once(refused);
+            let err = h
+                .invoke(&rotation_args(), &scope_done_ctx(None))
+                .await
+                .expect_err("the refused flip fails this firing");
+            assert!(!err.is_permanent(), "{refused}: retryable: {err:?}");
+            assert_ne!(api.status("verify"), "completed", "{refused}");
+
+            // The redelivery finishes the flips.
+            h.invoke(&rotation_args(), &scope_done_ctx(None))
+                .await
+                .unwrap_or_else(|e| panic!("{refused}: the redelivery lands: {e:?}"));
+            assert_eq!(api.status("verify"), "completed", "{refused}");
+            let verified = api
+                .rotations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == "boss-dev-forge-token/verified")
+                .count();
+            assert_eq!(
+                verified, 1,
+                "{refused}: one rotation records one credential.verified, however \
+                 many firings it takes to flip its steps"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn redelivery_after_a_finished_rotation_mints_nothing() {
         // The issuer already holds this packet's token and the Secret
         // holds its value; every phase step is already completed.
@@ -2146,7 +2241,8 @@ mod tests {
         }
         let inner = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, captured, rotations) = stub_jobs_api(PENDING_PHASES).await;
+        let (jobs_url, captured, rotations) =
+            stub_jobs_api_with(scoped(scope_metadata(Some("the-old-write-token")))).await;
 
         let h = CredentialRotateForgejo::new(
             jobs_url,
@@ -2194,7 +2290,10 @@ mod tests {
     async fn naming_the_new_token_as_old_is_refused_permanently() {
         let issuer = FakeIssuer::with_tokens(vec![]);
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, _c, _r) = stub_jobs_api(PENDING_PHASES).await;
+        let (jobs_url, _c, _r) = stub_jobs_api_with(scoped(scope_metadata(Some(
+            "boss-dev-forge-token-7ee101aa",
+        ))))
+        .await;
         let h = CredentialRotateForgejo::new(jobs_url, issuer, secrets);
         let err = h
             .invoke(
@@ -2248,13 +2347,7 @@ mod tests {
                 let issuer =
                     FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
                 let secrets = Arc::new(FakeSecrets::default());
-                let api = stub_api(
-                    PENDING_PHASES
-                        .iter()
-                        .map(|(s, st)| (*s, *st, json!({})))
-                        .collect(),
-                )
-                .await;
+                let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
                 let mut ctx = scope_done_ctx(Some("the-old-write-token"));
                 if on_the_packet {
                     api.about.set(&subject, restated.clone());
@@ -2301,49 +2394,7 @@ mod tests {
         }
     }
 
-    // ----- the old token named by its last eight (design 1c90d183, D3) -----
-
-    #[test]
-    fn a_last_eight_that_names_one_token_resolves_to_its_name() {
-        let toks = [
-            tok(3, "push-20260818", "aaaa1111"),
-            tok(4, "k8s-pull", "bbbb2222"),
-        ];
-        let got = resolve_last_eight(&toks, "bbbb2222", "sec-7ee101aa").expect("one match");
-        assert_eq!(got.name, "k8s-pull");
-    }
-
-    #[test]
-    fn a_last_eight_that_names_no_token_is_refused() {
-        let toks = [tok(3, "push-20260818", "aaaa1111")];
-        let err = resolve_last_eight(&toks, "cccc3333", "sec-7ee101aa").expect_err("no match");
-        assert!(
-            err.contains("no token") && err.contains("cccc3333"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_last_eight_that_names_several_tokens_is_refused_naming_them() {
-        let toks = [
-            tok(3, "push-20260818", "aaaa1111"),
-            tok(5, "dev-pod-push-20260821", "aaaa1111"),
-        ];
-        let err = resolve_last_eight(&toks, "aaaa1111", "sec-7ee101aa").expect_err("two match");
-        assert!(
-            err.contains("2 tokens")
-                && err.contains("push-20260818")
-                && err.contains("dev-pod-push-20260821"),
-            "the refusal names every candidate so the scoper can choose by name: {err}"
-        );
-    }
-
-    #[test]
-    fn a_last_eight_that_names_the_replacement_is_refused() {
-        let toks = [tok(9, "sec-7ee101aa", "89abcdef")];
-        let err = resolve_last_eight(&toks, "89abcdef", "sec-7ee101aa").expect_err("self");
-        assert!(err.contains("own replacement"), "{err}");
-    }
+    // ----- off-host delivery (design 1c90d183) -----
 
     #[test]
     fn a_spared_name_matches_exactly_or_by_its_declared_prefix() {
@@ -2357,22 +2408,25 @@ mod tests {
 
     #[test]
     fn the_revoke_gate_waits_for_an_off_host_delivery_and_refuses_a_wrong_one() {
+        let installed = credential_fingerprint("the synthetic installed value");
         assert_eq!(
-            revoke_gate(Delivery::Mount, None, "89abcdef"),
+            revoke_gate(Delivery::Mount, None, &installed),
             RevokeGate::Open
         );
         assert_eq!(
-            revoke_gate(Delivery::OffHost, None, "89abcdef"),
+            revoke_gate(Delivery::OffHost, None, &installed),
             RevokeGate::AwaitDelivery
         );
         assert_eq!(
-            revoke_gate(Delivery::OffHost, Some("89abcdef"), "89abcdef"),
+            revoke_gate(Delivery::OffHost, Some(&installed), &installed),
             RevokeGate::Open
         );
-        assert!(matches!(
-            revoke_gate(Delivery::OffHost, Some("00000000"), "89abcdef"),
-            RevokeGate::Refused(_)
-        ));
+        match revoke_gate(Delivery::OffHost, Some("not a fingerprint"), &installed) {
+            // What the host recorded is a string its completer chose, so
+            // the refusal does not repeat it.
+            RevokeGate::Refused(why) => assert!(!why.contains("not a fingerprint"), "{why}"),
+            other => panic!("a wrong delivery is refused: {other:?}"),
+        }
     }
 
     fn off_host_args() -> Vec<(String, Value)> {
@@ -2393,14 +2447,18 @@ mod tests {
 
     const PACKET: &str = "c4fe0001-aaaa-bbbb-cccc-000000000001";
     const NEW_NAME: &str = "forge-host-checkout-token-c4fe0001";
+    /// The leaked token the off-host scopes name by `old_token`.
+    const OLD_NAME: &str = "push-20260818";
 
-    fn off_host_scope_metadata(l8: &str) -> JsonValue {
+    fn off_host_scope_metadata(old_token: &str) -> JsonValue {
         json!({
+            "human_only": true,
             "credential": "forge-host-checkout-token",
             "reason": "leaked into the forge-converge journal",
             "locations": "the forge host checkout",
             "consumers": "forge-converge, publish-github-pr, the tenant-source check",
-            "old_token_last_eight": l8,
+            "old_token": old_token,
+            "old_token_id": "7",
         })
     }
 
@@ -2443,19 +2501,15 @@ mod tests {
     async fn an_off_host_rotation_stops_before_revoke_until_the_host_records_delivery() {
         let issuer = leaked_ledger();
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, captured, rotations) = stub_jobs_api(&[
-            ("scope", "completed"),
-            ("issue", "ready"),
-            ("install", "pending"),
-            ("verify", "pending"),
-            ("delivered", "pending"),
-            ("revoke", "pending"),
-        ])
+        let (jobs_url, captured, rotations) = stub_jobs_api_with(with_scope(
+            OFF_HOST_PHASES,
+            off_host_scope_metadata(OLD_NAME),
+        ))
         .await;
         let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets.clone());
         h.invoke(
             &off_host_args(),
-            &off_host_ctx("credential-rotation", off_host_scope_metadata("1eaked01")),
+            &off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
         )
         .await
         .expect("the first three phases run");
@@ -2496,11 +2550,13 @@ mod tests {
         );
     }
 
+    const DELIVERED_FIXTURE: &str = "sha1-of-the-new-forge-host-token-ab12cd34";
+
     /// The Secret already holds this packet's token (the scope firing
     /// ran), and the host has recorded delivery.
-    async fn delivered_case(
-        delivered_l8: &str,
-        scope_l8: &str,
+    async fn delivered_with_identifiers(
+        identifiers: JsonValue,
+        old: &str,
     ) -> (
         Arc<FakeIssuer>,
         Captured,
@@ -2508,7 +2564,7 @@ mod tests {
         Result<(), HandlerError>,
     ) {
         let issuer = leaked_ledger();
-        let sha = "sha1-of-the-new-forge-host-token-ab12cd34";
+        let sha = DELIVERED_FIXTURE;
         issuer
             .tokens
             .lock()
@@ -2520,44 +2576,138 @@ mod tests {
             .unwrap()
             .insert(NEW_NAME.into(), sha.into());
         let secrets = FakeSecrets::seeded("boss", "forge-host-checkout-token", "token", sha);
-        let (jobs_url, captured, rotations) = stub_jobs_api_with(vec![
-            ("scope", "completed", off_host_scope_metadata(scope_l8)),
+        let api = stub_api(vec![
+            ("scope", "completed", off_host_scope_metadata(old)),
             ("issue", "completed", json!({})),
             ("install", "completed", json!({ "delivery": "off-host" })),
             ("verify", "completed", json!({})),
-            (
-                "delivered",
-                "completed",
-                json!({ "delivered_last_eight": delivered_l8 }),
-            ),
+            ("delivered", "completed", identifiers.clone()),
             ("revoke", "ready", json!({})),
         ])
         .await;
-        let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets);
+        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets);
         let got = h
             .invoke(
                 &off_host_args(),
-                &off_host_ctx(
-                    "credential-delivery",
-                    json!({ "delivered_last_eight": delivered_l8 }),
-                ),
+                &off_host_ctx("credential-delivery", identifiers),
             )
             .await;
-        (issuer, captured, rotations, got)
+        (issuer, api.captured, api.rotations, got)
+    }
+
+    async fn delivered_case(
+        delivered_value: &str,
+        old: &str,
+    ) -> (
+        Arc<FakeIssuer>,
+        Captured,
+        Captured,
+        Result<(), HandlerError>,
+    ) {
+        delivered_with_identifiers(
+            json!({ "delivered_fingerprint": credential_fingerprint(delivered_value) }),
+            old,
+        )
+        .await
     }
 
     #[tokio::test]
-    async fn a_recorded_delivery_revokes_the_token_the_scope_named_by_its_last_eight() {
-        // The fixture sha's last eight, which the host reads off its file.
+    async fn off_host_revoke_requires_matching_fingerprint_evidence() {
+        let fingerprint = credential_fingerprint(DELIVERED_FIXTURE);
+        let (issuer, _, rotations, result) =
+            delivered_with_identifiers(json!({ "delivered_fingerprint": fingerprint }), OLD_NAME)
+                .await;
+        result.expect("fingerprint-only delivery is accepted");
+        assert!(!still_listed(&issuer, "push-20260818"));
+        assert!(still_listed(&issuer, NEW_NAME));
+        assert_eq!(rotations.lock().unwrap().len(), 1);
+
+        for identifiers in [
+            json!({ "delivered_fingerprint": credential_fingerprint("different fixture") }),
+            // The retired last eight, right or not, stands in for no
+            // fingerprint: alone, or beside one that is not usable.
+            json!({ "delivered_last_eight": "ab12cd34" }),
+            json!({ "delivered_fingerprint": "", "delivered_last_eight": "ab12cd34" }),
+            json!({ "delivered_fingerprint": 42, "delivered_last_eight": "ab12cd34" }),
+            json!({}),
+        ] {
+            let (issuer, writes, rotations, result) =
+                delivered_with_identifiers(identifiers, OLD_NAME).await;
+            let error = result.expect_err("invalid fingerprint evidence must fail closed");
+            assert!(error.is_permanent(), "{error:?}");
+            assert!(still_listed(&issuer, "push-20260818"));
+            assert!(still_listed(&issuer, NEW_NAME));
+            assert!(writes.lock().unwrap().is_empty());
+            assert!(rotations.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The fingerprint alone decides (backlog 0d9a9b86, design c55a1862
+    /// D3): `delivered_last_eight` is a key nothing reads, so one beside
+    /// a matching fingerprint neither helps nor hinders the revoke.
+    #[tokio::test]
+    async fn a_retired_last_eight_beside_a_matching_fingerprint_is_not_read() {
+        let (issuer, _c, rotations, got) = delivered_with_identifiers(
+            json!({
+                "delivered_fingerprint": credential_fingerprint(DELIVERED_FIXTURE),
+                "delivered_last_eight": "00000000",
+            }),
+            OLD_NAME,
+        )
+        .await;
+        got.expect("the fingerprint is the Secret's value");
+        assert!(!still_listed(&issuer, "push-20260818"));
+        assert!(still_listed(&issuer, NEW_NAME));
         assert_eq!(
-            last_eight("sha1-of-the-new-forge-host-token-ab12cd34"),
-            "ab12cd34"
+            rotations.lock().unwrap()[0].1["delivery_witness"],
+            "delivered_fingerprint"
         );
-        let (issuer, captured, rotations, got) = delivered_case("ab12cd34", "1eaked01").await;
-        got.expect("delivery recorded with the Secret's last eight: revoke");
+    }
+
+    /// The same refusal when it is the SCOPE firing that is redelivered
+    /// after the host completed `delivered`: the record is read off the
+    /// packet there, and one that names no fingerprint is refused, not
+    /// waited on for a delivery that can never be recorded again.
+    #[tokio::test]
+    async fn a_scope_redelivery_over_a_delivery_without_a_fingerprint_revokes_nothing() {
+        let issuer = leaked_ledger();
+        let secrets = Arc::new(FakeSecrets::default());
+        let api = stub_api(off_host_phases()).await;
+        let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+        let installed = secrets
+            .get("boss", "forge-host-checkout-token", "token")
+            .expect("installed");
+        // Written over the record, not merged into it: the fingerprint the
+        // helper recorded would otherwise stay beside the last eight.
+        api.steps
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(s, _, _)| s == "delivered")
+            .unwrap()
+            .2 = json!({ "delivered_last_eight": last_eight(&installed) });
+        let recorded = api.rotations.lock().unwrap().len();
+        let err = h
+            .invoke(
+                &off_host_args(),
+                &off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
+            )
+            .await
+            .expect_err("the record names no installed value");
+        assert!(err.is_permanent(), "{err:?}");
+        assert!(still_listed(&issuer, "push-20260818"));
+        assert!(still_listed(&issuer, NEW_NAME));
+        assert_eq!(api.rotations.lock().unwrap().len(), recorded);
+        assert_ne!(api.status("revoke"), "completed");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_delivery_revokes_the_token_the_scope_named() {
+        let (issuer, captured, rotations, got) = delivered_case(DELIVERED_FIXTURE, OLD_NAME).await;
+        got.expect("delivery recorded with the Secret's fingerprint: revoke");
         assert!(
             !still_listed(&issuer, "push-20260818"),
-            "the token the scope named by its last eight is revoked"
+            "the token the scope named is revoked"
         );
         assert!(still_listed(&issuer, "boss-gcp"), "nothing else is");
         assert!(still_listed(&issuer, NEW_NAME), "the replacement survives");
@@ -2584,13 +2734,19 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].0, "forge-host-checkout-token/revoked");
         assert_eq!(events[0].1["old_token"], "push-20260818");
-        assert_eq!(events[0].1["old_token_last_eight"], "1eaked01");
-        assert_eq!(events[0].1["delivered_last_eight"], "ab12cd34");
+        assert_eq!(events[0].1["old_token_id"], 7);
+        assert!(
+            events[0].1.get("old_token_last_eight").is_none()
+                && events[0].1.get("delivered_last_eight").is_none(),
+            "the event names tokens without their last eight: {:?}",
+            events[0].1
+        );
     }
 
     #[tokio::test]
     async fn a_delivery_of_some_other_value_is_refused_and_revokes_nothing() {
-        let (issuer, _c, rotations, got) = delivered_case("00000000", "1eaked01").await;
+        let (issuer, _c, rotations, got) =
+            delivered_case("some other synthetic value", OLD_NAME).await;
         let err = got.expect_err("the host delivered something the Secret does not hold");
         assert!(err.is_permanent(), "{err:?}");
         assert!(still_listed(&issuer, "push-20260818"));
@@ -2598,10 +2754,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scope_that_names_the_replacement_by_its_last_eight_revokes_nothing() {
-        // The replacement's own last eight named as the old token: once
-        // minted, the ledger's one match is the replacement itself.
-        let (issuer, _c, _r, got) = delivered_case("ab12cd34", "ab12cd34").await;
+    async fn a_scope_that_names_the_replacement_revokes_nothing() {
+        // The replacement's own name given as the old token.
+        let (issuer, _c, _r, got) = delivered_case(DELIVERED_FIXTURE, NEW_NAME).await;
         let err = got.expect_err("the scope named the replacement");
         assert!(err.is_permanent(), "{err:?}");
         assert!(still_listed(&issuer, NEW_NAME));
@@ -2613,11 +2768,11 @@ mod tests {
         let issuer = leaked_ledger();
         let secrets = Arc::new(FakeSecrets::default());
         let (jobs_url, _c, rotations) = stub_jobs_api_with(vec![
-            ("scope", "completed", off_host_scope_metadata("1eaked01")),
+            ("scope", "completed", off_host_scope_metadata(OLD_NAME)),
             (
                 "delivered",
                 "completed",
-                json!({ "delivered_last_eight": "ab12cd34" }),
+                json!({ "delivered_fingerprint": credential_fingerprint(DELIVERED_FIXTURE) }),
             ),
         ])
         .await;
@@ -2627,7 +2782,7 @@ mod tests {
                 &off_host_args(),
                 &off_host_ctx(
                     "credential-delivery",
-                    json!({ "delivered_last_eight": "ab12cd34" }),
+                    json!({ "delivered_fingerprint": credential_fingerprint(DELIVERED_FIXTURE) }),
                 ),
             )
             .await
@@ -2639,22 +2794,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_last_eight_that_resolves_to_nothing_or_to_a_spared_token_refuses_before_the_mint() {
-        for (l8, why) in [
-            ("cccc3333", "no token ends in it"),
+    async fn an_old_token_that_names_nothing_or_a_spared_token_refuses_before_the_mint() {
+        for (old, id, why) in [
+            ("no-such-token", "70", "no token answers to it"),
             (
-                "c0nduct0",
+                "boss-gcp",
+                "8",
                 "it is the conductor's token, declared to another consumer",
             ),
         ] {
             let issuer = leaked_ledger();
             let secrets = Arc::new(FakeSecrets::default());
-            let (jobs_url, _c, rotations) = stub_jobs_api(OFF_HOST_PHASES).await;
+            let mut scope = off_host_scope_metadata(old);
+            scope["old_token_id"] = json!(id);
+            let (jobs_url, _c, rotations) =
+                stub_jobs_api_with(with_scope(OFF_HOST_PHASES, scope.clone())).await;
             let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets.clone());
             let err = h
                 .invoke(
                     &off_host_args(),
-                    &off_host_ctx("credential-rotation", off_host_scope_metadata(l8)),
+                    &off_host_ctx("credential-rotation", scope),
                 )
                 .await
                 .expect_err(why);
@@ -2684,7 +2843,7 @@ mod tests {
                 &rotation_args(),
                 &off_host_ctx(
                     "credential-delivery",
-                    json!({ "delivered_last_eight": "ab12cd34" }),
+                    json!({ "delivered_fingerprint": credential_fingerprint(DELIVERED_FIXTURE) }),
                 ),
             )
             .await
@@ -2692,39 +2851,95 @@ mod tests {
         assert!(err.is_permanent(), "{err:?}");
     }
 
+    /// Backlog 0d9a9b86 (design c55a1862 D4): the rotate-a-credential row
+    /// stopped offering `old_token_last_eight` at v11 (published
+    /// 2026-12-13T14:55Z), and no broker resolves it any more. Ignored, it
+    /// would let a rotation mint and then revoke nothing while its scoper
+    /// expects the old token dead, so a scope that still carries it is
+    /// refused: on the scope firing before the mint, and on the host's
+    /// delivery firing before the revoke. The refusal names the field and
+    /// the field to use, and repeats none of the eight.
     #[tokio::test]
-    async fn a_mount_rotation_revokes_by_last_eight_in_one_firing() {
+    async fn a_scope_naming_the_old_token_by_its_last_eight_is_refused_before_anything() {
         let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
         let secrets = Arc::new(FakeSecrets::default());
-        let (jobs_url, captured, _r) = stub_jobs_api(PENDING_PHASES).await;
-        let h = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets);
-        let mut ctx = scope_done_ctx(None);
-        ctx.event_payload["metadata"]["old_token_last_eight"] = json!("deadbeef");
-        h.invoke(&rotation_args(), &ctx)
+        let mut scope = scope_metadata(None);
+        scope["old_token_last_eight"] = json!("deadbeef");
+        let api = stub_api(scoped(scope.clone())).await;
+        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+        let err = h
+            .invoke(&rotation_args(), &scope_done_with(scope))
             .await
-            .expect("mount delivery keeps today's order");
-        assert!(!still_listed(&issuer, "the-old-write-token"));
-        let puts = super::super::listing_stub::fold_step_writes(&captured.lock().unwrap());
-        assert_eq!(puts.len(), 4, "issue, install, verify, revoke");
-        assert_eq!(puts[1].1["metadata"]["delivery"], "mount");
+            .expect_err("the retired field is refused, not resolved");
+        assert!(err.is_permanent(), "{err:?}");
+        let said = format!("{err} {err:?}");
+        assert!(
+            said.contains("old_token_last_eight") && said.contains("v11"),
+            "the refusal names the retired field and the version that dropped it: {said}"
+        );
+        assert!(!said.contains("deadbeef"), "{said}");
+        assert!(issuer.minted.lock().unwrap().is_empty(), "before the mint");
+        assert!(still_listed(&issuer, "the-old-write-token"));
+        assert!(api.rotations.lock().unwrap().is_empty(), "no event at all");
+        assert!(api.captured.lock().unwrap().is_empty(), "no step write");
+        assert!(api.job_patches.lock().unwrap().is_empty(), "no annotation");
+        assert!(
+            secrets
+                .get("boss-dev", "boss-dev-forge-token", "token")
+                .is_none()
+        );
+
+        // Off-host: the packet's scope step carries the old name, the Secret
+        // holds this packet's token and the host recorded its delivery.
+        let issuer = leaked_ledger();
+        issuer
+            .tokens
+            .lock()
+            .unwrap()
+            .push(tok(101, NEW_NAME, "ab12cd34"));
+        let secrets = FakeSecrets::seeded(
+            "boss",
+            "forge-host-checkout-token",
+            "token",
+            DELIVERED_FIXTURE,
+        );
+        let delivered =
+            json!({ "delivered_fingerprint": credential_fingerprint(DELIVERED_FIXTURE) });
+        let mut scope = off_host_scope_metadata(OLD_NAME);
+        scope["old_token_last_eight"] = json!("1eaked01");
+        let (jobs_url, captured, rotations) = stub_jobs_api_with(vec![
+            ("scope", "completed", scope),
+            ("issue", "completed", json!({})),
+            ("install", "completed", json!({ "delivery": "off-host" })),
+            ("verify", "completed", json!({})),
+            ("delivered", "completed", delivered.clone()),
+            ("revoke", "ready", json!({})),
+        ])
+        .await;
+        let err = CredentialRotateForgejo::new(jobs_url, issuer.clone(), secrets)
+            .invoke(
+                &off_host_args(),
+                &off_host_ctx("credential-delivery", delivered),
+            )
+            .await
+            .expect_err("the packet's scope step names the old token by its last eight");
+        assert!(err.is_permanent(), "{err:?}");
+        assert!(!format!("{err} {err:?}").contains("1eaked01"), "{err:?}");
+        assert!(still_listed(&issuer, "push-20260818"), "nothing is revoked");
+        assert!(rotations.lock().unwrap().is_empty());
+        assert!(captured.lock().unwrap().is_empty());
     }
 
-    // ----- a revoke named by last eight is idempotent (review F1) -----
+    // ----- an off-host revoke is idempotent (review F1 of car 85b7b55f) -----
     //
-    // The review of car 85b7b55f (2026-09-26, BLOCKING F1): every firing
-    // re-resolved the last eight against the ledger, and zero matches
-    // was Permanent. So a firing that DELETED the old token and then lost
-    // its record to a jobs-API blip could never finish — its retry found
-    // no token ending in those eight and refused, leaving the token dead
-    // on the forge with no `credential.revoked` event and the revoke step
-    // stuck ready. The fix resolves the last eight to a NAME once, before
-    // anything is minted, and records it on the packet; every later
-    // firing judges by that name, and a name the ledger no longer lists
-    // is a token already gone — exactly as `old_token` has always read.
+    // A firing that DELETED the old token and then lost its record to a
+    // jobs-API blip must still finish: its retry finds the name the
+    // scope gave absent from the ledger, after this packet's install, and
+    // records the revoke rather than refusing.
 
     fn off_host_phases() -> Vec<(&'static str, &'static str, JsonValue)> {
         vec![
-            ("scope", "completed", off_host_scope_metadata("1eaked01")),
+            ("scope", "completed", off_host_scope_metadata(OLD_NAME)),
             ("issue", "ready", json!({})),
             ("install", "pending", json!({})),
             ("verify", "pending", json!({})),
@@ -2742,7 +2957,7 @@ mod tests {
         let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
         h.invoke(
             &off_host_args(),
-            &off_host_ctx("credential-rotation", off_host_scope_metadata("1eaked01")),
+            &off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
         )
         .await
         .expect("the scope firing runs issue, install, verify");
@@ -2751,7 +2966,7 @@ mod tests {
             .expect("installed");
         api.complete(
             "delivered",
-            json!({ "delivered_last_eight": last_eight(&installed) }),
+            json!({ "delivered_fingerprint": credential_fingerprint(&installed) }),
         );
         h
     }
@@ -2759,24 +2974,142 @@ mod tests {
     fn delivery_ctx(api: &StubApi) -> InvocationContext {
         off_host_ctx(
             "credential-delivery",
-            json!({ "delivered_last_eight": api.step_meta("delivered")["delivered_last_eight"] }),
+            json!({ "delivered_fingerprint": api.step_meta("delivered")["delivered_fingerprint"] }),
         )
     }
 
+    /// Backlog 0d9a9b86 car 2 (design c55a1862, held findings B4 and B5):
+    /// the broker copied the last eight characters of two tokens into
+    /// records of its own — the old token's eight (named on the scope
+    /// step) into `old_token_resolved`, the revoked event and the revoke
+    /// step, and the replacement's eight (recorded by the host on
+    /// `delivered`) into the revoked event. Each copy is one more
+    /// immutable record holding a piece of a token. Since 2026-12-13 the
+    /// scope names the old token by `old_token` alone (design c55a1862
+    /// D4), so no record of this rotation carries an eight at all.
+    ///
+    /// Not only the two whole eights: design c55a1862 D5 refuses ANY run
+    /// of four or more characters of a token, so every four-character
+    /// window of the full installed value and of the full legacy value
+    /// is searched for in every record the broker wrote — step writes,
+    /// rotation events, job metadata patches and the job metadata that
+    /// results (review b300cd49 F1, car b664c4d9). Both values are
+    /// synthetic, chosen so no window is all hex: the fingerprint the
+    /// event legitimately carries is hex, and a window it happened to
+    /// share would be a false alarm, which the first assertion refuses
+    /// before the search runs.
     #[tokio::test]
-    async fn the_scope_firing_records_the_name_its_last_eight_resolved_to() {
-        let issuer = leaked_ledger();
+    async fn the_broker_copies_no_token_suffix_into_any_record_it_writes() {
+        use boss_testing::credential_runs;
+
+        const INSTALLED: &str = "Zq7VwKx9PmTr3LbYn5HjWqGs";
+        const LEGACY: &str = "Nq4tRxJmLgcy7kWv";
+        let legacy8 = last_eight(LEGACY);
+        let fingerprint = credential_fingerprint(INSTALLED);
+        for v in [INSTALLED, LEGACY] {
+            assert!(
+                credential_runs(v, &fingerprint).is_empty(),
+                "fixture {v} shares a window with the fingerprint {fingerprint}: choose another"
+            );
+        }
+
+        let witness = "delivered_fingerprint";
+        let delivered = json!({ "delivered_fingerprint": fingerprint });
+        let issuer = FakeIssuer::with_tokens(vec![
+            tok(7, "push-20260818", legacy8),
+            tok(8, "boss-gcp", "c0nduct0"),
+        ]);
+        issuer
+            .values
+            .lock()
+            .unwrap()
+            .insert("push-20260818".into(), LEGACY.into());
+        *issuer.next_value.lock().unwrap() = Some(INSTALLED.into());
         let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(off_host_phases()).await;
-        scoped_and_delivered(&issuer, &secrets, &api).await;
-        let resolved = api.job_meta.lock().unwrap()[OLD_TOKEN_RESOLVED_KEY].clone();
-        assert_eq!(resolved["name"], "push-20260818", "{resolved}");
-        assert_eq!(resolved["id"], 7, "{resolved}");
-        assert_eq!(resolved["last_eight"], "1eaked01", "{resolved}");
+        let api = stub_api(vec![
+            ("scope", "completed", off_host_scope_metadata(OLD_NAME)),
+            ("issue", "ready", json!({})),
+            ("install", "pending", json!({})),
+            ("verify", "pending", json!({})),
+            ("delivered", "pending", json!({})),
+            ("revoke", "pending", json!({})),
+        ])
+        .await;
+        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+        h.invoke(
+            &off_host_args(),
+            &off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
+        )
+        .await
+        .expect("the scope firing runs issue, install, verify");
         assert_eq!(
-            api.job_patches.lock().unwrap().len(),
-            1,
-            "recorded once, through the job merge door"
+            secrets.get("boss", "forge-host-checkout-token", "token"),
+            Some(INSTALLED.to_string()),
+            "{witness}: the synthetic value is the one installed"
+        );
+        api.complete("delivered", delivered.clone());
+        h.invoke(
+            &off_host_args(),
+            &off_host_ctx("credential-delivery", delivered),
+        )
+        .await
+        .expect("the delivery firing revokes");
+        assert!(
+            !still_listed(&issuer, "push-20260818"),
+            "{witness}: the revoke ran"
+        );
+
+        // The search below runs over every record exactly as written.
+        let job_patches = api.job_patches.lock().unwrap().clone();
+        let job_meta = JsonValue::Object(api.job_meta.lock().unwrap().clone());
+        let written = json!({
+            "steps": api.captured.lock().unwrap().clone(),
+            "events": api.rotations.lock().unwrap().clone(),
+            "job_patches": job_patches,
+            "job_meta": job_meta,
+        })
+        .to_string();
+        // Not vacuous: the records are there to search, and the search
+        // finds a fragment when one is planted.
+        assert!(written.contains("push-20260818"), "{witness}: {written}");
+        assert_eq!(
+            credential_runs(INSTALLED, &format!("{written} …{}", &INSTALLED[9..13])),
+            [&INSTALLED[9..13]],
+            "{witness}: the control finds a planted four-character fragment"
+        );
+        for v in [INSTALLED, LEGACY] {
+            let runs = credential_runs(v, &written);
+            assert!(
+                runs.is_empty(),
+                "{witness}: a record the broker wrote carries {runs:?} of {v}: {written}"
+            );
+        }
+
+        let revoked: Vec<JsonValue> = api
+            .rotations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "forge-host-checkout-token/revoked")
+            .map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!(revoked.len(), 1, "{witness}: {revoked:?}");
+        assert_eq!(revoked[0]["old_token"], "push-20260818");
+        assert_eq!(revoked[0]["old_token_id"], 7);
+        // The installed value is named by its fingerprint, and the
+        // record says what attestation the host gave for it (review
+        // b300cd49 F2).
+        assert_eq!(
+            revoked[0]["installed_fingerprint"], fingerprint,
+            "{witness}: {revoked:?}"
+        );
+        assert_eq!(
+            revoked[0]["delivery_witness"], witness,
+            "{witness}: {revoked:?}"
+        );
+        assert!(
+            revoked[0].get("delivered_fingerprint").is_none(),
+            "{witness}: {revoked:?}"
         );
     }
 
@@ -2809,15 +3142,18 @@ mod tests {
                 .unwrap_or_else(|e| {
                     panic!(
                         "{blip}: the retry finds the token already gone and records it, \
-                         rather than refusing a last eight that no longer matches: {e:?}"
+                         rather than refusing a name the ledger no longer lists: {e:?}"
                     )
                 });
             assert_eq!(api.status("revoke"), "completed", "{blip}: the step lands");
+            // The retry finds the name absent, and a name the ledger no
+            // longer lists is not one it vouches for: the record points at
+            // the field, as a mount retry's does (backlog f63545d4).
             let revoke = api.step_meta("revoke");
             assert!(
                 revoke["revoked"]
                     .as_str()
-                    .is_some_and(|s| s.contains("push-20260818")),
+                    .is_some_and(|s| s.contains("the token the scope step's old_token names")),
                 "{blip}: {revoke}"
             );
             let revoked: Vec<JsonValue> = api
@@ -2830,8 +3166,9 @@ mod tests {
                 .collect();
             assert!(!revoked.is_empty(), "{blip}: the event lands");
             assert!(
-                revoked.iter().all(|b| b["old_token"] == "push-20260818"
-                    && b["old_token_last_eight"] == "1eaked01"),
+                revoked.iter().all(|b| (b["old_token"] == "push-20260818"
+                    || b["old_token"].is_null())
+                    && b["old_token_named_by"] == "old_token"),
                 "{blip}: {revoked:?}"
             );
             assert!(
@@ -2846,7 +3183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redelivered_finished_rotation_named_by_last_eight_is_a_no_op() {
+    async fn a_redelivered_finished_off_host_rotation_is_a_no_op() {
         let issuer = leaked_ledger();
         let secrets = Arc::new(FakeSecrets::default());
         let api = stub_api(off_host_phases()).await;
@@ -2864,7 +3201,7 @@ mod tests {
         );
         // Both triggers redelivered after the rotation finished.
         for ctx in [
-            off_host_ctx("credential-rotation", off_host_scope_metadata("1eaked01")),
+            off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
             delivery_ctx(&api),
         ] {
             h.invoke(&off_host_args(), &ctx).await.unwrap_or_else(|e| {
@@ -2884,76 +3221,442 @@ mod tests {
         assert_eq!(issuer.minted.lock().unwrap().len(), mints, "no mint");
     }
 
-    #[tokio::test]
-    async fn a_mount_revoke_by_last_eight_retried_after_the_delete_finishes() {
-        let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
-        let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(
-            PENDING_PHASES
-                .iter()
-                .map(|(s, st)| (*s, *st, json!({})))
-                .collect(),
-        )
-        .await;
-        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets);
-        let mut ctx = scope_done_ctx(None);
-        ctx.event_payload["metadata"]["old_token_last_eight"] = json!("deadbeef");
-        api.fail_once("boss-dev-forge-token/revoked");
-        let err = h
-            .invoke(&rotation_args(), &ctx)
-            .await
-            .expect_err("the blip after the delete");
-        assert!(!err.is_permanent(), "{err:?}");
-        assert!(!still_listed(&issuer, "the-old-write-token"));
-        h.invoke(&rotation_args(), &ctx)
-            .await
-            .expect("the retry records the absence");
-        assert_eq!(api.status("revoke"), "completed");
-        assert_eq!(
-            issuer.minted.lock().unwrap().len(),
-            1,
-            "the retry converges; it never mints again"
-        );
+    // ----- the old token is the one a person signed for, by name AND id
+    // (reviews 5ce5f8e6, 0cef6f4f and f528ca36 of car 2111f159; design
+    // aa8eea32, David 2026-12-14) -----
+    //
+    // The forge may give a name to another token once the first is gone.
+    // Each firing resolved the name afresh, so one scope could delete two
+    // tokens; then the broker saved the id itself, and whoever wrote that
+    // save first chose the token. Now the signed scope step says both.
+
+    /// The forge now lists `name` as a different token, `id`.
+    fn reissue(issuer: &FakeIssuer, name: &str, id: i64) {
+        let mut tokens = issuer.tokens.lock().unwrap();
+        tokens.retain(|t| t.name != name);
+        tokens.push(tok(id, name, "re1ssued"));
     }
 
-    /// The recorded name is the one the scope's last eight resolved to;
-    /// if the ledger later lists that NAME ending in different eight, the
-    /// name no longer means the token the scoper named, and nothing is
-    /// deleted by it.
+    fn deletes(issuer: &FakeIssuer) -> Vec<i64> {
+        issuer.deleted.lock().unwrap().clone()
+    }
+
     #[tokio::test]
-    async fn a_recorded_name_that_now_ends_in_other_eight_revokes_nothing() {
+    async fn a_name_reissued_before_the_delivery_is_not_revoked_under_the_earlier_scope() {
         let issuer = leaked_ledger();
         let secrets = Arc::new(FakeSecrets::default());
         let api = stub_api(off_host_phases()).await;
         let h = scoped_and_delivered(&issuer, &secrets, &api).await;
-        for t in issuer.tokens.lock().unwrap().iter_mut() {
-            if t.name == "push-20260818" {
-                t.token_last_eight = "0therone".into();
-            }
-        }
+        reissue(&issuer, OLD_NAME, 200);
+
         let err = h
             .invoke(&off_host_args(), &delivery_ctx(&api))
             .await
-            .expect_err("a reused name is not the named token");
+            .expect_err("the name now means a token nobody scoped");
         assert!(err.is_permanent(), "{err:?}");
-        assert!(still_listed(&issuer, "push-20260818"));
+        for said in ["id 7", "id 200"] {
+            assert!(err.to_string().contains(said), "{said}: {err}");
+        }
+        assert_eq!(deletes(&issuer), Vec::<i64>::new(), "no DELETE at all");
+        assert!(still_listed(&issuer, OLD_NAME), "the later token lives");
+        assert_eq!(revoked_events(&api), 0);
+        assert_ne!(api.status("revoke"), "completed");
     }
 
-    // ----- review F1b of car 85b7b55f (re-review of 5ef6db0b, 2026-09-26) -----
-    //
-    // `old_token_resolved` is ordinary job metadata: the filer, or anyone
-    // with job write, can set it through PATCH /api/jobs/{id}/metadata.
-    // Trusted as written, a pre-seeded {name: "no-such-token", last_eight:
-    // "1eaked01"} made the scope firing skip the resolve, and the delivery
-    // firing read the absent name as "already revoked" — recording
-    // credential.revoked and completing the revoke step while the leaked
-    // token ending 1eaked01 stayed live. The record is now a claim judged
-    // against the ledger every time it is read: an absent name is believed
-    // only while NO live token but the replacement ends in its eight.
+    #[tokio::test]
+    async fn a_name_reissued_after_the_delete_is_not_revoked_by_the_retry() {
+        for blip in ["forge-host-checkout-token/revoked", "step-revoke"] {
+            let issuer = leaked_ledger();
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(off_host_phases()).await;
+            let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+            api.fail_once(blip);
+            h.invoke(&off_host_args(), &delivery_ctx(&api))
+                .await
+                .expect_err("the blip fails the firing that deleted");
+            assert_eq!(deletes(&issuer), vec![7], "{blip}");
+            reissue(&issuer, OLD_NAME, 200);
 
-    /// The review's exact pre-seed.
-    fn forged_resolution() -> JsonValue {
-        json!({ "name": "no-such-token", "id": 999, "last_eight": "1eaked01" })
+            let err = h
+                .invoke(&off_host_args(), &delivery_ctx(&api))
+                .await
+                .expect_err("the retry finds another token under the name");
+            assert!(err.is_permanent(), "{blip}: {err:?}");
+            assert_eq!(deletes(&issuer), vec![7], "{blip}: the count stands");
+            assert!(still_listed(&issuer, OLD_NAME), "{blip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_reissued_between_attempts_is_not_taken_up_before_the_install() {
+        let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
+        let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+        let h = CredentialRotateForgejo::new(
+            api.url.clone(),
+            issuer.clone(),
+            Arc::new(FakeSecrets::default()),
+        );
+        let ctx = scope_done_ctx(Some("the-old-write-token"));
+        api.fail_once("boss-dev-forge-token/minted");
+        h.invoke(&rotation_args(), &ctx)
+            .await
+            .expect_err("dies between the mint and the install");
+        reissue(&issuer, "the-old-write-token", 200);
+
+        let err = h
+            .invoke(&rotation_args(), &ctx)
+            .await
+            .expect_err("the scope signed for id 7");
+        assert!(err.is_permanent(), "{err:?}");
+        assert_eq!(deletes(&issuer), Vec::<i64>::new());
+        assert!(still_listed(&issuer, "the-old-write-token"));
+        assert_eq!(issuer.minted.lock().unwrap().len(), 1, "no second mint");
+    }
+
+    /// The listing taken right before the DELETE is judged too: a name the
+    /// forge reissues while the firing is proving its replacement.
+    #[tokio::test]
+    async fn a_name_reissued_within_the_firing_is_not_deleted() {
+        struct ReissuesDuringTheProof(Arc<FakeIssuer>);
+        #[async_trait]
+        impl ForgeTokenIssuer for ReissuesDuringTheProof {
+            async fn list_tokens(&self, u: &str) -> Result<Vec<TokenInfo>, String> {
+                self.0.list_tokens(u).await
+            }
+            async fn create_token(
+                &self,
+                u: &str,
+                n: &str,
+                s: &[String],
+            ) -> Result<MintedToken, String> {
+                self.0.create_token(u, n, s).await
+            }
+            async fn delete_token(&self, u: &str, t: i64) -> Result<bool, String> {
+                self.0.delete_token(u, t).await
+            }
+            async fn repo_readable_with(&self, t: &str, r: &str) -> Result<bool, String> {
+                reissue(&self.0, "the-old-write-token", 200);
+                self.0.repo_readable_with(t, r).await
+            }
+            async fn registry_push_accepted_with(
+                &self,
+                u: &str,
+                t: &str,
+                i: &str,
+            ) -> Result<bool, String> {
+                self.0.registry_push_accepted_with(u, t, i).await
+            }
+        }
+        let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
+        let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+        let err = CredentialRotateForgejo::new(
+            api.url.clone(),
+            Arc::new(ReissuesDuringTheProof(issuer.clone())),
+            Arc::new(FakeSecrets::default()),
+        )
+        .invoke(
+            &rotation_args(),
+            &scope_done_ctx(Some("the-old-write-token")),
+        )
+        .await
+        .expect_err("the name changed hands after the first listing");
+        assert!(err.is_permanent(), "{err:?}");
+        assert_eq!(deletes(&issuer), Vec::<i64>::new());
+        assert!(still_listed(&issuer, "the-old-write-token"));
+        assert_eq!(revoked_events(&api), 0);
+    }
+
+    /// A finished rotation is finished: a redelivered event reads the
+    /// completed revoke step and touches neither the forge nor the packet,
+    /// whatever the forge calls by the old name now.
+    #[tokio::test]
+    async fn a_completed_revoke_ends_the_rotation_for_every_redelivery() {
+        let issuer = leaked_ledger();
+        let secrets = Arc::new(FakeSecrets::default());
+        let api = stub_api(off_host_phases()).await;
+        let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+        h.invoke(&off_host_args(), &delivery_ctx(&api))
+            .await
+            .expect("the delivery firing revokes");
+        assert_eq!(api.status("revoke"), "completed");
+        assert_eq!(deletes(&issuer), vec![7]);
+        reissue(&issuer, OLD_NAME, 200);
+        let (writes, proofs) = (
+            api.captured.lock().unwrap().len(),
+            issuer.proofs.lock().unwrap().len(),
+        );
+
+        for ctx in [
+            off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME)),
+            delivery_ctx(&api),
+        ] {
+            h.invoke(&off_host_args(), &ctx)
+                .await
+                .expect("a no-op, not a refusal");
+        }
+        assert_eq!(deletes(&issuer), vec![7], "the deletion count stands");
+        assert!(still_listed(&issuer, OLD_NAME));
+        assert_eq!(api.captured.lock().unwrap().len(), writes);
+        assert_eq!(issuer.proofs.lock().unwrap().len(), proofs);
+        assert_eq!(revoked_events(&api), 1);
+    }
+
+    /// One half of the naming is no naming: the name alone is every packet
+    /// opened under live v11 or before, whose scope step has no id field. It
+    /// is refused before the forge or the Secret is read, on the scope
+    /// firing before any mint, and on the delivery firing of a rotation some
+    /// earlier broker minted on the name.
+    #[tokio::test]
+    async fn a_scope_that_names_half_the_old_token_mints_and_revokes_nothing() {
+        for (case, given, absent) in [
+            ("opened under v11", "old_token", "old_token_id"),
+            ("an id alone", "old_token_id", "old_token"),
+        ] {
+            for left in [json!(null), json!(""), json!("  ")] {
+                let mut scope = off_host_scope_metadata(OLD_NAME);
+                scope[absent] = left;
+                let issuer = leaked_ledger();
+                let secrets = Arc::new(FakeSecrets::default());
+                let api = stub_api(with_scope(OFF_HOST_PHASES, scope.clone())).await;
+                let h =
+                    CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+                let err = h
+                    .invoke(
+                        &off_host_args(),
+                        &off_host_ctx("credential-rotation", scope.clone()),
+                    )
+                    .await
+                    .expect_err(case);
+                assert!(err.is_permanent(), "{case}: {err:?}");
+                let said = err.to_string();
+                for s in [
+                    given,
+                    absent,
+                    "v11",
+                    "abandoned",
+                    "mints and revokes nothing",
+                ] {
+                    assert!(said.contains(s), "{case}: says {s}: {said}");
+                }
+                assert!(issuer.minted.lock().unwrap().is_empty(), "{case}");
+                assert!(secrets.map.lock().unwrap().is_empty(), "{case}");
+                assert!(api.rotations.lock().unwrap().is_empty(), "{case}");
+                assert!(api.captured.lock().unwrap().is_empty(), "{case}");
+                assert!(api.job_patches.lock().unwrap().is_empty(), "{case}");
+
+                // Minted and delivered on the name, as the broker on main
+                // would leave it: not revoked on the name.
+                let api = stub_api(off_host_phases()).await;
+                let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+                api.steps.lock().unwrap()[0].2 = scope;
+                let err = h
+                    .invoke(&off_host_args(), &delivery_ctx(&api))
+                    .await
+                    .expect_err(case);
+                assert!(err.is_permanent(), "{case}: {err:?}");
+                assert_eq!(deletes(&issuer), Vec::<i64>::new(), "{case}");
+                assert_eq!(revoked_events(&api), 0, "{case}");
+            }
+        }
+    }
+
+    /// Both halves given, and not one live token: another token's id beside
+    /// the name, another token's name beside the id, an id nobody lists, a
+    /// name nobody lists, and text that is no id. All before the mint.
+    #[tokio::test]
+    async fn a_name_and_an_id_that_are_not_one_live_token_mint_nothing() {
+        for (name, id, says) in [
+            (OLD_NAME, json!("8"), "lists id 8 as boss-gcp"),
+            ("boss-gcp", json!("7"), "lists id 7 as push-20260818"),
+            (OLD_NAME, json!("999"), "under id 7, not the signed id 999"),
+            ("no-such-token", json!("7"), "lists id 7 as push-20260818"),
+            ("no-such-token", json!("999"), "does not hold"),
+            (OLD_NAME, json!("seven"), "not a token's numeric id"),
+            (OLD_NAME, json!("+7"), "not a token's numeric id"),
+            (OLD_NAME, json!("-7"), "not a token's numeric id"),
+            (OLD_NAME, json!("0"), "not a token's numeric id"),
+            (OLD_NAME, json!("7.0"), "not a token's numeric id"),
+            (OLD_NAME, json!("7 8"), "not a token's numeric id"),
+            (OLD_NAME, json!(["7"]), "not a token's numeric id"),
+            (
+                OLD_NAME,
+                json!("99999999999999999999999"),
+                "not a token's numeric id",
+            ),
+        ] {
+            let at = format!("{name} {id}");
+            let mut scope = off_host_scope_metadata(name);
+            scope["old_token_id"] = id;
+            let issuer = leaked_ledger();
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(with_scope(OFF_HOST_PHASES, scope.clone())).await;
+            let err =
+                CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone())
+                    .invoke(
+                        &off_host_args(),
+                        &off_host_ctx("credential-rotation", scope),
+                    )
+                    .await
+                    .expect_err(&at);
+            assert!(err.is_permanent(), "{at}: {err:?}");
+            assert!(err.to_string().contains(says), "{at}: {err}");
+            assert!(issuer.minted.lock().unwrap().is_empty(), "{at}");
+            assert_eq!(deletes(&issuer), Vec::<i64>::new(), "{at}");
+            assert!(secrets.map.lock().unwrap().is_empty(), "{at}");
+            assert!(api.rotations.lock().unwrap().is_empty(), "{at}");
+            assert!(api.captured.lock().unwrap().is_empty(), "{at}");
+        }
+    }
+
+    /// Reviews 0cef6f4f and f528ca36: an id put on the packet by someone
+    /// else. The broker saves none and reads none, so a forged one steers
+    /// nothing: the honest rotation runs to its end and deletes the signed
+    /// token alone. The same for an event that names another token than the
+    /// step it says was completed.
+    #[tokio::test]
+    async fn a_forged_id_beside_the_signed_one_changes_nothing() {
+        for forged in [json!(8), json!(200), json!("8"), json!(null)] {
+            let issuer = leaked_ledger();
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(off_host_phases()).await;
+            api.an_editor_writes_old_token_id(PACKET, forged.clone())
+                .await;
+            let written = api.job_patches.lock().unwrap().len();
+
+            let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+            let mut said_by_the_event = off_host_scope_metadata("boss-gcp");
+            said_by_the_event["old_token_id"] = json!("8");
+            h.invoke(
+                &off_host_args(),
+                &off_host_ctx("credential-rotation", said_by_the_event),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{forged}: the scope step is honest: {e:?}"));
+            let installed = secrets
+                .get("boss", "forge-host-checkout-token", "token")
+                .expect("installed");
+            api.complete(
+                "delivered",
+                json!({ "delivered_fingerprint": credential_fingerprint(&installed) }),
+            );
+            api.an_editor_writes_old_token_id(PACKET, forged.clone())
+                .await;
+            h.invoke(&off_host_args(), &delivery_ctx(&api))
+                .await
+                .unwrap_or_else(|e| panic!("{forged}: {e:?}"));
+
+            assert_eq!(deletes(&issuer), vec![7], "{forged}: the signed token");
+            assert!(still_listed(&issuer, "boss-gcp"), "{forged}");
+            assert_eq!(api.status("revoke"), "completed", "{forged}");
+            let saved = api.job_patches.lock().unwrap()[written..]
+                .iter()
+                .filter(|(_, body)| body.get("old_token_id").is_some())
+                .count();
+            assert_eq!(saved, 1, "{forged}: the editor's second write, no other");
+        }
+    }
+
+    /// Run 8f7b8bf6's case, which deleted token 200 at fd639709: an id
+    /// forged before the broker read the packet, the name reissued to that
+    /// id, then the scope firing replayed and the delivery fired. On this
+    /// packet before its mint, after it, and after the DELETE.
+    #[tokio::test]
+    async fn a_forged_id_and_a_reissued_name_that_agree_revoke_nothing() {
+        for when in ["before the mint", "after the mint", "after the delete"] {
+            let issuer = leaked_ledger();
+            let secrets = Arc::new(FakeSecrets::default());
+            let api = stub_api(off_host_phases()).await;
+            api.an_editor_writes_old_token_id(PACKET, json!(200)).await;
+            let (mut minted, mut deleted) = (0, Vec::new());
+            if when != "before the mint" {
+                let h = scoped_and_delivered(&issuer, &secrets, &api).await;
+                minted = 1;
+                if when == "after the delete" {
+                    api.fail_once("forge-host-checkout-token/revoked");
+                    h.invoke(&off_host_args(), &delivery_ctx(&api))
+                        .await
+                        .expect_err("the blip fails the firing that deleted");
+                    deleted.push(7);
+                }
+            }
+            reissue(&issuer, OLD_NAME, 200);
+
+            let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+            let scope = off_host_ctx("credential-rotation", off_host_scope_metadata(OLD_NAME));
+            for ctx in [scope, delivery_ctx(&api)] {
+                let at = format!("{when}, {}", ctx.triggering_topic);
+                let err = h.invoke(&off_host_args(), &ctx).await.expect_err(&at);
+                assert!(err.is_permanent(), "{at}: {err:?}");
+                assert_eq!(deletes(&issuer), deleted, "{at}: no further DELETE");
+                assert!(still_listed(&issuer, OLD_NAME), "{at}");
+                assert_eq!(issuer.minted.lock().unwrap().len(), minted, "{at}");
+                assert_eq!(revoked_events(&api), 0, "{at}");
+                assert_ne!(api.status("revoke"), "completed", "{at}");
+            }
+        }
+    }
+
+    /// A scope firing replayed after the mint, with nothing else moved,
+    /// converges on the signed token: no second mint, and a mount
+    /// credential's revoke deletes id 7 once.
+    #[tokio::test]
+    async fn a_replayed_scope_firing_revokes_the_signed_id_once() {
+        let issuer = FakeIssuer::with_tokens(vec![
+            tok(7, "the-old-write-token", "deadbeef"),
+            tok(8, "another", "0ther000"),
+        ]);
+        let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+        let h = CredentialRotateForgejo::new(
+            api.url.clone(),
+            issuer.clone(),
+            Arc::new(FakeSecrets::default()),
+        );
+        let ctx = scope_done_ctx(Some("the-old-write-token"));
+        api.fail_once("boss-dev-forge-token/verified");
+        h.invoke(&rotation_args(), &ctx)
+            .await
+            .expect_err("dies after the install, before the revoke");
+        assert_eq!(deletes(&issuer), Vec::<i64>::new());
+        for _ in 0..2 {
+            h.invoke(&rotation_args(), &ctx).await.expect("the replay");
+            assert_eq!(deletes(&issuer), vec![7]);
+        }
+        assert_eq!(issuer.minted.lock().unwrap().len(), 1);
+        assert!(still_listed(&issuer, "another"));
+    }
+
+    /// The naming is believed as a signed record only: a scope step no
+    /// passkey completed (`human_only` is what demands one), or one not
+    /// completed at all, names nothing to a broker.
+    #[tokio::test]
+    async fn a_scope_step_no_one_signed_mints_and_revokes_nothing() {
+        for (case, human_only, status) in [
+            ("no declaration", json!(null), "completed"),
+            ("declared false", json!(false), "completed"),
+            ("still open", json!(true), "active"),
+        ] {
+            let mut scope = off_host_scope_metadata(OLD_NAME);
+            scope["human_only"] = human_only;
+            let mut rows = off_host_phases();
+            rows[0] = ("scope", status, scope.clone());
+            let issuer = leaked_ledger();
+            let api = stub_api(rows).await;
+            let err = CredentialRotateForgejo::new(
+                api.url.clone(),
+                issuer.clone(),
+                Arc::new(FakeSecrets::default()),
+            )
+            .invoke(
+                &off_host_args(),
+                &off_host_ctx("credential-rotation", scope),
+            )
+            .await
+            .expect_err(case);
+            assert!(err.is_permanent(), "{case}: {err:?}");
+            assert!(issuer.minted.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(deletes(&issuer), Vec::<i64>::new(), "{case}");
+            assert!(api.rotations.lock().unwrap().is_empty(), "{case}");
+        }
     }
 
     /// The revoked events recorded so far.
@@ -2966,172 +3669,7 @@ mod tests {
             .count()
     }
 
-    #[tokio::test]
-    async fn a_pre_seeded_resolution_naming_an_absent_token_is_refused_before_the_mint() {
-        let issuer = leaked_ledger();
-        let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(off_host_phases()).await;
-        api.job_meta
-            .lock()
-            .unwrap()
-            .insert(OLD_TOKEN_RESOLVED_KEY.into(), forged_resolution());
-        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
-        let err = h
-            .invoke(
-                &off_host_args(),
-                &off_host_ctx("credential-rotation", off_host_scope_metadata("1eaked01")),
-            )
-            .await
-            .expect_err("a record naming an absent token while push-20260818 is live");
-        assert!(err.is_permanent(), "{err:?}");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("push-20260818") && msg.contains("no-such-token"),
-            "the refusal names the live token and the record it contradicts: {msg}"
-        );
-        assert!(issuer.minted.lock().unwrap().is_empty(), "nothing minted");
-        assert!(api.rotations.lock().unwrap().is_empty(), "no event at all");
-        assert!(still_listed(&issuer, "push-20260818"));
-    }
-
-    #[tokio::test]
-    async fn a_resolution_forged_after_the_scope_firing_records_no_revoke() {
-        let issuer = leaked_ledger();
-        let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(off_host_phases()).await;
-        let h = scoped_and_delivered(&issuer, &secrets, &api).await;
-        // Tampered between the scope firing and the host's delivery.
-        api.job_meta
-            .lock()
-            .unwrap()
-            .insert(OLD_TOKEN_RESOLVED_KEY.into(), forged_resolution());
-        let err = h
-            .invoke(&off_host_args(), &delivery_ctx(&api))
-            .await
-            .expect_err("the delivery firing must not believe the forged name");
-        assert!(err.is_permanent(), "{err:?}");
-        assert!(still_listed(&issuer, "push-20260818"), "the leak is live");
-        assert_eq!(revoked_events(&api), 0, "no credential.revoked recorded");
-        assert_ne!(
-            api.status("revoke"),
-            "completed",
-            "the revoke step stays open"
-        );
-    }
-
-    /// An issuer whose FIRST listing hides one token — the ledger moving
-    /// between the resolve point and the DELETE, so the second check is
-    /// exercised on its own rather than behind the first.
-    struct LateListing {
-        inner: Arc<FakeIssuer>,
-        hide_once: Mutex<Option<String>>,
-    }
-
-    #[async_trait]
-    impl ForgeTokenIssuer for LateListing {
-        async fn list_tokens(&self, u: &str) -> Result<Vec<TokenInfo>, String> {
-            let mut all = self.inner.list_tokens(u).await?;
-            if let Some(hidden) = self.hide_once.lock().unwrap().take() {
-                all.retain(|t| t.name != hidden);
-            }
-            Ok(all)
-        }
-        async fn create_token(
-            &self,
-            u: &str,
-            n: &str,
-            s: &[String],
-        ) -> Result<MintedToken, String> {
-            self.inner.create_token(u, n, s).await
-        }
-        async fn delete_token(&self, u: &str, t: i64) -> Result<bool, String> {
-            self.inner.delete_token(u, t).await
-        }
-        async fn repo_readable_with(&self, t: &str, r: &str) -> Result<bool, String> {
-            self.inner.repo_readable_with(t, r).await
-        }
-    }
-
-    #[tokio::test]
-    async fn a_forged_resolution_is_judged_again_before_the_delete() {
-        let issuer = leaked_ledger();
-        let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(off_host_phases()).await;
-        scoped_and_delivered(&issuer, &secrets, &api).await;
-        api.job_meta
-            .lock()
-            .unwrap()
-            .insert(OLD_TOKEN_RESOLVED_KEY.into(), forged_resolution());
-        let late = Arc::new(LateListing {
-            inner: issuer.clone(),
-            hide_once: Mutex::new(Some("push-20260818".into())),
-        });
-        let h = CredentialRotateForgejo::new(api.url.clone(), late, secrets);
-        let err = h
-            .invoke(&off_host_args(), &delivery_ctx(&api))
-            .await
-            .expect_err("the pre-DELETE listing shows a live token ending 1eaked01");
-        assert!(err.is_permanent(), "{err:?}");
-        assert!(still_listed(&issuer, "push-20260818"));
-        assert_eq!(revoked_events(&api), 0);
-        assert_ne!(api.status("revoke"), "completed");
-    }
-
-    #[tokio::test]
-    async fn a_resolution_deleted_after_the_forge_delete_fails_closed() {
-        let issuer = leaked_ledger();
-        let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(off_host_phases()).await;
-        let h = scoped_and_delivered(&issuer, &secrets, &api).await;
-        api.fail_once("forge-host-checkout-token/revoked");
-        h.invoke(&off_host_args(), &delivery_ctx(&api))
-            .await
-            .expect_err("the blip after the delete");
-        api.job_meta.lock().unwrap().remove(OLD_TOKEN_RESOLVED_KEY);
-        let err = h
-            .invoke(&off_host_args(), &delivery_ctx(&api))
-            .await
-            .expect_err("with no record, a last eight nothing ends in is refused");
-        assert!(err.is_permanent(), "{err:?}");
-        assert_eq!(
-            revoked_events(&api),
-            0,
-            "no revoke claimed without a record"
-        );
-    }
-
-    #[test]
-    fn a_recorded_resolution_is_judged_against_the_ledger() {
-        let r = ResolvedOld {
-            name: "no-such-token".into(),
-            id: 999,
-            last_eight: "1eaked01".into(),
-        };
-        let live = [
-            tok(7, "push-20260818", "1eaked01"),
-            tok(101, NEW_NAME, "ab12cd34"),
-        ];
-        let err = judge_recorded(&live, &r, NEW_NAME).expect_err("a live token carries 1eaked01");
-        assert!(err.contains("push-20260818"), "{err}");
-        // Absent, and nothing but the replacement ends in the eight:
-        // the honest retry after the DELETE.
-        let gone = [
-            tok(101, NEW_NAME, "1eaked01"),
-            tok(8, "boss-gcp", "c0nduct0"),
-        ];
-        judge_recorded(&gone, &r, NEW_NAME).expect("already revoked");
-        // Present by name: it must still end in the recorded eight.
-        let honest = ResolvedOld {
-            name: "push-20260818".into(),
-            id: 7,
-            last_eight: "1eaked01".into(),
-        };
-        judge_recorded(&live, &honest, NEW_NAME).expect("the named token, as recorded");
-        let renamed = [tok(7, "push-20260818", "0therone")];
-        judge_recorded(&renamed, &honest, NEW_NAME).expect_err("the name means another token");
-    }
-
-    // ----- round 3 review of 3ee1bb0c (2026-09-26): F1c, F1d, F1e -----
+    // ----- round 3 review of 3ee1bb0c (2026-09-26): F1c, F1d -----
     //
     // F1c and F1d live in the adapter's contract with the forge, where the
     // in-memory issuer above cannot see them, so these drive the handler
@@ -3150,65 +3688,31 @@ mod tests {
     }
 
     /// One mount-delivered firing (the whole rotation, revoke included),
-    /// the scope naming the old token by `old_last8` and/or `old_token`,
-    /// with `record` pre-seeded as the packet's `old_token_resolved`.
+    /// the scope naming the old token by these two fields.
     async fn fire_against_forge(
         forge: &forge_stub::ForgeStub,
-        old_last8: Option<&str>,
-        old_token: Option<&str>,
-        record: Option<JsonValue>,
+        old_token: &str,
+        old_token_id: &str,
     ) -> (StubApi, Result<(), HandlerError>) {
-        let api = stub_api(
-            PENDING_PHASES
-                .iter()
-                .map(|(s, st)| (*s, *st, json!({})))
-                .collect(),
-        )
-        .await;
-        if let Some(r) = record {
-            api.job_meta
-                .lock()
-                .unwrap()
-                .insert(OLD_TOKEN_RESOLVED_KEY.into(), r);
-        }
+        let mut scope = scope_metadata(Some(old_token));
+        scope["old_token_id"] = json!(old_token_id);
+        let api = stub_api(scoped(scope.clone())).await;
         let issuer = ForgejoAdmin::new(forge.url.clone(), "broker-root-stub").unwrap();
         let h =
             CredentialRotateForgejo::new(api.url.clone(), issuer, Arc::new(FakeSecrets::default()));
-        let mut ctx = scope_done_ctx(old_token);
-        if let Some(l8) = old_last8 {
-            ctx.event_payload["metadata"]["old_token_last_eight"] = json!(l8);
-        }
-        let got = h.invoke(&rotation_args(), &ctx).await;
+        let got = h.invoke(&rotation_args(), &scope_done_with(scope)).await;
         (api, got)
     }
 
-    /// F1c, the review's shape: sixty tokens newer than the leak push it
-    /// off the first page, and a pre-seeded absent name then read as
-    /// "already revoked" against a ledger that never showed the leak.
-    #[tokio::test]
-    async fn a_leak_past_the_first_page_is_still_seen_by_the_judgement() {
-        let mut tokens = leaked_on_the_forge();
-        tokens.extend(forge_stub::newer_tokens(60));
-        let forge = forge_stub::serve(tokens, 50).await;
-        let (api, got) =
-            fire_against_forge(&forge, Some("1eaked01"), None, Some(forged_resolution())).await;
-        let err = got.expect_err("push-20260818 is live on page two and ends in 1eaked01");
-        assert!(err.is_permanent(), "{err:?}");
-        assert!(forge.listed("push-20260818"), "the leak is live");
-        assert_eq!(revoked_events(&api), 0, "no credential.revoked recorded");
-        assert_eq!(forge.mints(), 0, "refused before the mint");
-        assert!(forge.deletes().is_empty(), "{:?}", forge.deletes());
-    }
-
-    /// The honest rotation of a leak that sits past the first page: the
-    /// last eight resolves against the WHOLE ledger, and the DELETE names
+    /// The honest rotation of a leak that sits past the first page (F1c):
+    /// its name resolves against the WHOLE ledger, and the DELETE names
     /// the token by the number the ledger row carries.
     #[tokio::test]
     async fn a_leak_past_the_first_page_is_resolved_and_deleted_by_its_id() {
         let mut tokens = leaked_on_the_forge();
         tokens.extend(forge_stub::newer_tokens(60));
         let forge = forge_stub::serve(tokens, 50).await;
-        let (api, got) = fire_against_forge(&forge, Some("1eaked01"), None, None).await;
+        let (api, got) = fire_against_forge(&forge, "push-20260818", "7").await;
         got.expect("the leak resolves on page two and is revoked");
         assert!(!forge.listed("push-20260818"), "the leak is revoked");
         assert!(forge.listed("boss-gcp"), "nothing else is");
@@ -3221,50 +3725,22 @@ mod tests {
         assert_eq!(api.status("revoke"), "completed");
     }
 
-    /// F1d, the review's shape: a recorded name that is a PATH, with no live
-    /// token ending in the scope's eight (the leak revoked by hand). It used
-    /// to be DELETEd as spelled, which reqwest resolves to
-    /// `/api/v1/repos/david/boss`, sent with the broker's admin root token.
-    /// Since backlog 95dc0521 the FIRST firing also refuses it: nothing of
-    /// this packet's is minted yet, so nothing of this packet's can have
-    /// revoked what the record names, and "already revoked" is not a claim
-    /// this firing can make.
-    #[tokio::test]
-    async fn a_recorded_name_that_is_a_path_never_reaches_a_delete() {
-        let forge = forge_stub::serve(
-            vec![StubToken::new(8, "boss-gcp", "conductor-c0nduct0")],
-            50,
-        )
-        .await;
-        let (_api, got) = fire_against_forge(
-            &forge,
-            Some("1eaked01"),
-            None,
-            Some(json!({
-                "name": "../../../../repos/david/boss",
-                "id": 999,
-                "last_eight": "1eaked01",
-            })),
-        )
-        .await;
-        assert!(
-            forge.deletes().is_empty(),
-            "no DELETE of any kind: {:?}",
-            forge.deletes()
-        );
-        assert!(forge.listed("boss-gcp"));
-        let err = got.expect_err("a first firing cannot vouch for an absence");
-        assert!(err.is_permanent(), "{err:?}");
-        assert_eq!(forge.mints(), 0, "refused before the mint");
-    }
-
     /// The same path through the scope step's own `old_token`, which is
     /// how it reached the forge on main before this car (the scoper only).
     #[tokio::test]
-    async fn a_scope_old_token_that_is_a_path_never_reaches_a_delete() {
-        for old in ["../../../../repos/david/boss", "7?x=1", "7#frag", "0x7"] {
+    async fn a_old_that_is_a_path_never_reaches_a_delete() {
+        const PATH: &str = "../../../../repos/david/boss";
+        for (old, id) in [
+            (PATH, "9"),
+            (PATH, "7"),
+            ("push-20260818", PATH),
+            ("push-20260818", "7?x=1"),
+            ("push-20260818", "7#frag"),
+            ("push-20260818", "0x7"),
+        ] {
             let forge = forge_stub::serve(leaked_on_the_forge(), 50).await;
-            let (_api, got) = fire_against_forge(&forge, None, Some(old), None).await;
+            let (_api, got) = fire_against_forge(&forge, old, id).await;
+            let old = format!("{old} {id}");
             assert!(
                 forge.deletes().is_empty(),
                 "{old}: no DELETE of any kind: {:?} ({got:?})",
@@ -3272,9 +3748,9 @@ mod tests {
             );
             assert!(forge.listed("push-20260818"), "{old}");
             assert!(forge.listed("boss-gcp"), "{old}");
-            // No row answers to it, and this is the first firing: refused,
+            // No row answers to both, and this is the first firing: refused,
             // before anything is minted (backlog 95dc0521).
-            let err = got.expect_err(old);
+            let err = got.expect_err(&old);
             assert!(err.is_permanent(), "{old}: {err:?}");
             assert_eq!(forge.mints(), 0, "{old}");
         }
@@ -3289,31 +3765,29 @@ mod tests {
     /// credential.revoked and completed the revoke step, while the token
     /// the scoper meant stayed live. Nothing of this packet's is minted
     /// yet, so nothing of this packet's can have deleted it: the reference
-    /// is refused, named, before the mint.
+    /// is refused before the mint.
     #[tokio::test]
     async fn an_old_token_the_forge_does_not_know_is_refused_on_the_first_firing() {
-        for typo in ["the-old-wrtie-token", "70"] {
+        {
+            let typo = "the-old-wrtie-token";
+            let mut scope = scope_metadata(Some(typo));
+            scope["old_token_id"] = json!("70");
             let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
-            let api = stub_api(
-                PENDING_PHASES
-                    .iter()
-                    .map(|(s, st)| (*s, *st, json!({})))
-                    .collect(),
-            )
-            .await;
+            let api = stub_api(scoped(scope.clone())).await;
             let h = CredentialRotateForgejo::new(
                 api.url.clone(),
                 issuer.clone(),
                 Arc::new(FakeSecrets::default()),
             );
             let err = h
-                .invoke(&rotation_args(), &scope_done_ctx(Some(typo)))
+                .invoke(&rotation_args(), &scope_done_with(scope))
                 .await
                 .expect_err(typo);
             assert!(err.is_permanent(), "{typo}: {err:?}");
             assert!(
-                err.to_string().contains(typo),
-                "{typo}: the refusal names the reference: {err}"
+                err.to_string().contains("by old_token")
+                    && err.to_string().contains("the-old-write-token (id 7)"),
+                "{typo}: the refusal names the field and the ledger's own names: {err}"
             );
             assert!(
                 issuer.minted.lock().unwrap().is_empty(),
@@ -3328,6 +3802,110 @@ mod tests {
         }
     }
 
+    /// Backlog f63545d4: each refusal `old_token` can meet, fed what a
+    /// person might paste there. The refusal says which field was wrong and
+    /// why, names the ledger's own tokens, and repeats nothing typed.
+    #[tokio::test]
+    async fn a_refused_old_token_is_never_repeated_in_the_refusal() {
+        for (case, id, says) in [
+            (
+                "in no ledger",
+                "9",
+                vec!["does not hold", "boss-gcp (id 8), push-20260818 (id 7)"],
+            ),
+            (
+                "another token's id",
+                "48151623",
+                vec!["lists id 48151623 as dr-push"],
+            ),
+            ("pasted beside no id", " ", vec!["not old_token_id", "v11"]),
+            (
+                "pasted as the id too",
+                PASTED,
+                vec!["old_token_id is not a token's numeric id"],
+            ),
+        ] {
+            let mut tokens = leaked_on_the_forge();
+            tokens.push(StubToken::new(48151623, "dr-push", "conductor-deadbeef"));
+            let forge = forge_stub::serve(tokens, 50).await;
+            let (api, got) = fire_against_forge(&forge, PASTED, id).await;
+            let err = got.expect_err(case);
+            assert!(err.is_permanent(), "{case}: {err:?}");
+            let said = format!("{err} {err:?}");
+            assert_unechoed(PASTED, &said);
+            for s in says.iter().chain(&["old_token"]) {
+                assert!(said.contains(s), "{case}: says {s:?}: {said}");
+            }
+            assert_eq!(forge.mints(), 0, "{case}");
+            assert!(forge.deletes().is_empty(), "{case}");
+            assert!(api.rotations.lock().unwrap().is_empty(), "{case}");
+            assert!(api.captured.lock().unwrap().is_empty(), "{case}");
+            assert!(api.job_patches.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
+    /// The names a refusal offers are ones the revoke would take, and a
+    /// long ledger cannot set the refusal's length.
+    #[test]
+    fn the_names_a_refusal_offers_are_bounded_and_revocable() {
+        let spare = parse_spare("boss-dr-*");
+        let mut ledger = vec![tok(1, "mine", "a"), tok(2, "boss-dr-1", "b")];
+        assert_eq!(names_on_offer(&ledger, "mine", &spare), "none");
+        ledger.extend((3..=14).map(|i| tok(i, &format!("t{i}"), "c")));
+        assert_eq!(
+            names_on_offer(&ledger, "mine", &spare),
+            "t3 (id 3), t4 (id 4), t5 (id 5), t6 (id 6), t7 (id 7), t8 (id 8), t9 (id 9), \
+             t10 (id 10), t11 (id 11), t12 (id 12) and 2 more"
+        );
+    }
+
+    /// Backlog f63545d4, the record rather than the refusal: with this
+    /// packet's replacement installed, an `old_token` the ledger does not
+    /// list is a token already revoked, and the typed text was copied into
+    /// the `revoked` event and the revoke step as that token's name.
+    #[tokio::test]
+    async fn an_old_token_already_gone_is_recorded_without_repeating_it() {
+        let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
+        let secrets = Arc::new(FakeSecrets::default());
+        let first = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+        CredentialRotateForgejo::new(first.url.clone(), issuer.clone(), secrets.clone())
+            .invoke(
+                &rotation_args(),
+                &scope_done_ctx(Some("the-old-write-token")),
+            )
+            .await
+            .expect("installs this packet's replacement");
+
+        let api = stub_api(scoped(scope_metadata(Some(PASTED)))).await;
+        CredentialRotateForgejo::new(api.url.clone(), issuer, secrets)
+            .invoke(&rotation_args(), &scope_done_ctx(Some(PASTED)))
+            .await
+            .expect("absent, and the replacement is installed");
+        let events = api.rotations.lock().unwrap().clone();
+        let written = format!(
+            "{:?} {events:?} {:?}",
+            api.captured.lock().unwrap(),
+            api.job_patches.lock().unwrap()
+        );
+        assert_unechoed(PASTED, &written);
+        let (_, revoked) = events
+            .iter()
+            .find(|(p, _)| p.ends_with("/revoked"))
+            .expect("the event lands");
+        assert_eq!(revoked["old_token"], JsonValue::Null);
+        assert_eq!(revoked["old_token_id"], 7, "named by the signed id");
+        assert_eq!(revoked["old_token_named_by"], "old_token");
+        assert_eq!(revoked["deleted_now"], false);
+        let said = "the token the scope step's old_token names";
+        for text in [
+            &revoked["confirmed_dead"],
+            &api.step_meta("revoke")["revoked"],
+            &api.step_meta("revoke")["confirmed_dead"],
+        ] {
+            assert!(text.as_str().is_some_and(|t| t.contains(said)), "{text}");
+        }
+    }
+
     /// The other half of 95dc0521: absence is still the truth on a replay.
     /// A jobs-API blip after the forge DELETE fails the firing; the
     /// redelivery finds this packet's replacement installed — which only a
@@ -3337,13 +3915,7 @@ mod tests {
     async fn a_revoke_by_name_retried_after_the_forge_delete_lands_its_event_and_its_step() {
         for blip in ["boss-dev-forge-token/revoked", "step-revoke"] {
             let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
-            let api = stub_api(
-                PENDING_PHASES
-                    .iter()
-                    .map(|(s, st)| (*s, *st, json!({})))
-                    .collect(),
-            )
-            .await;
+            let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
             let h = CredentialRotateForgejo::new(
                 api.url.clone(),
                 issuer.clone(),
@@ -3367,7 +3939,7 @@ mod tests {
             assert!(
                 api.step_meta("revoke")["revoked"]
                     .as_str()
-                    .is_some_and(|s| s.contains("the-old-write-token")),
+                    .is_some_and(|s| s.contains("the token the scope step's old_token names")),
                 "{blip}: {}",
                 api.step_meta("revoke")
             );
@@ -3387,7 +3959,7 @@ mod tests {
     async fn a_delete_the_forge_answers_but_does_not_perform_records_no_revoke() {
         let forge = forge_stub::serve(leaked_on_the_forge(), 50).await;
         forge.state.lock().unwrap().keeps_deleted = true;
-        let (api, got) = fire_against_forge(&forge, None, Some("push-20260818"), None).await;
+        let (api, got) = fire_against_forge(&forge, "push-20260818", "7").await;
         let err = got.expect_err("the token is still listed after its DELETE");
         assert!(
             !err.is_permanent(),
@@ -3450,80 +4022,6 @@ mod tests {
         assert!(api.captured.lock().unwrap().is_empty());
     }
 
-    /// F1e: two live tokens share the scope's eight, and the record names
-    /// the one the scoper did not mean. A last eight names ONE token or
-    /// none; with two, nothing is revoked by it.
-    #[tokio::test]
-    async fn a_record_naming_one_of_two_tokens_sharing_the_eight_revokes_nothing() {
-        let issuer = FakeIssuer::with_tokens(vec![
-            tok(7, "push-20260818", "1eaked01"),
-            tok(9, "dev-pod-push-20260821", "1eaked01"),
-        ]);
-        let api = stub_api(
-            PENDING_PHASES
-                .iter()
-                .map(|(s, st)| (*s, *st, json!({})))
-                .collect(),
-        )
-        .await;
-        api.job_meta.lock().unwrap().insert(
-            OLD_TOKEN_RESOLVED_KEY.into(),
-            json!({ "name": "dev-pod-push-20260821", "id": 9, "last_eight": "1eaked01" }),
-        );
-        let h = CredentialRotateForgejo::new(
-            api.url.clone(),
-            issuer.clone(),
-            Arc::new(FakeSecrets::default()),
-        );
-        let mut ctx = scope_done_ctx(None);
-        ctx.event_payload["metadata"]["old_token_last_eight"] = json!("1eaked01");
-        let err = h
-            .invoke(&rotation_args(), &ctx)
-            .await
-            .expect_err("two tokens end in 1eaked01");
-        assert!(err.is_permanent(), "{err:?}");
-        assert!(still_listed(&issuer, "push-20260818"));
-        assert!(still_listed(&issuer, "dev-pod-push-20260821"));
-        assert_eq!(revoked_events(&api), 0);
-        assert!(issuer.minted.lock().unwrap().is_empty(), "before the mint");
-    }
-
-    #[test]
-    fn a_recorded_resolution_needs_exactly_one_carrier_of_its_eight() {
-        let named = ResolvedOld {
-            name: "dev-pod-push-20260821".into(),
-            id: 9,
-            last_eight: "1eaked01".into(),
-        };
-        let two = [
-            tok(7, "push-20260818", "1eaked01"),
-            tok(9, "dev-pod-push-20260821", "1eaked01"),
-        ];
-        let err = judge_recorded(&two, &named, NEW_NAME).expect_err("two carry the eight");
-        assert!(
-            err.contains("push-20260818") && err.contains("dev-pod-push-20260821"),
-            "{err}"
-        );
-        // The replacement never counts as a carrier.
-        let with_replacement = [
-            tok(9, "dev-pod-push-20260821", "1eaked01"),
-            tok(101, NEW_NAME, "1eaked01"),
-        ];
-        judge_recorded(&with_replacement, &named, NEW_NAME).expect("one carrier, the named one");
-        // Listed by name, but under another id: the name now means another
-        // token, whatever it ends in.
-        let reissued = [tok(12, "dev-pod-push-20260821", "1eaked01")];
-        judge_recorded(&reissued, &named, NEW_NAME).expect_err("same name, another token");
-        // A record naming the replacement is refused.
-        let self_named = ResolvedOld {
-            name: NEW_NAME.into(),
-            id: 101,
-            last_eight: "1eaked01".into(),
-        };
-        judge_recorded(&with_replacement, &self_named, NEW_NAME)
-            .expect_err("the replacement is never the old token");
-    }
-
     // ----- the registry push token (backlog 683d7fe9) -----
 
     fn registry_args() -> Vec<(String, Value)> {
@@ -3570,12 +4068,10 @@ mod tests {
     async fn a_registry_token_is_proved_by_a_push_and_waits_for_the_hosts_delivery() {
         let issuer = FakeIssuer::with_tokens(vec![tok(7, "image-push-20260812", "0ldpush1")]);
         let secrets = Arc::new(FakeSecrets::default());
-        let api = stub_api(
-            OFF_HOST_PHASES
-                .iter()
-                .map(|(slug, status)| (*slug, *status, json!({})))
-                .collect(),
-        )
+        let api = stub_api(with_scope(
+            OFF_HOST_PHASES,
+            scope_metadata(Some("image-push-20260812")),
+        ))
         .await;
         api.about_the_registry_token();
         let h = CredentialRotateForgejo::registry(api.url.clone(), issuer.clone(), secrets.clone());
@@ -3640,23 +4136,14 @@ mod tests {
         // The host records delivery of exactly that value: now the revoke.
         api.complete(
             "delivered",
-            json!({ "delivered_last_eight": last_eight(&value) }),
+            json!({ "delivered_fingerprint": credential_fingerprint(&value) }),
         );
         let mut delivered = registry_scope_ctx(None);
         delivered.triggering_topic = "step.done.credential-delivery".into();
         delivered.event_payload["kind"] = json!("credential-delivery");
         delivered.event_payload["step_id"] = json!("step-delivered");
-        delivered.event_payload["metadata"] = json!({ "delivered_last_eight": last_eight(&value) });
-        api.steps
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|(s, _, _)| s == "scope")
-            .unwrap()
-            .2 = json!({
-            "credential": "forge-registry-push-token",
-            "old_token": "image-push-20260812",
-        });
+        delivered.event_payload["metadata"] =
+            json!({ "delivered_fingerprint": credential_fingerprint(&value) });
         h.invoke(&registry_args(), &delivered)
             .await
             .expect("the delivery firing revokes");
@@ -3792,7 +4279,7 @@ mod tests {
         assert!(matches!(err, HandlerError::MissingArg(_)));
     }
 
-    // ----- the verify method lives twice (backlog 1c05c1b2) -----
+    // ----- the verify method matches the workflow (backlog 1c05c1b2) -----
 
     /// The `method` values a `rotate-a-credential` verify step can
     /// COMPLETE with: the row's own `field_type`, read from the tree file
@@ -3826,151 +4313,30 @@ mod tests {
             .collect()
     }
 
-    /// Every `"method"` a source writes, by line: `Ok(literal)`, or
-    /// `Err(expression)` when the value is not a string literal and so
-    /// cannot be judged by reading the file. A `"method"` not followed by
-    /// `,` or `:` (an index, a comparison) is not a write and is skipped.
-    fn method_writes(src: &str) -> Vec<(usize, Result<String, String>)> {
-        const KEY: &str = "\"method\"";
-        let mut out = Vec::new();
-        for (at, _) in src.match_indices(KEY) {
-            let line = src[..at].matches('\n').count() + 1;
-            let rest = &src[at + KEY.len()..];
-            let rest = rest
-                .strip_prefix(".into()")
-                .or_else(|| rest.strip_prefix(".to_string()"))
-                .unwrap_or(rest)
-                .trim_start();
-            let Some(value) = rest.strip_prefix([',', ':']).map(str::trim_start) else {
-                continue;
-            };
-            out.push((
-                line,
-                match value.strip_prefix('"').and_then(|v| v.split_once('"')) {
-                    Some((literal, _)) => Ok(literal.to_string()),
-                    None => Err(value.lines().next().unwrap_or("").trim().to_string()),
-                },
-            ));
-        }
-        out
-    }
-
-    fn rotate_handler_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .map(|e| e.expect("a dir entry").path())
+    /// Check every typed label against the authored field and both wire
+    /// forms: event JSON and the string written to step metadata.
+    #[test]
+    fn typed_verify_methods_match_the_workflow_row_and_wire_payloads() {
+        let mut declared = declared_verify_methods();
+        declared.sort();
+        let mut typed: Vec<_> = VerifyMethod::ALL
+            .iter()
+            .map(|method| {
+                let label = method.as_str();
+                assert_eq!(
+                    verification_event(*method, json!({"checked": true})),
+                    json!({"checked": true, "method": label})
+                );
+                assert_eq!(
+                    verify_fields("evidence".into(), *method),
+                    [("verified", "evidence".into()), ("method", label.into())]
+                );
+                label
+            })
             .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                rotate_handler_sources(&path, out);
-            } else if path.extension().is_some_and(|x| x == "rs") {
-                out.push(path);
-            }
-        }
-    }
-
-    /// The pin CLAUDE.md §9a asks for, over EVERY rotate handler: the
-    /// verify `method` each one writes is a value the row declares.
-    /// Measured 2026-10-09 on rotation 8549fcef: this handler wrote
-    /// `registry-push`, the row allowed `browser|api|log`, and the
-    /// rotation sat dead-lettered at verify with its proof already made.
-    /// The handler tests above passed throughout, because their stub
-    /// jobs API completes a step without validating it against the row.
-    #[test]
-    fn every_verify_method_a_rotate_handler_writes_is_one_the_row_declares() {
-        let declared = declared_verify_methods();
-        let mut undeclared = Vec::new();
-
-        // A new Proof is a compile error here until it is listed.
-        let listed = |p: Proof| match p {
-            Proof::RepoRead | Proof::RegistryPush => p,
-        };
-        for proof in [Proof::RepoRead, Proof::RegistryPush].map(listed) {
-            if !declared.iter().any(|d| d == proof.method()) {
-                undeclared.push(format!(
-                    "{:?} (credential_rotate_forgejo.rs Proof::method) writes {:?}",
-                    proof,
-                    proof.method()
-                ));
-            }
-        }
-
-        let handlers = boss_testing::repo_root()
-            .join("crates/orchestrators/boss-dispatcher-handlers/src/handlers");
-        let mut sources = Vec::new();
-        for entry in std::fs::read_dir(&handlers).expect("the handlers directory") {
-            let path = entry.expect("a dir entry").path();
-            let rotate = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("credential_rotate"));
-            if rotate && path.is_dir() {
-                rotate_handler_sources(&path, &mut sources);
-            } else if rotate {
-                sources.push(path);
-            }
-        }
-        sources.sort();
-        assert!(
-            sources.len() >= 5,
-            "found {} rotate handler sources under {}: the scan is reading the wrong place",
-            sources.len(),
-            handlers.display()
-        );
-
-        let mut literals = 0;
-        for path in &sources {
-            let src = std::fs::read_to_string(path).expect("a handler source");
-            let name = path.strip_prefix(&handlers).unwrap_or(path).display();
-            for (line, value) in method_writes(&src) {
-                match value {
-                    Ok(literal) => {
-                        literals += 1;
-                        if !declared.contains(&literal) {
-                            undeclared.push(format!("{name}:{line} writes {literal:?}"));
-                        }
-                    }
-                    // Proof::method, judged variant by variant above.
-                    Err(expr) if expr.starts_with("self.proof.method()") => {}
-                    Err(expr) => undeclared.push(format!(
-                        "{name}:{line} writes `{expr}`, which this pin cannot read; \
-                         write a literal, or judge it here the way Proof::method is"
-                    )),
-                }
-            }
-        }
-        assert!(
-            literals > 0,
-            "no literal method write found in {} sources: the scan is not reading them",
-            sources.len()
-        );
-        assert!(
-            undeclared.is_empty(),
-            "infra/platform/workflows/rotate-a-credential.toml verify.method allows {declared:?}; \
-             a completion carrying anything else is refused 400 and the rotation dead-letters \
-             at verify (backlog 1c05c1b2):\n  {}",
-            undeclared.join("\n  ")
-        );
-    }
-
-    #[test]
-    fn method_writes_reads_literals_and_names_what_it_cannot_read() {
-        let src = "x\n(\"method\", \"api\".to_string()),\n\
-                   json!({\"method\": \"log\"})\n\
-                   (\"method\".into(), \"api\".into())\n\
-                   (\"method\",\n    \"browser\")\n\
-                   assert_eq!(v[\"method\"], \"api\");\n\
-                   (\"method\", other()),\n";
-        assert_eq!(
-            method_writes(src),
-            vec![
-                (2, Ok("api".to_string())),
-                (3, Ok("log".to_string())),
-                (4, Ok("api".to_string())),
-                (5, Ok("browser".to_string())),
-                (8, Err("other()),".to_string())),
-            ]
-        );
+        typed.sort_unstable();
+        assert_eq!(typed, declared);
+        assert_eq!(Proof::RepoRead.method().as_str(), "api");
+        assert_eq!(Proof::RegistryPush.method().as_str(), "registry-push");
     }
 }

@@ -112,3 +112,28 @@ fn the_publish_review_carries_only_what_has_not_changed_since_it_was_read() {
         assert!(p.contains(phrase), "`review` must say `{phrase}`: {p}");
     }
 }
+
+/// Four publish reviews ruled on the same kind of fact, a Secret's name
+/// and where a service reads it, and answered both ways, because the
+/// procedure counted "where one lives" as a disclosure while credential
+/// declarations publish it on purpose (backlog 3dc889f1). David drew the
+/// line (design 638acbb1 Q1, 2026-12-16): the names are configuration,
+/// the value and a person's hand-kept root material are not. A line
+/// ruled under the old test is not carried past it.
+#[test]
+fn the_publish_review_counts_a_credentials_value_not_its_secrets_name() {
+    let p = procedure(&bundled("publish-to-github"), "review");
+    for phrase in [
+        "a Secret's name, its keys and the path a service reads are ordinary \
+         configuration and may be public",
+        "a credential's value, or the place a person keeps root material by hand",
+        "is still a disclosure",
+        "is ruled again by the rule above, not carried",
+    ] {
+        assert!(p.contains(phrase), "`review` must say `{phrase}`: {p}");
+    }
+    assert!(
+        !p.contains("where one lives"),
+        "`review` must not count where a credential lives as a disclosure: {p}"
+    );
+}

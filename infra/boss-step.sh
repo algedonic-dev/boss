@@ -107,18 +107,40 @@ fi
 # about where it is (CLAUDE.md §9a). They merge onto the step UNDER the
 # caller's explicit pairs, which still win.
 #
-# READ-AND-DELETE, and the file's absence is itself recorded. The run that
-# wrote it has ended; leaving it would let the NEXT run's ExecStopPost
+# READ AND MOVED ASIDE, and the file's absence is itself recorded. The run
+# that wrote it has ended; leaving it would let the NEXT run's ExecStopPost
 # stamp these facts on a packet they do not belong to — a stale record
-# reads exactly as confident as a true one. `summary_absent` rather than
-# silence for the same reason: "the run left no summary" is a finding, and
-# the alternative is a packet that looks like every other packet.
+# reads exactly as confident as a true one. It was DELETED here, before
+# anything was sent, until 2026-12-16: converge 8b52dae3, the one that
+# restarted production Postgres, was refused 413 at the merge and its
+# record went with the file (backlog 523a559c). So it is deleted when the
+# packet holds it, and any other ending leaves it whole and says where.
+# `summary_absent` rather than silence for the same reason: "the run left
+# no summary" is a finding, and the alternative is a packet that looks
+# like every other packet.
 #
 # Kept as JSON rather than flattened to key=value pairs: an anomaly field
 # holds the lines that caused it, verbatim, newlines and all, and a pair
 # list cannot carry those without losing exactly the detail they are there
 # for.
 SUMMARY_JSON=""
+# This run's summary as it was written, until RECORDED says the packet has
+# it. The trap is set here, before secret-header chains its own onto it.
+RECORD_FILE=""
+RECORDED=0
+metadata_file=""
+finish() {
+    [ -z "$metadata_file" ] || rm -f "$metadata_file"
+    [ -n "$RECORD_FILE" ] && [ -s "$RECORD_FILE" ] || return 0
+    if [ "$RECORDED" = 1 ]; then
+        rm -f "$RECORD_FILE"
+        return 0
+    fi
+    echo "boss-step: this run's summary is on no packet; it is whole in $RECORD_FILE" >&2
+    # A pod's files end with the pod, so there its log is the copy.
+    [ -z "${KUBERNETES_SERVICE_HOST:-}" ] || cat "$RECORD_FILE" >&2
+}
+trap finish EXIT
 if [ -n "${BOSS_RUN_SUMMARY_FILE:-}" ]; then
     # Required recording acknowledges the producer's object, never the
     # legacy summary_absent fallback. Leave refused evidence for retry.
@@ -137,7 +159,24 @@ if [ -n "${BOSS_RUN_SUMMARY_FILE:-}" ]; then
         SUMMARY_JSON=$(jq -nc --arg f "$BOSS_RUN_SUMMARY_FILE" \
             '{summary_absent: ($f + " is not a JSON object")}')
     fi
-    rm -f "$BOSS_RUN_SUMMARY_FILE" 2>/dev/null || true
+    RECORD_FILE=$BOSS_RUN_SUMMARY_FILE
+    if [ ! -s "$RECORD_FILE" ]; then
+        rm -f "$RECORD_FILE" 2>/dev/null || true
+    elif [ "$REQUIRE_RECORD" = 0 ] && [ "$METADATA_ONLY" = 0 ]; then
+        # The unit's own StateDirectory= when it has one: it outlives a
+        # reboot, and /run does not. Those two modes' callers are still
+        # running and own the file they named, so theirs is not moved.
+        state_dir=${STATE_DIRECTORY:-}
+        for keep_dir in "${state_dir%%:*}" "$(dirname "$BOSS_RUN_SUMMARY_FILE")"; do
+            [ -n "$keep_dir" ] || continue
+            aside=$(mktemp "$keep_dir/$WORKFLOW.run-record.XXXXXX.json" 2>/dev/null) || continue
+            if mv -f "$BOSS_RUN_SUMMARY_FILE" "$aside" 2>/dev/null; then
+                RECORD_FILE=$aside
+                break
+            fi
+            rm -f "$aside"
+        done
+    fi
 fi
 
 # WHICH HOST RAN IT — recorded on the step, and the key of the one-open
@@ -167,6 +206,7 @@ if [ -n "${BOSS_STEP_DRY_RUN:-}" ]; then
         exit 1
     fi
     [ -n "$SUMMARY_JSON" ] && printf 'run-summary=%s\n' "$SUMMARY_JSON"
+    RECORDED=1
     printf '%s\n' "$@"
     exit 0
 fi
@@ -249,10 +289,6 @@ unanswered() {
         *) echo "curl exit $1" ;;
     esac
 }
-
-# Set the caller's cleanup before secret-header chains its own onto it.
-metadata_file=""
-trap '[ -z "$metadata_file" ] || rm -f "$metadata_file"' EXIT
 
 # The machine token rides to curl in a 0600 file, never in its argv,
 # where every local user reads it in ps (backlog 5f3ad356). The lib is
@@ -360,6 +396,7 @@ if [ -n "$SUMMARY_JSON" ]; then
         .[0] as $step | .[1] as $s |
         (($step.metadata // {}) * $s) | with_entries(select(.key as $k | $s | has($k)))')
 fi
+pairs='{}'
 for pair in "$@"; do
     case "$pair" in
         *=*) ;;
@@ -368,16 +405,25 @@ for pair in "$@"; do
             exit 2
             ;;
     esac
-    merged=$(printf '%s' "$merged" \
+    pairs=$(printf '%s' "$pairs" \
         | jq --arg k "${pair%%=*}" --arg v "${pair#*=}" '. + {($k): $v}')
 done
 
-keys=$(printf '%s' "$merged" | jq -c '.')
+keys=$(printf '%s\n%s\n' "$merged" "$pairs" | jq -sc '.[0] + .[1]')
 if [ "$METADATA_ONLY" = 1 ] && [ "$keys" = '{}' ]; then
     echo 'boss-step: metadata-only has no evidence to merge — nothing recorded' >&2
     exit 1
 fi
 metadata_data=(-d "$keys")
+# A whole record the packet cannot hold has somewhere else to go only when
+# it is a summary this script holds: an output file and a required record
+# keep their own contract, which is to be refused whole.
+CAN_REFER=0
+if [ -n "$RECORD_FILE" ] && [ -s "$RECORD_FILE" ] && [ -z "${BOSS_STEP_OUTPUT_FILE:-}" ] \
+        && [ "$REQUIRE_RECORD" = 0 ] && [ "$METADATA_ONLY" = 0 ]; then
+    CAN_REFER=1
+fi
+too_large=""
 if [ -n "$SUMMARY_JSON" ] || [ -n "${BOSS_STEP_OUTPUT_FILE:-}" ]; then
     # The break-glass chore needs its complete observed refusal, even past
     # Linux's 128 KiB per-argument limit (review a432c7be, d40eddc0).
@@ -399,7 +445,9 @@ if [ -n "$SUMMARY_JSON" ] || [ -n "${BOSS_STEP_OUTPUT_FILE:-}" ]; then
     # Json at the jobs step merge door uses axum's default 2 MiB body
     # limit. Judge the encoded body, never trim evidence to fit it.
     metadata_bytes=$(wc -c < "$metadata_file")
-    if [ "$metadata_bytes" -gt 2097152 ]; then
+    if [ "$metadata_bytes" -gt 2097152 ] && [ "$CAN_REFER" = 1 ]; then
+        too_large="the merge is $metadata_bytes bytes, over the jobs API's 2097152-byte body limit"
+    elif [ "$metadata_bytes" -gt 2097152 ]; then
         echo "boss-step: complete output metadata is $metadata_bytes bytes, beyond the jobs API's 2097152-byte body limit — no metadata recorded; the chore log retains the whole output" >&2
         exit 1
     fi
@@ -439,21 +487,82 @@ if [ "$step_status" = completed ] || [ "$step_status" = skipped ]; then
         retain_unrecorded_evidence
         exit 1
     fi
+    RECORDED=1
     echo "boss-step: retried unchanged $step_status step $STEP_TITLE; original evidence retained"
     exit 0
 fi
 # The keys first: a result required at done is judged at the flip, so a
 # merge that did not land is not followed by one.
-rc=0
-if [ "$keys" != '{}' ]; then
+merge_metadata() {
     merge_err=$(api -fsS -X PATCH -H "content-type: application/json" \
-        -H "x-boss-user: $BOSS_USER" \
-        "${metadata_data[@]}" "$url/metadata" 2>&1 >/dev/null) || rc=$?
+        -H "x-boss-user: $BOSS_USER" "$@" "$url/metadata" 2>&1 >/dev/null)
+}
+# refer_to_the_record WHY — the metadata for a summary too large for the
+# packet (backlog 523a559c). The summary goes whole to the file store,
+# attached to this packet by the door that reads it back; the step carries
+# every value that is small, a note in the place of each that is not, and
+# `summary_refused`, which names the whole: the tree's one evidence
+# reference (boss_core::evidence) when it is attached, else this host and
+# path with the store's own words. Nothing is cut that is not kept whole
+# first. The values replace what an earlier run left under the same keys
+# rather than merging into it: one run's outcome beside another run's
+# commands would be a record of neither.
+refer_to_the_record() {
+    local sha size said file_id kept attach_rc=0
+    sha=$(sha256sum "$RECORD_FILE" | cut -d' ' -f1) || return 1
+    size=$(wc -c < "$RECORD_FILE") || return 1
+    kept=$(jq -nc --arg why "$1" --arg sha "$sha" --argjson size "$size" \
+        '{why: $why, sha256: $sha, size_bytes: $size}') || return 1
+    said=$(BOSS_ACTOR="$ACTOR" timeout "$((MAX_TIME * 2))" \
+        "${BOSS_CLI:-boss}" attach "$job_id" "$RECORD_FILE" 2>&1) || attach_rc=$?
+    file_id=$(sed -n 's/.* as file \([0-9a-f-]\{36\}\),.*/\1/p' <<< "$said")
+    if [ "$attach_rc" -eq 0 ] && [ "${#file_id}" -eq 36 ] \
+            && grep -qF "$sha" <<< "$said" && grep -qF 'byte-identical' <<< "$said"; then
+        ATTACHED=1
+        kept=$(jq -c --arg id "$file_id" '. + {evidence: {"$evidence": {file_id: $id, sha256,
+            size_bytes, mime: "application/json", encoding: "bytes"}}}' <<< "$kept") || return 1
+    elif [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+        # No file of a pod's is a place to send a reader.
+        echo "boss-step: the summary could not be attached either, exit $attach_rc — $said" >&2
+        return 1
+    else
+        kept=$(jq -c --arg host "$HOST" --arg at "$RECORD_FILE" --arg said "$said" --arg rc "$attach_rc" \
+            '. + {kept_on: $host, kept_at: $at, not_attached: "boss attach exit \($rc): \($said[-1000:])"}' <<< "$kept") || return 1
+    fi
+    printf '%s\n%s\n%s\n' "$SUMMARY_JSON" "$kept" "$pairs" | jq -sc '
+        def size: tojson | utf8bytelength;
+        def note: "[\(size) bytes, whole in the record summary_refused names]";
+        def fit($cap): if size <= $cap then .
+            elif type == "string" then "\(.[0:1000]) \(note) \(.[-1000:])"
+            else note end;
+        (.[0] | map_values(
+            (if size > 4096 and type == "object" then map_values(fit(4096)) else . end)
+            | fit(16384)))
+        + {summary_refused: .[1]} + .[2]' > "$metadata_file"
+}
+ATTACHED=0
+rc=0
+if [ "$keys" != '{}' ] && [ -z "$too_large" ]; then
+    merge_metadata "${metadata_data[@]}" || rc=$?
+    if [ "$rc" -eq 22 ] && [ "$CAN_REFER" = 1 ]; then
+        # `-f` drops the body, so curl's own words are where the code is.
+        case "$merge_err" in *'error: 413'*) too_large="the step merge answered 413 to $metadata_bytes bytes" ;; esac
+    fi
+fi
+if [ -n "$too_large" ]; then
+    echo "boss-step: $too_large; recording its small facts and where the whole is" >&2
+    refer_to_the_record "$too_large" || exit 1
+    rc=0
+    merge_metadata --data-binary "@$metadata_file" || rc=$?
 fi
 if [ "$rc" -ne 0 ]; then
     echo "boss-step: metadata merge failed, $(unanswered "$rc") — $merge_err" >&2
     exit 1
 fi
+# The packet holds the summary now, or names the file that does: that one
+# stays where the step says it is.
+RECORDED=1
+[ -z "$too_large" ] || [ "$ATTACHED" = 1 ] || RECORD_FILE=""
 if [ "$METADATA_ONLY" = 1 ]; then
     echo "boss-step: recorded metadata on $WORKFLOW/$STEP_TITLE on ${job_id:0:8}; status unchanged"
     exit 0

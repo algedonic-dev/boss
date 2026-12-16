@@ -1,0 +1,35 @@
+# The publish approval shows the CURRENT verdict of its own source's full
+# main gate, not the one standing when the packet was measured (backlog
+# 44db84f6, design 9370a31d decision 7).
+#
+# Measured on packet b27e9627, the first on the version that carries
+# `source_gate`: it read 1905c350 at 2026-12-15T00:11Z, twenty minutes
+# into gate-run c0212e4f, and recorded `pending`. The gate closed green at
+# 00:48Z and the step went on saying `pending`, as it would have over a
+# red. This rule reads the gate again when it closes; its sibling,
+# a-publish-approval-rereads-its-source-gate-when-review-ends, reads it
+# again as the approval opens.
+#
+# THE TITLE IS A FIRST CUT, NOT THE JUDGEMENT. A close marker carries no
+# metadata, so `when` drops car gates by the title `boss gate` writes for
+# the branch main; the handler reads the gate-run and asks its own record
+# whether it is main's full gate, and on which sha.
+[[rule]]
+name = "a-publish-approval-rereads-its-source-gate-when-that-gate-closes"
+why = """
+A CROSS-PROTOCOL REACTOR: a `gate-run`'s close refreshes an observation
+on the undecided `approve` step of a `publish-to-github` packet. Two
+protocols, so no single Workflow definition can declare it, and a
+`ready_when` reads its own packet and nothing else. No authority widened:
+the one key written is the filer context the measurement already writes
+there, by the same reader, and only while nobody has decided. What a red
+does to the packet stays the Workflow row's, and the publish verb still
+reads the gate for itself.
+"""
+version = 1
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+on_event = "jobs.job.closed"
+when = 'kind = "gate-run" AND title = "Gate: main"'
+[[rule.do]]
+handler = "jobs.refresh_source_gate"
+args = { kind = "\"publish-to-github\"", step = "\"approve\"", control_sha = "\"1d371be53b8cccb1a001d07b8b376dadfcb6a1c9\"", control_gate = "\"3a625365-ac4b-44d1-ae97-0185b2e2e55b\"" }

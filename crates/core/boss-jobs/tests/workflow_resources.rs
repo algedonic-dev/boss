@@ -404,15 +404,103 @@ fn only_a_runs_building_may_bill_a_model_slot_and_a_backlog_build_bills_nothing(
 /// number belongs to the row, and only the rule is pinned. (Today's
 /// numbers are pinned where the rule is, in flow_resources.rs,
 /// `a_builders_vcpu_is_bounded_by_engineerings_floating_share`.)
+///
+/// ONE HOST MAY FLOAT NOTHING: the one handed whole to the check lane
+/// (w-2 since checks v2; design b1559f5f, backlog 9161d217, the case
+/// design 1d289a57 admits). No run is meant to stand there, and a claim
+/// places none: it takes the host with the most room
+/// (flow_resources.rs, `a_host_whose_whole_share_another_station_reserves_
+/// places_no_run`). Gate 71e3a058 went red here because this test read
+/// that zero as a build node's. Every other zero is still refused, and
+/// which hosts must float workers is the estate's to say
+/// (station_tree.rs, `every_build_node_is_a_host_engineering_reserves_for_
+/// builders`).
 #[test]
 fn a_run_floats_in_its_owners_share_of_the_build_node() {
+    let stations =
+        boss_jobs::seed_loader::load_stations(boss_jobs::station_seed::platform_stations_path())
+            .expect("the platform stations parse");
+    let stand = hosts_a_run_stands_on(&stations).unwrap_or_else(|why| panic!("{why}"));
+    assert!(!stand.is_empty(), "a run has somewhere to stand");
+}
+
+/// The exemption above is the check lane's alone: the approved w-2 share
+/// passes and leaves the runs' hosts as they were, and any other way to
+/// float nothing of a host is refused by the host's name.
+#[test]
+fn only_the_check_lanes_own_host_may_float_nothing_for_a_run() {
+    use boss_jobs::resources::Quantity;
+    let shipped =
+        boss_jobs::seed_loader::load_stations(boss_jobs::station_seed::platform_stations_path())
+            .expect("the platform stations parse");
+    // `pool` with engineering holding `held`, and `by` holding all of it.
+    let placed = |pool: &str, held: i32, by: &str, borrow: i32| {
+        let mut rows = shipped.clone();
+        for s in &mut rows {
+            s.allocation.remove(pool);
+            s.borrow_limit.remove(pool);
+            if s.name == "engineering" || s.name == by {
+                s.allocation.insert(pool.into(), Quantity::from(held));
+                let limit = if s.name == by { borrow } else { 0 };
+                s.borrow_limit.insert(pool.into(), Quantity::from(limit));
+            }
+        }
+        rows
+    };
+    let runs = hosts_a_run_stands_on(&shipped).expect("the shipped rows");
+    assert_eq!(
+        hosts_a_run_stands_on(&placed("host:w-2", 3, "checks", 0)),
+        Ok(runs.clone())
+    );
+    for (pool, by, borrow) in [
+        // Handed whole to a station that is not the check lane.
+        ("host:w-2", "gates", 0),
+        // A build node the gates take whole.
+        ("host:w-4", "gates", 0),
+        // The lane's, but it could borrow past its share.
+        ("host:w-2", "checks", 1),
+    ] {
+        let why = hosts_a_run_stands_on(&placed(pool, 3, by, borrow))
+            .expect_err("a host that floats nothing for a run");
+        assert!(why.contains(pool), "{by} on {pool}: {why}");
+    }
+    // The lane left on w-4 beside the gates once engineering's share there
+    // is cut: the builders' float is what it would take.
+    let mut squeezed = shipped.clone();
+    for s in &mut squeezed {
+        if s.name == "checks" {
+            s.allocation.insert("host:w-4".into(), Quantity::from(5));
+            s.borrow_limit.insert("host:w-4".into(), Quantity::from(0));
+        }
+    }
+    let why = hosts_a_run_stands_on(&squeezed).expect_err("w-4 floats nothing");
+    assert!(why.contains("host:w-4"), "{why}");
+    // Control: the lane on every host leaves a run nowhere, so the
+    // exemption alone never passes the test above.
+    let mut nowhere = shipped.clone();
+    for pool in &runs {
+        for s in &mut nowhere {
+            s.allocation.remove(pool);
+            s.borrow_limit.remove(pool);
+            if ["engineering", "checks"].contains(&s.name.as_str()) {
+                s.allocation.insert(pool.clone(), Quantity::from(3));
+                s.borrow_limit.insert(pool.clone(), Quantity::from(0));
+            }
+        }
+    }
+    assert_eq!(hosts_a_run_stands_on(&nowhere), Ok(Default::default()));
+}
+
+/// The hosts of a build run's line that float something for it. A host
+/// that floats nothing is an error naming it, save one the check lane
+/// holds whole.
+fn hosts_a_run_stands_on(
+    stations: &[boss_jobs::StationSpec],
+) -> Result<std::collections::BTreeSet<String>, String> {
     use boss_jobs::flow_resources::{Amount, line_levels, room};
     let bundle =
         boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
             .expect("the platform bundle parses");
-    let stations =
-        boss_jobs::seed_loader::load_stations(boss_jobs::station_seed::platform_stations_path())
-            .expect("the platform stations parse");
     let pools = boss_jobs::pools::load_pools(boss_jobs::pools::platform_pools_path())
         .expect("declared pools");
     let run = bundle
@@ -429,7 +517,7 @@ fn a_run_floats_in_its_owners_share_of_the_build_node() {
         .get(boss_jobs::station_tree::AT_KEY)
         .and_then(|v| v.as_str())
         .expect("agent-run's building step declares the station its claim stands at");
-    let line = boss_jobs::station_tree::line_of(&stations, Some(at));
+    let line = boss_jobs::station_tree::line_of(stations, Some(at));
     assert!(
         line.len() > 1 && line[0].id.as_deref() == Some(at),
         "the station {at} stands in the tree, under the root"
@@ -444,6 +532,8 @@ fn a_run_floats_in_its_owners_share_of_the_build_node() {
         "no station of {}'s line reserves a host pool, so a run's vCPU has no box to stand on",
         line[0].name
     );
+    let checks = stations.iter().find(|s| s.name == "checks");
+    let mut stand = std::collections::BTreeSet::new();
     for pool in hosts {
         let capacity = pools
             .iter()
@@ -453,7 +543,7 @@ fn a_run_floats_in_its_owners_share_of_the_build_node() {
                 boss_jobs::pools::PoolCapacity::Unknown {} => None,
             })
             .unwrap_or_else(|| panic!("{pool} declares its capacity"));
-        let levels = line_levels(&stations, Some(at), pool, &capacity, &[]).expect("the books");
+        let levels = line_levels(stations, Some(at), pool, &capacity, &[]).expect("the books");
         let bound = levels
             .iter()
             .find(|l| l.borrow_limit.as_ref().is_some_and(Amount::is_zero))
@@ -477,12 +567,27 @@ fn a_run_floats_in_its_owners_share_of_the_build_node() {
             "{pool}: an idle line admits exactly {}'s floating share",
             bound.station
         );
-        assert!(
-            floating > Amount::zero(),
-            "{pool}: {} floats nothing of it ({floating}), so no run can be placed there",
-            bound.station
-        );
+        if floating > Amount::zero() {
+            stand.insert(pool.clone());
+            continue;
+        }
+        // Nothing floats, so every unit is reserved: by the check lane
+        // alone, which borrows no more of it, or this is no lane's host.
+        let lanes_alone = bound.reserved.keys().eq(["checks"])
+            && checks.is_some_and(|lane| {
+                lane.borrow_limit
+                    .get(pool)
+                    .is_some_and(|q| q.amount().is_ok_and(|a| a.is_zero()))
+            });
+        if !lanes_alone {
+            return Err(format!(
+                "{pool}: {} floats nothing of it ({floating}), so no run can be placed there, \
+                 and it is not the check lane's alone (reserved: {:?})",
+                bound.station, bound.reserved
+            ));
+        }
     }
+    Ok(stand)
 }
 
 /// EVERY MODEL A RUN IS DISPATCHED ON HAS ONE CLASS (35e9babf item 5).

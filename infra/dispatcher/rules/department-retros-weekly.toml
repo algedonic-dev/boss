@@ -101,7 +101,8 @@ this is one rule and not one per department.
 # v3 (backlog ab6861a1, 2026-10-01): `open_without_protocol` deleted —
 # IT declares protocols now, so it opens like every other department.
 # v4 (backlog d8c0d47b): reconcile earlier open retros against the roster.
-version = 4
+version = 5
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "weekly", anchor_date = "2026-09-21" }
 [[rule.do]]
 handler = "retro.open"

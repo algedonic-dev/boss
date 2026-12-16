@@ -553,17 +553,19 @@ label = "In-cluster copies, on volume"
 file = "infra/cluster/manifests/boss-backup.yaml"
 pattern = '- name: backups\n\s+persistentVolumeClaim: \{claimName: (\S+)\}$'
 
-# The loop counts OTHER existing candidates, excluding the verified
-# .latest recovery copy. Read that bound from its owning line: the
-# protected copy and at most this many others remain before the new
-# dump. Age is no longer the retention policy (06fea058).
+# The count of dumps the volume holds after a nightly run, the verified
+# .latest and tonight's among them, read from the one line the prune
+# takes it from. Age is no longer the retention policy (06fea058). Until
+# design 4432148f Q1 (2026-12-07) this read a loop counter of OTHER
+# candidates; that line went with the cut from three dumps to two, and
+# the gate that judged the cut (674e0184) went red on this read.
 [[road.line]]
-label = "Other existing dump candidates retained beside verified .latest before next dump (maximum count)"
+label = "Dumps kept on the volume after each nightly run (the verified .latest and tonight's among them)"
 file = "infra/cluster/manifests/boss-backup.yaml"
-pattern = '''^\s+if \[ "\$kept" -lt (\d+) \]; then kept=\$\(\(kept \+ 1\)\); continue; fi$'''
+pattern = '''^\s+KEEP_DUMPS=(\d+)$'''
 
 [[road.line]]
-prose = "The last verified .latest dump is protected until the new dump verifies and is published. Other existing candidates are selected by their UTC filenames, not age or mtime. The count above leaves room for the incoming dump; a failed attempt does not replace the verified marker."
+prose = "The last verified .latest dump is protected until the new dump verifies and is published. Other existing dumps are pruned before the new dump is written, selected by their UTC filenames, not age or mtime, so the volume never holds more than the count above, the dump being written included; a failed attempt does not replace the verified marker."
 
 # THE ONE OFFSITE COPY (backlog 4bf7bdd1, David 2026-10-01: "boss-gcp
 # doesn't need to be storage backup"). Until then the nightly dump was
@@ -614,8 +616,91 @@ label = "Fetch the file-store archive stamped beside it"
 command = "gcloud storage cp {archive} ."
 with = { archive = { file = "infra/forge/recovery-kit-README.txt", pattern = '^\s+gcloud storage cp ("gs://\$\(cat \S+\)/boss-files-<stamp>\.tar\.gz") \.$' } }
 
+# THE BREAK-GLASS CREDENTIALS (backlog c8dd1293, design c950d7ca:
+# "a copy nobody can restore from is not a backup"). The nightly ships
+# the boss-auth volume's archive encrypted with age beside the dump; it
+# is fetched like the others, from the kit README's step 6, and opened
+# only with an identity no host holds. Which device holds it is never
+# written here (Q3 above). These lines go when e9703d8f's car retires
+# the volume. The count is read by the `.age` suffix, not the word
+# `auth`: the renderer refuses a pattern whose literal names a secret.
+[[road.line]]
+label = "Encrypted break-glass credential archives kept in the bucket"
+file = "infra/cluster/manifests/boss-backup.yaml"
+pattern = "prune '[^']*\\.age\\$' (\\d+)$"
+
+[[road.line]]
+label = "Fetch the encrypted break-glass credential archive stamped beside it"
+command = "gcloud storage cp {sealed} ."
+with = { sealed = { file = "infra/forge/recovery-kit-README.txt", pattern = '^\s+gcloud storage cp ("gs://\$\(cat \S+\)/boss-auth-<stamp>\.tar\.gz\.age") \.$' } }
+
+[[road.line]]
+label = "The public age recipient that archive is encrypted to"
+file = "infra/cluster/backup-recipient.txt"
+
+[[road.line]]
+prose = "The break-glass credential archive is encrypted with age. It opens only with its age identity, which no host in the estate holds and this paper never carries. Decrypt it with that identity, then untar it into the boss-auth volume before the web app's pod starts again."
+
 [[road.line]]
 not_tree_held = "the bucket's own name, which lives only in that Secret and in the kit, and the order to restore in. A later car of design 125d405d declares the order with the recovery kit."
+
+# KANIDM'S COVER (backlog c8dd1293, design c950d7ca Q2, decided
+# 2026-12-08). Plan A (e24e0dfb decision_20261204) had the nightly bucket
+# cover losing w-3 for every durable volume. Kanidm's data is amended out
+# of that: its cover is the hourly copy its sidecar already ships to the
+# bastion, a cloud VM off w-3, because a bucket copy would put the
+# bucket's writer key in namespace kanidm or a bucket write credential
+# on the bastion. Its watch is check-kanidm-exposure's staleness bound,
+# read here from the file that verb reads, so the paper and the watch
+# cannot disagree. Kanidm runs undeclared today; its declaration and
+# restore drill are 0851289d's (design df1a1f58), and this road says so.
+# The host is read from that verb's own `hosts`, the one place the tree
+# says where the shipments land. The list command carries the watch's own
+# filter (judge_backup in infra/gcp/check-kanidm-exposure.sh), because
+# the newest file of all can be a shipment the lost node never finished
+# (review 1e5dd791, F2); a recovery.rs test holds the two to one rule.
+[[road]]
+id = "restore-the-logins"
+title = "The logins' backup — what a rebuild restores Kanidm from"
+
+[[road.line]]
+label = "Kanidm's off-cluster copy, shipped there hourly, is on the host"
+file = "infra/ops/verbs/check-kanidm-exposure.json"
+pattern = '"hosts":\s*\[\s*"([a-z0-9-]+)"\s*\]'
+
+[[road.line]]
+label = "In the directory"
+file = "infra/gcp/kanidm-exposure.json"
+key = "backup_dir"
+
+[[road.line]]
+label = "Its watch calls the newest copy stale after this many hours"
+file = "infra/gcp/kanidm-exposure.json"
+key = "backup_stale_hours"
+
+[[road.line]]
+label = "The watch's ops verb"
+file = "infra/ops/verbs/check-kanidm-exposure.json"
+
+[[road.line]]
+prose = "This copy, and not the bucket, is what covers Kanidm's data when the data node is lost (design c950d7ca Q2). A Kanidm backup holds every login's credentials, so it is never opened on the way and never copied into the bucket. The watch judges only its age, not whether it loads."
+
+[[road.line]]
+label = "On that host, list the copies that finished arriving: the newest first, each with its time in UTC and its size in bytes"
+command = '''TZ=UTC find {directory} -xdev -maxdepth 2 -type f ! -name '.*' -size +0c -printf '%TY-%Tm-%Td %TH:%TM  %s  %p\n' | sort -r'''
+with = { directory = { file = "infra/gcp/kanidm-exposure.json", key = "backup_dir" } }
+
+[[road.line]]
+prose = "To restore, reach the bastion as the bastion road does and run that list. Take the first copy on it, not the newest file in the directory: a node lost while it ships leaves a file with no bytes, or one whose name begins with a dot, and the list leaves both out as the watch does. Before loading it, compare its time with the time now. If it is older than the bound above, shipping had stopped before the loss: it is still the copy to load, but write its age down, because every change to a login since then is missing from it. Copy it to where Kanidm will run, and load it with the Kanidm version that wrote it before anyone signs in through Kanidm again. If it does not load, keep it and try the next one down the list. Until one loads, the break-glass road is the way in."
+
+[[road.line]]
+not_tree_held = "Kanidm's StatefulSet, its backup sidecar, its version, the command that loads a copy, and what a load that fails leaves behind, so start each try from an empty store. Kanidm runs undeclared in the cluster. Its declaration and a monthly restore test are decided work under 0851289d (design df1a1f58); until that lands this road is a location, not a drill."
+
+[[road.line]]
+not_tree_held = "the receiver on the bastion: which account can read that directory, and whether a copy cut short can carry a finished name, so doubt one far smaller than the next. Nor who removes the copied file: it holds every login's credentials, so put it nowhere but the host Kanidm will run on, and delete it there once a sign-in works. The receiver's declaration is work under 0851289d."
+
+[[road.line]]
+not_tree_held = "whether anyone judged that copy's age before the loss. No rule files the watch; it runs when a person asks for it. Its daily filing is decided work under 0851289d."
 
 [[road]]
 id = "recovery-kit"

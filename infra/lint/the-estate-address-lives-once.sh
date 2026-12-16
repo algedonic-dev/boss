@@ -88,6 +88,7 @@ infra/cluster/manifests/boss-conductor.yaml	the conductor's image and BOSS_TRAIN
 infra/cluster/manifests/boss-dev-standby.yaml	the standby shell's image, its clone-by-IP and forge credential key, as the dev pod's (design 0491591b)
 infra/cluster/manifests/boss-dev.yaml	the dev pod's images and forge credential key; editing it rolls the pod
 infra/cluster/manifests/boss-estate-observe.yaml	CronJob images: the mirrored kubectl image by digest, and the boss image its token reader is copied from (backlog 066a7613)
+infra/cluster/manifests/boss-factory-observer.yaml	the observer Deployment's image; the converge sets it to the build it made (backlog 7bfa8db1)
 infra/cluster/manifests/boss-files-gc.yaml	CronJob image
 infra/cluster/manifests/boss-jobs-internal.yaml	THE MetalLB pin that defines the address; held equal to the source by the_estate_address_lives_once.rs
 infra/cluster/manifests/boss-ledger-recognize.yaml	CronJob image
@@ -107,6 +108,7 @@ infra/cluster/talos/patches/cp-2.yaml	machine.registries.mirrors, as above
 infra/cluster/talos/patches/cp-3.yaml	machine.registries.mirrors, as above
 infra/cluster/talos/patches/w-1.yaml	machine.registries.mirrors, as above
 infra/cluster/talos/patches/w-3.yaml	machine.registries.mirrors, as above
+infra/cluster/talos/patches/w-4.yaml	machine.registries.mirrors, as above
 infra/forge/boss-ci/Dockerfile	FROM lines pull mirrored bases by registry tag; a Dockerfile reads no env
 infra/gate-runner/gate-runner.yaml	the gate Job's images (a manifest rendered by gate.rs)
 infra/gate-runner/run.sh	runs in a cluster Job before it has a checkout or a host file; gate.rs rendering both addresses from the source is the follow-up

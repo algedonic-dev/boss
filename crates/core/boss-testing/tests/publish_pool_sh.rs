@@ -9,8 +9,9 @@
 //! is one the script reached. What is pinned:
 //!
 //! - the verb file declares ONE arg, the pool's name, whose pattern
-//!   admits every pool the tree ships and nothing that could reach a
-//!   path or a flag; it names its approvers and says MUTATING;
+//!   admits exactly the names `boss_jobs::pools::is_pool_name` admits,
+//!   so every pool the tree ships and nothing that could reach a path or
+//!   a flag; it names its approvers and says MUTATING;
 //! - a packet its owner signed with a passkey over THESE bytes is
 //!   published from the packet's own `row_toml` — never a checkout —
 //!   through `boss pool publish <name> <file> --over <signed live>`, and
@@ -206,7 +207,13 @@ fn signed_packet() -> serde_json::Value {
              "metadata": {
                  "human_only": true, "decision": "approved",
                  "registry": "pool", "row_name": POOL,
-                 "spec_path": format!("infra/platform/pools/{POOL}.toml"),
+                 // The path the filer signs, spelled by the one
+                 // definition: a script that spelled the file any other
+                 // way refuses this packet (backlog c3f7f0e4).
+                 "spec_path": format!(
+                     "infra/platform/pools/{}.toml",
+                     boss_jobs::pools::pool_file_stem(POOL)
+                 ),
                  "spec_sha256": sha256(ROW), "live_version": "2", "tree_sha": "0".repeat(40),
                  "dry_run": "boss pool: robots:opus v3 lints clean (capacity 6 -> 8)",
                  "diff": "capacity.amount: live 6 -> row 8",
@@ -266,15 +273,15 @@ fn the_verb_file_declares_one_pool_arg_its_script_and_its_approvers() {
             .status()
             .is_ok_and(|st| st.success())
     };
-    // Every pool the tree ships is a name the verb admits — derived from
-    // the bundle directory, not listed here.
-    let shipped: Vec<String> = std::fs::read_dir(repo_root().join("infra/platform/pools"))
-        .expect("the pools bundle")
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().to_string_lossy().to_string();
-            name.strip_suffix(".toml").map(str::to_string)
-        })
-        .collect();
+    // Every pool the tree ships is a name the verb admits — read from the
+    // bundle's rows by the seed's own loader, not listed here. Not from
+    // the file names: those spell `:` as `+` (backlog c3f7f0e4).
+    let shipped: Vec<String> =
+        boss_jobs::pools::load_pools(repo_root().join("infra/platform/pools"))
+            .expect("the pools bundle loads")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
     assert!(shipped.len() > 5, "the bundle read found {shipped:?}");
     for ok in &shipped {
         assert!(
@@ -288,9 +295,8 @@ fn the_verb_file_declares_one_pool_arg_its_script_and_its_approvers() {
         "Robots:opus",
         "robots:opus/../x",
         "../x",
-        "robots:",
+        "robots.opus",
         ":opus",
-        "a:b:c",
         "robots:opus;rm",
     ] {
         assert!(!matches(bad), "the pool pattern admits {bad:?}");
@@ -304,6 +310,91 @@ fn the_verb_file_declares_one_pool_arg_its_script_and_its_approvers() {
     // The effect pattern reads the script's confirmed line.
     let effect = regex::Regex::new(v["effect"].as_str().expect("an effect")).expect("a regex");
     assert!(effect.is_match(&confirmed_line()));
+}
+
+/// The registry's name rule, its regex in the verb file and the script's
+/// answer are one rule (backlog d33ced60): three rows named
+/// `account:<provider>:<name>` were signed on 2026-12-16 and refused,
+/// because the verb file and the script each held a pattern that admitted
+/// one colon. The regex is held to the registry over every one- and
+/// two-character printable ASCII name, the length bound and the shapes
+/// in use; the script, which reads that regex, is run over the edges.
+#[test]
+fn the_verb_and_the_script_admit_exactly_the_names_the_registry_admits() {
+    use boss_jobs::pools::is_pool_name;
+    let verb: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join(VERB)).unwrap()).unwrap();
+    let pattern = verb["params"][0]["pattern"].as_str().expect("a pattern");
+    let re = regex::Regex::new(pattern).expect("a regex");
+    let ascii = || (b' '..=b'~').map(char::from);
+    let edges: Vec<String> = [
+        "account:anthropic:claude-b",
+        "account:openai:codex",
+        "a:b:c:d",
+        "ram_gb",
+        "0",
+        "",
+        "-x",
+        "--help",
+        ":opus",
+        "_x",
+        "Robots:opus",
+        "robots.opus",
+        "account:anthropic:../x",
+        "account:anthropic:claude-b\n",
+        "x\naccount:anthropic:claude-b",
+        "caf\u{e9}",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .chain([127, 128, 129].map(|n| "a".repeat(n)))
+    .collect();
+    let short = ascii()
+        .map(String::from)
+        .chain(ascii().flat_map(|a| ascii().map(move |b| format!("{a}{b}"))));
+    for name in edges.iter().cloned().chain(short) {
+        assert_eq!(re.is_match(&name), is_pool_name(&name), "{name:?}");
+    }
+    assert!(is_pool_name("account:anthropic:claude-b"));
+
+    if !ready() {
+        return;
+    }
+    // The fixture packet signs another pool, so a name the script admits
+    // goes on to be refused 9 there; one it does not is a usage error.
+    let c = Case::new("names");
+    for name in &edges {
+        let (rc, out) = c.run(&[name], &request(), &signed_packet(), &[]);
+        let want = if is_pool_name(name) { 9 } else { 2 };
+        assert_eq!(rc, want, "{name:?}: {out}");
+        assert!(c.log().is_empty(), "{name:?} reached the CLI");
+    }
+}
+
+/// A signed three-part account row is published, over live v0: the shape
+/// of the three packets that waited on this.
+#[test]
+fn a_signed_account_pool_row_is_published_over_an_empty_lineage() {
+    if !ready() {
+        return;
+    }
+    let name = "account:anthropic:claude-b";
+    let row = ROW.replace(POOL, name);
+    let mut p = signed_packet();
+    p["metadata"]["row_name"] = name.into();
+    p["metadata"]["row_toml"] = row.as_str().into();
+    let approve = &mut p["steps"][0]["metadata"];
+    approve["row_name"] = name.into();
+    approve["spec_path"] = "infra/platform/pools/account+anthropic+claude-b.toml".into();
+    approve["spec_sha256"] = sha256(&row).into();
+    approve["live_version"] = "0".into();
+    stamp(&mut p, "emp-david", "presence");
+    let c = Case::new("account");
+    let (rc, out) = c.run(&[name], &request(), &p, &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert!(c.log().contains(&format!("pool publish {name} ")), "{out}");
+    assert!(c.log().trim_end().ends_with("--over 0"), "{}", c.log());
+    assert_eq!(c.published().as_deref(), Some(row.as_str()));
 }
 
 fn confirmed_line() -> String {

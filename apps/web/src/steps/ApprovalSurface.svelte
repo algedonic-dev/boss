@@ -17,8 +17,10 @@
   } from './presence';
   import { describeWriteFailure, saveStep } from './stepWrite';
   import type { StepRefusals } from './refusals.svelte';
+  import WithdrawSignature from './WithdrawSignature.svelte';
+  import type { SignatureWithdrawalStep } from './signatureWithdrawal';
 
-  type StepData = {
+  type StepData = SignatureWithdrawalStep & {
     id: string;
     kind: string;
     title: string;
@@ -26,7 +28,6 @@
     metadata: Record<string, unknown>;
     notes: string | null;
     sign_offs_required?: string[];
-    sign_offs?: { role: string; authority_id: string; shape_hash: string }[];
   };
 
   type Props = {
@@ -344,4 +345,5 @@
       </div>
     </div>
   {/if}
+  <WithdrawSignature {step} {jobId} {onUpdate} {refusals} disabled={saving} />
 </div>

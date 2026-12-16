@@ -206,6 +206,69 @@ fn read_argv(path: &Path) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn remote_control_uses_its_signer_for_git_author_and_committer() {
+    let root = scratch_dir("remote-control-git-identity");
+    let work = root.join("work");
+    let checkout = work.join("boss");
+    let bin = work.join("home/.local/bin");
+    create_dir(&checkout);
+    create_dir(&bin);
+    git(&root, &checkout, &["init", "-q"]);
+    git(
+        &root,
+        &checkout,
+        &["config", "--local", "user.name", "Shared Checkout"],
+    );
+    git(
+        &root,
+        &checkout,
+        &["config", "--local", "user.email", "shared@example.invalid"],
+    );
+    write_exec(
+        &bin.join("claude"),
+        "#!/usr/bin/env bash\nset -e\ngit var GIT_AUTHOR_IDENT\ngit var GIT_COMMITTER_IDENT\n",
+    );
+    let script = root.join("dev-claude.sh");
+    let body = dev_claude_sh().replace("/work/", &format!("{}/", work.display()));
+    write_exec(&script, &body);
+
+    for (ambient_name, ambient_email) in [
+        (None, None),
+        (Some("Other Seat"), Some("other@example.invalid")),
+    ] {
+        let mut command = Command::new("bash");
+        command
+            .arg(&script)
+            .env("BOSS_ACTOR", "builder@example.invalid")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (key, value) in [
+            ("GIT_AUTHOR_NAME", ambient_name),
+            ("GIT_COMMITTER_NAME", ambient_name),
+            ("GIT_AUTHOR_EMAIL", ambient_email),
+            ("GIT_COMMITTER_EMAIL", ambient_email),
+        ] {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        let output = command.output().expect("run Remote Control launcher");
+        assert!(output.status.success(), "{output:?}");
+        let ident = String::from_utf8(output.stdout).unwrap();
+        let identities: Vec<_> = ident.lines().collect();
+        assert_eq!(identities.len(), 2, "{ident}");
+        for identity in identities {
+            assert!(
+                identity.starts_with("builder@example.invalid <builder@example.invalid> "),
+                "ambient name {ambient_name:?}: {identity}"
+            );
+        }
+    }
+}
+
 /// The boot with the switch on, the drain prompt in the checkout, and
 /// `/work/drain-seat` holding `drain_seat` (or absent): the decision
 /// the postStart made once, before dev-claude.sh ran (review ce8970ce
@@ -249,24 +312,23 @@ fn boot_seated(drain_seat: Option<&str>) -> Booted {
     }
 }
 
-/// The drain moves to its supervised seat (backlog b513514c): when the
-/// boot gave the drain to the conductor's seat, `dev-session.sh --boot`
-/// runs it in tmux `conductor` under factory-loop.sh, so `dev` starts
-/// as David's Remote Control door with no prompt — one drain, never two
-/// on one agent — and the log says where the drain went. dev-claude.sh
+/// claude@ works in its supervised seat (backlog b513514c): when the
+/// boot seated it, `dev-session.sh --boot` runs it in tmux
+/// `claude-factory` under factory-loop.sh, so `dev` starts as David's
+/// Remote Control door with no prompt — one CLI, never two on one
+/// agent — and the log says where the work went. dev-claude.sh
 /// reads the boot's ONE decision, /work/drain-seat, never the checkout
 /// a fast-forward may have moved since (review ce8970ce N2).
 #[test]
-fn with_a_conductor_seat_the_drain_runs_in_its_seat_and_dev_starts_idle() {
-    let b = boot_seated(Some("conductor"));
+fn with_a_claude_seat_the_work_runs_in_its_seat_and_dev_starts_idle() {
+    let b = boot_seated(Some("claude-factory"));
     assert_eq!(
         b.argv,
         ["--remote-control", "boss-dev"],
-        "the drain runs in its seat; dev is the idle Remote Control door"
+        "claude@ works in its seat; dev is the idle Remote Control door"
     );
     assert!(
-        b.log
-            .contains("the drain runs supervised in tmux conductor"),
+        b.log.contains("it works supervised in tmux claude-factory"),
         "{}",
         b.log
     );
@@ -312,20 +374,37 @@ fn drain_seat_decision() -> String {
         + "\n"
 }
 
-/// The decision itself (review ce8970ce N1, N2): the drain goes to the
-/// conductor's seat only when the switch is on AND the CHECKOUT's door
-/// can start seats AND its seat list holds a conductor — the checkout,
+/// The decision itself (review ce8970ce N1, N2): claude@ works in its
+/// seat only when the switch is on AND the CHECKOUT's door can start
+/// seats AND its seat list holds that seat — the checkout,
 /// because the seat runs the checkout's scripts, so a roll whose
 /// checkout predates `--boot` drains in dev exactly as before. Every
 /// other case leaves no file, which both boot scripts read as `dev`.
+///
+/// Under EITHER of the seat's names (821193b9): a roll during the rename
+/// boots this manifest on whichever seat list the checkout holds, and
+/// reading only one name would leave claude@ with no supervised seat on
+/// the other. A longer name is another seat.
 #[test]
 fn the_boot_gives_the_drain_to_the_seat_only_when_the_checkout_can_run_it() {
-    let seats_with = "conductor claude claude@algedonic.dev infra/dev/drain.md 600 -\n";
+    let seats_with =
+        "claude-factory claude claude@algedonic.dev infra/dev/factory-drain.md 600 - -\n";
+    let seats_before_the_rename =
+        "conductor claude claude@algedonic.dev infra/dev/drain.md 600 - -\n";
+    let seats_like_it = "conductor-extra claude a p 60 - -\nclaude-factory-b claude a p 60 - -\n";
     let seats_without = "codex-factory codex agent-codex p 60 codex\n";
     for (label, switch_on, boot_door, seats, want) in [
-        ("seated", true, true, seats_with, Some("conductor")),
+        ("seated", true, true, seats_with, Some("claude-factory")),
+        (
+            "a checkout from before the rename",
+            true,
+            true,
+            seats_before_the_rename,
+            Some("claude-factory"),
+        ),
+        ("a longer name", true, true, seats_like_it, None),
         ("old checkout", true, false, seats_with, None),
-        ("no conductor row", true, true, seats_without, None),
+        ("no claude@ row", true, true, seats_without, None),
         ("switch off", false, true, seats_with, None),
     ] {
         let root = scratch_dir("drain-seat-decision");
@@ -632,6 +711,11 @@ fn the_drain_keeps_its_state_on_packets_not_in_memory() {
 /// was roll-the-dev-pod's quiesce step, and the conductor wrote
 /// `conductor_order_add_20261116_1509Z` onto the factory's session the
 /// same afternoon.
+///
+/// The prohibition names BOTH key families (backlog 821193b9, design
+/// cd705b61 D4): the coordinator's own family succeeds the conductor's,
+/// readers accept both while open sessions carry them, and a drain that
+/// saw only the old family forbidden would read the new one as allowed.
 #[test]
 fn the_drain_reads_handoffs_by_key_and_writes_one_order() {
     // Whitespace collapsed, so a needle the prose wraps still matches.
@@ -660,7 +744,7 @@ fn the_drain_reads_handoffs_by_key_and_writes_one_order() {
         "ONE `order` key",
         "`{by, at, text}`",
         "boss step nominate",
-        "never a new `conductor_order_add_*`",
+        "never a new `coordinator_order_add_*`, `conductor_order_add_*`",
     ] {
         assert!(
             p.contains(needle),
@@ -713,6 +797,8 @@ fn the_drain_names_a_capacity_refusal_a_queue_not_a_stop() {
         "next wake",
         "a `queued` field",
         "no `queued` field",
+        // A kept slot's refusal carries no `queued` (backlog e88ca65c).
+        "`waiting_on.reason` is `slot-kept`",
         "every other reason the claim door refuses",
         "CAPACITY_MISS",
         "a refusal to file",
@@ -735,7 +821,14 @@ fn the_drain_names_a_capacity_refusal_a_queue_not_a_stop() {
     }
 }
 
-/// THE CONDUCTOR RECOVERS WHAT STANDS BELOW IT (backlog de37ea3d, car A;
+/// The sentence the recovery grant rests on, copied, not retyped.
+const DAVIDS_WORDS: &str = "\"yes, restart the codex seat, and I don't need that to be restricted \
+                            to me. I am thinking that we should consider this session to \
+                            allocated to the whole company system, i.e. sitting in the Algedonic \
+                            station, and I want that seat to be able to recover agents or \
+                            sessions assigned to lower-level stations.\"";
+
+/// THE ALGEDONIC SEAT RECOVERS WHAT STANDS BELOW IT (backlog de37ea3d;
 /// David, 2026-11-18: "I want that seat to be able to recover agents or
 /// sessions assigned to lower-level stations"). Until this text section 7
 /// said "Never hand-delete, hand-restart, stop, or kill anything" and
@@ -747,8 +840,17 @@ fn the_drain_names_a_capacity_refusal_a_queue_not_a_stop() {
 /// and each recorded with its reason; a turn that is running is never
 /// interrupted (576de803: a seat stopped mid-turn loses the turn), and
 /// what policy calls destructive stays out. The turn-boundary verb is
-/// car B of the same item; until it lands the two reads of act 2 are
-/// the wait.
+/// item 318bd6d1's (design d7d6420a); until it lands act 2's guarded
+/// command stands in for it.
+///
+/// WHO HOLDS IT is a role, never a model (design cde37662, David
+/// 2026-12-11). The first text named the conductor seat and agent-claude,
+/// and the station moved to another agent on 2026-11-25, so it named a
+/// holder the registry did not. The pin holds the resolution's own words
+/// and refuses a model or an agent id wherever the text says who holds
+/// the grant. Two exclusions leaned on the holder being the conductor
+/// seat, and each is now said outright: the boot never starts that seat,
+/// and act 2 never kills it, because the boot after the kill excepts it.
 ///
 /// Review 9db36fe8 (Claude B, 2026-11-19) held the first text to four
 /// more lines, each pinned below. B1: a boot without `--except
@@ -764,7 +866,7 @@ fn the_drain_names_a_capacity_refusal_a_queue_not_a_stop() {
 /// work was done. N1: David's sentence is copied, and the act list is
 /// marked as the conductor's reading of it.
 #[test]
-fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
+fn the_algedonic_seat_recovers_the_seats_and_runs_below_its_station() {
     let raw = drain_prompt();
     let p = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let never = p
@@ -773,16 +875,22 @@ fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
         .expect("drain.md has its Never section");
     for needle in [
         "THE RECOVERY GRANT",
-        "the root station, `algedonic`",
         "de37ea3d",
+        // The holder, the scope and the 2026-11-25 order's "no restart",
+        // in the words of cde37662's recorded resolution of Q1.
+        "cde37662",
+        "The grant belongs to whichever seat holds the `algedonic` station in the agents \
+         registry: a role, not a model",
+        "It covers acts 1 to 3 exactly as written, each through its own door, and no more.",
+        "The 2026-11-25 order's \"no restart\" then means \"no restart beyond the recovery \
+         grant\".",
+        // The registry row decides, and a read that fails is no grant.
+        "must list `algedonic` in the `stations` of your own actor's row",
+        "or the read fails, you hold no grant",
+        "and then only when your own seat holds it",
         // N1: the grant's words are David's, copied, not retyped.
-        "\"yes, restart the codex seat, and I don't need that to be restricted to me. I am \
-         thinking that we should consider this session to allocated to the whole company \
-         system, i.e. sitting in the Algedonic station, and I want that seat to be able to \
-         recover agents or sessions assigned to lower-level stations.\"",
-        "the conductor's reading of that sentence",
-        // N2: the registry row is not written yet, and the text says so.
-        "pending",
+        DAVIDS_WORDS,
+        "the conductor seat's reading of that sentence",
         // B1: every boot the grant names leaves the drain where it is.
         "infra/dev/dev-session.sh --boot --except conductor",
         "Never start the conductor seat.",
@@ -797,6 +905,9 @@ fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
         "never decides",
         "576de803",
         "Never your own seat.",
+        // The conductor seat was the holder's own until cde37662, so the
+        // line above covered it; `--except conductor` never brings it back.
+        "Never the conductor seat either: the boot after the kill excepts it",
         // R1 (review a2e4bbce): the reads that justify the record never
         // decide the kill; one command re-reads the pane and kills only
         // if that read holds. Its behaviour is pinned below.
@@ -831,16 +942,16 @@ fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
         "Record each act BEFORE you take it",
         "`recovered_<YYYYMMDD>_<HHMM>Z`",
         "boss dispatch <run> --report",
-        "Destructive-by-policy acts stay excluded",
-        "starting a second drain",
-        "killing or interrupting a turn that is running",
-        "bypassing a refusal",
-        "credentials",
-        "publishing a held protocol",
+        // Every exclusion, as one sentence: a needle per word would let
+        // one that is said elsewhere in the section go from this list.
+        "The grant is those three acts and nothing more. Destructive-by-policy acts stay \
+         excluded: deleting anything, starting a second drain, killing or interrupting a turn \
+         that is running, bypassing a refusal, credentials, data, cluster changes, and \
+         publishing a held protocol.",
     ] {
         assert!(
             never.contains(needle),
-            "section 7 must carry `{needle}`: the conductor's recovery grant, its doors, \
+            "section 7 must carry `{needle}`: the Algedonic seat's recovery grant, its doors, \
              its record and its exclusions:\n{never}"
         );
     }
@@ -861,12 +972,61 @@ fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
          `--except conductor`; a boot without it starts tmux `conductor`, a second drain \
          beside the one in tmux `dev` (review 9db36fe8 B1):\n{never}"
     );
-    // B3: a pod-dead run is never ended `refused` by this grant.
+    // B3: a pod-dead run is never ended `refused` by this grant. Read
+    // from the grant on, not the whole section: the model-service-stop
+    // paragraph before it rightly ends a STOPPED run `result=refused`
+    // (design 5c50b254 D3; review cf4fcc29 F1, 2026-12-05).
+    let grant = never
+        .split_once("THE RECOVERY GRANT")
+        .map_or(never, |(_, rest)| rest);
     assert!(
-        !never.contains("result=refused"),
+        !grant.contains("result=refused"),
         "section 7 ends a pod-dead run `refused`, which counts it cancelled where the \
          observer's `died` counts it failed (review 9db36fe8 B3):\n{never}"
     );
+    // A role, not a model (cde37662). The acts name the seats they act on
+    // by name, and David's sentence names one, so those two are cut out
+    // before the holder's text is read for a model; an agent id has no
+    // place in either.
+    let grant = grant
+        .split_once("A full pool is not that kind of refusal.")
+        .map(|(g, _)| g)
+        .expect("the capacity paragraph follows the grant");
+    let (head, rest) = grant
+        .split_once("1. Start a seat that is not running")
+        .expect("the grant has its act 1");
+    let (_, tail) = rest
+        .split_once("Record each act BEFORE you take it")
+        .expect("the grant has its record paragraph after the acts");
+    let holder = format!("{}{tail}", head.replace(DAVIDS_WORDS, "")).to_lowercase();
+    for model in ["claude", "codex", "opus", "gpt", "agent-"] {
+        assert!(
+            !holder.contains(model),
+            "the recovery grant names `{model}` where it says who holds it; the holder is \
+             whichever seat holds `algedonic` in the agents registry, a role and not a model \
+             (design cde37662):\n{holder}"
+        );
+    }
+    for id in ["agent-claude", "agent-codex"] {
+        assert!(
+            !grant.contains(id),
+            "the recovery grant names the agent `{id}`; the registry says who holds it \
+             (design cde37662):\n{grant}"
+        );
+    }
+    // What was true only while the conductor seat held it.
+    for stale in [
+        "He placed this seat at the root station",
+        "is still pending",
+        "beside the one running here",
+        "is the next car of de37ea3d",
+    ] {
+        assert!(
+            !never.contains(stale),
+            "section 7 still says `{stale}`, which design cde37662 and the registry made \
+             false:\n{never}"
+        );
+    }
     // B2: the heartbeat may corroborate, never decide.
     assert!(
         !never.contains("read `factory_turn.phase` as `end` immediately before you act"),
@@ -905,6 +1065,11 @@ fn the_conductor_recovers_the_seats_and_runs_below_its_root_station() {
     assert!(
         roll.contains("section 7"),
         "section 2 points a dead run the observer missed at section 7's grant:\n{roll}"
+    );
+    assert!(
+        roll.contains("only by the seat that holds the grant") && !roll.contains("is yours to end"),
+        "section 2 gives act 3 to whoever reads this prompt; it is the Algedonic seat's \
+         (design cde37662):\n{roll}"
     );
 }
 

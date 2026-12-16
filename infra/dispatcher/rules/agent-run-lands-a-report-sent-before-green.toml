@@ -79,7 +79,8 @@ nothing was owed. It posts the run's stored finish record as it lands
 landing asked for no second report, so the budget gate under-counted
 every such run.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.ready.task"
 when = 'workflow_kind = "agent-run" AND spec_slug = "reported"'
 [[rule.do]]

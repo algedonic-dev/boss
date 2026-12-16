@@ -728,6 +728,381 @@ async fn lost_promotion_and_revocation_acknowledgements_keep_the_same_object_ide
 }
 
 struct NativePod(Mutex<serde_json::Value>);
+#[tokio::test]
+async fn installer_lost_ack_replays_the_exact_root_after_issuance() {
+    let (bound, store, issuer, _, root, request, now) = file_fixture("birth:replay").await;
+    let saved = std::fs::read(root.join("tls-installation.json")).unwrap();
+    let original: installation::Original = serde_json::from_slice(&saved).unwrap();
+    prepare(&bound, &issuer, request, now).await.unwrap();
+    assert!(!store.0.lock().unwrap().data.is_empty());
+    assert!(
+        bound.bind(original.clone()).await.is_ok(),
+        "the original installer receipt must replay after the issuer progressed"
+    );
+    assert_eq!(
+        std::fs::read(root.join("tls-installation.json")).unwrap(),
+        saved
+    );
+    let mut replacement = original;
+    replacement.installation = uuid::Uuid::new_v4();
+    assert!(bound.bind(replacement).await.is_err());
+}
+#[tokio::test]
+async fn a_tls_generation_reservation_owns_one_confined_authority_before_minting() {
+    let (bound, _, issuer, _, root, generation, _) = file_fixture("birth:authority").await;
+    let installation = bound.original().await.unwrap().installation;
+    assert!(bound.reserve(generation).await.unwrap());
+    assert_eq!(issuer.0.load(Ordering::SeqCst), 0);
+    let authority = bound
+        .filesystem(move |directory, owner| {
+            boss_jobs::credentials::generation::files::FileAuthority::open_child(
+                directory,
+                owner,
+                installation,
+                generation,
+            )
+            .map_err(|_| Refused)
+        })
+        .await;
+    assert!(
+        authority.is_ok(),
+        "a reservation must conserve its actual protected generation authority before any mint"
+    );
+    assert!(!bound.reserve(generation).await.unwrap());
+    std::fs::remove_file(root.join(format!("generation-{generation}/state.json"))).unwrap();
+    assert!(
+        bound.reserved(generation).await.is_err(),
+        "a lost authority snapshot cannot become an empty or reusable generation"
+    );
+    assert!(bound.reserve(generation).await.is_err());
+    assert_eq!(issuer.0.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn a_replayed_original_still_refuses_a_replaced_or_emptied_secret() {
+    for replace in [false, true] {
+        let (bound, store, issuer, _, root, request, now) = file_fixture("birth:replay").await;
+        let original: installation::Original =
+            serde_json::from_slice(&std::fs::read(root.join("tls-installation.json")).unwrap())
+                .unwrap();
+        prepare(&bound, &issuer, request, now).await.unwrap();
+        bound.bind(original.clone()).await.unwrap();
+        {
+            let mut value = store.0.lock().unwrap();
+            if replace {
+                value.uid = uuid::Uuid::new_v4().to_string();
+            } else {
+                value.data.clear();
+                value.version.push('1');
+            }
+        }
+        assert!(bound.bind(original).await.is_err(), "replace {replace}");
+    }
+}
+#[tokio::test]
+async fn installer_serving_owner_survives_a_cancelled_waiter_and_refuses_a_second_owner() {
+    let (bound, _, _, _, _, _, _) = file_fixture("birth:owner").await;
+    let owner = bound.serving_owner().await.unwrap();
+    let operation_owner = owner.clone();
+    assert!(bound.serving_owner().await.is_err());
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let operation = tokio::task::spawn_blocking(move || {
+        entered.send(()).unwrap();
+        released.recv().unwrap();
+        drop(operation_owner);
+    });
+    let waiter = tokio::spawn(operation);
+    running.await.unwrap();
+    drop(owner);
+    waiter.abort();
+    assert!(waiter.await.is_err());
+    assert!(
+        bound.serving_owner().await.is_err(),
+        "an in-flight operation still owns installation custody"
+    );
+    release.send(()).unwrap();
+    let replacement = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Ok(owner) = bound.serving_owner().await {
+                break owner;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(replacement.original().installation != uuid::Uuid::nil());
+}
+/// Review 0907ac48 F1 (68e53553): the serving lock was opened with O_CREAT, so
+/// once its name was gone the next owner locked a new file beside a held one.
+fn lose_serving_lock(root: &std::path::Path, replace: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let lock = root.join("installation-serving.lock");
+    if !replace {
+        return std::fs::remove_file(lock).unwrap();
+    }
+    let other = root.join("replacement");
+    std::fs::write(&other, b"").unwrap();
+    // mode-bits-ok: a private lock file exactly like the original, never an executable.
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(other, lock).unwrap();
+}
+#[tokio::test]
+async fn an_unlinked_serving_lock_never_admits_a_second_owner() {
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:unlinked-serving").await;
+    let _first = bound.serving_owner().await.unwrap();
+    assert!(bound.serving_owner().await.is_err());
+    lose_serving_lock(&root, false);
+    assert!(
+        bound.serving_owner().await.is_err(),
+        "a second owner was admitted while the first still holds the installation"
+    );
+    assert!(!root.join("installation-serving.lock").exists());
+}
+#[tokio::test]
+async fn a_replaced_serving_lock_never_admits_a_second_owner() {
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:replaced-serving").await;
+    let _first = bound.serving_owner().await.unwrap();
+    assert!(bound.serving_owner().await.is_err());
+    lose_serving_lock(&root, true);
+    assert!(
+        bound.serving_owner().await.is_err(),
+        "a second owner was admitted while the first still holds the installation"
+    );
+}
+#[tokio::test]
+async fn an_owner_whose_lock_file_is_gone_is_refused_at_its_next_use() {
+    for replace in [false, true] {
+        let (bound, store, issuer, _, root, request, now) = file_fixture("birth:owner-told").await;
+        let owner = bound.serving_owner().await.unwrap();
+        bound.original_uid().await.unwrap();
+        lose_serving_lock(&root, replace);
+        assert!(bound.original_uid().await.is_err(), "replace {replace}");
+        assert!(bound.reserve(request).await.is_err(), "replace {replace}");
+        assert!(
+            prepare(&bound, &issuer, request, now).await.is_err(),
+            "replace {replace}"
+        );
+        assert!(
+            bound.metadata_directory(owner).await.is_err(),
+            "replace {replace}"
+        );
+        assert_eq!(issuer.0.load(Ordering::SeqCst), 0);
+        assert!(store.0.lock().unwrap().data.is_empty());
+        assert!(!root.join(format!("request-{request}.json")).exists());
+    }
+}
+async fn serving_owner_fixture() -> installation::ServingOwner {
+    let (bound, _, _, _, _, _, _) = file_fixture("birth:collection-owner").await;
+    bound.serving_owner().await.unwrap()
+}
+#[tokio::test]
+async fn metadata_custody_requires_the_actual_selected_installation_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (bound, store, _, reader, root, _, _) = file_fixture("birth:metadata-owner").await;
+    let owner = bound.serving_owner().await.unwrap();
+    let foreign = serving_owner_fixture().await;
+    assert!(bound.metadata_directory(foreign).await.is_err());
+    let copied = boss_testing::scratch_dir("copied-installation-metadata-owner");
+    // mode-bits-ok: synthetic copy of the protected root for a foreign-lock control.
+    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.file_type().unwrap().is_file());
+        std::fs::copy(entry.path(), copied.join(entry.file_name())).unwrap();
+    }
+    let copied_store = installation::FileBoundStore::open(
+        &copied,
+        std::fs::metadata(&copied).unwrap().uid(),
+        store,
+        reader,
+    )
+    .unwrap();
+    let copied_owner = copied_store.serving_owner().await.unwrap();
+    assert_eq!(
+        copied_owner.original().installation,
+        owner.original().installation
+    );
+    assert!(
+        bound.metadata_directory(copied_owner).await.is_err(),
+        "copied UUID/head/native originals do not supply the original OS lock"
+    );
+    let (directory, uid, retained_owner) = bound.metadata_directory(owner.clone()).await.unwrap();
+    let metadata = directory.metadata().unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.uid(), uid);
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    assert_eq!(
+        retained_owner.original().installation,
+        owner.original().installation
+    );
+    let replacement = boss_testing::scratch_dir("metadata-path-replacement");
+    let selected = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .eq("managed-metadata")
+                .then_some(path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 1);
+    let moved = replacement.join("original");
+    std::fs::rename(&selected[0], &moved).unwrap();
+    // mode-bits-ok: deliberate synthetic private-directory replacement.
+    std::fs::create_dir(&selected[0]).unwrap();
+    // mode-bits-ok: this is a private fixture directory, never an executable.
+    std::fs::set_permissions(&selected[0], std::fs::Permissions::from_mode(0o700)).unwrap();
+    let old = directory.metadata().unwrap();
+    assert_eq!(
+        (old.dev(), old.ino()),
+        (
+            std::fs::metadata(&moved).unwrap().dev(),
+            std::fs::metadata(&moved).unwrap().ino()
+        )
+    );
+    let head = root.join("custody-head.json");
+    let moved_head = replacement.join("custody-head.json");
+    std::fs::rename(&head, &moved_head).unwrap();
+    assert!(
+        bound.metadata_directory(owner.clone()).await.is_err(),
+        "a held lock does not stand in for lost custody"
+    );
+    std::fs::rename(&moved_head, &head).unwrap();
+    drop(owner);
+    assert!(
+        bound.serving_owner().await.is_err(),
+        "the owner handed back with the directory still holds the installation"
+    );
+    drop(retained_owner);
+    bound.serving_owner().await.unwrap();
+}
+#[tokio::test]
+async fn missing_current_custody_never_falls_back_to_the_genesis_owner() {
+    let (bound, _, _, _, root, request, _) = file_fixture("birth:missing-head").await;
+    let original = std::fs::read(root.join("tls-installation.json")).unwrap();
+    assert!(bound.original_uid().await.is_ok());
+    match std::fs::remove_file(root.join("custody-head.json")) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => panic!("could not construct missing custody fixture: {error}"),
+    }
+    assert!(
+        bound.original_uid().await.is_err(),
+        "missing selected custody is UNKNOWN, never permission to fall back to genesis"
+    );
+    assert!(bound.serving_owner().await.is_err());
+    assert!(bound.reserve(request).await.is_err());
+    let replay: installation::Original = serde_json::from_slice(&original).unwrap();
+    assert!(
+        bound.bind(replay).await.is_err(),
+        "replaying genesis cannot reconstruct a lost current-custody pointer"
+    );
+    assert_eq!(
+        std::fs::read(root.join("tls-installation.json")).unwrap(),
+        original
+    );
+}
+#[tokio::test]
+async fn a_surviving_custody_head_cannot_recreate_a_lost_genesis_original() {
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:lost-genesis").await;
+    let mut original: installation::Original =
+        serde_json::from_slice(&std::fs::read(root.join("tls-installation.json")).unwrap())
+            .unwrap();
+    let head = std::fs::read(root.join("custody-head.json")).unwrap();
+    std::fs::remove_file(root.join("tls-installation.json")).unwrap();
+    original.installation = uuid::Uuid::new_v4();
+    assert!(bound.bind(original).await.is_err());
+    assert!(
+        !root.join("tls-installation.json").exists(),
+        "a refused recovery must not leave a fabricated replacement genesis"
+    );
+    assert_eq!(std::fs::read(root.join("custody-head.json")).unwrap(), head);
+}
+#[tokio::test]
+async fn a_custody_head_naming_a_successor_is_refused_until_the_handoff_is_ported() {
+    let (bound, _, issuer, _, root, request, now) = file_fixture("birth:successor-head").await;
+    let path = root.join("custody-head.json");
+    let saved = std::fs::read(&path).unwrap();
+    for field in ["schema", "original_sha256", "current_sha256"] {
+        let mut head: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        head[field] = match field {
+            "schema" => serde_json::json!(3),
+            _ => serde_json::json!("a".repeat(64)),
+        };
+        std::fs::write(&path, serde_json::to_vec(&head).unwrap()).unwrap();
+        assert!(bound.original_uid().await.is_err(), "{field}");
+        assert!(bound.serving_owner().await.is_err(), "{field}");
+        assert!(
+            prepare(&bound, &issuer, request, now).await.is_err(),
+            "{field}"
+        );
+    }
+    assert_eq!(issuer.0.load(Ordering::SeqCst), 0);
+    std::fs::write(&path, &saved).unwrap();
+    bound.serving_owner().await.unwrap();
+}
+#[tokio::test]
+async fn a_request_recorded_by_a_custody_this_installation_never_had_is_refused() {
+    let (bound, _, _, _, root, request, _) = file_fixture("birth:foreign-producer").await;
+    assert!(bound.reserve(request).await.unwrap());
+    let path = root.join(format!("request-{request}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["producer_custody_sha256"] = serde_json::json!("a".repeat(64));
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(bound.reserved(request).await.is_err());
+    assert!(bound.reserve(request).await.is_err());
+}
+#[tokio::test]
+async fn a_same_pod_successor_requires_the_exact_previous_container_termination() {
+    let (_, _, _, _, root, _, now) = file_fixture("birth:successor").await;
+    let original: installation::Original =
+        serde_json::from_slice(&std::fs::read(root.join("tls-installation.json")).unwrap())
+            .unwrap();
+    let previous = installation::Incarnation::from_root(&original).unwrap();
+    let mut next = original.pod.clone();
+    next["status"]["containerStatuses"][0]["restartCount"] = serde_json::json!(1);
+    next["status"]["containerStatuses"][0]["containerID"] =
+        serde_json::json!("synthetic://successor");
+    let ended = (now + chrono::Duration::seconds(1)).to_rfc3339();
+    let started = (now + chrono::Duration::seconds(2)).to_rfc3339();
+    next["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] =
+        serde_json::json!(started);
+    next["status"]["containerStatuses"][0]["lastState"] = serde_json::json!({"terminated":{"containerID":"synthetic://original","startedAt":now.to_rfc3339(),"finishedAt":ended,"exitCode":0}});
+    let successor = previous.successor(next.clone()).unwrap();
+    assert!(successor.identity().unwrap() != previous.identity().unwrap());
+    assert!(
+        installation::pod_identity(&next, "boss").is_err(),
+        "ordinary original binding must still refuse restarted containers"
+    );
+    for mutation in 0..5 {
+        let mut invalid = next.clone();
+        match mutation {
+            0 => {
+                invalid["status"]["containerStatuses"][0]["lastState"]["terminated"]["containerID"] =
+                    serde_json::json!("synthetic://foreign")
+            }
+            1 => invalid["status"]["containerStatuses"][0]["restartCount"] = serde_json::json!(2),
+            2 => {
+                invalid["spec"]["containers"][0]["image"] =
+                    serde_json::json!("synthetic-foreign-image")
+            }
+            3 => {
+                invalid["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] =
+                    serde_json::json!((now - chrono::Duration::seconds(1)).to_rfc3339())
+            }
+            _ => invalid["status"]["containerStatuses"][0]["lastState"] = serde_json::json!({}),
+        }
+        assert!(
+            previous.successor(invalid).is_err(),
+            "successor mutation {mutation} bypassed original termination"
+        );
+    }
+}
 #[async_trait]
 impl installation::PodReader for NativePod {
     async fn read(&self, name: &str) -> Result<serde_json::Value, Refused> {

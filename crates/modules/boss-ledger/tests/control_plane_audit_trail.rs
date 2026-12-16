@@ -114,10 +114,18 @@ async fn a_lock_emits_an_audit_trail_and_an_unreviewed_reopen_does_not() {
     let db = TestDb::new().await;
     let app = build_router(&db);
 
-    // Create the period via the HTTP path (also lands the
-    // create event — we'll filter to lock/unlock kinds below).
-    let (_, body) = post_signed(app.clone(), "/api/ledger/periods", json!({"year": 2098})).await;
-    let id = body["id"].as_str().expect("period id").to_string();
+    // A month: `/lock` closes months only, and a year closes through its
+    // reviewed packet (review B1 of car 84767b8b). The HTTP door creates
+    // years, so the month is a row.
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) \
+         VALUES ($1::uuid, 'month', '2098-03-01', '2098-03-31', 'open')",
+    )
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     // Lock. The locker is the signed caller, not a body field (backlog
     // 975c228f). The request must BE signed: closing or reopening a

@@ -45,7 +45,7 @@
 //! - **Promote, on the packet's `delivered` step** (`credential-delivery`),
 //!   which the host's deposit (infra/forge/runner-credential-deposit.sh)
 //!   completes only after the value it installed resolved to its host
-//!   through the same door. The handler checks the host's last eight
+//!   through the same door. The handler checks the host's fingerprint
 //!   against the value staged for THIS packet, then writes `current` =
 //!   that value and blanks `next` and `previous` in one merge-patch — the
 //!   old value leaves every slot at once, and the host already holds the
@@ -85,7 +85,7 @@
 //! is `<that host>.…`.
 //!
 //! THE VALUE NEVER ENTERS A PACKET, AN EVENT OR AN ERROR: the host, the
-//! slot, the Secret path, the value's length and last eight (the
+//! slot, the Secret path, the value's length and sha256 fingerprint (the
 //! identifier every brokered credential is named by), and observed
 //! effects only.
 
@@ -93,8 +93,11 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
-use boss_jobs::credentials::RotationPhase;
 use boss_jobs::credentials::runner_delivery::InstalledCommand;
+use boss_jobs::credentials::{
+    RotationPhase, credential_fingerprint, credential_identity_matches,
+    valid_credential_fingerprint,
+};
 use boss_jobs::runner_credential::{HEADER, WHOAMI_PATH, slot_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -105,8 +108,11 @@ use std::time::Duration;
 
 use super::common::{StepEvent, dispatcher_reader_header};
 use super::credential_issuer::{SecretData, SecretStore, WriteAt};
-use super::credential_rotate_forgejo::last_eight;
+use super::credential_rotate_forgejo::{
+    last_eight, names_an_old_token, refuse_retired_scope_naming,
+};
 use super::credential_subject::{judge_event, judge_packet};
+use super::credential_verification::{VerifyMethod, verification_event, verify_fields};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.ops-runner";
@@ -165,7 +171,10 @@ struct RecoveryWitness {
     host: String,
     uid: String,
     attempt: String,
-    last_eight: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_eight: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
     promoted: bool,
     commands: std::collections::BTreeMap<String, JsonValue>,
 }
@@ -185,10 +194,35 @@ struct VerifiedCommand {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokedCommand {
-    delivered_last_eight: String,
-    old_last_eight: JsonValue,
-    carried_last_eight: JsonValue,
+    delivered_last_eight: Option<String>,
+    delivered_fingerprint: Option<String>,
+    #[serde(default, deserialize_with = "some_json")]
+    old_last_eight: Option<JsonValue>,
+    #[serde(default, deserialize_with = "some_json")]
+    old_fingerprint: Option<JsonValue>,
+    #[serde(default, deserialize_with = "some_json")]
+    carried_last_eight: Option<JsonValue>,
+    #[serde(default, deserialize_with = "some_json")]
+    carried_fingerprint: Option<JsonValue>,
     confirmed_dead: String,
+}
+
+// Null attests that a prior slot was empty; missing evidence attests nothing.
+fn some_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<JsonValue>, D::Error> {
+    JsonValue::deserialize(deserializer).map(Some)
+}
+
+fn prior_identity_matches(
+    credential: Option<&str>,
+    suffix: Option<&JsonValue>,
+    fingerprint: Option<&JsonValue>,
+) -> bool {
+    (suffix.is_some() || fingerprint.is_some())
+        && suffix.is_none_or(|suffix| suffix == &json!(credential.map(last_eight)))
+        && fingerprint
+            .is_none_or(|fingerprint| fingerprint == &json!(credential.map(credential_fingerprint)))
 }
 
 fn specific_command<T: serde::de::DeserializeOwned>(command: &JsonValue) -> Option<T> {
@@ -203,10 +237,11 @@ fn specific_command<T: serde::de::DeserializeOwned>(command: &JsonValue) -> Opti
 fn nullable_identifier(value: &JsonValue) -> bool {
     value.is_null()
         || value.as_str().is_some_and(|value| {
-            value.len() == 8
-                && value
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            valid_credential_fingerprint(value)
+                || (value.len() == 8
+                    && value
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)))
         })
 }
 
@@ -270,38 +305,30 @@ impl Held {
     }
 }
 
-/// The scope step's naming of the old value, judged against the one value
-/// a rotation replaces: the host's `current`. A runner credential has no
-/// name or id anywhere, so `old_token` names nothing; a last eight must be
-/// `current`'s. Either mismatch is refused BEFORE anything is minted — a
-/// scoper who expects a value dead must never read a packet that closed
-/// `rotated` over another one.
+/// The scope step's naming of the old value. A runner credential has no
+/// name or id anywhere, so `old_token` and `old_token_id` name nothing, and
+/// a scope that names the value by its last eight is refused since
+/// rotate-a-credential v11 ([`refuse_retired_scope_naming`], backlog 0d9a9b86): the rotation
+/// replaces the host's `current`, which `old_token_fingerprint` may name.
+/// Either is refused BEFORE anything is minted — a scoper who expects a
+/// value dead must never read a packet that closed `rotated` over another
+/// one.
 pub fn judge_scope_naming(
-    old_token: Option<&str>,
-    old_last8: Option<&str>,
-    current: Option<&str>,
+    scope: &serde_json::Map<String, JsonValue>,
     host: &str,
 ) -> Result<(), String> {
-    if let Some(name) = old_token {
+    // A refusal names the field, never what was typed in it: that may be a
+    // pasted value (f63545d4).
+    if names_an_old_token(scope) {
         return Err(format!(
-            "the scope step names old_token {name:?}, but a runner credential has no name or \
-             id — the rotation replaces {host}'s current value. Name it by \
-             old_token_last_eight, or name none"
+            "the scope step fills in old_token or old_token_id, but a runner credential has \
+             no name or id — the rotation replaces {host}'s current value. Leave both empty"
         ));
     }
-    match (old_last8, current) {
-        (None, _) => Ok(()),
-        (Some(l8), None) => Err(format!(
-            "the scope step names a value ending in {l8}, but {host} holds no current value; \
-             nothing is minted"
-        )),
-        (Some(l8), Some(v)) if last_eight(v) == l8 => Ok(()),
-        (Some(l8), Some(v)) => Err(format!(
-            "the scope step names a value ending in {l8}, but {host}'s current value ends in \
-             {}; nothing is minted",
-            last_eight(v)
-        )),
-    }
+    refuse_retired_scope_naming(
+        scope,
+        &format!("leave the old value unnamed: the rotation replaces {host}'s current value"),
+    )
 }
 
 /// What a delivery firing does with the Secret as it stands.
@@ -321,7 +348,7 @@ pub enum Promotion {
 pub fn plan_promotion(
     held: &Held,
     job_id: &str,
-    delivered_l8: &str,
+    delivered_fingerprint: &str,
     host: &str,
 ) -> Result<Promotion, String> {
     if let Some(v) = held.promoted_by(job_id) {
@@ -340,12 +367,12 @@ pub fn plan_promotion(
             }
         ));
     };
-    if last_eight(v) != delivered_l8 {
+    if credential_fingerprint(v) != delivered_fingerprint {
         return Err(format!(
-            "the host recorded delivery of a value ending in {delivered_l8}, but {host}.next \
-             holds this packet's value ending in {}; nothing is promoted and {host}'s current \
-             value stays valid",
-            last_eight(v)
+            "the host recorded delivery of the value {delivered_fingerprint}, but {host}.next \
+             holds this packet's value {}; nothing is promoted and {host}'s current value \
+             stays valid",
+            credential_fingerprint(v)
         ));
     }
     Ok(Promotion::Promote {
@@ -525,7 +552,6 @@ impl CredentialRotateOpsRunner {
             || witness.host != d.host
             || witness.uid != secret.uid
             || uuid::Uuid::parse_str(&witness.attempt).is_err()
-            || witness.last_eight.len() != 8
             || witness.commands.len() != RotationPhase::ALL.len()
             || RotationPhase::ALL.iter().any(|phase| {
                 witness.commands.get(phase.as_str()).is_none_or(|command| {
@@ -567,10 +593,13 @@ impl CredentialRotateOpsRunner {
                 .data
                 .get(&recovery_key(d.host, job_id, slot))
                 .filter(|value| !value.is_empty())
-                .map(|value| last_eight(value))
+                .map(String::as_str)
         };
-        if last_eight(candidate) != witness.last_eight
-            || minted.issuer != ISSUER
+        if !credential_identity_matches(
+            candidate,
+            witness.last_eight.as_deref(),
+            witness.fingerprint.as_deref(),
+        ) || minted.issuer != ISSUER
             || minted.value_length != candidate.len()
             || installed.secret_namespace != d.secret_namespace
             || installed.secret_name != d.secret_name
@@ -578,7 +607,11 @@ impl CredentialRotateOpsRunner {
             || installed.secret_uid != secret.uid
             || installed.precondition_version.is_empty()
             || installed.value_length != candidate.len()
-            || installed.last_eight != witness.last_eight
+            || !credential_identity_matches(
+                candidate,
+                installed.last_eight.as_deref(),
+                installed.fingerprint.as_deref(),
+            )
             || installed.delivery != DELIVERY_OFF_HOST
             || !(installed.replaced_staged_for.is_null()
                 || installed
@@ -588,12 +621,27 @@ impl CredentialRotateOpsRunner {
             || !nullable_identifier(&installed.carried_to_previous)
             || !nullable_identifier(&installed.dropped_previous)
             || (!installed.carried_to_previous.is_null()
-                && installed.carried_to_previous != json!(prior("carried")))
+                && !prior("carried").is_some_and(|value| {
+                    installed.carried_to_previous == json!(last_eight(value))
+                        || installed.carried_to_previous == json!(credential_fingerprint(value))
+                }))
             || verified.method != "api"
             || verified.observed != format!("resolved to host {}", d.host)
-            || revoked.delivered_last_eight != witness.last_eight
-            || revoked.old_last_eight != json!(prior("old"))
-            || revoked.carried_last_eight != json!(prior("carried"))
+            || !credential_identity_matches(
+                candidate,
+                revoked.delivered_last_eight.as_deref(),
+                revoked.delivered_fingerprint.as_deref(),
+            )
+            || !prior_identity_matches(
+                prior("old"),
+                revoked.old_last_eight.as_ref(),
+                revoked.old_fingerprint.as_ref(),
+            )
+            || !prior_identity_matches(
+                prior("carried"),
+                revoked.carried_last_eight.as_ref(),
+                revoked.carried_fingerprint.as_ref(),
+            )
             || revoked.confirmed_dead
                 != format!(
                     "GET {WHOAMI_PATH} confirms host {} current; original old and carried values resolve to nothing",
@@ -902,6 +950,10 @@ impl CredentialRotateOpsRunner {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let body = super::common::row_or_refuse(body, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&body, credential_id)?;
         Ok(body
             .get("steps")
@@ -980,7 +1032,7 @@ impl CredentialRotateOpsRunner {
         let (value, witness) = match held.staged_for(ev.job_id) {
             Some(value) => {
                 let witness = self.witness(d, &observed, ev.job_id)?;
-                if witness.promoted || witness.last_eight != last_eight(value) {
+                if witness.promoted {
                     return Err(HandlerError::Downstream(
                         "staged value disagrees with its original witness".into(),
                     ));
@@ -996,13 +1048,19 @@ impl CredentialRotateOpsRunner {
                 if observed.data.contains_key(&witness_key(d.host, ev.job_id)) {
                     return Err(HandlerError::Downstream("original candidate was superseded; its witness remains, no new attempt is minted".into()));
                 }
-                judge_scope_naming(
-                    meta_str(ev.metadata, "old_token"),
-                    meta_str(ev.metadata, "old_token_last_eight"),
-                    held.current.as_deref(),
-                    d.host,
-                )
-                .map_err(HandlerError::Permanent)?;
+                judge_scope_naming(ev.metadata, d.host).map_err(HandlerError::Permanent)?;
+                if let Some(expected) = ev.metadata.get("old_token_fingerprint")
+                    && !expected.as_str().is_some_and(|expected| {
+                        held.current.as_deref().is_some_and(|value| {
+                            credential_identity_matches(value, None, Some(expected))
+                        })
+                    })
+                {
+                    return Err(HandlerError::Permanent(
+                        "the scope fingerprint does not name the current value; nothing is minted"
+                            .into(),
+                    ));
+                }
                 self.require_registry_row(d.credential_id).await?;
                 let value = fresh_value();
                 let attempt = uuid::Uuid::new_v4().to_string();
@@ -1015,18 +1073,24 @@ impl CredentialRotateOpsRunner {
                 commands.insert("installed".into(),json!({"job_id":ev.job_id,"host":d.host,
                     "secret_namespace":d.secret_namespace,"secret_name":d.secret_name,"secret_key":d.key("next"),
                     "secret_uid":observed.uid,"precondition_version":observed.version,
-                    "value_length":value.len(),"last_eight":last_eight(&value),"replaced_staged_for":held.next_for,
-                    "carried_to_previous":held.next.as_deref().map(last_eight),
-                    "dropped_previous":held.previous.as_deref().filter(|previous| held.next.as_deref().is_some_and(|next| next != *previous)).map(last_eight),
+                    // Named by fingerprint, never by the last eight characters,
+                    // which are part of the secret (0d9a9b86 car 2; the readers
+                    // took fingerprints first in car 1, c0e3579a).
+                    "value_length":value.len(),"fingerprint":credential_fingerprint(&value),"replaced_staged_for":held.next_for,
+                    "carried_to_previous":held.next.as_deref().map(credential_fingerprint),
+                    "dropped_previous":held.previous.as_deref().filter(|previous| held.next.as_deref().is_some_and(|next| next != *previous)).map(credential_fingerprint),
                     "delivery":DELIVERY_OFF_HOST}));
                 commands.insert(
                     "verified".into(),
-                    json!({"job_id":ev.job_id,"host":d.host,"method":"api",
-                    "observed":format!("resolved to host {}",d.host)}),
+                    verification_event(
+                        VerifyMethod::Api,
+                        json!({"job_id":ev.job_id,"host":d.host,
+                        "observed":format!("resolved to host {}",d.host)}),
+                    ),
                 );
                 commands.insert("revoked".into(),json!({"job_id":ev.job_id,"host":d.host,
-                    "delivered_last_eight":last_eight(&value),"old_last_eight":held.current.as_deref().map(last_eight),
-                    "carried_last_eight":held.next.as_deref().or(held.previous.as_deref()).map(last_eight),
+                    "delivered_fingerprint":credential_fingerprint(&value),"old_fingerprint":held.current.as_deref().map(credential_fingerprint),
+                    "carried_fingerprint":held.next.as_deref().or(held.previous.as_deref()).map(credential_fingerprint),
                     "confirmed_dead":format!("GET {WHOAMI_PATH} confirms host {} current; original old and carried values resolve to nothing",d.host)}));
                 for (phase, command) in &mut commands {
                     command["observation_id"] = json!(format!("{attempt}:{phase}"));
@@ -1040,7 +1104,8 @@ impl CredentialRotateOpsRunner {
                     host: d.host.into(),
                     uid: observed.uid.clone(),
                     attempt,
-                    last_eight: last_eight(&value).into(),
+                    last_eight: None,
+                    fingerprint: Some(credential_fingerprint(&value)),
                     promoted: false,
                     commands,
                 };
@@ -1101,10 +1166,10 @@ impl CredentialRotateOpsRunner {
                 (
                     "issued",
                     format!(
-                        "32 random bytes, base64url ({} characters, ending {}), minted for host \
-                         {} by the credential broker (credential.minted on the log)",
+                        "32 random bytes, base64url ({} characters, fingerprint {}), minted for \
+                         host {} by the credential broker (credential.minted on the log)",
                         value.len(),
-                        last_eight(&value),
+                        credential_fingerprint(&value),
                         d.host
                     ),
                 ),
@@ -1127,12 +1192,12 @@ impl CredentialRotateOpsRunner {
                 (
                     "installed",
                     format!(
-                        "{} key {} holds this packet's value (…{}), {} names this packet; \
+                        "{} key {} holds this packet's value ({}), {} names this packet; \
                          {}.current is untouched, so the runner's held value keeps resolving \
                          until the host has delivered this one",
                         d.secret(),
                         d.key("next"),
-                        last_eight(&value),
+                        credential_fingerprint(&value),
                         minted_for_key(d.host, "next"),
                         d.host
                     ),
@@ -1182,18 +1247,15 @@ impl CredentialRotateOpsRunner {
             ev.job_id,
             &steps,
             "verify",
-            &[
-                (
-                    "verified",
-                    format!(
-                        "GET {WHOAMI_PATH} presenting the staged value (…{}) {} — the jobs \
-                         API's credential door reads the broker's Secret",
-                        last_eight(&value),
-                        seen.describe()
-                    ),
+            &verify_fields(
+                format!(
+                    "GET {WHOAMI_PATH} presenting the staged value ({}) {} — the jobs \
+                     API's credential door reads the broker's Secret",
+                    credential_fingerprint(&value),
+                    seen.describe()
                 ),
-                ("method", "api".to_string()),
-            ],
+                VerifyMethod::Api,
+            ),
         )
         .await
     }
@@ -1224,21 +1286,27 @@ impl CredentialRotateOpsRunner {
                 d.host
             )));
         }
-        let delivered = meta_str(ev.metadata, "delivered_last_eight").ok_or_else(|| {
-            HandlerError::Permanent(
-                "the delivered step carries no delivered_last_eight; a delivery record must name \
-                 the value the host installed"
-                    .into(),
-            )
-        })?;
         let observed = self.observed_secret(d).await?;
         let held = Held::from_secret(&observed, d.host);
         let mut witness = self.witness(d, &observed, ev.job_id)?;
-        let plan =
-            plan_promotion(&held, ev.job_id, delivered, d.host).map_err(HandlerError::Permanent)?;
-        if witness.last_eight != delivered
-            || witness.promoted != matches!(plan, Promotion::Done { .. })
-        {
+        let candidate = held
+            .promoted_by(ev.job_id)
+            .or_else(|| held.staged_for(ev.job_id))
+            .ok_or_else(|| {
+                HandlerError::Downstream("original delivery candidate is missing".into())
+            })?;
+        // The fingerprint is the delivery's one name for the value; a last
+        // eight beside it, or in place of it, is not read (0d9a9b86).
+        let candidate_fingerprint = credential_fingerprint(candidate);
+        if meta_str(ev.metadata, "delivered_fingerprint") != Some(candidate_fingerprint.as_str()) {
+            return Err(HandlerError::Permanent(
+                "the delivered step does not identify the exact candidate; nothing is promoted"
+                    .into(),
+            ));
+        }
+        let plan = plan_promotion(&held, ev.job_id, &candidate_fingerprint, d.host)
+            .map_err(HandlerError::Permanent)?;
+        if witness.promoted != matches!(plan, Promotion::Done { .. }) {
             return Err(HandlerError::Downstream(
                 "promotion slots disagree with original recovery witness".into(),
             ));
@@ -1302,10 +1370,16 @@ impl CredentialRotateOpsRunner {
         };
         let old = original("old");
         let carried = original("carried");
-        if witness.commands["revoked"]["old_last_eight"] != json!(old.as_deref().map(last_eight))
-            || witness.commands["revoked"]["carried_last_eight"]
-                != json!(carried.as_deref().map(last_eight))
-        {
+        let revoked = &witness.commands["revoked"];
+        if !prior_identity_matches(
+            old.as_deref(),
+            revoked.get("old_last_eight"),
+            revoked.get("old_fingerprint"),
+        ) || !prior_identity_matches(
+            carried.as_deref(),
+            revoked.get("carried_last_eight"),
+            revoked.get("carried_fingerprint"),
+        ) {
             return Err(HandlerError::Downstream(
                 "recovery candidates disagree with original retirement history".into(),
             ));
@@ -1330,9 +1404,9 @@ impl CredentialRotateOpsRunner {
                 .await?;
             if !ok {
                 return Err(HandlerError::Downstream(format!(
-                    "not yet: the delivered value (…{}) {} through GET {WHOAMI_PATH}; nothing \
+                    "not yet: the delivered value ({}) {} through GET {WHOAMI_PATH}; nothing \
                      is promoted",
-                    last_eight(&value),
+                    credential_fingerprint(&value),
                     seen.describe()
                 )));
             }
@@ -1348,18 +1422,15 @@ impl CredentialRotateOpsRunner {
                 ev.job_id,
                 &steps,
                 "verify",
-                &[
-                    (
-                        "verified",
-                        format!(
-                            "GET {WHOAMI_PATH} presenting the value (…{}) {} (verified on the \
-                             delivery firing)",
-                            last_eight(&value),
-                            seen.describe()
-                        ),
+                &verify_fields(
+                    format!(
+                        "GET {WHOAMI_PATH} presenting the value ({}) {} (verified on the \
+                         delivery firing)",
+                        credential_fingerprint(&value),
+                        seen.describe()
                     ),
-                    ("method", "api".to_string()),
-                ],
+                    VerifyMethod::Api,
+                ),
             )
             .await?;
         }
@@ -1422,40 +1493,40 @@ impl CredentialRotateOpsRunner {
             let answer = self.whoami(o).await?;
             if answer != Seen::Unresolved {
                 return Err(HandlerError::Downstream(format!(
-                    "not yet: the {what} (…{}) still {} after the promotion",
-                    last_eight(o),
+                    "not yet: the {what} ({}) still {} after the promotion",
+                    credential_fingerprint(o),
                     answer.describe()
                 )));
             }
             dead.push(format!(
-                "GET {WHOAMI_PATH} presenting the {what} (…{}) answered resolved: false",
-                last_eight(o)
+                "GET {WHOAMI_PATH} presenting the {what} ({}) answered resolved: false",
+                credential_fingerprint(o)
             ));
         }
         let old_dead = (!dead.is_empty()).then(|| dead.join("; "));
         let revoked = match (&plan, old.as_deref()) {
             (Promotion::Promote { .. }, Some(o)) => format!(
-                "{host}'s old value (…{}) left {} at the promotion: {} now holds this packet's \
-                 value (…{}), and {}.next and {}.previous are blank",
-                last_eight(o),
+                "{host}'s old value ({}) left {} at the promotion: {} now holds this packet's \
+                 value ({}), and {}.next and {}.previous are blank",
+                credential_fingerprint(o),
                 d.secret(),
                 d.key("current"),
-                last_eight(&value),
+                credential_fingerprint(&value),
                 host,
                 host
             ),
             (Promotion::Promote { .. }, None) => format!(
                 "{host} held no current value before this rotation; {} now holds this packet's \
-                 value (…{}), and {}.next and {}.previous are blank",
+                 value ({}), and {}.next and {}.previous are blank",
                 d.key("current"),
-                last_eight(&value),
+                credential_fingerprint(&value),
                 host,
                 host
             ),
             (Promotion::Done { .. }, _) => format!(
-                "an earlier firing promoted this packet's value (…{}) to {} and blanked {}.next \
+                "an earlier firing promoted this packet's value ({}) to {} and blanked {}.next \
                  and {}.previous; the old value left the Secret with it",
-                last_eight(&value),
+                credential_fingerprint(&value),
                 d.key("current"),
                 host,
                 host

@@ -99,6 +99,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 # shellcheck source=infra/lib/sor.sh
 . "$REPO/infra/lib/sor.sh"
+# shellcheck source=infra/forge/lib/runner-state-file.sh
+. "$HERE/lib/runner-state-file.sh"
 
 DIR="${BOSS_RECOVERY_KIT_DIR:-/run/boss-recovery-kit}"
 SIZE="${BOSS_RECOVERY_KIT_SIZE:-4g}"
@@ -200,13 +202,7 @@ forge_archive() {
 }
 
 runner_registration() {
-    local wd user
-    wd="$(systemctl show -p WorkingDirectory --value "$RUNNER_UNIT" 2>/dev/null)"
-    if [ -z "$wd" ]; then
-        user="$(systemctl show -p User --value "$RUNNER_UNIT" 2>/dev/null)"
-        if [ -n "$user" ]; then wd="$(getent passwd "$user" | cut -d: -f6)"; else wd="/"; fi
-    fi
-    RUNNER_FROM="${wd%/}/.runner"
+    RUNNER_FROM="$(runner_state_file "$RUNNER_UNIT")"
     take runner/.runner "$RUNNER_FROM"
 }
 

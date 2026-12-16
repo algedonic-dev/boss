@@ -638,6 +638,18 @@ fn split_draft_body(body: serde_json::Value) -> Result<(RawRule, Option<String>)
                 .into(),
         );
     }
+    // Design 3d91184f D1 has this door check a named station against the
+    // tree. Until it can, a station rides only the reviewed seed path
+    // (a rule file, pinned by `every_dispatcher_rule_names_a_standing_station`)
+    // rather than being stored unchecked; a draft naming none stands at
+    // the root.
+    if rule.station.is_some() {
+        return Err(
+            "station is restricted to reviewed seed/car publication until this door checks it \
+             against the station tree (design 3d91184f); omit it and the rule stands at the root"
+                .into(),
+        );
+    }
     Ok((rule, source))
 }
 
@@ -936,6 +948,7 @@ mod tests {
             }],
             delay: None,
             version: 3,
+            station: None,
             why: None,
         }
     }
@@ -1041,6 +1054,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("onevent"), "{e}");
+    }
+
+    /// A STATION RIDES ONLY THE REVIEWED PATH, for now (design 3d91184f
+    /// car 1). D1 has the authoring door check a named station against
+    /// the tree; until that check lands here, a body naming one is
+    /// refused rather than stored unchecked — the `delivery_lane`
+    /// posture beside it. A draft naming none stands at the root.
+    #[test]
+    fn a_draft_naming_a_station_is_refused_until_the_door_checks_it() {
+        let e = split_draft_body(
+            serde_json::from_str(
+                r#"{"name":"r","station":"00b04483-90c6-46b9-b911-8e19d2a0b410","on_event":"a.b","do":[{"handler":"jobs.spawn","args":{}}],"source":"tenant:acme"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.contains("station"), "{e}");
     }
 
     /// A PRODUCT DRAFT NO FILE NAMES IS REFUSED AT THE DOOR (backlog
@@ -1183,6 +1213,7 @@ mod tests {
             }],
             delay: None,
             version: 2,
+            station: None,
             why: None,
         }
     }
@@ -1198,6 +1229,7 @@ mod tests {
             rule: rule.into(),
             fired_on: "clock.day".into(),
             fired_at: at(fired_at),
+            executed_by: None,
         }
     }
 

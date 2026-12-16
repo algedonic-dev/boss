@@ -29,8 +29,10 @@
 //!
 //! Required args: `kind`, `subject_kind`, `subject`.
 //! Optional args: `title` (defaults to "Auto-spawn from rule
-//! `<rule-name>`"), `priority` (defaults to "normal"),
-//! `parent_step_id` (the delegate-subjob parent — D7).
+//! `<rule-name>`"), `priority` (defaults to "standard"), `id_from`
+//! (a nonblank string identifying one logical spawn within the rule),
+//! and `parent_step_id` (the delegate-subjob parent — D7). A rule
+//! supplies at most one of `id_from` and `parent_step_id`.
 //!
 //! ## Delegate-subjob linkage (D7)
 //!
@@ -48,6 +50,7 @@
 use super::expr::Value;
 use super::handler::{Handler, HandlerError, InvocationContext, arg, arg_string};
 use async_trait::async_trait;
+use boss_core::job::Priority;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -118,15 +121,22 @@ pub fn metadata_arg_json(v: &Value) -> Option<serde_json::Value> {
 /// twice. The step, not the delivery: one delegate-subjob step owns one
 /// child, however many times its `step.ready` is read.
 fn delegated_child_id(parent_step_id: &str) -> String {
-    /// A fixed namespace for these ids, so the same step derives the
-    /// same child on every dispatcher and every redelivery.
-    const DELEGATED_CHILD: uuid::Uuid =
+    spawn_id(&format!("delegate-subjob-child:{parent_step_id}"))
+}
+
+fn spawn_id(key: &str) -> String {
+    const SPAWN_NAMESPACE: uuid::Uuid =
         uuid::Uuid::from_u128(0x5a5a_d7c1_0000_4000_8000_5583_96ff_0001);
-    uuid::Uuid::new_v5(
-        &DELEGATED_CHILD,
-        format!("delegate-subjob-child:{parent_step_id}").as_bytes(),
-    )
-    .to_string()
+    uuid::Uuid::new_v5(&SPAWN_NAMESPACE, key.as_bytes()).to_string()
+}
+
+fn keyed_spawn_id(rule_name: &str, id_from: &str) -> String {
+    // Frame the rule name so colons in one argument cannot move the
+    // separator. Preserve the existing delegate key format.
+    spawn_id(&format!(
+        "rule-spawn:{}:{rule_name}:{id_from}",
+        rule_name.len()
+    ))
 }
 
 /// Is this refusal body the open-subject fence's "already occupied"
@@ -154,6 +164,15 @@ impl Handler for JobsSpawn {
         let kind = arg_string(args, "kind")?;
         let subject_kind = arg_string(args, "subject_kind")?;
         let subject = arg_string(args, "subject")?;
+        let priority = match arg(args, "priority") {
+            None => Priority::Standard,
+            Some(_) => {
+                let priority = arg_string(args, "priority")?;
+                serde_json::from_value::<Priority>(json!(priority)).map_err(|error| {
+                    HandlerError::Permanent(format!("jobs.spawn priority: {error}"))
+                })?
+            }
+        };
 
         // Optional delegate-subjob (D7) parent link. When present the
         // spawned Job is a child of a delegate-subjob step; we stamp
@@ -168,6 +187,23 @@ impl Handler for JobsSpawn {
                     expected: "string",
                     got: other.kind(),
                 });
+            }
+        };
+        let id = match arg(args, "id_from") {
+            None => parent_step_id.as_deref().map(delegated_child_id),
+            Some(_) => {
+                let id_from = arg_string(args, "id_from")?;
+                if id_from.trim().is_empty() {
+                    return Err(HandlerError::Permanent(
+                        "jobs.spawn id_from must be nonblank".into(),
+                    ));
+                }
+                if parent_step_id.is_some() {
+                    return Err(HandlerError::Permanent(
+                        "jobs.spawn accepts either id_from or parent_step_id".into(),
+                    ));
+                }
+                Some(keyed_spawn_id(&ctx.rule_name, id_from))
             }
         };
 
@@ -250,7 +286,7 @@ impl Handler for JobsSpawn {
             },
             "title": title,
             "owner_id": actor_id,
-            "priority": "standard",
+            "priority": priority,
             "status": "open",
             "metadata": metadata,
             "tags": ["dispatcher-spawned"]
@@ -258,10 +294,11 @@ impl Handler for JobsSpawn {
         // A delegate-subjob child carries an id derived from its parent
         // step, so the redelivery that follows a refused link below
         // re-sends the SAME packet and the jobs API answers it instead
-        // of admitting a second child (558396ff). An ordinary spawn has
-        // no step to key on and keeps the server-minted id.
-        if let (Some(psid), Some(map)) = (&parent_step_id, body.as_object_mut()) {
-            map.insert("id".to_string(), json!(delegated_child_id(psid)));
+        // of admitting a second child (558396ff). Ordinary rules can
+        // supply their own logical key. With neither key, jobs-api
+        // still mints the id.
+        if let (Some(id), Some(map)) = (id, body.as_object_mut()) {
+            map.insert("id".to_string(), json!(id));
         }
 
         let url = if fenced {
@@ -537,6 +574,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keyed_spawn_deduplicates_the_parent_and_carries_its_priority() {
+        use boss_core::publisher::DomainPublisher;
+        use boss_jobs::http::{JobsApiState, router};
+        use boss_jobs::{InMemoryJobs, JobFilter, JobsRepository};
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+        use boss_testing::RecordingEventBus;
+
+        let jobs = Arc::new(InMemoryJobs::new());
+        let bus = RecordingEventBus::new();
+        let policy = FakePolicyClient::builder()
+            .allow(
+                "platform-admin",
+                Action::Create,
+                Resource::job(),
+                Scope::All,
+            )
+            .build();
+        let app = router(JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(policy),
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let h = JobsSpawn::new(format!("http://{addr}"));
+        let mut ctx = InvocationContext {
+            event_timestamp: None,
+            rule_name: "continue-backlog".into(),
+            triggering_event_id: "event-1".into(),
+            triggering_topic: "jobs.job.closed".into(),
+            event_payload: json!({}),
+        };
+        let ordinary = [
+            ("kind".into(), Value::String("backlog-item".into())),
+            ("subject_kind".into(), Value::String("custom".into())),
+            ("subject".into(), Value::String("engineering".into())),
+        ];
+        let mut keyed = ordinary.to_vec();
+        keyed.push(("priority".into(), Value::String("urgent".into())));
+        keyed.push(("id_from".into(), Value::String("source:one".into())));
+
+        let redelivered = InvocationContext {
+            triggering_event_id: "event-2".into(),
+            ..ctx.clone()
+        };
+        let (first, second) = tokio::join!(h.invoke(&keyed, &ctx), h.invoke(&keyed, &redelivered));
+        first.unwrap();
+        second.unwrap();
+        h.invoke(&keyed, &ctx).await.unwrap();
+        let filter = JobFilter::default();
+        let (admitted, total) = jobs.list_jobs(&filter, 10, 0).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(admitted[0].priority, Priority::Urgent);
+        assert!(admitted[0].metadata.get("parent_step_id").is_none());
+
+        // The same key under another rule is an independent spawn.
+        // Colons in a rule name or key do not make these pairs equal.
+        ctx.rule_name = "continue-backlog:source".into();
+        keyed[4].1 = Value::String("one".into());
+        h.invoke(&keyed, &ctx).await.unwrap();
+        keyed[4].1 = Value::String("two".into());
+        h.invoke(&keyed, &ctx).await.unwrap();
+        h.invoke(&ordinary, &ctx).await.unwrap();
+        h.invoke(&ordinary, &ctx).await.unwrap();
+
+        let (admitted, total) = jobs.list_jobs(&filter, 10, 0).await.unwrap();
+        assert_eq!(total, 5);
+        // Pinned as the whole list, ranked, rather than a count of one
+        // variant compared where it is used (review 1157e2b7, B1).
+        let mut priorities: Vec<Priority> = admitted.iter().map(|job| job.priority).collect();
+        priorities.sort_by_key(|p| std::cmp::Reverse(p.number()));
+        assert_eq!(
+            priorities,
+            vec![
+                Priority::Urgent,
+                Priority::Urgent,
+                Priority::Urgent,
+                Priority::Standard,
+                Priority::Standard,
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_redelivered_delegate_spawn_opens_one_child() {
         // Backlog 558396ff, from the review of car 88123ae0. The spawn
         // POSTs the child, then PUTs the parent step's `embedded_job`.
@@ -746,6 +870,7 @@ mod tests {
         // the same event id, but so would nothing else that re-announces
         // the step, and one delegate-subjob step owns one child.
         let a = delegated_child_id("parent-step-1");
+        assert_eq!(a, "b6f2ea1c-6daa-53df-8c20-f440abd1b54a");
         assert_eq!(a, delegated_child_id("parent-step-1"));
         assert_ne!(a, delegated_child_id("parent-step-2"));
         assert!(

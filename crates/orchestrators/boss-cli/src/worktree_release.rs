@@ -116,7 +116,12 @@ pub(crate) fn owned(run: &Value) -> Option<Owned> {
 /// a closed run's story differently from `run_outcome`.
 pub(crate) fn departed(run: &Value) -> Option<&str> {
     crate::dispatch::building_result(run)
-        .filter(|r| matches!(*r, "gated" | "delivered" | "refused" | "died"))
+        .filter(|r| {
+            matches!(
+                *r,
+                "gated" | "delivered" | "refused" | "died" | crate::dispatch::EVIDENCE_RESULT
+            )
+        })
         .or_else(|| crate::dispatch::run_terminal(run).filter(|t| matches!(*t, "refused" | "died")))
 }
 
@@ -827,6 +832,10 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(departed(&run), Some("gated"));
+        // A run that ended on its evidence has left its tree too (dd49f300).
+        let evidence = json!({"steps": [{"spec_slug": "building", "status": "completed",
+            "metadata": {"result": "evidence-only"}}]});
+        assert_eq!(departed(&evidence), Some("evidence-only"));
         assert_eq!(
             owned(&run_with(json!({"status": "active", "metadata": {}}), None)),
             None

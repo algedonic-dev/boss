@@ -244,6 +244,10 @@ fn measured() -> Value {
         "has_drift": "true",
         "source_sha": SOURCE_SHA,
         "scanned_sha": SOURCE_SHA,
+        // v20 (backlog 44db84f6): measure requires the source's own full
+        // main gate as the reader worded it, and approve goes ready only
+        // on this word — a measurement without it reaches no approve.
+        "source_gate_check": "no_known_failure",
     })
 }
 
@@ -392,4 +396,58 @@ async fn a_measurement_that_names_no_tree_is_refused() {
             "the refusal must name `{missing}`: {body}"
         );
     }
+}
+
+/// THE REFRESH, THROUGH THE REAL DOOR (backlog 44db84f6). The dispatcher
+/// re-reads the source's full main gate while approve is undecided and
+/// writes one key, `source_gate`, as the rule that fired. On the human-only
+/// step that key is declared filer context, so the write must land; a red
+/// in it must withdraw the question, with the packet closed on the terminal
+/// that says why and approve skipped, never left ready.
+#[tokio::test]
+async fn a_red_refreshed_onto_a_ready_approve_closes_the_packet() {
+    const RULE: &str = "rule:a-publish-approval-rereads-its-source-gate-when-that-gate-closes";
+    let app = app();
+    let job_id = at_approve(&app).await;
+    let job = read(&app, &job_id).await;
+    let uri = format!("{}/metadata", step_uri(&job_id, &job, "approve"));
+    let observed =
+        |state: &str| json!({ "source_gate": { "source_sha": SOURCE_SHA, "state": state } });
+
+    for state in ["pending", "green", "unreadable"] {
+        let (status, body) = send(&app, "PATCH", &uri, RULE, Some(observed(state))).await;
+        assert!(status.is_success(), "{state}: {status} {body}");
+        let job = read(&app, &job_id).await;
+        assert_eq!(status_of(&job, "approve"), "ready", "{state}");
+        assert_eq!(
+            step_of(&job, "approve")["metadata"]["source_gate"]["state"],
+            state
+        );
+    }
+
+    let (status, body) = send(&app, "PATCH", &uri, RULE, Some(observed("failed"))).await;
+    assert!(status.is_success(), "{status} {body}");
+    let job = read(&app, &job_id).await;
+    assert_eq!(status_of(&job, "source-gate-failed"), "ready");
+
+    // A terminal is a marker: the dispatcher's complete-marker-on-step-ready
+    // completes it, as it does `superseded`, and that closes the packet.
+    let (status, body) = send(
+        &app,
+        "PUT",
+        &step_uri(&job_id, &job, "source-gate-failed"),
+        "rule:complete-marker-on-step-ready",
+        Some(json!({ "status": "completed" })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let job = read(&app, &job_id).await;
+    assert_eq!(job["status"], "closed");
+    assert_eq!(job["metadata"]["outcome"], "source-gate-failed");
+    assert_eq!(status_of(&job, "approve"), "skipped");
+    assert_eq!(status_of(&job, "open-pr"), "skipped");
+
+    // And what is settled stays settled: the door refuses a later write.
+    let (status, _) = send(&app, "PATCH", &uri, RULE, Some(observed("green"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }

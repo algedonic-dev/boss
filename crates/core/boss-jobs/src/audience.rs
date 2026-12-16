@@ -28,6 +28,7 @@
 //! reading one projection.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Who a step is for. Externally tagged, so the wire and TOML shape is
 /// the design's own: `{ role = "platform-admin" }`,
@@ -73,6 +74,46 @@ pub const AUTHORITY_ROLE_KEY: &str = "authority_role";
 /// The step-metadata key a `station` audience projects — readable by
 /// any station predicate through `step.metadata_equals`.
 pub const STATION_KEY: &str = "station";
+
+/// The reader's relation to the recorded assignee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    Nobody,
+    Caller,
+    Other,
+}
+
+/// The declared authority role as read against the caller's role list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority<'a> {
+    Unnamed,
+    Held(&'a str),
+    NotHeld(&'a str),
+}
+
+/// Read the holder and authority facts used by the station pull,
+/// assignments display and claim checks (bc317d0f). Callers supply the
+/// verified identity and role comparisons and apply their own rules.
+/// Role codes compare exactly. An empty role names none, while an empty
+/// stored assignee still occupies the holder field.
+pub fn reading<'a>(
+    metadata: &'a Value,
+    assignee: Option<&str>,
+    is_caller: impl Fn(&str) -> bool,
+    holds: impl Fn(&str) -> bool,
+) -> (Holder, Authority<'a>) {
+    let holder = match assignee {
+        None => Holder::Nobody,
+        Some(id) if !id.is_empty() && is_caller(id) => Holder::Caller,
+        Some(_) => Holder::Other,
+    };
+    let authority = match metadata.get(AUTHORITY_ROLE_KEY).and_then(Value::as_str) {
+        None | Some("") => Authority::Unnamed,
+        Some(role) if holds(role) => Authority::Held(role),
+        Some(role) => Authority::NotHeld(role),
+    };
+    (holder, authority)
+}
 
 /// Today's three placement keys, as the projection of one audience.
 /// `assignee_id` is the step column the assignment query's individual
@@ -128,6 +169,72 @@ pub fn selectors_for(audience: &Audience) -> Selectors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_claim_authority_checks_use_the_shared_reading() {
+        for (source, name) in [
+            (
+                include_str!("http/steps.rs"),
+                "claimant_holds_authority_with_native",
+            ),
+            (
+                include_str!("station_claim.rs"),
+                "require_native_step_authority",
+            ),
+        ] {
+            let start = format!("fn {name}");
+            let (_, definition) = source.split_once(&start).expect("claim check exists");
+            let (definition, _) = definition
+                .split_once("\n}\n")
+                .expect("claim check ends at module scope");
+            assert!(
+                definition.contains("audience::reading("),
+                "{name} must read claim audience through the shared function"
+            );
+        }
+    }
+
+    #[test]
+    fn step_reading_preserves_holders_and_exact_roles() {
+        use serde_json::json;
+
+        let holders = [
+            (None, Holder::Nobody),
+            (Some("agent-caller"), Holder::Caller),
+            (Some("caller@example.test"), Holder::Caller),
+            (Some("agent-peer"), Holder::Other),
+            (Some(""), Holder::Other),
+        ];
+        let roles = [
+            (json!({}), Authority::Unnamed),
+            (json!({"authority_role":null}), Authority::Unnamed),
+            (json!({"authority_role":42}), Authority::Unnamed),
+            (json!({"authority_role":""}), Authority::Unnamed),
+            (json!({"authority_role":" "}), Authority::NotHeld(" ")),
+            (
+                json!({"authority_role":"engineering"}),
+                Authority::Held("engineering"),
+            ),
+            (
+                json!({"authority_role":"finance"}),
+                Authority::NotHeld("finance"),
+            ),
+        ];
+        for (assignee, holder) in holders {
+            for (metadata, authority) in &roles {
+                assert_eq!(
+                    reading(
+                        metadata,
+                        assignee,
+                        |id| matches!(id, "agent-caller" | "caller@example.test"),
+                        |role| role == "engineering",
+                    ),
+                    (holder, *authority),
+                    "assignee {assignee:?}, metadata {metadata}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_audience_is_exactly_one_of_four_shapes() {

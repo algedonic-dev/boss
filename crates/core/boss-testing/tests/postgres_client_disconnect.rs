@@ -2,7 +2,7 @@
 #[path = "support/postgres_disconnect_settings.rs"]
 mod postgres_disconnect_settings;
 use postgres_disconnect_settings::{
-    declared_settings, manifest_text, postgres_container, settings_in,
+    declared_settings, manifest_text, postgres_container, postgres_pod, settings_in,
 };
 
 /// Every setting the jobs database is started with, each declared ONCE here
@@ -48,8 +48,29 @@ const DECLARED: [(&str, &str); 13] = [
 /// 2026-10-29T21:14Z) made raising it from 1Gi REQUIRED before it lands: the
 /// pod declares no limit, so a pod using well over its request is among the
 /// first a node under memory pressure evicts, and shared_buffers alone is now
-/// 2GB. The manifest says how the number was checked against the nodes.
-const MEMORY_REQUEST: &str = "3Gi";
+/// 2GB. The manifest says how the number was checked against the nodes. It
+/// went from 3Gi to 4Gi with the /dev/shm volume below (34402c2f), whose
+/// pages are this pod's memory too.
+const MEMORY_REQUEST: &str = "4Gi";
+
+/// The size of the memory volume at /dev/shm, declared once here and held
+/// equal to the manifest. Without the mount a container gets 64 MiB there,
+/// and PostgreSQL puts every parallel query's shared segment in it: on
+/// 2026-12-15 production refused 720 resizes in nine hours, each a failed
+/// query (34402c2f). The manifest says how the number was chosen.
+const SHARED_MEMORY_LIMIT: &str = "1Gi";
+
+/// How long the kubelet lets PostgreSQL stop before it kills it, declared
+/// once here and held equal to the manifest, which says how the number was
+/// derived. Unset, it is 30 s: too short to write 2GB of shared_buffers to
+/// this volume, and a shutdown killed part-way is paid for as crash recovery
+/// at the next start (79160c15).
+const SHUTDOWN_GRACE_SECONDS: u64 = 180;
+
+/// What a replacement needs after the old pod is gone, inside the same
+/// rollout wait: 37 s from created to ready on 2026-11-16, volume attach
+/// included, and the rest for the recovery a killed shutdown leaves behind.
+const REPLACEMENT_START_SECONDS: u64 = 60;
 
 /// What a backend needs beyond shared memory, at least: 400 connections'
 /// private memory, work_mem sorts and autovacuum. A request that only just
@@ -81,6 +102,37 @@ fn memory_request_in(manifest: &str) -> Option<String> {
     container["resources"]["requests"]["memory"]
         .as_str()
         .map(str::to_owned)
+}
+
+/// The `sizeLimit` of the memory-backed volume mounted at /dev/shm, or why
+/// there is none. A disk-backed emptyDir is refused: it would lift the limit
+/// and put shared memory on the node's system disk. So is a volume with no
+/// `sizeLimit`, which may grow to the node's whole memory.
+fn shared_memory_limit_in(manifest: &str) -> Result<String, String> {
+    let container = postgres_container(manifest)?;
+    let mount = container["volumeMounts"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .find(|mount| mount["mountPath"] == "/dev/shm")
+        .ok_or("the postgres container mounts nothing at /dev/shm")?;
+    if mount["readOnly"] == true {
+        return Err("/dev/shm is mounted read-only".into());
+    }
+    let pod = postgres_pod(manifest)?;
+    let volume = pod["volumes"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .find(|volume| volume["name"] == mount["name"])
+        .ok_or("the /dev/shm mount names a volume the pod does not declare")?;
+    if volume["emptyDir"]["medium"] != "Memory" {
+        return Err("the /dev/shm volume is not a memory-backed emptyDir".into());
+    }
+    volume["emptyDir"]["sizeLimit"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "the /dev/shm volume declares no sizeLimit".into())
 }
 
 /// The schema files every database is built from, in no particular order.
@@ -183,12 +235,108 @@ fn postgres_requests_the_memory_declared_here() {
     );
 }
 
+#[test]
+fn postgres_has_a_bounded_memory_volume_at_dev_shm() {
+    assert_eq!(
+        shared_memory_limit_in(&manifest_text()).as_deref(),
+        Ok(SHARED_MEMORY_LIMIT)
+    );
+}
+
+/// Each way the volume can be declared and still not give the database the
+/// shared memory it needs, cut from the real manifest.
+#[test]
+fn a_dev_shm_volume_that_is_absent_unbounded_or_on_disk_is_refused() {
+    let manifest = manifest_text();
+    let mount = "            - {name: pg-shm, mountPath: /dev/shm}\n";
+    let volume = format!("emptyDir: {{medium: Memory, sizeLimit: {SHARED_MEMORY_LIMIT}}}");
+    for (from, to, why) in [
+        (mount, "", "mounts nothing at /dev/shm"),
+        (
+            mount,
+            "            - {name: other, mountPath: /dev/shm}\n",
+            "does not declare",
+        ),
+        (
+            mount,
+            "            - {name: pg-shm, mountPath: /dev/shm, readOnly: true}\n",
+            "read-only",
+        ),
+        (
+            volume.as_str(),
+            "emptyDir: {sizeLimit: 1Gi}",
+            "not a memory-backed",
+        ),
+        (
+            volume.as_str(),
+            "emptyDir: {medium: Memory}",
+            "no sizeLimit",
+        ),
+    ] {
+        assert_eq!(
+            manifest.matches(from).count(),
+            1,
+            "the anchor moved: {from}"
+        );
+        let refusal = shared_memory_limit_in(&manifest.replacen(from, to, 1))
+            .expect_err(&format!("{to:?} must be refused"));
+        assert!(refusal.contains(why), "{to:?}: {refusal}");
+    }
+}
+
+/// The pod's own grace period, or None when the server's 30 s applies.
+fn shutdown_grace_in(manifest: &str) -> Option<u64> {
+    postgres_pod(manifest).ok()?["terminationGracePeriodSeconds"].as_u64()
+}
+
+/// The seconds the converge waits for a replaced database to be ready.
+fn rollout_wait_seconds() -> u64 {
+    let source =
+        std::fs::read_to_string(boss_testing::repo_root().join("infra/forge/postgres-rollout.py"))
+            .expect("the PostgreSQL rollout is readable");
+    let waits: Vec<&str> = source
+        .lines()
+        .filter(|line| line.contains("'rollout', 'status', 'sts/postgres'"))
+        .collect();
+    let [wait] = waits.as_slice() else {
+        panic!("expected one PostgreSQL rollout wait, read {waits:?}");
+    };
+    wait.split_once("'--timeout=")
+        .and_then(|(_, rest)| rest.split_once("s'"))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .expect("the PostgreSQL rollout wait names its seconds")
+}
+
+#[test]
+fn postgres_is_given_the_declared_time_to_stop() {
+    assert_eq!(
+        shutdown_grace_in(&manifest_text()),
+        Some(SHUTDOWN_GRACE_SECONDS),
+        "the postgres pod must declare its termination grace"
+    );
+}
+
+/// The converge's wait starts at the patch, so it covers the old pod's
+/// shutdown as well as the new pod's start. A grace past it would have the
+/// converge call a slow, healthy shutdown a failure and roll back, which
+/// restarts the database a second time.
+#[test]
+fn the_converge_waits_longer_than_a_full_shutdown_and_a_start() {
+    let grace = shutdown_grace_in(&manifest_text()).expect("the pod declares its grace");
+    let wait = rollout_wait_seconds();
+    assert!(
+        wait >= grace + REPLACEMENT_START_SECONDS,
+        "the rollout wait ({wait} s) must cover the grace ({grace} s) and {REPLACEMENT_START_SECONDS} s to start"
+    );
+}
+
 /// shared_buffers is allocated at start and never given back, so a request
 /// below it plus a backend's working room makes the database an early
-/// eviction candidate by its own configuration. Raising shared_buffers past
-/// the request fails here, naming both numbers.
+/// eviction candidate by its own configuration. A full /dev/shm is this
+/// pod's memory as well. Raising either past the request fails here, naming
+/// the numbers.
 #[test]
-fn postgres_requests_more_memory_than_its_shared_buffers_need() {
+fn postgres_requests_more_memory_than_its_shared_memory_needs() {
     // Both numbers off the manifest, not the constants above: the relation
     // is the manifest's own, so it holds whatever the equality pins say.
     let shared_buffers = declared_settings()
@@ -198,9 +346,10 @@ fn postgres_requests_more_memory_than_its_shared_buffers_need() {
         .expect("shared_buffers is declared");
     let written = memory_request_in(&manifest_text()).expect("the database requests memory");
     let request = bytes(&written);
+    let shm = bytes(&shared_memory_limit_in(&manifest_text()).unwrap());
     assert!(
-        request >= shared_buffers + MEMORY_BEYOND_SHARED_BUFFERS,
-        "the request {written} must cover shared_buffers ({shared_buffers} bytes) plus {MEMORY_BEYOND_SHARED_BUFFERS} bytes"
+        request >= shared_buffers + shm + MEMORY_BEYOND_SHARED_BUFFERS,
+        "the request {written} must cover shared_buffers ({shared_buffers} bytes), /dev/shm ({shm} bytes) and {MEMORY_BEYOND_SHARED_BUFFERS} bytes more"
     );
 }
 

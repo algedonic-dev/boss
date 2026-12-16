@@ -27,6 +27,10 @@
 //!   /api/jobs/{id}/input-classifications`, `boss classify`). It binds the
 //!   packet id, the pointer and the value's sha256, so a changed value, a
 //!   copied entry or a new correction returns the value to REQUIRED.
+//!   A classification applies only when the publisher of that entry
+//!   resolves to a different principal from the executor. Job metadata
+//!   is open to operator classification only through a prefix on the
+//!   pinned row.
 //!
 //! The contract's own complete classification record is a MANDATORY
 //! original, or REQUIRED when the Workflow asks for that stronger form;
@@ -35,13 +39,15 @@
 //! Operators cannot demote structural facts ([`protected`]): reserved
 //! records (corrections, re-pins, the outcome, who opened it, the trust
 //! boundary, these classifications), the item's `description`, every `decided_*`
-//! decision, any field a correction names, and every value of a step the
-//! current step's predicate reads. When classes from several sources
+//! decision, any field a correction names, and every value of a direct
+//! or indirect prerequisite of a ready or active step. When classes from several sources
 //! apply, the STRONGEST wins, so no source can weaken another.
 //!
 //! Pure: the door in `http::jobs` and the CLI's renderer both call it over
 //! the same job JSON (the job GET's shape), so the server's refusal and the
 //! executor's START cannot disagree about which value a pointer names.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -52,6 +58,12 @@ pub const CONTRACT: &str = "execution-inputs/v1";
 
 /// The Workflow-row `metadata` key that declares [`CONTRACT`].
 pub const DECLARATION_KEY: &str = "execution_inputs";
+
+/// The admission record on an agent-run, separate from a row declaration.
+pub const RUN_RECORD_KEY: &str = DECLARATION_KEY;
+pub const RUN_RECORD_REFUSAL: &str = "execution_inputs on an agent-run is a first record; its retained value cannot be changed or removed";
+pub const EXPECTATION_REFUSAL: &str =
+    "worker_start_expectation is frozen after its schema-3 START binding";
 
 /// The reserved, append-only job-metadata key operator classifications
 /// live under. Written only through the classification door; creation and
@@ -328,6 +340,45 @@ pub fn resolve<'a>(job: &'a Value, pointer: &str) -> Option<&'a Value> {
 
 /// Why a value can never be classified below REQUIRED, if it cannot.
 pub fn protected(job: &Value, source: &Source) -> Option<String> {
+    protected_with_ancestors(job, source, &current_ancestors(&steps_of(job)))
+}
+
+fn blocked_by(step: &Value) -> impl Iterator<Item = &str> {
+    step.get("blocked_by")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn current_ancestors<'a>(steps: &[&'a Value]) -> HashSet<&'a str> {
+    let by_id: HashMap<_, _> = steps
+        .iter()
+        .copied()
+        .filter_map(|step| text(step, "id").map(|id| (id, step)))
+        .collect();
+    let mut pending: Vec<_> = steps
+        .iter()
+        .copied()
+        .filter(|step| matches!(text(step, "status"), Some("ready" | "active")))
+        .flat_map(blocked_by)
+        .collect();
+    let mut ancestors = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if ancestors.insert(id)
+            && let Some(&step) = by_id.get(id)
+        {
+            pending.extend(blocked_by(step));
+        }
+    }
+    ancestors
+}
+
+fn protected_with_ancestors(
+    job: &Value,
+    source: &Source,
+    ancestors: &HashSet<&str>,
+) -> Option<String> {
     match source {
         Source::Job { key } => {
             if PROTECTED_JOB_KEYS.contains(&key.as_str()) {
@@ -359,16 +410,7 @@ pub fn protected(job: &Value, source: &Source) -> Option<String> {
                      beside what it corrects"
                 ));
             }
-            let read_by_now = steps
-                .iter()
-                .filter(|s| matches!(text(s, "status"), Some("ready" | "active")))
-                .flat_map(|s| {
-                    s.get("blocked_by")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                        .unwrap_or_default()
-                })
-                .any(|upstream| ids.contains(&upstream));
+            let read_by_now = ids.iter().any(|id| ancestors.contains(id));
             read_by_now.then(|| {
                 format!(
                     "the current step's predicate reads step `{slug}`, so what it recorded may \
@@ -386,6 +428,8 @@ pub struct Declaration {
     pub contract: String,
     #[serde(default)]
     pub selectors: Vec<Selector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_classifiable_job_prefixes: Vec<String>,
 }
 
 /// One value the Workflow classifies, by exact pointer.
@@ -415,6 +459,15 @@ impl Declaration {
                  not implement (it implements `{CONTRACT}`)",
                 declared.contract
             ));
+        }
+        if declared
+            .operator_classifiable_job_prefixes
+            .iter()
+            .any(|prefix| prefix.trim().is_empty() || prefix.trim() != prefix)
+        {
+            return Err(
+                "operator_classifiable_job_prefixes must contain nonblank literal prefixes".into(),
+            );
         }
         let mut seen: Vec<&str> = Vec::new();
         for s in &declared.selectors {
@@ -620,8 +673,15 @@ impl Evaluation {
 /// closed: a value no source classifies is REQUIRED, and a classification
 /// that does not bind THIS packet's CURRENT value is not applied and is
 /// named in `unapplied`.
-pub fn evaluate(job: &Value, declared: &Declaration) -> Evaluation {
+pub fn evaluate(
+    job: &Value,
+    declared: &Declaration,
+    executor: &str,
+    agents: Option<&[Value]>,
+) -> Evaluation {
     let job_id = text(job_of(job), "id");
+    let executor = agents.and_then(|rows| classification_principal(rows, executor));
+    let ancestors = current_ancestors(&steps_of(job));
     let entries = job_of(job)
         .get("metadata")
         .and_then(|m| m.get(CLASSIFICATIONS_KEY))
@@ -648,8 +708,10 @@ pub fn evaluate(job: &Value, declared: &Declaration) -> Evaluation {
         } else if leaf.ambiguous {
             Some("two completed steps answer to its slug, so no pointer names it".to_string())
         } else {
-            protected(job, &leaf.source)
+            protected_with_ancestors(job, &leaf.source, &ancestors)
         };
+        let outside_operator_scope = matches!(&leaf.source, Source::Job { key }
+            if !declared.operator_classifiable_job_prefixes.iter().any(|prefix| key.starts_with(prefix)));
         let mut claims: Vec<(Class, String, String)> = Vec::new();
         if classification_record {
             claims.push((
@@ -689,12 +751,27 @@ pub fn evaluate(job: &Value, declared: &Declaration) -> Evaluation {
                 Some(Class::MandatoryOriginal | Class::AvailableHistorical)
             ) {
                 Some("its class is not one a classification records".to_string())
-            } else {
+            } else if fixed.is_some() {
                 fixed.clone()
+            } else if outside_operator_scope {
+                Some("the pinned Workflow does not authorize operator classification of this job key".into())
+            } else {
+                let classifier = agents
+                    .zip(text(e, "by"))
+                    .and_then(|(rows, by)| classification_principal(rows, by));
+                match (executor.as_ref(), classifier.as_ref()) {
+                    (Some(executor), Some(classifier)) if executor != classifier => None,
+                    (Some(_), Some(_)) => {
+                        Some("the classifier is this run's executing principal".into())
+                    }
+                    _ => Some(
+                        "the classifier and executing principal could not both be resolved".into(),
+                    ),
+                }
             };
             if let Some(why) = why_not {
                 out.unapplied.push(format!(
-                    "classification [{i}] of {} is not applied: {why}; the value is required",
+                    "classification [{i}] of {} is not applied: {why}",
                     leaf.pointer
                 ));
                 continue;
@@ -736,6 +813,41 @@ pub fn evaluate(job: &Value, declared: &Declaration) -> Evaluation {
         }
     }
     out
+}
+
+/// Classifiers must resolve to a registered seat or an employee identity.
+/// An unresolved login is never treated as a distinct principal.
+pub fn classification_principal(agents: &[Value], actor: &str) -> Option<String> {
+    let canonical = crate::agents::identity::canonical_actor(agents, actor).ok()?;
+    let employee = canonical
+        .strip_prefix("emp-")
+        .is_some_and(|id| !id.is_empty() && !id.contains('@'));
+    (employee
+        || agents
+            .iter()
+            .any(|row| row["id"].as_str() == Some(canonical.as_str())))
+    .then_some(canonical)
+}
+
+/// Verify the exact manifest before acknowledging START or reading its originals.
+pub fn verify_manifest_binding(record: &Value, expected: &Value) -> Result<(), String> {
+    let manifest = record
+        .get("manifest")
+        .filter(|value| value.is_array())
+        .ok_or("the execution_inputs record has no manifest array")?;
+    let computed = sha256_hex(&value_bytes(manifest));
+    let recorded = record["manifest_sha256"].as_str().unwrap_or("missing");
+    let anchor = expected["manifest_sha256"].as_str().unwrap_or("missing");
+    if record["contract"] != CONTRACT
+        || !start_expectation_valid(expected)
+        || recorded != computed
+        || anchor != computed
+    {
+        return Err(format!(
+            "execution input manifest binding disagrees: computed {computed}, run record {recorded}, building expectation {anchor}"
+        ));
+    }
+    Ok(())
 }
 
 /// A bounded run's building-step start expectation: the contract, the
@@ -815,9 +927,19 @@ mod tests {
 
     fn declared(selectors: Value) -> Declaration {
         Declaration::of_row(&json!({"metadata": {"execution_inputs": {
-            "contract": CONTRACT, "selectors": selectors }}}))
+            "contract": CONTRACT, "selectors": selectors,
+            "operator_classifiable_job_prefixes": ["old_observation", "note/"] }}}))
         .unwrap()
         .unwrap()
+    }
+
+    fn evaluate(job: &Value, declared: &Declaration) -> Evaluation {
+        super::evaluate(
+            job,
+            declared,
+            "agent-test",
+            Some(&[json!({"id":"agent-test"})]),
+        )
     }
 
     fn classify(job: &mut Value, pointer: &str, class: &str) -> Result<Value, Refusal> {
@@ -875,6 +997,106 @@ mod tests {
         ] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_current_step_keeps_indirect_ancestors_required() {
+        let mut job = packet();
+        job["steps"][1]["blocked_by"] = json!(["s-triage"]);
+        job["steps"][0]["blocked_by"] = json!(["s-design"]);
+        let e = evaluate(
+            &job,
+            &declared(json!([{
+                "pointer": "/steps/triage/metadata/evidence",
+                "class": "available_historical",
+                "purpose": "historical observation",
+            }])),
+        );
+        assert_eq!(
+            class_of(&e, "/steps/triage/metadata/evidence"),
+            Class::Required
+        );
+    }
+
+    #[test]
+    fn operator_job_metadata_needs_a_prefix_but_pinned_selectors_use_exact_pointers() {
+        let mut job = packet();
+        let pointer = "/metadata/old_observation";
+        classify(&mut job, pointer, "available_historical").unwrap();
+        let mut row = declared(json!([]));
+        row.operator_classifiable_job_prefixes.clear();
+        let evaluated = evaluate(&job, &row);
+        assert_eq!(class_of(&evaluated, pointer), Class::Required);
+        assert!(evaluated.unapplied[0].contains("pinned Workflow"));
+        row.selectors = vec![Selector {
+            pointer: pointer.into(),
+            class: Class::MandatoryOriginal,
+            purpose: "the exact current record".into(),
+        }];
+        assert_eq!(
+            class_of(&evaluate(&job, &row), pointer),
+            Class::MandatoryOriginal
+        );
+    }
+
+    #[test]
+    fn classifications_apply_only_when_the_seat_is_distinct_and_readable() {
+        let mut job = packet();
+        let pointer = "/metadata/old_observation";
+        classify(&mut job, pointer, "available_historical").unwrap();
+        let row = declared(json!([]));
+        let agents = [
+            json!({"id":"agent-executor","aliases":["executor@example.invalid"]}),
+            json!({"id":"agent-other","aliases":["other@example.invalid"]}),
+        ];
+        for (classifier, snapshot, class) in [
+            (
+                "executor@example.invalid",
+                Some(agents.as_slice()),
+                Class::Required,
+            ),
+            (
+                "unknown@example.invalid",
+                Some(agents.as_slice()),
+                Class::Required,
+            ),
+            ("emp-david", None, Class::Required),
+            (
+                "emp-david",
+                Some(agents.as_slice()),
+                Class::AvailableHistorical,
+            ),
+            (
+                "other@example.invalid",
+                Some(agents.as_slice()),
+                Class::AvailableHistorical,
+            ),
+        ] {
+            job["metadata"][CLASSIFICATIONS_KEY][0]["by"] = json!(classifier);
+            let e = super::evaluate(&job, &row, "agent-executor", snapshot);
+            assert_eq!(class_of(&e, pointer), class, "{classifier}");
+            assert_eq!(e.unapplied.is_empty(), class != Class::Required);
+        }
+    }
+
+    #[test]
+    fn a_manifest_matches_both_the_run_record_and_the_building_expectation() {
+        let manifest = json!([{"number":1}]);
+        let expected = start_expectation("START bytes", &manifest, 15);
+        let mut record = json!({
+            "contract": CONTRACT,
+            "manifest": manifest,
+            "manifest_sha256": expected["manifest_sha256"],
+        });
+        assert!(verify_manifest_binding(&record, &expected).is_ok());
+        record["manifest"] = json!([{"number":2}]);
+        assert!(verify_manifest_binding(&record, &expected).is_err());
+        record["manifest_sha256"] = json!(sha256_hex(&value_bytes(&record["manifest"])));
+        assert!(
+            verify_manifest_binding(&record, &expected)
+                .unwrap_err()
+                .contains("building expectation")
+        );
     }
 
     #[test]

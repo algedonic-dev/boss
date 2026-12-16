@@ -1,0 +1,107 @@
+# 0697c8fe, slice 2, approved in 39bae465 Q3. This row stays outside the
+# platform seed bundle. A workflow hold alone cannot stop a new kind
+# from being seeded. Promotion needs the reviewed evidence writers and
+# the owner's deliberate registry import and publish.
+[[workflow]]
+kind = "admit-a-tunnel-machine-key"
+label = "Admit a tunnel machine key"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "One record per tunnel machine. Keep the filer's public proposal, the exact hub and forge lines, the human's signed decision, and audit evidence of placement and retirement."
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", owner_role = "platform-admin" }
+
+[[workflow.step]]
+title = "propose"
+kind = "task"
+ready_when = "true"
+title_template = "Propose the machine's public recovery key"
+metadata_defaults = { procedure = "Give the machine's name, the overlay address from its registered peer entry, and only the public half of the key generated on that machine. Keep the private key on the machine. The filer supplies these values. They do not establish the machine's identity or authorize access." }
+fields = [
+  { name = "machine_name", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "overlay_address", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "public_key", field_type = "non-empty-string", required = true, filled_by = "filer" },
+]
+
+[[workflow.step]]
+title = "render"
+kind = "task"
+ready_when = "steps.propose.done"
+title_template = "Record the restricted hub and forge proposals"
+audience = { role = "platform-admin" }
+# Writer reservation only. This slice provisions no such rule.
+metadata_defaults = { written_by = "rule:render-tunnel-machine-key-proposal", procedure = "Require a successful recorded hub-to-forge reach result for the selected target and a valid public key. Missing or untrusted evidence leaves this step open. Record the exact restricted hub and forge lines and their common fingerprint. Supply those same three values on enroll before completing render." }
+fields = [
+  { name = "reach_receipt", field_type = "non-empty-string", required = true },
+  { name = "hub_authorized_keys_line", field_type = "non-empty-string", required = true },
+  { name = "forge_authorized_keys_line", field_type = "non-empty-string", required = true },
+  { name = "fingerprint", field_type = "non-empty-string", required = true },
+]
+
+[[workflow.step]]
+title = "enroll"
+kind = "sign-off"
+ready_when = "steps.render.done"
+title_template = "Sign the exact hub and forge enrollment"
+authority_role = "platform-admin"
+assurance_required = "presence"
+sign_offs_required = ["platform-admin"]
+metadata_defaults = { human_only = true, written_by = "rule:render-tunnel-machine-key-proposal", human_presentation = { ask = "Decide on both exact recovery-key lines for this machine", why_person = "Your passkey binds both lines and the fingerprint after you independently read the machine's key.", action = "Compare the machine's fingerprint and review both exact lines", after = "Approval opens placement verification when the signed proposal matches. Rejection opens withdrawal after an absence audit.", evidence = "current-step" }, procedure = "David runs ssh-keygen -lf against the key's public file on the machine itself. Compare that output with fingerprint on this step and on the completed render step. Compare hub_authorized_keys_line and forge_authorized_keys_line in full with the completed render step. The hub line must restrict access to the measured forge SSH target. The forge line must restrict access to the recovery-kit reader. If the reach receipt, either restricted line, or fingerprint evidence is absent, different, or untrustworthy, reject and record the reason in enrollment_record without placing either line. Withdrawal then requires evidence that both proposed entries are absent. The filer's public key is an unverified proposal. In the live protocol David places both reviewed lines by hand before signing approval and records the placement in enrollment_record. This staged row confers no permission to place a line." }
+# As in the deposit-key contracts, supply comes after filing. Declaring
+# both context slots also brings them under the proposal writer reservation.
+fields = [
+  { name = "hub_authorized_keys_line", field_type = "non-empty-string", required = false, filled_by = "filer" },
+  { name = "forge_authorized_keys_line", field_type = "non-empty-string", required = false, filled_by = "filer" },
+  { name = "fingerprint", field_type = "non-empty-string", required = false, filled_by = "filer" },
+  { name = "context_md", field_type = "string", required = false, filled_by = "filer" },
+  { name = "sign_off_context", field_type = "string", required = false, filled_by = "filer" },
+  { name = "decision", field_type = "approved|rejected", required = true, filled_by = "executor" },
+  { name = "enrollment_record", field_type = "non-empty-string", required = true, filled_by = "executor" },
+]
+
+[[workflow.step]]
+title = "verify"
+kind = "task"
+# The approval surface completes both approval and rejection. Match the
+# recorded decision and the original proposal before asking for evidence.
+ready_when = '''
+steps.render.done AND steps.enroll.done
+AND steps.enroll.metadata.decision = "approved"
+AND NOT steps.retire.done
+AND steps.render.metadata.reach_receipt != null AND steps.render.metadata.reach_receipt > ""
+AND steps.enroll.metadata.hub_authorized_keys_line != null
+AND steps.enroll.metadata.hub_authorized_keys_line = steps.render.metadata.hub_authorized_keys_line
+AND steps.enroll.metadata.forge_authorized_keys_line != null
+AND steps.enroll.metadata.forge_authorized_keys_line = steps.render.metadata.forge_authorized_keys_line
+AND steps.enroll.metadata.fingerprint != null
+AND steps.enroll.metadata.fingerprint = steps.render.metadata.fingerprint
+'''
+title_template = "Record audit evidence of both enrolled lines"
+audience = { role = "platform-admin" }
+metadata_defaults = { human_only = true, human_presentation = { ask = "Confirm both hosts carry the signed entries", why_person = "A person must compare the two actual entries with the signed proposal.", action = "Read the recorded audit evidence from both hosts", after = "Verified enrollment can be retired after both entries are audited absent.", evidence = "current-step" }, procedure = "David records the machine-run audit evidence that both hosts carry the exact signed lines. An unreadable host, missing evidence, or a difference leaves verification open. Use withdrawal if the enrollment is being ended before verification." }
+fields = [{ name = "placement_audit_receipt", field_type = "non-empty-string", required = true }]
+
+[[workflow.step]]
+title = "retire"
+kind = "task"
+ready_when = "steps.enroll.done"
+title_template = "Record audit evidence of both proposed entries absent"
+authority_role = "platform-admin"
+metadata_defaults = { human_only = true, human_presentation = { ask = "Confirm that this machine's proposed entries are absent", why_person = "A person must reconcile the proposal with evidence from both hosts before the record can close.", action = "Read the recorded absence audit for both hosts", after = "Verified enrollments close as retired. Rejected or unverified enrollments close as withdrawn.", evidence = "current-step" }, procedure = "David records an audit receipt only when machine-run evidence shows the entries for this proposal absent on both hosts. This can retire a verified enrollment or withdraw a rejected or unverified one. The audit covers both exact proposed entries even when no placement was recorded. An unreadable host or incomplete evidence leaves the packet open." }
+fields = [{ name = "retirement_audit_receipt", field_type = "non-empty-string", required = true }]
+
+[[workflow.step]]
+title = "retired"
+kind = "outcome"
+ready_when = "steps.retire.done AND steps.verify.done"
+title_template = "Tunnel machine key retired"
+terminal = { outcome = "retired" }
+metadata_defaults = { outcome_kind = "completed" }
+
+[[workflow.step]]
+title = "withdrawn"
+kind = "outcome"
+ready_when = "steps.retire.done AND NOT steps.verify.done"
+title_template = "Tunnel machine key enrollment withdrawn"
+terminal = { outcome = "withdrawn" }
+metadata_defaults = { outcome_kind = "withdrawn" }

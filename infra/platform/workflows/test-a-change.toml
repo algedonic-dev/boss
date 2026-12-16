@@ -1,0 +1,234 @@
+# ---------------------------------------------------------------------------
+# test-a-change — the Testing station's admission protocol (backlog
+# 4d416279, design ac03ddee position 5, revised by design d3870570).
+# The second station protocol, after marshal-a-car: a packet routed to
+# the gates station is admitted with this protocol as a FRAME (074cb7c8)
+# and pops one of four outcomes, each with the fields its return
+# contract (dbcc0fed) names. The pop writes those fields onto the packet
+# as `return_output.<name>`.
+#
+# THE FOUR WAYS OUT, as 4d416279 names them:
+#   green   {receipt, verdict, sha}           — the change passed
+#   red     {receipt, verdict, failed-checks} — the CHANGE failed, and
+#                                               the checks it failed are
+#                                               NAMED
+#   refused {reason}  — the gate judged nothing about the change and said
+#                       why (a disk floor, a lint that could not answer,
+#                       a stalled drive): an outcome of its own, never a
+#                       red, so the parent strikes no car for it
+#   lost    {reason}  — the environment died before it said anything
+#
+# `failed` IS NOT ALWAYS `red` (review 5ac22fdd F1). gate-run records
+# beside the word whether the change or the equipment failed
+# (boss_jobs::failure_facts, c02fc3b3), and only the change's own failure
+# is a red. `test` takes both facts with the verdict, copied from the
+# gate-run's record by boss_jobs::gate_answers, and the predicates below
+# choose:
+#
+#   gate-run verdict   facts beside it           outcome
+#   green              neither                   green
+#   green              either                    refused: the two halves of
+#                                                the record disagree, so it
+#                                                is no evidence of a pass
+#   failed             a product defect, alone   red, naming the defect's
+#                      or beside a fault         checks
+#   failed             an equipment fault only   refused, in the fault's
+#                                                own words
+#   refused            any                       refused
+#   lost               any                       lost
+#   withdrawn          —                         none, see below
+#
+# An equipment fault is `refused` and not `lost` because the gate did
+# speak: it left a receipt, and what it says is that nothing was judged.
+# `lost` stays the word for silence, so it keeps meaning a dead runner.
+# A run from before the facts were recorded carries neither; the same
+# definition reads them from its receipt, so it is never a red on its
+# word alone.
+#
+# `return_output.verdict` is the gate-run's own word on every outcome, so
+# a refused change can carry `failed`. The outcome says whether a change
+# failed; that word does not.
+#
+# `withdrawn`, gate-run's fifth verdict, is NOT a way out. Nothing ran,
+# so nothing was tested: the frame stays at `test` for the next run.
+#
+# A CHANGE MAY COME BACK (review 5ac22fdd F3): a red once repaired, a
+# refused or lost one when it is tested again. Each return takes the
+# station's earlier outcome off the packet with the pop that writes its
+# own (station_returns::outputs_of_the_last_visit), so a red's
+# `failed-checks` never stands beside a later green. The earlier values
+# stay on that visit's steps and in the log.
+#
+# ONE PROTOCOL, BOTH LANES (d3870570: single changes and assembled trains
+# are tested at one station). A car and a train are both tested by a
+# gate-run and both come back with the same four words, so neither this
+# protocol nor its contract names a lane.
+#
+# EVERY WORK STEP IS A HAND-OFF, NEVER A PLACE. Each is fulfilled by the
+# gate-run the runner executes, which is the machine's work order and the
+# one packet that takes a bay. A step that stood here by `at`, or through
+# its owner, would put the car in the gates queue beside its own gate-run
+# and count one test twice; `fulfilled_by` is what keeps it out
+# (station_queue::step_addressed_in).
+#
+# THE EVIDENCE IS SPLIT ACROSS STEPS because the publish lint credits a
+# contract field only to a REQUIRED field of a step its terminal cannot
+# skip. A refusal has no tested head, so one step holding every field
+# could require none of them.
+#
+# THE RECEIPT STAYS ON THE GATE-RUN. What the pop writes is in every
+# later state event of the packet, and a receipt is 74 to 85 KB. So
+# `receipt` is {gate_run, verdict, head}, and a red's `fails` beside them:
+# the gate-run it names keeps the whole (boss_jobs::gate_answers has the
+# measurement).
+#
+# A GREEN BRINGS THE CAR ITS PARK INTENT. The gate-run keeps what `boss
+# gate` was asked to park, and the verdict's reader writes it on the car
+# after `test` and before `judged`: the whole receipt as `regate_receipt`,
+# the proof, the hold, the item and the editor, the same writes a re-gate
+# of a docked car makes. So the hold is on the car before the parent can
+# route its green. Intent the car cannot take, and a car's green launched
+# with none, complete nothing: the frame stays at `test` for the next
+# launch. A train's gate parks nothing.
+#
+# THE ANSWER IS THE CHANGE'S OWN. `boss gate` stamps the `test` step with
+# its gate-run and head, the gate-run's `fulfils` edge names the step, and
+# the dispatcher's verdict reader (jobs.auto-park) completes the steps
+# only while that stamp, the branch and the tested commit agree
+# (boss_jobs::testing_frame).
+#
+# A pop is refused while a value this station returned stands edited on
+# the packet, so a green never stands beside a red's checks (d3893154).
+#
+# NOT YET (recorded on 4d416279). Nothing routes a packet here, so this
+# row admits nothing on deploy, and gate-run, its runner and receipts,
+# and ship-a-change's own `gate` step are what test every car and train,
+# unchanged. Still to build, in order:
+#   1. the machine relaunch of a lost gate, which takes over only a car's
+#      own `gate` step;
+#   2. Engineering's routing of the four outcomes, then a ship-a-change
+#      version that goes to the station instead of its `gate` step;
+#   3. gate-run's own owner, engineering today, and the assembled-train
+#      lane with forge CI.
+#
+# `reason` IS ADMISSION'S NAME TOO (marshal-a-car's `refused`), so a packet
+# that still holds admission's cannot return refused or lost from here.
+# EDITING THE NAME IN `returns` IS NOT THE REPAIR: the publish door refuses
+# every changed contract while Engineering has no live routes, and with
+# them it still refuses to take a required field off an outcome that stays
+# (gate_return_transition in registry.rs). The road it leaves is a new
+# OUTCOME, routed by the parent first, with a field of its own name. So one
+# of the two protocols takes it in a publication of its own, after the
+# first route set names it. Edited here sooner, the unattended publish of
+# this row would be refused.
+#
+# THE FIRST ENGINEERING ROUTES CANNOT LEAVE THIS PROTOCOL OUT (review
+# 5ac22fdd F2). From the moment the gates row declares `admits_with`,
+# station_routes refuses any Engineering route set that does not route
+# green, red, refused AND lost from the gates station, and Engineering
+# has no contract to return through, so each needs a child station to go
+# to. That holds for a set written only for admission's outcomes: its
+# author chooses these four destinations in that same publication.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "test-a-change"
+label = "Test a change"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "The Testing station's admission protocol: a gate-run tests the change, and the frame returns green with its receipt, verdict and tested commit, red naming the checks the change failed, or refused or lost with the reason nothing was judged, for the parent station to route."
+metadata = { owner = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "green", required_fields = ["return_output.receipt", "return_output.verdict", "return_output.sha"] }, { outcome = "red", required_fields = ["return_output.receipt", "return_output.verdict", "return_output.failed-checks"] }, { outcome = "refused", required_fields = ["return_output.reason"] }, { outcome = "lost", required_fields = ["return_output.reason"] }] }, packet_outputs = [{ step = "test", field = "verdict", packet_field = "return_output.verdict" }, { step = "judged", field = "receipt", packet_field = "return_output.receipt" }, { step = "judged", field = "sha", packet_field = "return_output.sha" }, { step = "name-failures", field = "failed_checks", packet_field = "return_output.failed-checks" }, { step = "unjudged", field = "reason", packet_field = "return_output.reason" }] }
+
+# The verdict words are gate-run's own, less `withdrawn`, held equal to
+# its enum by
+# `the_protocol_takes_every_verdict_a_gate_can_leave_but_a_withdrawal`.
+# The two facts keep gate-run's names and shapes. A predicate cannot ask
+# whether an object is there, so the rows below read a member the fact
+# always carries: `product_defect.entries`, a count from 0, and
+# `equipment_fault.kind`, a word. An absent one orders against nothing
+# and reads false.
+[[workflow.step]]
+title = "test"
+kind = "task"
+ready_when = "true"
+title_template = "Tested by its gate"
+authority_role = "platform-admin"
+metadata_defaults = { fulfilled_by = "gate-run", procedure = "Answered by the gate-run that tests this change, never by hand. `verdict` is that gate-run's own word, and `equipment_fault` and `product_defect` are the facts it recorded beside it, each copied when it is there. A withdrawn run judged nothing and does not complete this step; the next run does." }
+fields = [
+  { name = "verdict", field_type = "green|failed|refused|lost", required = true },
+  { name = "equipment_fault", field_type = "object" },
+  { name = "product_defect", field_type = "object" },
+]
+
+# A gate that judged leaves its receipt and the commit it tested, green
+# or red alike. It judged when it is green with no failure fact beside
+# it, or failed with a product defect; `unjudged` below is every other
+# way `test` can be done, so one of the two always opens.
+[[workflow.step]]
+title = "judged"
+kind = "task"
+ready_when = 'steps.test.done AND ((steps.test.metadata.verdict = "failed" AND steps.test.metadata.product_defect.entries >= 0) OR (steps.test.metadata.verdict = "green" AND NOT (steps.test.metadata.product_defect.entries >= 0) AND NOT (steps.test.metadata.equipment_fault.kind > "")))'
+title_template = "Copy the receipt"
+authority_role = "platform-admin"
+metadata_defaults = { fulfilled_by = "gate-run", procedure = "Copied from the gate-run, never retyped. `receipt` names the gate-run that holds the whole receipt, with its verdict and the `head` it tested, and for a red its `fails`; `sha` is the full commit the receipt's `head` names." }
+fields = [
+  { name = "receipt", field_type = "non-empty-string", required = true },
+  { name = "sha", field_type = "non-empty-string", required = true },
+]
+
+# A verdict names what failed (CLAUDE.md, Diagnosis): a red with no
+# check named cannot leave the station.
+[[workflow.step]]
+title = "name-failures"
+kind = "task"
+ready_when = 'steps.judged.done AND steps.test.metadata.verdict = "failed"'
+title_template = "Name the checks that failed"
+authority_role = "platform-admin"
+metadata_defaults = { fulfilled_by = "gate-run", procedure = "`failed_checks` names every check of the gate-run's `product_defect`, comma-separated, in the receipt's own names; a check only the equipment failed is not one of them. A defect that names no check says so, with its own reason." }
+fields = [
+  { name = "failed_checks", field_type = "non-empty-string", required = true },
+]
+
+[[workflow.step]]
+title = "unjudged"
+kind = "task"
+ready_when = 'steps.test.done AND (steps.test.metadata.verdict = "refused" OR steps.test.metadata.verdict = "lost" OR (steps.test.metadata.verdict = "failed" AND NOT (steps.test.metadata.product_defect.entries >= 0)) OR (steps.test.metadata.verdict = "green" AND (steps.test.metadata.product_defect.entries >= 0 OR steps.test.metadata.equipment_fault.kind > "")))'
+title_template = "Say why it was not judged"
+authority_role = "platform-admin"
+metadata_defaults = { fulfilled_by = "gate-run", procedure = "`reason` is why the gate judged nothing about this change: the `why` of the equipment fault it recorded, which for a refusal quotes its `refused_because`, or that a green's record holds a failure beside it." }
+fields = [
+  { name = "reason", field_type = "non-empty-string", required = true },
+]
+
+[[workflow.step]]
+title = "green"
+kind = "outcome"
+ready_when = 'steps.judged.done AND steps.test.done AND steps.test.metadata.verdict = "green"'
+title_template = "Tested green"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "green" }
+
+[[workflow.step]]
+title = "red"
+kind = "outcome"
+ready_when = 'steps.name-failures.done AND steps.judged.done AND steps.test.done AND steps.test.metadata.verdict = "failed"'
+title_template = "Tested red"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "red" }
+
+[[workflow.step]]
+title = "refused"
+kind = "outcome"
+ready_when = 'steps.unjudged.done AND steps.test.done AND steps.test.metadata.verdict != "lost"'
+title_template = "The gate judged nothing about the change"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "refused" }
+
+[[workflow.step]]
+title = "lost"
+kind = "outcome"
+ready_when = 'steps.unjudged.done AND steps.test.done AND steps.test.metadata.verdict = "lost"'
+title_template = "The gate was lost"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "lost" }

@@ -87,6 +87,7 @@ authority_role = "platform-admin"
 [[workflow.step]]
 title = "measure"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.opened.done"
 title_template = "Measure {metadata.host} before touching it"
 authority_role = "platform-admin"
@@ -100,6 +101,7 @@ fields = [
 [[workflow.step]]
 title = "back-up"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.measure.done"
 title_template = "A restorable copy exists of what only {metadata.host} holds"
 authority_role = "platform-admin"
@@ -113,6 +115,7 @@ fields = [
 [[workflow.step]]
 title = "reclaim"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.measure.done"
 title_template = "Reclaim what does not need to be carried across"
 authority_role = "platform-admin"
@@ -124,6 +127,7 @@ fields = [
 [[workflow.step]]
 title = "quiesce"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.back-up.done"
 title_template = "Hold the work aimed at {metadata.host}"
 authority_role = "platform-admin"
@@ -137,6 +141,7 @@ fields = [
 [[workflow.step]]
 title = "install"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.quiesce.done AND steps.reclaim.done"
 title_template = "Install the disk on {metadata.host}"
 authority_role = "platform-admin"
@@ -153,6 +158,7 @@ fields = [
 [[workflow.step]]
 title = "verify-capacity"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.install.done"
 title_template = "The new capacity is real on {metadata.host}"
 authority_role = "platform-admin"
@@ -169,6 +175,7 @@ fields = [
 [[workflow.step]]
 title = "commission"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.verify-capacity.done AND steps.install.metadata.method = \"add\""
 title_template = "Turn the new device into capacity on {metadata.host}"
 authority_role = "platform-admin"
@@ -182,6 +189,7 @@ fields = [
 [[workflow.step]]
 title = "verify-identity"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.verify-capacity.done"
 title_template = "Everything {metadata.host} held is still there"
 authority_role = "platform-admin"
@@ -194,6 +202,7 @@ fields = [
 [[workflow.step]]
 title = "verify-work"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 # Waits for `commission` when there was one: on an additive install
 # the real work runs against services whose data has just moved, so
 # proving it BEFORE the move proves the wrong tree.
@@ -208,6 +217,7 @@ fields = [
 [[workflow.step]]
 title = "release"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.verify-work.done"
 title_template = "Release the hold on work aimed at {metadata.host}"
 authority_role = "platform-admin"
@@ -219,6 +229,7 @@ fields = [
 [[workflow.step]]
 title = "retain-rollback"
 kind = "task"
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 ready_when = "steps.release.done AND steps.install.metadata.method != \"add\""
 title_template = "The old disk is retained until a stated date"
 authority_role = "platform-admin"

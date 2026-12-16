@@ -187,6 +187,10 @@ fn environment_of(doc: &Value) -> Result<Value, String> {
     {
         tmd.remove("creationTimestamp");
     }
+    // The NODE a request is bound to is not its environment (design
+    // f0a10a23 car 2, as amended 2026-12-10): a car's gate bound to w-4 at
+    // submission vouches for the same run as the train's unbound preview.
+    crate::gate::node_binding::unbind(&mut v);
     for list in ["initContainers", "containers"] {
         let Some(cs) = v
             .pointer_mut(&format!("/spec/template/spec/{list}"))
@@ -312,6 +316,20 @@ pub(crate) fn launch_refusals(
              train gate",
             env_values(&train_doc, "GATE_MODE")
         ));
+    }
+    // A side bound to a node mounts its host's claim and runs with its
+    // host's GATE_DISK (car 5; its floor is already unbound): aligned to the other
+    // side's when only one is bound (design f0a10a23 car 2, as amended
+    // 2026-12-10), so the node, and nothing else, is set aside.
+    let (mut car_env, mut train_env) = (car_env, train_env);
+    use crate::gate::node_binding::{align_claim, bound_node};
+    match (
+        bound_node(&car_doc).is_some(),
+        bound_node(&train_doc).is_some(),
+    ) {
+        (true, false) => align_claim(&mut car_env, &train_env),
+        (false, true) => align_claim(&mut train_env, &car_env),
+        _ => {}
     }
     let mut paths = Vec::new();
     differing(&train_env, &car_env, "", &mut paths);
@@ -1174,6 +1192,85 @@ mod tests {
         let s = assess(&i, now());
         assert!(s.qualified() && !s.binds());
         assert_eq!(s.record["decision"], "would reuse");
+    }
+
+    /// THE NODE IS NOT THE ENVIRONMENT (design f0a10a23 car 2, as amended
+    /// 2026-12-10): a car's gate bound to w-4 at submission, on w-4's
+    /// claim, gives the run the same environment as the train's unbound
+    /// preview, so the comparison does not refuse on the binding — and
+    /// anything else that differs is still refused.
+    #[test]
+    fn a_car_request_bound_to_a_node_compares_as_the_unbound_preview() {
+        // Both fixture sides given the manifest's required term (no control
+        // plane) and its gate volume, as gate-runner.yaml renders them.
+        let shaped = |text: String| {
+            let mut doc: Value = serde_json::from_str(&text).unwrap();
+            let spec = &mut doc["spec"]["template"]["spec"];
+            spec["affinity"] = json!({"nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                    {"matchExpressions": [{"key": "node-role.kubernetes.io/control-plane",
+                        "operator": "DoesNotExist"}]}]}}});
+            let has_gate_disk = spec["volumes"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|v| v["name"] == "gate-disk"));
+            if !has_gate_disk {
+                spec["volumes"] = json!([{"name": "gate-disk",
+                    "persistentVolumeClaim": {"claimName": "gate"}}]);
+            }
+            // The gate container's GATE_DISK=required, which a binding sets
+            // to its host's kind (car 5).
+            for c in spec["initContainers"].as_array_mut().unwrap() {
+                if c["name"] == "gate" {
+                    c["env"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"name": "GATE_DISK", "value": "required"}));
+                }
+            }
+            doc
+        };
+        let preview = shaped(train_launch_text());
+        let unbound = shaped(car_launch_text());
+        let mut bound = unbound.clone();
+        // w-4 as car 5 declares it: its claim, and a shared-scratch disk
+        // whose kind and floor ride the gate's env — the binding too.
+        crate::gate::node_binding::bind(
+            &mut bound,
+            &crate::gate::node_binding::GateHost {
+                node: "w-4".into(),
+                claim: "gate-w-4".into(),
+                capacity: 1,
+                first: 3,
+                disk: crate::gate::node_binding::HostDisk::SharedScratch {
+                    min_free_gb: 7,
+                    keep_free_pct: 30,
+                },
+            },
+        )
+        .unwrap();
+        assert_ne!(bound, unbound);
+        assert!(
+            bound.to_string().contains("GATE_HOST_KEEP_FREE_PCT"),
+            "the bound side carries the host's floor"
+        );
+        let r = receipt();
+        let (t, c, g) = (train(), car(&r), gate_run(&r));
+        let judge = |car_doc: &Value| {
+            let text = car_doc.to_string();
+            let mut g2 = g.clone();
+            let sha = sha256_hex(text.as_bytes());
+            g2["metadata"]["gate_launch_intent"]["sha256"] = json!(sha);
+            g2["metadata"]["_immutable_metadata"]["gate_launch_intent"]["sha256"] = json!(sha);
+            let mut i = inputs(&t, &c, &g2, &[]);
+            i.car_launch = Observed::Known(text);
+            i.train_launch = Observed::Known(preview.to_string());
+            assess(&i, now()).refusals
+        };
+        assert_eq!(judge(&unbound), Vec::<String>::new());
+        assert_eq!(judge(&bound), Vec::<String>::new(), "the node is set aside");
+        let mut other = bound.clone();
+        other["spec"]["activeDeadlineSeconds"] = json!(1);
+        assert!(!judge(&other).is_empty(), "anything else still differs");
     }
 
     /// AN `--auto` CAR GREEN CARRIES ITS ONE-CAR TRAIN (backlog 2647cf38,

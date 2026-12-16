@@ -39,6 +39,17 @@
 //! relapses. A redelivered firing names the episode it named the first
 //! time, so the append is idempotent (correctness protocol, property 4).
 //!
+//! A CLOSE ANSWERS FOR WHAT THE ALARM HELD, for a watch that says what
+//! that was (backlog e83a95c6). Closing re-armed the two nomination
+//! watches at once: one idle set was filed three times in 35 minutes on
+//! 2026-12-01, and a pin alarm closed at 06:04:38Z on 2026-12-14 was back
+//! at 06:05:11Z. Such a watch records a fingerprint of its set
+//! ([`HELD_SET`]) and, before it files, asks whether the newest closed
+//! alarm on the subject named the same set inside the rule's
+//! [`REFILE_HOURS`] ([`answered`]). A changed set files at once, and so
+//! does an alarm that had been read RECOVERED: its condition ended, so
+//! this one is another. Any read that does not show the answer files.
+//!
 //! WHAT IS STRICTER STAYS STRICTER. Three handlers dedup over EVERY
 //! status, one alarm per subject ever (`jobs.agent_step_overdue`,
 //! `jobs.flight_overdue`, `jobs.receipt_overdue`); three file per request, a subject that
@@ -53,14 +64,16 @@
 //! against `boss_jobs::packet_budget::BUDGET`, the line past which a
 //! write that grows a packet is refused.
 
-use boss_dispatcher::rules::handler::HandlerError;
+use boss_dispatcher::rules::expr::Value as Arg;
+use boss_dispatcher::rules::handler::{HandlerError, arg};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Hold, complete_step, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
-    post_json, post_json_minted_id, recovery_note, relapse_patch, retraction, told_recovered,
-    with_note, withdrawal_fields, write_json,
+    Hold, Judged, complete_step, get_row, held_evidence, hold, hold_end_note, hold_note,
+    hold_priority, jobs_where_slim, merge_while_unchanged, post_json, post_json_minted_id,
+    recovery_note, relapse_patch, retraction, told_recovered, with_note, withdrawal_fields,
+    write_json,
 };
 
 /// How many times the item's condition has occurred: 1 when filed.
@@ -76,9 +89,16 @@ pub const LOG_KEEP: usize = 10;
 /// The most evidence one log entry carries, in bytes.
 pub const EVIDENCE_BYTES: usize = 1024;
 
+/// The fingerprint of what the alarm held when it was last written
+/// ([`held_set`]): fixed in size, however long the set is.
+pub const HELD_SET: &str = "held_set";
+/// The rule arg that bounds how long a closed alarm answers for its set,
+/// in whole hours. A row that declares none re-arms on every close.
+pub const REFILE_HOURS: &str = "refile_hours";
+
 /// The keys this module writes on an alarm. They are the filer's own,
 /// so a judge that closes only an item "nobody has written on"
-/// (`verdict_streak::withdrawal`) counts them as its own writes.
+/// (`common::withdrawal`) counts them as its own writes.
 pub const OWN_KEYS: [&str; 4] = [OCCURRENCES, LAST_SEEN, LAST_EPISODE, OCCURRENCE_LOG];
 
 /// The filing handlers whose dedup is STRICTER than one open item per
@@ -180,6 +200,130 @@ pub fn open_item<'a>(rows: &'a [Value], key: &str, subject: &str) -> Option<&'a 
                 .and_then(Value::as_str)
                 == Some(subject)
     })
+}
+
+/// PURE: the packet a CLOSED alarm was answered as a duplicate of — the
+/// `duplicate_of` a step records beside a `duplicate` disposition (`boss
+/// triage <alarm> duplicate --of <packet>` writes both, the id resolved
+/// whole) — or `None` for an open alarm, another answer, or a duplicate
+/// that names nothing.
+///
+/// A duplicate close is not a fix (module doc: a recurrence after a FIX
+/// is a new fact), so a filer may hold its next occurrence while the
+/// original stands; what else the hold requires is the filer's to say
+/// (backlog 1f4fe3a0, `jobs.changes_repair_watch`).
+pub fn duplicate_of(alarm: &Value) -> Option<&str> {
+    if alarm.get("status").and_then(Value::as_str) != Some("closed") {
+        return None;
+    }
+    alarm
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.get("metadata"))
+        .filter(|m| m.get("disposition").and_then(Value::as_str) == Some("duplicate"))
+        .filter_map(|m| m.get("duplicate_of").and_then(Value::as_str))
+        .find(|of| !of.trim().is_empty())
+}
+
+/// Parse the rule's [`REFILE_HOURS`]. Absent is no bound; anything but a
+/// positive whole number of hours is refused by name.
+pub(crate) fn refile_bound(args: &[(String, Arg)]) -> Result<Option<TimeDelta>, String> {
+    match arg(args, REFILE_HOURS) {
+        None => Ok(None),
+        Some(Arg::Int(n)) if *n > 0 => TimeDelta::try_hours(*n)
+            .map(Some)
+            .ok_or_else(|| format!("`{REFILE_HOURS}` {n} reaches outside the calendar")),
+        Some(other) => Err(format!(
+            "`{REFILE_HOURS}` must be a positive whole number of hours, got a {} ({other:?})",
+            other.kind()
+        )),
+    }
+}
+
+/// PURE: the fingerprint of a held set, whatever order its members came in.
+pub(crate) fn held_set(members: impl IntoIterator<Item = String>) -> String {
+    use rsa::sha2::{Digest, Sha256};
+    let members: std::collections::BTreeSet<String> = members.into_iter().collect();
+    Sha256::digest(json!(members).to_string())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// PURE: the closed alarm that answers for `held`: the one on `subject`
+/// closed last, when it closed less than `bound` from `now`, named this
+/// very set, and had not been read recovered. `rows` may hold open rows;
+/// they are passed over. A closed row with no readable closing instant
+/// leaves the last one unknown, so nothing answers.
+///
+/// `now` is the firing's instant, and a firing runs for minutes: 465fac00
+/// closed four minutes AFTER the instant of the firing that refiled it, so
+/// the distance is read either way.
+pub(crate) fn answered<'a>(
+    rows: &'a [Value],
+    key: &str,
+    subject: &str,
+    held: &str,
+    now: DateTime<Utc>,
+    bound: TimeDelta,
+) -> Option<&'a Value> {
+    let said = |row: &'a Value, key: &str| {
+        row.pointer(&format!("/metadata/{key}"))
+            .and_then(Value::as_str)
+    };
+    let mut last: Option<(DateTime<Utc>, &Value)> = None;
+    for row in rows.iter().filter(|r| {
+        r.get("status").and_then(Value::as_str) == Some("closed") && said(r, key) == Some(subject)
+    }) {
+        let at = DateTime::parse_from_rfc3339(said(row, "closed_at")?)
+            .ok()?
+            .with_timezone(&Utc);
+        if last.is_none_or(|(seen, _)| at > seen) {
+            last = Some((at, row));
+        }
+    }
+    let (at, row) = last?;
+    ((now - at).abs() < bound && said(row, HELD_SET) == Some(held) && !told_recovered(row))
+        .then_some(row)
+}
+
+/// Has a closed alarm of this kind answered for `held` ([`answered`])?
+/// Asked only with no alarm open. No declared bound answers no, and so do
+/// closed alarms that could not be read: the alarm is then filed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn is_answered(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    key: &str,
+    subject: &str,
+    held: &str,
+    now: DateTime<Utc>,
+    bound: Option<TimeDelta>,
+    rule: &str,
+) -> bool {
+    let Some(bound) = bound else {
+        return false;
+    };
+    // `closed_within` counts whole days and serves open rows beside the
+    // closed ones (read 2026-12-15), so it only narrows the read.
+    let filter = format!(
+        "kind=backlog-item&status=closed&metadata_has={key}&closed_within={}",
+        bound.num_days() + 1
+    );
+    match jobs_where_slim(client, jobs_base, &filter, rule).await {
+        Ok(rows) => answered(&rows, key, subject, held, now, bound)
+            .inspect(|alarm| {
+                tracing::info!(rule, subject, alarm = %alarm["id"],
+                    "closed alarm named this same set inside its bound; not filed again");
+            })
+            .is_some(),
+        Err(error) => {
+            tracing::warn!(rule, subject, %error,
+                "the closed alarms were not read; the alarm is filed");
+            false
+        }
+    }
 }
 
 /// PURE: how many occurrences `item` records — one for an item filed
@@ -400,6 +544,43 @@ pub async fn raise_minted(
     .await
 }
 
+/// [`raise`] onto the open `item`, landing only while every key in
+/// `judged` still reads as it does on `item` (backlog a8151276). `None`
+/// is a lost race: nothing was written, and the caller reads the item
+/// again and judges it again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn raise_judged(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    item: &Value,
+    judged: &[&str],
+    body: Value,
+    occ: &Occurrence,
+    refresh: Map<String, Value>,
+    rule: &str,
+) -> Result<Option<Raised>, HandlerError> {
+    let Plan::Patch {
+        id,
+        merge,
+        appended,
+    } = plan(Some(item), body, occ, refresh)
+    else {
+        return Ok(Some(Raised::Held(
+            item["id"].as_str().unwrap_or_default().to_string(),
+        )));
+    };
+    let after = with_note(item, &Value::Object(merge.clone()));
+    if merge_while_unchanged(client, jobs_base, item, judged, merge, rule).await? == Judged::Moved {
+        return Ok(None);
+    }
+    hold_priority(client, jobs_base, &after, rule).await?;
+    Ok(Some(if appended {
+        Raised::Appended(id)
+    } else {
+        Raised::Held(id)
+    }))
+}
+
 /// The open alarm of one handler, read clear: THE HOLD (backlog
 /// f4b0ad41, `common::hold`), for a watch whose alarm is one item per
 /// subject. Moved here from `jobs.held_review_age_watch` when
@@ -440,7 +621,7 @@ impl Recovery<'_> {
         };
         let id = text(listed, "/id");
         let subject = format!("/metadata/{key}");
-        let alarm = get_json(client, &format!("{base}/api/jobs/{id}"), rule).await?;
+        let alarm = get_row(client, &format!("{base}/api/jobs/{id}"), rule).await?;
         // A close or a change of subject since the listing is not ours.
         if !is_open(&alarm)
             || text(&alarm, "/id") != id
@@ -588,6 +769,72 @@ mod tests {
         );
         assert!(open_item(&rows[..2], "alarm_key", "host-a").is_none());
         assert!(open_item(&rows, "other_key", "host-a").is_none());
+    }
+
+    #[test]
+    fn only_a_closed_duplicate_that_names_its_original_answers_duplicate_of() {
+        let closed = |status: &str, md: Value| {
+            json!({"id": "a", "status": status,
+                   "steps": [{"spec_slug": "filed", "metadata": {}},
+                             {"spec_slug": "triage", "metadata": md}]})
+        };
+        let dup = json!({"disposition": "duplicate", "duplicate_of": "orig-1"});
+        assert_eq!(duplicate_of(&closed("closed", dup.clone())), Some("orig-1"));
+        assert_eq!(duplicate_of(&closed("open", dup)), None, "still open");
+        let built = json!({"disposition": "build", "duplicate_of": "orig-1"});
+        assert_eq!(
+            duplicate_of(&closed("closed", built)),
+            None,
+            "not a duplicate"
+        );
+        let unnamed = json!({"disposition": "duplicate", "duplicate_of": " "});
+        assert_eq!(
+            duplicate_of(&closed("closed", unnamed)),
+            None,
+            "names nothing"
+        );
+        assert_eq!(duplicate_of(&json!({"status": "closed"})), None, "no steps");
+    }
+
+    /// The set is its members, in any order, and the bound is the rule's
+    /// own whole hours: none declared is none, a malformed one refuses.
+    #[test]
+    fn a_held_set_is_its_members_and_its_bound_is_the_rules() {
+        let set = |m: &[&str]| held_set(m.iter().map(|s| s.to_string()));
+        assert_eq!(set(&["a", "b"]), set(&["b", "a", "b"]));
+        assert_ne!(set(&["a", "b"]), set(&["a"]));
+        assert_ne!(set(&["a", "b"]), set(&["a,b"]));
+        assert_eq!(set(&["a"]).len(), 64);
+
+        let args = |v: Arg| vec![(REFILE_HOURS.to_string(), v)];
+        assert_eq!(refile_bound(&[]), Ok(None));
+        assert_eq!(
+            refile_bound(&args(Arg::Int(24))),
+            Ok(Some(TimeDelta::hours(24)))
+        );
+        for bad in [Arg::Int(0), Arg::Int(i64::MAX), Arg::String("24".into())] {
+            assert!(refile_bound(&args(bad)).is_err());
+        }
+    }
+
+    /// The alarm closed LAST answers, and one whose closing instant cannot
+    /// be read leaves the last unknown.
+    #[test]
+    fn only_the_last_close_answers_and_an_undated_one_answers_nothing() {
+        let closed = |at: &str, set: &str| {
+            json!({"id": at, "status": "closed",
+                   "metadata": {"alarm_key": "host-a", "closed_at": at, HELD_SET: set}})
+        };
+        let now = DateTime::parse_from_rfc3339(AT)
+            .unwrap()
+            .with_timezone(&Utc);
+        let day = TimeDelta::hours(24);
+        let ask = |rows: &[Value]| answered(rows, "alarm_key", "host-a", "s", now, day).is_some();
+        let (old, new) = ("2026-11-17T16:00:00Z", "2026-11-17T17:00:00Z");
+        assert!(ask(&[closed(new, "s"), closed(old, "other")]));
+        assert!(!ask(&[closed(old, "s"), closed(new, "other")]));
+        assert!(!ask(&[closed(new, "s"), closed("no instant", "s")]));
+        assert!(!ask(&[]));
     }
 
     #[test]

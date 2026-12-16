@@ -21,6 +21,16 @@
 # platform-admins for now — enforced the way every platform protocol
 # is gated, `authority_role = "platform-admin"` on each acting step.
 #
+# WHERE IT STANDS (sweep 3 of design c0ae096f car 2, backlog baac0b65;
+# v4 is the live version before it). state, run, measure and decide
+# declare `at` the id of engineering's `design` station, the stage of
+# "drafting design docs, workflow design and protocol experiments"
+# (design.toml). Placement only: who claims a step is still its
+# `authority_role`. The old `department` key stays beside `owner`
+# because the department join still reads it
+# (boss_jobs::department::kinds_declaring, behind
+# GET /api/jobs?department=).
+#
 # SPLIT ADMISSION (Tier 2) reads an OPEN packet of this kind whose JOB
 # metadata declares, on top of the steps below:
 #
@@ -77,6 +87,7 @@ kind = "task"
 ready_when = "steps.opened.done"
 title_template = "Hypothesis for {metadata.protocol}"
 authority_role = "platform-admin"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 [[workflow.step.fields]]
 name = "hypothesis"
 field_type = "string"
@@ -108,6 +119,7 @@ kind = "task"
 ready_when = "steps.state.done"
 title_template = "Running: {metadata.protocol}"
 authority_role = "platform-admin"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 [[workflow.step.fields]]
 name = "started_at"
 field_type = "string"
@@ -123,6 +135,7 @@ kind = "task"
 ready_when = "steps.run.done"
 title_template = "Measure {metadata.protocol}"
 authority_role = "platform-admin"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 [[workflow.step.fields]]
 name = "control_result"
 field_type = "string"
@@ -146,6 +159,7 @@ kind = "task"
 ready_when = "steps.measure.done"
 title_template = "Decide {metadata.protocol}"
 authority_role = "platform-admin"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 [[workflow.step.fields]]
 name = "verdict"
 field_type = "promote|retire|inconclusive"

@@ -78,7 +78,8 @@ note onto it otherwise. It touches no item it did not file.
 # v2 (backlog 3ff17da3): every judged tick, so the streak's end closes
 # its item. Without the bump the seed keeps the v1 row and this edit
 # never goes live (732c3cf9).
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.task"
 when = 'workflow_kind = "maintenance-boss-gcp-converge" AND spec_slug = "run" AND (metadata.deposit_key_verdict = "unverified" OR metadata.deposit_key_verdict = "clean" OR metadata.deposit_key_verdict = "unconfined")'
 [[rule.do]]

@@ -404,6 +404,7 @@ mod tests {
                 .collect(),
             delay: delay.map(str::to_string),
             version: 4,
+            station: None,
             why: None,
         }
     }

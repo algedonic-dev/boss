@@ -30,9 +30,16 @@ threshold is the one the orphan lint already enforces (zero undeclared
 objects). An unclean or unanswered reading completes nothing — the
 judgement of a finding stays a person's. Self-filters to this one
 sweep by the (target, verb) pair, which sweep_verdict_rules.rs pins to
-the pair the measure rule files.
+the pair the measure rule files. A finding left to a person must HAVE
+one: on an unclean or failed reading whose Inspect step nobody holds,
+the one agent the registry seats at the `reader` station is nominated
+(backlog 0f93c8d9, measured 2026-12-16: sweep 89513664 read one
+undeclared object, its Inspect stood ready and nobody's for twelve
+days, and the daily rule's own guard suppressed every sweep after it).
 """
-version = 2
+# Version 4 (backlog 0f93c8d9): the `reader` arg. Nothing else changed.
+version = 4
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.closed"
 # `failed` and `indeterminate` are how the ops-request row closes a verb
 # that RAN with a nonzero or an unknown exit (design b7bb1625, backlog
@@ -43,4 +50,7 @@ on_event = "jobs.job.closed"
 when = 'kind = "ops-request" AND (outcome = "answered" OR outcome = "failed" OR outcome = "indeterminate")'
 [[rule.do]]
 handler = "maintenance.sweep.judge"
-args = { target = "\"cluster-conformance\"", verb = "\"conformance-report\"" }
+# `reader`: the station whose one seated agent reads a finding — the
+# algedonic seat, which reads the estate's alarms; the sweep's own
+# stations (estate, operations) seat nobody.
+args = { target = "\"cluster-conformance\"", verb = "\"conformance-report\"", reader = "\"algedonic\"" }

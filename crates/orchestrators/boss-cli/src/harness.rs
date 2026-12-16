@@ -649,7 +649,8 @@ impl Harness {
     /// the environment first: the pass list's names that `inherited`
     /// holds; for `home = "own"`, HOME = `own_home` and the harness's
     /// home variable = its real home as the launcher resolves it; then
-    /// the harness's own actor and the run.
+    /// the harness's own actor and the run. Git records that same actor
+    /// as author and committer.
     ///
     /// WHAT THAT IS AND IS NOT (review f7f0b689, B4; corrected by review
     /// e9514316, N12). A variable of the launching session reaches the
@@ -668,6 +669,15 @@ impl Harness {
         run_id: &str,
         own_home: &Path,
     ) -> Vec<(String, OsString)> {
+        // A linked worktree shares the checkout's Git config. Derive the
+        // identity from the selected harness so neither that config nor
+        // the launching seat can supply the commit's default attribution.
+        let git_identity = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ];
         let home = match self.home_kind() {
             Home::Own => std::iter::once(("HOME".to_string(), own_home.as_os_str().to_owned()))
                 .chain(
@@ -681,6 +691,12 @@ impl Harness {
             .iter()
             .filter_map(|name| inherited(name).map(|v| (name.clone(), v)))
             .chain(home)
+            .filter(|(name, _)| !git_identity.contains(&name.as_str()))
+            .chain(
+                git_identity
+                    .into_iter()
+                    .map(|name| (name.to_string(), OsString::from(&self.actor))),
+            )
             .chain([
                 (
                     crate::identity::ACTOR_ENV.to_string(),
@@ -1134,6 +1150,57 @@ mod tests {
                     value, "coordinator",
                     "{}: {name} is the coordinator's",
                     h.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn git_in_the_launched_process_uses_its_registered_actor() {
+        let harnesses = shipped();
+        let mut harness = for_model(&harnesses, &registry(), "gpt-6.1-sol")
+            .unwrap()
+            .clone();
+        let scratch = boss_testing::scratch_dir("harness-commit-identity");
+        for pass_git_identity in [false, true] {
+            if pass_git_identity {
+                harness.env.extend(
+                    [
+                        "GIT_AUTHOR_NAME",
+                        "GIT_AUTHOR_EMAIL",
+                        "GIT_COMMITTER_NAME",
+                        "GIT_COMMITTER_EMAIL",
+                    ]
+                    .map(str::to_string),
+                );
+            }
+            let inherited = |name: &str| match name {
+                "GIT_AUTHOR_NAME" | "GIT_COMMITTER_NAME" => Some("Other seat".into()),
+                "GIT_AUTHOR_EMAIL" | "GIT_COMMITTER_EMAIL" => Some("other@example.invalid".into()),
+                "PATH" => std::env::var_os("PATH"),
+                _ => None,
+            };
+            let env = harness.environment(inherited, "run-1", &scratch);
+            for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+                let output = std::process::Command::new("git")
+                    .current_dir(&scratch)
+                    .env_clear()
+                    .envs(env.iter().map(|(key, value)| (key, value)))
+                    .args([
+                        "-c",
+                        "user.name=Shared checkout owner",
+                        "-c",
+                        "user.email=shared@example.invalid",
+                        "var",
+                        var,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let ident = String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    ident.starts_with("agent-codex <agent-codex> "),
+                    "pass list includes identity: {pass_git_identity}, {var}: {ident:?}"
                 );
             }
         }

@@ -223,7 +223,14 @@ fn origin_measures(standing: &[&Job]) -> [Measure; 2] {
         .filter(|j| j.kind == SOURCED_KIND)
         .map(|j| crate::origin::Tallied {
             metadata: &j.metadata,
-            urgent: j.priority == boss_core::job::Priority::Urgent,
+            // By band, through the one reader (car 2b-1 of design
+            // 67f17da0; review 1157e2b7, B1): urgent here means the band
+            // that escalates, Critical, which absorbs emergency and
+            // urgent alike. It tested the urgent word alone and missed
+            // emergency, the line design 67f17da0 named, so an emergency
+            // item now counts where it did not.
+            urgent: boss_core::priority::band_of(j.priority)
+                .is_ok_and(|band| band.triggers_escalation),
         })
         .collect();
     if items.is_empty() {
@@ -418,6 +425,52 @@ mod tests {
     /// the rule the board's `origin=true` rows are grouped by too. Only
     /// backlog-items: the other inbound kinds are not filed with a
     /// source. The unrecorded are counted, always, never dropped.
+    /// THE URGENT TALLY IS THE BAND'S (review 1157e2b7, B1, 2026-12-06):
+    /// an item is counted urgent when its priority's band escalates —
+    /// Critical, which absorbs emergency and urgent alike — so an
+    /// emergency item counts. Before car 2b-1's repair this tested the
+    /// urgent word alone and missed emergency, the line design 67f17da0
+    /// named; a standard item still counts as nothing.
+    #[test]
+    fn an_emergency_item_counts_in_the_urgent_tally_by_its_band() {
+        let item = |branch: &str, p: boss_core::job::Priority| {
+            let mut j = job(
+                "backlog-item",
+                branch,
+                JobStatus::Open,
+                json!({ "source": { "kind": "review", "branch": branch }, "area": "jobs" }),
+            );
+            j.priority = p;
+            j
+        };
+        let standing = vec![
+            item("fix/a", boss_core::job::Priority::Emergency),
+            item("fix/a", boss_core::job::Priority::Urgent),
+            item("fix/a", boss_core::job::Priority::Standard),
+            item("fix/a", boss_core::job::Priority::Scheduled),
+        ];
+        let status = empty_status();
+        let out = regions(&inputs(
+            &status,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&untaken(standing)),
+            Some(&[]),
+        ));
+        let r = by_name(&out, "receiving");
+        let by_source = r
+            .kpi
+            .iter()
+            .find(|m| m.name == "untriaged items by source")
+            .unwrap_or_else(|| panic!("no by-source measure: {:?}", r.kpi));
+        assert_eq!(
+            by_source.text,
+            "4 items from 1 car review, 2 urgent; 0 items with no recorded source"
+        );
+    }
+
     #[test]
     fn receiving_groups_its_standing_backlog_items_by_source_and_area() {
         let src = |kind: &str, branch: &str, urgent: bool, area: Option<&str>| {

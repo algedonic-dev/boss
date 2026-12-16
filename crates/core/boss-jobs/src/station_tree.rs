@@ -65,15 +65,22 @@ pub fn host_of(pool: &str) -> Option<&str> {
 /// The active rows that stand in the tree: every active row declaring an
 /// `id`, in the order given.
 pub fn tree_rows(stations: &[StationSpec]) -> Vec<&StationSpec> {
-    stations
-        .iter()
-        .filter(|s| s.status == WorkflowStatus::Active && s.id.is_some())
-        .collect()
+    stations.iter().filter(|s| stands_in_the_tree(s)).collect()
+}
+
+/// Whether `station` is one of [`tree_rows`]: active, and declaring an
+/// `id`. The station seed judges trees of borrowed rows by it (backlog
+/// 713cf842), so the rule is said once.
+pub fn stands_in_the_tree(station: &StationSpec) -> bool {
+    station.status == WorkflowStatus::Active && station.id.is_some()
 }
 
 /// The tree row each id names. An id two rows declare names the first —
 /// [`validate_station_tree`] refuses the pair, and a read must still end.
-fn by_id<'a>(rows: &[&'a StationSpec]) -> BTreeMap<&'a str, &'a StationSpec> {
+/// "First" is in the order given, which for every read of the registry
+/// is [`crate::stations::row_order`]; the station seed walks its trees'
+/// lines by it too, in that order (review 062313bc B1).
+pub(crate) fn by_id<'a>(rows: &[&'a StationSpec]) -> BTreeMap<&'a str, &'a StationSpec> {
     let mut out = BTreeMap::new();
     for row in rows {
         if let Some(id) = row.id.as_deref() {
@@ -83,12 +90,56 @@ fn by_id<'a>(rows: &[&'a StationSpec]) -> BTreeMap<&'a str, &'a StationSpec> {
     out
 }
 
+/// An id more than one tree row declares, and the stations declaring it
+/// in row order. An id names ONE station: a second active row at it makes
+/// every read by id ambiguous (`lock_active_by_id` refuses it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedId<'a> {
+    pub id: &'a str,
+    pub names: Vec<&'a str>,
+}
+
+impl std::fmt::Display for SharedId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "station id `{}` is declared by {}; an id names one station",
+            self.id,
+            self.names
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )
+    }
+}
+
+/// Every id more than one of `rows` declares. The one statement of the
+/// rule: [`validate_station_tree`] refuses each, and the station seed
+/// judges every tree between two of its writes by it (review 97b55cfe
+/// B1 — its own copy keyed rows by id, so a collision vanished into the
+/// map and no break was recorded).
+pub fn shared_ids<'a>(rows: &[&'a StationSpec]) -> Vec<SharedId<'a>> {
+    let mut seen: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for row in rows {
+        if let Some(id) = row.id.as_deref() {
+            seen.entry(id).or_default().push(row.name.as_str());
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(id, names)| SharedId { id, names })
+        .collect()
+}
+
 /// The chain from `start` up to the root, `start` first: `Ok` when it
 /// reaches a row with no parent, `Err` with the chain walked when a
 /// parent is missing (`None`) or a station repeats (`Some(name)`).
-/// Bounded by the number of rows, so a cycle cannot hang a read.
+/// Bounded by the number of rows, so a cycle cannot hang a read. The
+/// station seed judges every line by it, so the seed and the validator
+/// follow one rule (review 062313bc B1).
 #[allow(clippy::type_complexity)]
-fn chain<'a>(
+pub(crate) fn chain<'a>(
     start: &'a StationSpec,
     ids: &BTreeMap<&'a str, &'a StationSpec>,
 ) -> Result<Vec<&'a StationSpec>, (Vec<&'a StationSpec>, Option<&'a str>)> {
@@ -121,22 +172,7 @@ pub fn validate_station_tree(stations: &[StationSpec], pools: &[PoolSpec]) -> Ve
     let mut out = Vec::new();
 
     // An id names ONE station.
-    let mut seen: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for row in &rows {
-        if let Some(id) = row.id.as_deref() {
-            seen.entry(id).or_default().push(row.name.as_str());
-        }
-    }
-    for (id, names) in seen.iter().filter(|(_, names)| names.len() > 1) {
-        out.push(format!(
-            "station id `{id}` is declared by {}; an id names one station",
-            names
-                .iter()
-                .map(|n| format!("`{n}`"))
-                .collect::<Vec<_>>()
-                .join(" and ")
-        ));
-    }
+    out.extend(shared_ids(&rows).iter().map(ToString::to_string));
 
     // One root.
     let roots: Vec<&str> = rows
@@ -508,26 +544,111 @@ pub fn validate_automation_stations(
     automations: &[crate::agents::AutomationActor],
     stations: &[StationSpec],
 ) -> Vec<String> {
+    validate_hosts(
+        automations
+            .iter()
+            .map(|a| (a.id.as_str(), a.station.as_deref())),
+        stations,
+    )
+}
+
+/// Every `(row, station)` pair names a standing station of the tree as
+/// its host: the one check behind both the automation rows and the
+/// dispatcher rules (design 3d91184f D1), so the two registries cannot
+/// disagree about what a host is. One line per row that does not.
+pub fn validate_hosts<'a>(
+    rows: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    stations: &[StationSpec],
+) -> Vec<String> {
     let active = by_id(&tree_rows(stations));
-    automations
-        .iter()
-        .filter_map(|a| {
-            let Some(id) = a.station.as_deref() else {
-                return Some(format!("{}: names no host station (station)", a.id));
+    rows.into_iter()
+        .filter_map(|(row, station)| {
+            let Some(id) = station else {
+                return Some(format!("{row}: names no host station (station)"));
             };
             match active.get(id) {
                 None => Some(format!(
-                    "{}: station {id} is no active station of the tree",
-                    a.id
+                    "{row}: station {id} is no active station of the tree"
                 )),
                 Some(s) if s.mode != Some(crate::stations::StationMode::Standing) => Some(format!(
-                    "{}: station {id} ({}) is not a standing station",
-                    a.id, s.name
+                    "{row}: station {id} ({}) is not a standing station",
+                    s.name
                 )),
                 Some(_) => None,
             }
         })
         .collect()
+}
+
+/// The machine among `machines` — `(row, host station)` pairs — that work
+/// at `station` is attributed to: the one standing there, else the one at
+/// its nearest ancestor that has one, the root's last (design 3d91184f D2,
+/// backlog 096a4354). `None` stands at the root, as a rule naming no
+/// station does (D1).
+///
+/// REFUSED, by name, wherever the walk cannot answer: a station no active
+/// tree row declares, an id two rows declare, a tree with no single root,
+/// a broken parent chain, two machines at one station, and a chain that
+/// reaches the root with no machine on it — an empty or unread row list
+/// among them. Never read as the root: an attribution nobody resolved is
+/// not a record of anything.
+pub fn nearest_host<'a>(
+    station: Option<&str>,
+    stations: &[StationSpec],
+    machines: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<&'a str, String> {
+    let rows = tree_rows(stations);
+    if let Some(shared) = shared_ids(&rows).first() {
+        return Err(shared.to_string());
+    }
+    let ids = by_id(&rows);
+    let start = match station {
+        Some(id) => *ids
+            .get(id)
+            .ok_or_else(|| format!("station {id} is no active station of the tree"))?,
+        None => match rows
+            .iter()
+            .filter(|r| r.parent.is_none())
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [root] => **root,
+            _ => return Err("the station tree has no single root".to_string()),
+        },
+    };
+    let walked = chain(start, &ids)
+        .map_err(|(walked, _)| format!("the chain above {} is broken", address(&walked)))?;
+    let machines: Vec<(&'a str, &'a str)> = machines
+        .into_iter()
+        .filter_map(|(row, at)| at.map(|at| (row, at)))
+        .collect();
+    for here in &walked {
+        let Some(id) = here.id.as_deref() else {
+            continue;
+        };
+        match machines
+            .iter()
+            .filter(|(_, at)| *at == id)
+            .map(|(row, _)| *row)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [] => continue,
+            [one] => return Ok(one),
+            many => {
+                return Err(format!(
+                    "{} machines stand at {}: {}",
+                    many.len(),
+                    here.name,
+                    many.join(", ")
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "no machine stands at {} or any station above it",
+        address(&walked)
+    ))
 }
 
 /// The step-metadata key a step stands at a station under: the stable
@@ -549,6 +670,39 @@ pub fn validate_protocol_subtree(
     workflows: &[crate::registry::WorkflowSpec],
     stations: &[StationSpec],
 ) -> Vec<String> {
+    let kinds: BTreeSet<&str> = workflows.iter().map(|w| w.kind.as_str()).collect();
+    workflows
+        .iter()
+        .flat_map(|w| {
+            placement_failures(w, stations, Some(&kinds))
+                .into_iter()
+                .map(|(step, why)| format!("{} step `{step}`: {why}", w.kind))
+        })
+        .collect()
+}
+
+/// Whether any step of the row declares a station it stands at, whatever
+/// the value's shape: a malformed declaration is one to refuse, not one
+/// to miss.
+pub fn places_a_step(workflow: &crate::registry::WorkflowSpec) -> bool {
+    workflow
+        .steps
+        .iter()
+        .any(|s| s.metadata_defaults.get(AT_KEY).is_some())
+}
+
+/// The step placements of ONE row that do not hold, as `(step, why)`:
+/// the judgement of [`validate_protocol_subtree`], which every publish
+/// door asks of the row it is about to make live
+/// (`workflow_lint::gate_active_at`). `kinds` is the protocols a hand-off
+/// may name; a door holds one row and not the registry, so it passes
+/// `None` and only the bundle's check judges that a hand-off's target
+/// exists.
+pub(crate) fn placement_failures(
+    w: &crate::registry::WorkflowSpec,
+    stations: &[StationSpec],
+    kinds: Option<&BTreeSet<&str>>,
+) -> Vec<(String, String)> {
     // The ACTIVE tree rows only, the set an owner resolves in: a retired
     // row is no place to stand and masks no active successor.
     let rows = tree_rows(stations);
@@ -567,53 +721,48 @@ pub fn validate_protocol_subtree(
         }
         false
     };
-    let kinds: BTreeSet<&str> = workflows.iter().map(|w| w.kind.as_str()).collect();
+    let owner = protocol_owner(w);
     let mut failures = Vec::new();
-    for w in workflows {
-        let owner = protocol_owner(w);
-        for step in &w.steps {
-            let here = format!("{} step `{}`", w.kind, step.title);
-            let declared = |key: &str| step.metadata_defaults.get(key);
-            // Both keys PRESENT, whatever their shape, is a step that
-            // names both: the shape is the lesser error.
-            if declared(AT_KEY).is_some() && declared(FULFILLED_BY_KEY).is_some() {
-                failures.push(format!(
-                    "{here}: names both a station ({AT_KEY}) and a hand-off ({FULFILLED_BY_KEY}); a step is one or the other"
-                ));
-                continue;
-            }
-            // A PRESENT key that is no non-blank string is named, never
-            // read as absent: absence would drop the declaration and pass
-            // the check on it (Codex review of T6 car B, 2026-11-08).
-            let mut named = |key: &str, what: &str| match declared(key) {
-                None => None,
-                Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
-                    Some(s) => Some(s),
-                    None => {
-                        failures.push(format!("{here}: {key} must name {what}, not {v}"));
-                        None
-                    }
-                },
-            };
-            let at = named(AT_KEY, "a station id");
-            let fulfilled_by = named(FULFILLED_BY_KEY, "a protocol kind");
-            if let Some(id) = at {
-                match (by_id.get(id), owner) {
-                    (None, _) => failures.push(format!("{here}: at {id} is no active station of the tree")),
-                    (Some(s), Some(owner)) if !within(id, owner) => failures.push(format!(
-                        "{here}: at {id} ({}) is outside its owner's subtree ({owner}); move the station or make the step a {FULFILLED_BY_KEY} hand-off",
-                        s.name
-                    )),
-                    _ => {}
+    for step in &w.steps {
+        let mut fail = |why: String| failures.push((step.title.clone(), why));
+        let declared = |key: &str| step.metadata_defaults.get(key);
+        // Both keys PRESENT, whatever their shape, is a step that
+        // names both: the shape is the lesser error.
+        if declared(AT_KEY).is_some() && declared(FULFILLED_BY_KEY).is_some() {
+            fail(format!(
+                "names both a station ({AT_KEY}) and a hand-off ({FULFILLED_BY_KEY}); a step is one or the other"
+            ));
+            continue;
+        }
+        // A PRESENT key that is no non-blank string is named, never
+        // read as absent: absence would drop the declaration and pass
+        // the check on it (Codex review of T6 car B, 2026-11-08).
+        let mut named = |key: &str, what: &str| match declared(key) {
+            None => None,
+            Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(s) => Some(s),
+                None => {
+                    fail(format!("{key} must name {what}, not {v}"));
+                    None
                 }
+            },
+        };
+        let at = named(AT_KEY, "a station id");
+        let fulfilled_by = named(FULFILLED_BY_KEY, "a protocol kind");
+        if let Some(id) = at {
+            match (by_id.get(id), owner) {
+                (None, _) => fail(format!("at {id} is no active station of the tree")),
+                (Some(s), Some(owner)) if !within(id, owner) => fail(format!(
+                    "at {id} ({}) is outside its owner's subtree ({owner}); move the station or make the step a {FULFILLED_BY_KEY} hand-off",
+                    s.name
+                )),
+                _ => {}
             }
-            if let Some(kind) = fulfilled_by
-                && !kinds.contains(kind)
-            {
-                failures.push(format!(
-                    "{here}: fulfilled_by {kind} is no protocol of the bundle"
-                ));
-            }
+        }
+        if let (Some(kind), Some(kinds)) = (fulfilled_by, kinds)
+            && !kinds.contains(kind)
+        {
+            fail(format!("fulfilled_by {kind} is no protocol of the bundle"));
         }
     }
     failures
@@ -800,6 +949,7 @@ mod tests {
             identity_pin_unenforced: None,
             department: None,
             models: Vec::new(),
+            draws: Vec::new(),
             capacity_from: None,
             station: None,
             keeper: None,
@@ -1368,5 +1518,67 @@ mod tests {
             stands_at(&tree, Some(&wf), &steps[0]).as_deref(),
             Some("assembly")
         );
+    }
+
+    /// The machine a row is attributed to is the one standing at its
+    /// station, else at the nearest station above it that has one, the
+    /// root's last (design 3d91184f D2). A row naming no station starts
+    /// at the root.
+    #[test]
+    fn the_nearest_machine_stands_at_the_station_or_the_nearest_above_it() {
+        let tree = company();
+        let machines = [("m-root", Some("id-root")), ("m-making", Some("id-making"))];
+        assert_eq!(
+            nearest_host(Some("id-making"), &tree, machines),
+            Ok("m-making")
+        );
+        // bench has none of its own; making, its parent, does.
+        assert_eq!(
+            nearest_host(Some("id-bench"), &tree, machines),
+            Ok("m-making")
+        );
+        // running has none and its parent is the root.
+        assert_eq!(
+            nearest_host(Some("id-running"), &tree, machines),
+            Ok("m-root")
+        );
+        assert_eq!(nearest_host(None, &tree, machines), Ok("m-root"));
+    }
+
+    /// Every way the walk cannot answer is REFUSED by name, never read as
+    /// the root: an unknown or retired station, two machines at one
+    /// station, a tree with no root, a broken parent chain, and a chain
+    /// that reaches the root with no machine at all (an empty or unread
+    /// row list among them).
+    #[test]
+    fn a_walk_that_cannot_answer_is_refused_never_the_root() {
+        let tree = company();
+        let root_only = [("m-root", Some("id-root"))];
+        let unknown = nearest_host(Some("id-nowhere"), &tree, root_only);
+        assert_eq!(
+            unknown,
+            Err("station id-nowhere is no active station of the tree".to_string())
+        );
+
+        let mut retired = company();
+        retired[1].status = WorkflowStatus::Retired;
+        assert!(nearest_host(Some("id-making"), &retired, root_only).is_err());
+
+        let twins = [("m-a", Some("id-making")), ("m-b", Some("id-making"))];
+        let both = nearest_host(Some("id-bench"), &tree, twins).unwrap_err();
+        assert!(both.contains("m-a") && both.contains("m-b"), "{both}");
+
+        let mut rootless = company();
+        rootless[0].parent = Some("id-bench".into());
+        assert!(nearest_host(None, &rootless, root_only).is_err());
+
+        let mut broken = company();
+        broken[3].parent = Some("id-gone".into());
+        assert!(nearest_host(Some("id-bench"), &broken, root_only).is_err());
+
+        let none: [(&str, Option<&str>); 0] = [];
+        let empty = nearest_host(Some("id-bench"), &tree, none).unwrap_err();
+        assert!(empty.contains("no machine"), "{empty}");
+        assert!(nearest_host(Some("id-bench"), &[], root_only).is_err());
     }
 }

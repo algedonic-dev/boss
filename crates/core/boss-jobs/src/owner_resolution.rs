@@ -45,6 +45,30 @@ use async_trait::async_trait;
 pub trait RosterLookup: Send + Sync {
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String>;
     async fn is_active_employee(&self, id: &str) -> Result<bool, String>;
+    /// Every ACTIVE person seated at a station, with the station names
+    /// they are seated at in their row's order (design 59728673 D4,
+    /// backlog 274148b2 car 2). A person seated nowhere is absent.
+    ///
+    /// A roster that does not serve seats ANSWERS AN ERROR, never an
+    /// empty list (builder rule 21.2): an empty answer would route every
+    /// flag to the root's fallback as if nobody were seated, and the
+    /// person seated lower in the tree would never see theirs.
+    async fn seated(&self) -> Result<Vec<crate::flag_desk::Seat>, String> {
+        Err("this roster does not serve seats (`stations` on the people row)".into())
+    }
+    /// Is `id` a person's own id, whatever their status (c3e83668)? The
+    /// active roster cannot say no: an inactive person is still one. A
+    /// roster that does not serve this ANSWERS AN ERROR, never `false`.
+    async fn native_person_exists(&self, _id: &str) -> Result<bool, String> {
+        Err("this roster does not say whether an id is a person's".into())
+    }
+    /// Is `address` a person's address, whatever their status and in any
+    /// letter case? `known` is a person the caller knows to exist, with
+    /// an address: a listing that does not show them was not read whole,
+    /// and is an error.
+    async fn person_holds_address(&self, _address: &str, _known: &str) -> Result<bool, String> {
+        Err("this roster does not say whose an address is".into())
+    }
 }
 
 /// True when the id names a machine-shaped actor rather than a
@@ -168,12 +192,20 @@ struct EmployeeRow {
     role: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    /// The person's seats (design 59728673 D4), absent when seated nowhere.
+    #[serde(default)]
+    stations: Option<Vec<String>>,
 }
 
 /// The production roster read's whole-request bound. Named so a test can
 /// state a fixture delay RELATIVE to it rather than retype the number
 /// (f10419f9).
 pub const ROSTER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most people one roster read asks for.
+const ROSTER_PAGE: usize = 1000;
 
 impl ReqwestRosterLookup {
     pub fn new(people_base: impl Into<String>) -> Self {
@@ -189,7 +221,7 @@ impl ReqwestRosterLookup {
     }
 
     async fn fetch_all(&self) -> Result<Vec<EmployeeRow>, String> {
-        let url = format!("{}/api/people?limit=1000", self.people_base);
+        let url = format!("{}/api/people?limit={ROSTER_PAGE}", self.people_base);
         let mut h = reqwest::header::HeaderMap::new();
         let user = serde_json::json!({
             "id": "system-jobs",
@@ -267,6 +299,72 @@ impl RosterLookup for ReqwestRosterLookup {
             .iter()
             .any(|r| r.id == id && r.status.as_deref().unwrap_or("active") == "active"))
     }
+
+    /// The exact-id door (`GET /api/people/{id}/exists`), which reads the
+    /// row whatever its status and applies no roster scope. Uncached. A
+    /// server without the door answers 404, which is no answer, never
+    /// "no such person".
+    async fn native_person_exists(&self, id: &str) -> Result<bool, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Answer {
+            exists: bool,
+        }
+        let mut url = reqwest::Url::parse(&self.people_base).map_err(|e| e.to_string())?;
+        url.path_segments_mut()
+            .map_err(|()| "the people base address takes no path".to_string())?
+            .pop_if_empty()
+            .extend(["api", "people", id, "exists"]);
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!("the exact-id read returned {}", response.status()));
+        }
+        let body = response.bytes().await.map_err(|e| format!("{e:?}"))?;
+        serde_json::from_slice::<Answer>(&body)
+            .map(|answer| answer.exists)
+            .map_err(|e| format!("the exact-id answer is unreadable: {e}"))
+    }
+
+    async fn person_holds_address(&self, address: &str, known: &str) -> Result<bool, String> {
+        let rows = self.fetch_all().await?;
+        // Two ways an address can be missing from a listing and still be
+        // somebody's: the page was full, or rows are served without them.
+        let control = rows.iter().any(|r| r.id == known && r.email.is_some());
+        if !control || rows.len() >= ROSTER_PAGE {
+            return Err(format!(
+                "the people listing ({} rows) does not show it was read whole: it must carry \
+                 {known:?} with an address and be shorter than {ROSTER_PAGE}",
+                rows.len()
+            ));
+        }
+        let address = address.trim();
+        Ok(rows
+            .iter()
+            .filter_map(|r| r.email.as_deref())
+            .any(|email| email.trim().eq_ignore_ascii_case(address)))
+    }
+
+    /// Read uncached: a seat write re-routes open flags on the next desk
+    /// read (design 59728673 D4), not a TTL later.
+    async fn seated(&self) -> Result<Vec<crate::flag_desk::Seat>, String> {
+        let rows = self.fetch_all().await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.status.as_deref().unwrap_or("active") == "active")
+            .filter_map(|r| {
+                let stations = r.stations.filter(|s| !s.is_empty())?;
+                Some(crate::flag_desk::Seat {
+                    person: r.id,
+                    stations,
+                })
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +407,105 @@ pub mod test_helpers {
 mod tests {
     use super::*;
     use test_helpers::InMemoryRoster;
+
+    /// A roster over a fixture people service answering `people` on every
+    /// path. Unstamped: a fixture never reads a machine credential.
+    async fn over(
+        status: axum::http::StatusCode,
+        people: serde_json::Value,
+    ) -> (
+        ReqwestRosterLookup,
+        std::sync::Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            seen.lock().unwrap().push(uri.to_string());
+            let answer = (status, people.to_string());
+            async move { answer }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let roster = ReqwestRosterLookup {
+            client: boss_core::machine_token::Client::unstamped(reqwest::Client::builder())
+                .unwrap(),
+            people_base: format!("http://{}", listener.local_addr().unwrap()),
+            cache: Mutex::new(HashMap::new()),
+            ttl: Duration::from_secs(60),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (roster, asked, server)
+    }
+
+    /// c3e83668: only a whole boolean from the exact-id door is an answer.
+    #[tokio::test]
+    async fn a_native_person_is_known_only_from_a_whole_exact_answer() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+        for (status, body, expected) in [
+            (StatusCode::OK, json!({"exists": true}), Some(true)),
+            (StatusCode::OK, json!({"exists": false}), Some(false)),
+            (StatusCode::OK, json!({}), None),
+            (StatusCode::OK, json!({"exists": null}), None),
+            (StatusCode::OK, json!({"exists": "false"}), None),
+            (
+                StatusCode::OK,
+                json!({"exists": false, "partial": true}),
+                None,
+            ),
+            (StatusCode::NOT_FOUND, json!({"exists": false}), None),
+            (StatusCode::FORBIDDEN, json!({"exists": false}), None),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"exists": false}),
+                None,
+            ),
+        ] {
+            let (roster, asked, server) = over(status, body.clone()).await;
+            let read = roster.native_person_exists("a/person?x=1#y").await;
+            server.abort();
+            assert_eq!(read.as_ref().ok().copied(), expected, "{body}: {read:?}");
+            assert_eq!(
+                *asked.lock().unwrap(),
+                ["/api/people/a%2Fperson%3Fx=1%23y/exists"],
+                "one read, of the exact id, and no fallback"
+            );
+        }
+        let plain = InMemoryRoster::new();
+        assert!(plain.native_person_exists("any").await.is_err());
+        assert!(plain.person_holds_address("any", "any").await.is_err());
+    }
+
+    /// c3e83668: "no person has this address" needs a listing that shows
+    /// it was whole. An inactive person's address is still theirs.
+    #[tokio::test]
+    async fn an_address_is_nobodys_only_on_a_listing_read_whole() {
+        use serde_json::json;
+        let david = json!({"id": "emp-david", "email": "David@login.example"});
+        let left = json!({"id": "emp-left", "email": "left@login.example", "status": "inactive"});
+        let full: Vec<_> = (1..ROSTER_PAGE)
+            .map(|n| json!({"id": format!("emp-{n}"), "email": "x@login.example"}))
+            .chain([david.clone()])
+            .collect();
+        for (people, address, expected) in [
+            (json!([david, left]), "david@LOGIN.example", Some(true)),
+            (json!([david, left]), "left@login.example", Some(true)),
+            (json!([david, left]), "codex@login.example", Some(false)),
+            (json!([left]), "codex@login.example", None),
+            (json!([]), "codex@login.example", None),
+            (
+                json!([{"id": "emp-david"}, left]),
+                "codex@login.example",
+                None,
+            ),
+            (json!(full), "codex@login.example", None),
+        ] {
+            let (roster, _, server) = over(axum::http::StatusCode::OK, people).await;
+            let read = roster.person_holds_address(address, "emp-david").await;
+            server.abort();
+            assert_eq!(read.as_ref().ok().copied(), expected, "{address}: {read:?}");
+        }
+    }
 
     #[tokio::test]
     async fn automation_owner_resolves_to_role_holder_deterministically() {

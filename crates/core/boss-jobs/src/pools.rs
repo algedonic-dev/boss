@@ -172,6 +172,20 @@ pub struct PoolSpec {
     /// of allocation item 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The agent whose runs draw this pool: an `account:<provider>:<name>`
+    /// row is one agent account's slots (backlog e97cb864; design 44e1e770
+    /// Q1), and a claim by the agent named here takes its robot slot from
+    /// it instead of its `robots:<class>` pool
+    /// ([`crate::flow_resources::resolve_claim`]). PUBLISHING A ROW THAT
+    /// NAMES AN AGENT MOVES THAT AGENT'S NEXT CLAIM. An agent's account is
+    /// its own and is never lent, so a row names at most one agent and one
+    /// agent has at most one row ([`validate_account_draws`]); the live
+    /// door also refuses one that would move nobody
+    /// ([`validate_draw_claimants`]). A list
+    /// because the registry item that owns the account rows spells it so
+    /// (fb2592ae). Empty, as on every row in the tree, no claim reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draws: Vec<String>,
     /// Where this row's capacity number comes from, in a sentence: the
     /// file, registry or observation that decides it, and for an
     /// `unknown` the reader that does not exist yet (T5 of the station
@@ -280,15 +294,10 @@ impl PoolSpec {
                 }
             }
         }
-        if self.name.is_empty()
-            || self.name.len() > 128
-            || self
-                .name
-                .bytes()
-                .any(|b| !b.is_ascii_lowercase() && !b.is_ascii_digit() && !b"-:_".contains(&b))
-        {
+        if !is_pool_name(&self.name) {
             return Err(PoolError::Invalid(
-                "name must be a nonempty lowercase pool key".into(),
+                "name must be a nonempty lowercase pool key that starts with a letter or a digit"
+                    .into(),
             ));
         }
         if self.version < 1 || self.unit.trim().is_empty() || self.department.is_some() {
@@ -416,6 +425,43 @@ impl PoolSpec {
             {
                 return Err(PoolError::Invalid(
                     "models must be distinct, nonempty model ids with no surrounding whitespace"
+                        .into(),
+                ));
+            }
+        }
+        // A row that names an agent takes that agent's next claim, so one
+        // that could not grant it would stop every run of the agent: it is
+        // refused here, before it is live (backlog e97cb864). The shape
+        // and unit are the ones replay holds an account slot to.
+        if !self.draws.is_empty() {
+            let grants = match &self.capacity {
+                PoolCapacity::Configured { amount } => {
+                    amount.amount().map_err(PoolError::Invalid)?
+                        >= Quantity::from(1).amount().map_err(PoolError::Invalid)?
+                }
+                PoolCapacity::Unknown {} => false,
+            };
+            if !crate::flow_resources::is_account_slot(&self.name)
+                || self.kind != PoolKind::Flow
+                || self.shape != Some(PoolShape::Capacity)
+                || self.unit != "slot"
+                || !grants
+            {
+                return Err(PoolError::Invalid(
+                    "only an account:<provider>:<name> flow pool of capacity shape, counted in \
+                     slots and configured to at least 1, names the agent that draws it"
+                        .into(),
+                ));
+            }
+            if self.draws.len() > 1
+                || !self
+                    .draws
+                    .iter()
+                    .all(|a| crate::agents::types::is_agent_id(a))
+            {
+                return Err(PoolError::Invalid(
+                    "draws names the one agent-<slug> whose account this is: an agent's account \
+                     is its own and is never lent"
                         .into(),
                 ));
             }
@@ -587,6 +633,55 @@ pub fn validate_pool_stations(
         .collect()
 }
 
+/// Every agent two ACTIVE account rows name, one refusal each (backlog
+/// e97cb864): the claim door refuses each run of such an agent, so the
+/// second row is refused at the publish, by the seed and the live door,
+/// before any run meets it.
+pub fn validate_account_draws(pools: &[PoolSpec]) -> Vec<String> {
+    let mut named: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for pool in pools.iter().filter(|p| p.status == WorkflowStatus::Active) {
+        for agent in &pool.draws {
+            named.entry(agent).or_default().push(&pool.name);
+        }
+    }
+    named
+        .into_iter()
+        .filter(|(_, pools)| pools.len() > 1)
+        .map(|(agent, pools)| {
+            format!(
+                "agent `{agent}` is named by {} account pools ({}); an agent has one account",
+                pools.len(),
+                pools.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// Every agent `pool` names whose claims would not move to it, one refusal
+/// each (backlog e97cb864, review of car f06a32e4, F2). The claim door
+/// reads a claimant's account only off an agents row that records a model
+/// class, so a row naming an agent without one is published, moves nobody
+/// and says nothing. The live door asks this of the row it publishes; the
+/// seed does not, because a first boot declares its agents after it, over
+/// the API those pools are seeded for.
+pub fn validate_draw_claimants(pool: &PoolSpec, agents: &[crate::agents::AgentRow]) -> Vec<String> {
+    pool.draws
+        .iter()
+        .filter_map(|agent| {
+            let why = match agents.iter().find(|row| row.id == *agent) {
+                None => "has no agents row",
+                Some(row) if row.model_class.is_none() => "has no model class on its agents row",
+                Some(_) => return None,
+            };
+            Some(format!(
+                "pool `{}` names agent `{agent}`, which {why}: the claim door would move none of \
+                 its runs here",
+                pool.name
+            ))
+        })
+        .collect()
+}
+
 pub fn pools_beside(workflows: &Path) -> std::path::PathBuf {
     workflows
         .parent()
@@ -596,6 +691,32 @@ pub fn pools_beside(workflows: &Path) -> std::path::PathBuf {
 
 pub fn platform_pools_path() -> &'static str {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../infra/platform/pools")
+}
+
+/// Whether `name` can name a pool: 1 to 128 lowercase letters, digits, `-`,
+/// `:` and `_`, starting with a letter or a digit. The publish-pool verb
+/// takes the name as an argument, so its pattern
+/// (infra/ops/verbs/publish-pool.json) is this rule as a regex, and
+/// publish_pool_sh.rs holds the two equal: a copy that admitted one colon
+/// refused three signed `account:<provider>:<name>` rows on 2026-12-16
+/// (backlog d33ced60). The first character is never `-`, because the verb
+/// hands the name to a CLI, where a leading `-` is a flag.
+pub fn is_pool_name(name: &str) -> bool {
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    name.len() <= 128
+        && name.bytes().next().is_some_and(alphanumeric)
+        && name.bytes().all(|b| alphanumeric(b) || b"-:_".contains(&b))
+}
+
+/// The stem of the file a pool's row lives in: the name with each `:`
+/// spelled `+`, so `host:w-1` lives in `host+w-1.toml`. Windows refuses a
+/// colon in a file name, and fifteen colon-named pool files made the
+/// public mirror impossible to check out there (backlog c3f7f0e4). A `+`
+/// is outside the pool-name alphabet (`validate`), so no two names share
+/// a stem. The loader, `boss pool request` and infra/gcp/publish-pool.sh
+/// all spell it this way; the publish-pool pin holds the script to it.
+pub fn pool_file_stem(name: &str) -> String {
+    name.replace(':', "+")
 }
 
 pub fn load_pools(path: impl AsRef<Path>) -> Result<Vec<PoolSpec>, SeedLoaderError> {
@@ -656,7 +777,14 @@ pub fn load_pools(path: impl AsRef<Path>) -> Result<Vec<PoolSpec>, SeedLoaderErr
     }
     let path = path.as_ref();
     if path.is_dir() {
-        crate::seed_loader::load_bundle_dir(path, "pool", "name", file, |p| &p.name)
+        crate::seed_loader::load_bundle_dir_spelled(
+            path,
+            "pool",
+            "name",
+            file,
+            |p| &p.name,
+            pool_file_stem,
+        )
     } else {
         file(path)
     }
@@ -665,6 +793,7 @@ pub fn load_pools(path: impl AsRef<Path>) -> Result<Vec<PoolSpec>, SeedLoaderErr
 #[async_trait]
 pub trait PoolRegistry: Send + Sync {
     async fn list_versions(&self, name: &str) -> Result<Vec<PoolSpec>, PoolError>;
+    /// Active pools sorted by the bytes of their names.
     async fn list_active(&self) -> Result<Vec<PoolSpec>, PoolError>;
     /// Every name this registry has ever held a row of, any status,
     /// sorted byte for byte — the recovery export's walk
@@ -749,7 +878,7 @@ impl BundleRegistry for dyn PoolRegistry + '_ {
     type Spec = PoolSpec;
     type Error = PoolError;
     const LABEL: &'static str = "platform-pool-seed";
-    const BUNDLE: &'static str = "infra/platform/pools/<name>.toml";
+    const BUNDLE: &'static str = "infra/platform/pools/<name, : spelled +>.toml";
     const VERSIONED: bool = true;
     async fn live_versions(&self, name: &str) -> Result<Vec<PoolSpec>, PoolError> {
         self.list_versions(name).await
@@ -763,6 +892,13 @@ impl BundleRegistry for dyn PoolRegistry + '_ {
         PoolRegistry::publish_declared(self, spec, actor, now).await
     }
 }
+/// Seed the pool bundle. A tree row that names an agent is first judged
+/// against the LIVE rows (backlog e97cb864, review of car f06a32e4, F1):
+/// account rows go live through the pools door, so the seed's lint over
+/// the tree's files alone would publish an agent's second account, and the
+/// claim door would then refuse every run of it. What is judged is the
+/// registry as this seed would leave it, and only a failure it adds
+/// refuses, as at the live door ([`registry_change_failures`]).
 pub async fn seed_pools(
     registry: &dyn PoolRegistry,
     specs: &[PoolSpec],
@@ -770,6 +906,48 @@ pub async fn seed_pools(
     now: DateTime<Utc>,
     dry_run: bool,
 ) -> Result<crate::bundle_seed::SeedReport, crate::bundle_seed::BundleSeedError<PoolError>> {
+    use crate::bundle_seed::{BundleSeedError, SeedOutcome, seed_bundle};
+    if specs.iter().any(|p| !p.draws.is_empty()) {
+        let refused = |row: String, error| BundleSeedError::Registry {
+            seed: <dyn PoolRegistry as BundleRegistry>::LABEL,
+            row,
+            error,
+        };
+        let plan = seed_bundle(registry, specs, actor, now, true).await?;
+        let written: Vec<&PoolSpec> = specs
+            .iter()
+            .filter(|p| {
+                plan.rows.iter().any(|row| {
+                    row.name == p.name
+                        && matches!(
+                            row.outcome,
+                            SeedOutcome::Inserted | SeedOutcome::Published { .. }
+                        )
+                })
+            })
+            .collect();
+        let live = registry
+            .list_active()
+            .await
+            .map_err(|e| refused("the live account rows".into(), e))?;
+        let after: Vec<PoolSpec> = live
+            .iter()
+            .filter(|p| !written.iter().any(|w| w.name == p.name))
+            .chain(written.iter().copied())
+            .cloned()
+            .collect();
+        let held = validate_account_draws(&live);
+        let added: Vec<String> = validate_account_draws(&after)
+            .into_iter()
+            .filter(|failure| !held.contains(failure))
+            .collect();
+        if !added.is_empty() {
+            return Err(refused(
+                "account rows beside the live ones".into(),
+                PoolError::Invalid(format!("{}. Nothing was written.", added.join("; "))),
+            ));
+        }
+    }
     crate::bundle_seed::seed_bundle(registry, specs, actor, now, dry_run).await
 }
 
@@ -820,10 +998,11 @@ pub fn authored_row(given: &serde_json::Value) -> Result<PoolSpec, PoolError> {
     Ok(spec)
 }
 
-/// The seed's three cross-registry lints, judged on a live change rather
+/// The seed's four cross-registry lints, judged on a live change rather
 /// than on the tree (backlog f399458f): a pool's `station` names an
 /// active station row ([`validate_pool_stations`]), the station tree
-/// holds ([`crate::station_tree::validate_station_tree`]), and every
+/// holds ([`crate::station_tree::validate_station_tree`]), no agent has
+/// two accounts ([`validate_account_draws`]), and every
 /// step bill of the given protocols names an active pool
 /// ([`validate_bill`]). Run on the active pools `before` and `after` the
 /// change, it answers only the failures the change ADDS: a failure the
@@ -847,6 +1026,7 @@ pub fn registry_change_failures(
         validate_pool_stations(pools, stations)
             .into_iter()
             .chain(crate::station_tree::validate_station_tree(stations, pools))
+            .chain(validate_account_draws(pools))
             .chain(bills)
             .collect()
     };
@@ -1203,7 +1383,7 @@ impl PoolRegistry for PgPools {
     }
     async fn list_active(&self) -> Result<Vec<PoolSpec>, PoolError> {
         let rows: Vec<sqlx::types::Json<Box<serde_json::value::RawValue>>> = sqlx::query_scalar(
-            "SELECT spec FROM resource_pools WHERE status='active' ORDER BY name",
+            "SELECT spec FROM resource_pools WHERE status='active' ORDER BY name COLLATE \"C\"",
         )
         .fetch_all(&self.pool)
         .await
@@ -1386,6 +1566,54 @@ impl PgPools {
                 ))),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::*;
+
+    /// Backlog c3f7f0e4: a pool's NAME keeps its colon (`host:w-1`), and
+    /// its FILE spells the colon as a plus (`host+w-1.toml`), because
+    /// Windows refuses a colon in a file name and a clone of the public
+    /// mirror there could not check the tree out. One spelling only: the
+    /// old colon file is refused by name, so two files cannot both hold
+    /// one pool.
+    #[test]
+    fn a_pool_file_spells_its_colon_as_a_plus_so_windows_can_check_it_out() {
+        assert_eq!(pool_file_stem("robots:opus"), "robots+opus");
+        assert_eq!(pool_file_stem("vcpu"), "vcpu");
+        let row = |name: &str| {
+            format!(
+                "[[pool]]\nname='{name}'\nversion=1\nstatus='active'\nunit='slot'\n\
+                 kind='flow'\ncapacity={{state='unknown'}}\n"
+            )
+        };
+        let directory = tempfile::tempdir().expect("own temp dir");
+        let dir = directory.path();
+        std::fs::write(dir.join("host+w-9.toml"), row("host:w-9")).expect("write fixture");
+        std::fs::write(dir.join("vcpu.toml"), row("vcpu")).expect("write fixture");
+        let names: Vec<String> = load_pools(dir)
+            .expect("a plus-spelled file loads its colon-named pool")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["host:w-9", "vcpu"]);
+
+        std::fs::write(dir.join("host+w-8.toml"), row("host:w-9")).expect("write fixture");
+        let e = load_pools(dir).unwrap_err().to_string();
+        assert!(
+            e.contains("host+w-8.toml") && e.contains("spelled [\"host+w-9\"]"),
+            "a file holding another pool is refused, naming both spellings: {e}"
+        );
+        std::fs::remove_file(dir.join("host+w-8.toml")).expect("remove fixture");
+
+        std::fs::write(dir.join("host:w-7.toml"), row("host:w-7")).expect("write fixture");
+        let e = load_pools(dir).unwrap_err().to_string();
+        assert!(
+            e.contains("host:w-7.toml") && e.contains("spelled [\"host+w-7\"]"),
+            "the colon spelling is refused, naming the one that loads: {e}"
+        );
     }
 }
 

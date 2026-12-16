@@ -26,23 +26,21 @@
 # under infra/platform/automations/ — the pin
 # the_asked_alarm_excuses_only_registered_depositors refuses one that is
 # not — and adding a depositor is an edit to this line and a version
-# bump, never a code change. The two named are the scripts that ask the
-# jobs gate which slot a deposited token matches:
+# bump. These depositors ask machine gates which slot a value matches:
 # infra/forge/machine-token-deposit.sh and
-# infra/estate/machine-token-effect.sh.
-#
-# NOT NAMED, ON PURPOSE: the probe-reader deposit
-# (infra/forge/probe-reader-deposit.sh) asks with NO asserted id, by
-# design, so excusing it would excuse every caller that sends none —
-# which is the shape of a hand-typed curl. It asks about a value no gate
-# holds only in the minute between a reader rotation's stage and the
-# Secret's projection; an alarm then says so in its own text.
+# infra/estate/machine-token-effect.sh, and now
+# infra/forge/probe-reader-deposit.sh (41606024, decision 39bae465 Q7).
+# Any caller can assert a listed name. Adding the reader depositor
+# adds one name to this alarm's exception list. Anonymous asks still
+# count as strangers.
 #
 # NO DEDUP GUARD ON THE RULE, ON PURPOSE — the coverage backstop's shape.
 # The handler dedups on its finding key against the OPEN alarms, so an
 # hour with no stranger writes nothing.
 [[rule]]
 name = "an-ask-from-a-stranger-is-read-hourly"
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 A TIMER over a record no event carries, the standing exemption: the
 machine gate states `asked` on the gate-evidence log, which is not the
@@ -59,12 +57,12 @@ stranger is added to the open item. The machine never withdraws it — an
 ask that stopped is not an ask explained — so an item closed while its
 ask is still inside the two hours is filed again, at most twice. A
 window it cannot judge keeps ONE unreadable alarm naming the error,
-withdrawn by the next whole read. What it cannot vouch for is said in
-the alarm: ids are asserted, and every caller from outside the pod
-network arrives as one address, so this names the caller who does not
-know the estate's ids and is not a boundary.
+withdrawn by the next whole read. Any caller can assert a listed name.
+This version adds the probe-reader depositor's name (41606024). Several
+callers can share a node address, and some pods present distinct peer
+addresses. The alarm provides attribution clues.
 """
 schedule = { cadence = "hourly", anchor_date = "2026-10-09" }
 [[rule.do]]
 handler = "machine.gate.asked.alarm"
-args = { depositors = "\"automation:machine-token-deposit,automation:machine-token-effect\"" }
+args = { depositors = "\"automation:machine-token-deposit,automation:machine-token-effect,automation:probe-reader-deposit\"" }

@@ -370,6 +370,7 @@ pub(crate) mod tests {
                 expected: Default::default(),
                 patch,
                 immutable_keys: vec!["gate_submission".into()],
+                expected_step: None,
                 guarded_keys: vec![],
             },
             applied_at: "2026-11-06T17:00:00Z".parse().unwrap(),

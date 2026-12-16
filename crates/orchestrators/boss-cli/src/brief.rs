@@ -1535,6 +1535,8 @@ pub(crate) fn packet_section_for(
     listed: Option<&BTreeSet<String>>,
 ) -> String {
     let g = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("-");
+    // Read as served, word or number (design 67f17da0 D3, 2026-12-09).
+    let priority = boss_core::priority::spelt(&job["priority"]).unwrap_or_else(|| "-".into());
     let heading = match listed {
         None => "== THE PACKET — verbatim from the system of record, not summarised ==",
         Some(_) => {
@@ -1551,7 +1553,7 @@ pub(crate) fn packet_section_for(
         crate::envelope::job_id(job).unwrap_or("-"),
         g("kind"),
         g("status"),
-        g("priority"),
+        priority,
         g("opened_on"),
     );
     match at {
@@ -2207,6 +2209,7 @@ pub(crate) async fn active_row(
 /// here, by [`selected_step`], so the position line, THE PROTOCOL's
 /// procedure, THE STEP and the profile the caller resolved from that
 /// same step cannot name two different steps (backlog 4661a4a6).
+#[cfg(test)]
 pub(crate) fn render_with(
     repo: &Path,
     job: Option<&Value>,
@@ -2218,7 +2221,7 @@ pub(crate) fn render_with(
     repair: Option<&crate::dispatch::Repair>,
 ) -> Result<String> {
     render_for(
-        repo, job, step, profile, active, trailer, prior, repair, None,
+        repo, job, step, profile, active, trailer, prior, repair, None, None,
     )
 }
 
@@ -2236,10 +2239,43 @@ pub(crate) fn render_for(
     prior: Option<&crate::prior_work::PriorWork>,
     repair: Option<&crate::dispatch::Repair>,
     listed: Option<&BTreeSet<String>>,
+    prior_review: Option<&str>,
 ) -> Result<String> {
+    Ok(render_start(
+        repo,
+        job,
+        step,
+        profile,
+        active,
+        trailer,
+        prior,
+        repair,
+        listed,
+        prior_review,
+    )?
+    .into_text())
+}
+
+/// Render the brief and account for each section where it is appended.
+pub(crate) fn render_start(
+    repo: &Path,
+    job: Option<&Value>,
+    step: Option<&str>,
+    profile: &str,
+    active: Option<&Value>,
+    trailer: Option<&str>,
+    prior: Option<&crate::prior_work::PriorWork>,
+    repair: Option<&crate::dispatch::Repair>,
+    listed: Option<&BTreeSet<String>>,
+    prior_review: Option<&str>,
+) -> Result<crate::start_inputs::RenderedStart> {
     let invs = invariants(repo)?;
     let lane = crate::documents::lane(repo, profile)?;
-    let mut out = String::new();
+    let mut out = crate::start_inputs::RenderedStart::default();
+    // Which sections this brief prints that a rules document may leave a
+    // span of itself to (`documents::STATING`), recorded where each is
+    // pushed so the rules cannot point at a section that is not here.
+    let mut stated: BTreeSet<&str> = BTreeSet::new();
     if let Some(job) = job {
         use boss_jobs::rescope::{FINISH_LINE, REQUEST, finish_line_stated};
 
@@ -2264,17 +2300,17 @@ pub(crate) fn render_for(
             } else {
                 ask
             };
-            out.push_str("== RESCOPE REQUEST ==\n\n");
-            out.push_str(shown);
-            out.push_str("\n\n");
+            out.push("Rescope request", "== RESCOPE REQUEST ==\n\n");
+            out.push("Rescope request", shown);
+            out.push("Framing", "\n\n");
         }
-        out.push_str(&packet_section_for(job, at, listed));
-        out.push('\n');
+        out.push("Packet", &packet_section_for(job, at, listed));
+        out.push("Framing", "\n");
         if step.is_none()
             && let Some(several) = several_open_steps(job, at)
         {
-            out.push_str(&several);
-            out.push('\n');
+            out.push("Open steps", &several);
+            out.push("Framing", "\n");
         }
         // DIRECTLY UNDER THE PACKET (backlog 486dde37): whether its car
         // is gated held is a fact of the packet, and the builder meets it
@@ -2283,36 +2319,44 @@ pub(crate) fn render_for(
         if crate::trust_boundary::declared(job).is_some() {
             let areas = crate::trust_boundary::read_areas(repo).ok();
             if let Some(trust) = crate::trust_boundary::brief_section(job, areas.as_deref()) {
-                out.push_str(&trust);
-                out.push('\n');
+                out.push("Trust boundary", &trust);
+                out.push("Framing", "\n");
+                if crate::trust_boundary::states_the_hold(job) {
+                    stated.insert(crate::documents::TRUST_BOUNDARY);
+                }
             }
         }
         // A repair run meets the car it repairs, and the findings it
         // answers, before anything telling it how to build (99b7ae76).
         if let Some(r) = repair {
-            out.push_str(&crate::dispatch::repair_section(r));
-            out.push('\n');
+            out.push("Repair", &crate::dispatch::repair_section(r));
+            out.push("Framing", "\n");
+            stated.insert(crate::documents::REPAIR);
         }
         if let Some(named) = prior.and_then(crate::prior_work::section) {
-            out.push_str(&named);
-            out.push('\n');
+            out.push("Prior work", &named);
+            out.push("Framing", "\n");
         }
         // ABOVE the specification it dates (794e8d61): a reader meets
         // the age of the prose before the prose.
         if let Some(protocol) = protocol_section(job, at, active) {
-            out.push_str(&protocol);
-            out.push('\n');
+            out.push("Protocol and step", &protocol);
+            out.push("Framing", "\n");
+        }
+        if let Some(review) = prior_review {
+            out.push("Prior review", review.trim_end());
+            out.push("Framing", "\n\n");
         }
         if let Some(step) = at.and_then(step_section) {
-            out.push_str(&step);
-            out.push('\n');
+            out.push("Protocol and step", &step);
+            out.push("Framing", "\n");
         }
     }
     let (invariant_text, rules_text) =
-        crate::documents::sections(repo, profile, &invs, &lane, trailer)?;
-    out.push_str(&invariant_text);
-    out.push_str(&format!("\n{HOW_TO_USE}\n\n"));
-    out.push_str(&rules_text);
+        crate::documents::sections(repo, profile, &invs, &lane, trailer, &stated)?;
+    out.push("Invariants", &invariant_text);
+    out.push("Framing", &format!("\n{HOW_TO_USE}\n\n"));
+    out.push("Rules", &rules_text);
     Ok(out)
 }
 
@@ -2441,7 +2485,8 @@ where
         }),
         None => None,
     };
-    let mut rendered = render_with(
+    let prior_review = prior_review_for(job, step, profile, true, &fetch).await;
+    let mut rendered = render_for(
         repo,
         job,
         // `boss brief --step` (05b9a54d): the step the profile was
@@ -2453,13 +2498,62 @@ where
         crate::documents::supplied_trailer().as_deref(),
         prior.as_ref(),
         repair.as_ref(),
+        None,
+        prior_review.as_deref(),
     )?;
-    rendered.push_str(&review_evidence_sections(job, profile, true, &fetch).await);
+    rendered.push_str(&packet_evidence_sections(job, profile, true, &fetch).await);
     Ok(rendered)
 }
 
-/// Both verbs print the same read-only review context (c6e4d75e).
-pub(crate) async fn review_evidence_sections<F, Fut>(
+/// Both brief entry points read the same history for the ordinary review
+/// step. A delegated run's history must be read under its own identity.
+pub(crate) async fn prior_review_for<F, Fut>(
+    job: Option<&Value>,
+    step: Option<&str>,
+    profile: &str,
+    read_history: bool,
+    fetch: &F,
+) -> Option<String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Option<Value>>> + Send,
+{
+    if profile != "reviewer" || !read_history {
+        return None;
+    }
+    let car = job.filter(|job| job["kind"] == "ship-a-change")?;
+    let at = selected_step(car, step).ok().flatten()?;
+    if at["spec_slug"] != boss_jobs::car::REVIEW_SLUG
+        || boss_jobs::car_release::reviewer_of_record(car).is_none()
+    {
+        return None;
+    }
+    let said = |read: Result<Option<String>>, heading: &str| {
+        read.unwrap_or_else(|why| {
+            Some(format!(
+                "== {heading} — unavailable ==\n\n{}",
+                crate::dispatch::indent_prior_review_text(&format!("{why:#}")),
+            ))
+        })
+    };
+    let sections: Vec<String> = [
+        said(
+            crate::dispatch::read_prior_review(car, fetch).await,
+            "PRIOR REVIEW",
+        ),
+        said(
+            crate::dispatch::read_applicable_findings(car, fetch).await,
+            "FINDINGS A RELEASE ANSWERS",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!sections.is_empty()).then(|| sections.join("\n"))
+}
+
+/// Both verbs print the same read-only context for builders and reviewers (c6e4d75e).
+pub(crate) async fn packet_evidence_sections<F, Fut>(
     job: Option<&Value>,
     profile: &str,
     read_member_packets: bool,
@@ -2471,7 +2565,9 @@ where
 {
     let mut evidence = review_identity_section(job, profile, &fetch).await;
     evidence
-        .push_str(&bundle_review_members_section(job, profile, read_member_packets, fetch).await);
+        .push_str(&bundle_review_members_section(job, profile, read_member_packets, &fetch).await);
+    evidence
+        .push_str(&bundle_build_members_section(job, profile, read_member_packets, fetch).await);
     evidence
 }
 
@@ -2488,52 +2584,99 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
 {
-    use boss_jobs::car::{ALSO_ANSWERS, BACKLOG_ITEM, BUNDLE_MAX_ITEMS, PARTIAL_ITEM};
-    use uuid::Uuid;
-
     let Some(car) = job.filter(|j| j["kind"] == "ship-a-change" && profile == "reviewer") else {
         return String::new();
     };
-    let metadata = &car["metadata"];
-    let extras = &metadata[ALSO_ANSWERS];
-    if extras.is_null() || extras.as_array().is_some_and(Vec::is_empty) {
-        return String::new();
-    }
     let heading = "\n== BUNDLE REVIEW MEMBERS ==\n";
-    let invalid = |why: &str| format!("{heading}Member list unread: {why}.\n");
-    let Some(extras) = extras.as_array() else {
-        return invalid("also_answers is not a list");
+    let members = match crate::review_verdict::bundle_review_members(car) {
+        Ok(members) if members.is_empty() => return String::new(),
+        Ok(members) => members,
+        Err(why) => return format!("{heading}Member list unread: {why}.\n"),
     };
-    if extras.len() >= BUNDLE_MAX_ITEMS {
-        return invalid(&format!(
-            "declaration exceeds the {BUNDLE_MAX_ITEMS}-item bound"
-        ));
-    }
-    let (own, role) = match (&metadata[BACKLOG_ITEM], &metadata[PARTIAL_ITEM]) {
-        (Value::Null, Value::Null) => return invalid("primary or partial item is missing"),
-        (primary, Value::Null) => (primary, "primary answer"),
-        (Value::Null, partial) => (partial, "partial scope"),
-        _ => return invalid("both primary and partial items were declared"),
-    };
-    let mut seen = BTreeSet::new();
-    let mut members = Vec::with_capacity(extras.len() + 1);
-    for (value, role) in
-        std::iter::once((own, role)).chain(extras.iter().map(|extra| (extra, "additional answer")))
-    {
-        let Some(id) = value.as_str().and_then(|text| Uuid::parse_str(text).ok()) else {
-            return invalid("member IDs must be full UUIDs");
-        };
-        if !seen.insert(id) {
-            return invalid("member IDs repeat");
-        }
-        members.push((id, role));
-    }
-
+    let members = members
+        .into_iter()
+        .map(|(id, role)| (id.to_string(), role))
+        .collect();
     let mut out =
         format!("{heading}Read each full packet before judging its scope against the car head.\n");
+    out.push_str(
+        "Record each judgment with repeated `--member-verdict ITEM=release|changes` flags. \
+         The overall verdict is changes if any declared member needs changes.\n",
+    );
+    append_bundle_member_lines(&mut out, members, None, read_member_packets, fetch).await;
+    out
+}
+
+/// The approved parent owns the declaration. An interrupted approval can
+/// leave only that first write, so verify each member's links before quoting it.
+async fn bundle_build_members_section<F, Fut>(
+    job: Option<&Value>,
+    profile: &str,
+    read_member_packets: bool,
+    fetch: F,
+) -> String
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    use boss_jobs::item_bundle::{self, BUNDLE};
+    use uuid::Uuid;
+
+    let Some(job) = job.filter(|job| job["kind"] == "backlog-item" && profile == "builder") else {
+        return String::new();
+    };
+    let Some(bundle) = job["metadata"].get(BUNDLE) else {
+        return String::new();
+    };
+    let heading = "\n== BUNDLE BUILD MEMBERS ==\n";
+    let invalid = |why: &str| format!("{heading}Member list unread: {why}.\n");
+    let Some(parent) = job["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+        return invalid("parent ID must be a full UUID");
+    };
+    let parent = parent.to_string();
+    if ["approved_by", "at"].iter().any(|field| {
+        bundle[*field]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+    }) {
+        return invalid("bundle approval record is incomplete");
+    }
+    let Some(rows) = bundle["members"].as_array() else {
+        return invalid("bundle members are not a list");
+    };
+    if let Some(why) = item_bundle::size_refusal(rows.len()) {
+        return invalid(&why);
+    }
+    let Some(ids) = rows
+        .iter()
+        .map(|id| Some(Uuid::parse_str(id.as_str()?).ok()?.to_string()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return invalid("member IDs must be full UUIDs");
+    };
+    if let Err(why) = item_bundle::checked_members(&parent, &ids) {
+        return invalid(&why);
+    }
+    let members = ids.into_iter().map(|id| (id, "bundle member")).collect();
+    let mut out = format!(
+        "{heading}Read each full member packet and its finish line before building the parent.\n"
+    );
+    append_bundle_member_lines(&mut out, members, Some(&parent), read_member_packets, fetch).await;
+    out
+}
+
+async fn append_bundle_member_lines<F, Fut>(
+    out: &mut String,
+    members: Vec<(String, &str)>,
+    parent: Option<&str>,
+    read_member_packets: bool,
+    fetch: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
     let mut unread = false;
     for (id, role) in members {
-        let id = id.to_string();
         let path = format!("/api/jobs/{id}");
         if !read_member_packets {
             out.push_str(&format!("{id} — {role} ({path})\n"));
@@ -2542,6 +2685,20 @@ where
         if let Ok(Some(packet)) = fetch(path.clone()).await
             && packet["id"].as_str() == Some(id.as_str())
         {
+            if let Some(parent) = parent {
+                let metadata = &packet["metadata"];
+                if packet["kind"] != "backlog-item"
+                    || packet["status"] != "open"
+                    || metadata.get(boss_jobs::item_bundle::BUNDLE).is_some()
+                    || boss_jobs::item_bundle::bundled_into(metadata) != Some(parent)
+                    || boss_jobs::block::waits_on(metadata) != Some(parent)
+                    || boss_jobs::block::waits_on_step(metadata).is_some()
+                {
+                    unread = true;
+                    out.push_str(&format!("{id} — bundle link unverified ({path})\n"));
+                    continue;
+                }
+            }
             let title = crate::envelope::job_title(&packet).unwrap_or("(title absent)");
             let finish = match &packet["metadata"]["finish_line"] {
                 Value::String(text) => text,
@@ -2559,11 +2716,17 @@ where
         }
     }
     if !read_member_packets {
-        out.push_str("Read member packets under your own reviewer access.\n");
+        let profile = if parent.is_some() {
+            "builder"
+        } else {
+            "reviewer"
+        };
+        out.push_str(&format!(
+            "Read member packets under your own {profile} access.\n"
+        ));
     } else if unread {
         out.push_str("Member evidence is incomplete.\n");
     }
-    out
 }
 
 struct ReviewIdentityReader<'a, F>(&'a F);
@@ -2673,6 +2836,67 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bundle_builder_brief_names_members_and_marks_unbound_packets_unread() {
+        use boss_jobs::item_bundle::{BUNDLE, BUNDLED_INTO, record};
+        let parent = uuid::Uuid::from_u128(1);
+        let member = uuid::Uuid::from_u128(2);
+        let unbound = uuid::Uuid::from_u128(3);
+        let job = json!({
+            "id": parent, "kind": "backlog-item",
+            "metadata": { BUNDLE: record(
+                &[member.to_string(), unbound.to_string()], "one change", "agent-coordinator", "2026-12-02T23:00:00Z"
+            ) }
+        });
+        let rendered = packet_evidence_sections(Some(&job), "builder", true, |path| async move {
+            if path == format!("/api/jobs/{member}") {
+                return Ok(Some(json!({
+                    "id": member, "kind": "backlog-item", "status": "open", "title": "Build this member",
+                    "metadata": {
+                        BUNDLED_INTO: parent, "waiting_on": parent, "finish_line": "Member check passes"
+                    }
+                })));
+            }
+            assert_eq!(path, format!("/api/jobs/{unbound}"));
+            Ok(Some(json!({
+                "id": unbound, "kind": "backlog-item", "status": "open", "title": "Unbound evidence",
+                "metadata": {"finish_line": "Unbound finish line"}
+            })))
+        })
+        .await;
+        assert!(rendered.contains("== BUNDLE BUILD MEMBERS =="));
+        assert!(rendered.contains(&format!("{member} — bundle member (/api/jobs/{member})")));
+        assert!(rendered.contains("Build this member"));
+        assert!(rendered.contains("Member check passes"));
+        assert!(rendered.contains(&format!("{unbound} — bundle link unverified")));
+        assert!(!rendered.contains("Unbound evidence"));
+    }
+
+    #[tokio::test]
+    async fn bundle_builder_brief_delegated_actor_gets_only_valid_member_links() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        let parent = uuid::Uuid::from_u128(1);
+        let member = uuid::Uuid::from_u128(2);
+        let mut job = json!({
+            "id": parent, "kind": "backlog-item",
+            "metadata": { BUNDLE: record(
+                &[member.to_string()], "one change", "agent-coordinator", "2026-12-02T23:00:00Z"
+            ) }
+        });
+        let no_reads = |_| async {
+            panic!("a delegated builder must read members under its own access");
+            #[allow(unreachable_code)]
+            Ok(None)
+        };
+        let rendered = packet_evidence_sections(Some(&job), "builder", false, no_reads).await;
+        assert!(rendered.contains(&format!("{member} — bundle member (/api/jobs/{member})")));
+        assert!(rendered.contains("Read member packets under your own builder access"));
+        job["metadata"][BUNDLE]["members"] = json!([member, false]);
+        let invalid = packet_evidence_sections(Some(&job), "builder", false, no_reads).await;
+        assert!(invalid.contains("Member list unread"));
+        assert!(!invalid.contains("/api/jobs/"));
+    }
+
+    #[tokio::test]
     async fn bundle_review_brief_names_all_members_and_exposes_an_unread_member() {
         let primary = uuid::Uuid::from_u128(1);
         let extra = uuid::Uuid::from_u128(2);
@@ -2753,7 +2977,7 @@ mod tests {
             "partial_item": primary,
             "also_answers": [extra]
         }});
-        let rendered = review_evidence_sections(Some(&car), "reviewer", false, |path| async move {
+        let rendered = packet_evidence_sections(Some(&car), "reviewer", false, |path| async move {
             assert_eq!(path, "/api/agents", "members must be read by the reviewer");
             Ok(Some(json!({"data": [], "total": 0})))
         })
@@ -3583,6 +3807,31 @@ mod tests {
         );
     }
 
+    /// Readers first (design 67f17da0 D3; repair of review c60157e0,
+    /// 2026-12-09): THE PACKET's header line prints the priority served
+    /// as a word or as a number the same way, through the one reader.
+    /// Read as a string, a number printed `priority -` in every brief.
+    #[test]
+    fn the_packet_header_prints_a_served_priority_number_as_its_word() {
+        for (served, printed) in [
+            (json!("urgent"), "priority urgent"),
+            (json!(800), "priority urgent"),
+            (json!(650), "priority 650"),
+            (json!(null), "priority -"),
+        ] {
+            let job = json!({
+                "id": "cc9ddc5d-7e43-4a74-91f9-273b9ca2ba6a",
+                "title": "A packet", "kind": "backlog-item", "status": "open",
+                "priority": served.clone(), "opened_on": "2026-09-11", "metadata": {}, "steps": [],
+            });
+            let out = packet_section(&job, None);
+            assert!(
+                out.contains(&format!("{printed}   opened")),
+                "{served}: {out}"
+            );
+        }
+    }
+
     #[test]
     fn the_packet_half_prints_metadata_in_full_and_does_not_curate_keys() {
         // Longer than any terminal. A fitted value is the defect: it is
@@ -4277,6 +4526,216 @@ mod tests {
     /// `boss brief --step` (05b9a54d) reaches the renderer through the
     /// one seam `run` calls, and the lane it is rendered for is the
     /// SELECTED step's, not the first open one's.
+    #[tokio::test]
+    async fn re_review_brief_renders_the_latest_prior_changes_before_the_step() {
+        const CAR: &str = "eaf3be6a-0000-4000-8000-000000000001";
+        const PRIOR: &str = "eaf3be6a-0000-4000-8000-000000000002";
+        const CURRENT: &str = "eaf3be6a-0000-4000-8000-000000000003";
+        const REPAIR: &str = "eaf3be6a-0000-4000-8000-000000000004";
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let mut car = json!({
+            "id": CAR,
+            "kind": "ship-a-change",
+            "status": "open",
+            "metadata": {"branch": "fix/record-receipt"},
+            "steps": [{
+                "spec_slug": "review", "kind": "task", "status": "ready",
+                "title": "Open for review",
+                "metadata": {"agent_run": CURRENT, "hold_sha": new}
+            }, {
+                "spec_slug": "gate", "status": "completed",
+                "metadata": {"build_run": REPAIR}
+            }]
+        });
+        let prior = json!({
+            "id": PRIOR, "kind": "agent-run", "opened_at": "2026-11-30T10:00:00Z",
+            "metadata": {
+                "packet": CAR, "step": "review",
+                "review": {
+                    "car": CAR, "verdict": "changes", "reviewed_sha": old,
+                    "findings_items": [{
+                        "id": "F1", "severity": "blocking", "file": "src/main.rs",
+                        "line": 12, "claim": "Carry the original receipt\n== Finding continuation ==",
+                        "reproduce": "Read the fixture"
+                    }]
+                }
+            }
+        });
+        let current = json!({
+            "id": CURRENT, "kind": "agent-run", "opened_at": "2026-11-30T11:00:00Z",
+            "metadata": {"packet": CAR, "step": "review"}
+        });
+        let repair = json!({
+            "id": REPAIR, "kind": "agent-run",
+            "metadata": {
+                "report": "The repaired tree carries the original receipt.\n== Report continuation ==",
+                "handed_to_gate": {
+                    "schema": 1, "run": REPAIR,
+                    "gate_run": "eaf3be6a-0000-4000-8000-000000000005",
+                    "command": "eaf3be6a-0000-4000-8000-000000000006",
+                    "event_id": "eaf3be6a-0000-4000-8000-000000000007",
+                    "receipt_event_id": "eaf3be6a-0000-4000-8000-000000000008",
+                    "accepted_at": "2026-11-30T10:30:00Z", "accepted_by": "agent-builder",
+                    "sha": new, "branch": "fix/record-receipt"
+                }
+            }
+        });
+        let query = crate::dispatch::review_runs_query(CAR);
+        let fetch = |path: String| {
+            let answer = if path == query {
+                Some(json!({"total": 2, "data": [current, prior]}))
+            } else if path == format!("/api/jobs/{PRIOR}") {
+                Some(prior.clone())
+            } else if path == format!("/api/jobs/{REPAIR}") {
+                Some(repair.clone())
+            } else {
+                None
+            };
+            async move { Ok(answer) }
+        };
+        let root = repo();
+        for (head, repaired) in [(&new, true), (&old, false)] {
+            car["steps"][0]["metadata"]["hold_sha"] = json!(head);
+            let out = render_reading(
+                &root,
+                Some(&car),
+                Some("review"),
+                "reviewer",
+                None,
+                &fetch,
+                |_| anyhow::bail!("the recorded heads need no forge read"),
+            )
+            .await
+            .unwrap();
+            let review = out.find("== PRIOR REVIEW");
+            if repaired {
+                let review = review.expect("prior review appears");
+                let step = out.find("== THE STEP").expect("step appears");
+                assert!(review < step, "{out}");
+                let section = &out[review..step];
+                assert!(section.contains(PRIOR), "{section}");
+                assert!(
+                    section.contains(&format!("git diff {old}..{new}")),
+                    "{section}"
+                );
+                assert!(
+                    section.contains("F1 [blocking] src/main.rs:12"),
+                    "{section}"
+                );
+                assert!(section.contains("The repaired tree carries the original receipt."));
+                assert!(
+                    section.contains("    == Finding continuation =="),
+                    "{section}"
+                );
+                assert!(
+                    section.contains("    == Report continuation =="),
+                    "{section}"
+                );
+                assert!(section.contains("the builder's own account, unverified"));
+            } else {
+                assert!(review.is_none(), "{out}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn re_review_brief_indents_unavailable_details() {
+        let car = json!({
+            "id": "eaf3be6a-0000-4000-8000-000000000001",
+            "kind": "ship-a-change",
+            "steps": [{
+                "spec_slug": "review",
+                "status": "ready",
+                "metadata": {"agent_run": "eaf3be6a-0000-4000-8000-000000000002"}
+            }]
+        });
+        let unavailable = |_: String| async {
+            anyhow::bail!("Review history could not be read.\nThe recorded result is unavailable.")
+        };
+        let section = prior_review_for(Some(&car), Some("review"), "reviewer", true, &unavailable)
+            .await
+            .expect("render the unavailable history");
+        let why = [
+            "    Review history could not be read.",
+            "    The recorded result is unavailable.",
+        ];
+        assert_eq!(
+            section.lines().collect::<Vec<_>>(),
+            [
+                "== PRIOR REVIEW — unavailable ==",
+                "",
+                why[0],
+                why[1],
+                "",
+                "== FINDINGS A RELEASE ANSWERS — unavailable ==",
+                "",
+                why[0],
+                why[1],
+            ]
+        );
+    }
+
+    /// The finding set is served by the jobs API, which rolls after this
+    /// CLI can: an answer without it is said, never read as "nothing open".
+    #[tokio::test]
+    async fn a_history_that_serves_no_finding_set_is_said() {
+        const CAR: &str = "eaf3be6a-0000-4000-8000-000000000001";
+        let car = json!({"id": CAR});
+        for (body, want) in [
+            (
+                json!({"car": CAR, "data": [], "total": 0}),
+                "serves no finding set yet",
+            ),
+            (
+                json!({"car": CAR, "data": [], "total": 0, "findings_unread": "no registry"}),
+                "no registry",
+            ),
+        ] {
+            let fetch = |_: String| {
+                let body = body.clone();
+                async move { Ok(Some(body)) }
+            };
+            let why = crate::dispatch::read_applicable_findings(&car, &fetch)
+                .await
+                .unwrap_err();
+            assert!(format!("{why:#}").contains(want), "{why:#}");
+        }
+        let nothing =
+            |_: String| async { Ok(Some(json!({"findings": {"blockers": [], "left_out": []}}))) };
+        let section = crate::dispatch::read_applicable_findings(&car, &nothing).await;
+        assert!(section.unwrap().is_none());
+    }
+
+    /// A history can hold far more findings than a START has room for. The
+    /// section keeps to its bound and counts what it left out.
+    #[tokio::test]
+    async fn a_long_finding_set_is_cut_to_its_bound_and_counted() {
+        const RUN: &str = "eaf3be6a-0000-4000-8000-000000000002";
+        let blockers: Vec<_> = (1..=100)
+            .map(|n| {
+                json!({"review_run": RUN, "id": format!("F{n}"), "status": "open",
+                       "claim": "é".repeat(1024)})
+            })
+            .collect();
+        let fetch = |_: String| {
+            let body = json!({"findings": {"blockers": blockers, "left_out": []}});
+            async move { Ok(Some(body)) }
+        };
+        let car = json!({"id": "eaf3be6a-0000-4000-8000-000000000001"});
+        let section = crate::dispatch::read_applicable_findings(&car, &fetch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(section.len() < 10 * 1024, "{}", section.len());
+        let shown = section.matches("review_run = ").count();
+        assert!(shown > 0 && shown < 100, "{shown}");
+        assert!(
+            section.contains(&format!("{} more are not shown", 100 - shown)),
+            "{section}"
+        );
+    }
+
     #[tokio::test]
     async fn boss_brief_threads_its_step_to_the_renderer_and_the_lane() {
         let job = json!({

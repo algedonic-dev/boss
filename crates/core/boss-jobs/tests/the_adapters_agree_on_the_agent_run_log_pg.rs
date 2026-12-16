@@ -27,27 +27,25 @@
 //! - `every_field_is_a_case` destructures `RunFilter` field by field, so
 //!   a field added to the port does not compile here until it is named.
 //!
-//! What is NOT compared, and why: the rate card and so every price. The
-//! card is registry data a migration seeds into Postgres, and the
-//! in-memory adapter holds whatever card it is handed, so the two
-//! answer different cards by construction; `agent_runs_pg.rs` pins the
-//! seeded card to the published page. Every run here names its model
-//! in the legacy colon form, so no case depends on an `agents` row
-//! either.
+//! The rate-card case compares the order of two fixture models.
+//! `agent_runs_pg.rs` pins the seeded prices to the published page.
+//! Every run here names its model in the legacy colon form, so no case
+//! depends on an `agents` row.
 
 use boss_core::actor::ActorId;
 use boss_jobs::agent_runs::{
-    AgentRunError, AgentRunLog, InMemoryAgentRuns, NewAgentRun, RunFilter, RunOutcome, TokenUsage,
-    WorkProfile,
+    AgentRunError, AgentRunLog, InMemoryAgentRuns, NewAgentRun, RateCardRow, RunFilter, RunOutcome,
+    TokenUsage, WorkProfile,
 };
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 boss_testing::adapters_agree! {
     adapters {
-        in_memory => (InMemoryAgentRuns::new(vec![]), ()),
+        in_memory => (InMemoryAgentRuns::new(fixture_rates()), ()),
         postgres => {
             let db = boss_testing::TestDb::new().await;
+            seed_postgres_ordering_fixture(&db.pool).await;
             (boss_jobs::agent_runs::PgAgentRuns::new(db.pool.clone()), db)
         },
     }
@@ -63,6 +61,8 @@ boss_testing::adapters_agree! {
         a_retried_record_is_the_run_already_held,
         a_malformed_run_is_refused_and_writes_nothing,
         a_profile_is_replaced_and_read_in_a_half_open_window,
+        profiles_break_timestamp_ties_by_run_id_bytes,
+        rate_card_sorts_by_model_bytes,
     }
 }
 
@@ -80,6 +80,58 @@ const _: fn(RunFilter) = |filter| {
 
 /// The packet two of the seeded runs worked for.
 const PACKET: Uuid = Uuid::from_u128(0xbe45_9ab9_0000_4000_8000_0000_0000_0001);
+
+// C orders the hyphen before 'b'; the shifted ICU collation skips punctuation.
+const BYTE_FIRST: &str = "suite-a-z";
+const LOCALE_FIRST: &str = "suite-ab";
+
+fn fixture_rates() -> Vec<RateCardRow> {
+    [LOCALE_FIRST, BYTE_FIRST]
+        .into_iter()
+        .map(|model| RateCardRow {
+            model: model.into(),
+            input_usd_micros_per_mtok: 1,
+            output_usd_micros_per_mtok: 2,
+            note: String::new(),
+            blended_input_share_ppm: None,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
+            cache_write_one_hour: None,
+        })
+        .collect()
+}
+
+async fn seed_postgres_ordering_fixture(pool: &sqlx::PgPool) {
+    // Recreate the dependent read view with its original projection so it
+    // inherits the fixture's column collation, regardless of the server locale.
+    let view: String = sqlx::query_scalar("SELECT pg_get_viewdef('agent_runs_read'::regclass)")
+        .fetch_one(pool)
+        .await
+        .expect("read the agent-run view definition");
+    sqlx::raw_sql(
+        "CREATE COLLATION suite_agent_run_locale (provider = icu, locale = 'en-u-ka-shifted');
+         DROP VIEW agent_runs_read;
+         ALTER TABLE agent_runs ALTER COLUMN run_id TYPE text COLLATE suite_agent_run_locale;
+         ALTER TABLE agent_run_profiles ALTER COLUMN run_id TYPE text COLLATE suite_agent_run_locale;
+         ALTER TABLE agent_rate_card ALTER COLUMN model TYPE text COLLATE suite_agent_run_locale;",
+    )
+    .execute(pool)
+    .await
+    .expect("set a collation that orders suite-ab before suite-a-z");
+    sqlx::raw_sql(&format!("CREATE VIEW agent_runs_read AS {view}"))
+        .execute(pool)
+        .await
+        .expect("restore the agent-run view");
+    sqlx::query(
+        "INSERT INTO agent_rate_card (model, input_usd_micros_per_mtok, output_usd_micros_per_mtok)
+         VALUES ($1, 1, 2), ($2, 1, 2)",
+    )
+    .bind(LOCALE_FIRST)
+    .bind(BYTE_FIRST)
+    .execute(pool)
+    .await
+    .expect("insert the two fixture rates");
+}
 
 /// Whole seconds: Postgres holds microseconds, so an instant finer than
 /// that would read back as a different value on one adapter only.
@@ -321,8 +373,8 @@ async fn newest_finish_first<L: AgentRunLog>(log: &L, adapter: &str) {
         log,
         &[
             run("oldest", 10),
-            run("tie-b", 20),
-            run("tie-a", 20),
+            run(LOCALE_FIRST, 20),
+            run(BYTE_FIRST, 20),
             run("newest", 30),
         ],
     )
@@ -330,8 +382,18 @@ async fn newest_finish_first<L: AgentRunLog>(log: &L, adapter: &str) {
     let got = log.list_runs(&RunFilter::default()).await.expect("list");
     assert_eq!(
         ids(&got),
-        ["newest", "tie-a", "tie-b", "oldest"],
+        ["newest", BYTE_FIRST, LOCALE_FIRST, "oldest"],
         "{adapter}: the order"
+    );
+    let filter = RunFilter {
+        limit: Some(2),
+        ..Default::default()
+    };
+    let got = log.list_runs(&filter).await.expect("limited list");
+    assert_eq!(
+        ids(&got),
+        ["newest", BYTE_FIRST],
+        "{adapter}: page at the tie"
     );
 }
 
@@ -435,4 +497,28 @@ async fn a_profile_is_replaced_and_read_in_a_half_open_window<L: AgentRunLog>(
         Err(AgentRunError::BadRequest(_)) => {}
         other => panic!("{adapter}: a blank run id answered {other:?}"),
     }
+}
+
+async fn profiles_break_timestamp_ties_by_run_id_bytes<L: AgentRunLog>(log: &L, adapter: &str) {
+    for (id, at) in [(LOCALE_FIRST, 20), (BYTE_FIRST, 20), ("older", 10)] {
+        log.record_profile(id, &WorkProfile::default(), instant(at))
+            .await
+            .expect("record profile");
+    }
+    let profiles = log
+        .list_profiles(instant(0), instant(30))
+        .await
+        .expect("list profiles");
+    let ids: Vec<&str> = profiles.iter().map(|row| row.run_id.as_str()).collect();
+    assert_eq!(ids, ["older", BYTE_FIRST, LOCALE_FIRST], "{adapter}");
+}
+
+async fn rate_card_sorts_by_model_bytes<L: AgentRunLog>(log: &L, adapter: &str) {
+    let card = log.rate_card().await.expect("list model rates");
+    let models: Vec<&str> = card
+        .iter()
+        .map(|row| row.model.as_str())
+        .filter(|model| [BYTE_FIRST, LOCALE_FIRST].contains(model))
+        .collect();
+    assert_eq!(models, [BYTE_FIRST, LOCALE_FIRST], "{adapter}");
 }

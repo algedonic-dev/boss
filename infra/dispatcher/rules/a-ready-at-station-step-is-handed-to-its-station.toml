@@ -1,0 +1,34 @@
+# A protocol step that names only a station is handed to that station the
+# moment it is ready (backlog 074cb7c8 car 2; design ac03ddee; the
+# hand-off step David approved 2026-12-05T18:34:44Z).
+#
+# THE CASE. Car 1 (train #2181) gave a protocol the `at-station` step
+# kind and the admit door, POST /api/jobs/{id}/steps/{step}/admit, which
+# admits the station's own declared protocol as a frame, makes the step
+# active, and completes it with the frame's outcome on return. The door
+# was called by a caller; nothing called it when the step became ready,
+# and nothing else completes an at-station step (its completion is
+# external, and the step door refuses a manual completion), so a ready
+# hand-off would wait forever.
+#
+# NO ARGS. The station is the step's own metadata, and the door judges
+# everything: which station, whether it declares a protocol, a trust
+# boundary that holds the packet for David, and the push id that makes a
+# redelivered event one admission. A refusal is recorded on the step by
+# the door, which stays ready.
+[[rule]]
+name = "a-ready-at-station-step-is-handed-to-its-station"
+why = """
+A STEP NO EXECUTOR TAKES: an at-station step is the station's to handle,
+not a seat's, so no pull seat claims it and no person completes it (the
+step door refuses a manual completion of the kind). Without this rule a
+protocol that names a station stops at that step. It does one thing: on
+step.ready.at-station it calls the admit door car 1 shipped, attributed
+to this rule, and leaves every judgement to the door; a 409 refusal is
+recorded on the step and answered once, a fault is retried.
+"""
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+on_event = "step.ready.at-station"
+[[rule.do]]
+handler = "jobs.hand_off_to_station"

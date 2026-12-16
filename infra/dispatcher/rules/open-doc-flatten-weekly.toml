@@ -54,7 +54,8 @@ routing: the flatten's own row owns survey -> fold -> curate -> verify
 week's twin, and the silence sweep names that hold rather than letting
 it retire the cadence.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 when = 'NOT open_job_exists("doc-flatten", "docs-architecture-decisions")'
 schedule = { cadence = "weekly", anchor_date = "2026-09-28" }
 [[rule.do]]

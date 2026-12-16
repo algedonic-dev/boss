@@ -110,15 +110,36 @@
 # with no words is not one). Anything else is REFUSED naming the
 # packet and the missing fact, and nothing is deleted — not even the
 # archive-planned set, so the operator reads one refusal, never half a
-# sweep. With a qualifying decision the `moved`, `no head` and
-# `unrecorded` branches are planned too, `evidence: "decision"`, each
-# leased to the head the forge holds and read back like the rest, and
-# named `by decision <id>`. EVERY PROTECTION STANDS: a live car's
-# branch is never a candidate, `main` is never a candidate, and — read
-# only when a decision is given, because only then is an unrecorded
-# branch ever planned — an OPEN pr-train's `train/*` branch (its
-# subject id, train.rs `train_branch_to_delete`) is `live` too. A
-# dry run with a decision plans the decided set and pushes nothing.
+# sweep. EVERY PROTECTION STANDS: a live car's branch is never a
+# candidate, `main` is never a candidate, and — read only when a
+# decision is given, because only then is an unrecorded branch ever
+# planned — an OPEN pr-train's `train/*` branch (its subject id,
+# train.rs `train_branch_to_delete`) is `live` too. A dry run with a
+# decision plans the decided set and pushes nothing.
+#
+# A DECISION NAMES EACH BRANCH AT ITS HEAD (design 04fa0678, David
+# 2026-12-02; backlog 02706bde). Until then a qualifying decision
+# planned EVERY `moved`, `no head` and `unrecorded` head on the forge —
+# about 148 by `boss orient` on 2026-12-02, most never measured — so an
+# answer about two branches would have deleted them all. Now the
+# decision packet's JOB metadata carries the licence as data:
+# `forge_branches_to_delete`, a list of `{branch, head}` pairs, each a
+# branch of bound 7's shape that is not `main` and a full 40-character
+# lowercase head, each branch once, at most 200. It lives on the job,
+# not the review step, because a completed step takes no metadata and
+# the list is built AFTER the review, from a fresh read of the forge
+# (the decision record's order for item e74a1e9f). A decision whose
+# packet names no pair, or names anything but such pairs, is REFUSED
+# whole, naming the packet. A named branch the forge still holds at
+# EXACTLY its named head is planned, `evidence: "decision"`, its
+# delete leased to that head and read back like the rest, and named
+# `by decision <id>`; one at another head is `named moved` — kept and
+# named, because the decision licensed that head and not this one; one
+# the forge does not hold is `named absent` — named, so a read-back
+# accounts for every pair. An unnamed moved, no-head or unrecorded
+# branch is kept exactly as it is without a decision. Archive and PR
+# evidence plan as they always did: the decision adds to them, never
+# replaces them, and the verb gains no evidence source of its own.
 #
 # THE BOUNDS, in the order they are applied — each refuses loudly and
 # names the bound; a refusal changes nothing:
@@ -163,8 +184,9 @@
 #      at its limit (`total` above what came back) is a refusal. With
 #      a decision: the open pr-trains too (same reader, same bounds),
 #      and then the decision packet itself, judged as above — a
-#      packet the record does not hold, or holds without a completed,
-#      worded, undeclined review, is a refusal that names it.
+#      packet the record does not hold, holds without a completed,
+#      worded, undeclined review, or holds without a well-formed list
+#      of named `{branch, head}` pairs, is a refusal that names it.
 #   6. THE PULL REQUESTS. One fetch through the same remote, under the
 #      checkout's lock (checkout-lock.sh — one lock for every git user
 #      of the forge checkout): every `refs/heads/*` and every
@@ -192,9 +214,10 @@
 # OUTPUT ORDER IS LOAD-BEARING (backlog 5323f3ef: the ops-runner keeps
 # the first 100 KB of a verb's output, OPS_OUTPUT_CAP). The VERDICT
 # LINE PRINTS FIRST — `sweep-archive-branches: <mode> archive=<db>
-# recorded=<n> planned=<n> by_archive=<n> by_pr=<n> [by_decision=<n>]
-# deleted=<n> moved=<n> unrecorded=<n> live=<n> gone=<n>
-# [decision=<id>]` (the bracketed fields only when a decision was
+# recorded=<n> planned=<n> by_archive=<n> by_pr=<n> [by_decision=<n>
+# named=<n> named_moved=<n> named_absent=<n>] deleted=<n> moved=<n>
+# unrecorded=<n> live=<n> gone=<n> [decision=<id>]` (the bracketed
+# fields only when a decision was
 # given) — then the ONE JSON record line on stdout, then the
 # per-branch lines, so a cut listing never costs the verdict. In a dry
 # run `deleted` is 0 by construction and `planned` is the count the
@@ -249,6 +272,9 @@ NS_REF="refs/sweep-archive-branches"
 # The live record's reader and the one listing it is asked for.
 SOR_READ="${BOSS_SWEEP_SOR_READ:-$REPO/infra/forge/probe-bin/boss-sor-read}"
 LIVE_LIMIT=200
+# The most `{branch, head}` pairs one decision may name: the listing
+# bound, and well inside the runner's 100 KB with a line per pair.
+NAMED_MAX=200
 
 # The target, as infra/cluster/manifests/boss.yaml declares it: the
 # StatefulSet `postgres`, container `postgres`, POSTGRES_USER=boss; the
@@ -264,8 +290,9 @@ usage() {
     say "usage: $ME --dry-run | --for-real <namespace> <archive-db> [<decision-job-id>]"
     say "  --dry-run   read the archive and the forge, print the plan; pushes nothing"
     say "  --for-real  delete the planned branches on the forge, read each back"
-    say "  <decision-job-id>  a backlog-item or design-doc whose review is completed with an answer:"
-    say "              the moved and unrecorded branches it otherwise keeps are deleted on that decision"
+    say "  <decision-job-id>  a backlog-item or design-doc whose review is completed with an answer and whose"
+    say "              job metadata forge_branches_to_delete names {branch, head} pairs: each named branch still"
+    say "              at its named head is deleted on that decision; nothing it does not name is"
     exit 2
 }
 [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
@@ -491,8 +518,16 @@ if [ -n "$DECISION" ]; then
         say "  A decision the record does not hold cannot be carried out. Nothing was changed."
         exit 2
     fi
-    if ! DECISION_JSON=$(jq -c --arg id "$DECISION" '
+    if ! DECISION_JSON=$(jq -c --arg id "$DECISION" --argjson max "$NAMED_MAX" '
             def words: if . == null then "" elif type == "string" then . else tojson end;
+            def safe_name: test("^[A-Za-z0-9][A-Za-z0-9._/-]*$") and (contains("..") | not);
+            # A pair is exactly {branch, head}: a branch of bound 7 shape
+            # that is not main, and a full lowercase head (a lease names
+            # one commit; a short sha is a guess at one). `and` stops at
+            # the first false, so `test` never meets a non-string.
+            def pair_ok: type == "object" and (keys == ["branch", "head"])
+                and (.branch | type) == "string" and (.branch | safe_name) and .branch != "main"
+                and (.head | type) == "string" and (.head | test("^[0-9a-f]{40}$"));
             if type != "object" then error("packet \($id): the record answered something other than one job") else . end
             | if (.id // "") != $id then error("packet \($id): the record answered job \(.id // "?"), not \($id)") else . end
             | (.kind // "") as $kind
@@ -509,10 +544,24 @@ if [ -n "$DECISION" ]; then
             | ($done.metadata.resolutions | if type == "array" then . else [] end) as $res
             | if ($answer | length) == 0 and ($res | length) == 0
               then error("packet \($id) (\($kind)): its \($done.spec_slug) step is completed but carries no answer and no resolutions — a decision with no words is not one") else . end
+            | (.metadata.forge_branches_to_delete // null) as $named
+            | if $named == null or $named == []
+              then error("packet \($id) (\($kind)) names no branch: its job metadata forge_branches_to_delete holds no {branch, head} pair — a population nobody measured is not a licence (design 04fa0678)") else . end
+            | if ($named | type) != "array"
+              then error("packet \($id) (\($kind)): its forge_branches_to_delete is a \($named | type), not a list of {branch, head} pairs") else . end
+            | if ($named | length) > $max
+              then error("packet \($id) (\($kind)): its forge_branches_to_delete names \($named | length) pairs, more than the \($max) one decision may carry") else . end
+            | ([ $named[] | select(pair_ok | not) ] | first) as $bad
+            | if $bad != null
+              then error("packet \($id) (\($kind)): forge_branches_to_delete entry \($bad | tojson) is not a {branch, head} pair — a branch of the shape [A-Za-z0-9][A-Za-z0-9._/-]* that is not main, and a full 40-character lowercase head") else . end
+            | ([ $named | group_by(.branch)[] | select(length > 1) | .[0].branch ] | first) as $twice
+            | if $twice != null
+              then error("packet \($id) (\($kind)): forge_branches_to_delete names \($twice) twice — one branch, one licensed head") else . end
             | { id: $id, kind: $kind, title: (.title // ""), status: (.status // ""),
                 step: $done.spec_slug, verdict: (if $verdict == "" then null else $verdict end),
                 decided_by: ($done.completed_by // null), decided_at: ($done.completed_at // null),
-                answer: (if ($answer | length) > 0 then $answer else null end), resolutions: ($res | length) }
+                answer: (if ($answer | length) > 0 then $answer else null end), resolutions: ($res | length),
+                named: ($named | length), pairs: $named }
         ' < "$TMP/decision.out" 2> "$TMP/decision-jq.err"); then
         flush_notes
         say "REFUSED — the packet named as the decision does not record one:"
@@ -587,12 +636,15 @@ note "pull requests: $PULL_HEADS pull head(s) fetched, $(printf '%s' "$MERGED_JS
 # Bound 7 — the name shape — is judged here too, so an unsafe name
 # never reaches a git argv. `unclaimed` is every forge head no claim,
 # no live car and no merged PR names, `main` excepted. With a
-# DECISION, what would be `moved`, `no_head` or `unclaimed` is planned
-# on `evidence: "decision"` at the head the forge holds — after `live`,
-# so the decision never reaches a live car's or an open train's branch.
+# DECISION, a branch it NAMES that would be `moved`, `no_head` or
+# `unclaimed` is planned on `evidence: "decision"` only when the forge
+# holds it at exactly the named head, and leased to that head; at any
+# other head it is `named_moved`, kept. A branch it does not name is
+# judged as without one. All of it after `live`, so the decision never
+# reaches a live car's or an open train's branch.
 jq -c --argjson heads "$HEADS_JSON" --argjson live "$LIVE_JSON" \
       --argjson ancestry "$ANCESTRY_JSON" --argjson merged "$MERGED_JSON" \
-      --argjson decided "$( [ -n "$DECISION" ] && echo true || echo false )" '
+      --argjson named "$(printf '%s' "$DECISION_JSON" | jq -c '(.pairs // []) | map({key: .branch, value: .head}) | from_entries')" '
     def nonempty: if . == null or . == "" then null else . end;
     def safe_name: test("^[A-Za-z0-9][A-Za-z0-9._/-]*$") and (contains("..") | not);
     (reduce $live[] as $l ({}; if has($l.branch) then . else .[$l.branch] = {car: $l.car, kind: ($l.kind // "car")} end)) as $live_car
@@ -606,9 +658,10 @@ jq -c --argjson heads "$HEADS_JSON" --argjson live "$LIVE_JSON" \
         elif $landed_pr[.branch] != null then
             .evidence = "pull-request" | .pr = $landed_pr[.branch] | .head = .current
             | .verdict = (if (.branch | safe_name) then "delete" else "unsafe" end)
-        elif $decided then
-            .evidence = "decision" | .head = .current
+        elif $named[.branch] != null and $named[.branch] == .current then
+            .evidence = "decision" | .head = $named[.branch]
             | .verdict = (if (.branch | safe_name) then "delete" else "unsafe" end)
+        elif $named[.branch] != null then .verdict = "named_moved" | .named = $named[.branch]
         elif .head == null then .verdict = "no_head"
         else .verdict = "moved" end;
     ([ .[] | . as $c
@@ -624,7 +677,10 @@ jq -c --argjson heads "$HEADS_JSON" --argjson live "$LIVE_JSON" \
     | { claims: $claims,
         unclaimed: ([ $heads | to_entries[] | select(.key != "main") | select(.key as $b | $claims | map(.branch) | index($b) | not)
                       | {branch: .key, current: .value, head: null, car: null, rerail_origin: false} | judge
-                      | if .verdict == "no_head" then .verdict = "unclaimed" else . end ] | sort_by(.branch)) }
+                      | if .verdict == "no_head" then .verdict = "unclaimed" else . end ] | sort_by(.branch)),
+        # A named branch the forge does not hold: nothing to delete, but
+        # named, so the read-back accounts for every pair.
+        named_absent: ([ $named | to_entries[] | select($heads[.key] == null) | {branch: .key, named: .value} ] | sort_by(.branch)) }
 ' "$TMP/cars.json" > "$TMP/plan.json"
 
 # --- the deletes, --for-real only --------------------------------------------
@@ -693,6 +749,9 @@ RECORD=$(jq -c -n -R --rawfile done "$TMP/done.tsv" --slurpfile plan "$TMP/plan.
         by_archive: ($planned | map(select(.evidence == "archive")) | length),
         by_pr: ($planned | map(select(.evidence == "pull-request")) | length),
         by_decision: ($planned | map(select(.evidence == "decision")) | length),
+        named: ($decision.named // 0),
+        named_moved: ($all | map(select(.verdict == "named_moved")) | length),
+        named_absent: ($p.named_absent | length),
         decision: $decision,
         deleted: ($d | map(select(.outcome == "deleted")) | length),
         failed: ($d | map(select(.outcome == "failed")) | length),
@@ -709,13 +768,15 @@ RECORD=$(jq -c -n -R --rawfile done "$TMP/done.tsv" --slurpfile plan "$TMP/plan.
           moved: [ $p.claims[] | select(.verdict == "moved") | {branch, car, recorded, current, rerail_origin} ],
           no_head: [ $p.claims[] | select(.verdict == "no_head") | {branch, car, current, rerail_origin} ],
           unclaimed: [ $p.unclaimed[] | select(.verdict == "unclaimed") | {branch, current} ],
+          named_moved: [ $all[] | select(.verdict == "named_moved") | {branch, car, named, current} ],
+          named_absent: $p.named_absent,
           unsafe: [ $all[] | select(.verdict == "unsafe") | entry ] },
         at: $at }')
 n() { printf '%s' "$RECORD" | jq -r ".$1"; }
 
 # --- the verdict FIRST, then the record, then the lines ----------------------
 VERDICT="$MODE archive=$ARCHIVE recorded=$(n recorded) planned=$(n planned) by_archive=$(n by_archive) by_pr=$(n by_pr)"
-[ -z "$DECISION" ] || VERDICT="$VERDICT by_decision=$(n by_decision)"
+[ -z "$DECISION" ] || VERDICT="$VERDICT by_decision=$(n by_decision) named=$(n named) named_moved=$(n named_moved) named_absent=$(n named_absent)"
 VERDICT="$VERDICT deleted=$(n deleted) moved=$(n moved) unrecorded=$(n unrecorded) live=$(n live) gone=$(n gone)"
 [ "$(n unsafe)" = 0 ] || VERDICT="$VERDICT unsafe=$(n unsafe)"
 [ "$(n failed)" = 0 ] || VERDICT="$VERDICT failed=$(n failed)"
@@ -732,7 +793,7 @@ vouch() { # <evidence> <pr> <car> <rerail_origin|""> <head>
     if [ "$1" = pull-request ]; then
         printf 'landed with pull request #%s, at %s = the forge'"'"'s head' "$2" "$(id8 "$5")"
     elif [ "$1" = decision ]; then
-        printf 'by decision %s: %s, at %s = the forge'"'"'s head' "$(id8 "$DECISION")" \
+        printf 'by decision %s: %s, at %s = the named head = the forge'"'"'s head' "$(id8 "$DECISION")" \
             "$(printf '%s' "$RECORD" | jq -r '.decision | "\(.step) on \(.kind) completed by \(.decided_by // "?"), \(.answer // "\(.resolutions) resolution(s)")"')" \
             "$(id8 "$5")"
     else
@@ -769,12 +830,25 @@ printf '%s' "$RECORD" | jq -r '.branches.unsafe[] | "\(.branch)\u001f\(.evidence
     esac
     say "unsafe name $b ($who) — kept: the name is outside the shape this verb hands to git"
 done
+printf '%s' "$RECORD" | jq -r '.branches.named_moved[] | "\(.branch)\u001f\(.named)\u001f\(.current)"' | while IFS="$US" read -r b nh cur; do
+    say "named moved $b (decision $(id8 "$DECISION") named $(id8 "$nh"), the forge now holds $(id8 "$cur")) — kept: the decision licensed the head it named, not the one the branch holds now"
+done
+printf '%s' "$RECORD" | jq -r '.branches.named_absent[] | "\(.branch)\u001f\(.named)"' | while IFS="$US" read -r b nh; do
+    say "named absent $b (decision $(id8 "$DECISION") named $(id8 "$nh")) — not on the forge: nothing to delete"
+done
+# What an unrecorded head still needs: without a decision, one; with
+# one, a decision that names it (design 04fa0678).
+if [ -n "$DECISION" ]; then
+    UNRECORDED_WHY="decision $(id8 "$DECISION") does not name it — a human's decision naming it at its head"
+else
+    UNRECORDED_WHY="an abandoned attempt or a branch never filed — a human's decision"
+fi
 printf '%s' "$RECORD" | jq -r '.branches.unclaimed[] | "\(.branch)\u001f\(.current)"' | while IFS="$US" read -r b cur; do
-    say "unrecorded $b (at $(id8 "$cur")) — kept: no closed, merged $CAR_KIND car in $ARCHIVE names it, no merged pull request contains it, no open car rides it; an abandoned attempt or a branch never filed — a human's decision"
+    say "unrecorded $b (at $(id8 "$cur")) — kept: no closed, merged $CAR_KIND car in $ARCHIVE names it, no merged pull request contains it, no open car rides it; $UNRECORDED_WHY"
 done
 
 BY_DECISION=""
-[ -z "$DECISION" ] || BY_DECISION=", $(n by_decision) by decision $DECISION"
+[ -z "$DECISION" ] || BY_DECISION=", $(n by_decision) by decision $DECISION of the $(n named) it names, $(n named_moved) of those moved since and $(n named_absent) not on the forge"
 if [ "$DRY" = 1 ]; then
     say "DRY RUN — would delete $(n planned) branch(es) from remote $REMOTE ($(n by_archive) on the archive's record, $(n by_pr) on pull-request ancestry$BY_DECISION); $(n moved) moved, $(n unrecorded) unrecorded, $(n live) live, $(n gone) gone. Nothing was changed."
     exit 0

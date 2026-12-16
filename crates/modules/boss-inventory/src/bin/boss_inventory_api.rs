@@ -278,11 +278,7 @@ mod role_inventory_tests {
             )
             .await
             .unwrap();
-        assert_eq!(items.status(), StatusCode::OK);
-        assert_eq!(
-            axum::body::to_bytes(items.into_body(), 4096).await.unwrap(),
-            "[]"
-        );
+        assert_eq!(items.status(), StatusCode::FORBIDDEN);
         let denied = app
             .clone()
             .oneshot(

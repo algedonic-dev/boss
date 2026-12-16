@@ -12,7 +12,7 @@
 //! fields beside the verdict, from the receipt it already holds:
 //!
 //!   - `equipment_fault` = {kind, checks, io_full_s, wall_s, why}, kind
-//!     `refused` | `lost` | `stall-deadline` | `unjudged`;
+//!     `refused` | `lost` | `stall-deadline` | `postgres-capacity` | `unjudged`;
 //!   - `product_defect` = {checks, entries, why}.
 //!
 //! Each is absent or an object; `verdict` is unchanged. A red that holds
@@ -54,6 +54,11 @@
 //!     and a `fails` list cut at the receipt's global bound
 //!     ([`RECEIPT_TOTAL_ENTRIES`], review 3eee83a8) are the product's too:
 //!     the unread entries waive nothing. No evidence is not a pass.
+//!     Separately, a named `test` entry whose own TestDb template copy
+//!     failed with ENOSPC is equipment when the runner measured its
+//!     Postgres data mount full (item 47c5e75d). An unrelated assertion,
+//!     another failed check or a summary of unnamed failing tests still
+//!     records a product defect.
 //!     A Python unittest entry — run.sh's error-line rung quoting an
 //!     `ERROR: <test> (<id>)` or `FAIL: <test> (<id>)` line, the lint
 //!     runners' shape — has no panic message of its own, so it is read
@@ -200,6 +205,9 @@ pub const RECEIPT_TOTAL_ENTRIES: usize = 40;
 /// `why` is the sentence a reader needs, never the only copy.
 const WHY_QUOTE_CHARS: usize = 400;
 
+/// The runner's PGDATA_FULL percentage, pinned to the producer below.
+const PGDATA_FULL_PERCENT: u128 = 95;
+
 /// How the equipment failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -210,13 +218,16 @@ pub enum EquipmentFaultKind {
     Lost,
     /// A wait ran out in a check whose own interval stalled on io.full.
     StallDeadline,
+    /// TestDb could not copy a template on the measured full data mount.
+    /// Older readers treat the new kind as unjudged through [`recorded`].
+    PostgresCapacity,
     /// A red with no readable verdict: nothing about the tree was judged.
     Unjudged,
 }
 
 /// `equipment_fault` on a gate-run's `record-verdict` step. `io_full_s`
-/// and `wall_s` are the stalled checks' own intervals, summed — null when
-/// nothing measured them (a refusal, a lost run).
+/// and `wall_s` sum the intervals of checks attributed to io.full stalls.
+/// They are null when the attribution has no such intervals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquipmentFault {
     pub kind: EquipmentFaultKind,
@@ -299,8 +310,7 @@ impl FailureFacts {
             .filter(|f| f.kind == EquipmentFaultKind::Unjudged && self.product_defect.is_none())
     }
 
-    /// The equipment fault that EARNS the equipment release — refused,
-    /// lost or stall-deadline, with no product defect beside it.
+    /// The judged equipment fault, with no product defect beside it.
     pub fn releasing_fault(&self) -> Option<&EquipmentFault> {
         self.equipment_fault
             .as_ref()
@@ -329,6 +339,7 @@ impl EquipmentFaultKind {
             EquipmentFaultKind::Refused => "refused",
             EquipmentFaultKind::Lost => "lost",
             EquipmentFaultKind::StallDeadline => "stall-deadline",
+            EquipmentFaultKind::PostgresCapacity => "postgres-capacity",
             EquipmentFaultKind::Unjudged => "unjudged",
         }
     }
@@ -425,6 +436,8 @@ pub struct FailedReceipt {
     pub stalled: Vec<StalledCheck>,
     /// One sentence per [`Self::stalled`] check.
     said: Vec<String>,
+    /// The named test entries attributed to the gate's Postgres mount.
+    pgdata: Option<PgdataFault>,
     /// Why each part of the red is not the drive's, in receipt order:
     /// the cut first, then each check, then entries naming no check.
     pub defects: Vec<String>,
@@ -439,14 +452,59 @@ pub struct FailedReceipt {
     pub names_nothing: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgdataFault {
+    entries: usize,
+    peak_bytes: u64,
+    capacity_bytes: u64,
+}
+
 impl FailedReceipt {
-    /// The drive's part in a sentence, or None when it holds none.
+    /// The equipment's part in a sentence, or None when it holds none.
     pub fn equipment_why(&self) -> Option<String> {
-        (!self.said.is_empty()).then(|| {
+        let stall = (!self.said.is_empty()).then(|| {
             format!(
                 "{} (the line is {EQUIPMENT_IO_FULL_SECONDS} s)",
                 self.said.join("; ")
             )
+        });
+        let Some(pgdata) = &self.pgdata else {
+            return stall;
+        };
+        let failures = if pgdata.entries == 1 {
+            "failure"
+        } else {
+            "failures"
+        };
+        let capacity = format!(
+            "test recorded {} TestDb CREATE DATABASE {failures} with No space left on device. \
+             The gate measured its Postgres data volume full at {} of {} bytes",
+            pgdata.entries, pgdata.peak_bytes, pgdata.capacity_bytes
+        );
+        Some(match stall {
+            Some(stall) => format!("{capacity}. {stall}"),
+            None => capacity,
+        })
+    }
+
+    fn equipment_fault(&self) -> Option<EquipmentFault> {
+        let why = self.equipment_why()?;
+        let mut checks: Vec<String> = self.stalled.iter().map(|c| c.check.clone()).collect();
+        let kind = if self.pgdata.is_some() {
+            if !checks.iter().any(|check| check == "test") {
+                checks.push("test".into());
+            }
+            EquipmentFaultKind::PostgresCapacity
+        } else {
+            EquipmentFaultKind::StallDeadline
+        };
+        let stalled = !self.stalled.is_empty();
+        Some(EquipmentFault {
+            kind,
+            checks,
+            io_full_s: stalled.then(|| self.stalled.iter().map(|c| c.io_full_s).sum()),
+            wall_s: stalled.then(|| self.stalled.iter().map(|c| c.wall_s).sum()),
+            why,
         })
     }
 
@@ -524,13 +582,7 @@ pub fn failure_facts(verdict: &str, receipt: Option<&Value>) -> FailureFacts {
                         .into(),
                 );
             }
-            let equipment_fault = read.equipment_why().map(|why| EquipmentFault {
-                kind: EquipmentFaultKind::StallDeadline,
-                checks: read.stalled.iter().map(|c| c.check.clone()).collect(),
-                io_full_s: Some(read.stalled.iter().map(|c| c.io_full_s).sum()),
-                wall_s: Some(read.stalled.iter().map(|c| c.wall_s).sum()),
-                why,
-            });
+            let equipment_fault = read.equipment_fault();
             let product_defect = read.defect_why().map(|why| ProductDefect {
                 checks: read.defect_checks.clone(),
                 entries: read.defect_entries,
@@ -648,6 +700,7 @@ fn refused(receipt: Option<&Value>) -> FailureFacts {
 /// gate's receipt through this too.
 pub fn read_failed_receipt(receipt: &Value) -> FailedReceipt {
     let mut out = FailedReceipt::default();
+    let pgdata = measured_pgdata_capacity(receipt);
     let fails: Vec<&str> = receipt
         .get("fails")
         .and_then(Value::as_array)
@@ -696,12 +749,27 @@ pub fn read_failed_receipt(receipt: &Value) -> FailedReceipt {
         }
     }
     for check in &failing {
-        let entries: Vec<&str> = read
+        let mut entries: Vec<&str> = read
             .iter()
             .copied()
             .filter(|e| entry_check(e) == Some(check.as_str()))
             .filter(|e| !frames_every_line_it_counts(e))
             .collect();
+        if let Some((peak_bytes, capacity_bytes)) = pgdata.filter(|_| check == "test") {
+            let before = entries.len();
+            entries.retain(|entry| !test_database_enospc(entry));
+            let attributed = before - entries.len();
+            if attributed > 0 {
+                out.pgdata = Some(PgdataFault {
+                    entries: attributed,
+                    peak_bytes,
+                    capacity_bytes,
+                });
+                if entries.is_empty() {
+                    continue;
+                }
+            }
+        }
         // Where a unittest entry's traceback is (backlog 05ddf1ca).
         let excerpt = receipt
             .get("fails_excerpt")
@@ -845,6 +913,111 @@ pub fn read_failed_receipt(receipt: &Value) -> FailedReceipt {
         out.defect(None, 0, "the receipt names no failing check".into());
     }
     out
+}
+
+fn measured_pgdata_capacity(receipt: &Value) -> Option<(u64, u64)> {
+    let pgdata = receipt.pointer("/runtime_evidence/pgdata")?;
+    if receipt.get("verdict")?.as_str()? != "failed"
+        || pgdata.get("state")?.as_str()? != "measured"
+        || pgdata.get("mount")?.as_str()? != "/gate-pgdata"
+        || !pgdata.get("full")?.as_bool()?
+    {
+        return None;
+    }
+    let peak = pgdata.get("peak_bytes")?.as_u64()?;
+    let capacity = pgdata.get("capacity_bytes")?.as_u64()?;
+    if peak > capacity
+        || capacity == 0
+        || u128::from(peak) * 100 < u128::from(capacity) * PGDATA_FULL_PERCENT
+    {
+        return None;
+    }
+
+    // Only a check the runner itself marked failed can be attributed.
+    // Malformed arrays can conceal other failures from the ordinary reader.
+    let checks = receipt.get("checks")?.as_array()?;
+    if checks.iter().any(|check| {
+        check
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+            || !matches!(
+                check.get("result").and_then(Value::as_str),
+                Some("pass" | "fail")
+            )
+    }) || !receipt
+        .get("fails")?
+        .as_array()?
+        .iter()
+        .all(Value::is_string)
+    {
+        return None;
+    }
+    let mut test_checks = checks.iter().filter(|check| check["name"] == "test");
+    let test = test_checks.next()?;
+    (test["result"] == "fail" && test_checks.next().is_none()).then_some((peak, capacity))
+}
+
+/// Recognize the fixture's own terminal error copying a Postgres template.
+/// A nearby log line, recovery-mode error or assertion cannot supply it.
+fn test_database_enospc(entry: &str) -> bool {
+    let Some((test, panic)) = entry
+        .strip_prefix("test: ")
+        .and_then(|entry| entry.split_once(" - panicked at "))
+    else {
+        return false;
+    };
+    if test.split_whitespace().count() != 1 {
+        return false;
+    }
+    let Some((location, message)) = panic
+        .strip_prefix("crates/core/boss-testing/src/test_db.rs:")
+        .and_then(|panic| panic.split_once(": "))
+    else {
+        return false;
+    };
+    let Some((line, column)) = location.split_once(':') else {
+        return false;
+    };
+    if line.parse::<u32>().is_err() || column.parse::<u32>().is_err() {
+        return false;
+    }
+    let Some((statement, detail)) = message
+        .strip_prefix("CREATE DATABASE ")
+        .and_then(|message| message.split_once(": error returned from database: "))
+    else {
+        return false;
+    };
+    let Some((db, template)) = statement.split_once(" TEMPLATE boss_tmpl_") else {
+        return false;
+    };
+    if [db, template].iter().any(|name| {
+        name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return false;
+    }
+    let Some((operation, file)) = detail
+        .strip_suffix("\": No space left on device")
+        .and_then(|detail| detail.split_once(" \"base/"))
+    else {
+        return false;
+    };
+    let Some((database, relation)) = file.split_once('/') else {
+        return false;
+    };
+    database.parse::<u32>().is_ok()
+        && relation.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && relation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+        && (operation == "could not extend file"
+            || operation
+                .strip_prefix("could not write block ")
+                .and_then(|block| block.strip_suffix(" in file"))
+                .is_some_and(|block| block.parse::<u64>().is_ok()))
 }
 
 /// The check a `fails` entry names — the text before its first `:`
@@ -1189,6 +1362,125 @@ mod tests {
     }
 
     const CONSERVATION: &str = "test: ledger::conservation - panicked at crates/core/boss-testing/tests/conservation.rs:12:3: assertion left == right failed: left 1 right 2";
+
+    // Main ee119546 and train 68bf027d. Both ran below the io.full line.
+    const MAIN_PGDATA: &str = include_str!("failure_facts/pgdata-main-panic.txt").trim_ascii_end();
+    const TRAIN_PGDATA: &str =
+        include_str!("failure_facts/pgdata-train-panic.txt").trim_ascii_end();
+
+    fn pgdata_receipt(entry: &str, peak_bytes: u64) -> Value {
+        let mut receipt = receipt_0de50487(2_000_000);
+        receipt["fails"] = json!([entry]);
+        receipt["runtime_evidence"]["pgdata"] = json!({
+            "state": "measured",
+            "mount": "/gate-pgdata",
+            "capacity_bytes": 6_442_450_944_u64,
+            "peak_bytes": peak_bytes,
+            "full": true,
+        });
+        receipt
+    }
+
+    #[test]
+    fn gate_pgdata_create_database_exhaustion_is_equipment_below_the_stall_line() {
+        let main_write =
+            MAIN_PGDATA.replace("could not extend file", "could not write block 2 in file");
+        for (entry, peak) in [
+            (MAIN_PGDATA, 6_440_263_680),
+            (main_write.as_str(), 6_440_263_680),
+            (TRAIN_PGDATA, 6_442_450_944),
+        ] {
+            let receipt = pgdata_receipt(entry, peak);
+            let facts = recorded(&step_md("failed", &receipt)).expect("recorded");
+            assert!(!facts.strikes(), "{facts:?}");
+            let fault = facts.releasing_fault().expect("equipment fault");
+            assert_eq!(fault.kind, EquipmentFaultKind::PostgresCapacity);
+            assert_eq!(fault.checks, ["test"]);
+            assert_eq!(fault.io_full_s, None);
+            assert_eq!(fault.wall_s, None);
+            assert!(fault.why.contains("CREATE DATABASE"));
+            assert!(fault.why.contains("No space left on device"));
+            let mut no_io = receipt;
+            no_io["runtime_evidence"]["intervals"] = Value::Null;
+            assert_eq!(&failure_facts("failed", Some(&no_io)), &facts);
+        }
+    }
+
+    #[test]
+    fn gate_pgdata_keeps_unknown_and_independent_failures() {
+        for missing in [
+            "test: + 11 more failing test(s) not named here (16 failed in all) - the Job log replay lists them",
+            "test: + 27 more failing test(s) not named here (32 failed in all) - the Job log replay lists them",
+            "+ 1 more entry omitted",
+        ] {
+            let mut receipt = pgdata_receipt(MAIN_PGDATA, 6_440_263_680);
+            receipt["fails"] = json!([MAIN_PGDATA, CONSERVATION, missing]);
+            receipt["checks"][0]["result"] = json!("fail");
+            let facts = failure_facts("failed", Some(&receipt));
+            assert_eq!(facts.equipment_fault.as_ref().unwrap().checks, ["test"]);
+            assert!(facts.strikes());
+            assert!(facts.releasing_fault().is_none());
+            let defect = facts.product_defect.unwrap();
+            assert_eq!(defect.checks, ["clippy", "test"]);
+            assert_eq!(defect.entries, 2);
+        }
+    }
+
+    #[test]
+    fn gate_pgdata_requires_corroborating_telemetry_and_its_own_database_panic() {
+        let receipt = pgdata_receipt(TRAIN_PGDATA, 6_442_450_944);
+        for (field, value) in [
+            ("full", Value::Null),
+            ("full", json!("true")),
+            ("state", json!("partial")),
+            ("mount", json!("/other")),
+            ("capacity_bytes", json!(0)),
+            ("peak_bytes", json!(10)),
+        ] {
+            let mut malformed = receipt.clone();
+            malformed["runtime_evidence"]["pgdata"][field] = value;
+            let facts = failure_facts("failed", Some(&malformed));
+            assert_eq!(facts.equipment_fault, None, "{field}");
+            assert!(facts.strikes(), "{field}");
+        }
+        for entry in [
+            CONSERVATION.to_owned(),
+            TRAIN_PGDATA.replace("test_db.rs", "other.rs"),
+            TRAIN_PGDATA.replace("No space left on device", "permission denied"),
+            TRAIN_PGDATA.replace("CREATE DATABASE", "assertion CREATE DATABASE"),
+            TRAIN_PGDATA.replace("test:", "clippy:"),
+        ] {
+            let mut unrelated = receipt.clone();
+            unrelated["fails"] = json!([entry]);
+            unrelated["fails_excerpt"]["test"] = json!(TRAIN_PGDATA);
+            let facts = failure_facts("failed", Some(&unrelated));
+            assert_eq!(facts.equipment_fault, None);
+            assert!(facts.strikes());
+        }
+        let mut malformed = receipt;
+        malformed["fails"] = json!([TRAIN_PGDATA, null]);
+        let facts = failure_facts("failed", Some(&malformed));
+        assert_eq!(facts.equipment_fault, None);
+        assert!(facts.strikes());
+        malformed["fails"] = json!([TRAIN_PGDATA]);
+        malformed["checks"][1]["result"] = json!("pass");
+        let facts = failure_facts("failed", Some(&malformed));
+        assert_eq!(facts.equipment_fault, None);
+        assert!(facts.strikes());
+    }
+
+    #[test]
+    fn gate_pgdata_full_threshold_matches_the_runner() {
+        let path = boss_testing::repo_root().join("infra/gate-runner/runtime-evidence.py");
+        let runner = std::fs::read_to_string(path).expect("runtime-evidence.py");
+        let expected = format!("0.{PGDATA_FULL_PERCENT:02}");
+        assert_eq!(
+            runner
+                .lines()
+                .find_map(|line| line.strip_prefix("PGDATA_FULL = ")),
+            Some(expected.as_str())
+        );
+    }
 
     // -- the readers' half (car T3b) ---------------------------------------
     //

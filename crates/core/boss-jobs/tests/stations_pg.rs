@@ -23,13 +23,244 @@ use boss_jobs::events::{
 };
 use boss_jobs::registry::WorkflowStatus;
 use boss_jobs::station_queue::{StationPredicate, StepMatch};
-use boss_jobs::stations::StationError;
-use boss_jobs::{PgStations, StationKind, StationRegistry, StationSpec};
+use boss_jobs::stations::{LinkedStationVersion, StationError};
+use boss_jobs::{
+    InMemoryStations, PgStations, StationKind, StationMode, StationRegistry, StationSpec,
+};
 use boss_testing::TestDb;
 use unmarked_stations::unmarked_stations;
 
 fn author() -> ActorId {
     ActorId::Human("emp-cto".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn station_host_budgets_survive_publication() {
+    let source = r#"
+[[station]]
+name = "budgeted-checks"
+version = 1
+status = "active"
+title = "Budgeted checks"
+kind = "group"
+id = "budgeted-checks"
+mode = "standing"
+allocation = { "host:w-2" = 3 }
+
+[station.host_budgets."host:w-2"]
+memory_mib = 8192
+ephemeral_storage_mib = 61440
+
+[station.predicate]
+kind = "ship-a-change"
+"#;
+    let spec = boss_jobs::seed_loader::parse_stations(source, "check budget fixture")
+        .unwrap()
+        .remove(0);
+    let expected = serde_json::json!({
+        "host:w-2": {"memory_mib": 8192, "ephemeral_storage_mib": 61440}
+    });
+    let budget = |spec: &StationSpec| serde_json::to_value(spec).unwrap()["host_budgets"].clone();
+    assert_eq!(budget(&spec), expected);
+    let mut unallocated = spec.clone();
+    unallocated.allocation.clear();
+    assert!(
+        boss_jobs::station_lint::validate_station(&unallocated)
+            .iter()
+            .any(|error| error.field == "host_budgets" && error.reason.contains("host:w-2"))
+    );
+    assert!(
+        boss_jobs::seed_loader::parse_stations(
+            &source.replace("memory_mib = 8192", "memory_mib = 0"),
+            "zero memory fixture",
+        )
+        .is_err()
+    );
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    registry
+        .create_draft(spec.clone(), &author(), spec.created_at)
+        .await
+        .unwrap();
+    registry
+        .publish(&spec.name, &author(), spec.created_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        budget(&registry.get_version(&spec.name, 1).await.unwrap()),
+        expected
+    );
+
+    let mut declared = spec;
+    declared.version = 2;
+    registry
+        .publish_declared(declared.clone(), &author(), declared.created_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        budget(&registry.get_active(&declared.name).await.unwrap()),
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn station_trust_boundary_survives_authored_versions_and_legacy_rows() {
+    let scratch = boss_testing::scratch_dir("station-trust-boundary");
+    let path = scratch.join("station.toml");
+    let load = |boundary: &str| {
+        boss_testing::write_file(
+            &path,
+            &format!(
+                "[[station]]\nname = \"route-target\"\nversion = 1\nstatus = \"active\"\n\
+                 title = \"Route target\"\nkind = \"group\"\ntrust_boundary = \"{boundary}\"\n\
+                 [station.predicate]\nkind = \"ship-a-change\"\n"
+            ),
+        );
+        boss_jobs::seed_loader::load_stations(&path)
+    };
+
+    let marked = |spec: StationSpec| serde_json::to_value(spec).unwrap()["trust_boundary"].clone();
+    let mut declared = load("credentials").unwrap().remove(0);
+    assert_eq!(marked(declared.clone()), "credentials");
+    assert_eq!(marked(load("policy").unwrap().remove(0)), "policy");
+    assert_eq!(marked(load("money").unwrap().remove(0)), "money");
+    assert!(load("unknown").is_err());
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let legacy = StationSpec::draft(
+        &declared.name,
+        &declared.title,
+        declared.kind,
+        declared.predicate.clone(),
+        declared.created_at,
+    );
+    let now = legacy.created_at;
+    registry.create_draft(legacy, &author(), now).await.unwrap();
+    let active = registry
+        .publish(&declared.name, &author(), now)
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_value(active)
+            .unwrap()
+            .get("trust_boundary")
+            .is_none()
+    );
+
+    let draft = registry
+        .create_draft(declared.clone(), &author(), now)
+        .await
+        .unwrap();
+    assert_eq!(draft.version, 2);
+    assert_eq!(
+        marked(registry.get_version(&declared.name, 2).await.unwrap()),
+        "credentials"
+    );
+    registry
+        .publish(&declared.name, &author(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        marked(registry.get_active(&declared.name).await.unwrap()),
+        "credentials"
+    );
+
+    declared = load("money").unwrap().remove(0);
+    declared.version = 3;
+    registry
+        .publish_declared(declared.clone(), &author(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        marked(registry.get_active(&declared.name).await.unwrap()),
+        "money"
+    );
+    assert_eq!(
+        marked(registry.get_version(&declared.name, 2).await.unwrap()),
+        "credentials"
+    );
+    let raw: serde_json::Value = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM stations s WHERE name = $1 AND status = 'active'",
+    )
+    .bind(&declared.name)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(marked(serde_json::from_value(raw).unwrap()), "money");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_protocol_survives_pg_and_checks_the_active_owner() {
+    use boss_jobs::registry::{PgWorkflows, StepSpec, Terminal, WorkflowRegistry, WorkflowSpec};
+    use boss_jobs::stations::StationMode;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let mut row = spec("admission-dock");
+    row.created_at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    row.id = Some("admission-dock-id".into());
+    row.mode = Some(StationMode::Standing);
+    row.admits_with = Some("dock-intake".into());
+    let mut workflow = WorkflowSpec::platform_seed(
+        "dock-intake",
+        "Dock intake",
+        "test",
+        vec!["custom".into()],
+        vec![
+            StepSpec {
+                title: "receive".into(),
+                kind: "trigger".into(),
+                ready_when: "true".into(),
+                ..Default::default()
+            },
+            StepSpec {
+                title: "finished".into(),
+                kind: "outcome".into(),
+                ready_when: "steps.receive.done".into(),
+                terminal: Some(Terminal {
+                    outcome: "done".into(),
+                }),
+                ..Default::default()
+            },
+        ],
+    );
+    workflow.metadata = serde_json::json!({"owner": "admission-dock-id"});
+    let workflows = PgWorkflows::new(db.pool.clone());
+    workflows
+        .bootstrap_reconcile(&[workflow], &author(), row.created_at)
+        .await
+        .unwrap();
+
+    let draft = registry
+        .create_draft(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(registry.get_version(&row.name, 1).await.unwrap(), draft);
+    let active = registry
+        .publish(&row.name, &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(active.admits_with, row.admits_with);
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), active);
+
+    row.version = 2;
+    row.status = WorkflowStatus::Active;
+    let declared = registry
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+    assert_eq!(declared.admits_with, row.admits_with);
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), declared);
+
+    row.id = Some("other-dock".into());
+    row.version = 3;
+    let refused = registry
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await;
+    assert!(matches!(refused, Err(StationError::Unviable(p)) if p[0].field == "admits_with"));
+    assert_eq!(registry.get_active(&row.name).await.unwrap(), declared);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -380,7 +611,7 @@ async fn the_seed_refuses_a_mark_naming_what_its_workflows_do_not_declare() {
             .arg("--seed-path")
             .arg(&file)
             .arg("--stations-path")
-            .arg(boss_jobs::station_seed::platform_stations_path())
+            .arg(unmarked_stations::stations_admitting_with_nothing(&scratch))
             .arg("--pools-path")
             .arg(boss_jobs::pools::platform_pools_path())
             .output()
@@ -441,6 +672,93 @@ async fn the_seed_refuses_a_station_standing_in_one_with_marks() {
             && !stderr.contains("connecting to Postgres"),
         "{stderr}"
     );
+}
+
+#[test]
+fn the_seed_refuses_an_admission_extension_missing_default_duties() {
+    let platform = boss_testing::repo_root().join("infra/platform");
+    let scratch = boss_testing::scratch_dir("station-admission-duties-seed");
+    let workflow = scratch.join("bundle.toml");
+    let marshal_path = platform.join("workflows/marshal-a-car.toml");
+    let testing_path = platform.join("workflows/test-a-change.toml");
+    let other_workflows = boss_jobs::seed_loader::bundle_files(&platform.join("workflows"))
+        .expect("the platform workflow bundle")
+        .into_iter()
+        .filter(|path| path != &marshal_path && path != &testing_path)
+        .map(|path| std::fs::read_to_string(path).expect("read the workflow file"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let marshal = std::fs::read_to_string(marshal_path).expect("the declared admission workflow");
+    // The gates station's own (4d416279): the second declared extension.
+    let testing = std::fs::read_to_string(testing_path).expect("the declared testing workflow");
+    let staged =
+        std::fs::read_to_string(platform.join("station-protocols/default-station-admission.toml"))
+            .expect("the staged default admission protocol");
+    let run_seed = |source: &str| {
+        boss_testing::write_file(&workflow, source);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_boss-platform-workflow-seed"))
+            .arg("--database-url")
+            .arg("invalid-url-for-admission-preflight")
+            .arg("--seed-path")
+            .arg(&workflow)
+            .arg("--stations-path")
+            .arg(platform.join("stations"))
+            .arg("--pools-path")
+            .arg(platform.join("pools"))
+            .output()
+            .expect("actual seed executable");
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let legacy = run_seed(&format!("{other_workflows}\n{marshal}\n{testing}"));
+    assert!(legacy.contains("connecting to Postgres"), "{legacy}");
+
+    let incomplete = run_seed(&format!(
+        "{other_workflows}\n{marshal}\n{testing}\n{staged}"
+    ));
+    assert!(
+        incomplete.contains("station admission protocol lint failed before any publish")
+            // admission's own protocol ships the duties (631e65d8), so the
+            // rule holds the row as it stands in the bundle.
+            && !incomplete.contains("[admission]")
+            && !incomplete.contains("marshal-a-car")
+            && incomplete.contains("[gates]")
+            && incomplete.contains("test-a-change")
+            && incomplete.contains("belongs-here")
+            && incomplete.contains("record-return")
+            && !incomplete.contains("connecting to Postgres"),
+        "{incomplete}"
+    );
+
+    let default: toml::Value = toml::from_str(&staged).expect("parse the staged default");
+    let with_duties = |source: &str, first: &str| {
+        let mut extension: toml::Value =
+            toml::from_str(source).expect("parse the declared workflow");
+        let duties = default["workflow"][0]["step"]
+            .as_array()
+            .expect("the default declares steps")
+            .iter()
+            .filter(|step| step.get("terminal").is_none())
+            .cloned();
+        let steps = extension["workflow"][0]["step"]
+            .as_array_mut()
+            .expect("the extension declares steps");
+        let entry = steps
+            .iter_mut()
+            .find(|step| step["title"].as_str() == Some(first))
+            .expect("the extension starts at its first work step");
+        // Attach the copied steps to the fixture's existing outcome paths
+        // so the workflow lint sees one reachable graph.
+        entry["ready_when"] = toml::Value::String("steps.record-return.done".into());
+        steps.extend(duties);
+        toml::to_string(&extension).expect("serialize the fixture extension")
+    };
+    let testing = with_duties(&testing, "test");
+    let complete = run_seed(&format!(
+        "{other_workflows}\n{marshal}\n{testing}\n{staged}"
+    ));
+    assert!(complete.contains("connecting to Postgres"), "{complete}");
 }
 
 /// Backlog d0cf2cdc: the seed asks the publish door's question of every
@@ -549,6 +867,335 @@ async fn outbox_kinds(db: &TestDb) -> Vec<String> {
         .fetch_all(&db.pool)
         .await
         .expect("read outbox kinds")
+}
+
+async fn linked_station_versions(
+    registry: &dyn StationRegistry,
+    now: chrono::DateTime<chrono::Utc>,
+) -> [LinkedStationVersion; 2] {
+    let mut stations = [spec("pair-parent"), spec("pair-child")];
+    stations[0].id = Some("pair-parent".into());
+    stations[1].id = Some("pair-child".into());
+    stations[1].parent = stations[0].id.clone();
+    for station in &mut stations {
+        station.mode = Some(StationMode::Standing);
+        station.version = 1;
+        registry
+            .publish_declared(station.clone(), &author(), now)
+            .await
+            .unwrap();
+        station.version = 2;
+    }
+    stations[1].empty_recheck_minutes = Some(7);
+    stations.map(|declaration| LinkedStationVersion {
+        declaration,
+        expected_active_version: 1,
+    })
+}
+
+async fn linked_active_versions(registry: &dyn StationRegistry) -> Vec<i32> {
+    registry
+        .list_active()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| matches!(row.name.as_str(), "pair-parent" | "pair-child"))
+        .map(|row| row.version)
+        .collect()
+}
+
+#[tokio::test]
+async fn linked_station_publication_judges_both_rows_in_memory() {
+    let registry = InMemoryStations::new();
+    let now = chrono::Utc::now();
+    let changes = linked_station_versions(&registry, now).await;
+    let verdict = registry
+        .publish_linked_pair_judged(changes, &author(), now, &|proposed| {
+            assert_eq!(proposed.len(), 2);
+            assert!(proposed.iter().all(|row| row.version == 2));
+            Err("injected final tree refusal".into())
+        })
+        .await;
+    assert!(
+        verdict
+            .unwrap_err()
+            .to_string()
+            .contains("injected final tree refusal")
+    );
+    assert_eq!(linked_active_versions(&registry).await, vec![1, 1]);
+    assert_eq!(registry.recorded_events().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_station_publication_rolls_back_a_failure_in_the_second_row() {
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    let changes = linked_station_versions(&registry, now).await;
+    let before = outbox_kinds(&db).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_linked_station() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.name = 'pair-child' AND NEW.version = 2 THEN
+             RAISE EXCEPTION 'injected second station write failure';
+           END IF;
+           RETURN NEW;
+         END
+         $$;
+         CREATE TRIGGER fail_linked_station BEFORE INSERT ON stations
+         FOR EACH ROW EXECUTE FUNCTION fail_linked_station()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let result = registry
+        .publish_linked_pair_judged(changes, &author(), now, &|_| Ok(()))
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("injected second station write failure")
+    );
+    assert_eq!(linked_active_versions(&registry).await, vec![1, 1]);
+    assert_eq!(outbox_kinds(&db).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_station_publication_is_invisible_until_commit_and_replays_exactly_once() {
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    let changes = linked_station_versions(&registry, now).await;
+    let before = outbox_kinds(&db).await;
+    let retry = |rows: &[StationSpec; 2]| {
+        (*rows).clone().map(|declaration| LinkedStationVersion {
+            declaration,
+            expected_active_version: 1,
+        })
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_linked_station() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.name = 'pair-child' AND NEW.version = 2 THEN
+             PERFORM pg_advisory_xact_lock(325326, 2);
+           END IF;
+           RETURN NEW;
+         END
+         $$;
+         CREATE TRIGGER pause_linked_station BEFORE INSERT ON stations
+         FOR EACH ROW EXECUTE FUNCTION pause_linked_station()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut pause = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(325326, 2)")
+        .execute(&mut *pause)
+        .await
+        .unwrap();
+    let actor = author();
+    let (published, (versions, events)) = tokio::join!(
+        registry.publish_linked_pair_judged(changes, &actor, now, &|_| Ok(())),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND locktype = 'advisory' AND classid = 325326 AND objid = 2 AND NOT granted)",
+                    )
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("writer must reach the second station insert");
+            let during = (
+                linked_active_versions(&registry).await,
+                outbox_kinds(&db).await,
+            );
+            pause.rollback().await.unwrap();
+            during
+        }
+    );
+    assert_eq!(versions, vec![1, 1]);
+    assert_eq!(events, before);
+    let published = published.unwrap();
+    assert_eq!(linked_active_versions(&registry).await, vec![2, 2]);
+    assert_eq!(
+        registry
+            .get_active("pair-child")
+            .await
+            .unwrap()
+            .empty_recheck_minutes,
+        Some(7)
+    );
+    let after = outbox_kinds(&db).await;
+    assert_eq!(
+        after[before.len()..],
+        [STATION_PUBLISHED, STATION_PUBLISHED]
+    );
+
+    let replay = registry
+        .publish_linked_pair_judged(retry(&published), &actor, now, &|_| {
+            panic!("a retry of both exact committed rows has no new write to judge")
+        })
+        .await
+        .unwrap();
+    // The database keeps microseconds, so read its stored stamps as the
+    // authority for the replay instead of comparing to the caller's now.
+    for (stored, written) in replay.iter().zip(&published) {
+        assert_eq!(*stored, registry.get_active(&written.name).await.unwrap());
+        assert!(boss_jobs::bundle_seed::differing_fields(stored, written).is_empty());
+    }
+    assert_eq!(outbox_kinds(&db).await, after);
+
+    let mut stale = retry(&published);
+    stale[0].expected_active_version = 2;
+    stale[0].declaration.version = 3;
+    stale[1].declaration.version = 3;
+    assert!(matches!(
+        registry
+            .publish_linked_pair_judged(stale, &actor, now, &|_| Ok(()))
+            .await,
+        Err(StationError::Conflict(_))
+    ));
+    assert_eq!(linked_active_versions(&registry).await, vec![2, 2]);
+    assert_eq!(outbox_kinds(&db).await, after);
+}
+
+/// THE GUARDS OF A LINKED WRITE, each refused by name on both adapters
+/// with nothing written (review cd013fa8 A1, backlog 58ee2187): each could
+/// be deleted and the three tests above still passed. A station whose id
+/// or parent moves, a version at or under one the lineage already holds in
+/// any status, and an admission protocol no active workflow declares.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_publication_is_refused_by_each_of_its_guards() {
+    type Edit = fn(&mut [LinkedStationVersion; 2]);
+    let edits: [(&str, Edit); 4] = [
+        ("station id or parent", |pair| {
+            pair[0].declaration.id = Some("moved".into());
+            pair[1].declaration.parent = Some("moved".into());
+        }),
+        ("station id or parent", |pair| {
+            pair[0].declaration.parent = Some("elsewhere".into());
+        }),
+        ("no-such-protocol", |pair| {
+            pair[1].declaration.admits_with = Some("no-such-protocol".into());
+        }),
+        // Last: it leaves a draft of the child at v2 in the lineage.
+        ("pair-child", |_| {}),
+    ];
+    let db = TestDb::new().await;
+    let memory = InMemoryStations::new().with_admission_workflows(std::sync::Arc::new(
+        boss_jobs::registry::InMemoryWorkflows::for_fixture(),
+    ));
+    let postgres = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    for (adapter, registry) in [
+        ("memory", &memory as &dyn StationRegistry),
+        ("postgres", &postgres),
+    ] {
+        let pair = linked_station_versions(registry, now).await;
+        let [parent, child] = pair.map(|change| change.declaration);
+        for (i, (names, edit)) in edits.iter().enumerate() {
+            if i + 1 == edits.len() {
+                // The draft takes v2, the version the pair declares.
+                registry
+                    .create_draft(child.clone(), &author(), now)
+                    .await
+                    .unwrap();
+            }
+            let events = || async {
+                match adapter {
+                    "memory" => memory.recorded_events().len(),
+                    _ => outbox_kinds(&db).await.len(),
+                }
+            };
+            let before = events().await;
+            let mut changes =
+                [parent.clone(), child.clone()].map(|declaration| LinkedStationVersion {
+                    declaration,
+                    expected_active_version: 1,
+                });
+            edit(&mut changes);
+            let refused = registry
+                .publish_linked_pair_judged(changes, &author(), now, &|_| Ok(()))
+                .await
+                .expect_err(names);
+            assert!(
+                matches!(
+                    refused,
+                    StationError::Conflict(_) | StationError::Unviable(_)
+                ) && format!("{refused:?}").contains(names),
+                "{adapter}, {names}: {refused:?}"
+            );
+            assert_eq!(linked_active_versions(registry).await, vec![1, 1]);
+            assert_eq!(events().await, before, "{adapter}, {names}");
+        }
+    }
+}
+
+/// The fourth guard (A1): the pair waits for a station write in flight and
+/// hands its judge the row that write commits, so nothing lands between
+/// the tree it was judged in and the tree it leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_publication_waits_for_a_station_write_in_flight() {
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    let changes = linked_station_versions(&registry, now).await;
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO stations (name, version, status, title, kind, predicate, id, parent, mode)
+         VALUES ('sidecar', 1, 'active', 'Sidecar', 'group',
+                 '{\"tags_any\": [\"station:sidecar\"]}', 'sidecar', 'pair-parent', 'standing')",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let publication = tokio::spawn(async move {
+        registry
+            .publish_linked_pair_judged(changes, &author(), now, &|proposed| {
+                if proposed.iter().any(|row| row.name == "sidecar") {
+                    Ok(())
+                } else {
+                    Err("judged without the row in flight".into())
+                }
+            })
+            .await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE 'LOCK TABLE stations%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting > 0 || publication.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pair neither waited nor finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    other.commit().await.unwrap();
+    publication
+        .await
+        .unwrap()
+        .expect("the pair is judged with the sidecar in its tree");
 }
 
 /// An equipment row's automaton and bays survive the Pg adapter, and
@@ -1090,6 +1737,2232 @@ async fn the_dock_brake_migration_lands_on_a_hand_published_row() {
     );
 }
 
+async fn routing_draft_fixture(
+    registry: &PgStations,
+) -> boss_jobs::station_routes::StationRouteSet {
+    use boss_jobs::station_routes::{StationRoute, StationRouteSet};
+
+    for (name, parent) in [
+        ("route-draft-parent", None),
+        ("route-draft-child", Some("route-draft-parent")),
+    ] {
+        let mut row = spec(name);
+        row.status = WorkflowStatus::Active;
+        row.id = Some(name.into());
+        row.parent = parent.map(str::to_owned);
+        row.mode = Some(boss_jobs::StationMode::Standing);
+        registry
+            .publish_declared(row.clone(), &author(), row.created_at)
+            .await
+            .unwrap();
+    }
+    StationRouteSet {
+        parent: "route-draft-parent".into(),
+        version: 1,
+        rules: vec![StationRoute {
+            from: "route-draft-child".into(),
+            outcome: "done".into(),
+            to: "route-draft-child".into(),
+            returns_as: None,
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_live_routing_reader_refuses_a_simulated_publication() {
+    use boss_core::partition::Partition;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::events::STATION_ROUTING_PUBLISHED;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let stamp = EventStamp::new("jobs", author());
+    let mut draft = routing_draft_fixture(&registry).await;
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let publication = registry
+        .publish_routing(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.live_routing(&draft.parent).await.unwrap(),
+        Some((publication, draft.clone()))
+    );
+
+    // A legitimate archived draft cannot make a simulated publication live.
+    draft.version += 1;
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let mut simulated = stamp.with_partition(Partition::Simulated).event(
+        STATION_ROUTING_PUBLISHED,
+        serde_json::json!({"parent": draft.parent, "version": draft.version, "draft_event": draft_event}),
+    );
+    simulated.id = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("urn:boss:jobs:station-routing-published:{draft_event}").as_bytes(),
+    );
+    let mut tx = db.pool.begin().await.unwrap();
+    boss_events::outbox::record_event_in_tx(&mut tx, &simulated)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        registry.live_routing(&draft.parent).await,
+        Err(StationError::Storage(why)) if why.contains(&simulated.id.to_string())
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_live_routing_reader_refuses_two_receipts_for_the_newest_version() {
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::events::STATION_ROUTING_PUBLISHED;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let stamp = EventStamp::new("jobs", author());
+    let draft = routing_draft_fixture(&registry).await;
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let publication = registry
+        .publish_routing(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+
+    // A relay can leave identical copies in both stores temporarily.
+    sqlx::query(
+        "INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload FROM event_outbox WHERE event_id = $1",
+    )
+    .bind(publication)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        registry.live_routing(&draft.parent).await.unwrap(),
+        Some((publication, draft.clone()))
+    );
+
+    let conflicting = stamp.event(
+        STATION_ROUTING_PUBLISHED,
+        serde_json::json!({"parent": draft.parent, "version": draft.version, "draft_event": draft_event}),
+    );
+    let mut tx = db.pool.begin().await.unwrap();
+    boss_events::outbox::record_event_in_tx(&mut tx, &conflicting)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        registry.live_routing(&draft.parent).await,
+        Err(StationError::Storage(why)) if why.contains(&draft.parent) && why.contains("v1")
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_routing_blocks_station_retirement_until_replaced() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let stamp = EventStamp::new("jobs", author());
+    let now = chrono::Utc::now();
+    let mut draft = routing_draft_fixture(&registry).await;
+    let mut target = spec("route-draft-target");
+    target.status = WorkflowStatus::Active;
+    target.id = Some(target.name.clone());
+    target.parent = Some(draft.parent.clone());
+    target.mode = Some(boss_jobs::StationMode::Standing);
+    registry
+        .publish_declared(target, &author(), now)
+        .await
+        .unwrap();
+    draft.rules[0].to = "route-draft-target".into();
+
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let live_event = registry
+        .publish_routing(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH delivered AS (
+             DELETE FROM event_outbox WHERE event_id = $1
+             RETURNING event_id, timestamp, source, kind, payload
+         )
+         INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload FROM delivered",
+    )
+    .bind(live_event)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // A new station version can move without rewriting the old
+    // parent's immutable route set. The stable destination still counts.
+    let mut new_parent = spec("route-draft-new-parent");
+    new_parent.status = WorkflowStatus::Active;
+    new_parent.id = Some(new_parent.name.clone());
+    new_parent.mode = Some(boss_jobs::StationMode::Standing);
+    registry
+        .publish_declared(new_parent, &author(), now)
+        .await
+        .unwrap();
+    let mut moved = registry.get_active("route-draft-target").await.unwrap();
+    moved.version += 1;
+    moved.parent = Some("route-draft-new-parent".into());
+    registry
+        .publish_declared(moved, &author(), now)
+        .await
+        .unwrap();
+
+    let mut replacement = draft.clone();
+    replacement.version += 1;
+    replacement.rules.clear();
+    let replacement_event = registry
+        .stage_routing_draft(&replacement, &stamp)
+        .await
+        .unwrap();
+    let before = outbox_kinds(&db).await;
+    for name in [
+        "route-draft-target",
+        "route-draft-child",
+        "route-draft-parent",
+    ] {
+        let refusal = registry.retire(name, &author(), now).await;
+        assert!(
+            matches!(refusal, Err(StationError::Conflict(ref why))
+                if why.contains(name)
+                    && why.contains("route-draft-parent")
+                    && why.contains("v1")
+                    && why.contains("done")),
+            "the served rule still names {name}: {refusal:?}"
+        );
+        registry.get_active(name).await.unwrap();
+    }
+    assert_eq!(outbox_kinds(&db).await, before);
+
+    registry
+        .publish_routing(
+            &replacement.parent,
+            replacement.version,
+            replacement_event,
+            &stamp,
+        )
+        .await
+        .unwrap();
+    for name in [
+        "route-draft-target",
+        "route-draft-child",
+        "route-draft-parent",
+    ] {
+        registry.retire(name, &author(), now).await.unwrap();
+        assert!(matches!(
+            registry.get_active(name).await,
+            Err(StationError::NotFound(_))
+        ));
+    }
+}
+
+/// One publication marker the live reader cannot read refuses EVERY
+/// retirement, whichever parent it sits on, so the refusal has to name
+/// the station it stopped and the parent it stopped on, not only the
+/// marker (backlog ed8edb17).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_publication_refuses_retirement_naming_the_station_and_its_parent() {
+    use boss_core::partition::Partition;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::events::STATION_ROUTING_PUBLISHED;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let stamp = EventStamp::new("jobs", author());
+    let now = chrono::Utc::now();
+    let draft = routing_draft_fixture(&registry).await;
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    registry
+        .publish_routing(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+
+    // No route names this station, so only the markers below stop it.
+    let name = "route-draft-bystander";
+    let mut bystander = spec(name);
+    bystander.status = WorkflowStatus::Active;
+    bystander.id = Some(name.into());
+    bystander.mode = Some(boss_jobs::StationMode::Standing);
+    registry
+        .publish_declared(bystander, &author(), now)
+        .await
+        .unwrap();
+
+    let parent = draft.parent.as_str();
+    let simulated = stamp.clone().with_partition(Partition::Simulated);
+    let marker = |stamp: &EventStamp, payload| stamp.event(STATION_ROUTING_PUBLISHED, payload);
+    for (case, event, names) in [
+        (
+            "simulated",
+            marker(
+                &simulated,
+                serde_json::json!({"parent": parent, "version": 2, "draft_event": draft_event}),
+            ),
+            vec![parent, "conflicts with the record"],
+        ),
+        (
+            "competing",
+            marker(
+                &stamp,
+                serde_json::json!({"parent": parent, "version": 1, "draft_event": draft_event}),
+            ),
+            vec![parent, "competing publication receipts"],
+        ),
+        // A missing version sorts ahead of the readable v1 and is refused.
+        // Sorting it last would serve v1 and let the retirement through.
+        (
+            "versionless",
+            marker(
+                &stamp,
+                serde_json::json!({"parent": parent, "draft_event": draft_event}),
+            ),
+            vec![parent, "has no version"],
+        ),
+        (
+            "parentless",
+            marker(
+                &stamp,
+                serde_json::json!({"version": 1, "draft_event": draft_event}),
+            ),
+            vec!["no valid parent id"],
+        ),
+    ] {
+        let mut tx = db.pool.begin().await.unwrap();
+        boss_events::outbox::record_event_in_tx(&mut tx, &event)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let before = outbox_kinds(&db).await;
+
+        let refusal = registry.retire(name, &author(), now).await;
+        let Err(StationError::Storage(why)) = &refusal else {
+            panic!("{case}: an unreadable publication is a storage refusal: {refusal:?}");
+        };
+        for expected in names {
+            assert!(why.contains(expected), "{case} names {expected:?}: {why}");
+        }
+        assert!(
+            why.contains(&format!("cannot retire station `{name}`")),
+            "{case} names the station it refused: {why}"
+        );
+        registry.get_active(name).await.unwrap();
+        assert_eq!(outbox_kinds(&db).await, before, "{case}");
+
+        sqlx::query("DELETE FROM event_outbox WHERE event_id = $1")
+            .bind(event.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    // Control: without a marker the same station retires.
+    registry.retire(name, &author(), now).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn station_retirement_and_route_publication_cannot_both_commit() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let author = author();
+    let stamp = EventStamp::new("jobs", author.clone());
+    let draft = routing_draft_fixture(&registry).await;
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let target = draft.rules[0].to.as_str();
+
+    // Hold both writes at the event append, after their reference
+    // checks. Neither operation can decide off the other's commit.
+    let mut barrier = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE event_outbox IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE relation = 'event_outbox'::regclass
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                       AND mode = 'RowExclusiveLock' AND NOT granted",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both writers reach the outbox in their open transactions");
+        barrier.rollback().await.unwrap();
+    };
+
+    let (published, retired, ()) = tokio::join!(
+        registry.publish_routing(&draft.parent, draft.version, draft_event, &stamp),
+        registry.retire(target, &author, chrono::Utc::now()),
+        release,
+    );
+    let live = registry.live_routing(&draft.parent).await.unwrap();
+    let station = registry.get_active(target).await;
+    match (published, retired) {
+        (Ok(receipt), Err(_)) => {
+            assert_eq!(live, Some((receipt, draft)));
+            assert!(station.is_ok());
+        }
+        (Err(_), Ok(())) => {
+            assert!(live.is_none());
+            assert!(matches!(station, Err(StationError::NotFound(_))));
+        }
+        outcomes => panic!("expected one committed operation, saw {outcomes:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_draft_door_requires_an_admin_seat_and_workflow_update() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use boss_core::machine_gate::{MachineGate, Mode, Reading, Slots, gated};
+    use boss_core::publisher::DomainPublisher;
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_policy_client::role_reader::RegistryRoles;
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, UserOverride};
+    use boss_testing::{RecordingEventBus, TestRequest};
+
+    let db = TestDb::new().await;
+    let registry = Arc::new(PgStations::new(db.pool.clone()));
+    let draft = routing_draft_fixture(&registry).await;
+    let roles = RegistryRoles::from_sources(
+        serde_json::json!({"total": 1, "data": [
+            {"id": "agent-codex", "role": "platform-admin", "aliases": ["codex@example.test"]}
+        ]}),
+        serde_json::json!({"total": 1, "data": [
+            {"id": "automation:jobs", "role": "platform-admin"}
+        ]}),
+        serde_json::json!([
+            {"id": "emp-cto", "role": "platform-admin", "status": "active"},
+            {"id": "emp-editor", "role": "workflow-editor", "status": "active"},
+            {"id": "emp-denied", "role": "platform-admin", "status": "active"}
+        ]),
+    )
+    .unwrap();
+    let bus = RecordingEventBus::new();
+    let app = router(JobsApiState {
+        stations: Some(registry.clone()),
+        routing_draft_roles: Some(Arc::new(roles)),
+        ..JobsApiState::minimal(
+            Arc::new(boss_jobs::InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(
+                FakePolicyClient::builder()
+                    .allow(
+                        "platform-admin",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .allow("reader", Action::Read, Resource::workflow(), Scope::All)
+                    .allow(
+                        "workflow-editor",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .with_override(UserOverride {
+                        id: "routing-draft-denial".into(),
+                        user_id: "emp-denied".into(),
+                        action: Action::Update,
+                        resource: Resource::workflow(),
+                        scope: Scope::None,
+                        reason: "fixture denies routing draft writes".into(),
+                        expires_at: None,
+                    })
+                    .build(),
+            ),
+            Arc::new(boss_clock_client::WallClockClient),
+        )
+    });
+    const TEST_MACHINE_TOKEN: &str = "stations-pg-routing-draft-fixture";
+    let app = gated(
+        app,
+        Arc::new(MachineGate::new(
+            "jobs",
+            &[],
+            // The write door still needs a verified token in report mode.
+            Reading::new(
+                Mode::Report,
+                Slots::new(Some(TEST_MACHINE_TOKEN.into()), None, None),
+            ),
+        )),
+    );
+    let stage = || {
+        TestRequest::post("/api/stations/routing-drafts")
+            .header(boss_core::machine_token::HEADER, TEST_MACHINE_TOKEN)
+            .json(&draft)
+    };
+
+    TestRequest::post("/api/stations/routing-drafts")
+        .as_user("agent-codex", "platform-admin")
+        .json(&draft)
+        .send(&app)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    let before = outbox_kinds(&db).await;
+    for (seat, asserted_role) in [
+        ("emp-editor", "workflow-editor"),
+        ("emp-editor", "platform-admin"),
+        ("emp-denied", "platform-admin"),
+        ("agent-unregistered", "platform-admin"),
+        ("automation:jobs", "platform-admin"),
+        ("anonymous", "platform-admin"),
+    ] {
+        stage()
+            .as_user(seat, asserted_role)
+            .send(&app)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    assert_eq!(outbox_kinds(&db).await, before);
+    assert_eq!(
+        registry
+            .get_routing_draft(&draft.parent, draft.version)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut receipts = Vec::new();
+    for seat in ["codex@example.test", "emp-cto"] {
+        let response = stage().as_user(seat, "reader").send(&app).await;
+        response.assert_status(StatusCode::OK);
+        let body: serde_json::Value = response.assert_json();
+        assert_eq!(body["state"], "draft");
+        receipts.push(serde_json::from_value::<uuid::Uuid>(body["event_id"].clone()).unwrap());
+    }
+    assert_eq!(receipts[0], receipts[1]);
+    let actor: String =
+        sqlx::query_scalar("SELECT payload->>'_actor' FROM event_outbox WHERE event_id = $1")
+            .bind(receipts[0])
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(actor, "agent-codex");
+    assert_eq!(
+        registry
+            .get_routing_draft(&draft.parent, draft.version)
+            .await
+            .unwrap(),
+        Some(draft)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_routing_draft_stages_return_the_recorded_version() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let mut draft = routing_draft_fixture(&registry).await;
+    let registry: &dyn StationRegistry = &registry;
+    let stamp = EventStamp::new("jobs", author());
+    for (same_version, same_declaration) in [(true, true), (true, false), (false, true)] {
+        let mut competing = draft.clone();
+        if !same_version {
+            competing.version += 1;
+        }
+        if !same_declaration {
+            competing.rules[0].outcome = "held".into();
+        }
+        // Both transactions read their version as absent before either can
+        // insert. SHARE allows those reads and blocks the outbox writes.
+        let mut blocker = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE event_outbox IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let unblock_writes = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_locks
+                         WHERE relation = 'event_outbox'::regclass
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND mode = 'RowExclusiveLock' AND NOT granted",
+                    )
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+                    if waiting == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both writers should reach the outbox while the version is absent");
+            blocker.commit().await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(
+            registry.stage_routing_draft(&draft, &stamp),
+            registry.stage_routing_draft(&competing, &stamp),
+            unblock_writes,
+        );
+        if !same_version {
+            let first = first.expect("the first independent draft must stage");
+            let second = second.expect("the second independent draft must stage");
+            assert_ne!(first, second);
+            for (receipt, expected) in [(first, &draft), (second, &competing)] {
+                assert_eq!(
+                    registry
+                        .get_routing_draft(&expected.parent, expected.version)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(expected)
+                );
+                let events: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM event_outbox WHERE event_id = $1")
+                        .bind(receipt)
+                        .fetch_one(&db.pool)
+                        .await
+                        .unwrap();
+                assert_eq!(events, 1, "each distinct draft stages one event");
+            }
+            continue;
+        }
+        let (receipt, expected) = match (same_declaration, first, second) {
+            (true, Ok(first), Ok(second)) => {
+                assert_eq!(first, second);
+                (first, &draft)
+            }
+            (false, Ok(id), Err(StationError::Conflict(_))) => (id, &draft),
+            (false, Err(StationError::Conflict(_)), Ok(id)) => (id, &competing),
+            (_, first, second) => panic!("unexpected stage results: {first:?}, {second:?}"),
+        };
+        assert_eq!(
+            registry
+                .get_routing_draft(&draft.parent, draft.version)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(expected)
+        );
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM event_outbox WHERE event_id = $1")
+                .bind(receipt)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            events, 1,
+            "only the winning declaration may append an event"
+        );
+        draft.version += 1;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn route_drafts_are_validated_and_append_by_parent_version() {
+    use boss_core::publisher::EventStamp;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let draft = routing_draft_fixture(&registry).await;
+    let registry: &dyn StationRegistry = &registry;
+    let stamp = EventStamp::new("jobs", author());
+    let receipt = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    assert_eq!(
+        registry.get_routing_draft(&draft.parent, 1).await.unwrap(),
+        Some(draft.clone())
+    );
+    assert_eq!(
+        registry.stage_routing_draft(&draft, &stamp).await.unwrap(),
+        receipt
+    );
+    let mut revised = draft.clone();
+    revised.rules[0].outcome = "held".into();
+    assert!(matches!(
+        registry.stage_routing_draft(&revised, &stamp).await,
+        Err(StationError::Conflict(_))
+    ));
+    revised.version = 2;
+    revised.rules[0].to = "absent".into();
+    assert!(matches!(
+        registry.stage_routing_draft(&revised, &stamp).await,
+        Err(StationError::Invalid(_))
+    ));
+    assert_eq!(
+        registry.get_routing_draft(&draft.parent, 2).await.unwrap(),
+        None
+    );
+    revised.rules[0].to = "route-draft-child".into();
+    let next = registry
+        .stage_routing_draft(&revised, &stamp)
+        .await
+        .unwrap();
+    assert_ne!(next, receipt);
+
+    let events: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, kind, payload FROM event_outbox
+         WHERE event_id = ANY($1) ORDER BY id",
+    )
+    .bind(vec![receipt, next])
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 2);
+    for ((id, kind, payload), (expected_id, expected)) in
+        events.into_iter().zip([(receipt, draft), (next, revised)])
+    {
+        assert_eq!(id, expected_id);
+        assert_eq!(kind, "jobs.station.routing_draft_saved");
+        assert_eq!(
+            payload["declaration"],
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    // The relay's audit copy becomes the only record after retention.
+    sqlx::query(
+        "INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload
+         FROM event_outbox WHERE event_id = $1",
+    )
+    .bind(receipt)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM event_outbox WHERE event_id = $1")
+        .bind(receipt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let archived = registry
+        .get_routing_draft("route-draft-parent", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registry
+            .stage_routing_draft(&archived, &stamp)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_outbox WHERE event_id = $1")
+        .bind(receipt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_publication_preparation_uses_the_exact_draft_and_current_destination() {
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::stations::StationTrustBoundary;
+
+    let db = TestDb::new().await;
+    let pg = PgStations::new(db.pool.clone());
+    let mut draft = routing_draft_fixture(&pg).await;
+    let registry: &dyn StationRegistry = &pg;
+    let name = "route-draft-destination";
+    let now = chrono::Utc::now();
+    let mut destination = spec(name);
+    destination.id = Some(name.into());
+    destination.parent = Some(draft.parent.clone());
+    destination.mode = Some(boss_jobs::StationMode::Standing);
+    registry
+        .publish_declared(destination, &author(), now)
+        .await
+        .unwrap();
+    draft.rules[0].to = name.into();
+    let stamp = EventStamp::new("jobs", author());
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let mut other = draft.clone();
+    other.version += 1;
+    other.rules[0].outcome = "other".into();
+    registry.stage_routing_draft(&other, &stamp).await.unwrap();
+
+    let prepared = registry
+        .prepare_routing_publication(&draft.parent, draft.version)
+        .await
+        .unwrap();
+    assert_eq!(prepared.draft, draft);
+    assert_eq!(prepared.draft_event, draft_event);
+    assert!(prepared.protected_destinations.is_empty());
+    assert!(matches!(
+        registry.prepare_routing_publication(&draft.parent, 3).await,
+        Err(StationError::NotFound(_))
+    ));
+
+    let mut destination = registry.get_active(name).await.unwrap();
+    destination.version += 1;
+    destination.trust_boundary = Some(StationTrustBoundary::Money);
+    registry
+        .publish_declared(destination, &author(), now)
+        .await
+        .unwrap();
+
+    let before = outbox_kinds(&db).await;
+    let prepared = registry
+        .prepare_routing_publication(&draft.parent, draft.version)
+        .await
+        .unwrap();
+    assert_eq!(prepared.draft, draft);
+    assert_eq!(prepared.draft_event, draft_event);
+    assert_eq!(
+        prepared.protected_destinations,
+        std::collections::BTreeMap::from([(name.to_owned(), StationTrustBoundary::Money)])
+    );
+    assert_eq!(outbox_kinds(&db).await, before);
+
+    registry.retire(name, &author(), now).await.unwrap();
+    assert!(matches!(
+        registry
+            .prepare_routing_publication(&draft.parent, draft.version)
+            .await,
+        Err(StationError::Invalid(message)) if message.contains(name)
+    ));
+    assert_eq!(
+        registry
+            .get_routing_draft(&draft.parent, draft.version)
+            .await
+            .unwrap(),
+        Some(draft)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_routing_publication_revalidates_the_exact_draft_and_records_once() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use boss_core::publisher::{DomainPublisher, EventStamp};
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_jobs::stations::StationTrustBoundary;
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+    use boss_testing::{RecordingEventBus, TestRequest};
+
+    let db = TestDb::new().await;
+    let registry = Arc::new(PgStations::new(db.pool.clone()));
+    let draft = routing_draft_fixture(&registry).await;
+    let stamp = EventStamp::new("jobs", author());
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let mut next = draft.clone();
+    next.version += 1;
+    let next_event = registry.stage_routing_draft(&next, &stamp).await.unwrap();
+    let bus = RecordingEventBus::new();
+    let app = router(JobsApiState {
+        stations: Some(registry.clone()),
+        ..JobsApiState::minimal(
+            Arc::new(boss_jobs::InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(
+                FakePolicyClient::builder()
+                    .allow(
+                        "platform-admin",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .allow("reader", Action::Read, Resource::workflow(), Scope::All)
+                    .build(),
+            ),
+            Arc::new(boss_clock_client::WallClockClient),
+        )
+    });
+    let hold = |version, id| {
+        TestRequest::post(format!(
+            "/api/stations/routing-drafts/{}/{version}/hold",
+            draft.parent
+        ))
+        .json(&serde_json::json!({"draft_event": id}))
+    };
+    let publish = |version, id| hold(version, id).as_user("emp-cto", "platform-admin");
+    let before = outbox_kinds(&db).await;
+    hold(draft.version, draft_event)
+        .as_user("emp-reader", "reader")
+        .send(&app)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    publish(draft.version, next_event)
+        .send(&app)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    publish(draft.version, draft_event)
+        .send(&app)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(outbox_kinds(&db).await, before);
+
+    let name = &draft.rules[0].to;
+    let now = chrono::Utc::now();
+    let mut destination = registry.get_active(name).await.unwrap();
+    destination.version += 1;
+    destination.trust_boundary = Some(StationTrustBoundary::Money);
+    registry
+        .publish_declared(destination, &author(), now)
+        .await
+        .unwrap();
+    let before = outbox_kinds(&db).await;
+    let (first, retry) = tokio::join!(
+        publish(draft.version, draft_event).send(&app),
+        publish(draft.version, draft_event).send(&app),
+    );
+    first.assert_status(StatusCode::OK);
+    retry.assert_status(StatusCode::OK);
+    let receipt: serde_json::Value = first.assert_json();
+    let retried: serde_json::Value = retry.assert_json();
+    assert_eq!(retried, receipt);
+    assert_eq!(receipt["state"], "held");
+    let event_id: uuid::Uuid = serde_json::from_value(receipt["event_id"].clone()).unwrap();
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE event_id = $1 AND kind = 'jobs.station.routing_publication_held'",
+    )
+    .bind(event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["draft_event"], serde_json::json!(draft_event));
+    assert_eq!(
+        payload["protected_destinations"],
+        serde_json::json!({name: "money"})
+    );
+    assert_eq!(payload["_actor"], "emp-cto");
+    let mut expected = before;
+    expected.push("jobs.station.routing_publication_held".into());
+    assert_eq!(outbox_kinds(&db).await, expected);
+
+    registry.retire(name, &author(), now).await.unwrap();
+    // The audit record carries the held receipt after outbox retention.
+    sqlx::query(
+        "WITH delivered AS (
+             DELETE FROM event_outbox WHERE event_id = $1
+             RETURNING event_id, timestamp, source, kind, payload
+         )
+         INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload FROM delivered",
+    )
+    .bind(event_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let before = outbox_kinds(&db).await;
+    publish(next.version, next_event)
+        .send(&app)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    let historical = publish(draft.version, draft_event).send(&app).await;
+    historical.assert_status(StatusCode::OK);
+    assert_eq!(historical.assert_json::<serde_json::Value>(), receipt);
+    assert_eq!(outbox_kinds(&db).await, before);
+}
+
+/// aae79d4d: a platform-admin seat publishes an ordinary parent route set
+/// and it goes live; the parent serves its live set, a stale or older
+/// version cannot replace it, and a set naming a protected destination is
+/// refused here, because only David's release may activate it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_seat_publishes_ordinary_parent_routes_and_they_go_live() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use boss_core::machine_gate::{MachineGate, Mode, Reading, Slots, gated};
+    use boss_core::publisher::{DomainPublisher, EventStamp};
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_jobs::stations::StationTrustBoundary;
+    use boss_policy_client::role_reader::RegistryRoles;
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+    use boss_testing::{RecordingEventBus, TestRequest};
+
+    let db = TestDb::new().await;
+    let registry = Arc::new(PgStations::new(db.pool.clone()));
+    let draft = routing_draft_fixture(&registry).await;
+    let stamp = EventStamp::new("jobs", author());
+    let mut drafts = Vec::new();
+    for version in 1..=3 {
+        let mut next = draft.clone();
+        next.version = version;
+        let event = registry.stage_routing_draft(&next, &stamp).await.unwrap();
+        drafts.push((next, event));
+    }
+    let roles = RegistryRoles::from_sources(
+        serde_json::json!({"total": 1, "data": [
+            {"id": "agent-codex", "role": "platform-admin", "aliases": ["codex@example.test"]}
+        ]}),
+        serde_json::json!({"total": 0, "data": []}),
+        serde_json::json!([
+            {"id": "emp-cto", "role": "platform-admin", "status": "active"},
+            {"id": "emp-editor", "role": "workflow-editor", "status": "active"}
+        ]),
+    )
+    .unwrap();
+    let bus = RecordingEventBus::new();
+    let app = router(JobsApiState {
+        stations: Some(registry.clone()),
+        routing_draft_roles: Some(Arc::new(roles)),
+        ..JobsApiState::minimal(
+            Arc::new(boss_jobs::InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(
+                FakePolicyClient::builder()
+                    .allow(
+                        "platform-admin",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .allow("reader", Action::Read, Resource::workflow(), Scope::All)
+                    .allow(
+                        "workflow-editor",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .build(),
+            ),
+            Arc::new(boss_clock_client::WallClockClient),
+        )
+    });
+    const TEST_MACHINE_TOKEN: &str = "stations-pg-routing-publish-fixture";
+    let app = gated(
+        app,
+        Arc::new(MachineGate::new(
+            "jobs",
+            &[],
+            Reading::new(
+                Mode::Report,
+                Slots::new(Some(TEST_MACHINE_TOKEN.into()), None, None),
+            ),
+        )),
+    );
+    let parent = draft.parent.clone();
+    let publish = |version: i32, id: uuid::Uuid| {
+        TestRequest::post(format!(
+            "/api/stations/routing-drafts/{parent}/{version}/publish"
+        ))
+        .header(boss_core::machine_token::HEADER, TEST_MACHINE_TOKEN)
+        .json(&serde_json::json!({"draft_event": id}))
+    };
+    let live = || {
+        let (app, parent) = (&app, &parent);
+        async move {
+            let response = TestRequest::get(format!("/api/stations/{parent}/routes"))
+                .as_user("emp-reader", "reader")
+                .send(app)
+                .await;
+            response.assert_status(StatusCode::OK);
+            response.assert_json::<serde_json::Value>()
+        }
+    };
+
+    // Before any publish the parent says it has no live routes.
+    let before = live().await;
+    assert_eq!(before["parent"], serde_json::json!(parent));
+    assert_eq!(before["live"], serde_json::Value::Null);
+
+    // Only a registered platform-admin seat over verified ingress publishes.
+    let (v1, v1_event) = drafts[0].clone();
+    let outbox = outbox_kinds(&db).await;
+    TestRequest::post(format!("/api/stations/routing-drafts/{parent}/1/publish"))
+        .as_user("agent-codex", "platform-admin")
+        .json(&serde_json::json!({"draft_event": v1_event}))
+        .send(&app)
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    for (seat, asserted_role) in [
+        ("emp-editor", "workflow-editor"),
+        ("emp-editor", "platform-admin"),
+        ("agent-unregistered", "platform-admin"),
+        ("anonymous", "platform-admin"),
+    ] {
+        publish(1, v1_event)
+            .as_user(seat, asserted_role)
+            .send(&app)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    // The draft event must be the exact one for this parent and version.
+    publish(1, drafts[1].1)
+        .as_user("emp-cto", "reader")
+        .send(&app)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(outbox_kinds(&db).await, outbox);
+    assert_eq!(live().await["live"], serde_json::Value::Null);
+
+    // An agent seat publishes v1; a concurrent retry by another admin
+    // returns the one receipt, and v1 is live.
+    let (first, retry) = tokio::join!(
+        publish(1, v1_event)
+            .as_user("codex@example.test", "reader")
+            .send(&app),
+        publish(1, v1_event).as_user("emp-cto", "reader").send(&app),
+    );
+    first.assert_status(StatusCode::OK);
+    retry.assert_status(StatusCode::OK);
+    let receipt: serde_json::Value = first.assert_json();
+    assert_eq!(retry.assert_json::<serde_json::Value>(), receipt);
+    assert_eq!(receipt["state"], "live");
+    // The answer names the packets already standing at the parent with no
+    // route (design a46cd727 point 4); this repository holds no frames.
+    assert_eq!(
+        receipt["standing_without_route"],
+        serde_json::json!({"packets": [], "read_whole": true})
+    );
+    let mut expected = outbox.clone();
+    expected.push("jobs.station.routing_published".into());
+    assert_eq!(outbox_kinds(&db).await, expected);
+    let event_id: uuid::Uuid = serde_json::from_value(receipt["event_id"].clone()).unwrap();
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE event_id = $1 AND kind = 'jobs.station.routing_published'",
+    )
+    .bind(event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["draft_event"], serde_json::json!(v1_event));
+    // The two publishes race, and either seat may commit first: train
+    // c9ebccec (2026-12-07, red-train item 74e1afbf) saw emp-cto win under
+    // a 2 s io stall and this line, which pinned agent-codex, went red. What
+    // holds whichever wins is that ONE event names ONE of the two admin
+    // seats, and the loser got that same receipt (asserted above).
+    let actor = payload["_actor"].as_str().unwrap_or_default();
+    assert!(
+        ["agent-codex", "emp-cto"].contains(&actor),
+        "the routing event names a seat that published: {actor:?}"
+    );
+    let served = live().await;
+    assert_eq!(served["live"], serde_json::to_value(&v1).unwrap());
+    assert_eq!(served["event_id"], serde_json::json!(event_id));
+
+    // A newer version replaces it; an older one cannot come back.
+    publish(3, drafts[2].1)
+        .as_user("emp-cto", "reader")
+        .send(&app)
+        .await
+        .assert_status(StatusCode::OK);
+    assert_eq!(live().await["live"]["version"], 3);
+    let response = publish(2, drafts[1].1)
+        .as_user("emp-cto", "reader")
+        .send(&app)
+        .await;
+    response.assert_status(StatusCode::CONFLICT);
+    assert!(
+        response.body_text().contains("v3 is live"),
+        "{}",
+        response.body_text()
+    );
+    assert_eq!(live().await["live"]["version"], 3);
+
+    // A set routing into a protected destination is refused here, naming
+    // the destination: only David's release may activate it.
+    let name = &draft.rules[0].to;
+    let mut destination = registry.get_active(name).await.unwrap();
+    destination.version += 1;
+    destination.trust_boundary = Some(StationTrustBoundary::Money);
+    registry
+        .publish_declared(destination, &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let mut guarded = draft.clone();
+    guarded.version = 4;
+    let guarded_event = registry
+        .stage_routing_draft(&guarded, &stamp)
+        .await
+        .unwrap();
+    let outbox = outbox_kinds(&db).await;
+    let response = publish(4, guarded_event)
+        .as_user("emp-cto", "reader")
+        .send(&app)
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    let why = response.body_text();
+    assert!(
+        why.contains(name.as_str()) && why.contains("held for David"),
+        "{why}"
+    );
+    assert_eq!(outbox_kinds(&db).await, outbox);
+    assert_eq!(live().await["live"]["version"], 3);
+
+    // The live set survives outbox retention: it is read from the audit record.
+    sqlx::query(
+        "WITH delivered AS (
+             DELETE FROM event_outbox WHERE kind = 'jobs.station.routing_published'
+             RETURNING event_id, timestamp, source, kind, payload
+         )
+         INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         SELECT event_id, timestamp, source, kind, payload FROM delivered",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(live().await["live"]["version"], 3);
+}
+
+/// An ops-request approval packet on the TestDb whose `approve` step
+/// requests `verb` with `args`, completed `approved` and stamped by `by`
+/// with `assurance` over the step's own shape.
+async fn routing_release_approval(
+    pool: &sqlx::PgPool,
+    verb: &str,
+    args: serde_json::Value,
+    by: &str,
+    assurance: &str,
+) -> uuid::Uuid {
+    let title = "Approve the plan: release-held-parent-routing on forge";
+    let metadata = serde_json::json!({
+        "plan": "release a held parent route set\n",
+        "verb": verb,
+        "host": "forge",
+        "args": args,
+        "rendered_plan_sha256": "0".repeat(64),
+        "decision": "approved",
+    });
+    let shape = boss_core::job::step_shape_hash(title, &metadata);
+    let sign_offs = serde_json::json!([{
+        "authority_id": by,
+        "role": "platform-admin",
+        "stamped_at": "2026-12-13T12:00:00Z",
+        "shape_hash": shape,
+        "assurance": assurance,
+        "presence_nonce": "nonce-1",
+    }]);
+    let job = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id, status, priority, \
+         opened_on, closed_on) VALUES ($1, 'ops-request', 'custom', 'route-draft-parent', \
+         'Release held routes', 'emp-david', 'closed', 'standard', CURRENT_DATE, CURRENT_DATE)",
+    )
+    .bind(job)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO steps (id, job_id, kind, title, status, spec_slug, assurance_required, \
+         sign_offs_required, sign_offs, metadata) VALUES ($1, $2, 'sign-off', $3, 'completed', \
+         'approve', 'presence', '[\"platform-admin\"]'::jsonb, $4, $5)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(job)
+    .bind(title)
+    .bind(sign_offs)
+    .bind(metadata)
+    .execute(pool)
+    .await
+    .unwrap();
+    job
+}
+
+/// aae79d4d finish line: a route set whose target is a trust-boundary
+/// station stays held until a release by emp-david. The release goes live
+/// only on an ops-request his passkey approved for exactly this parent,
+/// version and draft; any caller's own word, an agent's stamp, a session
+/// stamp or an approval of another draft leaves the parent with no live
+/// routes and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_route_set_goes_live_only_on_davids_passkey_release() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use boss_core::publisher::{DomainPublisher, EventStamp};
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_jobs::station_route_release::{RELEASE_VERB, release_args};
+    use boss_jobs::stations::StationTrustBoundary;
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+    use boss_testing::{RecordingEventBus, TestRequest};
+
+    let db = TestDb::new().await;
+    let registry = Arc::new(PgStations::new(db.pool.clone()));
+    let draft = routing_draft_fixture(&registry).await;
+    let name = draft.rules[0].to.clone();
+    let mut destination = registry.get_active(&name).await.unwrap();
+    destination.version += 1;
+    destination.trust_boundary = Some(StationTrustBoundary::Money);
+    registry
+        .publish_declared(destination, &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let stamp = EventStamp::new("jobs", author());
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let mut unheld = draft.clone();
+    unheld.version = 2;
+    let unheld_event = registry.stage_routing_draft(&unheld, &stamp).await.unwrap();
+    let held = registry
+        .hold_routing_publication(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+
+    let bus = RecordingEventBus::new();
+    let app = router(JobsApiState {
+        stations: Some(registry.clone()),
+        ..JobsApiState::minimal(
+            Arc::new(boss_jobs::InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(
+                FakePolicyClient::builder()
+                    .allow(
+                        "platform-admin",
+                        Action::Update,
+                        Resource::workflow(),
+                        Scope::All,
+                    )
+                    .allow("reader", Action::Read, Resource::workflow(), Scope::All)
+                    .build(),
+            ),
+            Arc::new(boss_clock_client::WallClockClient),
+        )
+    });
+    let parent = draft.parent.clone();
+    let request = |version: i32, event: uuid::Uuid, approval: uuid::Uuid| {
+        TestRequest::post(format!(
+            "/api/stations/routing-drafts/{parent}/{version}/release"
+        ))
+        .json(&serde_json::json!({"draft_event": event, "approval": approval}))
+    };
+    let release = |version: i32, event: uuid::Uuid, approval: uuid::Uuid| {
+        request(version, event, approval).as_user("runner-ops", "platform-admin")
+    };
+    let live = || {
+        let (app, parent) = (&app, &parent);
+        async move {
+            let response = TestRequest::get(format!("/api/stations/{parent}/routes"))
+                .as_user("emp-reader", "reader")
+                .send(app)
+                .await;
+            response.assert_status(StatusCode::OK);
+            response.assert_json::<serde_json::Value>()
+        }
+    };
+    let args = release_args(&parent, 1, draft_event);
+    let davids = routing_release_approval(
+        &db.pool,
+        RELEASE_VERB,
+        args.clone(),
+        "emp-david",
+        "presence",
+    )
+    .await;
+
+    // Held: the ordinary door still refuses it and nothing is live.
+    assert_eq!(live().await["live"], serde_json::Value::Null);
+    let outbox = outbox_kinds(&db).await;
+
+    // The caller needs workflow update; its own role releases nothing.
+    request(1, draft_event, davids)
+        .as_user("emp-reader", "reader")
+        .send(&app)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    // An agent's stamp, a session stamp, another verb, another draft's
+    // args, and a packet that is not on the record are not David's release.
+    for refused in [
+        routing_release_approval(
+            &db.pool,
+            RELEASE_VERB,
+            args.clone(),
+            "agent-claude",
+            "presence",
+        )
+        .await,
+        routing_release_approval(&db.pool, RELEASE_VERB, args.clone(), "emp-david", "session")
+            .await,
+        routing_release_approval(
+            &db.pool,
+            "grant-lifecycle-observer",
+            args.clone(),
+            "emp-david",
+            "presence",
+        )
+        .await,
+        routing_release_approval(
+            &db.pool,
+            RELEASE_VERB,
+            release_args(&parent, 2, unheld_event),
+            "emp-david",
+            "presence",
+        )
+        .await,
+        uuid::Uuid::new_v4(),
+    ] {
+        let response = release(1, draft_event, refused).send(&app).await;
+        response.assert_status(StatusCode::FORBIDDEN);
+        assert!(
+            response.body_text().contains("not David's release"),
+            "{}",
+            response.body_text()
+        );
+    }
+    // A draft no one held is not released, even on a valid approval of it.
+    let unheld_approval = routing_release_approval(
+        &db.pool,
+        RELEASE_VERB,
+        release_args(&parent, 2, unheld_event),
+        "emp-david",
+        "presence",
+    )
+    .await;
+    let response = release(2, unheld_event, unheld_approval).send(&app).await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    assert!(
+        response.body_text().contains("held"),
+        "{}",
+        response.body_text()
+    );
+    // The draft event must be the exact one for this parent and version.
+    release(1, unheld_event, davids)
+        .send(&app)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    assert_eq!(outbox_kinds(&db).await, outbox);
+    assert_eq!(live().await["live"], serde_json::Value::Null);
+
+    // David's passkey release goes live; a concurrent retry reads the one
+    // receipt.
+    let (first, retry) = tokio::join!(
+        release(1, draft_event, davids).send(&app),
+        release(1, draft_event, davids).send(&app),
+    );
+    first.assert_status(StatusCode::OK);
+    retry.assert_status(StatusCode::OK);
+    let receipt: serde_json::Value = first.assert_json();
+    assert_eq!(retry.assert_json::<serde_json::Value>(), receipt);
+    assert_eq!(receipt["state"], "live");
+    assert_eq!(receipt["released_by"], serde_json::json!(["emp-david"]));
+    assert_eq!(
+        receipt["standing_without_route"],
+        serde_json::json!({"packets": [], "read_whole": true})
+    );
+    let mut expected = outbox.clone();
+    expected.push("jobs.station.routing_published".into());
+    assert_eq!(outbox_kinds(&db).await, expected);
+    let event_id: uuid::Uuid = serde_json::from_value(receipt["event_id"].clone()).unwrap();
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE event_id = $1 AND kind = 'jobs.station.routing_published'",
+    )
+    .bind(event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["draft_event"], serde_json::json!(draft_event));
+    assert_eq!(payload["released"]["held_event"], serde_json::json!(held));
+    assert_eq!(payload["released"]["approval"], serde_json::json!(davids));
+    assert_eq!(payload["released"]["by"], serde_json::json!(["emp-david"]));
+    assert_eq!(
+        payload["released"]["protected_destinations"],
+        serde_json::json!({name.as_str(): "money"})
+    );
+    let served = live().await;
+    assert_eq!(served["live"], serde_json::to_value(&draft).unwrap());
+    assert_eq!(served["event_id"], serde_json::json!(event_id));
+}
+
+/// Review fd47f1be F1 (aae79d4d): David's approval names a draft, and the
+/// draft's one held receipt names the protected destinations it was held
+/// for. A release credits that scope and no other: when a destination's
+/// mark changed after the hold (re-marked, or unmarked), the release is
+/// stale and writes nothing, so a changed scope needs a new draft version
+/// held and approved afresh. Once released, an exact retry reads the
+/// original receipt whatever the marks say now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_credits_only_the_scope_the_route_set_was_held_for() {
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::station_route_release::{RELEASE_VERB, RoutingRelease, release_args};
+    use boss_jobs::stations::StationTrustBoundary;
+
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let draft = routing_draft_fixture(&registry).await;
+    let name = draft.rules[0].to.clone();
+    let mark = |boundary: Option<StationTrustBoundary>| {
+        let (registry, name) = (&registry, &name);
+        async move {
+            let mut row = registry.get_active(name).await.unwrap();
+            row.version += 1;
+            row.trust_boundary = boundary;
+            registry
+                .publish_declared(row, &author(), chrono::Utc::now())
+                .await
+                .unwrap();
+        }
+    };
+    mark(Some(StationTrustBoundary::Money)).await;
+    let stamp = EventStamp::new("jobs", author());
+    let draft_event = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    let held = registry
+        .hold_routing_publication(&draft.parent, draft.version, draft_event, &stamp)
+        .await
+        .unwrap();
+    let davids = routing_release_approval(
+        &db.pool,
+        RELEASE_VERB,
+        release_args(&draft.parent, draft.version, draft_event),
+        "emp-david",
+        "presence",
+    )
+    .await;
+    let approvers = ["emp-david".to_string()];
+    let release = || {
+        registry.release_routing_publication(
+            &draft.parent,
+            draft.version,
+            draft_event,
+            davids,
+            &approvers,
+            &stamp,
+        )
+    };
+    // Held for money; now policy, then unmarked: neither is the scope held.
+    for drifted in [Some(StationTrustBoundary::Policy), None] {
+        mark(drifted).await;
+        let outbox = outbox_kinds(&db).await;
+        match release().await {
+            Err(StationError::Conflict(why)) => {
+                assert!(why.contains("held for"), "{why}");
+                assert!(why.contains(&held.to_string()), "{why}");
+            }
+            other => panic!("a release over a drifted scope must be stale: {other:?}"),
+        }
+        assert_eq!(outbox_kinds(&db).await, outbox);
+        assert!(
+            registry
+                .live_routing(&draft.parent)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // The scope as held: live, crediting the held map.
+    mark(Some(StationTrustBoundary::Money)).await;
+    let receipt = release().await.unwrap();
+    let RoutingRelease::Live { event_id, .. } = receipt.clone() else {
+        panic!("David's release of the held scope goes live: {receipt:?}");
+    };
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE event_id = $1 AND kind = 'jobs.station.routing_published'",
+    )
+    .bind(event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        payload["released"]["protected_destinations"],
+        serde_json::json!({name.as_str(): "money"})
+    );
+
+    // Drift after the release does not unmake it: the retry reads the receipt.
+    mark(Some(StationTrustBoundary::Credentials)).await;
+    assert_eq!(release().await.unwrap(), receipt);
+}
+
+/// Holder evidence for the guarded workflow doors: one platform-admin.
+struct OneAdmin;
+
+#[async_trait::async_trait]
+impl boss_policy_client::coverage::CoverageSnapshotSource for OneAdmin {
+    async fn snapshot(&self) -> Result<boss_policy_client::coverage::CoverageSnapshot, String> {
+        use boss_policy_client::coverage::{CoverageSnapshot, Key, Person};
+        Ok(CoverageSnapshot {
+            rules: boss_policy_client::defaults::default_rules(),
+            overrides: vec![],
+            roster: vec![Person {
+                id: "emp-cto".into(),
+                role: Some("platform-admin".into()),
+                active: true,
+                hire_date: None,
+            }],
+            keys: vec![Key {
+                employee_id: "emp-cto".into(),
+                access_tier: boss_policy_client::types::AccessTier::Operator,
+            }],
+        })
+    }
+}
+
+const CONTRACT_PARENT: &str = "contract-parent";
+const CONTRACT_CHILD: &str = "contract-child";
+const CONTRACT_SIBLING: &str = "contract-sibling";
+const CONTRACT_KIND: &str = "contract-child-intake";
+
+/// The child's protocol: one terminal per outcome of return contract
+/// `version`.
+fn contract_protocol(version: u32, outcomes: &[&str]) -> boss_jobs::registry::WorkflowSpec {
+    use boss_jobs::registry::{StepSpec, Terminal, WorkflowSpec};
+
+    let mut steps = vec![StepSpec {
+        title: "receive".into(),
+        kind: "trigger".into(),
+        ready_when: "true".into(),
+        ..Default::default()
+    }];
+    for outcome in outcomes {
+        steps.push(StepSpec {
+            title: format!("end {outcome}"),
+            kind: "outcome".into(),
+            ready_when: "steps.receive.done".into(),
+            terminal: Some(Terminal {
+                outcome: (*outcome).into(),
+            }),
+            ..Default::default()
+        });
+    }
+    let mut spec = WorkflowSpec::platform_seed(
+        CONTRACT_KIND,
+        "Contract child intake",
+        "test",
+        vec!["custom".into()],
+        steps,
+    );
+    spec.metadata = serde_json::json!({
+        "owner": CONTRACT_CHILD,
+        "returns": {
+            "version": version,
+            "outcomes": outcomes.iter().map(|o| serde_json::json!({"outcome": o})).collect::<Vec<_>>(),
+        }
+    });
+    spec
+}
+
+/// A parent, its child admitting with return contract v1 (`done`,
+/// `held`), and a sibling the parent routes to; the parent's routes v1
+/// cover the child's current contract.
+async fn contract_fixture(db: &TestDb) -> PgStations {
+    use boss_jobs::registry::{PgWorkflows, WorkflowRegistry};
+
+    PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(
+            &[contract_protocol(1, &["done", "held"])],
+            &author(),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let registry = PgStations::new(db.pool.clone());
+    for (name, parent, admits_with) in [
+        (CONTRACT_PARENT, None, None),
+        (CONTRACT_CHILD, Some(CONTRACT_PARENT), Some(CONTRACT_KIND)),
+        (CONTRACT_SIBLING, Some(CONTRACT_PARENT), None),
+    ] {
+        let mut row = spec(name);
+        row.status = WorkflowStatus::Active;
+        row.id = Some(name.into());
+        row.parent = parent.map(str::to_owned);
+        row.admits_with = admits_with.map(str::to_owned);
+        row.mode = Some(boss_jobs::StationMode::Standing);
+        registry
+            .publish_declared(row.clone(), &author(), row.created_at)
+            .await
+            .unwrap();
+    }
+    publish_contract_routes(&registry, 1, &["done", "held"]).await;
+    registry
+}
+
+/// Stage and publish the parent's routes `version`, sending each of the
+/// child's `outcomes` to the sibling.
+async fn publish_contract_routes(registry: &PgStations, version: i32, outcomes: &[&str]) {
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::station_routes::{StationRoute, StationRouteSet};
+
+    let stamp = EventStamp::new("jobs", author());
+    let draft = StationRouteSet {
+        parent: CONTRACT_PARENT.into(),
+        version,
+        rules: outcomes
+            .iter()
+            .map(|outcome| StationRoute {
+                from: CONTRACT_CHILD.into(),
+                outcome: (*outcome).into(),
+                to: CONTRACT_SIBLING.into(),
+                returns_as: None,
+            })
+            .collect(),
+    };
+    let staged = registry.stage_routing_draft(&draft, &stamp).await.unwrap();
+    registry
+        .publish_routing(CONTRACT_PARENT, version, staged, &stamp)
+        .await
+        .unwrap();
+}
+
+/// aae79d4d, build point (4): "a contract change (position 2) is refused
+/// while the parent's rules do not cover its new outcomes". Until this,
+/// every changed return contract was refused as awaiting acceptance,
+/// whatever the parent's live routes said, so a child's contract could
+/// never change (the frame-return tests swapped the child's protocol
+/// kind instead). Now the parent's LIVE route set is the acceptance: the
+/// change publishes once it routes every outcome of the new contract from
+/// the child, and stays refused, naming the unrouted outcome, before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_return_contract_goes_live_once_the_parents_live_routes_cover_it() {
+    use boss_core::job::JobId;
+    use boss_jobs::registry::{PgWorkflows, WorkflowError, WorkflowRegistry};
+
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+    let next = contract_protocol(2, &["done", "refused"]);
+
+    // The live routes v1 do not route `refused`: both doors refuse,
+    // naming the parent, the child and the outcome, and write nothing.
+    let refusal = workflows
+        .publish_authored(next.clone(), JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains(CONTRACT_PARENT) && why.contains(CONTRACT_CHILD)
+                && why.contains("`refused`")),
+        "{refusal}"
+    );
+    workflows
+        .create_draft(next.clone(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let refusal = workflows
+        .publish(CONTRACT_KIND, &author(), chrono::Utc::now())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why) if why.contains("`refused`")),
+        "{refusal}"
+    );
+    let active = workflows.get_active(CONTRACT_KIND).await.unwrap();
+    assert_eq!(active.metadata["returns"]["version"], 1);
+
+    // The parent publishes routes v2 covering the forthcoming outcome
+    // beside the current ones; the change is now accepted.
+    publish_contract_routes(&stations, 2, &["done", "held", "refused"]).await;
+    let published = workflows
+        .publish(CONTRACT_KIND, &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(published.metadata["returns"]["version"], 2);
+    assert_eq!(
+        workflows.get_active(CONTRACT_KIND).await.unwrap(),
+        published
+    );
+}
+
+/// The race the acceptance opens: a route set judged against the old
+/// contract and a contract change judged against the old routes must not
+/// both commit, or the live routes leave a live outcome unrouted. A route
+/// set goes live only behind the workflow publication fence, so it waits
+/// while a workflow publication holds that fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_set_waits_for_a_workflow_publication_in_progress() {
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::station_routes::{StationRoute, StationRouteSet};
+
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    let stamp = EventStamp::new("jobs", author());
+    let draft = StationRouteSet {
+        parent: CONTRACT_PARENT.into(),
+        version: 2,
+        rules: vec![
+            StationRoute {
+                from: CONTRACT_CHILD.into(),
+                outcome: "done".into(),
+                to: CONTRACT_SIBLING.into(),
+                returns_as: None,
+            },
+            StationRoute {
+                from: CONTRACT_CHILD.into(),
+                outcome: "held".into(),
+                to: CONTRACT_SIBLING.into(),
+                returns_as: None,
+            },
+        ],
+    };
+    let staged = stations.stage_routing_draft(&draft, &stamp).await.unwrap();
+
+    // The fence a workflow publication takes (`publication_fence`).
+    let mut fence = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE workflows, workflow_discarded_versions IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    let publishing = stations.publish_routing(CONTRACT_PARENT, 2, staged, &stamp);
+    tokio::pin!(publishing);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut publishing)
+            .await
+            .is_err(),
+        "a route set went live while a workflow publication held its fence"
+    );
+    fence.rollback().await.unwrap();
+    publishing.await.unwrap();
+    assert_eq!(
+        stations
+            .live_routing(CONTRACT_PARENT)
+            .await
+            .unwrap()
+            .map(|(_, live)| live.version),
+        Some(2)
+    );
+}
+
+/// `spec` with a producer step before every terminal and `fields`
+/// required on `outcome`, so the contract guarantees them (review
+/// 154383f8's fixture).
+fn with_required(
+    mut spec: boss_jobs::registry::WorkflowSpec,
+    outcome: &str,
+    fields: &[&str],
+) -> boss_jobs::registry::WorkflowSpec {
+    use boss_core::job::StepField;
+    use boss_jobs::registry::StepSpec;
+
+    let mut producer = StepSpec {
+        title: "inspect".into(),
+        kind: "task".into(),
+        ready_when: "steps.receive.done".into(),
+        ..Default::default()
+    };
+    producer.fields = vec![
+        serde_json::from_value::<StepField>(
+            serde_json::json!({"name": "car", "field_type": "string", "required": true}),
+        )
+        .unwrap(),
+    ];
+    for step in spec.steps.iter_mut().skip(1) {
+        step.ready_when = "steps.inspect.done".into();
+    }
+    spec.steps.insert(1, producer);
+    for row in spec.metadata["returns"]["outcomes"].as_array_mut().unwrap() {
+        if row["outcome"] == outcome {
+            row["required_fields"] = serde_json::json!(fields);
+        }
+    }
+    if !fields.is_empty() {
+        spec.metadata["packet_outputs"] = serde_json::json!([
+            {"step": "inspect", "field": "car", "packet_field": "return_output.car"}
+        ]);
+    }
+    spec
+}
+
+/// Review 154383f8 F1 (blocking): a return contract is its outcomes AND
+/// their required fields (D9 of design ac03ddee), agreed with the parent
+/// that routes on it. A raised contract that keeps an outcome's name and
+/// drops a field it guaranteed was accepted by whatever route set was
+/// live, one published before that contract existed, with no act by the
+/// parent: the next packet was routed to the sibling without the field.
+/// It stays refused, naming the parent, the outcome and the field; the
+/// road to withdraw one is a new outcome name, which the parent routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raised_contract_cannot_withdraw_a_field_its_parent_was_guaranteed() {
+    use boss_core::job::JobId;
+    use boss_jobs::registry::{PgWorkflows, WorkflowError, WorkflowRegistry};
+
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+
+    // v2 adds a guarantee on `done`; routes v1 route both outcomes.
+    let guaranteed = with_required(
+        contract_protocol(2, &["done", "held"]),
+        "done",
+        &["return_output.car"],
+    );
+    let v2 = workflows
+        .publish_authored(guaranteed, JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(v2.metadata["returns"]["version"], 2);
+
+    // v3 keeps the outcomes and drops the guarantee: refused.
+    let withdrawn = with_required(contract_protocol(3, &["done", "held"]), "done", &[]);
+    let refusal = workflows
+        .publish_authored(withdrawn, JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains(CONTRACT_PARENT) && why.contains("`done`")
+                && why.contains("`return_output.car`")),
+        "{refusal}"
+    );
+    // Nothing was published: v2 stays the active row. (Compared by
+    // version and metadata: the returned spec's created_at carries
+    // nanoseconds the stored row truncates.)
+    let active = workflows.get_active(CONTRACT_KIND).await.unwrap();
+    assert_eq!(
+        (active.version, &active.metadata),
+        (v2.version, &v2.metadata)
+    );
+
+    // Withdrawing it under a new outcome name, once the parent routes
+    // that name, is accepted.
+    publish_contract_routes(&stations, 2, &["done", "held", "bare"]).await;
+    let renamed = with_required(
+        contract_protocol(3, &["done", "held", "bare"]),
+        "done",
+        &["return_output.car"],
+    );
+    let v3 = workflows
+        .publish_authored(renamed, JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(v3.metadata["returns"]["version"], 3);
+}
+
+/// Design a46cd727 point 2, "a live row keeps its outcome" (aae79d4d): a
+/// station's live `return` row names an outcome of its own contract, so
+/// neither a raised contract nor another protocol may drop that outcome
+/// while the row is live. Its parent's routes covering the new contract
+/// do not excuse it: they answer for the station above, not for the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_keeps_the_outcome_a_live_return_row_names() {
+    use boss_core::job::JobId;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::registry::{PgWorkflows, WorkflowError, WorkflowRegistry};
+    use boss_jobs::station_routes::StationRouteSet;
+
+    const INNER: &str = "contract-grandchild";
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    let mut inner = contract_protocol(1, &["ok"]);
+    inner.kind = "contract-grandchild-intake".into();
+    inner.metadata["owner"] = serde_json::json!(INNER);
+    let mut swapped = contract_protocol(1, &["done", "refused"]);
+    swapped.kind = "contract-child-other".into();
+    PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(
+            &[inner.clone(), swapped.clone()],
+            &author(),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let mut row = spec(INNER);
+    row.status = WorkflowStatus::Active;
+    row.id = Some(INNER.into());
+    row.parent = Some(CONTRACT_CHILD.into());
+    row.admits_with = Some(inner.kind);
+    row.mode = Some(boss_jobs::StationMode::Standing);
+    stations
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+    let stamp = EventStamp::new("jobs", author());
+    let returns = |version: i32, named: &str| -> StationRouteSet {
+        serde_json::from_value(serde_json::json!({
+            "parent": CONTRACT_CHILD,
+            "version": version,
+            "rules": [{"from": INNER, "outcome": "ok", "to": "return", "as": named}],
+        }))
+        .unwrap()
+    };
+    let staged = stations
+        .stage_routing_draft(&returns(1, "held"), &stamp)
+        .await
+        .unwrap();
+    stations
+        .publish_routing(CONTRACT_CHILD, 1, staged, &stamp)
+        .await
+        .unwrap();
+    publish_contract_routes(&stations, 2, &["done", "held", "refused"]).await;
+
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+    let publish = |spec| {
+        let workflows = &workflows;
+        async move {
+            workflows
+                .publish_authored(spec, JobId::new(), &author(), chrono::Utc::now())
+                .await
+        }
+    };
+    let refusal = publish(contract_protocol(2, &["done", "refused"]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains("`held`") && why.contains(INNER) && why.contains(CONTRACT_CHILD)),
+        "{refusal}"
+    );
+    let swap = || async {
+        let mut child = stations.get_active(CONTRACT_CHILD).await.unwrap();
+        child.version += 1;
+        child.admits_with = Some("contract-child-other".into());
+        stations
+            .publish_declared(child.clone(), &author(), child.created_at)
+            .await
+    };
+    let refusal = swap().await.unwrap_err().to_string();
+    assert!(
+        refusal.contains("`held`") && refusal.contains(INNER),
+        "{refusal}"
+    );
+    assert_eq!(
+        stations
+            .get_active(CONTRACT_CHILD)
+            .await
+            .unwrap()
+            .admits_with
+            .as_deref(),
+        Some(CONTRACT_KIND)
+    );
+
+    // Once the live row names another outcome, both changes are allowed.
+    let staged = stations
+        .stage_routing_draft(&returns(2, "done"), &stamp)
+        .await
+        .unwrap();
+    stations
+        .publish_routing(CONTRACT_CHILD, 2, staged, &stamp)
+        .await
+        .unwrap();
+    publish(contract_protocol(2, &["done", "refused"]))
+        .await
+        .unwrap();
+    swap().await.unwrap();
+}
+
+/// The newest `jobs.kind.published` payload of the contract child's kind.
+async fn last_published(db: &TestDb) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox
+          WHERE kind = 'jobs.kind.published' AND payload->>'kind' = $1
+          ORDER BY id",
+    )
+    .bind(CONTRACT_KIND)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    rows.last().cloned().unwrap()
+}
+
+/// Review 154383f8 F2: the publication that a parent's live routes
+/// accepted records which parent, route set version and publication
+/// accepted it, as the frame pop pins them (`parent_route`); a reader no
+/// longer infers it from event order and the station rows of that moment.
+/// A publication that changes no contract records none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_contract_change_records_the_routes_that_accepted_it() {
+    use boss_core::job::JobId;
+    use boss_jobs::registry::{PgWorkflows, WorkflowRegistry};
+
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+    publish_contract_routes(&stations, 2, &["done", "held", "refused"]).await;
+    let (publication, _) = stations
+        .live_routing(CONTRACT_PARENT)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let next = contract_protocol(2, &["done", "refused"]);
+    workflows
+        .publish_authored(next.clone(), JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let event = last_published(&db).await;
+    assert_eq!(event["metadata"]["returns"]["version"], 2);
+    assert_eq!(
+        event["_accepted_by"],
+        serde_json::json!({
+            "parent": CONTRACT_PARENT,
+            "children": [CONTRACT_CHILD],
+            "routes_version": 2,
+            "publication": publication.to_string(),
+        })
+    );
+
+    // The same contract again: nothing to accept, nothing recorded.
+    workflows
+        .publish_authored(next, JobId::new(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let event = last_published(&db).await;
+    assert!(event.get("_accepted_by").is_none(), "{event}");
+}
+
+async fn standing_station(registry: &PgStations, name: &str, parent: Option<&str>) {
+    let mut row = spec(name);
+    row.status = WorkflowStatus::Active;
+    row.id = Some(name.into());
+    row.parent = parent.map(str::to_owned);
+    row.mode = Some(boss_jobs::StationMode::Standing);
+    registry
+        .publish_declared(row.clone(), &author(), row.created_at)
+        .await
+        .unwrap();
+}
+
+/// Wait until `n` sessions wait for `mode` on `relation`.
+async fn lock_waiters(db: &TestDb, relation: &str, mode: &str, n: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND mode = $2 AND NOT granted",
+            )
+            .bind(relation)
+            .bind(mode)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {n} waiter(s) for {mode} on {relation}"));
+}
+
+/// Review 154383f8 F3: the authored door read the station roster from
+/// the pool before it took the publication fence, and that roster names
+/// the parent whose routes accept the contract. A child moved to another
+/// parent while the publication waited was accepted on its OLD parent's
+/// routes. The roster is now read inside the fence, as the draft door
+/// reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_authored_door_judges_the_parent_it_reads_under_the_fence() {
+    use boss_core::job::JobId;
+    use boss_jobs::registry::{PgWorkflows, WorkflowError, WorkflowRegistry};
+
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    publish_contract_routes(&stations, 2, &["done", "held", "refused"]).await;
+    standing_station(&stations, "contract-other", None).await;
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+
+    let mut fence = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE workflows, workflow_discarded_versions IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    let moving = async {
+        lock_waiters(&db, "workflows", "ShareRowExclusiveLock", 1).await;
+        let mut row = stations.get_active(CONTRACT_CHILD).await.unwrap();
+        row.version += 1;
+        row.parent = Some("contract-other".into());
+        stations
+            .publish_declared(row, &author(), chrono::Utc::now())
+            .await
+            .unwrap();
+        fence.rollback().await.unwrap();
+    };
+    let actor = author();
+    let publishing = workflows.publish_authored(
+        contract_protocol(2, &["done", "refused"]),
+        JobId::new(),
+        &actor,
+        chrono::Utc::now(),
+    );
+    let (published, ()) = tokio::join!(publishing, moving);
+    let refusal = published.unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains("`contract-other`") && why.contains("no live route set")),
+        "{refusal}"
+    );
+}
+
+/// Review 154383f8 F5: both orders of the race, with real publications
+/// on each side stopped at their event append (judgement made, fence
+/// held): the second must judge what the first COMMITTED, where
+/// `a_route_set_waits_for_a_workflow_publication_in_progress` rolls its
+/// holder back. A contract adding `refused` and a route set dropping it
+/// cannot both commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_change_and_a_route_set_judge_what_the_other_committed() {
+    use boss_core::job::JobId;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::registry::{PgWorkflows, WorkflowRegistry};
+    use boss_jobs::station_routes::{StationRoute, StationRouteSet};
+
+    for workflow_first in [true, false] {
+        let db = TestDb::new().await;
+        let stations = contract_fixture(&db).await;
+        publish_contract_routes(&stations, 2, &["done", "held", "refused"]).await;
+        let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+        let stamp = EventStamp::new("jobs", author());
+        let draft = StationRouteSet {
+            parent: CONTRACT_PARENT.into(),
+            version: 3,
+            rules: ["done", "held"]
+                .iter()
+                .map(|outcome| StationRoute {
+                    from: CONTRACT_CHILD.into(),
+                    outcome: (*outcome).into(),
+                    to: CONTRACT_SIBLING.into(),
+                    returns_as: None,
+                })
+                .collect(),
+        };
+        let staged = stations.stage_routing_draft(&draft, &stamp).await.unwrap();
+
+        let mut barrier = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE event_outbox IN SHARE MODE")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        let contract = async {
+            if !workflow_first {
+                lock_waiters(&db, "event_outbox", "RowExclusiveLock", 1).await;
+            }
+            workflows
+                .publish_authored(
+                    contract_protocol(2, &["done", "refused"]),
+                    JobId::new(),
+                    &author(),
+                    chrono::Utc::now(),
+                )
+                .await
+        };
+        let routes = async {
+            if workflow_first {
+                lock_waiters(&db, "event_outbox", "RowExclusiveLock", 1).await;
+            }
+            stations
+                .publish_routing(CONTRACT_PARENT, 3, staged, &stamp)
+                .await
+        };
+        let release = async {
+            lock_waiters(&db, "event_outbox", "RowExclusiveLock", 1).await;
+            if workflow_first {
+                lock_waiters(&db, "workflows", "ShareLock", 1).await;
+            } else {
+                lock_waiters(&db, "workflows", "ShareRowExclusiveLock", 1).await;
+            }
+            barrier.rollback().await.unwrap();
+        };
+        let (contract, routes, ()) = tokio::join!(contract, routes, release);
+        assert_eq!(
+            contract.is_ok(),
+            workflow_first,
+            "workflow_first={workflow_first}: {:?}",
+            contract.map(|spec| spec.version)
+        );
+        assert_eq!(
+            routes.is_ok(),
+            !workflow_first,
+            "workflow_first={workflow_first}: {routes:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn station_event_kinds_are_registered() {
     let db = TestDb::new().await;
@@ -1115,9 +3988,13 @@ async fn station_event_kinds_are_registered() {
             STATION_CLAIMED.to_string(),
             STATION_DRAFT_SAVED.to_string(),
             STATION_PUBLISHED.to_string(),
+            boss_jobs::events::STATION_PULL_EMPTY.to_string(),
             STATION_QUARANTINED.to_string(),
             boss_jobs::events::STATION_RESOURCE_REFUSED.to_string(),
             STATION_RETIRED.to_string(),
+            boss_jobs::events::STATION_ROUTING_DRAFT_SAVED.to_string(),
+            boss_jobs::events::STATION_ROUTING_PUBLICATION_HELD.to_string(),
+            boss_jobs::events::STATION_ROUTING_PUBLISHED.to_string(),
             boss_jobs::events::STATION_SELECTION_EVIDENCE.to_string(),
         ]
     );

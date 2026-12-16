@@ -22,13 +22,13 @@ const GIB: i64 = 1 << 30;
 
 /// The `boss` namespace's claims, as `kubectl get pvc -o json` answers:
 /// the database (mounted on w-1), boss-auth (w-1), boss-files (mounted
-/// on w-2, whose kubelet will not answer), boss-backups (Pending), and
+/// on w-2, whose kubelet will not answer), boss-backups-2 (Pending), and
 /// jsdata-nats-0 (Bound, but no running pod mounts it).
 const PVC_BOSS: &str = r#"{"items":[
  {"metadata":{"name":"pgdata-postgres-0"},"spec":{"volumeName":"pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56","storageClassName":"longhorn","resources":{"requests":{"storage":"30Gi"}}},"status":{"phase":"Bound"}},
  {"metadata":{"name":"boss-auth"},"spec":{"volumeName":"pvc-auth","storageClassName":"longhorn","resources":{"requests":{"storage":"1Gi"}}},"status":{"phase":"Bound"}},
  {"metadata":{"name":"boss-files"},"spec":{"volumeName":"pvc-files","storageClassName":"longhorn","resources":{"requests":{"storage":"20Gi"}}},"status":{"phase":"Bound"}},
- {"metadata":{"name":"boss-backups"},"spec":{"storageClassName":"longhorn","resources":{"requests":{"storage":"20Gi"}}},"status":{"phase":"Pending"}},
+ {"metadata":{"name":"boss-backups-2"},"spec":{"storageClassName":"longhorn","resources":{"requests":{"storage":"20Gi"}}},"status":{"phase":"Pending"}},
  {"metadata":{"name":"jsdata-nats-0"},"spec":{"volumeName":"pvc-nats","storageClassName":"longhorn","resources":{"requests":{"storage":"10Gi"}}},"status":{"phase":"Bound"}}
 ]}"#;
 
@@ -188,7 +188,7 @@ fn live_backup_disk_figures_do_not_mask_a_failed_scheduled_attempt() {
     pvc["items"][3]["spec"]["volumeName"] = serde_json::json!("pvc-backup");
     write_file(&w.dir.join("pvc-boss.json"), &pvc.to_string());
     let mut summary: Value = serde_json::from_str(&w1_summary()).unwrap();
-    summary["pods"][0]["volume"].as_array_mut().unwrap().push(serde_json::json!({"name":"backup","pvcRef":{"name":"boss-backups","namespace":"boss"},"capacityBytes":20*GIB,"usedBytes":GIB,"availableBytes":19*GIB}));
+    summary["pods"][0]["volume"].as_array_mut().unwrap().push(serde_json::json!({"name":"backup","pvcRef":{"name":"boss-backups-2","namespace":"boss"},"capacityBytes":20*GIB,"usedBytes":GIB,"availableBytes":19*GIB}));
     write_file(&w.dir.join("summary-w-1.json"), &summary.to_string());
     write_file(
         &w.dir.join("jobs.json"),
@@ -216,7 +216,7 @@ fn live_backup_disk_figures_do_not_mask_a_failed_scheduled_attempt() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let obs: Value =
         serde_json::from_str(stdout.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
-    let backup = row(&obs, "boss/boss-backups");
+    let backup = row(&obs, "boss/boss-backups-2");
     assert_eq!(backup["free_bytes"], 19 * GIB);
     assert_eq!(backup["scheduled_job"]["state"], "failed", "{backup}");
     assert_eq!(backup["scheduled_job"]["job_uid"], "failed-uid");
@@ -282,7 +282,7 @@ fn a_claim_that_could_not_be_read_is_recorded_unread_with_its_reason() {
         ("boss/boss-files", "w-2: Error from server"),
         // A claim of the same name in another namespace is not this one.
         ("boss/boss-files", "no kubelet reports"),
-        ("boss/boss-backups", "Pending, not Bound"),
+        ("boss/boss-backups-2", "Pending, not Bound"),
         ("boss/jsdata-nats-0", "no kubelet reports"),
         // A namespace whose claims could not be listed is a row of its own.
         ("boss-playground/*", "could not be listed"),
@@ -426,7 +426,7 @@ fn an_idle_claim_uses_dated_native_figures_without_retimestamping_the_sample() {
     pvc["items"][3]["spec"]["volumeName"] = serde_json::json!(volume);
     write_file(&w.dir.join("pvc-boss.json"), &pvc.to_string());
     write_file(&w.dir.join("attempts.json"),&serde_json::json!({"items":[{"metadata":{"uid":"kube-job","namespace":"boss","creationTimestamp":date("-1200 seconds"),"ownerReferences":[{"kind":"CronJob","name":"boss-pg-backup","controller":true}]},"status":{"succeeded":1,"completionTime":date("-400 seconds"),"conditions":[{"type":"Complete","status":"True"}]}}]}).to_string());
-    write_file(&w.dir.join("native.json"),&serde_json::json!({"total":1,"data":[{"id":"native-job","kind":"maintenance-backup","partition":"real","simulated":false,"opened_at":date("-1200 seconds"),"steps":[{"id":"native-step","job_id":"native-job","spec_slug":"run","status":"completed","assignee_id":"automation:boss-step","completed_by":"automation:boss-step","completed_at":date("-500 seconds"),"metadata":{"result":"ok","filesystem_sample":{"schema":1,"namespace":"boss","claim":"boss-backups","volume":volume,"mount_source":format!("/dev/longhorn/{volume}"),"mount":"/backup","position":"final","observed_at":at,"kubernetes_job_uid":"kube-job","pod_uid":"pod-gone","pod":"pod-gone","node":"cp-1","capacity_bytes":20*GIB,"used_bytes":18*GIB,"free_bytes":GIB}}}]}]}).to_string());
+    write_file(&w.dir.join("native.json"),&serde_json::json!({"total":1,"data":[{"id":"native-job","kind":"maintenance-backup","partition":"real","simulated":false,"opened_at":date("-1200 seconds"),"steps":[{"id":"native-step","job_id":"native-job","spec_slug":"run","status":"completed","assignee_id":"automation:boss-step","completed_by":"automation:boss-step","completed_at":date("-500 seconds"),"metadata":{"result":"ok","filesystem_sample":{"schema":1,"namespace":"boss","claim":"boss-backups-2","volume":volume,"mount_source":format!("/dev/longhorn/{volume}"),"mount":"/backup","position":"final","observed_at":at,"kubernetes_job_uid":"kube-job","pod_uid":"pod-gone","pod":"pod-gone","node":"cp-1","capacity_bytes":20*GIB,"used_bytes":18*GIB,"free_bytes":GIB}}}]}]}).to_string());
     let prior = std::fs::read_to_string(w.bin.join("sudo")).unwrap();
     write_exec(&w.bin.join("sudo"),&prior.replace("case \" $* \" in","case \" $* \" in\n  *' get jobs -n boss '*) cat \"$STUB_DIR/attempts.json\"; exit 0 ;;"));
     write_exec(
@@ -442,7 +442,7 @@ fn an_idle_claim_uses_dated_native_figures_without_retimestamping_the_sample() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let obs: Value =
         serde_json::from_str(stdout.lines().find(|s| s.starts_with('{')).unwrap()).unwrap();
-    let backup = row(&obs, "boss/boss-backups");
+    let backup = row(&obs, "boss/boss-backups-2");
     assert_eq!(
         backup["free_bytes"], GIB,
         "low native figures must reach the only floor judge: {backup}"

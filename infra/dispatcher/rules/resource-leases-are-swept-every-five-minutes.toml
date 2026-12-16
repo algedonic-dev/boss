@@ -36,7 +36,8 @@ routing: the jobs API's sweep door releases FLOW and records STOCK as an
 obligation for the pool's declared reclaimer, the state design a236103a
 D4 names, and a fresher generation is never touched.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-11-06" }
 [[rule.do]]
 handler = "jobs.sweep-resource-leases"

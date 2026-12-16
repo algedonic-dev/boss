@@ -882,6 +882,8 @@ mod tests {
         assert!(
             validate_pre_create_refusal(&PreCreateRefusal {
                 schema: 1,
+                cause: None,
+                observed_baseline: None,
                 intent,
                 invocation: serde_json::from_value(invocation["invocation"].clone()).unwrap(),
                 native_launch: NativeLaunchAbsent::Absent,

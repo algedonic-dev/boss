@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// What one original group may weigh when it is over an incremental
+/// projection's batch bound by itself. A group cannot be cut, so it is read
+/// and folded alone, under this ceiling. 64 MiB because every member's fact
+/// carries the whole roster: the largest roster there is, 1,024 members,
+/// weighs about 50 MB before any payload (backlog 8a808611).
+pub const LONE_GROUP_BYTES: i64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupReference {

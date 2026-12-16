@@ -17,6 +17,9 @@ pub(crate) struct Plan {
     collector_account_uid: uuid::Uuid,
     original_job: Value,
     original_pod: Value,
+    /// Absent from an older Plan, and then no collection is admitted.
+    #[serde(default)]
+    compute_stop: Option<super::collector::stop::StopProof>,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -63,7 +66,6 @@ async fn attest(
     use scope::Resource;
     use serde_json::json;
     context_matches(record, plan, caller, identity)?;
-    let p = &record.prepared;
     let b = &record.bindings;
     let run = metadata.run(identity.run).await?;
     scope::registered_run(record, &run)?;
@@ -100,54 +102,6 @@ async fn attest(
     if account["metadata"]["uid"] != caller.service_account_uid.to_string() {
         return Err(CacheError::InvalidBinding);
     }
-    let compute_spec = crate::launch_job::Spec {
-        run_id: &p.run,
-        image: &p.image,
-        login_secret: &p.login,
-        bound: p.bound,
-        grace: p.grace,
-    };
-    let compute =
-        crate::launch_binding::JobBinding::from_created(&record.original_job, &compute_spec)
-            .map_err(|_| CacheError::InvalidBinding)?;
-    let original = compute
-        .observe_running(
-            &record.original_job,
-            &scope::named_pod(&record.original_pod),
-        )
-        .map_err(|_| CacheError::InvalidBinding)?;
-    let compute_absence = metadata
-        .native(Resource::StoppedJob, compute.name())
-        .await?;
-    let pod_absence = metadata
-        .native(Resource::StoppedPod, original.pod_name())
-        .await?;
-    for (observed, name, plural) in [
-        (&compute_absence, compute.name(), "jobs"),
-        (&pod_absence, original.pod_name(), "pods"),
-    ] {
-        if observed["apiVersion"] != "v1"
-            || observed["kind"] != "Status"
-            || observed["reason"] != "NotFound"
-            || observed["code"].as_u64() != Some(404)
-            || observed["details"]["name"] != name
-            || observed["details"]["kind"] != plural
-        {
-            return Err(CacheError::InvalidBinding);
-        }
-    }
-    let workspace_intent = crate::launch_job::workspace_manifest(&compute_spec);
-    crate::launch_controller::workspace_identity(&record.original_workspace, &workspace_intent)
-        .map_err(|_| CacheError::InvalidBinding)?;
-    let workspace_name = workspace_intent["metadata"]["name"]
-        .as_str()
-        .ok_or(CacheError::InvalidBinding)?;
-    let workspace = metadata.native(Resource::Workspace, workspace_name).await?;
-    crate::launch_controller::workspace_identity(&workspace, &workspace_intent)
-        .map_err(|_| CacheError::InvalidBinding)?;
-    if workspace["metadata"]["uid"] != plan.workspace_uid {
-        return Err(CacheError::InvalidBinding);
-    }
     let spec = super::collector::Spec {
         run: plan.run,
         nonce: plan.nonce,
@@ -155,6 +109,13 @@ async fn attest(
         image_witness: &plan.image_witness,
         trust_generation: plan.trust_generation,
     };
+    let stopped = super::collector::lifecycle::stopped_writer(
+        record,
+        plan.compute_stop.as_ref(),
+        metadata,
+        &spec,
+    )
+    .await?;
     let intent = super::collector::manifest(&spec)?;
     if plan.original_job["metadata"]["annotations"] != intent["metadata"]["annotations"] {
         return Err(CacheError::InvalidBinding);
@@ -185,8 +146,8 @@ async fn attest(
     Ok(
         json!({"schema":1,"identity":identity,"registered_run":run,"credential":credential_original,
         "controller":controller,"controller_account":controller_account,"collector_account":account,
-        "original_compute_binding":original.identity(),"compute_absence":compute_absence,"pod_absence":pod_absence,
-        "workspace":workspace,"collector_job":current_job,"collector_pod":current_pod,"collector_binding":bound.identity()}),
+        "original_compute_binding":stopped["original_compute_binding"],"compute_absence":stopped["compute_absence"],"pod_absence":stopped["pod_absence"],
+        "workspace":stopped["workspace"],"collector_job":current_job,"collector_pod":current_pod,"collector_binding":bound.identity()}),
     )
 }
 
@@ -199,12 +160,12 @@ pub(crate) struct Endpoint {
 /// Keep every native metadata value that the existing port returned, including
 /// objects subsequently refused by attestation. Port failures remain UNKNOWN,
 /// not fabricated HTTP responses. Only private descriptor storage consumes it.
-struct Captured {
+pub(super) struct Captured {
     metadata: Arc<dyn scope::Metadata>,
     originals: tokio::sync::Mutex<Vec<Value>>,
 }
 impl Captured {
-    fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
+    pub(super) fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
         Self {
             metadata,
             originals: tokio::sync::Mutex::new(Vec::new()),
@@ -218,7 +179,7 @@ impl Captured {
         self.originals.lock().await.push(serde_json::json!({"query":query,"original":observation.original,"result":observation.result}));
         observation.result
     }
-    async fn originals(&self) -> Value {
+    pub(super) async fn originals(&self) -> Value {
         serde_json::json!(*self.originals.lock().await)
     }
 }
@@ -515,6 +476,7 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use tower::ServiceExt;
+    mod lifecycle;
     #[tokio::test]
     async fn an_interrupted_private_body_retains_received_bytes_and_refuses_completion() {
         let stream = futures::stream::iter([
@@ -554,7 +516,9 @@ pub(super) mod tests {
     }
 
     fn fixture() -> (scope::Record, Plan, ipc::Caller, Identity, Metadata) {
-        let (record, run, mut objects, _, request) = scope::tests::fixture();
+        let (mut record, run, mut objects, _, request) = scope::tests::fixture();
+        record.original_pod["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] =
+            json!("2026-10-14T17:00:00Z");
         let image_witness = json!({"image":format!("registry.invalid/agent@sha256:{}","a".repeat(64)),"generation":"b".repeat(40),"image_platform":"linux/amd64",
             "collector_helper_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector.py")),
             "collector_contract_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector-contract.json"))});
@@ -610,6 +574,10 @@ pub(super) mod tests {
             collector_account_uid: account_uid,
             original_job: job,
             original_pod: pod,
+            compute_stop: Some(super::super::collector::stop::StopProof::fixture(
+                &record,
+                request.nonce,
+            )),
         };
         let caller = ipc::Caller {
             pod_uid,
@@ -804,6 +772,7 @@ pub(super) mod tests {
             &store.join("state.json"),
             &serde_json::to_vec(&super::super::State::Leased(lease)).unwrap(),
         );
+        write_private(&store.join("lease.lock"), b"");
         let terms = Terms {
             issuer: "https://fixture.invalid".into(),
             audience: "boss-managed-cache-collection".into(),

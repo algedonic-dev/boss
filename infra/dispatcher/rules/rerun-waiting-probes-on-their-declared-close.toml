@@ -48,6 +48,8 @@ run sooner than the hourly recheck would (9e9db2ea: 6 of 50 cars proven
 24-315 min after arrival, measured 2026-10-19).
 """
 on_event = "jobs.job.closed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.run-car-probes"
 args = { scope = "\"declared\"" }

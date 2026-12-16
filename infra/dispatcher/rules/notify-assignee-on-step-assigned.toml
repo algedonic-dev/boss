@@ -5,7 +5,8 @@
 # collapses the pair when the ready path already told the same person.
 [[rule]]
 name = "notify-assignee-on-step-assigned"
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 The other order of the same cross-domain fact: steps usually
 materialize ready and unassigned (backlog 534a8dc8), so the

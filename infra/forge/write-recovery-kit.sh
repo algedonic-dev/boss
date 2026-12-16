@@ -53,6 +53,9 @@
 # (HUB_IP in infra/cluster/wireguard/setup-hub.sh) to the forge's
 # address (forge_host in infra/estate/estate.toml), both read from THIS
 # checkout. BOSS_KIT_JUMP='' goes direct (a machine on the forge's LAN).
+# BOSS_KIT_JUMP_USER names the hub user independently of BOSS_KIT_SSH_USER.
+# When unset it keeps the existing hub identity until the dedicated account
+# is provisioned. An empty value lets SSH choose the hub user.
 #
 # PREREQUISITES of the writing machine: the tunnel joined; an SSH key the
 # hub and the forge accept for your user; that user named in the forge's
@@ -118,14 +121,27 @@ case "$PLATFORM" in
         ;;
 esac
 
+# --no-symkey-cache is required for the independent read-back prompt.
+gpg_banner="$(LC_ALL=C gpg --version)" || die "gpg 2.2.7 or newer is required; could not read its version"
+gpg_banner="${gpg_banner%%$'\n'*}"
+gpg_release='^gpg \(GnuPG(/MacGPG2)?\) ([0-9]{1,8})\.([0-9]{1,8})\.([0-9]{1,8})$'
+[[ "$gpg_banner" =~ $gpg_release ]] || die "gpg 2.2.7 or newer is required; found ${gpg_banner:-no version}"
+gpg_major=$((10#${BASH_REMATCH[2]}))
+gpg_minor=$((10#${BASH_REMATCH[3]}))
+gpg_patch=$((10#${BASH_REMATCH[4]}))
+(( gpg_major > 2 || (gpg_major == 2 && (gpg_minor > 2 || (gpg_minor == 2 && gpg_patch >= 7))) )) \
+    || die "gpg 2.2.7 or newer is required; found $gpg_banner"
+
 FORGE="$(sed -n 's/^forge_host = "\([^"]*\)".*$/\1/p' "$REPO/infra/estate/estate.toml" | sed -n 1p)"
 HUB="$(sed -n 's|^HUB_IP="\([0-9.]*\)/[0-9]*"$|\1|p' "$REPO/infra/cluster/wireguard/setup-hub.sh" | sed -n 1p)"
 [ -n "$FORGE" ] || die "infra/estate/estate.toml names no forge_host"
 JUMP="${BOSS_KIT_JUMP-$HUB}"
 AT="${BOSS_KIT_SSH_USER:+$BOSS_KIT_SSH_USER@}"
+JUMP_USER="${BOSS_KIT_JUMP_USER-${BOSS_KIT_SSH_USER:-}}"
+JUMP_AT="${JUMP_USER:+$JUMP_USER@}"
 
 SSH_OPTS=(-n)
-[ -z "$JUMP" ] || SSH_OPTS+=(-J "$AT$JUMP")
+[ -z "$JUMP" ] || SSH_OPTS+=(-J "$JUMP_AT$JUMP")
 if [ -n "${BOSS_KIT_SSH_KEY:-}" ]; then
     SSH_OPTS+=(-i "$BOSS_KIT_SSH_KEY" -o IdentitiesOnly=yes)
     kit() { ssh "${SSH_OPTS[@]}" "$AT$FORGE" "$@"; }

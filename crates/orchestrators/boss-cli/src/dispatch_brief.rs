@@ -3,6 +3,9 @@ use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use boss_core::evidence::{Encoding, EvidenceRef, EvidenceStore};
+// The manifest's one definition is boss-jobs', which the pool runner's
+// Settle seam reads too (review 16acab45 F1).
+use boss_jobs::selection_parts::{SELECTION_PARTS_FORMAT, SelectionPart, SelectionParts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,26 +17,8 @@ const INLINE_BODY_BYTES: usize = boss_events::outbox::MAX_STAGED_EVENT_BYTES / 2
 // A deliberate bounded FIRST SLICE, not a claim about the server's limit
 // (3d46864a). Larger originals refuse before even the first upload.
 const MAX_SELECTION_ORIGINAL_BYTES: usize = 16 * 1024 * 1024;
-const SELECTION_PARTS_FORMAT: &str = "boss-dispatch-selection-parts-v1";
 const SELECTION_PART_FORMAT: &str = "boss-dispatch-selection-part-v1";
 const PART_MIME: &str = "application/octet-stream";
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SelectionParts {
-    format: String,
-    size_bytes: u64,
-    sha256: String,
-    parts: Vec<SelectionPart>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SelectionPart {
-    offset: u64,
-    payload_bytes: u64,
-    reference: Value,
-}
 
 #[derive(Serialize)]
 struct SelectionPartHeader<'a> {
@@ -659,13 +644,13 @@ mod tests {
                 size_bytes: bytes.len() as u64,
             })
         }
-        async fn get(&self, id: uuid::Uuid) -> std::result::Result<Vec<u8>, String> {
-            self.files
-                .lock()
-                .unwrap()
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| "fixture missing part".into())
+        async fn get(
+            &self,
+            id: uuid::Uuid,
+        ) -> std::result::Result<Vec<u8>, boss_core::evidence::GetRefusal> {
+            self.files.lock().unwrap().get(&id).cloned().ok_or_else(|| {
+                boss_core::evidence::GetRefusal::Absent("fixture missing part".into())
+            })
         }
     }
     #[tokio::test]
@@ -852,8 +837,10 @@ mod tests {
             .await
             .unwrap_err();
         let error = format!("{error:#}");
+        // A detached file answers 410: absent, not merely unread
+        // (backlog 065b9d3c).
         assert!(
-            error.contains(id) && error.contains("unreadable"),
+            error.contains(id) && error.contains("is absent from the file store"),
             "{error}"
         );
     }
@@ -984,9 +971,14 @@ mod tests {
                 "read-only fixture".into(),
             ))
         }
-        async fn get(&self, _: uuid::Uuid) -> std::result::Result<Vec<u8>, String> {
+        async fn get(
+            &self,
+            _: uuid::Uuid,
+        ) -> std::result::Result<Vec<u8>, boss_core::evidence::GetRefusal> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("fixture part GET reached".into())
+            Err(boss_core::evidence::GetRefusal::Unreadable(
+                "fixture part GET reached".into(),
+            ))
         }
     }
     #[tokio::test]

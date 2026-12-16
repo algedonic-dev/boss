@@ -115,16 +115,6 @@ fn the_rotation_protocol_keeps_its_decided_shape() {
         );
     }
 
-    // Design 1c90d183 (David, 2026-09-26): the scoper may name the old
-    // token by its LAST EIGHT, computed on the host that holds it — also
-    // optional, for the same reason as old_token.
-    let by_last8 = scope
-        .fields
-        .iter()
-        .find(|f| f.name == "old_token_last_eight")
-        .expect("the scope step surfaces old_token_last_eight inline");
-    assert!(!by_last8.required, "old_token_last_eight is optional");
-
     // An OFF-HOST credential is delivered by its host after the install,
     // and the revoke waits for that record. The `delivered` step is its
     // own kind so the broker's second rule targets exactly it; it goes
@@ -145,11 +135,13 @@ fn the_rotation_protocol_keeps_its_decided_shape() {
         "delivered goes ready after an off-host install and only then: {}",
         delivered.ready_when
     );
+    // The host names what it installed by its sha256 fingerprint, never
+    // by its last eight (backlog 0d9a9b86 car 2, design c55a1862).
     let evidence = delivered
         .fields
         .iter()
-        .find(|f| f.name == "delivered_last_eight")
-        .expect("the host records the last eight it installed");
+        .find(|f| f.name == "delivered_fingerprint")
+        .expect("the host records the fingerprint of what it installed");
     assert!(
         evidence.required,
         "a delivery without its evidence is a claim, not a record"
@@ -233,5 +225,160 @@ fn a_scoper_supplies_only_the_reason() {
             .validate_metadata(&scope.kind, &without_reason)
             .is_err(),
         "a scope with no reason must still refuse"
+    );
+}
+
+/// A forge token is named for revocation by its name AND its numeric id,
+/// both on the step a person signs (design aa8eea32, David 2026-12-14).
+/// Both are optional, because a first issue and an issuer with no such id
+/// name neither, and the id is text, because the step page sends every box
+/// as text. The step says where a person reads the number, and completes
+/// with both, or with neither.
+#[test]
+fn the_signed_scope_step_names_the_old_token_by_name_and_numeric_id() {
+    let rot = bundled("rotate-a-credential");
+    let subject = Subject::new("custom", "boss-dev-forge-token");
+    let steps = materialize_steps(&rot, &subject, JobId::new(), &json!({}), StepId::new);
+    let scope = steps
+        .iter()
+        .find(|s| s.spec_slug.as_deref() == Some("scope"))
+        .expect("a scope step");
+    assert!(
+        boss_jobs::human_only::declared(&scope.metadata),
+        "a person's passkey completes the step that names the token"
+    );
+    for name in ["old_token", "old_token_id"] {
+        let field = scope
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("the scope step asks for {name}"));
+        assert_eq!(
+            (field.field_type.as_str(), field.required),
+            ("string", false)
+        );
+    }
+    let procedure = scope.metadata["procedure"]
+        .as_str()
+        .expect("the scope step says how to fill these in");
+    for says in [
+        "old_token_id",
+        "issue step",
+        "(id <number>)",
+        "digits",
+        "Leave both empty",
+        "abandoned = \"true\"",
+    ] {
+        assert!(procedure.contains(says), "{says}: {procedure}");
+    }
+
+    let registry = StepRegistry::v1();
+    for named in [
+        json!({}),
+        json!({"old_token": "boss-dev-forge-token-1a2b3c4d", "old_token_id": "17"}),
+    ] {
+        let mut done = scope.metadata.clone();
+        done["reason"] = json!("age");
+        for (k, v) in named.as_object().unwrap() {
+            done[k] = v.clone();
+        }
+        assert!(registry.validate_metadata(&scope.kind, &done).is_ok());
+        assert!(StepRegistry::validate_authored_fields(&scope.fields, &done).is_ok());
+    }
+}
+
+/// No step of the row asks for a credential's last eight characters, or
+/// tells a person to use them (backlog 0d9a9b86, design c55a1862 D3 and
+/// D4). What a person types on a step is immutable, and eight characters
+/// of a live value are part of it: the scope step names the old token by
+/// `old_token`, its name at the forge, which is not secret, and a host
+/// names what it installed by `delivered_fingerprint`. Read over the
+/// whole row as the registry stores it, so a field, a procedure, a
+/// description or a predicate that brings the name back is refused.
+#[test]
+fn no_step_asks_for_the_last_eight_of_a_credential() {
+    let rot = bundled("rotate-a-credential");
+    let declared: Vec<String> = rot
+        .steps
+        .iter()
+        .flat_map(|s| {
+            s.fields
+                .iter()
+                .map(move |f| format!("{}.{}", s.title, f.name))
+        })
+        .collect();
+    // The read reached the two steps this is about.
+    for field in ["scope.old_token", "delivered.delivered_fingerprint"] {
+        assert!(declared.iter().any(|d| d == field), "{field}: {declared:?}");
+    }
+    let row = serde_json::to_string(&rot).expect("the row serializes");
+    let row = row.to_lowercase();
+    for name in ["last_eight", "last eight", "last8"] {
+        assert!(
+            !row.contains(name),
+            "the rotate-a-credential row still says {name:?}; its declared fields are \
+             {declared:?}"
+        );
+    }
+}
+
+/// A delivery record needs the installed value's fingerprint and not
+/// its last eight (backlog 0d9a9b86 car 2, design c55a1862). Every
+/// writer — credential-delivery.sh for the forge deposits and
+/// runner-delivery-ack.sh for the runner credential, on the forge and
+/// on boss-gcp — has written `delivered_fingerprint` beside the last
+/// eight since car 97f9697e, alone since car d34cbfd3, and the broker
+/// reads nothing else off a delivery since 2026-12-12. So the record is
+/// required to carry the fingerprint, and a record carrying ONLY the
+/// fingerprint completes under both validators the step PUT runs — the
+/// kind's and the step's own fields. That is what let the writers stop
+/// recording the last eight once this row was published. A record with
+/// the last eight alone no longer completes.
+/// The fixture fingerprint is a literal in the D1 shape; no value is
+/// fingerprinted here.
+#[test]
+fn a_delivery_completes_on_its_fingerprint_without_the_last_eight() {
+    let rot = bundled("rotate-a-credential");
+    let subject = Subject::new("custom", "ops-runner-credential-forge");
+    let steps = materialize_steps(&rot, &subject, JobId::new(), &json!({}), StepId::new);
+    let delivered = steps
+        .iter()
+        .find(|s| s.spec_slug.as_deref() == Some("delivered"))
+        .expect("a delivered step");
+    let registry = StepRegistry::v1();
+    let fields_refused = |done: &serde_json::Value| {
+        let kind = registry
+            .validate_metadata(&delivered.kind, done)
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.field);
+        let own = StepRegistry::validate_authored_fields(&delivered.fields, done)
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.field);
+        kind.chain(own).collect::<Vec<_>>()
+    };
+
+    let mut by_fingerprint = delivered.metadata.clone();
+    by_fingerprint["delivered_fingerprint"] = json!("sha256:3f9a0c41b2d7");
+    by_fingerprint["delivered_to"] = json!("forge:/etc/boss/runner-credential");
+    assert_eq!(
+        fields_refused(&by_fingerprint),
+        Vec::<String>::new(),
+        "a delivery named by its fingerprint alone must complete"
+    );
+
+    let mut by_last_eight = delivered.metadata.clone();
+    by_last_eight["delivered_last_eight"] = json!("ab12cd34");
+    by_last_eight["delivered_to"] = json!("forge:/etc/boss/runner-credential");
+    let refused = fields_refused(&by_last_eight);
+    assert_eq!(
+        refused,
+        vec!["delivered_fingerprint".to_string()],
+        "a delivery named only by its last eight must be refused for the \
+         missing fingerprint by the step's own fields (the unversioned \
+         kind bundle only loosens, steptype-bundle-ratchet.sh): {refused:?}"
     );
 }

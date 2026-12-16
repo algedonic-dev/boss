@@ -58,7 +58,29 @@ class InstallDiskObservation(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
     def test_declaring_the_other_drive_refuses(self):
-        self.assert_refused(self.read(model=OTHER), "differs from the installed disk")
+        self.assert_refused(
+            self.read(model=OTHER),
+            "REFUSED: declared model differs from the installed disk: Talos is installed on "
+            f"nvme0n1 ('{EXPECTED}'), and the declared model is on nvme1n1\n",
+        )
+
+    def test_a_declared_model_no_disk_carries_refuses(self):
+        self.assert_refused(
+            self.read(model="Absent Model"), "and the declared model is on no other disk\n"
+        )
+
+    def test_a_refusal_prints_no_unbounded_model(self):
+        # An observed model is any text Talos answered, unlike a disk id.
+        for model in ("line\nbreak", "\x1b[2J", "x" * 300, "quote' $(id)"):
+            with self.subTest(model=model):
+                result = self.read(disks=stream(disk("nvme0n1", model), disk("nvme1n1", OTHER)))
+                self.assert_refused(result, "nvme0n1 (a model outside the declared-model form), and")
+                self.assertNotIn(model, result.stderr)
+
+    def test_a_refusal_names_at_most_eight_disks(self):
+        rows = [disk(f"sd{letter}", EXPECTED) for letter in "abcdefghij"]
+        result = self.read(disks=stream(disk("nvme0n1", OTHER), *rows))
+        self.assert_refused(result, "is on sda, sdb, sdc, sdd, sde, sdf, sdg, sdh and 2 more\n")
 
     def test_unique_match(self):
         result = self.read(disks=DISKS + "\n" + stream(LOOP))
@@ -89,7 +111,11 @@ class InstallDiskObservation(unittest.TestCase):
 
     def test_identical_model_on_two_drives_refuses(self):
         both = stream(disk("nvme0n1", EXPECTED), disk("nvme1n1", EXPECTED), LOOP)
-        self.assert_refused(self.read(disks=both), "does not identify exactly one disk")
+        self.assert_refused(
+            self.read(disks=both),
+            "does not identify exactly one disk: Talos is installed on nvme0n1, "
+            "and the declared model is also on nvme1n1\n",
+        )
 
 
 if __name__ == "__main__":

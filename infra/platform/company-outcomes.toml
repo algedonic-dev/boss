@@ -1,0 +1,62 @@
+# David's ranked company outcomes (design ca40acd4 Q1). Rank determines
+# the display order and, among ACTIVE outcomes, the outcome share's order.
+# The slug is the value carried on backlog items as
+# metadata.company_outcome. Keep that identity when changing rank.
+# The qualifying protocols and their observation periods are pending.
+#
+# status: absent or "active" steers the outcome share; "paused" keeps the
+# row and slug, so tagged items keep their tag, but the outcome takes no
+# outcome share and ranks after every active one. Pausing or resuming an
+# outcome is its row's status line.
+#
+# 2026-12-09 (backlog 4cefcaad, David in the cockpit, ~18:50Z): "We can
+# repurpose the 4 'Outcomes' I have been tracking with these exclusive 3
+# Initiatives for now." The initiatives are those approved at 18:49:16Z
+# (decision_20261209T1849Z_david_finish_first on b6c74d34); the four
+# launch outcomes of 2026-11-29 are paused below, ranked as they were.
+
+[[outcome]]
+slug = "development-station"
+title = "Engineering's Development station, review zone first"
+rank = 1
+owners = ["engineering"]
+
+[[outcome]]
+slug = "build-runner"
+title = "The build-runner, ready for activation"
+rank = 2
+owners = ["engineering", "operations"]
+
+[[outcome]]
+slug = "non-code-change-path"
+title = "A streamlined path for non-code changes"
+rank = 3
+owners = ["engineering"]
+
+[[outcome]]
+slug = "public-front-door"
+title = "Secure the public website"
+rank = 4
+owners = ["engineering", "operations"]
+status = "paused"
+
+[[outcome]]
+slug = "marketing-owns-www"
+title = "Marketing owns the www landing page"
+rank = 5
+owners = ["marketing"]
+status = "paused"
+
+[[outcome]]
+slug = "product-owns-catalog"
+title = "Product owns the SKUs and catalog"
+rank = 6
+owners = ["product"]
+status = "paused"
+
+[[outcome]]
+slug = "wired-and-measured"
+title = "Connect launch work to compliance and improvement"
+rank = 7
+owners = ["engineering", "operations", "finance"]
+status = "paused"

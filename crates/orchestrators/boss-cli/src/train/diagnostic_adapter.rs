@@ -14,6 +14,7 @@ mod admission_tests;
 #[cfg(test)]
 mod artifact_tests;
 mod artifacts;
+mod launch_slot_alarm;
 mod recovery;
 #[cfg(test)]
 mod recovery_refresh_tests;
@@ -95,7 +96,16 @@ async fn drain_scope(conductor: &Conductor, scope: DrainScope) -> Result<()> {
             } else {
                 1
             },
-            if job["priority"] == "urgent" { 0 } else { 1 },
+            // Urgent first, read through the one reader (car 2b-1 of
+            // design 67f17da0) and asked by name (review 1157e2b7, B1);
+            // every other priority after it, as before.
+            if boss_core::priority::on_wire(&job["priority"])
+                .is_some_and(boss_core::priority::is_urgent)
+            {
+                0
+            } else {
+                1
+            },
             job["opened_at"].as_str().unwrap_or_default().to_owned(),
             job["id"].as_str().unwrap_or_default().to_owned(),
         )
@@ -268,6 +278,13 @@ async fn advance_selected(
     if recovery {
         recovery::advance(&door).await
     } else {
+        // Journal mtimes and the native Job deadline use infrastructure time.
+        let observed_at = boss_clock_client::wall_now();
+        if let Err(error) = launch_slot_alarm::check(&door, observed_at).await {
+            log(format!(
+                "diagnostic {id}: launch-slot alarm unread or unfiled: {error:#}"
+            ));
+        }
         advance(&door, id).await
     }
 }
@@ -648,7 +665,7 @@ impl Door for NativeDoor<'_> {
         }
         let operation = &spec.metadata_defaults["diagnostic_operation"];
         if operation["handler"] != "isolated-consist"
-            || !matches!(operation["version"].as_u64(), Some(1 | 2))
+            || !matches!(operation["version"].as_u64(), Some(1..=3))
             || operation["capacity"] != 1
         {
             bail!("diagnostic operation has no registered fixed controller adapter");
@@ -793,7 +810,8 @@ impl Door for NativeDoor<'_> {
     }
     async fn launch(&self, intent: &Intent) -> Result<Launch> {
         super::consist_job::validate_clone_url(&self.conductor.cfg.fork_url)?;
-        let invocation = if allows_pre_create_refusal(intent) {
+        let v3 = pinned_operation_version(&intent.inputs.pinned_protocol) == Some(3);
+        let invocation = if v3 || allows_pre_create_refusal(intent) {
             let invocation = Uuid::new_v4();
             let proposed =
                 json!({"phase":"preparing","invocation":invocation,"attempt":intent.attempt});
@@ -831,20 +849,28 @@ impl Door for NativeDoor<'_> {
                 super::diagnostic_journal::command(&directory, args, None, &output)?;
                 if !output.status.success() {
                     if args == ["fetch", "origin"] && let Some(invocation) = invocation {
-                        let refusal = PreCreateRefusal { schema:1, intent:intent.clone(), invocation,
-                            native_launch:NativeLaunchAbsent::Absent,
-                            command:super::diagnostic_journal::command_value(args,None,&output),
-                            originals:super::diagnostic_journal::originals(&directory)? };
-                        validate_pre_create_refusal(&refusal)?;
-                        return Err(refusal.into());
+                        return Err(retained_pre_create_refusal(
+                            &directory, &intent, invocation,
+                            v3.then_some(PreCreateRefusalCause::FirstFetchFailed), None,
+                            super::diagnostic_journal::command_value(args, None, &output),
+                        )?.into());
                     }
                     bail!("diagnostic fixed git operation failed; complete originals retained");
                 }
                 Ok(output)
             };
             git(&["fetch", "origin"])?;
-            let baseline = String::from_utf8(git(&["rev-parse", "origin/main"])?.stdout)?;
-            if baseline.trim() != intent.inputs.request.baseline {
+            let rev_parse = ["rev-parse", "origin/main"];
+            let original_baseline = git(&rev_parse)?;
+            let baseline = std::str::from_utf8(&original_baseline.stdout)?.trim();
+            if baseline != intent.inputs.request.baseline {
+                if v3 && let Some(invocation) = invocation {
+                    return Err(retained_pre_create_refusal(
+                        &directory, &intent, invocation,
+                        Some(PreCreateRefusalCause::BaselineMoved), Some(baseline.to_owned()),
+                        super::diagnostic_journal::command_value(&rev_parse, None, &original_baseline),
+                    )?.into());
+                }
                 bail!("diagnostic baseline moved before assembly");
             }
             let branch = intent.inputs.current_car["metadata"]["branch"]
@@ -967,8 +993,38 @@ impl Door for NativeDoor<'_> {
     async fn finish_pre_create_refusal(&self, refusal: &PreCreateRefusal) -> Result<()> {
         validate_pre_create_refusal(refusal)?;
         self.complete_result("refused", &serde_json::to_value(refusal)?)
-            .await
+            .await?;
+        if let Some(observed) = &refusal.observed_baseline {
+            log(format!(
+                "diagnostic {}: baseline moved from requested {} to observed {observed}",
+                self.id()?,
+                refusal.intent.inputs.request.baseline
+            ));
+        }
+        Ok(())
     }
+}
+
+fn retained_pre_create_refusal(
+    directory: &std::path::Path,
+    intent: &Intent,
+    invocation: Uuid,
+    cause: Option<PreCreateRefusalCause>,
+    observed_baseline: Option<String>,
+    command: Value,
+) -> Result<PreCreateRefusal> {
+    let refusal = PreCreateRefusal {
+        schema: if cause.is_some() { 2 } else { 1 },
+        cause,
+        observed_baseline,
+        intent: intent.clone(),
+        invocation,
+        native_launch: NativeLaunchAbsent::Absent,
+        command,
+        originals: super::diagnostic_journal::originals(directory)?,
+    };
+    validate_pre_create_refusal(&refusal)?;
+    Ok(refusal)
 }
 
 impl NativeDoor<'_> {
@@ -1473,29 +1529,228 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actual_fetch128_retains_versioned_refusal_through_the_owning_record_door() {
-        if std::env::var_os("BOSS_PRECREATE_REFUSAL_FIXTURE").is_none() {
+    async fn an_overdue_alarm_keeps_the_stuck_request_at_position_zero() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+        use chrono::{DateTime, TimeDelta, Utc};
+        use std::sync::{Arc, Mutex};
+
+        let request = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        let step_id = Uuid::from_u128(3);
+        let record_at = "2026-10-16T07:56:00Z".parse::<DateTime<Utc>>().unwrap();
+        let chunk_at = record_at + TimeDelta::seconds(15);
+        let now = chunk_at + TimeDelta::seconds(204);
+        let job = json!({"id":request,"kind":"diagnostic-request","workflow_version":2,
+            "title":"Retained synthetic request","status":"open","metadata":{}});
+        let intent_key = "diagnostic.intent";
+        let chunk_key = "diagnostic.chunks.fixture";
+        let intent = json!({"inputs":{"policy":{"consist_budget_secs":23}}});
+        let chunk = json!({"chunk":{"fixture":true}});
+        let step = json!({"id":step_id,"status":"active",
+            "metadata":{(intent_key):intent,(chunk_key):chunk}});
+        let immutable = |key, value: &Value, time| {
+            boss_jobs::first_record::FirstRecord::new(
+                serde_json::from_value(json!(request)).unwrap(),
+                serde_json::from_value(json!(step_id)).unwrap(),
+                key,
+                value,
+                &boss_core::publisher::EventStamp::new("jobs", ACTOR.parse().unwrap())
+                    .with_timestamp(time),
+                Uuid::new_v4(),
+            )
+        };
+        let intent = immutable(intent_key, &intent, record_at - TimeDelta::seconds(20));
+        let chunk = immutable(chunk_key, &chunk, chunk_at);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let retained = Arc::new(Mutex::new(None::<Value>));
+        let fixture = Router::new()
+            .route(
+                "/api/workflows/diagnostic-request/versions/2",
+                get(|| async {
+                    Json(
+                        json!({"kind":"diagnostic-request","version":2,"status":"retired",
+                        "steps":[{"title":"execute","metadata_defaults":{"diagnostic_operation":{
+                            "handler":"isolated-consist","version":2,"capacity":1}}}]}),
+                    )
+                }),
+            )
+            .route(
+                &format!("/api/jobs/{request}/steps/{step_id}/records/{intent_key}"),
+                get(move || async move { Json(intent) }),
+            )
+            .route(
+                &format!("/api/jobs/{request}/steps/{step_id}/records/{chunk_key}"),
+                get(move || async move { Json(chunk) }),
+            )
+            .fallback({
+                let writes = writes.clone();
+                let retained = retained.clone();
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let writes = writes.clone();
+                    let retained = retained.clone();
+                    async move {
+                        match (method.as_str(), uri.path()) {
+                            ("GET", path) if path.starts_with("/api/jobs/") => {
+                                match retained.lock().unwrap().clone() {
+                                    Some(alarm) => Json(alarm).into_response(),
+                                    None => StatusCode::NOT_FOUND.into_response(),
+                                }
+                            }
+                            ("POST", "/api/jobs") => {
+                                let alarm: Value = serde_json::from_slice(&body).unwrap();
+                                writes.lock().unwrap().push(("post", alarm.clone()));
+                                *retained.lock().unwrap() = Some(alarm.clone());
+                                (StatusCode::CREATED, Json(json!({"id":alarm["id"]})))
+                                    .into_response()
+                            }
+                            ("PATCH", path) if path == format!("/api/jobs/{request}/metadata") => {
+                                let patch: Value = serde_json::from_slice(&body).unwrap();
+                                writes.lock().unwrap().push(("stamp", patch));
+                                StatusCode::NO_CONTENT.into_response()
+                            }
+                            _ => panic!("unexpected {method} {uri}"),
+                        }
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let mut conductor = Conductor::diagnostic_fixture(root.path());
+        conductor.cfg.jobs = format!("http://{address}");
+        let directory =
+            super::super::diagnostic_journal::private_directory(&root.path().join("journal"))
+                .unwrap();
+        super::super::diagnostic_journal::keep(&directory, &json!({"fixture":true})).unwrap();
+        let original = std::fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let original_bytes = std::fs::read(&original).unwrap();
+        std::fs::File::open(&original)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(record_at.into()))
+            .unwrap();
+        // A published name with an oversized body is still an age
+        // observation. The alarm never tries to materialize that body.
+        use std::os::unix::fs::OpenOptionsExt;
+        let oversized = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(format!("{:020}-{}.json", 1, "a".repeat(64))))
+            .unwrap();
+        oversized
+            .set_len(super::super::diagnostic_journal::MAX_READ_BYTES + 1)
+            .unwrap();
+        oversized
+            .set_times(
+                std::fs::FileTimes::new().set_modified((record_at - TimeDelta::seconds(60)).into()),
+            )
+            .unwrap();
+        let door = NativeDoor {
+            conductor: &conductor,
+            job: job.clone(),
+            step,
+            directory,
+            actor: ACTOR.into(),
+            content: crate::attach::tests::store().await,
+            may_launch: true,
+        };
+        assert_ne!(conductor.policy.consist_budget.as_secs(), 23);
+        launch_slot_alarm::check(&door, chunk_at + TimeDelta::seconds(202))
+            .await
+            .unwrap();
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "newer packet fact is within the pinned bound"
+        );
+
+        let error = advance_requests(vec![job, json!({"id":next})], |selected, may_launch| {
+            let door = &door;
+            async move {
+                if selected["id"] == request.to_string() {
+                    assert!(may_launch);
+                    launch_slot_alarm::check(door, now).await?;
+                    return Ok(Advance::Unknown("fixture has retained intent".into()));
+                }
+                launch_admission(true, may_launch)?;
+                panic!("the fresh request gained the held launch place");
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("fresh launch deferred"),
+            "{error:#}"
+        );
+        let alarm_ref = retained.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            alarm_ref["metadata"]["diagnostic_request"],
+            request.to_string()
+        );
+        assert_eq!(alarm_ref["metadata"]["operation_version"], 2);
+        assert_eq!(
+            alarm_ref["metadata"]["newest_record"]["at"],
+            chunk_at.to_rfc3339()
+        );
+        assert_eq!(alarm_ref["metadata"]["newest_record"]["name"], chunk_key);
+        assert_eq!(alarm_ref["metadata"]["bound_seconds"], 203);
+        assert!(
+            alarm_ref["metadata"]["next_act"]
+                .as_str()
+                .unwrap()
+                .contains("David")
+        );
+        assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+
+        // A lost flag acknowledgement leaves the same snapshot available.
+        // A second pass adopts the same alarm, even after it is closed.
+        retained.lock().unwrap().as_mut().unwrap()["status"] = json!("closed");
+        launch_slot_alarm::check(&door, now).await.unwrap();
+        let writes = writes.lock().unwrap();
+        let posts: Vec<_> = writes.iter().filter(|(verb, _)| *verb == "post").collect();
+        assert_eq!(posts.len(), 1);
+        let stamps: Vec<_> = writes.iter().filter(|(verb, _)| *verb == "stamp").collect();
+        assert_eq!(stamps.len(), 2);
+        for (_, patch) in stamps {
+            assert_eq!(patch.as_object().unwrap().len(), 1);
+            assert_eq!(patch["launch_slot_alarm"]["alarm"], alarm_ref["id"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_git_retains_versioned_refusals_through_the_owning_record_door() {
+        let Ok(case) = std::env::var("BOSS_PRECREATE_REFUSAL_FIXTURE") else {
             // The native adapter reads its own credential configuration.
             // Give this fixture a private child environment, never the pod's.
             let home = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact","train::diagnostic_adapter::tests::actual_fetch128_retains_versioned_refusal_through_the_owning_record_door","--nocapture"])
-                .env_clear().env("PATH",std::env::var_os("PATH").unwrap())
-                .env("HOME",home.path()).env("GIT_CONFIG_NOSYSTEM","1")
-                .env("GIT_TERMINAL_PROMPT","0")
-                .env("BOSS_PRECREATE_REFUSAL_FIXTURE","child")
-                .env("BOSS_TRAIN_FORGE_TOKEN_FILE",home.path().join("absent-fixture-token"))
-                .env("BOSS_TRAIN_FORGE_URL","http://fixture.invalid")
-                .env("BOSS_MACHINE_TOKEN_DIR",home.path().join("absent-machine-token"))
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            for case in ["v2-fetch-failed", "v3-fetch-failed", "v2-moved", "v3-moved"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","train::diagnostic_adapter::tests::actual_git_retains_versioned_refusals_through_the_owning_record_door","--nocapture"])
+                    .env_clear().env("PATH",std::env::var_os("PATH").unwrap())
+                    .env("TMPDIR",home.path())
+                    .env("HOME",home.path()).env("GIT_CONFIG_NOSYSTEM","1")
+                    .env("GIT_TERMINAL_PROMPT","0")
+                    .env("BOSS_PRECREATE_REFUSAL_FIXTURE",case)
+                    .env("BOSS_TRAIN_FORGE_TOKEN_FILE",home.path().join("absent-fixture-token"))
+                    .env("BOSS_TRAIN_FORGE_URL","http://fixture.invalid")
+                    .env("BOSS_MACHINE_TOKEN_DIR",home.path().join("absent-machine-token"))
+                    .output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return;
-        }
+        };
+        let version = if case.starts_with("v3-") { 3 } else { 2 };
+        let moved = case.ends_with("-moved");
         let (base, jobs, job, step) = owning_records(true).await;
         let root = tempfile::tempdir().unwrap();
         let clone = root.path().join("clone");
@@ -1509,6 +1764,34 @@ mod tests {
                 .status
                 .success()
         );
+        if moved {
+            for args in [
+                &[
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "fixture baseline",
+                ][..],
+                &["branch", "-M", "main"],
+                &["remote", "add", "origin", "."],
+            ] {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&clone)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
         let mut conductor = Conductor::diagnostic_fixture(&clone);
         conductor.cfg.jobs = base;
         conductor.cfg.fork_url = "http://fixture.invalid/source.git".into();
@@ -1525,11 +1808,40 @@ mod tests {
             may_launch: true,
         };
         let mut intent = proposed();
-        intent.inputs.pinned_protocol = json!({"steps":[{"title":"execute","metadata_defaults":{"diagnostic_operation":{"version":2}}}]});
+        intent.inputs.pinned_protocol = json!({"steps":[{"title":"execute","metadata_defaults":{"diagnostic_operation":{"version":version}}}]});
         let error = door.launch(&intent).await.unwrap_err();
+        if case == "v2-moved" {
+            assert_eq!(
+                error.to_string(),
+                "diagnostic baseline moved before assembly"
+            );
+            assert!(error.downcast_ref::<PreCreateRefusal>().is_none());
+            assert!(door.pre_create_refusal_record().await.unwrap().is_none());
+            assert!(door.launch_record().await.unwrap().is_none());
+            assert!(
+                door.launch(&intent).await.is_err(),
+                "retained ownership forbids retry"
+            );
+            return;
+        }
         let refusal = error.downcast_ref::<PreCreateRefusal>().unwrap();
         validate_pre_create_refusal(refusal).unwrap();
-        assert_eq!(refusal.command["exit"], 128);
+        assert_eq!(refusal.command["exit"], if moved { 0 } else { 128 });
+        let wire = serde_json::to_value(refusal).unwrap();
+        if version == 2 {
+            assert_eq!(wire["schema"], 1);
+            assert!(wire.get("cause").is_none());
+        } else {
+            assert_eq!(wire["schema"], 2);
+            assert_eq!(
+                wire["cause"],
+                if moved {
+                    "baseline-moved"
+                } else {
+                    "first-fetch-failed"
+                }
+            );
+        }
         assert!(door.launch_record().await.unwrap().is_none());
         door.keep_pre_create_refusal(refusal).await.unwrap();
         assert_eq!(
@@ -2137,9 +2449,9 @@ mod tests {
         };
         let mut original = proposed();
         original.inputs.admitted_original =
-            json!({"full_original":"diagnostic output".repeat(12_000)});
+            json!({"full_original":"diagnostic output".repeat(20_000)});
         let raw = serde_json::to_vec(&original).unwrap();
-        assert!(raw.len() < boss_events::outbox::MAX_STAGED_EVENT_BYTES / 4);
+        assert!(raw.len() < boss_events::outbox::MAX_STAGED_EVENT_BYTES / 2);
         let FirstIntent::Recorded(saved) = door.first_intent(&original).await.unwrap() else {
             panic!("original not recorded")
         };
@@ -2175,7 +2487,7 @@ mod tests {
         conductor.cfg.jobs = base;
         let old: boss_core::job::Step = serde_json::from_value(step.clone()).unwrap();
         let mut current = old.clone();
-        current.metadata = json!({"ordinary_kept":"kept".repeat(100_000)});
+        current.metadata = json!({"ordinary_kept":"kept".repeat(170_000)});
         let (_, read) = jobs.get_step_versioned(&old.id).await.unwrap().unwrap();
         jobs.update_step_if_unchanged_at(&current, read, chrono::Utc::now(), &[])
             .await

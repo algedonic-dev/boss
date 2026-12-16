@@ -51,6 +51,20 @@
 # procedure required: David's passkey signs approve's own keys, and the
 # forge publishes exactly that commit. They are `filled_by = "filer"`
 # there, which a non-person may write on a human-only step.
+#
+# AND THE SOURCE'S OWN FULL MAIN GATE (version 2; backlog 44db84f6,
+# design 9370a31d, decided 2026-11-26). Publish packet fbe2e977's
+# approve went ready and was signed ten hours after our full main gate
+# 3a625365 had failed on its exact source 1d371be5, because no reading
+# carried that verdict. The verb now reads it about the tree it counted
+# (`boss job read-publish-source-gate`) and records it in the reading:
+# `source_gate_check` is copied onto measure, where the row's
+# `ready_when` reads it — a known failure closes the packet
+# `source-gate-failed` before review, and no check at all reaches no
+# approve — and the observation itself, `source_gate`, goes onto
+# approve beside the shas, whole, where the sign-off surface draws it
+# above what the passkey signs. An unread verdict is not a reading: the
+# verb writes it as a blocking note, which the `when` never selects.
 [[rule]]
 name = "publish-measure-lands-the-drift-reading"
 why = """
@@ -65,12 +79,14 @@ onto the packet minutes after it opened. No authority widened: the
 fields are the verb's own, copied, never computed here; a reading that
 is not clean, blocking, older than the packet, partial, or contradicted
 by a value already on the step is left to the agent block that stays on
-the step; and the only other write is the two filer shas on approve
-that the agent's procedure already wrote.
+the step; and the only other writes are the filer keys on approve that
+the agent's procedure already writes: the two shas, and the source's
+own full main gate as the verb read it (44db84f6).
 """
-version = 1
+version = 3
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.updated"
 when = 'kind = "publish-to-github" AND metadata.drift_refresh.secrets_scan = "clean" AND metadata.drift_refresh.blocking = ""'
 [[rule.do]]
 handler = "jobs.complete_step_from_record"
-args = { kind = "\"publish-to-github\"", step = "\"measure\"", requires = "\"drift_refresh\"", record = '"{\"commits_ahead\": \"/drift_refresh/commits_ahead\", \"files_changed\": \"/drift_refresh/files_changed\", \"secrets_scan\": \"/drift_refresh/secrets_scan\", \"newly_public\": \"/drift_refresh/newly_public_sensitive\", \"newly_public_files\": \"/drift_refresh/newly_public_files\", \"has_drift\": \"/drift_refresh/has_drift\", \"source_sha\": \"/drift_refresh/source_sha\", \"scanned_sha\": \"/drift_refresh/scanned_sha\"}"', done_metadata = '"{\"items\": [{\"label\": \"Measured by the machine: the publish-github-pr --measure reading on this packet, copied field for field by the dispatcher rule publish-measure-lands-the-drift-reading\", \"checked\": true, \"checked_by\": \"rule:publish-measure-lands-the-drift-reading\"}]}"', measured_at = "\"/drift_refresh/measured_at\"", whole_record = "\"true\"", unless_claimed = "\"true\"", also = '"{\"approve\": {\"source_sha\": \"/drift_refresh/source_sha\", \"scanned_sha\": \"/drift_refresh/scanned_sha\"}}"', requires_equal = '"{\"/drift_refresh/secrets_scan\": \"clean\", \"/drift_refresh/blocking\": \"\"}"' }
+args = { kind = "\"publish-to-github\"", step = "\"measure\"", requires = "\"drift_refresh\"", record = '"{\"commits_ahead\": \"/drift_refresh/commits_ahead\", \"files_changed\": \"/drift_refresh/files_changed\", \"secrets_scan\": \"/drift_refresh/secrets_scan\", \"newly_public\": \"/drift_refresh/newly_public_sensitive\", \"newly_public_files\": \"/drift_refresh/newly_public_files\", \"has_drift\": \"/drift_refresh/has_drift\", \"source_sha\": \"/drift_refresh/source_sha\", \"scanned_sha\": \"/drift_refresh/scanned_sha\", \"source_gate_check\": \"/drift_refresh/source_gate_check\"}"', done_metadata = '"{\"items\": [{\"label\": \"Measured by the machine: the publish-github-pr --measure reading on this packet, copied field for field by the dispatcher rule publish-measure-lands-the-drift-reading\", \"checked\": true, \"checked_by\": \"rule:publish-measure-lands-the-drift-reading\"}]}"', measured_at = "\"/drift_refresh/measured_at\"", whole_record = "\"true\"", unless_claimed = "\"true\"", also = '"{\"approve\": {\"source_sha\": \"/drift_refresh/source_sha\", \"scanned_sha\": \"/drift_refresh/scanned_sha\", \"source_gate\": \"/drift_refresh/source_gate\"}}"', requires_equal = '"{\"/drift_refresh/secrets_scan\": \"clean\", \"/drift_refresh/blocking\": \"\"}"' }

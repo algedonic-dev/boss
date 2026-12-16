@@ -752,7 +752,16 @@ mod tests {
             )
             .unwrap();
             let raw: toml::Value = toml::from_str(&source).unwrap();
-            assert_eq!(raw["rule"][0]["version"].as_integer(), Some(2));
+            // `skip_machine_recipients` went live at v2: an edit at the
+            // version the row already holds is not live, so the pin is
+            // "at least the version that carried it", not an exact one —
+            // v3 named the rule's station (design 3d91184f) and broke an
+            // exact `Some(2)` with no change to what this test exercises.
+            let version = raw["rule"][0]["version"].as_integer();
+            assert!(
+                version.is_some_and(|v| v >= 2),
+                "{rule_name} must carry skip_machine_recipients at a live version (>= 2), got {version:?}"
+            );
             let registry = Registry::from_toml(&source).unwrap();
             let (base, sent, _) =
                 recipient_fixture(agent_roster(), axum::http::StatusCode::OK).await;

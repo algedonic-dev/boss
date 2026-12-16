@@ -65,7 +65,8 @@ state that no rule ages `briefed` with `building` pending, and the
 building clock reaches only an open `building`. It adds no routing: one
 firing ends every such run on its own `died` terminal.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-14" }
 [[rule.do]]
 handler = "jobs.age_out_step"

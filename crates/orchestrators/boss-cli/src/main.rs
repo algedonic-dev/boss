@@ -17,6 +17,7 @@ mod car_retire;
 mod car_unland;
 mod census;
 mod channels;
+mod check;
 mod classify;
 mod cli_inputs;
 mod company_outcomes;
@@ -31,6 +32,7 @@ mod delivery_timing;
 mod design;
 mod dispatch;
 mod dispatch_brief;
+mod dispatch_evidence;
 mod dispatch_hook;
 mod dispatch_launch;
 #[cfg(test)]
@@ -39,6 +41,8 @@ mod dispatch_report_race;
 mod dispatch_reviewed;
 mod dispatch_session;
 mod dispatch_started;
+mod dispatch_tie;
+mod dispatch_wait;
 mod dispatch_worker;
 mod disprove;
 mod dock_preview;
@@ -50,10 +54,12 @@ mod envelope;
 mod estate;
 mod events;
 mod evidence_store;
+mod executor_share;
 mod experiment;
 mod factory;
 mod file_early;
 mod file_lock;
+mod flag;
 mod freshness;
 mod gate;
 mod gate_hold;
@@ -90,6 +96,7 @@ mod own_temp;
 mod owner;
 mod park;
 mod pool;
+mod pool_runners;
 #[cfg(test)]
 mod printed_commands;
 mod prior_work;
@@ -98,6 +105,7 @@ mod probe_reader;
 mod proof_observation;
 mod prose;
 mod prove;
+mod prove_sweep;
 mod publish;
 mod publish_requests;
 mod qualification;
@@ -141,6 +149,7 @@ mod unpushed;
 mod upgrade;
 mod urgent_first;
 mod workflow;
+mod workflow_claim_worklist;
 #[path = "../workflow_roster.rs"]
 mod workflow_roster;
 mod worktree_release;
@@ -161,6 +170,32 @@ struct Cli {
     command: Commands,
 }
 
+/// What `boss design` does to a design already filed (backlog 94df1e06).
+#[derive(Subcommand)]
+enum DesignAction {
+    /// Revise a filed design's text while its review is open: the job's
+    /// copy and the review step's copy in one verb, the revision recorded
+    /// on the packet (`revisions`: the previous text's sha256, the new
+    /// one's, who and why) and the review marked `revised` so the
+    /// reviewer sees the doc changed. Refused once the review is decided.
+    /// A review asked of a person (`boss step ask-human`) takes its
+    /// revision from that person only — the step door's rule — and an
+    /// agent's attempt there is refused with neither copy written.
+    Revise {
+        /// The design-doc (full id, or 8+ characters of an open one).
+        design: String,
+        /// The whole revised doc body, read from this file.
+        #[arg(long)]
+        markdown_file: std::path::PathBuf,
+        /// Why it was revised (required; this or --why-file).
+        #[arg(long, required_unless_present = "why_file")]
+        why: Option<String>,
+        /// The reason, read from a file (no shell between it and the record).
+        #[arg(long, conflicts_with = "why")]
+        why_file: Option<std::path::PathBuf>,
+    },
+}
+
 #[derive(Subcommand)]
 enum StationAction {
     /// Pull a claim as yourself through the machine door, then open its run.
@@ -168,6 +203,7 @@ enum StationAction {
         /// One declared tree station, including the company root.
         #[arg(long)]
         station: Option<String>,
+        /// Use the supplied model for the run. It must match your registered default.
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -175,6 +211,13 @@ enum StationAction {
         #[arg(long)]
         effort: Option<String>,
     },
+    /// Show your pending native station pull on this jobs instance — the
+    /// local journal entry a pull at another station is refused over, and
+    /// what the receipt door and the planned run hold for it — read by
+    /// GET only. Claims, files, releases and writes nothing, and ends no
+    /// entry (backlog b1b5c0aa, design 73e6ed27). Exits 1 when the
+    /// server's evidence is unavailable or contradictory.
+    Pending,
 }
 
 /// `large_enum_variant` is allowed deliberately. This enum is the
@@ -296,13 +339,16 @@ enum Commands {
     /// packet, renders the runner Job, and creates it.
     ///
     /// Replaces the seven-step by-hand sequence recorded in 51ca3405.
-    /// Gates run in PARALLEL: every workspace is a per-run emptyDir
-    /// seeded from a warm target, so verdicts are independent by
-    /// construction. At the concurrency bound (BOSS_GATE_MAX_CONCURRENT,
-    /// default 3) `--wait` QUEUES — the gate-run takes a place in line
-    /// and launches when a slot frees, oldest first, so one call
-    /// replaces a hand-rolled retry loop. Without `--wait` the bound
-    /// refuses, naming the running gates and filing nothing.
+    /// Gates run in PARALLEL: every workspace is the pod's own
+    /// `runs/<pod>` directory of its node's gate claim, seeded from the
+    /// claim's warm `seed/`, so verdicts are independent by construction.
+    /// At the concurrency bound (the gates station's bays, the sum of its
+    /// gate_hosts) the gate QUEUES with or without --wait: the gate-run is
+    /// filed as a durable submission, the accepted line says QUEUED and
+    /// names the running gates and the gate_hosts the bound comes from,
+    /// and the resident supervisor launches it when a bay frees, oldest
+    /// first, so one call replaces a hand-rolled retry loop. --wait then
+    /// follows it to its verdict.
     Gate {
         /// Branch to gate. Absent only with --withdraw or --retire, which
         /// name a gate-run instead.
@@ -316,6 +362,16 @@ enum Commands {
             conflicts_with_all = ["reason", "reason_file", "superseded_by", "green_anyway"]
         )]
         branch: Option<String>,
+        /// Require the branch to carry this full commit SHA on the forge.
+        /// Refuses a moved or unreadable head and requires a current base.
+        #[arg(
+            long,
+            value_name = "SHA",
+            conflicts_with_all = [
+                "withdraw", "retire", "rebase", "force_regate", "stale_base_anyway", "despite_hold",
+            ]
+        )]
+        expected_head: Option<String>,
         /// Retire a CLOSED gate-run no car ever claimed, because another
         /// branch carrying the same work has landed — named by
         /// --superseded-by and verified on the forge's main. Records
@@ -661,6 +717,19 @@ enum Commands {
         /// through the hold.
         #[arg(long, value_name = "REASON")]
         despite_hold: Option<String>,
+        /// Run this gate as one arm of the gate-width trial (backlog
+        /// 4d3550a8, design f9cad6eb): the trial's protocol-experiment,
+        /// by its full uuid. Needs --arm. The Job runs at the arm's test
+        /// width, test threads and sidecar connection cap, and the
+        /// gate-run records them as `trial_arm`. Refused unless it is a
+        /// full gate admitted while the gates station has capacity free, between 06:00 and 14:00
+        /// UTC, with no other arm's gate-run open and no --park-*.
+        #[arg(long, value_name = "UUID", requires = "arm")]
+        trial: Option<String>,
+        /// The trial arm: A (4 binaries x 2 threads, cap 100), B (6 x 2,
+        /// cap 150) or C (4 x 4, cap 100). Needs --trial.
+        #[arg(long, value_name = "A|B|C", requires = "trial")]
+        arm: Option<String>,
     },
     /// Park a gated branch as a car, carrying its receipt.
     ///
@@ -671,17 +740,21 @@ enum Commands {
         /// Branch to park. Must already have a green gate.
         branch: String,
         /// What the change does. Its first sentence becomes the title.
-        #[arg(long)]
-        summary: String,
+        #[arg(long, required_unless_present = "park_file")]
+        summary: Option<String>,
         /// What it deliberately leaves out.
-        #[arg(long)]
-        excludes: String,
+        #[arg(long, required_unless_present = "park_file")]
+        excludes: Option<String>,
         /// What was run, and what it proves.
-        #[arg(long)]
-        test: String,
+        #[arg(long, required_unless_present = "park_file")]
+        test: Option<String>,
         /// What was observed working, beyond the gate being green.
-        #[arg(long)]
-        verified: String,
+        #[arg(long, required_unless_present = "park_file")]
+        verified: Option<String>,
+        /// Read the four prose fields and optional proof from a gate park file.
+        /// Proof already recorded on the gate or car must agree with the file.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["summary", "excludes", "test", "verified"])]
+        park_file: Option<std::path::PathBuf>,
         /// Backlog item this change answers (a ref-checked job edge).
         #[arg(long)]
         backlog_item: Option<String>,
@@ -873,6 +946,27 @@ enum Commands {
         /// refused, naming this form (design 6e42c6de).
         #[arg(long, requires = "next")]
         station: Option<String>,
+        /// With --next --station: send this uuid as the station pull's
+        /// request id instead of minting one, so a caller that reserved
+        /// under it (the build-runner, design 59d3cd97 D1) can settle on
+        /// the receipt or refusal that carries it (design cccd9440;
+        /// backlog 06d3a8f2). Refused: a nil, malformed or non-canonical
+        /// id; an id other than the request the local pull journal still
+        /// holds pending; and, by the server, an id already recorded for
+        /// another station or actor. The same id again replays its pull.
+        #[arg(long, requires = "station", value_parser = parse_request_id)]
+        request: Option<uuid::Uuid>,
+        /// When there is no room (the exit 75), wait for room instead of
+        /// ending: read room every 15 s, dispatch again when there is
+        /// some, and stop with exit 75 after 20 minutes. Nothing is
+        /// claimed or kept while waiting (design 3425caf6 D3). Each
+        /// attempt is a fresh request, so it does not take --request.
+        /// Not with --launch, which skips the room read and so never
+        /// meets the exit 75 it would wait on (review 05af5230 F2); a
+        /// building claim that meets a full pool after the room read said
+        /// room is a race that ends as before, without waiting.
+        #[arg(long, conflicts_with_all = ["request", "report", "from_hook", "started", "original", "recover_launch", "replay_launch", "launch"])]
+        wait: bool,
         /// The step's slug. Omit it when the packet is at exactly one.
         #[arg(long, conflicts_with = "report")]
         step: Option<String>,
@@ -881,7 +975,8 @@ enum Commands {
         /// the choice on the signed claim fact (design 11c82c25).
         #[arg(long, conflicts_with_all = ["next", "report", "from_hook", "launch", "started", "original", "recover_launch", "replay_launch", "force_standard"])]
         resume_recovery: bool,
-        /// Override the block's model (must be on the rate card).
+        /// Named dispatch overrides the block's model with one on the rate card. With --next,
+        /// the model must match your registered default and applies to the run after selection.
         #[arg(long, conflicts_with = "report")]
         model: Option<String>,
         /// Override the block's budget, in USD.
@@ -927,20 +1022,8 @@ enum Commands {
         /// `<projects>/*/*/subagents/agent-*.jsonl` naming the run).
         #[arg(long, requires = "report")]
         transcript: Option<std::path::PathBuf>,
-        /// With --report, for a TENANT run (design fd8b5143, backlog
-        /// 6a34e9bc): the file the run wrote `boss tenant check`'s
-        /// output to — the receipt, copied, never retyped. A tenant run
-        /// that ended `delivered` is refused a report without one that
-        /// PASSES, because a tenant car has no gate to go green.
-        #[arg(long, requires_all = ["report", "tenant_branch", "tenant_sha"])]
-        tenant_check_file: Option<std::path::PathBuf>,
-        /// With --tenant-check-file: the tenant branch it checked.
-        #[arg(long, requires = "tenant_check_file")]
-        tenant_branch: Option<String>,
-        /// With --tenant-check-file: the full sha of that branch, read
-        /// from git.
-        #[arg(long, requires = "tenant_check_file")]
-        tenant_sha: Option<String>,
+        #[command(flatten)]
+        ending: dispatch_evidence::Ending,
         /// Dispatch anyway when a car carrying this packet's fix has
         /// already MERGED (a7837d81). The refusal is not a guess about
         /// the tree: it names the car, its branch and its merge. Force
@@ -1083,6 +1166,10 @@ enum Commands {
         /// Default: the last seven whole days. Read-only.
         #[arg(long, conflicts_with_all = ["channel_source", "delivery_times", "tiers", "backfill_tiers", "core_changes"])]
         stages: bool,
+        /// Who completed steps on closed factory packets in the previous
+        /// two whole UTC weeks. Read-only, with unknown evidence shown.
+        #[arg(long, conflicts_with_all = ["channel_source", "delivery_times", "tiers", "backfill_tiers", "core_changes", "stages", "since", "until"])]
+        executor_share: bool,
         /// The window: trains closed on or after this date (YYYY-MM-DD).
         /// Default for the mix: the last 30 days; for the backfill: all.
         #[arg(long)]
@@ -1128,9 +1215,17 @@ enum Commands {
     /// protocol exists to process — so a malformed draft is admitted
     /// silently and reaches the reviewer with nothing to answer. This
     /// verb writes the working shape so nobody has to know it.
+    ///
+    /// `boss design revise <design> --markdown-file <f> --why <reason>`
+    /// changes a filed design's text while its review is open: one write
+    /// to both copies, the revision recorded, the review marked revised.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Design {
+        #[command(subcommand)]
+        action: Option<DesignAction>,
         /// The doc's title.
-        title: String,
+        #[arg(required = true)]
+        title: Option<String>,
         /// The doc body, as TEXT. A file name here is refused — two
         /// designs reached review with a /tmp path for a body (backlog
         /// 1763d5af); pass the file with --markdown-file instead.
@@ -1147,7 +1242,8 @@ enum Commands {
         #[arg(long = "question")]
         questions: Vec<String>,
         /// Record it without queuing a review — for a doc that states
-        /// a decision already made.
+        /// a decision already made. Never for one that changes an answer
+        /// another design recorded: declare that with --replaces.
         #[arg(long, conflicts_with = "questions")]
         no_questions: bool,
         /// The docs/design path this packet mirrors, when there is one.
@@ -1177,6 +1273,17 @@ enum Commands {
         /// review renders a bound exhibit beside its question.
         #[arg(long = "bind")]
         binds: Vec<String>,
+        /// Declare that a question of this design replaces an answer
+        /// another design recorded, as `question|design|anchor` (e.g.
+        /// `Q1|<full id of the other design>|q2-sweep`). Repeatable.
+        /// Refused when that design records no answer to that anchor, and
+        /// with --no-questions: the new answer is asked for like the old
+        /// one was. When a person gave the old answer, the review is put
+        /// in that person's queue and no agent may answer it. Prose that
+        /// replaces an answer without this flag is seen by no check, so
+        /// declare it (backlog d47d28d0).
+        #[arg(long = "replaces")]
+        replaces: Vec<String>,
     },
     /// Observe a registered native evidence contract as the protected probe
     /// account. Reports a separate observation; records no car proof or attempt.
@@ -1202,7 +1309,9 @@ enum Commands {
     /// not depend on the host. Other environment boundaries are unchanged.
     Prove {
         /// Car to prove: its branch, or 8+ characters of its id.
-        car: String,
+        /// Absent only with --sweep, which reads every car.
+        #[arg(required_unless_present = "sweep")]
+        car: Option<String>,
         /// Command to run against production. Its exit and output are
         /// the evidence; it is recorded so it can be re-run later.
         #[arg(long)]
@@ -1244,6 +1353,9 @@ enum Commands {
         /// original stays on the step; the replacement is recorded
         /// beside it, because a proof that used to hold is evidence
         /// about the system rather than a mistake to erase (2b30eff4).
+        /// A closed car takes one too, beside its completed proof, so a
+        /// recorded probe that can never pass is not its last word
+        /// (90f6ede0).
         #[arg(long)]
         replace: bool,
         /// Run the probe and report, without recording anything.
@@ -1302,6 +1414,20 @@ enum Commands {
         /// written.
         #[arg(long, requires = "disproved", value_name = "CAR_OR_ITEM")]
         superseded_by: Option<String>,
+        /// Judge every car's RECORDED proof against the current probe
+        /// rules and print each one a rule now refuses that carries no
+        /// correction naming that rule (design acadeac5). Writes
+        /// nothing: a correction needs a fresh measurement, through
+        /// `boss correct <car> --step proven --field proof`.
+        #[arg(long, conflicts_with_all = ["car", "probe", "expect", "record_probe", "exit_only", "verified", "verified_file", "method", "method_file", "recheck", "replace", "dry_run", "from_car", "unattended", "probe_anyway", "disproved", "superseded_by"])]
+        sweep: bool,
+        /// With --sweep: judge only proofs recorded at or after this
+        /// date (2026-10-01) or RFC 3339 instant. It conflicts with the
+        /// car because `requires = "sweep"` alone let `--since` ride a
+        /// plain `boss prove <car>` (measured by the parse test): every
+        /// prove that is not a sweep takes a car, so this refuses it.
+        #[arg(long, requires = "sweep", conflicts_with = "car", value_name = "DATE")]
+        since: Option<String>,
     },
     /// Publish a branch to the forge, in one verb, and verify it.
     ///
@@ -1405,6 +1531,8 @@ enum Commands {
     #[command(flatten)]
     Bundle(bundle::Cmd),
     #[command(flatten)]
+    Check(check::Cmd),
+    #[command(flatten)]
     Classify(classify::Cmd),
     #[command(flatten)]
     Correct(correct::Cmd),
@@ -1412,6 +1540,8 @@ enum Commands {
     Credential(credential::Cmd),
     #[command(flatten)]
     Events(events::Cmd),
+    #[command(flatten)]
+    Flag(flag::Cmd),
     #[command(flatten)]
     Experiment(experiment::Cmd),
     #[command(flatten)]
@@ -1555,6 +1685,28 @@ enum CarAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Supply the missing editor of a car from its own gate-run.
+    ///
+    /// For a car that records neither `built_by` nor `agent_run`, whose
+    /// review the claim door therefore refuses to every seat (design
+    /// efb0e44d D2). The server reads only the gate-run the car records
+    /// (no gate-run can be named: naming one chose whose opener became
+    /// the editor, review a8abd76a F1), holds it to a finished green
+    /// whose durable submission froze the car's branch, receipt head and
+    /// opener, and writes that gate-run's authenticated `opened_by` as
+    /// `built_by`, naming the gate-run, through the conditional metadata
+    /// door. It refuses a car that already records an editor or records
+    /// no gate-run, a gate that names its run, and an opener that is no
+    /// registered agent or person. WHY (backlog fd463d62): car e3a8a11c
+    /// was filed before the auto-park recorded a run-less gate's opener,
+    /// and nothing could repair it but a hand PATCH naming anyone.
+    EditorFromGate {
+        /// The car: its branch, or 8+ characters of its id.
+        car: String,
+        /// Say what would be asked, without asking.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Close a car whose work another car carries, on the evidence.
     ///
     /// `--carried-by`: its commits landed inside another car. Every
@@ -1573,7 +1725,15 @@ enum CarAction {
     /// naming the successor. A successor under ANOTHER item is refused
     /// unless --other-item-why records why it is the same work.
     ///
-    /// Either way the hold comes off and the car is read back closed.
+    /// `--rejected-by-review`: a review judged its approach `changes`
+    /// at its current head and an approved withdrawal of this car
+    /// decided it; no car carries its work. Closes the car its review
+    /// holds through `abandoned`, naming the review, the head, the
+    /// decision, who decided and the reason; its item stays open,
+    /// annotated `abandoned_car`. Refused on a landed or boarding car
+    /// (backlog 058719b6; review 4cfc2534).
+    ///
+    /// Each way the hold comes off and the car is read back closed.
     /// WHY (backlog 87f1c86a): four landed twins sat held at the dock on
     /// 2026-09-24 with no verb that could close them.
     Retire {
@@ -1583,14 +1743,36 @@ enum CarAction {
         /// merge sha that landed them.
         #[arg(
             long,
-            required_unless_present = "superseded_by",
-            conflicts_with = "superseded_by"
+            required_unless_present_any = ["superseded_by", "rejected_by_review"],
+            conflicts_with_all = ["superseded_by", "rejected_by_review"]
         )]
         carried_by: Option<String>,
         /// The car that replaces it (branch or id) — live or landed, and
         /// naming the same item.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "rejected_by_review")]
         superseded_by: Option<String>,
+        /// The review run (id, 8+ characters) whose recorded `boss
+        /// review` verdict judged THIS car `changes` at the head its
+        /// review hold reads now — a review of an older head is refused.
+        /// Needs --decision and --reason (or --reason-file). Run again
+        /// on a car it already closed, it writes nothing to the car and
+        /// finishes the item note the close owes.
+        #[arg(long, value_name = "REVIEW-RUN", requires = "decision")]
+        rejected_by_review: Option<String>,
+        /// With --rejected-by-review: the APPROVAL that decided to
+        /// withdraw the car, read: filed with `--source car:<car>` and
+        /// `action: withdraw-car` in its metadata, closed `approved`, its
+        /// decide step answered by the person it was put to (not its
+        /// asker, not machinery). That actor is recorded as who decided.
+        #[arg(long, value_name = "PACKET", requires = "rejected_by_review")]
+        decision: Option<String>,
+        /// With --rejected-by-review: why it is withdrawn. SINGLE-quote
+        /// it, or use --reason-file.
+        #[arg(long, requires = "rejected_by_review", conflicts_with = "reason_file")]
+        reason: Option<String>,
+        /// With --rejected-by-review: the reason, read from this file.
+        #[arg(long, requires = "rejected_by_review")]
+        reason_file: Option<std::path::PathBuf>,
         /// With --superseded-by: admit a successor that answers a
         /// DIFFERENT item, on this recorded why (name the review or
         /// design that judged it the same work). Recorded in the
@@ -1945,6 +2127,8 @@ enum InspectAction {
 
 #[derive(Subcommand)]
 enum WorkflowAction {
+    /// Report current claim stations and draws outside their protocol owner's subtree.
+    ClaimWorklist,
     /// Publish a protocol version through the whole safe sequence:
     /// lint, refuse a dirty registry, create the draft and read it
     /// back, publish, then confirm what actually went live.
@@ -2028,6 +2212,21 @@ enum RuleAction {
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         before: Option<i32>,
     },
+    /// Compare an authored baseline with the active rule and print a JSON report.
+    ///
+    /// When the active version is newer, proposed_toml carries the candidate
+    /// baseline. Review it alongside the compiled fallback before applying it.
+    Drift { baseline: std::path::PathBuf },
+    /// File reviewed tree write-back work when an active rule is newer than
+    /// its committed baseline in the current checkout.
+    FileDrift { name: String },
+    /// Classify a factory turn with the authorized seat-limit rule and a prior
+    /// cache row (JSON on stdin, null on the first turn).
+    ClassifySeatLimit {
+        provider: rule::seat_limit::Provider,
+        exit_code: u8,
+        turn_output: std::path::PathBuf,
+    },
     /// Publish an unheld rule at the version declared in its TOML file.
     Publish {
         name: String,
@@ -2057,7 +2256,8 @@ enum RuleAction {
 #[derive(Subcommand)]
 enum PoolAction {
     /// Publish one pool row at the version its file declares
-    /// (`infra/platform/pools/<name>.toml`, or the directory, read by
+    /// (`infra/platform/pools/<name>.toml` with `:` spelled `+`, e.g.
+    /// `robots+opus.toml`, or the directory, read by
     /// the seed loader): lint through the door's `_validate`, refuse a
     /// live lineage already at or past that version, publish, then
     /// confirm by reading the lineage back.
@@ -2080,12 +2280,24 @@ enum PoolAction {
     /// (backlog f399458f): the dry run, the diff against live, the row's
     /// bytes and their sha256 ride on the packet, and on a passkey
     /// approval the publish-pool verb publishes exactly those bytes. The
-    /// file must be the row's own `<name>.toml`.
+    /// file must be the row's own `<name>.toml`, its `:` spelled `+`.
     Request {
         /// The pool's name, e.g. `robots:opus`.
         name: String,
-        /// The row's file, `infra/platform/pools/<name>.toml`.
+        /// The row's file, e.g. `infra/platform/pools/robots+opus.toml`.
         file: std::path::PathBuf,
+    },
+    /// What each pool runner of `infra/dev/build-runners.tsv` would
+    /// decide now (item 2ae53ee2): the ledger's room, the account's
+    /// seat-rest availability, the gates' feed and the landed policy's
+    /// decision on them, one row each. A read: it starts and writes
+    /// nothing, whatever a row's switch says.
+    Runners {
+        /// Also print what each row's runner would settle an outstanding
+        /// pull under this request id on. The station serves a receipt to
+        /// the account that pulled it, so run it as that account.
+        #[arg(long)]
+        request: Option<uuid::Uuid>,
     },
 }
 
@@ -2567,20 +2779,21 @@ async fn main() -> Result<()> {
             excludes,
             test,
             verified,
+            park_file,
             backlog_item,
             dry_run,
         } => {
-            park::run(
-                &branch,
-                &summary,
-                &excludes,
-                &test,
-                &verified,
-                backlog_item,
-                dry_run,
-                chrono::Utc::now(),
-            )
-            .await
+            let prose = match park_file {
+                Some(path) => prose::park_file(&path)?,
+                None => prose::ParkProse {
+                    summary,
+                    excludes,
+                    test,
+                    verified,
+                    ..Default::default()
+                },
+            };
+            park::run(&branch, prose, backlog_item, dry_run, chrono::Utc::now()).await
         }
         Commands::Car { action } => match action {
             CarAction::Open {
@@ -2632,10 +2845,18 @@ async fn main() -> Result<()> {
                 };
                 car::waits_on(&given, &fields, clear, dry_run).await
             }
+            CarAction::EditorFromGate {
+                car: given,
+                dry_run,
+            } => car::editor_from_gate(&given, dry_run).await,
             CarAction::Retire {
                 car: given,
                 carried_by,
                 superseded_by,
+                rejected_by_review,
+                decision,
+                reason,
+                reason_file,
                 other_item_why,
                 other_item_why_file,
                 accept_replay,
@@ -2648,10 +2869,30 @@ async fn main() -> Result<()> {
                     other_item_why,
                     other_item_why_file.as_deref(),
                 )?;
+                let reason = crate::prose::opt_text_or_file(
+                    "--reason",
+                    "--reason-file",
+                    reason,
+                    reason_file.as_deref(),
+                )?;
+                let rejected = match (rejected_by_review.as_deref(), decision.as_deref()) {
+                    (Some(review), Some(decision)) => Some(car_retire::Rejected {
+                        review,
+                        decision,
+                        reason: reason.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--rejected-by-review needs --reason (or --reason-file): a \
+                                 withdrawal records why"
+                            )
+                        })?,
+                    }),
+                    _ => None,
+                };
                 car_retire::retire(
                     &given,
                     carried_by.as_deref(),
                     superseded_by.as_deref(),
+                    rejected,
                     other_item_why.as_deref(),
                     accept_replay,
                     accept_net_diff,
@@ -2702,6 +2943,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Workflow { action } => match action {
+            WorkflowAction::ClaimWorklist => workflow_claim_worklist::run().await,
             WorkflowAction::Publish {
                 kind,
                 spec,
@@ -2733,9 +2975,17 @@ async fn main() -> Result<()> {
                 over,
             } => pool::publish(&name, &file, dry_run, over).await,
             PoolAction::Request { name, file } => pool::request(&name, &file).await,
+            PoolAction::Runners { request } => pool_runners::runners(request).await,
         },
         Commands::Rule { action } => match action {
             RuleAction::Show { name, before } => rule::show(&name, before).await,
+            RuleAction::Drift { baseline } => rule::drift::run(&baseline).await,
+            RuleAction::FileDrift { name } => rule::drift::file_drift(&name).await,
+            RuleAction::ClassifySeatLimit {
+                provider,
+                exit_code,
+                turn_output,
+            } => rule::seat_limit::classify(provider, exit_code, &turn_output).await,
             RuleAction::Publish {
                 name,
                 file,
@@ -2956,15 +3206,34 @@ async fn main() -> Result<()> {
                     budget,
                     effort,
                 },
-        } => dispatch::next(station, model, budget, effort).await,
+        } => no_room_exits(dispatch::next(station, None, model, budget, effort).await),
+        Commands::Station {
+            action: StationAction::Pending,
+        } => station_pull::show_pending(chrono::Utc::now).await,
         Commands::Dispatch {
             next: true,
             station,
+            request,
+            wait,
             model,
             budget,
             effort,
             ..
-        } => dispatch::next(station, model, budget, effort).await,
+        } => {
+            let pull = || {
+                dispatch::next(
+                    station.clone(),
+                    request,
+                    model.clone(),
+                    budget,
+                    effort.clone(),
+                )
+            };
+            no_room_exits(match wait {
+                true => dispatch_wait::waiting(pull, dispatch::read_room).await,
+                false => pull().await,
+            })
+        }
         Commands::Dispatch {
             from_hook: false,
             packet,
@@ -2979,9 +3248,7 @@ async fn main() -> Result<()> {
             spend_usd,
             tokens,
             transcript,
-            tenant_check_file,
-            tenant_branch,
-            tenant_sha,
+            ending,
             force,
             force_standard,
             why,
@@ -2990,10 +3257,17 @@ async fn main() -> Result<()> {
             launch,
             launch_dir,
             launch_minutes,
+            wait,
             ..
         } => {
             let packet = packet.expect("clap requires a packet without --next");
             if report {
+                let dispatch_evidence::Ending {
+                    tenant_check_file,
+                    tenant_branch,
+                    tenant_sha,
+                    evidence_only,
+                } = ending;
                 // Read at the boundary, whole: the receipt is the check's
                 // own output, and a file is how it arrives uncopied-by-hand.
                 let tenant = match tenant_check_file {
@@ -3019,6 +3293,7 @@ async fn main() -> Result<()> {
                     tokens,
                     transcript,
                     tenant,
+                    evidence_only,
                     chrono::Utc::now(),
                 )
                 .await
@@ -3050,19 +3325,24 @@ async fn main() -> Result<()> {
                     )?),
                     false => None,
                 };
-                dispatch::run(
-                    packet,
-                    step,
-                    model,
-                    budget,
-                    effort,
-                    force,
-                    force_standard,
-                    launch,
-                    resume_recovery,
-                    qualify,
-                )
-                .await
+                let named = || {
+                    dispatch::run(
+                        packet.clone(),
+                        step.clone(),
+                        model.clone(),
+                        budget,
+                        effort.clone(),
+                        force,
+                        force_standard.clone(),
+                        launch.clone(),
+                        resume_recovery,
+                        qualify,
+                    )
+                };
+                no_room_exits(match wait {
+                    true => dispatch_wait::waiting(named, dispatch::read_room).await,
+                    false => named().await,
+                })
             }
         }
         Commands::Channels {
@@ -3078,6 +3358,7 @@ async fn main() -> Result<()> {
             tiers,
             core_changes,
             stages,
+            executor_share,
             since,
             until,
         } => {
@@ -3113,6 +3394,8 @@ async fn main() -> Result<()> {
                 core_changes::run(since, until, chrono::Utc::now())
             } else if stages {
                 stage_timing::run(since, until, chrono::Utc::now()).await
+            } else if executor_share {
+                executor_share::run(boss_clock_client::wall_now()).await
             } else if backfill_tiers {
                 channels::backfill_tiers(since).await
             } else if tiers {
@@ -3122,6 +3405,17 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Design {
+            action:
+                Some(DesignAction::Revise {
+                    design,
+                    markdown_file,
+                    why,
+                    why_file,
+                }),
+            ..
+        } => design::revise_run(design, markdown_file, why, why_file).await,
+        Commands::Design {
+            action: None,
             title,
             markdown,
             markdown_file,
@@ -3131,9 +3425,10 @@ async fn main() -> Result<()> {
             answers,
             exhibits,
             binds,
+            replaces,
         } => {
             design::run(
-                title,
+                title.ok_or_else(|| anyhow::anyhow!("a design to file needs its title"))?,
                 markdown,
                 markdown_file,
                 questions,
@@ -3142,6 +3437,7 @@ async fn main() -> Result<()> {
                 answers,
                 exhibits,
                 binds,
+                replaces,
             )
             .await
         }
@@ -3180,7 +3476,14 @@ async fn main() -> Result<()> {
             probe_anyway,
             disproved,
             superseded_by,
+            sweep,
+            since,
         } => {
+            if sweep {
+                return prove_sweep::run(since).await;
+            }
+            // clap requires the car unless --sweep, which returned above.
+            let car = car.unwrap_or_default();
             if unattended {
                 return prove::run_unattended(&car, chrono::Utc::now()).await;
             }
@@ -3282,6 +3585,7 @@ async fn main() -> Result<()> {
         }
         Commands::Gate {
             branch,
+            expected_head,
             withdraw: _,
             retire: _,
             superseded_by: _,
@@ -3319,7 +3623,14 @@ async fn main() -> Result<()> {
             rebase,
             hold,
             despite_hold,
+            trial,
+            arm,
         } => {
+            // clap requires each of --trial and --arm beside the other.
+            let trial = match (trial, arm) {
+                (Some(trial), Some(arm)) => Some(gate::trial_arm::TrialArm::parse(&trial, &arm)?),
+                _ => None,
+            };
             // clap holds --park-file exclusive with every flag it
             // carries, so at most one side of each `or` is present.
             let from_file = park_file
@@ -3367,7 +3678,7 @@ async fn main() -> Result<()> {
             // that arm is matched above.
             let branch =
                 branch.ok_or_else(|| anyhow::anyhow!("boss gate: a branch to gate is required"))?;
-            gate::run(
+            let gated = gate::run(
                 &branch,
                 mode,
                 manifest,
@@ -3387,8 +3698,19 @@ async fn main() -> Result<()> {
                 // carries this forward with monotonic elapsed time rather
                 // than reading the clock again.
                 chrono::Utc::now(),
+                trial,
+                expected_head.as_deref(),
             )
-            .await
+            .await;
+            // A wait that lost the record judged nothing, so it does not
+            // exit as a red gate does (backlog 22c142af).
+            if let Err(error) = &gated
+                && let Some(code) = gate::lost_contact_exit(error)
+            {
+                eprintln!("Error: {error:#}");
+                std::process::exit(code);
+            }
+            gated
         }
         Commands::Queue { column } => queue::run(&column).await,
         Commands::Packet { action } => match action {
@@ -3435,8 +3757,10 @@ async fn main() -> Result<()> {
         Commands::Automations(cmd) => automations::dispatch(cmd, chrono::Utc::now()).await,
         Commands::Block(cmd) => block::dispatch(cmd, chrono::Utc::now()).await,
         Commands::Bundle(cmd) => bundle::dispatch(cmd, chrono::Utc::now()).await,
+        Commands::Check(cmd) => check::dispatch(cmd).await,
         Commands::Classify(cmd) => classify::dispatch(cmd).await,
         Commands::Correct(cmd) => correct::dispatch(cmd).await,
+        Commands::Flag(cmd) => flag::dispatch(cmd).await,
         Commands::Credential(cmd) => credential::dispatch(cmd).await,
         Commands::Events(cmd) => events::dispatch(cmd).await,
         Commands::Experiment(cmd) => experiment::dispatch(cmd, chrono::Utc::now).await,
@@ -3453,6 +3777,37 @@ async fn main() -> Result<()> {
         Commands::Estate(cmd) => estate::dispatch(cmd),
         Commands::Recovery(cmd) => recovery::dispatch(cmd, chrono::Utc::now()).await,
     }
+}
+
+/// A dispatch that found no room exits 75, distinct from a refusal
+/// (design 3425caf6): a named dispatch that read a full pool, or a slot
+/// kept for another profile (backlog e88ca65c), before it claimed
+/// ([`dispatch::NoDispatchRoom`], D2), and a station pull whose
+/// run met one and was ended with its step handed back
+/// ([`dispatch::NoPullRoom`], D4). Neither holds anything, so a seat
+/// reads it as no admissible work, never as a failed turn.
+fn no_room_exits(dispatched: Result<()>) -> Result<()> {
+    if let Err(error) = &dispatched
+        && dispatch::is_no_room(error)
+    {
+        eprintln!("{error:#}");
+        std::process::exit(75);
+    }
+    dispatched
+}
+
+/// `--request`: a uuid spelled as the claim door echoes it back —
+/// lowercase and hyphenated — and never nil, so the caller's saved id
+/// and the receipt's compare as the same string (backlog 06d3a8f2).
+fn parse_request_id(text: &str) -> std::result::Result<uuid::Uuid, String> {
+    let id = uuid::Uuid::try_parse(text).map_err(|error| error.to_string())?;
+    if id.is_nil() {
+        return Err("the nil uuid names no request".into());
+    }
+    if id.to_string() != text {
+        return Err(format!("spell the request id as the receipt will: {id}"));
+    }
+    Ok(id)
 }
 
 /// Thin wrapper: forward every flag to the installed `boss-sim`
@@ -3496,6 +3851,20 @@ async fn cmd_emit(kind: String, payload: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn channels_executor_share_is_a_distinct_read_mode() {
+        let args = ["boss", "channels", "--executor-share"];
+        Cli::try_parse_from(args).expect("the weekly executor-share report is available");
+        for other in [
+            "--backfill-tiers",
+            "--stages",
+            "--tiers",
+            "--delivery-times",
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([other])).is_err());
+        }
+    }
+
     #[test]
     fn read_publish_source_gate_requires_both_control_locators() {
         use clap::Parser;
@@ -3784,6 +4153,50 @@ mod tests {
         }
     }
 
+    /// `boss design revise` is a subcommand beside the filing form, and
+    /// the filing form still parses (backlog 94df1e06).
+    #[test]
+    fn a_design_is_revised_through_its_own_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "boss",
+            "design",
+            "revise",
+            "ac03ddee",
+            "--markdown-file",
+            "doc.md",
+            "--why",
+            "fold D9",
+        ])
+        .expect("revise parses");
+        assert!(matches!(
+            parsed.command,
+            Commands::Design {
+                action: Some(DesignAction::Revise { ref design, .. }),
+                ..
+            } if design == "ac03ddee"
+        ));
+        // No reason, no revision.
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "design",
+                "revise",
+                "ac03ddee",
+                "--markdown-file",
+                "doc.md"
+            ])
+            .is_err()
+        );
+        // The filing form is unchanged, and still needs its title.
+        let filed = Cli::try_parse_from(["boss", "design", "A title", "--no-questions"])
+            .expect("filing parses");
+        assert!(matches!(
+            filed.command,
+            Commands::Design { action: None, title: Some(ref t), .. } if t == "A title"
+        ));
+        assert!(Cli::try_parse_from(["boss", "design", "--no-questions"]).is_err());
+    }
+
     /// clap's own structural validation of the whole command tree —
     /// catches a misconfigured `#[command(flatten)]`, a duplicate verb
     /// name, or a broken arg definition at test time instead of at
@@ -3809,6 +4222,32 @@ mod tests {
             words.contains("host-free recheck, --disproved and unattended doors"),
             "the locale promise must name the disproved door too: {help}"
         );
+    }
+
+    /// THE GATE'S HELP SAYS WHAT THE BOUND DOES (review 19fde614 F1). Since
+    /// the process-held waiter was retired (7d9fdff2) a gate at the bound
+    /// is filed and queued with or without `--wait`, and the workspace is
+    /// the pod's own `runs/<pod>` directory of the gate claim (52ea56ac),
+    /// yet the help still promised a refusal that files nothing and a
+    /// per-run emptyDir: an operator reading it expects the wrong outcome.
+    #[test]
+    fn gate_help_says_the_bound_queues_and_names_the_workspace_it_mounts() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("gate")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for promise in ["QUEUES with or without --wait", "gate_hosts", "runs/<pod>"] {
+            assert!(words.contains(promise), "missing {promise}: {words}");
+        }
+        for retired in ["filing nothing", "emptyDir"] {
+            assert!(
+                !words.contains(retired),
+                "still promises {retired}: {words}"
+            );
+        }
     }
 
     /// NO VERB DEFAULTS TO A DATABASE (backlog 05cd6572, 52dc6ffb). Five
@@ -4136,6 +4575,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gate_accepts_a_full_expected_forge_head_for_a_branch() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        Cli::try_parse_from(["boss", "gate", "feat/x", "--expected-head", head])
+            .unwrap_or_else(|e| panic!("a gate can pin the forge head: {e}"));
+    }
+
+    #[test]
+    fn expected_gate_head_refuses_a_rebase_or_override() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let pinned = ["boss", "gate", "feat/x", "--expected-head", head];
+        for flags in [
+            &["--rebase"][..],
+            &["--force-regate", "reason"],
+            &["--stale-base-anyway", "reason"],
+            &["--despite-hold", "reason"],
+        ] {
+            let error = Cli::try_parse_from(pinned.into_iter().chain(flags.iter().copied()))
+                .err()
+                .expect("an exact-head submission cannot override normal admission");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(error.to_string().contains("--expected-head"), "{error}");
+        }
+    }
+
     /// A retirement launches nothing and files no car, so a park or
     /// namespace flag beside it is REFUSED by name, never dropped in
     /// silence (F4 of review 10cfcb8b, backlog 1fb357f4) — and
@@ -4270,6 +4734,190 @@ mod tests {
         }
     }
 
+    /// THE CALLER'S REQUEST ID (backlog 06d3a8f2). The build-runner
+    /// reserves a robot under a request id and settles only on the
+    /// outcome for that exact id (design cccd9440), so the robot's pull
+    /// takes it as `--request`: on one named station, a canonical
+    /// non-nil uuid, and never on a named dispatch.
+    #[test]
+    fn dispatch_next_takes_the_callers_request_id_on_one_named_station() {
+        let id = "5f0c6a4e-2b8d-4e5a-9a51-1d2f3c4b5a69";
+        let parsed = Cli::try_parse_from([
+            "boss",
+            "dispatch",
+            "--next",
+            "--station",
+            "build",
+            "--request",
+            id,
+        ])
+        .expect("a pull at one named station takes the caller's request id");
+        match parsed.command {
+            Commands::Dispatch { request, .. } => {
+                assert_eq!(request.map(|r| r.to_string()).as_deref(), Some(id));
+            }
+            _ => panic!("parsed as another command"),
+        }
+        let refused = |args: &[&str], why: &str| {
+            let full = ["boss", "dispatch"].iter().chain(args).copied();
+            assert!(Cli::try_parse_from(full).is_err(), "{why}: {args:?}");
+        };
+        refused(
+            &["--next", "--station", "build", "--request", "not-a-uuid"],
+            "a malformed id",
+        );
+        refused(
+            &[
+                "--next",
+                "--station",
+                "build",
+                "--request",
+                "00000000-0000-0000-0000-000000000000",
+            ],
+            "the nil id",
+        );
+        refused(
+            &[
+                "--next",
+                "--station",
+                "build",
+                "--request",
+                "5f0c6a4e2b8d4e5a9a511d2f3c4b5a69",
+            ],
+            "a non-canonical spelling the receipt would not echo",
+        );
+        refused(
+            &["--next", "--request", id],
+            "a request id names one pull, so it names its station",
+        );
+        refused(
+            &["abcd1234", "--request", id],
+            "a named dispatch pulls nothing",
+        );
+        let default = Cli::try_parse_from(["boss", "dispatch", "--next", "--station", "build"])
+            .expect("without the flag the pull is unchanged");
+        assert!(matches!(
+            default.command,
+            Commands::Dispatch { request: None, .. }
+        ));
+    }
+
+    /// THE RUNNER'S PULL PARSES HERE (review 0dd9b538 F1, backlog
+    /// 06d3a8f2). The build-runner (boss_jobs::build_pool_runner) is the
+    /// flag's one caller, and each half once pinned only its own shape:
+    /// the runner sent `--next --request <id>` with no station, which this
+    /// parser refuses, so every robot pull would have exited on a usage
+    /// error and its reservation waited for a receipt that cannot exist.
+    /// Every row of the shipped runner file, as it ships (switched off: a
+    /// robot's command is the row's, and only the file's column can make a
+    /// runner that starts one, review 650f860c F2), builds a robot whose
+    /// pull this CLI's own parser takes as a pull at the build station
+    /// under the reserved id.
+    #[test]
+    fn the_build_runners_robot_pull_parses_as_a_build_station_pull() {
+        use boss_jobs::build_pool_runner::{RUNNERS_FILE, parse_rows};
+        // Read at test time, not by include_str!: the image's cargo stage
+        // does not carry the runner file (the-image-carries-what-build-scripts-read).
+        let text = std::fs::read_to_string(boss_testing::repo_root().join(RUNNERS_FILE))
+            .expect("the runner file reads");
+        let rows = parse_rows(&text).expect("the shipped runner rows parse");
+        assert!(!rows.is_empty(), "the runner file declares its pools");
+        for row in rows {
+            let pool = row.pool.clone();
+            let reserved = uuid::Uuid::new_v4();
+            let robot = row.robot(1, reserved);
+            let parsed = Cli::try_parse_from(&robot.pull).unwrap_or_else(|error| {
+                panic!(
+                    "{pool}: the robot's pull {:?} must parse: {error}",
+                    robot.pull
+                )
+            });
+            match parsed.command {
+                Commands::Dispatch {
+                    next: true,
+                    station,
+                    request,
+                    ..
+                } => {
+                    assert_eq!(station.as_deref(), Some("build"), "{pool}");
+                    assert_eq!(request, Some(reserved), "{pool}");
+                }
+                _ => panic!("{pool}: the robot's pull is not a dispatch --next"),
+            }
+        }
+    }
+
+    /// `--wait` rides a named dispatch and a pull (design 3425caf6 D3),
+    /// and never a caller's `--request`: each attempt is a fresh request,
+    /// so a waiting pull never replays one the server already answered.
+    #[test]
+    fn dispatch_waits_on_a_named_dispatch_and_a_pull_never_on_a_kept_request() {
+        let waits = |args: &[&str]| match Cli::try_parse_from(args) {
+            Ok(Cli {
+                command: Commands::Dispatch { wait, .. },
+                ..
+            }) => wait,
+            other => panic!("{args:?} is not a dispatch: {:?}", other.err()),
+        };
+        assert!(waits(&["boss", "dispatch", "abcd1234", "--wait"]));
+        assert!(waits(&["boss", "dispatch", "--next", "--wait"]));
+        assert!(!waits(&["boss", "dispatch", "--next"]));
+        let request = uuid::Uuid::new_v4().to_string();
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "dispatch",
+                "--next",
+                "--station",
+                "build",
+                "--request",
+                &request,
+                "--wait"
+            ])
+            .is_err(),
+            "a kept request id is one ask; waiting would ask again"
+        );
+        // A launch skips the room read, so --wait could never wait on it
+        // (review 05af5230 F2): refused together, not accepted and inert.
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "dispatch",
+                "abcd1234",
+                "--launch",
+                "--launch-dir",
+                "/nonexistent/launch",
+                "--wait"
+            ])
+            .is_err(),
+            "--launch never meets the no-room exit --wait waits on"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "dispatch",
+                "abcd1234",
+                "--launch",
+                "--launch-dir",
+                "/nonexistent/launch"
+            ])
+            .is_ok(),
+            "the control: the same launch without --wait parses"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "boss",
+                "dispatch",
+                "run",
+                "--report",
+                "--summary",
+                "x",
+                "--wait"
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn named_recovery_dispatch_requires_a_named_self_claim() {
         let args = ["boss", "dispatch", "abcd1234", "--resume-recovery"];
@@ -4386,6 +5034,42 @@ mod tests {
         assert!(Cli::try_parse_from(with).is_err());
     }
 
+    #[test]
+    fn the_manual_park_accepts_file_or_legacy_flags() {
+        let file = [
+            "boss",
+            "park",
+            "feat/x",
+            "--park-file",
+            "park.toml",
+            "--backlog-item",
+            "abcd1234",
+            "--dry-run",
+        ];
+        Cli::try_parse_from(file).unwrap_or_else(|e| panic!("manual park file parses: {e}"));
+        for flag in ["--summary", "--excludes", "--test", "--verified"] {
+            let mut mixed = file.to_vec();
+            mixed.extend([flag, "inline"]);
+            assert!(Cli::try_parse_from(mixed).is_err(), "mixed {flag}");
+        }
+
+        let inline = [
+            "boss",
+            "park",
+            "feat/x",
+            "--summary",
+            "summary",
+            "--excludes",
+            "excludes",
+            "--test",
+            "test",
+            "--verified",
+            "verified",
+        ];
+        assert!(Cli::try_parse_from(inline).is_ok());
+        assert!(Cli::try_parse_from(&inline[..9]).is_err());
+    }
+
     /// `boss car waits-on` MERGES (backlog e9b164a1 piece 3), so `--on`
     /// is no longer required: an owner or a patience can be added to a
     /// car that already declares its event. `--clear` still stands alone.
@@ -4451,7 +5135,7 @@ mod tests {
             // boss-rebuild-all's `assets` step (backlog 05cd6572).
             "doctor", "emit", "upgrade", "script", "sim", "ledger", "inspect", "train", "gate",
             "park", "merged", "receipt", "running", "workflow", "job", "prove", "publish", "queue",
-            "packet", "audit", "triage", "fold", "hold", "release",
+            "packet", "audit", "triage", "fold", "hold", "release", "check",
         ] {
             assert!(
                 names.contains(&expected),
@@ -4484,8 +5168,12 @@ mod tests {
                 "`boss job {expected}` is gone; present: {under_job:?}"
             );
         }
-        // Reading a station stays under job. The top-level station
-        // command owns only the native pull mutation, not another reader.
+        // Reading a station stays under job. The top-level station command
+        // owns the native pull and, since design 73e6ed27 (backlog
+        // b1b5c0aa), the view of a pull still pending — which reads the
+        // caller's own journal entry and what the server holds for it, and
+        // is no second reader of a station or a packet: it takes no
+        // argument, so it can be asked about neither.
         let top: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
         let station = cmd
             .get_subcommands()
@@ -4496,7 +5184,15 @@ mod tests {
                 .get_subcommands()
                 .map(|c| c.get_name())
                 .collect::<Vec<_>>(),
-            vec!["pull"]
+            vec!["pull", "pending"]
+        );
+        let pending = station
+            .find_subcommand("pending")
+            .expect("the pending pull view");
+        assert_eq!(
+            pending.get_arguments().count(),
+            0,
+            "`boss station pending` takes no station and no packet"
         );
         assert!(
             !top.contains(&"show"),

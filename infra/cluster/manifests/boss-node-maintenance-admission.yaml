@@ -65,10 +65,12 @@
 #     `privileged: false` and a read-only root filesystem, uid and gid 0
 #     under the RuntimeDefault seccomp profile, the two read-only
 #     hostPath directories and no other volume, no ServiceAccount token,
-#     no host network, PID or IPC namespace, pinned to the build node by
-#     `boss.dev/purpose: build`, and no field the list below does not
-#     name (so no init or ephemeral container, env, probe, lifecycle
-#     hook, runtime class, pull secret or second mount);
+#     no host network, PID or IPC namespace, pinned to the build node w-1
+#     by exactly `boss.dev/purpose: build` and `kubernetes.io/hostname:
+#     w-1` (the label alone has also selected w-4 since 2026-12-04, and
+#     w-4 has neither directory; backlog 6abc79e0), and no field the
+#     list below does not name (so no init or ephemeral container, env,
+#     probe, lifecycle hook, runtime class, pull secret or second mount);
 #   * the `deny-all` NetworkPolicy, only while it selects every pod and
 #     allows nothing;
 #   * what the control plane itself writes into every namespace and a
@@ -98,9 +100,13 @@
 #     completions. They move or multiply the trim; they do not change
 #     what it can touch. A schedule of every minute stalls the gates'
 #     disk and is held by the review of the trim manifest, not here.
-#   * which node a pod is BOUND to. The nodeSelector is pinned and the
-#     kubelet refuses a pod whose selector its node does not match; a
-#     nodeName may not be written at CREATE. The two paths are w-1's.
+#   * which node a pod is BOUND to. The nodeSelector is pinned (to w-1
+#     by name and by the build label) and the kubelet refuses a pod whose
+#     selector its node does not match; a nodeName may not be written at
+#     CREATE. The two paths are w-1's. A node's labels are not bounded
+#     here: a node that carried w-1's hostname label and the build label
+#     would match, which is the scheduler's and the kubelet's trust, not
+#     this policy's.
 #   * the image's registry. The digest is the identity: a reference to
 #     another registry at this digest is these bytes or no pull at all.
 #   * what the admitted pod can DO. Its image and script are root on
@@ -385,9 +391,10 @@ spec:
       message: 'the trim pod runs once as the default ServiceAccount, mounts no token and takes no service links'
     - expression: |
         !variables.judged ||
-        (has(variables.pod.nodeSelector) && variables.pod.nodeSelector == {'boss.dev/purpose': 'build'} &&
+        (has(variables.pod.nodeSelector) &&
+         variables.pod.nodeSelector == {'boss.dev/purpose': 'build', 'kubernetes.io/hostname': 'w-1'} &&
          (!has(variables.pod.nodeName) || (variables.kind == '/pods' && request.operation == 'UPDATE')))
-      message: 'the trim pod is pinned to the build node by nodeSelector boss.dev/purpose=build and names no node at create'
+      message: 'the trim pod is pinned to the build node w-1 by nodeSelector boss.dev/purpose=build and kubernetes.io/hostname=w-1 and names no node at create'
     - expression: |
         !variables.judged ||
         (variables.psc.all(k, k in ['runAsNonRoot', 'runAsUser', 'runAsGroup', 'seccompProfile']) &&

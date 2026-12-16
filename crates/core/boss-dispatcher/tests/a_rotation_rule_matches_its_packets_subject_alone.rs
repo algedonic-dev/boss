@@ -8,7 +8,9 @@
 //! (`credential_subject.rs`); this holds the other half, which is data:
 //! every rule that acts on a rotation packet, present and future, has a
 //! `when` that is one Subject comparison, and it is the credential the
-//! rule's own args declare.
+//! rule's own args declare. The one conjunct it may carry beside that is
+//! `AND workflow_kind = "rotate-a-credential"`, which narrows and is not
+//! step-editable (backlog 06e6f8c6, 2026-12-11).
 
 use boss_dispatcher::rules::registry::{RawRule, parse_raw_path};
 use boss_testing::dispatcher_rules_dir;
@@ -42,8 +44,18 @@ fn rotation_rules() -> Vec<RawRule> {
     rules
 }
 
-/// The one Subject a `when` compares, when that is all it does.
+/// The one narrowing a rotation rule may add to its Subject: the packet's
+/// protocol, `workflow_kind`, which the step.done payload takes from the
+/// parent Job's `kind` (boss-jobs events.rs) and which no step's merge
+/// door can edit. It can only make a rule fire on FEWER packets — a
+/// packet of another kind carrying a credential-rotation step on the
+/// Subject is not a rotation (backlog 06e6f8c6, review 5108b4da F1).
+const PROTOCOL_KIND: &str = r#" AND workflow_kind = "rotate-a-credential""#;
+
+/// The one Subject a `when` compares, when that is all it does (with,
+/// at most, the protocol-kind conjunct after it).
 fn only_subject(when: &str) -> Option<&str> {
+    let when = when.strip_suffix(PROTOCOL_KIND).unwrap_or(when);
     let id = when.strip_prefix(r#"subject_id = ""#)?.strip_suffix('"')?;
     (!id.is_empty()
         && id
@@ -81,7 +93,16 @@ fn every_rule_a_rotation_packet_fires_matches_one_subject_and_nothing_else() {
 #[test]
 fn a_when_that_says_anything_more_than_a_subject_is_not_one() {
     assert_eq!(only_subject(r#"subject_id = "a-b-1""#), Some("a-b-1"));
+    assert_eq!(
+        only_subject(r#"subject_id = "a-b-1" AND workflow_kind = "rotate-a-credential""#),
+        Some("a-b-1"),
+        "the protocol-kind conjunct only narrows"
+    );
     for wider in [
+        r#"subject_id = "a" OR workflow_kind = "rotate-a-credential""#,
+        r#"subject_id = "a" AND workflow_kind = "ops-request""#,
+        r#"subject_id = "a" OR subject_id = "b" AND workflow_kind = "rotate-a-credential""#,
+        r#"workflow_kind = "rotate-a-credential""#,
         r#"subject_id = "a" OR metadata.credential = "a""#,
         r#"metadata.credential = "a""#,
         r#"subject_id = "a" OR subject_id = "b""#,

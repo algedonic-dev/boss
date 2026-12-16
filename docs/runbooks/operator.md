@@ -39,10 +39,11 @@ Reading a host is an **ops-request**, never ssh: `boss ops <host>
 and boss-gcp's journals are also readable over HTTP on `:19531`
 (`infra/forge/OPERATIONS.md` §Reading the host from the pod).
 
-### Count open packets near the packet budget
+### Count open and closed packets near the packet budget
 
 ```sh
 boss-api GET '/api/jobs?budget_cohort=true&kind=work-session&partition=real&order=oldest'
+boss-api GET '/api/jobs?budget_cohort=true&status=closed&kind=work-session&partition=real&order=oldest'
 ```
 
 The response reports three disjoint counts. `warning_band` covers rows
@@ -55,8 +56,10 @@ and the packet's partition, using the outbox encoder. The reported
 thresholds and counts apply to that measurement. A future write can carry
 a different row or envelope.
 
-The normal job list read scope and filters apply. The endpoint measures
-one open-job page of up to 32 rows. Use `page.examined` and `page.has_more`
+The normal job list read scope and kind filters apply. The endpoint
+measures one page of up to 32 rows for the requested status. It defaults
+to `open` and reports the selected status in the response. Use
+`page.examined` and `page.has_more`
 to read the coverage. An offset of zero with `has_more: false` covers
 every matching visible row at the time of the page read. Use `limit` and
 `offset` for further pages. Separate requests observe separate snapshots,
@@ -73,7 +76,8 @@ answers 403.
 - **The `boss-pg-backup` CronJob** in namespace `boss`
   (`infra/cluster/manifests/boss-backup.yaml`) runs nightly at 09:10
   UTC: `pg_dump` of the whole `boss` database, gzipped, onto the
-  `boss-backups` PVC (the three newest kept), then uploaded offsite to the
+  `boss-backups-2` PVC (two kept: the last verified dump and tonight's,
+  design 4432148f), then uploaded offsite to the
   GCS bucket named in secret `boss-gcs-offsite` — the one offsite copy
   (boss-gcp stopped holding one on 2026-10-01, backlog 4bf7bdd1). The
   recovery sheet's backups road prints how to fetch a dump from it.
@@ -232,6 +236,29 @@ predates the migration is the only rewind — see Restore.
 
 ## Incidents
 
+### Confirm that a dev worker Job is absent
+
+Use the worker retirement receipt for the exact Job name and UID. In
+the same Kubernetes context and with the same scoped reader, pick a
+Job in `boss-dev` whose name and UID you have just observed. Read that
+Job as the known-positive control, then read the worker Job by name.
+
+```sh
+kubectl -n boss-dev get job "$known_job" -o jsonpath='{.metadata.uid}{"\n"}'
+kubectl -n boss-dev get job "$worker_job" -o jsonpath='{.metadata.uid}{"\n"}'
+```
+
+Record both responses and compare the control UID with the known UID.
+With a matching control, `NotFound` on the worker read establishes
+that the named Job was absent at the time of the read. A different
+worker UID identifies a replacement Job. Use a separate PVC read if
+the observation also needs to establish storage cleanup.
+
+If the control returns `Forbidden`, `NotFound`, or the wrong UID, the
+retirement observation is unverified. Keep the refusal on record and
+use namespaced Job reads for the control. The cluster-scoped namespace
+read was refused for `dev-session` during incident `842fbf31`.
+
 ### A service inside the pod will not start
 
 ```sh
@@ -284,7 +311,7 @@ per-train CI images in the system docker daemon are the usual
 culprit — `infra/forge/OPERATIONS.md` §1). On boss-gcp: `boss ops
 boss-gcp disk-report --wait` reads the root by directory (read-only;
 no reclaim verb serves that host yet). On the cluster: the
-`boss-backups` PVC is capped by retention; Longhorn volume usage is
+`boss-backups-2` PVC is capped by retention; Longhorn volume usage is
 `kubectl get volumes.longhorn.io -n longhorn-system`.
 
 ---

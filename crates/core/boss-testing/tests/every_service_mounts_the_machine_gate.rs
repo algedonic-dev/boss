@@ -1024,8 +1024,14 @@ fn every_mount_states_its_facts_on_the_log_or_says_why_not() {
 /// for the whole process. A gated crate that registered its own SIGTERM
 /// shutdown would be cut short by that exit within milliseconds, in
 /// silence (review c49cb4e1, S2) — so it is refused here, naming the
-/// module to change first. No gated crate does today: jobs, assets and
+/// module to change first. No gated server does today: jobs, assets and
 /// ledger shut down on SIGINT.
+///
+/// The scan reads a gated crate whole, so a SECOND binary in it — its
+/// own process, serving no port — is read too. Such a binary is named
+/// in [`OWN_PROCESS_SIGTERM`] with its reason, and is held to naming
+/// neither the gate's evidence nor the gate itself: then no listener
+/// contests its SIGTERM, which is how Kubernetes stops its pod.
 #[test]
 fn a_gated_binary_does_not_listen_for_sigterm() {
     let root = repo_root();
@@ -1053,11 +1059,28 @@ fn a_gated_binary_does_not_listen_for_sigterm() {
         let tests = test_only_modules(&files);
         for f in files.iter().filter(|f| !is_test_file(&tests, f)) {
             let text = std::fs::read_to_string(f).unwrap_or_default();
-            if sigterm.is_match(&production_part(&text)) {
-                offenders.push(f.strip_prefix(&root).unwrap().display().to_string());
+            let relative = f.strip_prefix(&root).unwrap().display().to_string();
+            let own_process = OWN_PROCESS_SIGTERM.iter().any(|(p, _)| *p == relative);
+            let gated = text.contains("gate_evidence") || text.contains("machine_gate");
+            if sigterm.is_match(&production_part(&text)) && (!own_process || gated) {
+                offenders.push(relative);
             }
         }
     }
+    // A row whose file is gone, or no longer listens, excuses nothing.
+    let stale: Vec<&str> = OWN_PROCESS_SIGTERM
+        .iter()
+        .map(|(p, _)| *p)
+        .filter(|p| {
+            let text = std::fs::read_to_string(root.join(p)).unwrap_or_default();
+            !sigterm.is_match(&production_part(&text))
+        })
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "OWN_PROCESS_SIGTERM names a file that no longer listens for SIGTERM; delete the row:\n  {}",
+        stale.join("\n  ")
+    );
     assert!(
         offenders.is_empty(),
         "a gated crate registers its own SIGTERM, which boss_core::gate_evidence already owns \
@@ -1067,6 +1090,17 @@ fn a_gated_binary_does_not_listen_for_sigterm() {
         offenders.join("\n  ")
     );
 }
+
+/// Binaries inside a gated crate that run as their own process, mount
+/// no machine gate and record no gate evidence, so the SIGTERM they
+/// listen for is theirs alone. `(file, reason)`; the pin above refuses
+/// a row whose file names the gate or its evidence, and a row whose
+/// file no longer listens.
+const OWN_PROCESS_SIGTERM: &[(&str, &str)] = &[(
+    "crates/core/boss-jobs/src/bin/boss_factory_observer.rs",
+    "the factory observer pod (backlog 7bfa8db1): its own Deployment, serving no port; \
+     Kubernetes stops it with SIGTERM and it ends its program on it",
+)];
 
 #[test]
 fn the_shared_role_shutdown_leaves_sigterm_to_gate_evidence() {

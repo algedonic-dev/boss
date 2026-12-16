@@ -70,6 +70,29 @@ async fn native_station_resource_refusal_is_an_original_receipt_not_a_claim_and_
     assert_eq!(receipt["outcome"], "resource-refused");
     assert_eq!(receipt["refusal"]["reason"], "capacity-unknown");
     assert!(receipt.get("claimed_step").is_none());
+    // What the pool runner settles on (design cccd9440 D1), read off the
+    // writer's own receipt: the fixture's station is relabelled `build`
+    // and given the interval that row serves, and nothing else is moved.
+    let mut at_build = receipt.value().clone();
+    at_build["station"]["name"] = serde_json::json!("build");
+    at_build["station"]["empty_recheck_minutes"] = serde_json::json!(5);
+    let at_build = boss_jobs::station_claim::SelectionReceipt::from_value(at_build).unwrap();
+    let owner = boss_jobs::build_pool_plan::PoolIdentity {
+        account: "fixture",
+        agent: ACTOR,
+        pool: "fixture-pool",
+    };
+    let settles =
+        boss_jobs::build_pool_supervisor::PullReceipt::from_native(owner, 1, &at_build, None)
+            .unwrap();
+    let boss_jobs::build_pool_supervisor::PullOutcome::Refused(refusal) = settles.outcome() else {
+        panic!("{settles:?}");
+    };
+    assert_eq!(refusal.resource, "vcpu");
+    assert_eq!(
+        refusal.check_at,
+        stamp.timestamp + chrono::Duration::minutes(5)
+    );
     let step = repo
         .get_step(&context.validated_step.id)
         .await
@@ -1758,6 +1781,265 @@ async fn http_retries_copy_the_exact_postgres_receipt_bytes() {
     assert_eq!(door.as_ref(), stored.as_bytes());
 }
 
+/// A REPLAYED EMPTY PULL ANSWERS 204 FROM POSTGRES TOO (design ecc45bb1
+/// Q1, item 2ae53ee2). The native read asked an Empty original for its
+/// captured job and refused the replay, so a pull whose 204 was lost
+/// could never settle. It names no packet, so the request's identity
+/// (actor, station, id) bounds it, and nothing more is claimed. Planted
+/// as the writer will store it, because readers ship before the writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_replays_a_stored_empty_original_as_204() {
+    use axum::http::StatusCode;
+    let (db, repo, context, _) = fixture().await;
+    let request_id = uuid::Uuid::new_v4();
+    let actor = ingress().await.actor_id().to_owned();
+    let empty = serde_json::json!({
+        "version": 2,
+        "event_id": uuid::Uuid::new_v4(),
+        "request_id": request_id,
+        "actor": actor,
+        "station": {"name": context.station.name},
+        "outcome": "empty",
+        "check_at": "2026-12-14T02:00:00Z",
+    })
+    .to_string();
+    sqlx::query("INSERT INTO station_claim_receipts (request_id, receipt) VALUES ($1, $2)")
+        .bind(request_id)
+        .bind(&empty)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = selection_effects(&db.pool).await;
+    let app = http_app(&db, repo, as_a_fixture);
+    for _ in 0..2 {
+        let (status, body) = claim_next(&app, request_id).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert_eq!(selection_effects(&db.pool).await, before, "nothing claimed");
+    let (status, door) = receipt_door(&app, request_id).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&door));
+    assert_eq!(door.as_ref(), empty.as_bytes());
+}
+
+/// Publish the fixture's station again with a predicate no packet matches
+/// and a five-minute Empty recheck, so its next pull finds it empty.
+async fn publish_emptied(db: &boss_testing::TestDb) -> StationSpec {
+    let stations = PgStations::new(db.pool.clone());
+    let by = boss_core::actor::ActorId::automation("test");
+    let mut emptied = StationSpec::draft(
+        "claim-fixture",
+        "Fixture, emptied",
+        StationKind::Group,
+        StationPredicate {
+            kind: Some("nothing-is-this-kind".into()),
+            step: Some(StepMatch {
+                slug: Some("work".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
+    );
+    emptied.empty_recheck_minutes = Some(5);
+    stations
+        .create_draft(emptied, &by, chrono::Utc::now())
+        .await
+        .unwrap();
+    stations
+        .publish("claim-fixture", &by, chrono::Utc::now())
+        .await
+        .unwrap()
+}
+
+/// AN EMPTY PULL STORES ITS ORIGINAL IN POSTGRES WHERE ITS STATION SERVES
+/// A RECHECK (design ecc45bb1 Q1, item 2ae53ee2). Nothing wrote the Empty
+/// original the readers above settle on: an empty pull stored nothing, so
+/// the pool runner's request read 404 and it would pull, and launch, again
+/// on every tick. A station row declaring `empty_recheck_minutes` now has
+/// its empty pull store the original, `check_at` that interval past the
+/// pull, in one transaction with its `jobs.station.pull_empty` fact, and
+/// still answer 204; a replay writes nothing more. A station serving none
+/// still stores nothing (native_selection_store's machine-path test pins
+/// that empty pull's absent receipt and unchanged outbox).
+#[tokio::test(flavor = "multi_thread")]
+async fn http_stores_an_empty_original_where_the_station_serves_a_recheck() {
+    use axum::http::StatusCode;
+    let (db, repo, _, _) = fixture().await;
+    let published = publish_emptied(&db).await;
+    assert_eq!(
+        published.empty_recheck_minutes,
+        Some(5),
+        "the column holds it"
+    );
+    let actor = ingress().await.actor_id().to_owned();
+    let app = http_app(&db, repo, as_a_fixture);
+    let request_id = uuid::Uuid::new_v4();
+    let (status, body) = claim_next(&app, request_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let (status, door) = receipt_door(&app, request_id).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&door));
+    let stored = boss_jobs::station_claim::SelectionReceipt::from_json(
+        String::from_utf8(door.to_vec()).unwrap(),
+    )
+    .unwrap();
+    assert!(stored.is_empty_pull(), "{}", stored.json());
+    assert_eq!(stored["actor"], serde_json::json!(actor));
+    assert_eq!(stored["station"]["name"], "claim-fixture");
+    let at =
+        |key: &str| chrono::DateTime::parse_from_rfc3339(stored[key].as_str().unwrap()).unwrap();
+    assert_eq!(
+        at("check_at") - at("judged_at"),
+        chrono::TimeDelta::minutes(5),
+        "check_at is the station row's interval past the pull"
+    );
+    let facts: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT event_id, payload->>'receipt_json' FROM event_outbox WHERE kind = $1",
+    )
+    .bind(boss_jobs::events::STATION_PULL_EMPTY)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(facts.len(), 1, "one fact conserves the original: {facts:?}");
+    assert_eq!(
+        facts[0].1,
+        stored.json(),
+        "the fact carries the exact bytes"
+    );
+    assert_eq!(stored["event_id"], serde_json::json!(facts[0].0));
+
+    let before = selection_effects(&db.pool).await;
+    let (status, body) = claim_next(&app, request_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        selection_effects(&db.pool).await,
+        before,
+        "a replay writes nothing more"
+    );
+}
+
+/// A REBUILD RESTORES THE EMPTY ORIGINAL (review 0f96725c F1). The rebuild
+/// deletes every stored receipt and replays only the kinds its filter
+/// names; that filter did not name `jobs.station.pull_empty`, so the
+/// request a pool runner had settled read 404 after a rebuild and it would
+/// pull again, the loop the stored original exists to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_restores_the_empty_original_byte_for_byte() {
+    use axum::http::StatusCode;
+    let (db, repo, _, _) = fixture().await;
+    publish_emptied(&db).await;
+    let app = http_app(&db, repo, as_a_fixture);
+    let request_id = uuid::Uuid::new_v4();
+    let (status, body) = claim_next(&app, request_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, before) = receipt_door(&app, request_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&before)
+    );
+    let bus: std::sync::Arc<dyn boss_core::port::EventBus> = boss_testing::RecordingEventBus::new();
+    boss_events::outbox::drain_outbox_once(&db.pool, &bus, 500)
+        .await
+        .unwrap();
+    let logged: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE kind = $1")
+        .bind(boss_jobs::events::STATION_PULL_EMPTY)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(logged, 1, "the fact reached the log");
+
+    // Twice: the second deletes what the first restored.
+    for pass in 1..=2 {
+        boss_jobs::rebuild_jobs_and_steps(&db.pool).await.unwrap();
+        let (status, after) = receipt_door(&app, request_id).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "after rebuild {pass} the receipt door answers: {}",
+            String::from_utf8_lossy(&after)
+        );
+        assert_eq!(after, before, "rebuild {pass} restores the same bytes");
+    }
+}
+
+/// AN EMPTY WRITE WAITS NO LONGER THAN ITS PULL MAY (review 0f96725c F4).
+/// Every native claim holds station_claim_receipts under its lock while it
+/// judges, so an Empty write waits behind each one; it ran under no
+/// deadline and answered only when the lock was released. A pull whose
+/// budget goes while it waits is refused as any expired pull is, naming
+/// the write, and stores nothing; its request is then free to be asked
+/// again. The budget is spent by moving the clock, as in
+/// [`refused_while_jobs_is_held`].
+#[tokio::test]
+async fn an_empty_write_past_its_pulls_deadline_is_refused_and_stores_nothing() {
+    use axum::http::StatusCode;
+    let (db, repo, _, _) = fixture().await;
+    publish_emptied(&db).await;
+    let before = selection_effects(&db.pool).await;
+    let app = http_app(&db, repo, answer_budget);
+    let request_id = uuid::Uuid::new_v4();
+    let mut held = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE station_claim_receipts IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (status, body) = {
+        let claim = claim_next(&app, request_id);
+        tokio::pin!(claim);
+        loop {
+            tokio::select! {
+                (status, body) = &mut claim => panic!(
+                    "the pull ended before its write waited: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+                waiting = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation = 'station_claim_receipts'::regclass AND NOT granted)").fetch_one(&db.pool) => {
+                    if waiting.unwrap() {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(FIXTURE_BUDGET).await;
+        tokio::time::resume();
+        tokio::time::timeout(std::time::Duration::from_secs(10), claim)
+            .await
+            .expect("a pull past its deadline answers while the lock is still held")
+    };
+    held.rollback().await.unwrap();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("running empty_receipt_write for "), "{body}");
+    assert!(body.contains("nothing was claimed"), "{body}");
+    assert_eq!(
+        selection_effects(&db.pool).await,
+        before,
+        "a refused Empty writes no receipt and no fact"
+    );
+}
+
 /// The receipt door for `request_id`, read as the fixture's credentialed
 /// worker (backlog 614c2bb7).
 async fn receipt_door(
@@ -1795,6 +2077,313 @@ async fn receipt_door(
     )
 }
 
+fn answer_budget(
+    admitted: boss_jobs::station_claim::AuthenticatedSelectionIngress,
+) -> boss_jobs::station_claim::AuthenticatedSelectionIngress {
+    admitted.with_budget(FIXTURE_BUDGET)
+}
+
+/// The refusal of a pull whose whole budget goes while it waits on `jobs`
+/// held under `mode`. The wait is observed in PostgreSQL and the budget is
+/// spent by moving the clock every deadline reads, so neither a sleep nor
+/// the machine's speed decides which phase is cut.
+async fn refused_while_jobs_is_held(mode: &str) -> String {
+    let (db, repo, context, _) = fixture().await;
+    let before = selection_effects(&db.pool).await;
+    let app = http_app(&db, repo, answer_budget);
+    let mut held = db.pool.begin().await.unwrap();
+    sqlx::query(&format!("LOCK TABLE jobs IN {mode} MODE"))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (status, body) = {
+        let claim = claim_next(&app, context.request_id);
+        tokio::pin!(claim);
+        loop {
+            tokio::select! {
+                (status, body) = &mut claim => panic!(
+                    "the pull ended before it waited on jobs: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+                waiting = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation = 'jobs'::regclass AND NOT granted)").fetch_one(&db.pool) => {
+                    if waiting.unwrap() {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(FIXTURE_BUDGET).await;
+        let answer = claim.await;
+        tokio::time::resume();
+        answer
+    };
+    held.rollback().await.unwrap();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        selection_effects(&db.pool).await,
+        before,
+        "a refused selection claims nothing, writes no receipt and emits nothing"
+    );
+    eprintln!("refusal: {body}");
+    body
+}
+
+/// The phase a refusal says was running, how long it ran, and the phases
+/// it says had finished, each with its milliseconds.
+fn named_phases(body: &str, sentence: &str) -> (String, u128, Vec<(String, u128)>) {
+    let (running, finished) = body
+        .strip_prefix(sentence)
+        .and_then(|rest| rest.strip_prefix(" (running "))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.split_once("; finished: "))
+        .unwrap_or_else(|| panic!("the refusal must name its phases: {body}"));
+    let timed = |text: &str, between: &str| -> (String, u128) {
+        text.strip_suffix(" ms")
+            .and_then(|text| text.split_once(between))
+            .and_then(|(name, ms)| Some((name.to_string(), ms.parse().ok()?)))
+            .unwrap_or_else(|| panic!("a phase must state its milliseconds: {body}"))
+    };
+    let (name, ran) = timed(running, " for ");
+    let finished = finished
+        .split(", ")
+        .map(|phase| timed(phase, " "))
+        .collect();
+    (name, ran, finished)
+}
+
+#[tokio::test]
+async fn a_deadline_spent_reading_open_packets_names_that_read() {
+    let body = refused_while_jobs_is_held("ACCESS EXCLUSIVE").await;
+    let (running, ran, finished) = named_phases(
+        &body,
+        "station selection refused: selection ingress deadline expired during preparation",
+    );
+    assert_eq!(running, "open_packets_read", "{body}");
+    assert!(ran >= FIXTURE_BUDGET.as_millis(), "{body}");
+    let finished: Vec<&str> = finished.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        finished,
+        [
+            "admission",
+            "identity_policy_read",
+            "station_row_read",
+            "protocol_rows_read"
+        ],
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_spent_waiting_for_the_locks_names_the_wait() {
+    let body = refused_while_jobs_is_held("SHARE ROW EXCLUSIVE").await;
+    let (running, ran, finished) = named_phases(
+        &body,
+        "selection ingress deadline expired before commit dispatch",
+    );
+    assert_eq!(running, "lock_wait", "{body}");
+    assert!(ran >= FIXTURE_BUDGET.as_millis(), "{body}");
+    let finished: Vec<&str> = finished.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        finished,
+        [
+            "admission",
+            "identity_policy_read",
+            "station_row_read",
+            "protocol_rows_read",
+            "open_packets_read",
+            "head_choice",
+            "claim_checks"
+        ],
+        "{body}"
+    );
+}
+
+/// An answered pull leaves the same account once, in the server log and
+/// nowhere the record keeps.
+#[test]
+fn an_answered_pull_logs_its_phases_once_and_stores_none() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ((status, body, effects), logged) =
+        boss_testing::log_capture::capture(tracing::Level::INFO, || {
+            runtime.block_on(async {
+                let (db, repo, context, _) = fixture().await;
+                let app = http_app(&db, repo, answer_budget);
+                let (status, body) = claim_next(&app, context.request_id).await;
+                (status, body, selection_effects(&db.pool).await)
+            })
+        });
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let lines: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("station pull answered"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    eprintln!("log line: {}", lines[0]);
+    let mut rest = lines[0];
+    for phase in [
+        "admission",
+        "identity_policy_read",
+        "station_row_read",
+        "protocol_rows_read",
+        "open_packets_read",
+        "head_choice",
+        "claim_checks",
+        "lock_wait",
+        "locked_inputs_read",
+        "locked_open_packets_read",
+        "locked_judgement",
+        "claim_writes",
+        "commit",
+    ] {
+        let (_, after) = rest
+            .split_once(&format!("{phase} "))
+            .unwrap_or_else(|| panic!("{phase} is missing or out of order: {}", lines[0]));
+        rest = after;
+    }
+    for kept in [body, effects.to_string()] {
+        assert!(!kept.contains("locked_open_packets_read"), "{kept}");
+    }
+}
+
+/// What each pull said it read under its locks: the open packets it
+/// judged, and how many of them it had to load again.
+fn read_under_the_locks(logged: &str) -> Vec<(u64, u64)> {
+    let field = |line: &str, name: &str| -> u64 {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.parse().ok())
+            .unwrap_or_else(|| panic!("{name} is missing: {line}"))
+    };
+    logged
+        .lines()
+        .filter(|line| line.contains("station pull read its population under the locks"))
+        .map(|line| (field(line, "open_packets="), field(line, "reread=")))
+        .collect()
+}
+
+/// Production held about 1,600 open packets on 2026-12-14, and a pull
+/// loaded every one of them whole under the locks every other step writer
+/// waits on, a moment after loading the same rows to choose its head
+/// (3,807 ms of one pull's 5,000, backlog 312c9917). Nothing moves between
+/// the two reads here, so the second loads nothing; the phases are printed
+/// as the measurement. Each pull's own claim is committed before the next
+/// begins, so it is in the next one's preparation, not a row that moved.
+#[test]
+fn a_pull_over_sixteen_hundred_open_packets_loads_none_of_them_twice() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    const PULLS: usize = 5;
+    let (selected, logged) = boss_testing::log_capture::capture(tracing::Level::INFO, || {
+        runtime.block_on(async {
+            let (db, repo, context, _) = fixture().await;
+            seed_production_shaped_competitors(&db, &context, 1600).await;
+            sqlx::raw_sql("ANALYZE jobs; ANALYZE steps")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            let app = http_app(&db, repo, answer_budget);
+            let mut selected = std::collections::BTreeSet::new();
+            for _ in 0..PULLS {
+                let (status, body) = claim_next(&app, uuid::Uuid::new_v4()).await;
+                let text = String::from_utf8_lossy(&body);
+                assert_eq!(status, axum::http::StatusCode::CREATED, "{text}");
+                let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    receipt["owner_consumption"]["population_read"]["open_packets"], 1601,
+                    "every open packet is still judged under the locks"
+                );
+                // Preparation read only the READY step whole; the receipt
+                // keeps the head with every step as it stands.
+                let head = receipt["owner_consumption"]["competing_head"][1]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(head.len(), 8);
+                for step in head {
+                    assert!(step["metadata"]["procedure"].is_string(), "{step}");
+                }
+                selected.insert(receipt["selected"]["job_id"].as_str().unwrap().to_string());
+            }
+            selected
+        })
+    });
+    for line in logged
+        .lines()
+        .filter(|line| line.contains("station pull answered"))
+    {
+        eprintln!("1,601 open packets: {line}");
+    }
+    assert_eq!(selected.len(), PULLS, "each pull takes its own packet");
+    assert_eq!(read_under_the_locks(&logged), [(1601, 0); PULLS]);
+}
+
+/// The other half of the same claim: a packet that becomes the head AFTER
+/// the pull read its population and before the pull holds its locks is
+/// seen, because its row is not the one preparation read. The pull refuses
+/// its stale head and claims nothing, through the HTTP door that hands the
+/// prepared population on.
+#[test]
+fn a_packet_raised_between_the_two_reads_is_reread_and_refuses_the_stale_head() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ((), logged) = boss_testing::log_capture::capture(tracing::Level::INFO, || {
+        runtime.block_on(async {
+            let (db, repo, context, _) = fixture().await;
+            seed_production_shaped_competitors(&db, &context, 20).await;
+            let app = http_app(&db, repo, answer_budget);
+            let mut held = db.pool.begin().await.unwrap();
+            sqlx::query("LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            let claim = claim_next(&app, context.request_id);
+            tokio::pin!(claim);
+            tokio::select! {
+                (status, body) = &mut claim => panic!(
+                    "the pull ended before it waited on jobs: {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ),
+                () = wait_for_table_waiter(&db, "ShareRowExclusiveLock") => {}
+            }
+            // Preparation has chosen the oldest. This one now outranks it.
+            let raised: uuid::Uuid = sqlx::query_scalar(
+                "UPDATE jobs SET priority = 'urgent', priority_number = (SELECT max(n) FROM (VALUES (priority_number), (900::smallint)) v(n)) WHERE title = 'Competitor 7' RETURNING id",
+            )
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+            held.commit().await.unwrap();
+            let before = selection_effects(&db.pool).await;
+            let (status, body) = claim.await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, axum::http::StatusCode::CONFLICT, "{text}");
+            assert!(text.contains("station head"), "{text}");
+            assert_eq!(
+                selection_effects(&db.pool).await,
+                before,
+                "a refused pull claims nothing, writes no receipt and emits nothing"
+            );
+            let (status, body) = claim_next(&app, uuid::Uuid::new_v4()).await;
+            assert_eq!(status, axum::http::StatusCode::CREATED);
+            let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                receipt["selected"]["job_id"],
+                raised.to_string(),
+                "the next pull takes the packet that was raised"
+            );
+        });
+    });
+    assert_eq!(read_under_the_locks(&logged), [(21, 1), (21, 0)]);
+}
+
 /// The production budget still refuses the request the retry test above
 /// now states: the same door, the same stall, production's five seconds.
 /// Stated at ingress, the stall is refused by the first deadline reader
@@ -1807,14 +2396,21 @@ async fn an_http_selection_that_outlasts_the_production_budget_is_refused() {
     let before = selection_effects(&db.pool).await;
     let app = http_app(&db, repo, after_the_measured_stall);
     let (status, body) = claim_next(&app, context.request_id).await;
-    assert_eq!(
-        (status, String::from_utf8_lossy(&body).into_owned()),
-        (
-            axum::http::StatusCode::CONFLICT,
-            "station selection refused: selection ingress deadline expired before commit dispatch"
-                .to_string()
-        )
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    // The sentence callers match stays first; after it the refusal says
+    // where the budget went (backlog 312c9917). Nothing was read yet, so
+    // the stall stated at ingress is all of it.
+    let (running, _, finished) = named_phases(
+        &body,
+        "station selection refused: selection ingress deadline expired before commit dispatch",
     );
+    assert_eq!(running, "identity_policy_read", "{body}");
+    let [(first, stalled)] = finished.as_slice() else {
+        panic!("only the stall came before the first read: {body}")
+    };
+    assert_eq!(first, "admission", "{body}");
+    assert!(*stalled >= MEASURED_STALL.as_millis(), "{body}");
     assert_eq!(
         selection_effects(&db.pool).await,
         before,
@@ -2174,6 +2770,61 @@ async fn original_ingress_expiration_refuses_without_dispatching_the_contended_c
     fresh_request_can_claim_after_refusal(&repo, &context).await;
 }
 
+/// A REFUSED SEND DOES NOT END ITS REQUEST (item 6175feff, design cccd9440
+/// D2a). The station refuses one send "before commit dispatch", stores
+/// nothing for it, and two more sends of the same request then arrive at
+/// once, as a late first send and a runner's re-send do. One of them
+/// claims. So neither that refusal nor the empty receipt door proves the
+/// request claims nothing. What bounds the request is its one original:
+/// the other send, and any after it, is answered with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_refused_before_commit_can_still_claim_and_claims_once() {
+    let (db, repo, context, store, _) = fixture_with_ingress_time().await;
+    let before = selection_effects(&db.pool).await;
+    tokio::time::sleep(
+        boss_jobs::station_claim::SELECTION_PRE_COMMIT_BUDGET
+            + std::time::Duration::from_millis(100),
+    )
+    .await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let error = repo
+        .claim_station_head_at(&context, ACTOR, &[], &stamp, &[])
+        .await
+        .err()
+        .expect("an expired send is refused");
+    assert_eq!(bounded_selection_refusal(&error), Some("ingress-budget"));
+    assert_eq!(selection_effects(&db.pool).await, before);
+    let held = repo.station_claim_receipt(context.request_id).await;
+    assert!(held.unwrap().is_none(), "the refusal left no receipt");
+
+    let second = PgJobs::for_native_selection(store);
+    let mut late = context.clone();
+    late.native_authority = Some(prepared(&repo, context.request_id).await);
+    let mut resent = context.clone();
+    resent.native_authority = Some(prepared(&second, context.request_id).await);
+    let (left, right) = tokio::join!(
+        repo.claim_station_head_at(&late, ACTOR, &[], &stamp, &[]),
+        second.claim_station_head_at(&resent, ACTOR, &[], &stamp, &[])
+    );
+    let (claim, copy) = match (left.unwrap(), right.unwrap()) {
+        (SelectionResult::Claimed { receipt, .. }, SelectionResult::Replayed(copy))
+        | (SelectionResult::Replayed(copy), SelectionResult::Claimed { receipt, .. }) => {
+            (receipt, copy)
+        }
+        _ => panic!("two sends of one request make exactly one claim"),
+    };
+    assert_eq!(claim, copy);
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event_outbox WHERE kind = 'jobs.station.claimed'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(claims, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn contention_refuses_with_a_bounded_wait_and_leaves_the_step_and_receipt_untouched() {
     let (db, repo, context, _, ingress_started) = fixture_with_ingress_time().await;
@@ -2336,4 +2987,185 @@ async fn a_pg_selector_without_native_authority_owners_refuses_before_effects() 
         .await
         .unwrap();
     assert_eq!(after, before);
+}
+
+/// A PULL LEAVES ITS REQUEST ON THE STEP IT CLAIMED (design 928cb553 D1),
+/// in the claiming transaction: the row, the original, the claim's own
+/// event and a rebuild from the log all say the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_station_claim_leaves_its_request_on_the_step_the_original_and_the_log() {
+    use boss_jobs::agent_runs::claim_request::CLAIM_REQUEST_KEY;
+    let (db, repo, context, _) = fixture().await;
+    let step = context.validated_step.id;
+    // An earlier pull's request on a step freed without clearing it.
+    sqlx::query("UPDATE steps SET metadata = metadata || $2 WHERE id = $1")
+        .bind(*step.inner().as_uuid())
+        .bind(serde_json::json!({CLAIM_REQUEST_KEY: uuid::Uuid::new_v4()}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = http_app(&db, repo, as_a_fixture);
+    let request = uuid::Uuid::new_v4();
+    let (status, body) = claim_next(&app, request).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let said = serde_json::json!(request);
+    let original: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        original["claimed_step"]["metadata"][CLAIM_REQUEST_KEY],
+        said
+    );
+    let row = PgJobs::new(db.pool.clone())
+        .get_step(&step)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.metadata[CLAIM_REQUEST_KEY], said);
+    let logged: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE kind = $1 AND payload->>'id' = $2 \
+         AND payload->>'status' = 'active'",
+    )
+    .bind(boss_jobs::events::STEP_UPDATED)
+    .bind(step.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(logged["metadata"][CLAIM_REQUEST_KEY], said, "{logged}");
+}
+
+/// TWO DISPATCHES ON ONE REQUEST (design 928cb553 D2). Both hold the same
+/// original, as a pull and its re-send do. Each ties its own run with the
+/// expectation the original gives, at once, on real PostgreSQL: one
+/// lands, and the other is the step race with nothing written.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ties_on_one_request_start_exactly_one_run() {
+    use boss_jobs::agent_runs::EDGE_KEY;
+    use boss_jobs::agent_runs::claim_request::tie_expectation;
+    let (_db, repo, context, store) = fixture().await;
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let SelectionResult::Claimed { step, receipt } = repo
+        .claim_station_head_at(&context, ACTOR, &[], &stamp, &[])
+        .await
+        .unwrap()
+    else {
+        panic!("a fresh request claims")
+    };
+    let expect = tie_expectation(&receipt["claimed_step"]);
+    let second = PgJobs::for_native_selection(store);
+    let patch = |run: uuid::Uuid| {
+        serde_json::json!({EDGE_KEY: run})
+            .as_object()
+            .cloned()
+            .unwrap()
+    };
+    // Repeated, because a race judged once is a coin: the winner's edge
+    // is taken off as the row was claimed before each round.
+    for round in 0..20 {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (pa, pb) = (patch(a), patch(b));
+        let (left, right) = tokio::join!(
+            repo.merge_step_metadata_guarded_at(&step.id, &pa, &stamp, None, Some(&expect)),
+            second.merge_step_metadata_guarded_at(&step.id, &pb, &stamp, None, Some(&expect))
+        );
+        let won = match (&left, &right) {
+            (Ok(_), Err(boss_jobs::port::JobsError::StepChanged { .. })) => a,
+            (Err(boss_jobs::port::JobsError::StepChanged { .. }), Ok(_)) => b,
+            _ => panic!("round {round}: exactly one tie lands: {left:?} {right:?}"),
+        };
+        let row = repo.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(row.metadata[EDGE_KEY], serde_json::json!(won));
+        sqlx::query("UPDATE steps SET metadata = $2 WHERE id = $1")
+            .bind(*step.id.inner().as_uuid())
+            .bind(&step.metadata)
+            .execute(&_db.pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// A PULL OF A STEP STILL NAMING ITS HOLDER'S FINISHED RUN KEEPS ITS
+/// REQUEST ONCE TIED (review 1ab829a7 F1, design 928cb553 D1). The claim
+/// keeps that edge, so the pull's own tie replaces a run, as a takeover
+/// does. What tells them apart is the claim's original: the tie judged
+/// its request and replaces the edge the claim left. No later write can,
+/// whatever it judged from reading the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_over_the_finished_run_a_claim_left_keeps_the_claims_request() {
+    use boss_jobs::agent_runs::EDGE_KEY;
+    use boss_jobs::agent_runs::claim_request::{CLAIM_REQUEST_KEY, tie_expectation};
+    let (db, repo, context, _) = fixture().await;
+    let step = context.validated_step.id;
+    let finished = uuid::Uuid::new_v4();
+    sqlx::query("UPDATE steps SET assignee_id = $2, metadata = metadata || $3 WHERE id = $1")
+        .bind(*step.inner().as_uuid())
+        .bind(ACTOR)
+        .bind(serde_json::json!({EDGE_KEY: finished}))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = http_app(&db, repo, as_a_fixture);
+    let request = uuid::Uuid::new_v4();
+    let (status, body) = claim_next(&app, request).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let original: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let claimed = original["claimed_step"]["metadata"].clone();
+    assert_eq!(claimed[EDGE_KEY], serde_json::json!(finished), "{claimed}");
+    assert_eq!(claimed[CLAIM_REQUEST_KEY], serde_json::json!(request));
+
+    let repo = PgJobs::new(db.pool.clone());
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("ops-runner"),
+    );
+    let put = async |run: uuid::Uuid, expect: Option<&serde_json::Value>| {
+        let patch = serde_json::json!({EDGE_KEY: run});
+        repo.merge_step_metadata_guarded_at(
+            &step,
+            patch.as_object().unwrap(),
+            &stamp,
+            None,
+            expect.and_then(serde_json::Value::as_object),
+        )
+        .await
+        .unwrap()
+        .metadata
+    };
+
+    // The pull's own tie, with what its original recorded.
+    let tied = uuid::Uuid::new_v4();
+    let stands = serde_json::Value::Object(tie_expectation(&original["claimed_step"]));
+    let row = put(tied, Some(&stands)).await;
+    assert_eq!(row[EDGE_KEY], serde_json::json!(tied));
+    assert_eq!(row[CLAIM_REQUEST_KEY], serde_json::json!(request), "{row}");
+    // Its re-send moves nothing.
+    let judged = serde_json::json!({CLAIM_REQUEST_KEY: request});
+    assert_eq!(put(tied, Some(&judged)).await, row);
+
+    // ANOTHER RUN, by a writer that read the tied step and judged all of
+    // it: the request is the pull's, and does not pass to that run.
+    let read = serde_json::json!({CLAIM_REQUEST_KEY: request, EDGE_KEY: tied});
+    let taken = put(uuid::Uuid::new_v4(), Some(&read)).await;
+    assert!(taken.get(CLAIM_REQUEST_KEY).is_none(), "{taken}");
+
+    // And over the claim as it stood, a writer that judged nothing.
+    sqlx::query("UPDATE steps SET metadata = $2 WHERE id = $1")
+        .bind(*step.inner().as_uuid())
+        .bind(&claimed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let blind = put(uuid::Uuid::new_v4(), None).await;
+    assert!(blind.get(CLAIM_REQUEST_KEY).is_none(), "{blind}");
 }

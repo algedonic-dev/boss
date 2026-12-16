@@ -1,29 +1,72 @@
 //! THE SHOP FLOOR (backlog 94c6ffd0): the region upstream of the dock,
 //! where a car is still being built — the runs in flight against the
-//! `robots:<model>` pools' capacity.
+//! robot slots the claim door draws.
 
 use super::*;
 
 /// THE FLOOR'S BOUND: how many runs may be BUILDING at once — the
-/// configured capacity of every active `robots:<model>` pool, summed,
-/// because a run's `building` claim reserves one slot of its pool and
-/// nothing else bounds a robot (backlog 3e927996; David, design a3c5e58a
-/// Q3). It summed the agents rows' `max_concurrent_runs` until that cap
-/// was retired. `None` when no robots pool is active, or when any has a
-/// capacity that is not a configured whole number of slots: a total that
-/// ignored one would draw a bound the claim door does not enforce.
-pub fn run_capacity(pools: &[crate::pools::PoolSpec]) -> Option<usize> {
-    let robots: Vec<_> = pools
+/// configured capacity of every active pool a run's robot slot is drawn
+/// from, summed, because a run's `building` claim reserves one slot there
+/// and nothing else bounds a robot (backlog 3e927996; David, design
+/// a3c5e58a Q3). It summed the agents rows' `max_concurrent_runs` until
+/// that cap was retired. `None` when no such pool is active, or when any
+/// has a capacity that is not a configured whole number of slots: a total
+/// that ignored one would draw a bound the claim door does not enforce.
+///
+/// WHICH POOLS is the claim door's own rule, asked once per agents row
+/// and not written again ([`crate::build_pool_draw::slot_pool`], backlog
+/// e97cb864). An account row counts when the agent it names draws it. A
+/// `robots:<class>` pool counts until every agent of that class draws an
+/// account instead: summed beside their accounts after that, it would add
+/// slots no claim takes. It still counts where no agents row names its
+/// class, and where one that names none may draw it by its run's model.
+/// So with no account row live this is the `robots:` pools' sum, agents
+/// read or not; with one live and the agents unread, whose slots moved is
+/// not known and there is no bound. A claimant with no agents row at all
+/// is not counted: no row here says one exists.
+pub fn run_capacity(
+    pools: &[crate::pools::PoolSpec],
+    agents: Option<&[crate::agents::AgentRow]>,
+) -> Option<usize> {
+    let active = |p: &&crate::pools::PoolSpec| p.status == crate::registry::WorkflowStatus::Active;
+    let agents = match agents {
+        Some(agents) => agents,
+        None if pools.iter().filter(active).all(|p| p.draws.is_empty()) => &[],
+        None => return None,
+    };
+    // Each classed agent's class pool, and the pool it draws. An agent
+    // the claim door refuses a slot draws none.
+    let classed: Vec<(String, Option<String>)> = agents
         .iter()
-        .filter(|p| {
-            p.status == crate::registry::WorkflowStatus::Active
-                && p.name.starts_with(crate::resources::ROBOTS_PREFIX)
+        .filter_map(|row| {
+            let class = row.model_class.as_deref()?;
+            let claimant = crate::flow_resources::Claimant {
+                agent: &row.id,
+                class,
+            };
+            Some((
+                crate::resources::robot_pool(class),
+                crate::build_pool_draw::slot_pool(claimant, pools).ok(),
+            ))
         })
         .collect();
-    if robots.is_empty() {
+    let by_model = classed.len() < agents.len();
+    let counted: Vec<_> = pools
+        .iter()
+        .filter(active)
+        .filter(|p| {
+            let drawn = classed
+                .iter()
+                .any(|(_, drawn)| drawn.as_deref() == Some(p.name.as_str()));
+            let class_pool = p.name.starts_with(crate::resources::ROBOTS_PREFIX);
+            let has_agents = classed.iter().any(|(pool, _)| *pool == p.name);
+            drawn || (class_pool && (!has_agents || (by_model && !p.models.is_empty())))
+        })
+        .collect();
+    if counted.is_empty() {
         return None;
     }
-    robots
+    counted
         .iter()
         .map(|p| match &p.capacity {
             crate::pools::PoolCapacity::Configured { amount } => {
@@ -113,7 +156,7 @@ pub(super) fn shop_floor(inputs: &RegionInputs<'_>, w: &Windows, out: &[OutRail]
         .collect();
     let unreported = finished_at.len();
     // HOLDING A SLOT: an open run whose `building` is not done. That
-    // claim is the one a `robots:<model>` pool counts, so it is what the
+    // claim is the one a robot slot's pool counts, so it is what the
     // bound is read against; a run handed to its gate, or finished and
     // unreported, has given its slot back (backlog 3e927996).
     let building: Vec<&&(Job, Vec<Step>)> = in_flight
@@ -561,22 +604,142 @@ mod tests {
         let two = json!({"state": "configured", "amount": "2"});
         let unknown = json!({"state": "unknown"});
         assert_eq!(
-            run_capacity(&[
-                pool("robots:opus", six.clone()),
-                pool("robots:sol", two),
-                pool("vcpu", json!({"state": "configured", "amount": "64"})),
-            ]),
+            run_capacity(
+                &[
+                    pool("robots:opus", six.clone()),
+                    pool("robots:sol", two),
+                    pool("vcpu", json!({"state": "configured", "amount": "64"})),
+                ],
+                None
+            ),
             Some(8)
         );
         assert_eq!(
-            run_capacity(&[pool("robots:opus", six), pool("robots:sol", unknown)]),
+            run_capacity(
+                &[pool("robots:opus", six), pool("robots:sol", unknown)],
+                None
+            ),
             None
         );
         assert_eq!(
-            run_capacity(&[pool("vcpu", json!({"state": "unknown"}))]),
+            run_capacity(&[pool("vcpu", json!({"state": "unknown"}))], None),
             None
         );
-        assert_eq!(run_capacity(&[]), None);
+        assert_eq!(run_capacity(&[], None), None);
+    }
+
+    fn slots(name: &str, capacity: serde_json::Value, draws: &[&str]) -> crate::pools::PoolSpec {
+        serde_json::from_value(json!({"name": name, "version": 1, "status": "active",
+            "unit": "slot", "kind": "flow", "shape": "capacity", "capacity": capacity,
+            "draws": draws}))
+        .unwrap()
+    }
+
+    fn of(amount: &str) -> serde_json::Value {
+        json!({"state": "configured", "amount": amount})
+    }
+
+    fn agent(id: &str, class: Option<&str>) -> crate::agents::AgentRow {
+        serde_json::from_value(json!({"id": id, "display_name": id, "default_model": "m",
+            "model_class": class, "aliases": []}))
+        .unwrap()
+    }
+
+    /// THE BOUND IS THE SLOTS THE CLAIM DOOR DRAWS (backlog e97cb864, F4
+    /// of car f06a32e4's review): an account row that names an agent adds
+    /// its slots, and a class pool counts until the last agent of its
+    /// class has an account of its own, so no slot is counted twice.
+    #[test]
+    fn the_run_capacity_counts_an_agents_slots_where_the_claim_door_draws_them() {
+        let opus = slots("robots:opus", of("6"), &[]);
+        let sol = slots("robots:sol", of("8"), &[]);
+        let a = slots("account:anthropic:claude-a", of("3"), &["agent-claude"]);
+        let b = slots("account:anthropic:claude-b", of("2"), &["agent-claude-b"]);
+        let codex = slots("account:openai:codex-1", of("4"), &["agent-codex"]);
+        let fleet = [
+            agent("agent-claude", Some("opus")),
+            agent("agent-claude-b", Some("opus")),
+            agent("agent-codex", Some("sol")),
+        ];
+        let bound = |pools: &[&crate::pools::PoolSpec]| {
+            let pools: Vec<_> = pools.iter().map(|p| (*p).clone()).collect();
+            run_capacity(&pools, Some(&fleet))
+        };
+        assert_eq!(bound(&[&opus, &sol]), Some(14), "no account row, no change");
+        // Claude B still draws the class pool beside Claude A's account.
+        assert_eq!(bound(&[&opus, &sol, &a]), Some(17));
+        // Both opus agents moved: nobody draws robots:opus any more.
+        assert_eq!(bound(&[&opus, &sol, &a, &b]), Some(13));
+        assert_eq!(bound(&[&opus, &sol, &a, &b, &codex]), Some(9));
+        // So retiring the class pools changes nothing.
+        assert_eq!(bound(&[&a, &b, &codex]), Some(9));
+        // A row naming nobody is drawn by nobody; a retired one is no row.
+        let idle = slots("account:openai:idle", of("5"), &[]);
+        assert_eq!(bound(&[&opus, &sol, &idle]), Some(14));
+        let mut retired = a.clone();
+        retired.status = crate::registry::WorkflowStatus::Retired;
+        assert_eq!(bound(&[&opus, &sol, &retired]), Some(14));
+    }
+
+    /// What the claim door refuses or reads past is not a slot, and what
+    /// cannot be read draws no bound.
+    #[test]
+    fn the_run_capacity_counts_no_slot_the_claim_door_would_not_grant() {
+        let opus = slots("robots:opus", of("6"), &[]);
+        let sol = slots("robots:sol", of("8"), &[]);
+        let unknown = json!({"state": "unknown"});
+        let a = slots("account:anthropic:claude-a", of("3"), &["agent-claude"]);
+        let claude = agent("agent-claude", Some("opus"));
+        let codex = agent("agent-codex", Some("sol"));
+        let fleet = [claude.clone(), codex.clone()];
+        // Two rows naming one agent: every run of it is refused.
+        let second = slots("account:anthropic:second", of("3"), &["agent-claude"]);
+        assert_eq!(
+            run_capacity(
+                &[opus.clone(), sol.clone(), a.clone(), second],
+                Some(&fleet)
+            ),
+            Some(8)
+        );
+        // An agent with no row, or no class, is no claimant of an account:
+        // the row moves nobody, and its runs are metered by their model.
+        let mut served = opus.clone();
+        served.models = vec!["opus-5-5".into()];
+        let pools = [served.clone(), sol.clone(), a.clone()];
+        assert_eq!(
+            run_capacity(&pools, Some(std::slice::from_ref(&codex))),
+            Some(14)
+        );
+        let unclassed = agent("agent-claude", None);
+        assert_eq!(
+            run_capacity(&pools, Some(&[unclassed, codex.clone()])),
+            Some(14)
+        );
+        // Beside a moved agent of the class, one that records no class may
+        // still draw the class pool by its run's model.
+        let other = agent("agent-other", None);
+        assert_eq!(
+            run_capacity(&pools, Some(&[claude.clone(), codex, other])),
+            Some(17)
+        );
+        // An account's capacity nobody knows, and a class pool's one that
+        // is still drawn, are no bound; one nobody draws hides nothing.
+        let dark = slots(
+            "account:anthropic:claude-a",
+            unknown.clone(),
+            &["agent-claude"],
+        );
+        assert_eq!(run_capacity(&[sol.clone(), dark], Some(&fleet)), None);
+        let dark_sol = slots("robots:sol", unknown.clone(), &[]);
+        assert_eq!(run_capacity(&[a.clone(), dark_sol], Some(&fleet)), None);
+        let dark_opus = slots("robots:opus", unknown, &[]);
+        assert_eq!(
+            run_capacity(&[a.clone(), dark_opus, sol.clone()], Some(&fleet)),
+            Some(11)
+        );
+        // Whose slots moved is read off the agents rows: unread, with an
+        // account row live, there is no bound to state.
+        assert_eq!(run_capacity(&[opus, sol, a], None), None);
     }
 
     /// A run that handed its car to the gate finished building and gave

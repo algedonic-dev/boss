@@ -37,6 +37,7 @@ fn one_fact_selection() -> Selection<'static> {
         payload_keys: &["name"],
         metadata_keys: &[],
         witness_keys: &[],
+        doubled_kinds: &[],
     }
 }
 async fn one_fact(db: &TestDb) {
@@ -113,6 +114,7 @@ async fn a_tail_never_advances_through_a_partial_original_producer_group() {
         payload_keys: &["id", "status"],
         metadata_keys: &[],
         witness_keys: &[],
+        doubled_kinds: &[],
     };
     assert!(
         projection_tail::read(&db.pool, 0, 1024, read(), fixture())
@@ -156,6 +158,7 @@ async fn a_native_tail_preserves_raw_decimal_text_and_progress_across_unrelated_
         payload_keys: &["name", "capacity", "metadata"],
         metadata_keys: &["waiting_on"],
         witness_keys: &[],
+        doubled_kinds: &[],
     };
     let batch = projection_tail::read(&db.pool, 0, 1, read(), fixture())
         .await
@@ -192,4 +195,124 @@ async fn a_native_tail_preserves_raw_decimal_text_and_progress_across_unrelated_
             .await
             .is_err()
     );
+}
+
+// A batch over the byte bound (backlog 8a808611). Until then the tail
+// refused it, and its caller asked for the same rows from the same cursor
+// every five seconds: `/api/claims` stood still for hours on five station
+// claims of 2.1 MB each. Each fixture is written the way a producer writes
+// one, through the outbox, so its groups are the relay's own.
+
+/// One producer transaction of `members` facts, each naming itself in
+/// `text` and padded to `bytes`; answers its event ids in order.
+async fn producer_group(db: &TestDb, members: usize, bytes: usize) -> Vec<uuid::Uuid> {
+    let mut tx = db.pool.begin().await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..members {
+        let event = boss_core::event::Event::new(
+            "jobs",
+            "jobs.job.updated",
+            serde_json::json!({"text":"x".repeat(bytes)}),
+            chrono::Utc::now(),
+        );
+        boss_events::outbox::record_event_in_tx(&mut tx, &event)
+            .await
+            .unwrap();
+        ids.push(event.id);
+    }
+    tx.commit().await.unwrap();
+    ids
+}
+async fn relay(db: &TestDb) {
+    let bus: std::sync::Arc<dyn boss_core::port::EventBus> = boss_testing::RecordingEventBus::new();
+    while boss_events::outbox::drain_outbox_once(&db.pool, &bus, 500)
+        .await
+        .unwrap()
+        .delivered
+        > 0
+    {}
+}
+fn text_selection() -> Selection<'static> {
+    Selection {
+        source: "jobs",
+        kinds: &["jobs.job.updated"],
+        payload_keys: &["text"],
+        metadata_keys: &[],
+        witness_keys: &[],
+        doubled_kinds: &[],
+    }
+}
+/// Read from the start to the head, as the caller does: each read begins
+/// where the last one ended. Answers each step's event ids.
+async fn steps_to_the_head(db: &TestDb) -> Vec<Vec<uuid::Uuid>> {
+    let (mut after, mut steps) = (0, Vec::new());
+    loop {
+        let tail = projection_tail::read(&db.pool, after, 1024, text_selection(), fixture())
+            .await
+            .unwrap_or_else(|why| panic!("stopped at {after}: {why}"));
+        assert!(tail.through > after, "a read from {after} made no progress");
+        assert!(
+            tail.facts
+                .iter()
+                .all(|f| f.seq > after && f.seq <= tail.through)
+        );
+        steps.push(tail.facts.iter().map(|f| f.event_id).collect());
+        after = tail.through;
+        if after == tail.observed_head {
+            return steps;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stretch_over_the_byte_bound_is_read_in_steps_of_whole_groups() {
+    let db = TestDb::new().await;
+    let mut groups = Vec::new();
+    for _ in 0..6 {
+        groups.push(producer_group(&db, 3, 700_000).await);
+    }
+    relay(&db).await;
+    // 2.1 MB a group: three fit under 8 MiB and a fourth does not.
+    assert_eq!(
+        steps_to_the_head(&db).await,
+        vec![groups[..3].concat(), groups[3..].concat()],
+        "whole groups, every fact once, in the log's order"
+    );
+}
+
+#[tokio::test]
+async fn one_group_over_the_byte_bound_by_itself_is_read_alone_and_whole() {
+    let db = TestDb::new().await;
+    let before = producer_group(&db, 1, 10).await;
+    let heavy = producer_group(&db, 10, 900_000).await;
+    let after = producer_group(&db, 2, 10).await;
+    relay(&db).await;
+    assert_eq!(
+        steps_to_the_head(&db).await,
+        vec![before, heavy, after],
+        "the heavy group rides alone, and nothing is skipped or read twice"
+    );
+}
+
+/// The second size check: the bodies are tiny, but every member carries
+/// its group's whole roster, so two groups of 330 weigh over 8 MiB.
+#[tokio::test]
+async fn original_evidence_over_the_byte_bound_cuts_the_batch_too() {
+    let db = TestDb::new().await;
+    let first = producer_group(&db, 330, 10).await;
+    let second = producer_group(&db, 330, 10).await;
+    relay(&db).await;
+    assert_eq!(steps_to_the_head(&db).await, vec![first, second]);
+}
+
+/// The ordinary case is still one read.
+#[tokio::test]
+async fn a_batch_under_the_byte_bound_is_read_at_once() {
+    let db = TestDb::new().await;
+    let mut groups = Vec::new();
+    for _ in 0..4 {
+        groups.push(producer_group(&db, 3, 1_000).await);
+    }
+    relay(&db).await;
+    assert_eq!(steps_to_the_head(&db).await, vec![groups.concat()]);
 }

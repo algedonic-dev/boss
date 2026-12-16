@@ -3,9 +3,10 @@
 
 use super::*;
 
+use crate::audience::{self, Authority, Holder};
 use crate::conditional_completion::CompletionOutcome;
 
-const NOMINATION_REQUESTED: &str = "nomination_requested";
+const NOMINATION_REQUESTED: &str = crate::human_only::NOMINATION_KEY;
 
 // A proxy may name the person it represents; an agent is itself the CPU.
 // Both create and update use this same predicate and record attribution
@@ -348,6 +349,26 @@ pub(super) async fn add_step<R: JobsRepository + 'static, B: EventBus + 'static>
             )
                 .into_response();
         }
+    }
+
+    let parent_route_wait = crate::station_returns::HELD_FOR_PARENT_ROUTE;
+    if step.metadata.get(parent_route_wait).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            format!("{parent_route_wait} is written by the station return transaction"),
+        )
+            .into_response();
+    }
+
+    // A posted step holds no value its kind refuses, whatever its status
+    // (backlog e9e1bdcb): the schema check below runs only on a step born
+    // completed, and an open one is stored and evented all the same.
+    if let Some(refusal) = refuse_values(state.step_registry.refused_values(
+        &step.kind,
+        &step.metadata,
+        |_| true,
+    )) {
+        return refusal;
     }
 
     // Ensure the step belongs to this job.
@@ -1133,6 +1154,76 @@ pub(super) async fn complete_step_if<R: JobsRepository + 'static, B: EventBus + 
     .await
 }
 
+/// `POST /api/jobs/{id}/steps/{step_id}/admit` — HAND THE PACKET TO THE
+/// STATION its ready `at-station` step names (backlog 074cb7c8, approved
+/// by David 2026-12-05). The station's frame is admitted onto the packet
+/// and the step goes active in one transaction; a retry answers the same
+/// frame. 200 `{"admitted": frame}`; 409 `{"refused": why}` when the
+/// station cannot take it, the reason recorded on the step, which stays
+/// ready. Gated like every step write: (Update, step), scoped to the packet.
+pub(super) async fn hand_off_to_station<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path((id, step_id_str)): Path<(String, String)>,
+    CurrentUser(user): CurrentUser,
+) -> Response {
+    let scope = match state.policy.ask(&user, controls::UPDATE_STEP).await {
+        Ok(Decision::Deny { reason }) => return (StatusCode::FORBIDDEN, reason).into_response(),
+        Ok(Decision::Allow { scope }) => scope,
+        Err(e) => return e.into_response(),
+    };
+    let job_id = match super::jobs::resolve_path_job_id(&state, &id).await {
+        Ok(job_id) => job_id,
+        Err(refusal) => return refusal,
+    };
+    let Some(step_id) = parse_step_id(&step_id_str) else {
+        return step_not_found();
+    };
+    let step = match state.jobs.get_step(&step_id).await {
+        Ok(Some(step)) if step.job_id == job_id => step,
+        Ok(_) => return step_not_found(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let job = match state.jobs.get_job(&job_id).await {
+        Ok(job) => job,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if !step_writable(&user, &scope, job.as_ref(), &step) {
+        return (
+            StatusCode::FORBIDDEN,
+            "this grant does not reach the packet this step belongs to",
+        )
+            .into_response();
+    }
+    let actor = user
+        .ambient_actor()
+        .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
+    let stamp = state.publisher.stamp_with_actor(actor).await;
+    match state
+        .jobs
+        .hand_off_to_station_at(&job_id, step_id, &stamp)
+        .await
+    {
+        Ok(crate::station_frames::HandOff::Admitted(frame)) => {
+            Json(serde_json::json!({ "admitted": frame })).into_response()
+        }
+        Ok(crate::station_frames::HandOff::Refused(why)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "refused": why })),
+        )
+            .into_response(),
+        Err(crate::port::JobsError::SelectionConflict(why)) => {
+            (StatusCode::CONFLICT, why).into_response()
+        }
+        Err(crate::port::JobsError::NotFound(_) | crate::port::JobsError::StepNotFound(_)) => {
+            step_not_found()
+        }
+        Err(crate::port::JobsError::OverBudget(why)) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, why.to_string()).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutomaticNomination {
@@ -1146,6 +1237,124 @@ pub(super) struct AutomaticNomination {
 pub(super) enum StepWriteCondition {
     Completion(crate::conditional_completion::CompletionRequest),
     Nomination(serde_json::Value),
+}
+
+/// Returns whether this write judged a review, so the metadata door can
+/// carry the version of the step it judged into its merge.
+async fn judge_review_nomination<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    job: Option<&Job>,
+    step: &Step,
+    holder: &str,
+) -> Result<bool, Response> {
+    use crate::eligibility::{self, NotOffered, RunFact};
+
+    // Use the active agent-block fallback for older car steps. A missing
+    // or unreadable active row leaves their review rule unknown. New
+    // steps with the predicate on their own row need no workflow read.
+    let resolved;
+    let step = if !eligibility::is_review(step)
+        && step.spec_slug.is_some()
+        && crate::agent_spec::projected(&step.metadata).is_none()
+        && let Some(job) = job.filter(|job| job.kind == crate::regions::CAR_KIND)
+        && let Some(registry) = &state.kind_registry
+    {
+        let active = registry.get_active(&job.kind).await.map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("reading the active workflow for {} failed: {error}", job.id),
+            )
+                .into_response()
+        })?;
+        resolved = crate::agent_spec::resolved(step, Some(&active));
+        &resolved
+    } else {
+        step
+    };
+    let not_the_reviewer = eligibility::declares(step, eligibility::Predicate::NotTheReviewer);
+    if !eligibility::is_review(step) && !not_the_reviewer {
+        return Ok(false);
+    }
+    let job = job.ok_or_else(step_not_found)?;
+
+    // The nominee's seat is resolved by id or alias, as at claim time.
+    // A failed registry or latest-green read cannot establish independence.
+    let holder = holder.trim();
+    let agent = match &state.agent_budget {
+        Some(door) => door.caller_row(holder).await.map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("agents registry could not answer for {holder}: {error}"),
+            )
+                .into_response()
+        })?,
+        None => None,
+    };
+    let is_holder = |id: &str| {
+        id == holder
+            || agent
+                .as_ref()
+                .is_some_and(|row| row.id == id || row.aliases.iter().any(|alias| alias == id))
+    };
+    // NOT THE REVIEWER (backlog 74515a2c, design efb0e44d D2/D4): the
+    // claim door's predicate, judged before any assignment is recorded.
+    if not_the_reviewer {
+        let reviewers = super::release::reviewers_for_release(state, job)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "reading the release review history for {} failed: {error}",
+                        job.id
+                    ),
+                )
+                    .into_response()
+            })?;
+        let is_reviewer = |id: &str| {
+            id.eq_ignore_ascii_case(holder)
+                || agent.as_ref().is_some_and(|row| {
+                    row.id.eq_ignore_ascii_case(id)
+                        || row
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(id))
+                })
+        };
+        if let Some(refused) = eligibility::reviewer_refusal(step, &reviewers, is_reviewer) {
+            let body = super::stations::reviewer_refusal_body(refused, step, holder);
+            return Err((StatusCode::FORBIDDEN, Json(body)).into_response());
+        }
+    }
+    if !eligibility::is_review(step) {
+        return Ok(true);
+    }
+    let run_agents = super::stations::review_run_agents(state.jobs.as_ref(), [job])
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("reading the latest green for {} failed: {error}", job.id),
+            )
+                .into_response()
+        })?;
+    let run_agent = run_agents.get(&job.id.to_string()).map(String::as_str);
+    let refused = eligibility::review_refusal(job, step, RunFact::Read(run_agent), is_holder);
+    let mut body = match refused {
+        None => return Ok(true),
+        Some(NotOffered::IsLatestEditor(editor)) => serde_json::json!({
+            "error": "the car's latest editor cannot be assigned its review",
+            "latest_editor": editor.actor,
+            "latest_editor_from": editor.source.as_str(),
+        }),
+        Some(NotOffered::NoEditorRecorded) => serde_json::json!({
+            "error": "this car records no editor, so no seat may be assigned its review",
+        }),
+    };
+    body["step_id"] = serde_json::json!(step.id);
+    body["holder"] = serde_json::json!(holder);
+    body["rule"] = serde_json::json!("not-latest-editor");
+    Err((StatusCode::FORBIDDEN, Json(body)).into_response())
 }
 
 /// Commits the one nomination record and its holder together. A
@@ -1359,29 +1568,15 @@ pub(super) async fn update_step_with_condition<
             && let Some(target) = body.get("assignee_id").and_then(serde_json::Value::as_str)
         {
             let requested = old.metadata.get(NOMINATION_REQUESTED);
-            let requested_actor = requested
-                .and_then(|v| v.get("assignee_id"))
-                .and_then(serde_json::Value::as_str);
-            let date = |v: Option<&serde_json::Value>| {
-                v.and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            };
-            let requested_at = date(requested.and_then(|v| v.get("at")));
-            let released_at = date(
-                old.metadata
-                    .get(crate::step_release::KEY)
-                    .and_then(|v| v.get("at")),
-            );
-            let intent_stands = requested_actor.is_some_and(|id| !id.trim().is_empty())
-                && match (requested_at, released_at) {
-                    (Some(requested), Some(released)) => requested >= released,
-                    _ => true,
-                };
+            // The one reading of "the nomination still stands", shared
+            // with the dispatcher's run-close release (item 740b25b2).
+            let standing =
+                crate::step_release::standing_nomination(&old.metadata, NOMINATION_REQUESTED);
             if old
                 .assignee_id
                 .as_deref()
                 .is_some_and(|holder| !holder.trim().is_empty() && holder != target)
-                || (intent_stands && requested_actor != Some(target))
+                || standing.is_some_and(|actor| actor != target)
             {
                 return Some((StatusCode::CONFLICT, Json(serde_json::json!({
                 "code":crate::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED,
@@ -1891,6 +2086,43 @@ pub(super) async fn update_step_with_condition<
             .into_response();
     }
 
+    // A STEP ASKED OF A PERSON IS THEIRS TO ANSWER (backlog bf04cfca).
+    // `boss step ask-human` lets an agent put a step in a person's queue
+    // with an ask, and until this guard the same agent could then flip
+    // it — or move it out of the person's queue and flip it, two writes.
+    // So while the ask stands (`human_only::asked_person`, read off the
+    // STORED row), leaving the open states and moving the holder are a
+    // person's acts. The person's hand-back is the second: a person
+    // clearing the holder ends the ask, and the step is its station's
+    // again. Judged by the roster on the id that signed the write, as the
+    // human-only completion is; the passkey stays the protocol's.
+    if let Some(asked) = crate::human_only::asked_person(&old) {
+        let mut moved: Vec<String> = Vec::new();
+        if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+            moved.push("status".to_string());
+        }
+        if step.assignee_id.as_deref().map(str::trim) != Some(asked) {
+            moved.push("assignee_id".to_string());
+        }
+        if !moved.is_empty()
+            && let Err(why) =
+                crate::human_only::person_check(state.roster.as_deref(), &user.id).await
+        {
+            let door = if condition.is_some() {
+                format!("POST /api/jobs/{job_id}/steps/{step_id}/complete-if")
+            } else {
+                format!("PUT /api/jobs/{job_id}/steps/{step_id}")
+            };
+            return (
+                StatusCode::FORBIDDEN,
+                Json(crate::human_only::asked_refusal_body(
+                    &old, asked, &door, &user.id, &why, &moved,
+                )),
+            )
+                .into_response();
+        }
+    }
+
     // A TERMINAL ROW IS FROZEN, AND SAYING SO IS THE POINT.
     //
     // Both adapters refuse to write `status`, `completed_on` and
@@ -2098,6 +2330,35 @@ pub(super) async fn update_step_with_condition<
     // stamps" could only be believed. It rides the `jobs.step.completed`
     // marker below, for a step that requires more than a session.
     let mut completion_assured: Option<serde_json::Value> = None;
+    // A RELEASE STEP ENDS ONLY ON ITS RELEASE (backlog 74515a2c, review
+    // 7837c8b1 A2, 2026-12-15). A held, stopped and reserved one went to
+    // `completed` with no release by this PUT (204) and by complete-if
+    // (200), so the next phase would have read a release nobody made.
+    // Judged on the row as it is about to be written; the version guard
+    // on the write refuses a hold that lands in between.
+    if is_leaving_open
+        && let Some(job) = parent_job
+            .as_ref()
+            .filter(|job| is_separate_car_release(&old, Some(job)))
+    {
+        // The refusal speaks of the row as it stands, not as this write
+        // would leave it: who holds the step decides what comes next.
+        let mut judged = step.clone();
+        judged.status = old.status;
+        judged.assignee_id = old.assignee_id.clone();
+        let judge = |car: &serde_json::Value| {
+            crate::car_release::ends_on_its_release(car, &car["steps"][0])
+        };
+        if judge(&car_of_one_step(job, &judged)).is_err()
+            && let Err(why) = judge(&car_around_step(&state, job, &judged).await)
+        {
+            return (
+                StatusCode::CONFLICT,
+                format!("boss release: REFUSED — {why}"),
+            )
+                .into_response();
+        }
+    }
     if is_leaving_open {
         let floor = state
             .step_registry
@@ -2198,6 +2459,17 @@ pub(super) async fn update_step_with_condition<
                     .into_response();
             }
         }
+    }
+
+    // Both direct assignment and atomic nomination arrive here. Judge a
+    // new holder on the stored protocol before the row-version write.
+    // A holder already named, or a release to nobody, needs no new fact.
+    if let Some(assignee) = step.assignee_id.as_deref()
+        && old.assignee_id.as_deref() != Some(assignee)
+        && let Err(refusal) =
+            judge_review_nomination(&state, parent_job.as_ref(), &old, assignee).await
+    {
+        return refusal;
     }
 
     // A STAMP DIES WHEN THE SHAPE IT SIGNED LEAVES THE STEP (design
@@ -2772,97 +3044,16 @@ pub(super) async fn update_step_with_condition<
 
     // Marker events for downstream consumers — informational
     // duplicates of state already in STEP_UPDATED. Rebuild ignores.
+    // Built by the one builder every completer shares (backlog
+    // 7a49a749); the parent job was read before the write, and the
+    // step update doesn't touch the job row.
     if old.status != StepStatus::Completed && step.status == StepStatus::Completed {
-        let mut completed = serde_json::json!({
-            "job_id": job_id.to_string(),
-            "step_id": step_id.to_string(),
-        });
-        // NOT a duplicate of row state, unlike the rest of this marker:
-        // what the completion's assurance stood on — the request's
-        // ticket, or the stamps named here — is a fact of this request
-        // that no column holds (design 1ce67f7e). Present only for a
-        // step that requires more than a session; the rebuild reads
-        // nothing from it.
-        if let (Some(assured), Some(payload)) = (&completion_assured, completed.as_object_mut()) {
-            payload.insert("assured".into(), assured.clone());
-        }
-        step_events.push(stamp.event(events::STEP_COMPLETED, completed));
-
-        // Dispatcher routing: rules in infra/dispatcher/rules/
-        // listen on `step.done.<kind>` so each StepType's side
-        // effects can be declared as a rule without a giant `match`
-        // in the subscriber. Payload mirrors the simulator's
-        // in-process SimEventBus shape so handlers don't fork by
-        // source — subject_kind / subject_id come from the parent
-        // Job so every handler has the Subject identity without an
-        // extra fetch. (Read before the write; the step update
-        // doesn't touch the job row.)
-        if !step.kind.is_empty() {
-            let (subject_kind, subject_id, workflow_kind, job_owner_id) =
-                if let Some(job) = &parent_job {
-                    (
-                        boss_core::primitives::Subject::kind(&job.subject).to_string(),
-                        boss_core::primitives::Subject::id(&job.subject).to_string(),
-                        job.kind.clone(),
-                        job.owner_id.clone(),
-                    )
-                } else {
-                    (String::new(), String::new(), String::new(), String::new())
-                };
-            step_events.push(stamp.event(
-                &format!("step.done.{}", step.kind),
-                serde_json::json!({
-                    "job_id": job_id.to_string(),
-                    "step_id": step_id.to_string(),
-                    "kind": step.kind,
-                    "subject_kind": subject_kind,
-                    "subject_id": subject_id,
-                    // The parent job's kind, always present ("" when the
-                    // job could not be read, like the subject fields): a
-                    // `spec_slug` repeats across workflows, and the
-                    // ledger's projection `when` picks ONE workflow's step
-                    // out of `step.done.task` by this (backlog a40541cb).
-                    "workflow_kind": workflow_kind,
-                    // The parent job's owner ("" when unread): the
-                    // person a `notify_on_done` step's wait-is-over
-                    // signal reaches when the step names no role. The
-                    // step's own audience says who EXECUTES it — for a
-                    // pr-train that is the conductor since v2 — and the
-                    // one waiting on the packet is its owner. Without
-                    // this, v2 silenced every train's done: signal for
-                    // a week (backlog 58f0b536).
-                    "job_owner_id": job_owner_id,
-                    "completed_on": step.completed_on,
-                    "metadata": step.metadata,
-                    // `notify_on_done` and `spec_slug` are BOTH hoisted
-                    // to the payload root, and BOTH always present, for
-                    // one reason: the dispatcher expr binder resolves
-                    // flat top-level identifiers only, and an absent
-                    // identifier is a PredicateFailed → Retry →
-                    // dead-letter storm, not a quiet false.
-                    //
-                    // `notify_on_done` defaults false; the
-                    // notify-on-step-done-marked rule (migration 106)
-                    // matches it.
-                    //
-                    // `spec_slug` is the step's stable slug, defaulting
-                    // to "" when the step has none (an ad-hoc step, or
-                    // one materialized before the column existed). It is
-                    // WHICH step of a kind completed: every step of a
-                    // pr-train is `kind = "task"`, so `step.done.task`
-                    // alone cannot tell `merged` from `deployed` from
-                    // `ci`, and a rule that must — `spec_slug ==
-                    // "merged"` — reads it here rather than digging into
-                    // the nested `metadata` the binder cannot reach.
-                    "notify_on_done": step
-                        .metadata
-                        .get("notify_on_done")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    "spec_slug": step.spec_slug.clone().unwrap_or_default(),
-                }),
-            ));
-        }
+        step_events.extend(events::step_completion_markers(
+            &stamp,
+            parent_job.as_ref(),
+            &step,
+            completion_assured.as_ref(),
+        ));
     }
 
     // Assignment is a routable fact. The ready-path notification fires
@@ -2933,6 +3124,22 @@ pub(super) async fn update_step_with_condition<
                 status_word(old.status),
                 status_word(step.status)
             ),
+        )
+            .into_response();
+    }
+
+    // A HAND-OFF COMPLETES ONLY ON ITS STATION'S RETURN (074cb7c8). An
+    // `at-station` step completed here would resume the parent with no
+    // outcome and leave the station's frame open behind it; the frame's
+    // return is its one completer (`return_station_frame_at`).
+    if old.kind == crate::station_frames::AT_STATION
+        && step.status == StepStatus::Completed
+        && old.status != StepStatus::Completed
+    {
+        return (
+            StatusCode::CONFLICT,
+            "an at-station step completes only when its station's frame returns; hand it off \
+             with POST /api/jobs/{id}/steps/{step}/admit and complete the station's own steps",
         )
             .into_response();
     }
@@ -3201,6 +3408,20 @@ async fn settle_after_step_write<R: JobsRepository + 'static, B: EventBus + 'sta
             Err(crate::registry::WorkflowError::NotFound(_)) => None,
             Err(e) => return Err(settle_not_read(job_id, &pinned_protocol(job), &e)),
         };
+        // A frame that returned completed its hand-off step, so the
+        // protocol's next steps may now be ready: readiness runs again.
+        if return_station_frames(state, job_id, pinned.as_ref(), settling, actor).await?
+            && let Err(e) = reevaluate_reported(state, job, actor).await
+        {
+            return Err(readiness_not_run(job_id, &e));
+        }
+        // The open frames' own readiness (backlog e922df39), AFTER any
+        // return: a returned frame's steps are skipped, not promoted, and
+        // a return that completed a hand-off inside an outer frame may
+        // ready that frame's next step.
+        if let Err(e) = reevaluate_station_frames(state, job, pinned.as_ref(), actor).await {
+            return Err(readiness_not_run(job_id, &e));
+        }
         if let Some(spec) = pinned {
             let resent_steps = match settling {
                 Settling::Resent => Some(state.jobs.list_steps(job_id).await.map_err(|e| {
@@ -3524,18 +3745,162 @@ pub(super) fn contract_refusal(job: &Job, why: &anyhow::Error) -> Response {
 /// written, so the caller must not read this as "nothing happened" —
 /// nor, as the 204 it replaced let them, as "the packet closed"
 /// (backlog 29a7ea09).
-fn close_not_written(job_id: &boss_core::job::JobId, e: &crate::port::JobsError) -> Response {
-    tracing::error!(job_id = %job_id, error = %e, "step written, but its job close failed");
-    // A close the event bound refused (backlog 4f8783fb) is a packet too
-    // large to close. The 413 response names the reviewed migration
-    // needed to externalise existing values.
+/// A STATION FRAME RETURNS ON ITS TERMINAL (backlog 074cb7c8, design
+/// ac03ddee D4). A frame's steps are appended after the packet's own
+/// protocol, so the packet's terminal lookup never sees them and their
+/// completion closed nothing and returned nothing: the frame stayed open
+/// with its other terminal pending. A completed step past the packet's
+/// own protocol now asks the repository to return its frame, which
+/// answers `None` for a step that is no frame's terminal; a re-send asks
+/// again for every such step, innermost first, so a return a failed
+/// answer left owed is finished by the same request. Steps of the
+/// packet's own protocol pay nothing.
+async fn return_station_frames<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job_id: &boss_core::job::JobId,
+    pinned: Option<&crate::registry::WorkflowSpec>,
+    settling: Settling,
+    actor: &boss_core::actor::ActorId,
+) -> Result<bool, Response> {
+    let own_steps = pinned.map_or(0, |spec| spec.steps.len());
+    let past_own = |sort_order: i32| usize::try_from(sort_order).is_ok_and(|at| at >= own_steps);
+    let written = match settling {
+        Settling::Wrote {
+            sort_order,
+            completed: true,
+        } if past_own(sort_order) => Some(sort_order),
+        Settling::Resent => None,
+        Settling::Wrote { .. } => return Ok(false),
+    };
+    let mut steps = state.jobs.list_steps(job_id).await.map_err(|e| {
+        readiness_not_run(
+            job_id,
+            &format!("reading the steps to return a station frame failed: {e}"),
+        )
+    })?;
+    steps.retain(|step| {
+        step.status == StepStatus::Completed
+            && past_own(step.sort_order)
+            && written.is_none_or(|at| step.sort_order == at)
+    });
+    if steps.is_empty() {
+        return Ok(false);
+    }
+    steps.sort_by_key(|step| std::cmp::Reverse(step.sort_order));
+    let stamp = state.publisher.stamp_with_actor(actor.clone()).await;
+    let mut returned = Vec::new();
+    for step in &steps {
+        if let Some(popped) = state
+            .jobs
+            .return_station_frame_at(job_id, step.id, &stamp)
+            .await
+            .map_err(|e| frame_not_returned(job_id, step.id, &e))?
+        {
+            returned.push(popped.frame_id);
+        }
+    }
+    release_returned_frames_holds(state, job_id, &returned, actor).await;
+    Ok(!returned.is_empty())
+}
+
+/// The calendar half of the returns above (backlog debd5560): the steps
+/// each returned frame skipped hand their holds back
+/// ([`crate::calendar_hook::after_frame_returned`]). Run on a first
+/// return and on every retry that reads a recorded one, so a release the
+/// calendar refused is settled by the next re-send. Best-effort, as every
+/// release is: the frames have returned, so a read that fails here is
+/// logged and left for that retry.
+async fn release_returned_frames_holds<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job_id: &boss_core::job::JobId,
+    returned: &[uuid::Uuid],
+    actor: &boss_core::actor::ActorId,
+) {
+    if returned.is_empty() || state.calendar.is_none() {
+        return;
+    }
+    let read = match state.jobs.station_frames(job_id).await {
+        Ok(frames) => state
+            .jobs
+            .list_steps(job_id)
+            .await
+            .map(|steps| (frames, steps)),
+        Err(e) => Err(e),
+    };
+    let (frames, steps) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            tracing::warn!(job_id = %job_id, error = %e, "a returned frame's skipped steps could not be read; their calendar holds are left for a retry");
+            return;
+        }
+    };
+    // A `return` route returns the frames above in the same transaction,
+    // which stamps every pop with one instant (aae79d4d).
+    let instants: Vec<_> = frames
+        .iter()
+        .filter(|frame| returned.contains(&frame.id))
+        .filter_map(|frame| frame.returned.as_ref().map(|pop| pop.at))
+        .collect();
+    let in_returned: std::collections::HashSet<_> = frames
+        .iter()
+        .filter(|frame| {
+            frame
+                .returned
+                .as_ref()
+                .is_some_and(|pop| instants.contains(&pop.at))
+        })
+        .flat_map(|frame| frame.admitted.step_ids.iter().copied())
+        .collect();
+    let frame_steps: Vec<Step> = steps
+        .into_iter()
+        .filter(|step| in_returned.contains(&step.id))
+        .collect();
+    crate::calendar_hook::after_frame_returned(
+        state.calendar.as_ref(),
+        &frame_steps,
+        &actor.to_string(),
+    )
+    .await;
+}
+
+fn frame_not_returned(
+    job_id: &boss_core::job::JobId,
+    step: boss_core::job::StepId,
+    e: &crate::port::JobsError,
+) -> Response {
+    tracing::error!(job_id = %job_id, step_id = %step, error = %e, "step written, but its station frame was not returned");
     let status = match e {
+        crate::port::JobsError::SelectionConflict(_) | crate::port::JobsError::FeedRefused(_) => {
+            StatusCode::CONFLICT
+        }
         crate::port::JobsError::OverBudget(_) => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
         status,
-        format!("the step was written, but closing job {job_id} failed: {e}"),
+        format!(
+            "the step was written, but its station frame on job {job_id} was not returned \
+             through step {step}: {e}"
+        ),
+    )
+        .into_response()
+}
+
+fn close_not_written(job_id: &boss_core::job::JobId, e: &crate::port::JobsError) -> Response {
+    tracing::error!(job_id = %job_id, error = %e, "step written, but its job close failed");
+    // A close the event bound refused (backlog 4f8783fb) is a packet too
+    // large to close. The 413 response names the reviewed migration
+    // needed to externalise existing values.
+    let (status, retry) = match e {
+        crate::port::JobsError::OverBudget(_) => (StatusCode::PAYLOAD_TOO_LARGE, ""),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "; send the same request again — a re-send settles it",
+        ),
+    };
+    (
+        status,
+        format!("the step was written, but closing job {job_id} failed: {e}{retry}"),
     )
         .into_response()
 }
@@ -3582,9 +3947,16 @@ fn refuse_undeclared_writer(
     )
 }
 
-/// Both metadata merges and conditional completion evidence preserve the
-/// current raw review reservation. Their adapters fence the returned
-/// expectation or the original row version under the actual write lock.
+fn is_separate_car_release(step: &Step, job: Option<&Job>) -> bool {
+    step.spec_slug.as_deref() == Some(crate::eligibility::RELEASE_STEP)
+        && job.is_some_and(|job| job.kind == "ship-a-change")
+}
+
+/// Metadata merges and conditional completion evidence keep a car's
+/// release behind its own door (backlog 74515a2c): what they ask of the
+/// exact phase row they target is judged by
+/// [`crate::car_release::judge_ordinary_write`]. Their adapters fence the
+/// raw expectation or the row version under the actual write lock.
 async fn review_reservation_expectation<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
     user: &User,
@@ -3592,43 +3964,173 @@ async fn review_reservation_expectation<R: JobsRepository + 'static, B: EventBus
     job: Option<&boss_core::job::Job>,
     patch: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Response> {
-    let clears_hold = patch
-        .get("hold")
-        .is_some_and(|value| crate::stranded::marked_value(value).is_none());
-    let reservation_patch = patch.get(crate::car::RELEASER);
-    let changes_existing_reservation = reservation_patch.is_some_and(|value| {
-        old.metadata
-            .get(crate::car::RELEASER)
-            .is_some_and(|current| {
-                // PATCH null deletes even an existing null-valued marker.
-                value.is_null() || current != value
-            })
-    });
-    let Some(job) = job.filter(|job| {
-        job.kind == "ship-a-change"
-            && (old.spec_slug.as_deref() == Some(crate::car::REVIEW_SLUG)
-                || old.title == crate::car::REVIEW)
-            && (clears_hold || reservation_patch.is_some())
-    }) else {
+    use crate::car_release::OrdinaryWrite;
+    let Some(job) = job.filter(|job| carries_release_authority(old, job)) else {
         return Ok(None);
     };
-    let car = serde_json::json!({"id":job.id,"metadata":job.metadata,"steps":[old]});
-    if crate::stranded::marked(&old.metadata, "hold").is_some()
-        && (clears_hold || changes_existing_reservation)
+    // A correction's record is what spends its approval, so no other
+    // write may plant, change or remove one (c3e83668).
+    let correction = crate::car::RELEASER_CORRECTION;
+    if let Some(sent) = patch.get(correction)
+        && old.metadata.get(correction) != Some(sent)
     {
-        let reader = super::release::StoreReader { state };
-        let by = super::release::release_actor(user);
-        if let Err(why) = crate::car_release::may_release_as(&reader, &car, &by).await {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("boss release: REFUSED — {why}"),
-            )
-                .into_response());
+        return Err((
+            StatusCode::CONFLICT,
+            format!("{correction} is written only by the door that corrects a reservation"),
+        )
+            .into_response());
+    }
+    let car = car_of_one_step(job, old);
+    let step = &car["steps"][0];
+    let judge = |car: &serde_json::Value| {
+        crate::car_release::judge_ordinary_write(car, &car["steps"][0], patch)
+    };
+    let refused = |why: String| {
+        (
+            StatusCode::CONFLICT,
+            format!("boss release: REFUSED — {why}"),
+        )
+            .into_response()
+    };
+    // The judgement reads the one step; only the words of a refusal read
+    // the steps around it, so a write that lands costs no second read.
+    let judged = match judge(&car) {
+        Err(_) if is_separate_car_release(old, Some(job)) => {
+            judge(&car_around_step(state, job, old).await)
         }
+        judged => judged,
+    };
+    let judged = judged.map_err(refused)?;
+    match judged {
+        OrdinaryWrite::Unrelated => return Ok(None),
+        OrdinaryWrite::Fenced => {}
+        OrdinaryWrite::MovesHead => {
+            let greens = greens_of_its_branch(state, job).await.map_err(|e| {
+                refused(format!(
+                    "the gates of its branch could not be read ({e}), so its newest green head \
+                     is unknown. Nothing was written."
+                ))
+            })?;
+            let head = patch
+                .get(crate::car::HOLD_SHA)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let around = car_around_step(state, job, old).await;
+            crate::car_release::moves_to_newest_green(&around, &around["steps"][0], head, &greens)
+                .map_err(refused)?;
+        }
+        OrdinaryWrite::AsReleaser => {
+            let reader = super::release::StoreReader {
+                state,
+                history_scope: None,
+            };
+            let by = super::release::release_actor(user);
+            crate::car_release::may_release_as_on_step(&reader, &car, step, &by)
+                .await
+                .map_err(refused)?;
+        }
+    }
+    // Only a NEW reservation is asked who it names (c3e83668). A clear, an
+    // unrelated write and an old alias sent back unchanged are not, so a
+    // registry that is down strands none of them.
+    if let Some(value) = patch.get(crate::car::RELEASER)
+        && !value.is_null()
+        && old.metadata.get(crate::car::RELEASER) != Some(value)
+    {
+        super::reservation::admit_new(state, value).await?;
     }
     // Absence and identical markers need this fence too: a competing
     // reservation must not be overwritten by a previously read patch.
-    Ok(Some(crate::car_release::release_write_expectation(&car)))
+    let mut expect = crate::car_release::step_release_expectation(Some(step));
+    // A head moves only under the hold it was judged on, never under a
+    // release that landed since.
+    if patch.contains_key(crate::car::RELEASE) || judged == OrdinaryWrite::MovesHead {
+        expect.insert(
+            crate::car::RELEASE.into(),
+            old.metadata
+                .get(crate::car::RELEASE)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    Ok(Some(expect))
+}
+
+/// The two steps a car's hold and release live on: its review, and the
+/// `release` step of a protocol that declares one.
+fn carries_release_authority(step: &Step, job: &Job) -> bool {
+    job.kind == "ship-a-change"
+        && (is_separate_car_release(step, Some(job))
+            || step.spec_slug.as_deref() == Some(crate::car::REVIEW_SLUG)
+            || step.title == crate::car::REVIEW)
+}
+
+/// `job` as the car judge reads one, carrying only the step in question.
+fn car_of_one_step(job: &Job, step: &Step) -> serde_json::Value {
+    serde_json::json!({"id": job.id, "metadata": job.metadata, "steps": [step]})
+}
+
+/// `job` as the release judge reads one, `step` first and the steps beside
+/// it after: what a refusal on a Release step says next depends on the
+/// car's review. Beside steps that could not be read are left out, and the
+/// refusal says the review could not be read.
+async fn car_around_step<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    step: &Step,
+) -> serde_json::Value {
+    let mut steps = vec![step.clone()];
+    match state.jobs.list_steps(&job.id).await {
+        Ok(beside) => steps.extend(beside.into_iter().filter(|other| other.id != step.id)),
+        Err(e) => tracing::warn!(job = %job.id, error = %e, "steps beside a release step unread"),
+    }
+    serde_json::json!({"id": job.id, "kind": job.kind, "metadata": job.metadata, "steps": steps})
+}
+
+/// Every green recorded by a gate-run of the branch `job` rides, in its
+/// own partition ([`crate::car_release::moves_to_newest_green`] judges
+/// them). A car that names no branch has none.
+async fn greens_of_its_branch<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+) -> Result<Vec<crate::car_release::RecordedGreen>, crate::port::JobsError> {
+    let branch = job.metadata["branch"].as_str().unwrap_or_default().trim();
+    if branch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = crate::port::JobFilter {
+        kind: Some("gate-run".into()),
+        metadata_contains: Some(serde_json::json!({"branch": branch})),
+        partition: Some(job.partition),
+        ..Default::default()
+    };
+    let runs = crate::list_every::list_every(state.jobs.as_ref(), &filter, MAX_LIMIT).await?;
+    let ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+    let steps = state.jobs.list_steps_for_jobs(&ids).await?;
+    Ok(steps
+        .iter()
+        .filter_map(crate::car_release::RecordedGreen::of)
+        .collect())
+}
+
+/// The answer to a write carrying a value its field may never hold
+/// ([`crate::step_registry::StepRegistry::refused_values`], backlog
+/// e9e1bdcb), or `None` when there is nothing to refuse. One answer for
+/// every door that asks, naming fields and shapes and never the text.
+pub(super) fn refuse_values(
+    errors: Vec<crate::step_registry::ValidationError>,
+) -> Option<Response> {
+    if errors.is_empty() {
+        return None;
+    }
+    let said: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    Some(
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid step metadata: {}", said.join("; ")),
+        )
+            .into_response(),
+    )
 }
 
 async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'static>(
@@ -3665,6 +4167,15 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
         }
         serde_json::Value::Object(md)
     };
+    // A VALUE THE KIND SAYS ITS FIELD NEVER HOLDS (backlog e9e1bdcb), first
+    // of these, so no other refusal answers over a pasted credential.
+    if let Some(refusal) = refuse_values(state.step_registry.refused_values(
+        &old.kind,
+        &merged_view,
+        |k| patch.contains_key(k),
+    )) {
+        return Some(refusal);
+    }
     // `human_only` is the protocol's (adac8fa4): deleting it here with `null`, or flipping it, and then PUTting the
     // status alone was the second road round the completion check.
     if crate::human_only::declaration_changed(&old.metadata, &merged_view) {
@@ -3689,8 +4200,13 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
     // every key it would change that is not context for the person
     // (`human_only::record_keys_changed` holds the rule and its why).
     // Open steps only: a terminal row is the adapter's refusal below.
+    // A step ASKED of a person at runtime is the person's record too
+    // (backlog bf04cfca): an agent may ask and add context, never write
+    // the answer — and the ask itself (`human_presentation`,
+    // `nomination_requested`) is not context, so deleting it to end the
+    // ask without the person is refused here like the answer.
     if !matches!(old.status, StepStatus::Completed | StepStatus::Skipped)
-        && crate::human_only::declared(&old.metadata)
+        && crate::human_only::reserved_for_a_person(old)
     {
         // Validate the same declared-writer guard before treating any
         // of its fields as context. Fetch failure is never no host.
@@ -3736,9 +4252,8 @@ async fn metadata_patch_refusal<R: JobsRepository + 'static, B: EventBus + 'stat
             return Some(
                 (
                     StatusCode::FORBIDDEN,
-                    Json(crate::human_only::write_refusal_body(
-                        &step_id.to_string(),
-                        &old.title,
+                    Json(crate::human_only::reserved_write_refusal_body(
+                        old,
                         &format!("PATCH /api/jobs/{job_id}/steps/{step_id}/metadata"),
                         &user.id,
                         &why,
@@ -3997,6 +4512,30 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
         Ok(_) => return step_not_found(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    // The release writer must be able to clear the hold and operator stop
+    // with its evidence under the same lock. A first record is immutable,
+    // on today's review step as on a separate one.
+    if carries_release_authority(&old, &job)
+        && matches!(
+            key,
+            crate::car::RELEASE
+                | crate::car::RELEASER
+                | crate::car::RELEASER_CORRECTION
+                | crate::car::HOLD_SHA
+                | crate::car::OPERATOR_STOP
+                | "hold"
+        )
+    {
+        return (StatusCode::CONFLICT, {
+            let car = if is_separate_car_release(&old, Some(&job)) {
+                car_around_step(&state, &job, &old).await
+            } else {
+                car_of_one_step(&job, &old)
+            };
+            crate::car_release::immutable_authority(&car, &car["steps"][0], key)
+        })
+            .into_response();
+    }
     // A RECORD OF HOW THE WORK WAS STARTED (backlog e6b05dd6, review
     // fd7f1030 F1): a key the step declares `records_before_claim` is
     // written only while no one holds the step, because the launcher and
@@ -4028,6 +4567,13 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
     let mut metadata = old.metadata.as_object().cloned().unwrap_or_default();
     metadata.insert(key.into(), value.clone());
     let proposed = serde_json::Value::Object(metadata);
+    if let Some(refusal) = refuse_values(state.step_registry.refused_values(
+        &old.kind,
+        &proposed,
+        |name| name == key,
+    )) {
+        return refusal;
+    }
     let route = format!("POST /api/jobs/{job_id}/steps/{step_id}/metadata/records");
     if key == "authority_role"
         || key == crate::human_only::KEY
@@ -4043,7 +4589,8 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
     if !protocol_keys.is_empty() {
         return (StatusCode::CONFLICT, Json(serde_json::json!({"error":"record changes protocol-owned keys", "refused_keys":protocol_keys}))).into_response();
     }
-    if crate::human_only::declared(&old.metadata) {
+    // A person's record, by protocol or by a runtime ask (bf04cfca).
+    if crate::human_only::reserved_for_a_person(&old) {
         if let Some(refusal) = refuse_undeclared_writer(
             &old,
             &proposed,
@@ -4068,13 +4615,8 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
         {
             return (
                 StatusCode::FORBIDDEN,
-                Json(crate::human_only::write_refusal_body(
-                    &step_id.to_string(),
-                    &old.title,
-                    &route,
-                    &user.id,
-                    &why,
-                    &refused,
+                Json(crate::human_only::reserved_write_refusal_body(
+                    &old, &route, &user.id, &why, &refused,
                 )),
             )
                 .into_response();
@@ -4264,9 +4806,17 @@ pub(super) async fn patch_step_metadata<R: JobsRepository + 'static, B: EventBus
         caller,
         headers,
         Json(patch),
-        None,
+        StepMetadataExpectation::default(),
     )
     .await
+}
+
+/// A server-side write comparison. The separate Release writer carries
+/// the authenticated actor and row version from its exact phase judgment.
+#[derive(Default)]
+pub(super) struct StepMetadataExpectation {
+    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    pub release_version: Option<(crate::port::StepVersion, String)>,
 }
 
 /// [`patch_step_metadata`], with a precondition the adapter judges
@@ -4289,8 +4839,12 @@ pub(super) async fn patch_step_metadata_expecting<
     caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
     headers: axum::http::HeaderMap,
     Json(patch): Json<serde_json::Value>,
-    mut expect: Option<serde_json::Map<String, serde_json::Value>>,
+    expectation: StepMetadataExpectation,
 ) -> Response {
+    let StepMetadataExpectation {
+        metadata: expect,
+        release_version,
+    } = expectation;
     // Row 27765 (backlog 97f98011): David's ratify, PATCH
     // /api/jobs/06170f1c/steps/544e70e3-…/metadata, answered 400 here
     // before its body was judged. The job segment resolves a short id.
@@ -4407,6 +4961,20 @@ pub(super) async fn patch_step_metadata_expecting<
                 .into_response();
         }
     };
+    let release_row = is_separate_car_release(&old, signer_job.as_ref());
+    let release_write_version = match release_version {
+        Some((read, actor)) if release_row && super::release::release_actor(&user) == actor => {
+            Some(read)
+        }
+        Some(_) => {
+            return (
+                StatusCode::CONFLICT,
+                "the judged release writer or step changed before the write",
+            )
+                .into_response();
+        }
+        None => None,
+    };
     let caller = match signer.as_ref() {
         Some(signer) => match signer_job.as_ref() {
             Some(job) => match signer.caller(&state, &old, job).await {
@@ -4418,20 +4986,57 @@ pub(super) async fn patch_step_metadata_expecting<
         None => caller,
     };
 
-    // An authenticated review release already supplied its expectation.
-    if expect.is_none() {
-        expect =
-            match review_reservation_expectation(&state, &user, &old, signer_job.as_ref(), &patch)
-                .await
-            {
-                Ok(expect) => expect,
-                Err(refusal) => return refusal,
-            };
-    }
+    // The authenticated separate release already judged the exact row.
+    // An unrelated internal expectation cannot substitute for that judge.
+    let authority_guard = if expect.is_none() || (release_row && release_write_version.is_none()) {
+        match review_reservation_expectation(&state, &user, &old, signer_job.as_ref(), &patch).await
+        {
+            Ok(expect) => expect,
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
     // The writer's judgement joins the door's fence. Two values for one
     // key name a row that cannot exist: the row has moved since the
     // writer read it, which is the race the adapter would refuse.
-    let expect = match crate::step_metadata_write::join_expectations(expect, judged) {
+    let start_key = crate::agent_budget::WORKER_START_EXPECTATION;
+    let mut start_guard = None;
+    if old.spec_slug.as_deref() == Some("building")
+        && signer_job
+            .as_ref()
+            .is_some_and(|job| job.kind == crate::agent_budget::RUN_KIND)
+        && let Some(sent) = patch.get(start_key)
+    {
+        let stored = old.metadata.get(start_key);
+        if stored
+            .is_some_and(|expected| expected["schema"] == crate::execution_inputs::START_SCHEMA)
+            && stored != Some(sent)
+        {
+            return (
+                StatusCode::CONFLICT,
+                crate::execution_inputs::EXPECTATION_REFUSAL,
+            )
+                .into_response();
+        }
+        if sent["schema"] == crate::execution_inputs::START_SCHEMA
+            && !crate::execution_inputs::start_expectation_valid(sent)
+        {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "worker_start_expectation requires a complete schema-3 binding",
+            )
+                .into_response();
+        }
+        start_guard = Some(serde_json::Map::from_iter([(
+            start_key.to_owned(),
+            stored.cloned().unwrap_or_default(),
+        )]));
+    }
+    let expect = match crate::step_metadata_write::join_expectations(expect, authority_guard)
+        .and_then(|expect| crate::step_metadata_write::join_expectations(expect, judged))
+        .and_then(|expect| crate::step_metadata_write::join_expectations(expect, start_guard))
+    {
         Ok(expect) => expect,
         Err(_moved) => {
             return (
@@ -4457,6 +5062,22 @@ pub(super) async fn patch_step_metadata_expecting<
     {
         return refusal;
     }
+
+    // A manual nomination records intent here before its holder PUT.
+    // Check the new target before this record can stand on its own.
+    let judged_nomination = if !matches!(old.status, StepStatus::Completed | StepStatus::Skipped)
+        && let Some(sent) = patch.get(NOMINATION_REQUESTED)
+        && old.metadata.get(NOMINATION_REQUESTED) != Some(sent)
+        && let Some(target) = sent.get("assignee_id").and_then(serde_json::Value::as_str)
+        && !target.trim().is_empty()
+    {
+        match judge_review_nomination(&state, signer_job.as_ref(), &old, target).await {
+            Ok(judged) => judged,
+            Err(refusal) => return refusal,
+        }
+    } else {
+        false
+    };
 
     // The parent packet: the event stamp inherits its admission-fixed
     // partition, and the re-evaluator runs against it.
@@ -4491,19 +5112,20 @@ pub(super) async fn patch_step_metadata_expecting<
     // the write — and recorded best-effort in a transaction of its own:
     // a void the log could lose, which the rebuild now depends on.
     // Only the admitted credential-bound context exception carries a
-    // whole-row version. A concurrent decision OR stamp must win before
-    // any context/event is written; metadata expectations alone cannot
-    // see a stamp. Existing signer and ordinary merge semantics remain.
-    let context_version = crate::human_only::credential_context_supplied(
-        &old,
-        &patch,
-        caller.as_ref().map(|axum::Extension(c)| c),
-        signer_job
-            .as_ref()
-            .and_then(|job| job.metadata.get(crate::field_writer::HOST_KEY))
-            .and_then(|value| value.as_str()),
-    )
-    .then_some(version);
+    // whole-row version for context writes. A judged review nomination
+    // also carries that version so a concurrent step write wins before
+    // its intent can land. Other merges keep their existing expectations.
+    let context_version = release_write_version.or((judged_nomination
+        || crate::human_only::credential_context_supplied(
+            &old,
+            &patch,
+            caller.as_ref().map(|axum::Extension(c)| c),
+            signer_job
+                .as_ref()
+                .and_then(|job| job.metadata.get(crate::field_writer::HOST_KEY))
+                .and_then(|value| value.as_str()),
+        ))
+    .then_some(version));
     let written = match state
         .jobs
         .merge_step_metadata_checked_at(
@@ -4658,6 +5280,22 @@ pub(super) async fn post_step_correction<R: JobsRepository + 'static, B: EventBu
     // Same containment rule as the claim and merge routes.
     if step.job_id != job_id {
         return (StatusCode::NOT_FOUND, "step not on this job").into_response();
+    }
+    // A CORRECTION IS A SECOND COPY OF WHAT IT QUOTES (backlog e9e1bdcb):
+    // for a field that never holds a credential value, none is appended
+    // that carries one, or beside a value already there.
+    if let Some(field) = req.field.as_deref() {
+        let texts: Vec<&str> = [&req.reads, &req.should_read, &req.why]
+            .into_iter()
+            .filter_map(|text| text.as_deref())
+            .collect();
+        let refused =
+            state
+                .step_registry
+                .refused_correction(&step.kind, field, &step.metadata, &texts);
+        if let Some(refusal) = refuse_values(refused.into_iter().collect()) {
+            return refusal;
+        }
     }
     // THE RESERVATION OUTLIVES THE STEP'S CLOSE (backlog 8839d18e). The
     // merge door refuses a declared field from another automation or
@@ -4858,7 +5496,7 @@ pub(super) async fn claim_step_resuming_recovery<
 /// `not-recorded` — while a billed one is REFUSED, because the adapters
 /// judge its admission on the recorded station's line, and a claim
 /// recording none was judged at the root and placed off its line.
-async fn tree_station<R: JobsRepository, B: EventBus>(
+pub(super) async fn tree_station<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     job: Option<&Job>,
     step: &Step,
@@ -5692,29 +6330,115 @@ pub(super) async fn claim_step_with_selection<
     // in every spelling its agents row names, because `built_by` records
     // the login the builder signed with and a claim may carry the
     // registered id. The predicate is the pull's own
-    // (`station_claim::reviews_its_own_build`), so the queue and the door
-    // cannot disagree.
+    // (`eligibility::review_refusal`), so the queue and the door cannot
+    // disagree.
+    //
+    // THE LATEST EDITOR, NOT THE FIRST (backlog 74515a2c, design efb0e44d
+    // car 1; David's decision 197882a9). The door reads the run the car's
+    // `agent_run` names, the run of its last green: after a repair that is
+    // the repairer, who is refused, while the original builder may review.
+    // A car that records no editor at all fails closed. A run read that
+    // fails refuses the claim rather than judge without it.
     if let Some(job) = &parent_job {
         let spellings: Vec<&str> = std::iter::once(holder.as_str())
             .chain(agent_row.iter().flat_map(|row| {
                 std::iter::once(row.id.as_str()).chain(row.aliases.iter().map(String::as_str))
             }))
             .collect();
-        if let Some(builder) = crate::station_claim::reviews_its_own_build(job, &resolved, |id| {
-            spellings.contains(&id)
-        }) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "the actor that built this car cannot claim its review",
+        let run_agent = if crate::eligibility::is_review(&resolved) {
+            match crate::eligibility::car_run(job).and_then(|id| uuid::Uuid::parse_str(id).ok()) {
+                Some(run) => match prepare_selection!(
+                    preparation,
+                    state.jobs.get_job(&boss_core::job::JobId::from_uuid(run))
+                ) {
+                    Ok(found) => found.and_then(|run| {
+                        run.metadata
+                            .get("agent")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    }),
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!(
+                                "reading run {run}, the car's latest green, failed, so its \
+                                 review is not claimed: {e}"
+                            ),
+                        )
+                            .into_response();
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let refused = crate::eligibility::review_refusal(
+            job,
+            &resolved,
+            crate::eligibility::RunFact::Read(run_agent.as_deref()),
+            |id| spellings.contains(&id),
+        );
+        let built_by = job.metadata.get(crate::car::BUILT_BY).cloned();
+        let body = match refused {
+            None => None,
+            Some(crate::eligibility::NotOffered::IsLatestEditor(editor)) => {
+                Some(serde_json::json!({
+                    "error": "the actor that built this car or last repaired it cannot claim \
+                              its review",
                     "step_id": step_id.to_string(),
                     "holder": holder,
-                    "built_by": builder,
-                    "rule": "a review profile needs a judgement independent of the car's \
-                             builder; any other seat the step admits may claim it",
-                })),
-            )
-                .into_response();
+                    "built_by": built_by,
+                    "latest_editor": editor.actor,
+                    "latest_editor_from": editor.source.as_str(),
+                    "rule": "a review needs a judgement independent of the car's latest \
+                             editor (decision 197882a9); its earlier editors and any other \
+                             seat the step admits may claim it",
+                }))
+            }
+            Some(crate::eligibility::NotOffered::NoEditorRecorded) => Some(serde_json::json!({
+                "error": "this car records no editor (no built_by and no readable run), so no \
+                          seat may claim its review",
+                "step_id": step_id.to_string(),
+                "holder": holder,
+                "rule": "a review is refused to every seat while the car's latest editor is \
+                         unknown (design efb0e44d D2): record the car's builder first",
+            })),
+        };
+        if let Some(body) = body {
+            return (StatusCode::FORBIDDEN, Json(body)).into_response();
+        }
+
+        // NOT THE REVIEWER (backlog 74515a2c, design efb0e44d D2/D4): a
+        // release step excludes every seat that judged RELEASE at the
+        // held head. A failed or incomplete read cannot authorize a claim.
+        if crate::eligibility::declares(&resolved, crate::eligibility::Predicate::NotTheReviewer) {
+            let reviewers = match prepare_selection!(
+                preparation,
+                super::release::reviewers_for_release(&state, job)
+            ) {
+                Ok(reviewers) => reviewers,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "reading the car's release review history failed, so its release is \
+                             not claimed: {e}"
+                        ),
+                    )
+                        .into_response();
+                }
+            };
+            if let Some(refused) =
+                crate::eligibility::reviewer_refusal(&resolved, &reviewers, |id| {
+                    spellings
+                        .iter()
+                        .any(|spelling| spelling.eq_ignore_ascii_case(id))
+                })
+            {
+                let body = super::stations::reviewer_refusal_body(refused, &resolved, &holder);
+                return (StatusCode::FORBIDDEN, Json(body)).into_response();
+            }
         }
     }
 
@@ -5843,8 +6567,17 @@ pub(super) async fn claim_step_with_selection<
     if crate::agent_runs::claim_changes_holder(old.assignee_id.as_deref(), &holder, aliases) {
         claimed.metadata = crate::agent_runs::without_edge(&claimed.metadata);
     }
+    // The station request this claim is made under, or none for a claim
+    // by name (design 928cb553 D1), as both adapters write it.
+    claimed.metadata = crate::agent_runs::claim_request::claimed_under(
+        &old,
+        &claimed.metadata,
+        selection.as_ref().map(|context| context.request_id),
+    );
     // A claimed step is no longer held for resources (44e1e770 C3).
     claimed.metadata = crate::held_for_resources::without(&claimed.metadata);
+    // Nor passed over by station pulls (review 487bd417 B2), as the CAS.
+    claimed.metadata = crate::step_release::without_pull_refusal(&claimed.metadata);
     // A step declaring before-claim records is closed to them from its
     // first claim on (re-review 211cbae4 B1): both adapters write the
     // same mark in the CAS, and the event carries it so the log does.
@@ -5886,6 +6619,19 @@ pub(super) async fn claim_step_with_selection<
             events::EXECUTOR_KIND_KEY.into(),
             serde_json::json!(executor_kind),
         );
+        // A run's own building step has no dispatched child run edge.
+        // Name the run the claim is actually starting so the claims
+        // console does not treat this activation as runless (70192032).
+        if let Some(run) = parent_job.as_ref()
+            && run.kind == crate::agent_budget::RUN_KIND
+            && run.status == JobStatus::Open
+            && claimed.spec_slug.as_deref() == Some(crate::car_release::BUILDING_SLUG)
+        {
+            body.insert(
+                events::BUILDING_CLAIM_RUN_KEY.into(),
+                serde_json::json!(run.id),
+            );
+        }
     }
     // THE CLAIM RECORDS THE TREE STATION IT STANDS AT (D1 of design
     // 305cf4ce, backlog 5662d4b6; first a station at all, 2682c418): the
@@ -6092,6 +6838,13 @@ pub(super) async fn claim_step_with_selection<
             .jobs
             .claim_station_head_at(&context, &holder, &displaceable, &stamp, &claim_events)
             .await;
+        let selected = match preparation {
+            Some(ingress) => selected.map_err(|error| ingress.name_phases(error)),
+            None => selected,
+        };
+        if let (Some(ingress), Ok(answer)) = (preparation, &selected) {
+            ingress.log_answered(context.request_id, answer.outcome());
+        }
         let stored = match &selected {
             Ok(SelectionResult::Claimed { step, .. }) => Some(step.as_ref()),
             _ => None,
@@ -6129,6 +6882,9 @@ pub(super) async fn claim_step_with_selection<
             }
             Err(crate::port::JobsError::SelectionConflict(reason)) => {
                 (StatusCode::CONFLICT, reason).into_response()
+            }
+            Err(crate::port::JobsError::FeedRefused(refusal)) => {
+                (StatusCode::CONFLICT, Json(refusal.body())).into_response()
             }
             Err(crate::port::JobsError::NoFreeBay {
                 station,
@@ -6227,6 +6983,12 @@ pub(super) async fn claim_step_with_selection<
         }
         Err(crate::port::JobsError::SelectionConflict(reason)) => {
             (StatusCode::CONFLICT, reason).into_response()
+        }
+        // A full or unread builder feed, as JSON beside the pool's refusal
+        // (review 181512c5 F1): its plain-text 409 was not read as a
+        // refusal by `boss dispatch`, which stranded the run.
+        Err(crate::port::JobsError::FeedRefused(refusal)) => {
+            (StatusCode::CONFLICT, Json(refusal.body())).into_response()
         }
         Err(error @ crate::port::JobsError::RecoveryHold(_)) => {
             (StatusCode::CONFLICT, error.to_string()).into_response()
@@ -6396,25 +7158,24 @@ async fn claimant_holds_authority_with_native<R: JobsRepository, B: EventBus>(
     step: &Step,
     native: Option<&crate::station_claim::NativeAuthorityObservation>,
 ) -> Result<(), Response> {
-    let Some(authority) = step
-        .metadata
-        .get("authority_role")
-        .and_then(serde_json::Value::as_str)
-        .filter(|a| !a.is_empty())
-    else {
-        return Ok(());
+    let (holder, authority) = audience::reading(
+        &step.metadata,
+        step.assignee_id.as_deref(),
+        |id| {
+            id == user.id
+                || agent_row
+                    .is_some_and(|a| a.id == id || a.aliases.iter().any(|alias| alias == id))
+        },
+        |role| user.role == role || agent_row.and_then(|a| a.role.as_deref()) == Some(role),
+    );
+    let (authority, role_matches) = match authority {
+        Authority::Unnamed => return Ok(()),
+        Authority::Held(role) => (role, true),
+        Authority::NotHeld(role) => (role, false),
     };
-    if let Some(holder) = step.assignee_id.as_deref() {
-        let mine = holder == user.id
-            || agent_row.is_some_and(|a| a.id == holder || a.aliases.iter().any(|x| x == holder));
-        if mine {
-            return Ok(());
-        }
+    if holder == Holder::Caller {
+        return Ok(());
     }
-    let held_roles: Vec<&str> = std::iter::once(user.role.as_str())
-        .chain(agent_row.and_then(|a| a.role.as_deref()))
-        .collect();
-    let role_matches = held_roles.contains(&authority);
     if let Some(reporter) = state.role_guards.as_ref() {
         reporter.observe_selection(
             "claim-authority-role-match",
@@ -6452,6 +7213,9 @@ async fn claimant_holds_authority_with_native<R: JobsRepository, B: EventBus>(
             Err(e) => return Err(e.into_response()),
         }
     }
+    let held_roles: Vec<&str> = std::iter::once(user.role.as_str())
+        .chain(agent_row.and_then(|a| a.role.as_deref()))
+        .collect();
     Err((
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
@@ -6651,6 +7415,127 @@ pub(super) async fn post_step_sign_off<R: JobsRepository + 'static, B: EventBus 
     }
     step.sign_offs.push(stamp);
     Json(step).into_response()
+}
+
+/// Withdraw a person's own live stamp (65c52a63 D1). The verified session
+/// establishes ownership, even if the person no longer holds the role.
+pub(super) async fn withdraw_step_sign_off<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path((id, step_id_str)): Path<(String, String)>,
+    caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SignOffBody>,
+) -> Response {
+    use crate::port::JobsError;
+
+    if caller.is_some() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "withdrawal requires a person signer session",
+        )
+            .into_response();
+    }
+    let signer = match super::signer::verify_request(&state, &headers).await {
+        Ok(signer) => signer,
+        Err(reason) => return (StatusCode::UNAUTHORIZED, reason).into_response(),
+    };
+    let job_id = match super::jobs::resolve_path_job_id(&state, &id).await {
+        Ok(job_id) => job_id,
+        Err(refusal) => return refusal,
+    };
+    let Some(step_id) = parse_step_id(&step_id_str) else {
+        return (StatusCode::BAD_REQUEST, "invalid step id").into_response();
+    };
+    let (mut step, version) = match state.jobs.get_step_versioned(&step_id).await {
+        Ok(Some(read)) if read.0.job_id == job_id => read,
+        Ok(_) => return (StatusCode::NOT_FOUND, "step not on this job").into_response(),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let terminal = || {
+        (
+            StatusCode::CONFLICT,
+            "a finished step keeps its signatures. Record a correction with boss correct.",
+        )
+            .into_response()
+    };
+    if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+        return terminal();
+    }
+    let Some(mut voided) = step
+        .live_stamps()
+        .filter(|stamp| stamp.authority_id == signer.user.id && stamp.role == body.role)
+        .max_by_key(|stamp| stamp.stamped_at)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            "no live signature of yours for this role",
+        )
+            .into_response();
+    };
+    if step
+        .live_stamps()
+        .filter(|stamp| stamp.same_stamp(&voided))
+        .nth(1)
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            "the stored signatures do not identify one signing act",
+        )
+            .into_response();
+    }
+    let job = match state.jobs.get_job(&job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such job").into_response(),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+    };
+    let actor = boss_core::actor::ActorId::human(&signer.user.id);
+    let stamp = state
+        .publisher
+        .stamp_with_actor(actor)
+        .await
+        .with_partition(job.partition);
+    let marker_id = uuid::Uuid::new_v4();
+    voided.voided_at = Some(stamp.timestamp);
+    voided.voided_by_event = Some(marker_id);
+    let voids = std::slice::from_ref(&voided);
+    let Some(mut marker) = events::stamps_invalidated(&stamp, marker_id, &step, voids) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "withdrawal has no signature to record",
+        )
+            .into_response();
+    };
+    marker.payload["reason"] = serde_json::json!("withdrawn");
+    marker.payload["withdrawn_by"] = serde_json::json!(signer.user.id);
+    step.apply_voids(voids);
+    let updated = stamp.event(events::STEP_UPDATED, events::step_state_payload(&step));
+    if let Err(error) = signer.before_write() {
+        return (StatusCode::UNAUTHORIZED, error.to_string()).into_response();
+    }
+
+    // Completion judges the same row version. Whichever update lands
+    // first makes the other re-read and judge the remaining live stamps.
+    match state
+        .jobs
+        .update_step_if_unchanged_at(&step, version, stamp.timestamp, &[updated, marker])
+        .await
+    {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(JobsError::TerminalStep { .. }) => terminal(),
+        Err(JobsError::StepChanged { .. } | JobsError::JobChanged { .. }) => (
+            StatusCode::CONFLICT,
+            "step changed before the withdrawal. Read the step again.",
+        )
+            .into_response(),
+        Err(JobsError::StepNotFound(_)) => (StatusCode::NOT_FOUND, "no such step").into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 /// Mark one still-open step `Skipped` for a terminal close, written only
@@ -7291,26 +8176,36 @@ pub(super) async fn reevaluate_reported<R: JobsRepository + 'static, B: EventBus
                 .stamp_with_actor(actor.clone())
                 .await
                 .with_partition(job.partition);
-            // A pass whose promotion was refused because another writer
-            // moved that row since the list read (backlog 6ec22d71) is
-            // run again over the rows as they now stand: the promotion
-            // is re-judged there — it may still hold, or the other
-            // writer may have finished the step — rather than left to
-            // a later pass that a claim, a merge or a sign-off never
-            // runs. Promotions that landed are not repeated: the next
-            // read shows them done. Bounded, and a pass still refused
-            // at the bound is logged.
-            const PASSES: usize = 3;
-            for _ in 0..PASSES {
-                if !reevaluate_pass(state, job, actor, &spec, &stamp).await? {
-                    return Ok(());
+            // Re-run while a promotion is refused (backlog 6ec22d71).
+            settle_passes(state, job, actor, &stamp, |steps| {
+                // `reevaluate` requires steps in spec order (sort_order ==
+                // index); the list read returns them sorted by sort_order,
+                // so the invariant holds. Invariant (expose, don't
+                // swallow): a Job's live step set must match its active
+                // Workflow spec, or `reevaluate`'s length-guard bails and
+                // the Job can no longer advance. With atomic
+                // materialization this only fires on a genuine mid-flight
+                // republish that changed the step count. Surface it loudly
+                // instead of silently stalling the Job.
+                if spec.steps.len() != steps.len() {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        kind = %job.kind,
+                        spec_len = spec.steps.len(),
+                        steps_len = steps.len(),
+                        "re-eval: live step count != active Workflow spec — \
+                         readiness cannot advance this Job (its step graph \
+                         is inconsistent with its Workflow)"
+                    );
                 }
-            }
-            tracing::warn!(
-                job_id = %job.id,
-                "re-eval: steps kept changing under the promotion — readiness unsettled, caller must retry",
-            );
-            Err("steps kept changing under the promotion; readiness is not settled".into())
+                Ok(crate::registry::reevaluate(
+                    &spec,
+                    steps,
+                    &job.subject,
+                    &job.metadata,
+                ))
+            })
+            .await
         }
         Err(crate::registry::WorkflowError::NotFound(_)) => {
             // No active spec (ad-hoc / registry-less kind): nothing to
@@ -7325,22 +8220,132 @@ pub(super) async fn reevaluate_reported<R: JobsRepository + 'static, B: EventBus
     }
 }
 
-/// One re-evaluation over the steps as read now: persist every
-/// promotion, each only over the row version the read saw. Answers
+/// Run [`reevaluate_pass`] with `judge` until a pass has no promotion
+/// refused. A pass whose promotion was refused because another writer
+/// moved that row since the list read (backlog 6ec22d71) is run again
+/// over the rows as they now stand: the promotion is re-judged there —
+/// it may still hold, or the other writer may have finished the step —
+/// rather than left to a later pass that a claim, a merge or a sign-off
+/// never runs. Promotions that landed are not repeated: the next read
+/// shows them done. Bounded, and a pass still refused at the bound is
+/// logged and answered as an error.
+async fn settle_passes<R, B, J>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    actor: &boss_core::actor::ActorId,
+    stamp: &boss_core::publisher::EventStamp,
+    judge: J,
+) -> Result<(), String>
+where
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+    J: Fn(&mut [Step]) -> Result<Vec<usize>, String>,
+{
+    const PASSES: usize = 3;
+    for _ in 0..PASSES {
+        if !reevaluate_pass(state, job, actor, stamp, &judge).await? {
+            return Ok(());
+        }
+    }
+    tracing::warn!(
+        job_id = %job.id,
+        "re-eval: steps kept changing under the promotion — readiness unsettled, caller must retry",
+    );
+    Err("steps kept changing under the promotion; readiness is not settled".into())
+}
+
+/// THE FRAME'S OWN READINESS (backlog e922df39). A station frame's steps
+/// are appended past the packet's own protocol, so [`reevaluate_reported`]
+/// — which pairs steps against that protocol by slug — never pairs them,
+/// and a frame step whose `ready_when` names another frame step stayed
+/// pending after it was done: the review of d12a3b84 found the hand-off
+/// fixture completing such a step straight from pending, which is the
+/// only reason it passed. [`crate::registry::reevaluate_station_frame`]
+/// judged exactly this, over the frame's admitted step ids and its
+/// pinned version, and had no caller outside its tests.
+///
+/// Every OPEN frame is judged, each by its own pinned protocol, through
+/// the same versioned read, compare-and-set write and outbox events as
+/// the packet's own pass. A returned frame is skipped: its return skipped
+/// whatever it left open. As with the frame return, steps of the
+/// packet's own protocol pay nothing: with no step past `pinned` (the
+/// packet's protocol, `None` for a kind with none) there can be no frame,
+/// and the frame history is not read.
+async fn reevaluate_station_frames<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    pinned: Option<&crate::registry::WorkflowSpec>,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), String> {
+    let Some(reg) = &state.kind_registry else {
+        return Ok(());
+    };
+    let own_steps = pinned.map_or(0, |spec| spec.steps.len());
+    let steps = state
+        .jobs
+        .list_steps(&job.id)
+        .await
+        .map_err(|e| format!("reading the steps failed: {e}"))?;
+    if !steps
+        .iter()
+        .any(|step| usize::try_from(step.sort_order).is_ok_and(|at| at >= own_steps))
+    {
+        return Ok(());
+    }
+    let frames = state
+        .jobs
+        .station_frames(&job.id)
+        .await
+        .map_err(|e| format!("reading the station frames failed: {e}"))?;
+    let stamp = state
+        .publisher
+        .stamp_with_actor(actor.clone())
+        .await
+        .with_partition(job.partition);
+    for frame in frames.iter().filter(|frame| frame.returned.is_none()) {
+        let admitted = &frame.admitted;
+        // The version the frame was ADMITTED under, retired or not — the
+        // frame's own pin, as the packet's pass reads the packet's.
+        let spec = reg
+            .get_version(&admitted.workflow_kind, admitted.workflow_version)
+            .await
+            .map_err(|e| {
+                format!(
+                    "station frame {} is pinned to {}@v{}, which is not resolvable: {e}",
+                    frame.id, admitted.workflow_kind, admitted.workflow_version
+                )
+            })?;
+        settle_passes(state, job, actor, &stamp, |steps| {
+            crate::registry::reevaluate_station_frame(job, frame, &spec, steps)
+                .map_err(|e| format!("station frame {}: {e}", frame.id))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// One re-evaluation over the steps as read now: `judge` moves the rows
+/// it promotes and answers their indices, and every promotion is
+/// persisted, each only over the row version the read saw. Answers
 /// whether a promotion was REFUSED because its row moved since the read
 /// ([`crate::port::JobsError::StepChanged`]) — the caller's cue to run
 /// another pass over the rows as they now stand (backlog 6ec22d71).
 /// Every other failure is not retried here: it is the `Err` — the steps
-/// read, or the first promotion that could not be persisted (the rest
-/// are still attempted) — so the caller can say the pass did not
-/// complete instead of answering as if it had (backlog 17bf6f3e).
-async fn reevaluate_pass<R: JobsRepository + 'static, B: EventBus + 'static>(
+/// read, the judge, or the first promotion that could not be persisted
+/// (the rest are still attempted) — so the caller can say the pass did
+/// not complete instead of answering as if it had (backlog 17bf6f3e).
+async fn reevaluate_pass<R, B, J>(
     state: &Arc<JobsApiState<R, B>>,
     job: &Job,
     actor: &boss_core::actor::ActorId,
-    spec: &crate::registry::WorkflowSpec,
     stamp: &boss_core::publisher::EventStamp,
-) -> Result<bool, String> {
+    judge: &J,
+) -> Result<bool, String>
+where
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+    J: Fn(&mut [Step]) -> Result<Vec<usize>, String>,
+{
     let read = state
         .jobs
         .list_steps_versioned(&job.id)
@@ -7348,26 +8353,7 @@ async fn reevaluate_pass<R: JobsRepository + 'static, B: EventBus + 'static>(
         .map_err(|e| format!("reading the steps failed: {e}"))?;
     let (mut steps, versions): (Vec<Step>, Vec<crate::port::StepVersion>) =
         read.into_iter().unzip();
-    // `reevaluate` requires steps in spec order (sort_order == index);
-    // the list read returns them sorted by sort_order, so the invariant
-    // holds. Invariant (expose, don't swallow): a Job's live step set
-    // must match its active Workflow spec, or `reevaluate`'s
-    // length-guard bails and the Job can no longer advance. With atomic
-    // materialization this only fires on a genuine mid-flight republish
-    // that changed the step count. Surface it loudly instead of
-    // silently stalling the Job.
-    if spec.steps.len() != steps.len() {
-        tracing::warn!(
-            job_id = %job.id,
-            kind = %job.kind,
-            spec_len = spec.steps.len(),
-            steps_len = steps.len(),
-            "re-eval: live step count != active Workflow spec — \
-             readiness cannot advance this Job (its step graph \
-             is inconsistent with its Workflow)"
-        );
-    }
-    let changed = crate::registry::reevaluate(spec, &mut steps, &job.subject, &job.metadata);
+    let changed = judge(&mut steps)?;
     let mut refused = false;
     let mut failed: Option<String> = None;
     for idx in changed {
@@ -7514,4 +8500,338 @@ pub(super) async fn build_step_ready_event<R: JobsRepository + 'static, B: Event
             "metadata": step.metadata,
         }),
     )
+}
+
+#[cfg(test)]
+mod claim_authority_tests {
+    //! Who a step answers to at the claim door and at the native commit,
+    //! over the table `audience::reading`, the station pull and the
+    //! assignments display are each held to (design bc317d0f D3).
+    use super::*;
+    use crate::station_claim::{
+        AuthenticatedSelectionIngress, NativeAuthorityObservation, PullExecutor,
+        require_native_step_authority,
+    };
+    use boss_core::machine_gate::{MachineGate, Mode, Reading, RequestModeObservation, gated};
+    use boss_policy_client::{FakePolicyClient, PolicyRule, Scope};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    const LOGIN: &str = "caller@example.test";
+    const USER_ROLE: &str = "engineering-agent";
+    const ROW_ROLE: &str = "reviewing-agent";
+
+    fn caller() -> (User, crate::agents::AgentRow) {
+        let user = User {
+            id: LOGIN.into(),
+            role: USER_ROLE.into(),
+            access_tier: boss_policy_client::AccessTier::Operator,
+            territory_account_ids: vec![],
+            direct_report_ids: vec![],
+            department: None,
+        };
+        let row = serde_json::from_value(json!({
+            "id": "agent-caller", "display_name": "Caller", "default_model": "opus-5-5",
+            "model_class": "opus", "role": ROW_ROLE, "department": null,
+            "hourly_budget_usd_micros": null, "max_concurrent_runs": null,
+            "aliases": [LOGIN, "second-login@example.test"],
+        }))
+        .expect("an agents row");
+        (user, row)
+    }
+
+    #[tokio::test]
+    async fn separate_release_metadata_preserves_the_exact_reservation() {
+        let (user, _) = caller();
+        let bus = boss_testing::RecordingEventBus::new();
+        let state = Arc::new(JobsApiState::minimal(
+            Arc::new(crate::InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus as Arc<dyn EventBus>, "jobs"),
+            Arc::new(FakePolicyClient::builder().build()),
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let car = Job::new(
+            "ship-a-change",
+            boss_core::job::Subject::new("custom", "fixture"),
+            "Release reservation fixture",
+            &user.id,
+            boss_core::job::Priority::Standard,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+        );
+        let mut release = Step::new(car.id, "task", "Release the change", 0);
+        release.spec_slug = Some(crate::eligibility::RELEASE_STEP.into());
+        release.metadata = json!({
+            "hold": "independent release owed",
+            "hold_sha": "1111111111111111111111111111111111111111",
+            "operator_stop": true,
+            "releaser": user.id,
+        });
+        let request = json!({"releaser": user.id});
+        let expectation = review_reservation_expectation(
+            &state,
+            &user,
+            &release,
+            Some(&car),
+            request.as_object().unwrap(),
+        )
+        .await
+        .expect("preserving an existing reservation is allowed")
+        .expect("the merge must still compare the exact Release row's authority");
+        for key in ["hold", "hold_sha", "operator_stop", "releaser"] {
+            assert_eq!(expectation[key], release.metadata[key]);
+        }
+
+        // A hold reworded or a stop added before the release lands only on
+        // the brakes it was judged beside: a release in between lifted
+        // them, and nothing would lift this one (backlog cb0edde1).
+        for request in [
+            json!({"hold": "David reads this first"}),
+            json!({"operator_stop": "wait"}),
+        ] {
+            let fence = review_reservation_expectation(
+                &state,
+                &user,
+                &release,
+                Some(&car),
+                request.as_object().unwrap(),
+            )
+            .await
+            .expect("a step not yet released is still braked")
+            .expect("the write must compare the brakes it was judged beside");
+            assert_eq!(fence["hold"], release.metadata["hold"], "{request}");
+            assert_eq!(fence["operator_stop"], true, "{request}");
+        }
+
+        // A genuine judged release can lift these brakes. Generic
+        // metadata writes must preserve them even for the named holder.
+        for request in [json!({"hold": null}), json!({"operator_stop": null})] {
+            let refusal = review_reservation_expectation(
+                &state,
+                &user,
+                &release,
+                Some(&car),
+                request.as_object().unwrap(),
+            )
+            .await
+            .expect_err("only the judged release writer may lift Release brakes");
+            assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        }
+
+        // Nor does a server-side caller's own expectation stand in for
+        // that judgement (review 7837c8b1, the mutant no test failed).
+        use crate::port::JobsRepository as _;
+        let policy = FakePolicyClient::builder()
+            .allow(
+                USER_ROLE,
+                boss_policy_client::Action::Update,
+                boss_policy_client::Resource::step(),
+                boss_policy_client::Scope::All,
+            )
+            .build();
+        let jobs = Arc::new(crate::InMemoryJobs::new());
+        jobs.create_job(&car).await.unwrap();
+        release.status = StepStatus::Active;
+        jobs.add_step(&release).await.unwrap();
+        let bus = boss_testing::RecordingEventBus::new();
+        let served = Arc::new(JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            DomainPublisher::new(bus as Arc<dyn EventBus>, "jobs"),
+            Arc::new(policy),
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let answer = patch_step_metadata_expecting(
+            State(served),
+            Path((car.id.to_string(), release.id.to_string())),
+            CurrentUser(user.clone()),
+            None,
+            axum::http::HeaderMap::new(),
+            Json(json!({"hold": null, "operator_stop": null})),
+            StepMetadataExpectation {
+                metadata: Some(crate::car_release::step_release_expectation(None)),
+                release_version: None,
+            },
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("judged release door"), "{text}");
+        let stored = jobs.get_step(&release.id).await.unwrap().unwrap();
+        assert_eq!(stored.metadata, release.metadata);
+
+        let unrelated = json!({"procedure_note": "independent release remains owed"});
+        assert!(
+            review_reservation_expectation(
+                &state,
+                &user,
+                &release,
+                Some(&car),
+                unrelated.as_object().unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    /// The mode reading only the machine gate can make.
+    async fn observed_mode() -> RequestModeObservation {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let sink = captured.clone();
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(
+                move |mode: axum::Extension<RequestModeObservation>| async move {
+                    *sink.lock().unwrap() = Some(mode.0);
+                },
+            ),
+        );
+        let gate = MachineGate::new(
+            "jobs",
+            &["/health"],
+            Reading::new(Mode::Off, Default::default()),
+        );
+        gated(app, Arc::new(gate))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        captured.lock().unwrap().take().expect("the gate observed")
+    }
+
+    fn observation(
+        mode: RequestModeObservation,
+        rules: &[PolicyRule],
+    ) -> NativeAuthorityObservation {
+        let (user, row) = caller();
+        NativeAuthorityObservation {
+            store_identity: Arc::new(()),
+            request_id: uuid::Uuid::new_v4(),
+            station_name: "engineering".into(),
+            ingress: AuthenticatedSelectionIngress::from_credential(
+                &crate::field_writer::CredentialedCaller {
+                    principal: "machine:estate".into(),
+                    actor_id: LOGIN.into(),
+                    host: None,
+                },
+                mode,
+            ),
+            user,
+            agents: vec![row],
+            automations: vec![],
+            rules: rules.to_vec(),
+            overrides: vec![],
+            observed_at: boss_policy_client::engine::expiry_now(),
+            scope: JobScope::All,
+            budget_hour: None,
+            population: None,
+        }
+    }
+
+    /// The door, asked by name and by a native pull, and the commit admit
+    /// one set: the caller's own step, a step naming no role, and a role
+    /// the caller holds. Only policy widens it. The pull's role clause
+    /// reads the same set with no policy: it cannot ask for a grant.
+    #[tokio::test]
+    async fn the_claim_door_and_the_native_commit_admit_the_same_holders_and_roles() {
+        let holders = [
+            (None, false),
+            (Some("agent-caller"), true),
+            (Some(LOGIN), true),
+            (Some("second-login@example.test"), true),
+            (Some("agent-peer"), false),
+            (Some(""), false),
+        ];
+        // (metadata, names a role, the caller holds it)
+        let roles = [
+            (json!({}), false, false),
+            (json!({"authority_role": null}), false, false),
+            (json!({"authority_role": 42}), false, false),
+            (json!({"authority_role": ""}), false, false),
+            (json!({"authority_role": " "}), true, false),
+            (json!({"authority_role": USER_ROLE}), true, true),
+            (json!({"authority_role": ROW_ROLE}), true, true),
+            (json!({"authority_role": "finance"}), true, false),
+        ];
+        let assign = controls::UPDATE_STEP_ASSIGN;
+        let grant = PolicyRule::new(USER_ROLE, assign.resource(), assign.action(), Scope::All);
+        let mode = observed_mode().await;
+        let (user, row) = caller();
+        let pull = PullExecutor::from_user(&user, Some(&row));
+        for rules in [vec![], vec![grant]] {
+            let granted = !rules.is_empty();
+            let mut policy = FakePolicyClient::builder();
+            if granted {
+                policy = policy.allow(USER_ROLE, assign.action(), assign.resource(), Scope::All);
+            }
+            let bus = boss_testing::RecordingEventBus::new();
+            let state = JobsApiState::minimal(
+                Arc::new(crate::InMemoryJobs::new()),
+                bus.clone(),
+                DomainPublisher::new(bus as Arc<dyn EventBus>, "jobs"),
+                Arc::new(policy.build()),
+                Arc::new(boss_clock_client::WallClockClient),
+            );
+            let native = observation(mode, &rules);
+            for (assignee, own) in holders {
+                for (metadata, named, held) in &roles {
+                    let case = format!("assignee {assignee:?}, {metadata}, granted {granted}");
+                    let mut step = Step::new(boss_core::job::JobId::new(), "task", "Work", 0);
+                    step.assignee_id = assignee.map(str::to_owned);
+                    step.metadata = metadata.clone();
+
+                    let by_audience = own || !named || *held;
+                    let admitted = by_audience || granted;
+                    for native in [None, Some(&native)] {
+                        let door = claimant_holds_authority_with_native(
+                            &state,
+                            &user,
+                            Some(&row),
+                            &step,
+                            native,
+                        )
+                        .await;
+                        assert_eq!(door.is_ok(), admitted, "door: {case}");
+                        if let Err(refused) = door {
+                            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{case}");
+                        }
+                    }
+
+                    let commit = require_native_step_authority(
+                        &native,
+                        &step,
+                        boss_policy_client::engine::expiry_now(),
+                    );
+                    assert_eq!(commit.is_ok(), admitted, "commit: {case}");
+                    if let Ok(receipt) = commit {
+                        assert_eq!(receipt["required"], json!(named), "{case}");
+                        if *named {
+                            assert_eq!(receipt["handed_to_actor"], json!(own), "{case}");
+                            assert_eq!(receipt["role_matches"], json!(held), "{case}");
+                            assert_eq!(
+                                receipt["permission_checks"].as_array().unwrap().is_empty(),
+                                by_audience,
+                                "policy is asked only past the audience: {case}"
+                            );
+                        }
+                    }
+
+                    assert_eq!(
+                        pull.refusal(&step.metadata, assignee, "opus-5-5", &Ok(None))
+                            .is_none(),
+                        by_audience,
+                        "pull: {case}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -10,8 +10,11 @@
 //! other columns are a credential hash and its salt, and
 //! `no_credential_material_reaches_the_output` pins that neither ever reaches
 //! stdout. That property is the reason this script is allowed to exist.
+//! `no_run_of_a_tokens_last_eight_reaches_the_output` pins the same for the
+//! last eight characters the forge stores beside each token (backlog
+//! 0d9a9b86, design c55a1862 D4).
 
-use boss_testing::{PROXY_VARS, repo_root, without_proxy};
+use boss_testing::{PROXY_VARS, credential_runs, repo_root, without_proxy};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +33,10 @@ fn scratch(case: &str) -> PathBuf {
 /// audit's output, the script is leaking the thing it exists to avoid touching.
 const HASH: &str = "d3adb33fd3adb33fd3adb33fd3adb33fd3adb33fd3adb33fd3adb33fd3adb33f";
 const SALT: &str = "s4ltysaltysalty";
+/// The last eight characters of a token, which Forgejo stores beside it as
+/// `token_last_eight`. They are part of the token, so no run of them may
+/// reach the output either (design c55a1862 D4).
+const LAST8: &str = "Qz7kWp3x";
 
 /// Build a Forgejo-shaped SQLite database holding `tokens`, each
 /// `(name, scope, last_used_unix)`.
@@ -47,7 +54,7 @@ fn forge_db(dir: &Path, tokens: &[(&str, &str, i64)]) -> PathBuf {
     for (i, (name, scope, used)) in tokens.iter().enumerate() {
         py.push_str(&format!(
             "con.execute('INSERT INTO access_token VALUES (?,?,?,?,?,?,?,?,?)',\
-             ({id},1,'{name}','{HASH}','{SALT}','ab12cd34',1000000,{used},'{scope}'))\n",
+             ({id},1,'{name}','{HASH}','{SALT}','{LAST8}',1000000,{used},'{scope}'))\n",
             id = i + 1,
         ));
     }
@@ -520,6 +527,47 @@ fn no_credential_material_reaches_the_output() {
     assert!(
         out.contains("UNDECLARED") && out.contains("MISSING"),
         "{out}"
+    );
+}
+
+/// Backlog 0d9a9b86 car 2 (design c55a1862 D4; held finding B6 of
+/// 2026-11-30): the two findings that name a token nobody declared printed
+/// it as "ends <its last eight>", copying the forge's `token_last_eight`
+/// into the journal and the maintenance record of every run. The forge
+/// shows that column only to its admin; a record shows it to every reader,
+/// for the token's whole life. A token is named by its forge NAME and its
+/// forge id instead, which identify it and are no part of it.
+#[test]
+fn no_run_of_a_tokens_last_eight_reaches_the_output() {
+    let dir = scratch("no-last-eight");
+    let db = forge_db(
+        &dir,
+        &[
+            ("boss-gcp", "write:repository", NOW - 3600),
+            ("undeclared-one", "read:repository", NOW - 3600),
+        ],
+    );
+    let decl = declaration(&dir, &[("boss-gcp", "the conductor", "write:repository")]);
+    let reg = registry(&dir, &[("boss-gcp", &["write:repository"])]);
+
+    let (code, out) = run_args(&db, &decl, NOW, &["--registry-json".as_ref(), reg.as_ref()]);
+    assert_eq!(code, 2, "{out}");
+    // The control: both findings that used to print the suffix ran, so an
+    // empty answer below is a judgement and not a path never taken.
+    assert!(
+        out.contains("  UNDECLARED ") && out.contains("  REG-UNDECLARED "),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("'undeclared-one' (forge id 2, read:repository)")
+            .count(),
+        2,
+        "each finding names the token by its forge name and id:\n{out}"
+    );
+    let runs = credential_runs(LAST8, &out);
+    assert!(
+        runs.is_empty(),
+        "{runs:?} of a token's last eight reached the output:\n{out}"
     );
 }
 

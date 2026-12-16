@@ -34,7 +34,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use boss_testing::{create_dir, feed_stdin, repo_root, scratch_dir, write_exec, write_file};
+use boss_testing::{
+    copy_exec, create_dir, feed_stdin, repo_root, scratch_dir, write_exec, write_file,
+};
 
 const SCRIPT: &str = "infra/forge/recovery-kit.sh";
 const READER_SRC: &str = "infra/forge/recovery-kit-read.sh";
@@ -446,6 +448,9 @@ fn write_gpg(bin: &Path, calls: &Path, corrupt: bool) {
         &bin.join("gpg"),
         &format!(
             "#!/usr/bin/env bash\nprintf 'gpg %s\\n' \"$*\" >>{c}\n\
+             if [ \"$1\" = --version ]; then\n\
+               printf 'gpg (%s) %s\\n' \"${{BOSS_TEST_GPG_PRODUCT:-GnuPG}}\" \"${{BOSS_TEST_GPG_VERSION:-2.2.7}}\"; exit 0\n\
+             fi\n\
              mode=''; out=''; file=''\n\
              while [ $# -gt 0 ]; do case $1 in\n\
              --symmetric) mode=enc ;; --decrypt) mode=dec ;;\n\
@@ -509,6 +514,7 @@ fn command(c: &Case, script: &str, args: &[&str], extra: &[(&str, &str)]) -> Out
         .env_remove("BOSS_JOBS_URL")
         .env_remove("BOSS_KIT_SSH_KEY")
         .env_remove("BOSS_KIT_SSH_USER")
+        .env_remove("BOSS_KIT_JUMP_USER")
         .env_remove("BOSS_KIT_JUMP");
     boss_testing::without_proxy(&mut cmd);
     for (k, v) in env_for(c) {
@@ -1403,6 +1409,52 @@ fn write(c: &Case, version: &str, extra: &[(&str, &str)]) -> Output {
 }
 
 #[test]
+fn the_writer_refuses_old_or_unreadable_gpg_before_fetching() {
+    for (case_name, version) in [("old-gpg", "2.2.6"), ("unreadable-gpg", "unknown")] {
+        let c = case(case_name, Opts::default());
+        let out = write(&c, "0123456789ab", &[("BOSS_TEST_GPG_VERSION", version)]);
+        let (_, error) = text(&out);
+        assert!(!out.status.success());
+        assert!(error.contains("gpg 2.2.7"), "{error}");
+        assert!(error.contains(version), "{error}");
+        assert!(!read(&c.calls).contains("ssh "), "{error}");
+        assert_eq!(std::fs::read_dir(&c.stick).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn the_writer_can_name_a_different_jump_user_without_changing_the_forge_user() {
+    let c = case("distinct-jump-user", Opts::default());
+    let (code, output, error) = assemble(&c);
+    assert_eq!(code, 0, "{error}");
+    let version = field(&output, "kit_version");
+    let out = write(
+        &c,
+        &version,
+        &[
+            ("BOSS_KIT_JUMP", "hub.example.test"),
+            ("BOSS_KIT_JUMP_USER", "jump-reader"),
+            ("BOSS_KIT_SSH_USER", "forge-reader"),
+            ("BOSS_TEST_GPG_PRODUCT", "GnuPG/MacGPG2"),
+            ("BOSS_TEST_GPG_VERSION", "2.2.34"),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out).1);
+    let calls = read(&c.calls);
+    let requests: Vec<_> = calls
+        .lines()
+        .filter(|line| line.starts_with("ssh "))
+        .collect();
+    assert_eq!(requests.len(), 4, "{calls}");
+    assert!(
+        requests.iter().all(|line| {
+            line.starts_with("ssh -n -J jump-reader@hub.example.test forge-reader@")
+        }),
+        "{calls}"
+    );
+}
+
+#[test]
 fn the_writer_streams_through_gpg_remounts_the_stick_reads_it_back_and_the_forge_discards() {
     let c = case("write", Opts::default());
     let (code, so, se) = assemble_with(&c, &[("OPS_REQUEST_ID", REQUEST)]);
@@ -1974,4 +2026,61 @@ fn the_verbs_serve_the_forge_say_they_mutate_and_name_their_authority() {
             "{verb}'s timeout"
         );
     }
+}
+
+#[test]
+fn the_recovery_kit_ssh_leg_is_measured_from_the_hub() {
+    let root = repo_root();
+    let verb: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("infra/ops/verbs/reach-recovery-kit-ssh.json"))
+            .expect("the recovery kit has a hub-side reach verb"),
+    )
+    .expect("reach verb JSON");
+    assert_eq!(verb["hosts"], serde_json::json!(["boss-gcp"]));
+    assert_eq!(verb["params"], serde_json::json!([]));
+
+    let dir = scratch_dir("reach-recovery-kit-ssh");
+    for subdir in ["infra/gcp", "infra/lib", "infra/estate"] {
+        create_dir(&dir.join(subdir));
+    }
+    let script = verb["argv"][0].as_str().expect("script path");
+    let target = dir.join(script);
+    copy_exec(&root.join(script), &target);
+    let host_guard =
+        std::fs::read_to_string(root.join("infra/lib/host-check.sh")).expect("read host guard");
+    write_file(&dir.join("infra/lib/host-check.sh"), &host_guard);
+
+    let estate = dir.join("infra/estate/estate.toml");
+    write_file(&estate, "forge_host = \"192.0.2.45\"\n");
+    let bin = dir.join("bin");
+    create_dir(&bin);
+    write_exec(
+        &bin.join("boss"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nexit \"${BOSS_REACH_FIXTURE_EXIT:-0}\"\n",
+    );
+    let run = |args: &[&str], exit: &str| {
+        Command::new("bash")
+            .arg(&target)
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("BOSS_REACH_FIXTURE_EXIT", exit)
+            .output()
+            .expect("run fixture probe")
+    };
+    let open = run(&[], "0");
+    assert!(open.status.success(), "{open:?}");
+    assert_eq!(open.stdout, b"reach 192.0.2.45 22\n");
+
+    let closed = run(&[], "1");
+    assert_eq!(closed.status.code(), Some(1));
+    assert_eq!(closed.stdout, open.stdout);
+
+    let with_argument = run(&["192.0.2.46"], "0");
+    assert_eq!(with_argument.status.code(), Some(78));
+    assert!(with_argument.stdout.is_empty());
+
+    write_file(&estate, "");
+    let missing_target = run(&[], "0");
+    assert_eq!(missing_target.status.code(), Some(78));
+    assert!(missing_target.stdout.is_empty());
 }

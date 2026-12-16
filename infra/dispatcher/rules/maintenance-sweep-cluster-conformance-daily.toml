@@ -30,7 +30,8 @@ nobody runs is not a mechanism. David, 2026-08-16: get maintenance
 into job protocols rather than floating around scripts and system
 timers. (Ratchet history: 48 -> 49, 2026-08-16.)
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "daily", anchor_date = "2026-08-17" }
 # One outstanding packet per target (0517387b): yesterday's sweep
 # still open means today has nothing new to say - spawning a twin

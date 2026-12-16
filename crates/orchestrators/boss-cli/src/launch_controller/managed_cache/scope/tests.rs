@@ -79,6 +79,14 @@ async fn a_native_reader_retains_known_http_refusal_and_full_body_before_judgeme
     assert_eq!(observation.original["status"], 403);
     assert_eq!(observation.original["complete"], true);
     use base64::Engine;
+    // A retained stop proof reads these headers with the body (68e53553).
+    let plain = base64::engine::general_purpose::STANDARD.encode("text/plain; charset=utf-8");
+    assert!(
+        observation.original["headers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"content-type","value_base64":plain}))
+    );
     assert_eq!(
         base64::engine::general_purpose::STANDARD
             .decode(observation.original["body_base64"].as_str().unwrap())
@@ -559,7 +567,27 @@ async fn metadata_collection_refuses_before_reading_any_record_or_private_path()
             panic!("collection attempted protected record read")
         }
     }
-    for phase in [ipc::Phase::Collect, ipc::Phase::Reconcile] {
+    let publication = |kind: &str, receipt: Option<Value>| {
+        let mut phase = json!({"kind":kind,"group":uuid::Uuid::new_v4()});
+        if let Some(receipt) = receipt {
+            phase["receipt"] = receipt;
+        }
+        serde_json::from_value::<ipc::Phase>(phase).unwrap()
+    };
+    let digest = "a".repeat(64);
+    for phase in [
+        ipc::Phase::Collect,
+        ipc::Phase::Reconcile,
+        publication("Publish", None),
+        publication(
+            "Acknowledge",
+            Some(
+                json!({"schema":1,"run":uuid::Uuid::new_v4(),"nonce":uuid::Uuid::new_v4(),
+                "previous_generation":"old","generation":"new",
+                "intent_sha256":digest,"effect_sha256":digest}),
+            ),
+        ),
+    ] {
         let (_, run, objects, c, mut q) = fixture();
         q.phase = phase;
         let port = Arc::new(Fixture {

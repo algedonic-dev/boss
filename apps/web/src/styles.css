@@ -107,7 +107,6 @@
   --floor-age-2: #93C5FD;
   --floor-age-3: #FDBA74;
   --floor-age-4: #C2410C;
-  --floor-age-unread: #94A3B8;
 
   /* --- States are solid PLATES that always carry their word, so none is
      ever read by colour alone. Each plate names the ink its word is set
@@ -1972,11 +1971,10 @@ a:hover { color: var(--fog); }
   color: var(--text-dim);
 }
 
-/* Priority chips */
+/* Chips. The priority-word chip classes (chip-, jd- and jl-priority-*)
+   were applied by no element and went in car 2b-2b-1 of design 67f17da0
+   (2026-12-07): a surface prints a priority through jobs/priority.ts. */
 .chip-sm { font-size: 10px; padding: 1px 5px; }
-.chip-priority-emergency { background: var(--wash); color: var(--err); border: 1px solid var(--err); }
-.chip-priority-urgent { background: var(--wash); color: var(--warn); border: 1px solid var(--warn); }
-.chip-priority-scheduled { background: var(--wash); color: var(--ok); border: 1px solid var(--ok); }
 .chip-active { background: var(--wash); color: var(--signal); border: 1px solid var(--signal); }
 .chip-signoff { background: var(--wash); color: var(--warn); border: 1px solid var(--warn); }
 
@@ -2438,9 +2436,6 @@ button.manual-tree-node {
   padding: 2px 8px;
   color: var(--text-dim);
 }
-.jd-priority-emergency { color: var(--err); font-weight: 600; }
-.jd-priority-urgent { color: var(--warn); font-weight: 600; }
-.jd-priority-scheduled { color: var(--ok); }
 .jd-status-open { color: var(--accent); }
 .jd-status-blocked { color: var(--warn); }
 .jd-status-closed { color: var(--ok); }
@@ -2642,8 +2637,6 @@ button.manual-tree-node {
 .jl-status-blocked { color: var(--warn); }
 .jl-status-closed { color: var(--ok); }
 .jl-status-cancelled { color: var(--err); }
-.jl-priority-emergency { background: var(--wash); color: var(--err); border: 1px solid var(--err); }
-.jl-priority-urgent { background: var(--wash); color: var(--warn); border: 1px solid var(--warn); }
 
 /* =============================================================================
    Knowledge Base View
@@ -2786,6 +2779,15 @@ button.manual-tree-node {
   margin: 8px 0; padding: 10px 12px;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
 }
+/* The exact-source full main gate sign-off.js draws above what a publish
+   approval's passkey signs (backlog 44db84f6, design 9370a31d). A known
+   red is bordered in the error colour so it cannot read as routine. */
+.step-source-gate {
+  margin: 8px 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
+}
+.step-source-gate[data-state='failed'] { border-color: var(--err); background: var(--err-wash); }
+.step-source-gate p, .step-source-gate ul { margin: 4px 0; }
 .step-signed-keys-head { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); }
 .step-signed-keys-note { margin: 4px 0 8px; font-size: 12px; color: var(--text-dim); }
 .step-signed-keys dl { margin: 0; }

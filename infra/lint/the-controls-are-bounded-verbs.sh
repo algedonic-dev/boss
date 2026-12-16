@@ -177,6 +177,7 @@ print(f"verbs: the kind floor is {' '.join(kinds)}; the object pattern names one
 LIB="cluster-node-lib.sh"
 CONVERGE="infra/forge/node-converge.sh"
 REBOOT="infra/forge/reboot-node.sh"
+ORPHAN="infra/forge/remove-longhorn-orphan.sh"
 def script_text(spec):
     a0=spec["argv"][0]
     p=a0 if a0.startswith("/") else os.path.join(repo, a0)
@@ -209,14 +210,34 @@ for n in nodev:
             g=code.find("node_require_talos ")
             (g >= 0 and d >= 0 and g < d) or sys.exit(f"FAIL: node verb {n}'s script does not refuse a non-Talos node (node_require_talos) before it opens a door (node_door)")
             "node_agree_cluster " in code or sys.exit(f"FAIL: node verb {n}'s script does not hold the registry's kind of node to the cluster's (node_agree_cluster)")
+            # Its one other mode is --mode=staged (backlog 61934727, David
+            # 2026-12-10 on approval 26da759c): a narrowed patch Talos
+            # refuses live, stored for the next boot under a plan whose
+            # signed bytes say so. Never auto, reboot or try — auto and
+            # reboot REBOOT the node. A mode is spelled only as a literal
+            # (mode_flag), so every mode it can pass is read here.
             modes=re.findall(r"--mode[= ]([A-Za-z-]+)", code)
-            (modes and all(m=="no-reboot" for m in modes)) or sys.exit(f"FAIL: node verb {n}'s script must patch in --mode=no-reboot and no other mode, got {modes}")
-            # Every talosctl call is `get machineconfig` (the read-back) or
-            # `patch machineconfig` — never reboot, upgrade, reset, etcd,
-            # edit or apply-config of a whole file.
-            calls=re.findall(r'\$T[A-Z]*\s+-n\s+"\$NODE_ADDRESS"\s+(\S+)\s+(\S+)', code)
-            (calls and all(c in (("get","machineconfig"),("patch","machineconfig")) for c in calls)) \
-                or sys.exit(f"FAIL: node verb {n}'s script hands talosctl something other than get/patch machineconfig: {calls}")
+            ("no-reboot" in modes and all(m in ("no-reboot","staged") for m in modes)) or sys.exit(f"FAIL: node verb {n}'s script must patch in --mode=no-reboot, or --mode=staged, and no other mode, got {modes}")
+            re.search(r"--mode[= ]?[\"']?\$", code) and sys.exit(f"FAIL: node verb {n}'s script passes a --mode from a variable — spell each mode as a literal")
+            # Every talosctl call is `get machineconfig` (the read-back),
+            # `patch machineconfig`, or one of the two JSON disk reads the
+            # install-selector proof makes (665d807b) — never reboot,
+            # upgrade, reset, etcd, edit or apply-config of a whole file.
+            # The match ends at the resource, so a second call on the same
+            # line is read too, whatever separates them; a disk read's
+            # arguments are looked at from there and never consumed (review
+            # 27b038e4, F1). A continued line is joined first, as bash does.
+            joined=code.replace("\\\n"," ")
+            observations=[]
+            for call in re.finditer(r'\$T[A-Z]*\s+-n\s+"\$NODE_ADDRESS"\s+(\S+)\s+(\S+)', joined):
+                if call.groups() in (("get","machineconfig"),("patch","machineconfig")):
+                    continue
+                args=joined[call.end():].split("\n",1)[0]
+                if call.groups() in (("get","systemdisk"),("get","disks")) and re.match(r"\s+-o\s+json\s+<\s+/dev/null\s+>", args):
+                    observations.append(call[2])
+                    continue
+                sys.exit(f"FAIL: node verb {n}'s script hands talosctl an unbounded call: {call[1]} {call[2]}{args}")
+            sorted(observations)==["disks","systemdisk"] or sys.exit(f"FAIL: node verb {n}'s install-selector proof must read systemdisk and full disks inventory once each as JSON, got {observations}")
             s.get("requires_approval") is True or sys.exit(f"FAIL: node verb {n} changes a node's machine config and must run only under a passkey-signed plan")
         elif s["argv"][0]==REBOOT:
             # reboot-node (backlog 1695feb6, David 2026-10-18 reopening
@@ -240,6 +261,30 @@ for n in nodev:
             '-n "$NODE_ADDRESS" reboot --wait=false' in code \
                 or sys.exit(f"FAIL: node verb {n}'s reboot is not aimed at the registry's address ($NODE_ADDRESS)")
             s.get("requires_approval") is True or sys.exit(f"FAIL: node verb {n} reboots a node and must run only under a passkey-signed plan")
+        elif s["argv"][0]==ORPHAN:
+            # remove-longhorn-orphan (backlog 7aeae95b) may act on a
+            # control plane under design 649827d1 Q1 (David, 2026-11-30):
+            # bytes a named controller disowns, his passkey on each exact
+            # plan, never while a control-plane member is NotReady. So it
+            # is bounded as reboot-node is — a Talos node before any door,
+            # the cluster agreeing on its kind — plus the control-plane
+            # Ready read, and its ONE write is the preconditioned delete
+            # of one orphans.longhorn.io object; it calls no talosctl.
+            g=code.find("node_require_talos ")
+            (g >= 0 and d >= 0 and g < d) or sys.exit(f"FAIL: node verb {n}'s script does not refuse a non-Talos node (node_require_talos) before it opens a door (node_door)")
+            "node_agree_cluster " in code or sys.exit(f"FAIL: node verb {n}'s script does not hold the registry's kind of node to the cluster's (node_agree_cluster)")
+            "get nodes -l node-role.kubernetes.io/control-plane" in code and "control_plane_peers" in code \
+                or sys.exit(f"FAIL: node verb {n}'s script does not read the control-plane Nodes' Ready before acting on one (design 649827d1 Q1)")
+            # Review 701b4e08 F1: the list alone drops a member whose Node
+            # is gone, so it is held to the registry's control planes.
+            "NODE_REGISTRY_CPS" in code \
+                or sys.exit(f"FAIL: node verb {n}'s script does not hold the cluster's control-plane list to the ones the estate registry declares (NODE_REGISTRY_CPS)")
+            re.search(r"\$T\b|talosctl", code) and sys.exit(f"FAIL: node verb {n}'s script calls talosctl — it acts only through Longhorn's orphan object")
+            writes=re.findall(r"\$KI?\s+(delete|patch|apply|create|replace|edit|label|annotate|scale|drain|cordon)\b[^\n]*", code)
+            writes==["delete"] or sys.exit(f"FAIL: node verb {n}'s script must make exactly one kubectl write, a delete: {writes}")
+            re.search(r'\$KI delete --raw "/apis/longhorn\.io/v1beta2/namespaces/\$LH/orphans/\$ORPHAN" -f -', code) \
+                or sys.exit(f"FAIL: node verb {n}'s one delete must be the --raw delete of the named orphan with its DeleteOptions on stdin")
+            s.get("requires_approval") is True or sys.exit(f"FAIL: node verb {n} deletes data and must run only under a passkey-signed plan")
         else:
             g=code.find("node_require_worker ")
             (g >= 0 and d >= 0 and g < d) or sys.exit(f"FAIL: node verb {n}'s script does not refuse a non-worker (node_require_worker) before it opens a door (node_door)")

@@ -2,6 +2,7 @@
 // The generic whole-list reader owns the bound; this edge verifies those
 // witnesses so an ignored selector or moving queue cannot become an empty day.
 import { EVERY_PAGE, fetchEvery } from '../data/paginated';
+import { priorityNumber } from '../jobs/priority';
 import type { AssignmentRow } from './assignments';
 import { assignmentWait, routedOwnedWait } from './assignment-owned-wait';
 
@@ -34,7 +35,12 @@ function calendarDate(value: unknown): void {
 }
 function assignment(raw: unknown): AssignmentRow {
   const row = object(raw);
-  for (const key of ['job_id', 'job_title', 'workflow', 'subject_kind', 'subject_id', 'priority']) text(row[key]);
+  for (const key of ['job_id', 'job_title', 'workflow', 'subject_kind', 'subject_id']) text(row[key]);
+  // Today's stored word, any non-empty string as before, or the number
+  // 0..1000 the next car serves (design 67f17da0 D1; car 2b-2b-1).
+  if (typeof row.priority === 'number') {
+    if (priorityNumber(row.priority) === null) throw new Error('invalid priority');
+  } else text(row.priority);
   for (const key of ['due_on', 'opened_on']) {
     if (row[key] !== undefined && row[key] !== null) calendarDate(row[key]);
   }

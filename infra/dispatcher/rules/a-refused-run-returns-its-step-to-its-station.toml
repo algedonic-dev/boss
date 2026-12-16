@@ -57,7 +57,8 @@ hand released them. It adds no routing beyond the release: the step
 returns to `ready` and unassigned at its own station, the state the
 claim took it from.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-27" }
 [[rule.do]]
 handler = "jobs.reclaim_abandoned_step"

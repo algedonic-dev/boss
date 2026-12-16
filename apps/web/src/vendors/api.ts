@@ -1,6 +1,6 @@
 // Vendor fetch helpers — plain async functions, not hooks.
 
-import { failedRead, okRead, readStateOfResponse, type ReadState } from '../data/readState';
+import { okRead, readStateOf, type ReadState } from '../data/readState';
 import { fetchNamed, type Remote } from '../data/remote';
 import { parseVendorInvoices, parseVendors } from './schemas';
 import type {
@@ -39,17 +39,11 @@ async function fetchCrmList<T>(
   // — the page renders no CRM section without a vendor.
   if (!vendorId) return { rows: [], read: okRead };
   const url = `${VENDORS_URL}/${encodeURIComponent(vendorId)}/${path}`;
-  try {
-    const r = await fetch(url);
-    const read = readStateOfResponse(url, r);
-    if (read.kind !== 'ok') return { rows: [], read };
-    const body: unknown = await r.json();
-    return Array.isArray(body)
-      ? { rows: body as T[], read }
-      : { rows: [], read: failedRead(`${url}: the answer was not a list`) };
-  } catch (e) {
-    return { rows: [], read: failedRead(`${url}: ${e instanceof Error ? e.message : String(e)}`) };
-  }
+  const result = await fetchNamed(url, (url, body) => {
+    if (!Array.isArray(body)) throw new Error(`${url}: the answer was not a list`);
+    return body as T[];
+  });
+  return { rows: result.kind === 'ready' ? result.data : [], read: readStateOf(result) };
 }
 
 export function loadVendorContacts(vendorId: string | null | undefined) {

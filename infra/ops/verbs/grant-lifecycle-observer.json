@@ -1,0 +1,33 @@
+{
+  "about": "MUTATING — records ONE lifecycle observer grant in the system of record: the jobs API's root_lifecycle_observer_grants row naming automation:observer:<adapter> for <adapter>, and its fact (infra/ops/grant-lifecycle-observer.sh <adapter> <observer> <plan_sha256>). It changes no host, no cluster object and no credential, and moves no live executor or seat: a grant lets that adapter's observer attest root lifecycles of that adapter. AUTHORISED PER RUN BY DAVID'S PASSKEY, as design 38d4db5b Q2 decided (answered as proposed by David 2026-12-08 14:47Z; backlog 7bfa8db1): the first grants ride an ops-request David approves with his passkey. It declares requires_approval with the read-only plan-a-lifecycle-observer-grant (this script's --plan) as its plan_verb, so the runner renders the plan onto the request's approve step, runs this only after a passkey on the approvers list signs those bytes, and hands the script sha256 of the SIGNED plan; the script re-renders and files nothing unless today's plan hashes to it (exit 78). THE REQUEST IS THE JUDGE'S TWO WORDS, IN ITS ORDER (crates/core/boss-jobs/src/root_invocation/observer/grant_approval.rs, pinned by boss-jobs' tests/an_observer_grant_rides_the_ops_request_its_owner_approves.rs): the adapter, spelt as an observer credential's owner is, and the actor the grant names, which must be that adapter's own credential actor, automation:observer:<adapter> — the owner reads the actor he grants rather than deriving it, and the script refuses any other pair before a plan is rendered (exit 78). THE ONE ACT is POST /api/jobs/observer-grants with {adapter, approval: OPS_REQUEST_ID}, signed as the runner's account with the machine token; that name grants nothing. The jobs API reads this very request and its approve step under lock in the grant's own transaction, requires this verb and these args, decision approved and a presence stamp by an approver over the step as it stands, judges each approver as the grantor (a registered executor of the adapter, or a lifecycle observer, grants nothing), and spends the request once — so a second grant, or this one again after a revoke, needs a new request. Its approvers are the list the grant door judges the stamp against (boss_jobs::publish_passkey::approvers), pinned equal by the same test. THE EFFECT IS READ BACK: the same request is posted again, and only the door's HTTP 200 already-granted naming this observer and adapter — the standing row, read before any spend, writing nothing — prints the effect line; a grant whose answer was lost (no answer, the door's 503 `unknown`, any other 5xx) is judged by that read-back, as the door's own `unknown` answer asks, and when the first POST never reached the door the read-back is the call that grants (HTTP 201 granted): that creation is read back once more before the effect line prints, and a creation not read back exits 1 naming the 201 (review c11b4f56 F1). A refusal by the door — a 4xx, or the 503 it answers `refused` — writes nothing and exits 1 with its words, posted once. Timeout 120: at most three bounded POSTs of 30 s each.",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-lifecycle-observer-grant",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/ops/grant-lifecycle-observer.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "adapter",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "observer",
+      "pattern": "^automation:observer:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 120,
+  "effect": "^grant-lifecycle-observer: automation:observer:[a-z0-9-]+ observes [a-z0-9-]+ — read back: the grant door answers already-granted on ops-request [0-9a-f-]{36}; this run's POST answered (HTTP [0-9]{3} [a-z-]+(, approved by [a-z0-9@._:-]+( [a-z0-9@._:-]+)*)?|nothing, transport exit [0-9]+)$"
+}

@@ -17,7 +17,8 @@
 # their existing no-RED behavior.
 [[rule]]
 name = "file-backlog-items-on-break-glass-deposit-red"
-version = 2
+version = 3
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 why = """
 A CROSS-PROTOCOL REACTOR: maintenance-break-glass-deposit ->
 backlog-item, which no single Workflow consequence can express — the

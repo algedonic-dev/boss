@@ -257,17 +257,29 @@ pub async fn read_source_gate(
         );
     };
     let url = format!("{}/api/jobs", jobs_base.trim_end_matches('/'));
-    read_source_gate_with(source, known_control, observed_at, async |source| {
-        let response = http
-            .get(&url)
+    // Not through `read_source_gate_with`: a future holding its async
+    // closure is not provably `Send`, and a dispatcher handler's must be.
+    let read = |source: &SourceMainGate| {
+        http.get(&url)
             .header("x-boss-user", &viewer)
             .query(&source.list_query())
             .send()
-            .await
-            .map_err(transport_failure)?;
-        decode_gate_list_response(response).await
-    })
-    .await
+    };
+    let page = match answered(read(source).await).await {
+        Ok(page) => page,
+        Err(failure) => return observe_source_gate(source, Err(failure), None, observed_at),
+    };
+    let control = match control_owed(source, known_control, &page) {
+        Some((known, gate)) => Some((known, gate, answered(read(known).await).await)),
+        None => None,
+    };
+    observe_controlled(source, &page, control, observed_at)
+}
+
+async fn answered(
+    sent: Result<reqwest::Response, reqwest::Error>,
+) -> Result<Value, GateReadFailure> {
+    decode_gate_list_response(sent.map_err(transport_failure)?).await
 }
 
 /// Use a caller's guarded jobs transport for both the exact query and
@@ -283,28 +295,48 @@ pub async fn read_source_gate_with(
         Ok(page) => page,
         Err(failure) => return observe_source_gate(source, Err(failure), None, observed_at),
     };
-    let control = match known_control {
-        Some((known_source, known_gate))
-            if known_source.source_sha != source.source_sha
-                && page["data"].as_array().is_some_and(Vec::is_empty)
-                && exact_page(source, &page).is_ok() =>
-        {
-            let control_page = match read(known_source).await {
-                Ok(control_page) => control_page,
-                Err(mut failure) => {
-                    let (GateReadFailure::Denied(detail) | GateReadFailure::Unavailable(detail)) =
-                        &mut failure;
-                    detail.insert_str(0, "same-door positive control: ");
-                    return observe_source_gate(source, Err(failure), None, observed_at);
-                }
-            };
-            Some((known_source, known_gate, control_page))
+    let control = match control_owed(source, known_control, &page) {
+        Some((known, gate)) => Some((known, gate, read(known).await)),
+        None => None,
+    };
+    observe_controlled(source, &page, control, observed_at)
+}
+
+/// The positive control an exact-source page still owes: only a valid
+/// empty one does, and only a different source can answer for it.
+fn control_owed<'a>(
+    source: &SourceMainGate,
+    known_control: Option<(&'a SourceMainGate, Uuid)>,
+    page: &Value,
+) -> Option<(&'a SourceMainGate, Uuid)> {
+    known_control.filter(|(known, _)| {
+        known.source_sha != source.source_sha
+            && page["data"].as_array().is_some_and(Vec::is_empty)
+            && exact_page(source, page).is_ok()
+    })
+}
+
+/// Observe a page beside the control read for it. A control that did not
+/// answer is the failed read, never an absence.
+fn observe_controlled(
+    source: &SourceMainGate,
+    page: &Value,
+    control: Option<(&SourceMainGate, Uuid, Result<Value, GateReadFailure>)>,
+    observed_at: DateTime<Utc>,
+) -> SourceGateObservation {
+    let control = match control {
+        Some((known, gate, Ok(page))) => Some((known, gate, page)),
+        Some((_, _, Err(mut failure))) => {
+            let (GateReadFailure::Denied(detail) | GateReadFailure::Unavailable(detail)) =
+                &mut failure;
+            detail.insert_str(0, "same-door positive control: ");
+            return observe_source_gate(source, Err(failure), None, observed_at);
         }
-        _ => None,
+        None => None,
     };
     observe_source_gate(
         source,
-        Ok(&page),
+        Ok(page),
         control
             .as_ref()
             .map(|(source, gate, page)| SameDoorControl {

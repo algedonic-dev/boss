@@ -147,6 +147,9 @@ fn a_short_window_and_a_receipt_for_another_head_are_refused() {
 struct SourceReader(Option<boss_jobs::first_record::FirstRecord>);
 #[async_trait::async_trait]
 impl boss_jobs::car_release::ExecutorRecordReader for SourceReader {
+    async fn review_runs(&self, _: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
     async fn protocol_version(
         &self,
         kind: &str,

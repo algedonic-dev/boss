@@ -1,0 +1,11 @@
+{
+  "about": "READ-ONLY: at which level the forge's Forgejo act runner (forgejo-runner.service) is registered — instance, owner or repository, with the owner or repository named — and its labels (infra/forge/runner-registration.sh; backlog 300aa256 part 2). Design dev-cluster Q3 recommended re-registering the runner at repository scope and the tree never recorded whether that was done: the level lives in Forgejo's action_runner row, and recovery-kit.sh only copies the runner's .runner state file, which holds no level. It takes the runner's uuid, name and labels by key from .runner (found through infra/forge/lib/runner-state-file.sh, the derivation recovery-kit.sh uses), never its token; opens Forgejo's SQLite database /opt/forgejo/data/gitea/gitea.db read-only (sqlite mode=ro) and selects named columns only, never token_hash or token_salt; and prints every live runner row with its level and labels, this host's marked local. The last line is the verdict: `verdict: level=<repository|owner|instance> [repository=<owner>/<repo>|owner=<owner>] runner=<name> uuid=<uuid>`, exit 0, or `verdict: unanswered (<why>)`, exit 1, when the database or .runner cannot be read or the uuid has no live row — never a level it did not read. No arguments (one is refused, exit 78), nothing mutated. A re-registration, if its answer calls for one, is a separate passkey-approved verb of its own, never this one.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/runner-registration.sh"
+  ],
+  "params": [],
+  "timeout": 60
+}

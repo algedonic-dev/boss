@@ -204,6 +204,83 @@
 # column came in with migration 20261126003000 at the same default, so
 # v15 read 10 in place; every other column is v15's.
 #
+# Version 17 (backlog 9dbac3e7; fb016721, David 2026-12-03: "we like to
+# have at least a few cars always waiting" at the gates, 3 to start, his
+# to tune): DECLARES gate_queue_floor = 3, bumped from the LIVE newest
+# (v16, read off /api/delivery/policy/train-conductor at 2026-12-03
+# 22:33Z; versions/17 answered null). Read at 20:17Z that day, 2 of 3 gate
+# bays ran with nothing queued while about 1,300 build steps were ready.
+# The yard serves it as `policy.gate_queue_floor` and against the cars
+# waiting for a bay as `gates.floor`. The conductor does not read it, and
+# nothing starts a build by it yet. The column came in with migration
+# 20261203230000 at the same default, so v16 read 3 in place; every other
+# column is v16's.
+#
+# Version 18 (backlog 6986138a, design a1ccfebb D1/D2, 2026-12-04):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v17 above, read off /api/delivery/policy/train-conductor
+# at 2026-12-04 16:53Z with guard ee92dbcd; versions/18 answered null,
+# versions/17 answered as the control). The one change to the file is a
+# rust-build-stage COPY of infra/platform/trust-areas.toml, which
+# boss-jobs trust_areas.rs now `include_str!`s so the jobs API serves the
+# one trust-area list compiled in. No lighter rule names that path, so a
+# change to the list keeps image delivery and the compiled copy is
+# rebuilt with it; the image still carries no repository prose a lighter
+# rule could skip. Every other column is v17's.
+#
+# Version 19 (backlog e5c3ed96, design 187ab077 D3 under a1ccfebb D2 and
+# ccccd937 D1, 2026-12-04): re-pins the infra/oss-quickstart/Dockerfile
+# guard again, from v18's 0194e7df. v18 is in the tree but was not yet
+# live: /api/delivery/policy/train-conductor answered v17 (guard
+# ee92dbcd) at 2026-12-04 20:24Z, and versions/18 and versions/19 both
+# answered null. v19 is used rather than v18 because v18 publishes with
+# its own guard when its train converges, and the seed refuses a changed
+# row at an occupied version. The one change to the file is four
+# rust-build-stage COPYs beside v18's trust-areas.toml:
+# infra/platform/admission-tag-kinds.toml, admission-areas.toml and
+# admission-sizes.toml, which boss-jobs tag_kinds.rs `include_str!`s,
+# and infra/platform/company-outcomes.toml (moved from boss-cli/data/),
+# which tag_kinds.rs and boss-cli company_outcomes.rs both
+# `include_str!`. No lighter rule names any of the four paths, so a
+# change to a registry keeps image delivery and its compiled copy is
+# rebuilt with it. Every other column is v18's.
+#
+# Version 20 (backlog 9ca42fe5, design 67f17da0 D2, 2026-12-05):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v19 above, read off /api/delivery/policy/train-conductor
+# at 2026-12-05 18:02Z with guard 8b17a4ed; versions/20 answered null,
+# versions/19 and versions/18 answered as the controls). This car first
+# took v19 and was held; e5c3ed96 landed v19 meanwhile, so it re-pins
+# onto the next free version over the combined Dockerfile. The one change
+# to the file is a rust-build-stage COPY of infra/platform/priority-bands,
+# the directory boss-core's build.rs compiles in as the priority band
+# registry. No lighter rule names that path, so a band edit keeps image
+# delivery; the image still carries no repository prose a lighter rule
+# could skip. Every other column is v19's.
+#
+# Version 21 (item 0ce148fc, design 71deb9bf decision 1, 2026-12-11):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v20 above, read off /api/delivery/policy/train-conductor
+# at 2026-12-11 19:14Z with guard 3c4e0d64; versions/21 answered null,
+# versions/19 answered as the control). The one change to the file is
+# three rust-build-stage COPYs, infra/check-lane/check-lane.yaml,
+# fetch.sh and run.sh, which `boss check` compiles in as the check
+# lane's Job and its two stages' scripts. No lighter rule names that path, so a change there
+# keeps image delivery; the image still carries no repository prose a
+# lighter rule could skip. Every other column is v20's.
+#
+# Version 22 (backlog c8dd1293, design c950d7ca Q1, 2026-12-14):
+# re-pins the infra/oss-quickstart/Dockerfile guard, bumped from the
+# LIVE newest (v21 above, read off /api/delivery/policy/train-conductor
+# at 2026-12-14 03:30Z with guard 5e545c43; versions/22 answered null,
+# versions/21 answered as the control). The one change to the file is
+# in the runtime stage: age v1.3.2 fetched by version and sha256, a COPY
+# of infra/cluster/backup-recipient.txt (the public age recipient the
+# nightly boss-auth backup encrypts to) and a build-time self-check. No
+# lighter rule names those paths, so a change there keeps image
+# delivery; the image still carries no repository prose a lighter rule
+# could skip. Every other column is v21's.
+#
 # The compiled fallback in delivery_policy.rs is held equal to this
 # file by `the_bundle_equals_the_compiled_fallback` (boss-cli): the
 # conductor runs on these numbers whether or not the registry answers,
@@ -214,7 +291,7 @@
 
 [[delivery_policy]]
 name = "train-conductor"
-version = 16
+version = 22
 status = "active"
 # THE HOLD: red trains a car may be released from before boarding
 # leaves it behind until a human looks.
@@ -243,6 +320,10 @@ car_gate_age_bound_mins = 120
 # owed on a car outranks urgent builds at the urgent-first door. Read by
 # `boss dispatch`, not by the conductor. Version 16, backlog 544984e5.
 held_review_bound = 10
+# THE GATES' QUEUE FLOOR: cars waiting for a gate bay under which the
+# buffer in front of the gates is short. Served by the yard beside the
+# line, not read by the conductor. Version 17, backlog 9dbac3e7.
+gate_queue_floor = 3
 # WHO HOLDS A QUEUED GATE'S PLACE: `resident` since v10 — the gate-run
 # packet, launched by the conductor's supervisor — not the waiter
 # process (`legacy`). See the v10 note in the header.
@@ -263,7 +344,7 @@ enabled = true
 # this guard; a directory label alone never grants an image skip.
 [[delivery_policy.channels.guards]]
 path = "infra/oss-quickstart/Dockerfile"
-sha256 = "ee92dbcd8fb4227fafc5165572bd4cb925a225d44cb4ccde17f447c390f19bf5"
+sha256 = "ef44945e76f4ae076a38329bcd7b681331d5214c41cf029d6386855a92d3e0ea"
 
 [[delivery_policy.channels.rules]]
 prefix = "docs/"

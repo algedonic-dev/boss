@@ -18,7 +18,7 @@
 //! which those are, and everything it cannot read or prove is an `Err`,
 //! on which the door places its hold exactly as before. It widens
 //! neither who may release nor what a release covers: it runs the checks
-//! the release door and the conductor run ([`may_release_as`],
+//! the release door and the conductor run ([`may_release_on_judged_verdict`],
 //! [`vouches_with_executor`]) on the car AS REFRESHED, lifts nothing and
 //! writes no release.
 //!
@@ -52,7 +52,8 @@ use crate::car::{
 };
 use crate::car_release::{
     self, ExecutorRecordReader, REVIEW_KEY, dispatched_reviewer, hold_sha, holdable,
-    may_release_as, read_executor_eligibility, release_write_expectation, vouches_with_executor,
+    may_release_on_judged_verdict, read_executor_eligibility, release_write_expectation,
+    vouches_with_executor,
 };
 
 /// The most rows `GET /api/jobs/{id}/events` serves.
@@ -335,7 +336,11 @@ pub async fn kept_release(
         }
     }
     let records = Records(reads);
-    may_release_as(&records, &after, text(md, "/release/by")).await?;
+    // This rule judges the release's own review below (it vouches for this
+    // head, no newer changes, the history keeps), and every refusal holds
+    // the car: a verdict-rule release over an agent's reservation survives
+    // a same-head refresh only through those checks (review f1a05d87).
+    may_release_on_judged_verdict(&records, &after, text(md, "/release/by")).await?;
     let car_id = text(car, "/id");
     let get = |what: &'static str, path: String| async move {
         reads
@@ -683,6 +688,40 @@ mod tests {
         *w.events.last_mut().unwrap() = event(md);
         w.write(RELEASER, json!("emp-david"));
         w.held("releaser was written after its release").await;
+    }
+
+    /// A VERDICT-RULE RELEASE OVER AN AGENT'S RESERVATION SURVIVES A
+    /// SAME-HEAD REFRESH (backlog 3fa58e94, review f1a05d87): the rule
+    /// released it on the dispatched review's RELEASE at H, and the green
+    /// of H keeps it, because this door judges that review again. A
+    /// person's reservation still holds it, and so does a CHANGES newer
+    /// than the release.
+    #[tokio::test]
+    async fn a_verdict_rule_release_over_an_agents_reservation_survives_a_same_head_refresh() {
+        let reserved = |mark: Value| {
+            let mut w = World::new();
+            assert_eq!(
+                w.md()[RELEASE]["by"],
+                crate::car_release::RELEASE_VERDICT_RULE_ACTOR
+            );
+            w.md()[RELEASER] = mark.clone();
+            let md = w.md().clone();
+            *w.events.last_mut().unwrap() = event(md);
+            w.events[2]["payload"]["metadata"][RELEASER] = mark;
+            w
+        };
+        let kept = reserved(json!("agent-codex"))
+            .ask()
+            .await
+            .expect("the rule's release over an agent's reservation is kept");
+        assert_eq!(kept.body[RELEASE_KEPT]["sha"], H);
+        assert_eq!(kept.expect[RELEASER], "agent-codex");
+        reserved(json!("emp-david"))
+            .held("is reserved for emp-david")
+            .await;
+        let mut w = reserved(json!("agent-codex"));
+        w.review(OTHER, H, "changes", "2026-12-05T03:00:00Z");
+        assert!(w.ask().await.is_err(), "a newer CHANGES holds it");
     }
 
     /// THE HOLD CLASS: words that never held the car before its release

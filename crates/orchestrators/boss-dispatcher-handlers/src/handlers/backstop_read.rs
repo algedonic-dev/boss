@@ -112,12 +112,19 @@ pub(super) async fn raise_unreadable(
     )
     .await?;
     if let Some(alarm) = alarm
-        && alarm["priority"].as_str() != Some(priority)
+        && priority_owed(alarm, priority)
     {
         let id = alarm["id"].as_str().unwrap_or_default();
         write_json(client, reqwest::Method::PUT, &format!("{jobs_base}/api/jobs/{id}/priority"), &json!({"priority":priority,"why":format!("{}: {} consecutive failed observed tick(s), ending {}; each read retried once. First tick is standard; two are urgent.", ctx.rule_name, state["consecutive_failed_ticks"], state["last_failed_tick"])}), &ctx.rule_name).await?;
     }
     Ok(())
+}
+
+/// Whether an open alarm's priority must move to `to`: it reads as
+/// another level, or as none. Read as served, word or number (design
+/// 67f17da0 D3), so an alarm served `800` already stands at `urgent`.
+fn priority_owed(alarm: &Json, to: &str) -> bool {
+    boss_core::priority::spelt(&alarm["priority"]).as_deref() != Some(to)
 }
 
 pub(super) async fn recovered(
@@ -195,6 +202,19 @@ mod tests {
                 .unwrap()["consecutive_failed_ticks"],
             2
         );
+    }
+    /// Readers first (design 67f17da0 D3, 2026-12-08): an open alarm
+    /// served with its priority as the NUMBER already at the level this
+    /// tick owes is not moved again. As a string read, every tick sent a
+    /// move to an alarm served `800`, each one a no-op through the door.
+    #[test]
+    fn an_alarm_served_at_its_level_as_a_number_is_not_moved() {
+        assert!(!priority_owed(&json!({"priority": "urgent"}), "urgent"));
+        assert!(!priority_owed(&json!({"priority": 800}), "urgent"));
+        assert!(!priority_owed(&json!({"priority": 200}), "standard"));
+        assert!(priority_owed(&json!({"priority": 200}), "urgent"));
+        assert!(priority_owed(&json!({"priority": 650}), "urgent"));
+        assert!(priority_owed(&json!({}), "standard"));
     }
     #[test]
     fn recovered_malformed_and_foreign_state_cannot_certify_continuity() {

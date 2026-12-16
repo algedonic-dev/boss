@@ -36,11 +36,14 @@
 #       owns; the tenant check reads other repos). The remote's userinfo
 #       is stripped only AFTER the helper is proved to authenticate, so
 #       the cutover cannot leave the host with no working credential.
-#   D3  THE OLD TOKEN BY ITS LAST EIGHT. Every pass records the last
-#       eight characters of the value the host holds on its converge
-#       packet (`checkout_token_last_eight`) — the identifier the forge
-#       shows beside each token — so the scoper can name the old token
-#       without anyone holding its name or value.
+#   D3  THE HELD TOKEN BY ITS FINGERPRINT. Every pass records the sha256
+#       fingerprint of the value the host holds on its converge packet
+#       (`checkout_token_fingerprint`). It recorded the last eight
+#       characters until backlog 0d9a9b86 car 2 (design c55a1862 D4):
+#       the forge shows those only to its admin, and a converge packet
+#       every ten minutes published them to every reader of the log for
+#       the token's whole life. The scoper names the old token by its
+#       forge NAME (`old_token`), which the handler already resolves.
 #
 # ONE PASS:
 #   1. Read the Secret the broker rule declares (namespace, name, key,
@@ -59,16 +62,18 @@
 #      consumer will actually use.
 #   4. When the file holds the Secret's value, an open rotate-a-credential
 #      packet of this credential whose `delivered` step is ready is
-#      completed with the last eight — the record the broker's revoke
-#      waits for. Two such packets is a refusal, never a guess, and the
-#      Secret is read again after the packet is found: a value that
-#      moved under the pass is recorded by the next one, never this one.
+#      completed with the value's fingerprint — the record the broker's
+#      revoke waits for. Two such packets is a refusal, never a guess,
+#      and the Secret is read again after the packet is found: a value
+#      that moved under the pass is recorded by the next one, never this
+#      one.
 #
 # NO VALUE EVER LEAVES A VARIABLE except into the owner's file: it goes
 # to disk through a pipe from printf (a builtin), never an argv, and no
-# message, summary field or request carries it — identifiers (last
-# eight, paths, the stripped URL) only. Every git message is scrubbed of
-# the values this run holds and of any URL userinfo before it is shown.
+# message, summary field or request carries it — identifiers (sha256
+# fingerprints, paths, the stripped URL) only. Every git message is
+# scrubbed of the values this run holds and of any URL userinfo before it
+# is shown.
 #
 # Exit: 0 done (including "nothing to do"); 1 a step failed and says so
 # on the converge packet; 78 a refusal of how it was invoked.
@@ -174,7 +179,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-last8() { if [ "${#1}" -le 8 ]; then printf '%s' "$1"; else printf '%s' "${1: -8}"; fi; }
+# The summary and every message name a value by its sha256 fingerprint,
+# never by its last eight characters, which are part of the secret
+# (backlog 0d9a9b86 car 2, design c55a1862).
+# shellcheck source=infra/lib/credential-fingerprint.sh
+. "$INFRA/lib/credential-fingerprint.sh"
 
 # A message with every value this run holds, and any URL userinfo,
 # taken out — then one line, bounded.
@@ -293,7 +302,7 @@ read_secret() {
             READ_VALUE=""
             READ_STATE="unreadable: key $KEY of $NS/$NAME is not one token"
         else
-            READ_STATE="held:$(last8 "$READ_VALUE")"
+            READ_STATE="held:$(fingerprint "$READ_VALUE")"
         fi
     elif grep -q 'NotFound' "$KERR"; then
         READ_STATE=absent
@@ -341,14 +350,14 @@ for i in "${!CANDS[@]}"; do
         as_owner mv -fT "$TMP" "$DEST"
         TMP=""
         VERIFIED=1
-        ACTION="installed from ${SOURCES[$i]} (…$(last8 "${CANDS[$i]}"))"
-        [ "${SOURCES[$i]}" = "the Secret" ] || ACTION="cutover: moved from the remote URL into $DEST (…$(last8 "${CANDS[$i]}"))"
+        ACTION="installed from ${SOURCES[$i]} ($(fingerprint "${CANDS[$i]}"))"
+        [ "${SOURCES[$i]}" = "the Secret" ] || ACTION="cutover: moved from the remote URL into $DEST ($(fingerprint "${CANDS[$i]}"))"
         CUR="${CANDS[$i]}"
         break
     fi
     as_owner rm -f "$TMP"
     TMP=""
-    REFUSED="${REFUSED:+$REFUSED; }the value from ${SOURCES[$i]} (…$(last8 "${CANDS[$i]}")) did not authenticate to $STRIPPED — $VERIFY_ERR"
+    REFUSED="${REFUSED:+$REFUSED; }the value from ${SOURCES[$i]} ($(fingerprint "${CANDS[$i]}")) did not authenticate to $STRIPPED — $VERIFY_ERR"
     rc=1
 done
 if [ -n "$REFUSED" ]; then
@@ -412,11 +421,11 @@ say "delivery: $DELIVERY_STATE"
 # --- the record --------------------------------------------------------
 HELD="none"
 read_dest
-if [ -n "$DEST_VALUE" ]; then HELD="$(last8 "$DEST_VALUE")"; fi
-run_summary_field checkout_token_last_eight "$HELD"
+if [ -n "$DEST_VALUE" ]; then HELD="$(fingerprint "$DEST_VALUE")"; fi
+run_summary_field checkout_token_fingerprint "$HELD"
 run_summary_field deposit_secret "$SECRET_STATE"
 run_summary_field deposit_action "$ACTION"
 run_summary_field deposit_remote "$REMOTE_STATE"
 run_summary_field deposit_delivery "$DELIVERY_STATE"
-say "the checkout's token ends in $HELD"
+say "the checkout's token held: $HELD"
 exit "$rc"

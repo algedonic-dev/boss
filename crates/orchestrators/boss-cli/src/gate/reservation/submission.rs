@@ -16,6 +16,8 @@ fn source_keys() -> Vec<String> {
         "hold",
         "runner",
         "worktree",
+        "train",
+        "train_gate",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -279,6 +281,7 @@ pub(super) async fn submit_on(
         expected,
         patch,
         immutable_keys: vec![KEY.into()],
+        expected_step: None,
         guarded_keys: vec![],
     };
     let receipt = apply_on(http, &intent.packet, &command).await?;
@@ -354,6 +357,17 @@ pub(super) async fn launch_on(
     packet: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
+    launch_judged_on(http, packet, now, &|| Ok(())).await
+}
+
+/// [`launch_on`] with a decision judged at the send itself
+/// ([`super::AtSend`]): the resident's trial-arm window (review 4c66f724).
+pub(super) async fn launch_judged_on(
+    http: &Doors<'_>,
+    packet: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    at_send: super::AtSend<'_>,
+) -> Result<String> {
     let (submission, _receipt) = original_on(http, packet).await?;
     if canonical_actor(http, packet).await? != submission.supervisor {
         bail!("only the declared resident supervisor may originate this launch");
@@ -366,7 +380,7 @@ pub(super) async fn launch_on(
     let mut intent = submission.intent;
     intent.transition_generation = Some(reservation_generation(md)?);
     let bytes = request_bytes(http, &intent).await?;
-    create_on(http, &intent, &bytes, now).await
+    create_judged_on(http, &intent, &bytes, now, at_send).await
 }
 
 #[cfg(test)]

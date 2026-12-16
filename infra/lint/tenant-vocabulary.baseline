@@ -312,7 +312,7 @@
 
 9	crates/orchestrators/boss-dispatcher-handlers/src/handlers/products_consume_from_invoice.rs
 
-114	crates/orchestrators/boss-dispatcher-handlers/src/handlers/products_produce.rs
+113	crates/orchestrators/boss-dispatcher-handlers/src/handlers/products_produce.rs
 
 1	crates/orchestrators/boss-dispatcher-handlers/src/handlers/shipping_create.rs
 

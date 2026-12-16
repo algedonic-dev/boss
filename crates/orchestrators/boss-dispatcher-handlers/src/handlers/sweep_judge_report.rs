@@ -51,6 +51,24 @@
 //!    `reading` + `source`) so the agent reads the finding on the step
 //!    it is assigned, not in another packet. Routing stays theirs.
 //!
+//! ## An unclean reading names its reader (backlog 0f93c8d9)
+//!
+//! Step 5 assumed the step HAD an agent. It had one while the
+//! matchmaker put a name on every ready step; that was retired
+//! (e1eaf72b), and a sweep's inspect now stands ready at its station,
+//! nobody's. Measured 2026-12-16: cluster-conformance sweep 89513664
+//! read `verdict: 1 undeclared object` on 2026-12-04, its inspect stayed
+//! ready and unassigned for twelve days, and the daily rule's own guard
+//! (`NOT open_job_exists`) suppressed every sweep after it. So on a
+//! finding or a failed measurement, when nobody holds `inspect`, this
+//! handler nominates the one agent the agents registry seats at the
+//! rule's `reader` station — through the conditional nomination door,
+//! the seat read the way `jobs.nominate_station_seat` reads it — BEFORE
+//! it merges the reading, so a redelivery after a failed merge finds the
+//! step held and writes only what is missing. A clean reading completes
+//! the step itself and names nobody. The step's role still decides who
+//! may claim and complete it.
+//!
 //! ## The exit is read BEFORE the verdict (53f54b3f)
 //!
 //! Step 2 used to read the output with no regard for whether the verb
@@ -91,6 +109,7 @@
 
 use super::common::{api_client, complete_step, get_json, row_or_refuse, write_json};
 use super::jobs_complete_linked_step::{VerbFailure, step_by_slug, unusable_link, verb_failure};
+use super::jobs_nominate_station_seat::{Seat, nominate_if_unassigned, read_seat};
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
@@ -224,6 +243,33 @@ pub(crate) fn clean_completion_fields(
     merged
 }
 
+/// PURE: the `nomination_requested` record a finding's reader gets, in
+/// `boss step nominate`'s shape — who, why, by which rule, and the
+/// firing's instant (absent rather than invented). The why is fixed
+/// prose over short names, so it stays far under the door's 4096 bytes.
+pub(crate) fn finding_nomination_record(
+    seat: &str,
+    station: &str,
+    target: &str,
+    rule: &str,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> serde_json::Value {
+    let mut record = json!({
+        "assignee_id": seat,
+        "why": format!(
+            "a sweep finding's reader: the {target} sweep's measurement was not clean, so its \
+             inspect step stays open for a person's judgement, and {seat} is the agent seated \
+             at station {station}; unread, the open sweep holds its own daily cadence shut \
+             (rule {rule}; backlog 0f93c8d9)"
+        ),
+        "by": format!("rule:{rule}"),
+    });
+    if let Some(at) = at {
+        record["at"] = json!(at.to_rfc3339());
+    }
+    record
+}
+
 pub struct MaintenanceSweepJudge {
     client: boss_core::machine_token::Client,
     jobs_base: String,
@@ -261,6 +307,50 @@ impl MaintenanceSweepJudge {
         .await?;
         row_or_refuse(job, &format!("GET /api/jobs/{id}")).map_err(HandlerError::Downstream)
     }
+
+    /// An unclean reading leaves `inspect` open for a person, so it must
+    /// HAVE one (backlog 0f93c8d9): when nobody holds the step, nominate
+    /// the one agent the registry seats at the rule's `reader` station.
+    /// No seat or several: nobody, said in the journal, as
+    /// `jobs.nominate_station_seat` refuses to guess.
+    #[allow(clippy::too_many_arguments)]
+    async fn name_the_reader(
+        &self,
+        inspect: &serde_json::Value,
+        sweep_id: &str,
+        step_id: &str,
+        target: &str,
+        reader: &str,
+        rule: &str,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), HandlerError> {
+        if inspect
+            .get("assignee_id")
+            .and_then(|a| a.as_str())
+            .is_some_and(|a| !a.trim().is_empty())
+        {
+            // Held already: a hand's nomination or a claim stands.
+            return Ok(());
+        }
+        let seat = match read_seat(&self.client, self.base(), reader, self.name(), rule).await? {
+            Seat::One(id) => id,
+            Seat::Empty => {
+                tracing::warn!(rule = %rule, sweep = %sweep_id, "finding left unread: no agent row declares station {reader} among its `stations`");
+                return Ok(());
+            }
+            Seat::Several(ids) => {
+                tracing::warn!(rule = %rule, sweep = %sweep_id, "finding left unread: {} agents declare station {reader} ({}), and one concern has one reader — correct the agents registry", ids.len(), ids.join(", "));
+                return Ok(());
+            }
+        };
+        let record = finding_nomination_record(&seat, reader, target, rule, at);
+        if nominate_if_unassigned(&self.client, self.base(), sweep_id, step_id, &record, rule)
+            .await?
+        {
+            tracing::info!(rule = %rule, sweep = %sweep_id, seat = %seat, "finding nominated to the seat at station {reader}");
+        }
+        Ok(())
+    }
 }
 
 fn meta_str<'a>(job: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -288,6 +378,7 @@ impl Handler for MaintenanceSweepJudge {
     ) -> Result<(), HandlerError> {
         let target = arg_string(args, "target")?;
         let verb = arg_string(args, "verb")?;
+        let reader = arg_string(args, "reader")?;
         let rule = ctx.rule_name.as_str();
 
         // The close marker names the packet. A malformed marker is not
@@ -398,8 +489,19 @@ impl Handler for MaintenanceSweepJudge {
                 tracing::info!(rule = %rule, sweep = %sweep_id, report = %report_id, "{verdict} — inspect completed and routed to Clear");
             }
             Reading::Finding(verdict) => {
-                // 5. A finding stays the agent's; the reading goes
-                //    where they will read it.
+                // 5. A finding stays a person's — so it gets one FIRST
+                //    (0f93c8d9), then the reading goes where they will
+                //    read it.
+                self.name_the_reader(
+                    inspect,
+                    sweep_id,
+                    step_id,
+                    target,
+                    reader,
+                    rule,
+                    ctx.event_timestamp,
+                )
+                .await?;
                 write_json(
                     &self.client,
                     reqwest::Method::PATCH,
@@ -416,7 +518,18 @@ impl Handler for MaintenanceSweepJudge {
                 //    partial output — the step stays the agent's and
                 //    now LOOKS troubled, on the packet they are already
                 //    assigned to. No alarm is filed: this open sweep is
-                //    the alarm (see the module doc).
+                //    the alarm (see the module doc) — once it has a
+                //    reader (0f93c8d9).
+                self.name_the_reader(
+                    inspect,
+                    sweep_id,
+                    step_id,
+                    target,
+                    reader,
+                    rule,
+                    ctx.event_timestamp,
+                )
+                .await?;
                 write_json(
                     &self.client,
                     reqwest::Method::PATCH,
@@ -472,11 +585,30 @@ mod tests {
         }
     }
 
+    /// The station whose seat reads a finding, as the three judge rules
+    /// declare it.
+    const READER: &str = "algedonic";
+
     fn args(target: &str, verb: &str) -> Vec<(String, Value)> {
+        args_read_by(target, verb, READER)
+    }
+
+    fn args_read_by(target: &str, verb: &str, reader: &str) -> Vec<(String, Value)> {
         vec![
             ("target".to_string(), Value::String(target.into())),
             ("verb".to_string(), Value::String(verb.into())),
+            ("reader".to_string(), Value::String(reader.into())),
         ]
+    }
+
+    /// The agents registry as it read on 2026-12-16: one seat at
+    /// `algedonic` (agent-claude-b), one at `engineering`, one at none.
+    fn agents() -> serde_json::Value {
+        json!({"data": [
+            {"id": "agent-claude", "aliases": ["claude@algedonic.dev"], "stations": []},
+            {"id": "agent-claude-b", "aliases": ["claude-b@algedonic.dev"], "stations": ["algedonic"]},
+            {"id": "agent-codex", "aliases": ["codex@algedonic.dev"], "stations": ["engineering"]},
+        ], "total": 3})
     }
 
     /// The answered report, as the ops-runner completes it — the verb
@@ -532,6 +664,16 @@ mod tests {
         })
     }
 
+    /// The same sweep with its inspect step held by NOBODY — the shape
+    /// 89513664 stood in for twelve days (backlog 0f93c8d9): the
+    /// matchmaker that used to put a name on it was retired (e1eaf72b),
+    /// so a sweep's inspect is ready at its station, unassigned.
+    fn sweep_unheld(target: &str, inspect_status: &str) -> serde_json::Value {
+        let mut s = sweep(target, inspect_status);
+        s["steps"][1]["assignee_id"] = serde_json::Value::Null;
+        s
+    }
+
     /// Every write the handler made: (method, path, body), in order.
     type Writes = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
 
@@ -539,6 +681,16 @@ mod tests {
     /// write doors the handler may use are recorded and applied, so a
     /// second delivery reads what the first wrote.
     async fn mock_jobs(jobs: Vec<serde_json::Value>) -> (String, Writes) {
+        mock_jobs_seating(jobs, agents()).await
+    }
+
+    /// The same stand-in, with the agents registry it answers, and the
+    /// conditional nomination door (`nominate-if-unassigned`), which
+    /// sets the holder on the step it names so a redelivery reads it.
+    async fn mock_jobs_seating(
+        jobs: Vec<serde_json::Value>,
+        roster: serde_json::Value,
+    ) -> (String, Writes) {
         let writes: Writes = Arc::new(Mutex::new(Vec::new()));
         let by_id: Arc<Mutex<HashMap<String, serde_json::Value>>> = Arc::new(Mutex::new(
             jobs.into_iter()
@@ -547,7 +699,39 @@ mod tests {
         ));
         let (g, pj, ps, pm) = (by_id.clone(), by_id.clone(), by_id.clone(), by_id.clone());
         let (wj, ws, wm) = (writes.clone(), writes.clone(), writes.clone());
+        let (pn, wn) = (by_id.clone(), writes.clone());
         let app = Router::new()
+            .route(
+                "/api/agents",
+                get(move || {
+                    let roster = roster.clone();
+                    async move { Json(roster) }
+                }),
+            )
+            .route(
+                "/api/jobs/{id}/steps/{step_id}/nominate-if-unassigned",
+                axum::routing::post(
+                    move |Path((id, step_id)): Path<(String, String)>,
+                          Json(body): Json<serde_json::Value>| {
+                        let (w, by_id) = (wn.clone(), pn.clone());
+                        async move {
+                            w.lock().unwrap().push((
+                                "POST".into(),
+                                format!("/api/jobs/{id}/steps/{step_id}/nominate-if-unassigned"),
+                                body.clone(),
+                            ));
+                            if let Some(job) = by_id.lock().unwrap().get_mut(&id) {
+                                for step in job["steps"].as_array_mut().into_iter().flatten() {
+                                    if step["id"] == json!(step_id) {
+                                        step["assignee_id"] = body["assignee_id"].clone();
+                                    }
+                                }
+                            }
+                            Json(json!({ "ok": true })).into_response()
+                        }
+                    },
+                ),
+            )
             .route(
                 "/api/jobs/{id}",
                 get(move |Path(id): Path<String>| {
@@ -750,6 +934,217 @@ mod tests {
             w[0].2,
             json!({ "reading": "verdict: disk_tight free=63g floor=80g", "source": REPORT })
         );
+    }
+
+    const FINDING_OUTPUT: &str =
+        "Job boss-dev dev-build-546e79d5922646fa\nverdict: 1 undeclared object\n";
+
+    /// THE CAR (backlog 0f93c8d9). A finding on an inspect step NOBODY
+    /// holds gets a reader: the step is nominated to the one agent the
+    /// registry seats at the rule's `reader` station, through the
+    /// conditional nomination door, BEFORE the reading is merged — so a
+    /// redelivery after a failed merge finds the step held and writes
+    /// only what is missing. Measured on 89513664: a cluster-conformance
+    /// sweep read `verdict: 1 undeclared object` on 2026-12-04, the
+    /// judge left inspect ready and nobody's, and its own guard held the
+    /// daily cadence shut for twelve days.
+    #[tokio::test]
+    async fn a_finding_on_a_step_nobody_holds_is_nominated_to_the_reader_seat() {
+        let (base, writes) = mock_jobs(vec![
+            report("conformance-report", Some(SWEEP), FINDING_OUTPUT),
+            sweep_unheld("cluster-conformance", "ready"),
+        ])
+        .await;
+        let h = MaintenanceSweepJudge::with_client(crate::handlers::common::api_client(), base);
+        let a = args("cluster-conformance", "conformance-report");
+        h.invoke(&a, &ctx()).await.unwrap();
+        let w = writes.lock().unwrap().clone();
+        assert_eq!(w.len(), 2, "the nomination, then the reading: {w:?}");
+        assert_eq!(
+            (w[0].0.as_str(), w[0].1.as_str()),
+            (
+                "POST",
+                &*format!("/api/jobs/{SWEEP}/steps/{INSPECT}/nominate-if-unassigned")
+            )
+        );
+        let record = &w[0].2;
+        assert_eq!(record["assignee_id"], "agent-claude-b");
+        assert_eq!(record["by"], format!("rule:{RULE}"));
+        let why = record["why"].as_str().unwrap_or("");
+        assert!(
+            why.contains("station algedonic") && why.contains("cluster-conformance"),
+            "the record says whose seat and which sweep: {why}"
+        );
+        assert_eq!(
+            (w[1].0.as_str(), w[1].1.as_str()),
+            (
+                "PATCH",
+                &*format!("/api/jobs/{SWEEP}/steps/{INSPECT}/metadata")
+            )
+        );
+        assert_eq!(w[1].2["reading"], "verdict: 1 undeclared object");
+        assert!(
+            !w.iter().any(|(m, _, _)| m == "PUT"),
+            "a finding is still a person's judgement: nothing completes"
+        );
+        h.invoke(&a, &ctx()).await.unwrap();
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            2,
+            "a redelivery adds nothing: {:?}",
+            writes.lock().unwrap()
+        );
+    }
+
+    /// A FAILED measurement on a step nobody holds is the same stall
+    /// (the step stays open and troubled), so it gets the same reader.
+    #[tokio::test]
+    async fn a_failed_report_on_a_step_nobody_holds_is_nominated_too() {
+        let (base, writes) = mock_jobs(vec![
+            report_exit(
+                "disk-report",
+                Some(SWEEP),
+                "disk-report: FAILED — df died\n",
+                "1",
+            ),
+            sweep_unheld("disk-headroom", "ready"),
+        ])
+        .await;
+        let h = MaintenanceSweepJudge::with_client(crate::handlers::common::api_client(), base);
+        h.invoke(&args("disk-headroom", "disk-report"), &ctx())
+            .await
+            .unwrap();
+        let w = writes.lock().unwrap().clone();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(w[0].0, "POST");
+        assert_eq!(w[0].2["assignee_id"], "agent-claude-b");
+        assert_eq!(w[1].2["failed_exit"], "1");
+    }
+
+    /// A clean reading completes the step itself: no reader is owed,
+    /// and none is named.
+    #[tokio::test]
+    async fn a_clean_verdict_on_a_step_nobody_holds_nominates_nobody() {
+        let (base, writes) = mock_jobs(vec![
+            report("disk-report", Some(SWEEP), CLEAN_OUTPUT),
+            sweep_unheld("disk-headroom", "ready"),
+        ])
+        .await;
+        let h = MaintenanceSweepJudge::with_client(crate::handlers::common::api_client(), base);
+        h.invoke(&args("disk-headroom", "disk-report"), &ctx())
+            .await
+            .unwrap();
+        let w = writes.lock().unwrap().clone();
+        assert_eq!(w.len(), 3, "route, merge, flip: {w:?}");
+        assert!(!w.iter().any(|(m, _, _)| m == "POST"), "{w:?}");
+    }
+
+    /// No seat, or two, at the reader station: the registry names no
+    /// single reader, so nobody is nominated (the sibling
+    /// `jobs.nominate_station_seat` refuses to guess the same way) and
+    /// the reading is still written.
+    #[tokio::test]
+    async fn no_seat_at_the_reader_station_nominates_nobody_and_still_writes_the_reading() {
+        let (base, writes) = mock_jobs(vec![
+            report("disk-report", Some(SWEEP), TIGHT_OUTPUT),
+            sweep_unheld("disk-headroom", "ready"),
+        ])
+        .await;
+        let h = MaintenanceSweepJudge::with_client(crate::handlers::common::api_client(), base);
+        h.invoke(
+            &args_read_by("disk-headroom", "disk-report", "finance"),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        let w = writes.lock().unwrap().clone();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].0, "PATCH");
+    }
+
+    /// An empty agents read is a dark or narrowed registry, not "nobody
+    /// seated": refused before any write, so the redelivery retries the
+    /// whole judgement rather than finding the reading written and
+    /// passing the step over unread.
+    #[tokio::test]
+    async fn an_empty_agents_read_is_refused_before_any_write() {
+        let (base, writes) = mock_jobs_seating(
+            vec![
+                report("disk-report", Some(SWEEP), TIGHT_OUTPUT),
+                sweep_unheld("disk-headroom", "ready"),
+            ],
+            json!({ "data": [], "total": 0 }),
+        )
+        .await;
+        let h = MaintenanceSweepJudge::with_client(crate::handlers::common::api_client(), base);
+        let res = h
+            .invoke(&args("disk-headroom", "disk-report"), &ctx())
+            .await;
+        assert!(res.is_err(), "{res:?}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    /// The authored rules and this handler agree: every judge rule names
+    /// a `reader`, and it is a station of the tree — read through the
+    /// registry's own parser, so a rule that drops the arg or names a
+    /// station that does not exist is refused here, not in the journal.
+    #[test]
+    fn every_judge_rule_names_a_reader_station_of_the_tree() {
+        use boss_dispatcher::rules::{
+            expr::{Context, NoHelpers, eval},
+            registry::Registry,
+        };
+        let root = boss_testing::repo_root();
+        let dir = root.join("infra/dispatcher/rules");
+        let mut judged = 0;
+        for entry in std::fs::read_dir(&dir).expect("the rules directory") {
+            let path = entry.expect("a rule file").path();
+            // The directory also holds its README.
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("a rule file reads");
+            let registry = Registry::from_toml(&src)
+                .unwrap_or_else(|e| panic!("{}: the rule parses: {e:?}", path.display()));
+            for rule in registry.rules() {
+                for step in rule
+                    .do_steps
+                    .iter()
+                    .filter(|s| s.handler == "maintenance.sweep.judge")
+                {
+                    judged += 1;
+                    let payload = ctx().event_payload;
+                    let reader = step
+                        .args
+                        .iter()
+                        .find(|(k, _)| k == "reader")
+                        .map(|(_, e)| {
+                            eval(
+                                e,
+                                &Context {
+                                    payload: &payload,
+                                    helpers: &NoHelpers,
+                                },
+                            )
+                            .expect("the reader arg evaluates")
+                        })
+                        .unwrap_or_else(|| panic!("{}: names no `reader` station", rule.name));
+                    let Value::String(reader) = reader else {
+                        panic!("{}: `reader` is not a string", rule.name);
+                    };
+                    let station = std::fs::read_to_string(
+                        root.join(format!("infra/platform/stations/{reader}.toml")),
+                    )
+                    .unwrap_or_else(|e| panic!("{}: reader `{reader}`: {e}", rule.name));
+                    assert!(
+                        station.contains(&format!("name = \"{reader}\"")),
+                        "{}: `{reader}` is not a station row",
+                        rule.name
+                    );
+                }
+            }
+        }
+        assert!(judged >= 3, "the three judge rules were read: {judged}");
     }
 
     /// The verb predates the verdict: nothing is written and nothing is
@@ -1045,10 +1440,12 @@ mod tests {
             .get("maintenance.sweep.judge")
             .cloned()
             .expect("the cascade table knows this handler");
+        // `step.assigned.*`: a finding's nomination (backlog 0f93c8d9).
         for topic in [
             "jobs.step.completed",
             "jobs.job.updated",
             "jobs.step.updated",
+            "step.assigned.*",
         ] {
             assert!(emits.contains(&topic), "emits {topic}: {emits:?}");
         }

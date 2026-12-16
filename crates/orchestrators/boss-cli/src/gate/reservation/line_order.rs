@@ -19,8 +19,9 @@
 //! goes before both; a claim is residue of an older conductor. This
 //! module orders the requests BEHIND the claims:
 //!
-//!  1. urgent (or emergency) work — the item the gate answers, the car
-//!     it carries, or the gate-run itself — a lost gate's one machine
+//!  1. work whose priority band outranks standard (Critical: urgent,
+//!     emergency, or any number from its floor) — the item the gate
+//!     answers, the car it carries, or the gate-run itself — a lost gate's one machine
 //!     relaunch (fc994023), and anything that has waited
 //!     past that same bound ([`past_the_bound`]), so a first gate can
 //!     never starve. ONE bound, not two: an aged request that passes the
@@ -33,6 +34,7 @@
 //!
 //! Within a tier the order is the one it always was: original acceptance,
 //! then packet id.
+use boss_core::job::Priority;
 use serde_json::Value;
 
 /// A CAR'S PLACE HAS AN AGE BOUND, AND PAST IT THE DOCK YIELDS (backlog
@@ -56,7 +58,61 @@ pub(crate) fn past_the_bound(
     now: chrono::DateTime<chrono::Utc>,
     bound_mins: i64,
 ) -> bool {
-    now - taken >= chrono::Duration::minutes(bound_mins)
+    wait_reaches_bound(now - taken, bound_mins)
+}
+
+fn wait_reaches_bound(wait: chrono::Duration, bound_mins: i64) -> bool {
+    wait >= chrono::Duration::minutes(bound_mins)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GateQueueAge<'a> {
+    Empty,
+    Unread,
+    Measured {
+        packet: &'a str,
+        seconds: i64,
+        bound_mins: i64,
+        at_or_past_bound: bool,
+    },
+}
+
+/// The oldest live wait by the yard's measured age (d2535fc2). A priority
+/// position can move ahead of an older request. An unread queue or age
+/// cannot establish which wait is oldest, even among measured rows.
+pub(crate) fn gate_queue_age<'a>(
+    queue: Option<&[&'a boss_jobs::yard::QueuedGate]>,
+    bound_mins: Option<i64>,
+) -> GateQueueAge<'a> {
+    let Some(queue) = queue else {
+        return GateQueueAge::Unread;
+    };
+    let mut oldest: Option<(&str, i64)> = None;
+    for gate in queue {
+        let Some(seconds) = gate.waiting_seconds.filter(|seconds| *seconds >= 0) else {
+            return GateQueueAge::Unread;
+        };
+        if oldest.is_none_or(|(packet, age)| {
+            seconds > age || (seconds == age && gate.packet_id.as_str() < packet)
+        }) {
+            oldest = Some((&gate.packet_id, seconds));
+        }
+    }
+    let Some((packet, seconds)) = oldest else {
+        return GateQueueAge::Empty;
+    };
+    let Some(bound_mins) = bound_mins.filter(|bound| *bound > 0) else {
+        return GateQueueAge::Unread;
+    };
+    let Some(wait) = chrono::Duration::try_seconds(seconds) else {
+        return GateQueueAge::Unread;
+    };
+    GateQueueAge::Measured {
+        packet,
+        seconds,
+        bound_mins,
+        at_or_past_bound: wait_reaches_bound(wait, bound_mins),
+    }
 }
 
 /// PURE: the dock claims standing ahead of a request accepted at
@@ -76,9 +132,11 @@ pub(crate) fn dock_ahead_of(
 }
 
 /// The tier a request stands in. Ordered: the derive compares in
-/// declaration order, so `Front` sorts first.
+/// declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
+    /// A train's assembled tree takes the next free bay.
+    Train,
     /// Urgent or emergency work, a lost gate's relaunch, or a request past
     /// the age bound.
     Front,
@@ -86,6 +144,88 @@ pub(crate) enum Tier {
     Released,
     /// A first gate, or a car not yet released, by age.
     Arrival,
+}
+
+pub(super) const TRAIN_FULL_BAY: &str = "train-full-bay";
+
+/// The train named by a guarded conductor submission after a full bay.
+pub(crate) fn queued_train(gate: &Value) -> Option<&str> {
+    let metadata = gate.get("metadata")?;
+    let submission = boss_jobs::gate_reservation::submission(metadata).ok()??;
+    if submission.submitted_by != crate::identity::CONDUCTOR
+        || gate["id"].as_str() != Some(submission.intent.packet.as_str())
+    {
+        return None;
+    }
+    let source = boss_jobs::gate_reservation::source_metadata(metadata).ok()?;
+    if source["gate_queue_selection"].as_str() != Some(TRAIN_FULL_BAY)
+        || source["train_gate"].as_bool() != Some(true)
+        || metadata["train_gate"] != source["train_gate"]
+        || metadata["train"] != source["train"]
+        || source["sha"].as_str() != Some(submission.intent.head.as_str())
+        || source["hold"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    source["train"].as_str().filter(|train| !train.is_empty())
+}
+
+/// A released capacity slot authorizes only the original, still-owed
+/// train gate. Both the resident and direct admission use this test.
+pub(crate) fn queued_train_matches(gate: &Value, train: &Value) -> bool {
+    let Some(train_id) = queued_train(gate) else {
+        return false;
+    };
+    let Some(packet) = gate["id"].as_str() else {
+        return false;
+    };
+    let binding = &train["metadata"][crate::train_gate::KEY_RUN];
+    let retired = &train["metadata"][crate::train_gate::KEY_REFUSALS];
+    train["id"].as_str() == Some(train_id)
+        && train["kind"].as_str() == Some("pr-train")
+        && train["status"].as_str() == Some("open")
+        && crate::train::find_step(train, "ci", "CI verdict")
+            .is_some_and(|step| matches!(step["status"].as_str(), Some("ready" | "active")))
+        && crate::train::train_ref_of(train)
+            .and_then(|r| r.split_once('@'))
+            .is_some_and(|(branch, sha)| {
+                gate["metadata"]["branch"].as_str() == Some(branch)
+                    && sha.len() >= 7
+                    && gate["metadata"]["sha"]
+                        .as_str()
+                        .is_some_and(|head| head.starts_with(sha))
+            })
+        && (binding.is_null() || binding.as_str() == Some(packet))
+        && (retired.is_null()
+            || retired.as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| {
+                    entry["gate_run"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && id != packet)
+                })
+            }))
+}
+
+/// PURE: why this queued train gate's own train can never owe it again,
+/// or `None` while a later pass might find it owed. Two facts are final:
+/// a closed packet does not reopen, and a completed or skipped step is
+/// frozen. Every other mismatch is retained until one of them holds, so
+/// no request outlives its train (review 3e407a24 F1 of car 6dd75044).
+/// A read that is not this train, or shows no CI step, proves nothing.
+pub(super) fn queued_train_ended(gate: &Value, train: &Value) -> Option<String> {
+    let train_id = queued_train(gate)?;
+    if train["id"].as_str() != Some(train_id) || train["kind"].as_str() != Some("pr-train") {
+        return None;
+    }
+    if let Some(status @ ("closed" | "cancelled")) = train["status"].as_str() {
+        return Some(format!("train {train_id} is {status}"));
+    }
+    match crate::train::find_step(train, "ci", "CI verdict")?["status"].as_str() {
+        Some(status @ ("completed" | "skipped")) => {
+            Some(format!("train {train_id}'s CI step is {status}"))
+        }
+        _ => None,
+    }
 }
 
 /// Where a request stands and why, in words its packet can carry.
@@ -123,30 +263,41 @@ pub(crate) fn car_of<'a>(gate: &Value, cars: &'a [Value]) -> Option<&'a Value> {
         .and_then(|branch| boss_jobs::car::open_car_for(cars, branch))
 }
 
-/// The drain rank's word: 0 is emergency, 1 urgent.
-fn pressing_word(rank: u8) -> &'static str {
-    if rank == 0 { "emergency" } else { "urgent" }
+/// How a pressing priority is said: its stored word (`emergency`,
+/// `urgent`), else `priority <number>` for a number between them.
+fn pressing_word(p: Priority) -> String {
+    boss_core::priority::word(p).map_or_else(|| format!("priority {p}"), str::to_owned)
 }
 
 fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-/// PURE: where one request stands. `ranks` maps an item id to its drain
-/// rank (`top_board::priority_rank`: 0 emergency, 1 urgent, 2 otherwise);
-/// an item missing from it ranks standard, because ordering decides who
-/// goes first, never who goes. `bound_mins` is the policy's car gate age
+/// PURE: where one request stands. `ranks` maps an item id to its
+/// priority (`top_board::priority_of`); an item missing from it ranks
+/// standard, because ordering decides who goes first, never who goes.
+/// The front tier is the band's: a priority whose band outranks standard
+/// (`top_board::outranks_standard`, the Critical band's flag), read off
+/// the NUMBER since backlog 9ca42fe5's readers-first car — the old
+/// four-step rank left a 750 at the back by age (review 7014e0c5,
+/// note_rank_readers_left). `bound_mins` is the policy's car gate age
 /// bound ([`past_the_bound`]).
 pub(crate) fn standing(
     gate: &Value,
     cars: &[Value],
-    ranks: &std::collections::HashMap<String, u8>,
+    ranks: &std::collections::HashMap<String, Priority>,
     accepted_at: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     bound_mins: i64,
 ) -> Standing {
+    if let Some(train) = queued_train(gate) {
+        return Standing {
+            tier: Tier::Train,
+            why: format!("train {} takes the next free bay", short(train)),
+        };
+    }
     let car = car_of(gate, cars);
-    let pressing = |rank: u8| (rank < 2).then_some(rank);
+    let pressing = |p: Priority| crate::top_board::outranks_standard(p).then_some(p);
     let item = answered_item(gate, car);
     let car_id = car
         .and_then(|c| c.get("id"))
@@ -159,9 +310,9 @@ pub(crate) fn standing(
             let r = ranks.get(i).copied().and_then(pressing)?;
             Some((r, format!("answers {} item {}", pressing_word(r), short(i))))
         }),
-        pressing(crate::top_board::priority_rank(gate))
+        pressing(crate::top_board::priority_of(gate))
             .map(|r| (r, format!("the gate-run itself is {}", pressing_word(r)))),
-        car.and_then(|c| pressing(crate::top_board::priority_rank(c)))
+        car.and_then(|c| pressing(crate::top_board::priority_of(c)))
             .map(|r| {
                 (
                     r,
@@ -171,11 +322,11 @@ pub(crate) fn standing(
     ]
     .into_iter()
     .flatten()
-    .min_by_key(|(rank, _)| *rank);
-    if let Some((rank, said)) = said {
+    .min_by_key(|(p, _)| crate::top_board::drain_rank(*p));
+    if let Some((p, said)) = said {
         return Standing {
             tier: Tier::Front,
-            why: format!("{}: {said}", pressing_word(rank)),
+            why: format!("{}: {said}", pressing_word(p)),
         };
     }
     // A LOST GATE'S RELAUNCH (backlog fc994023, design e8abd8b3 D3): the
@@ -286,7 +437,7 @@ mod tests {
         accepted: &[(&str, &str)],
         gates: &[Value],
         cars: &[Value],
-        ranks: &HashMap<String, u8>,
+        ranks: &HashMap<String, Priority>,
         now: &str,
     ) -> Vec<String> {
         let now = at(now);
@@ -300,6 +451,58 @@ mod tests {
             .collect();
         keyed.sort();
         keyed.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    #[test]
+    fn a_durably_queued_train_keeps_priority_over_older_car_gates() {
+        let mut car = gate("car", "fix/car", ("park_backlog_item", "urgent"));
+        car["priority"] = json!("urgent");
+        let submission = json!({
+            "contract_version":1,
+            "command":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+            "submitted_by":crate::identity::CONDUCTOR,
+            "supervisor":crate::identity::CONDUCTOR,
+            "intent":{
+                "contract_version":1, "packet":"train-gate", "namespace":"gates",
+                "name":"gate-train", "head":"fixture", "mode":"auto",
+                "file_id":"fixture-file", "sha256":"fixture-digest", "size_bytes":1,
+            },
+            "source":{"train":"train-1","train_gate":true,"branch":"train/example",
+                       "sha":"fixture", "hold":"test train's gate",
+                       "gate_queue_selection":TRAIN_FULL_BAY}
+        });
+        let mut train = json!({"id":"train-gate","metadata":{
+            "train":"train-1","train_gate":true,"branch":"train/example","sha":"fixture",
+            "gate_submission":submission,
+            "_immutable_metadata":{"gate_submission":submission}
+        }});
+        assert_eq!(
+            ordered(
+                &[
+                    ("car", "2026-12-12T05:10:00Z"),
+                    ("train-gate", "2026-12-12T05:14:40Z")
+                ],
+                &[car.clone(), train.clone()],
+                &[],
+                &HashMap::new(),
+                "2026-12-12T05:15:00Z",
+            ),
+            ["train-gate", "car"],
+        );
+        train["metadata"]["gate_submission"]["submitted_by"] = json!("other");
+        assert_eq!(
+            ordered(
+                &[
+                    ("car", "2026-12-12T05:10:00Z"),
+                    ("train-gate", "2026-12-12T05:14:40Z")
+                ],
+                &[car, train],
+                &[],
+                &HashMap::new(),
+                "2026-12-12T05:15:00Z",
+            ),
+            ["car", "train-gate"],
+        );
     }
 
     /// TODAY'S CASE, from the record of 2026-11-19. Two standard first
@@ -334,9 +537,9 @@ mod tests {
             json!({"hold": "waits for review run 051927d9"}),
         )];
         let ranks = HashMap::from([
-            ("5f83e4ed".to_string(), 2),
-            ("3ff7205c".to_string(), 2),
-            ("47601829".to_string(), 1),
+            ("5f83e4ed".to_string(), Priority::Standard),
+            ("3ff7205c".to_string(), Priority::Standard),
+            ("47601829".to_string(), Priority::Urgent),
         ]);
         let accepted = [
             ("904bc3fd", "2026-11-19T13:30:16Z"),
@@ -422,7 +625,10 @@ mod tests {
             gate("old", "fix/old", ("park_backlog_item", "plain")),
             gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
         ];
-        let ranks = HashMap::from([("plain".to_string(), 2), ("hot".to_string(), 1)]);
+        let ranks = HashMap::from([
+            ("plain".to_string(), Priority::Standard),
+            ("hot".to_string(), Priority::Urgent),
+        ]);
         let accepted = [
             ("old", "2026-11-19T10:00:00Z"),
             ("urgent", "2026-11-19T11:30:00Z"),
@@ -473,6 +679,28 @@ mod tests {
         assert!(s.why.contains("emergency"), "{}", s.why);
     }
 
+    /// Readers before writers (backlog 9ca42fe5, note_rank_readers_left):
+    /// the front tier is the Critical band's, read off the NUMBER through
+    /// the band's `outranks_standard` flag. On the old four-step rank a
+    /// 750 — Critical, floor 700 — ranked level with standard and waited
+    /// its turn by age; a 650 (High) stays in its tier.
+    #[test]
+    fn a_critical_number_between_the_legacy_ones_goes_to_the_front() {
+        let now = at("2026-11-19T12:00:00Z");
+        let then = at("2026-11-19T11:50:00Z");
+        let mut critical = gate("c", "fix/c", ("park_backlog_item", "never-read"));
+        critical["priority"] = json!(750);
+        let s = standing(&critical, &[], &HashMap::new(), then, now, BOUND);
+        assert_eq!(s.tier, Tier::Front, "{}", s.why);
+        assert!(s.why.contains("750"), "{}", s.why);
+        let mut high = gate("h", "fix/h", ("park_backlog_item", "never-read"));
+        high["priority"] = json!(650);
+        assert_eq!(
+            standing(&high, &[], &HashMap::new(), then, now, BOUND).tier,
+            Tier::Arrival
+        );
+    }
+
     /// BACKLOG fc994023, design e8abd8b3 D3. Lost run 0e7a03d7's relaunch
     /// was refused at the bound 177 times, 01:54Z to 07:53Z on 2026-10-17,
     /// while every gate that freed a bay gave it to another. In the line it
@@ -491,7 +719,7 @@ mod tests {
             relaunch,
         ];
         let cars = vec![car("fix/released", "i3", "ready", json!({}))];
-        let ranks = HashMap::from([("hot".to_string(), 1)]);
+        let ranks = HashMap::from([("hot".to_string(), Priority::Urgent)]);
         let accepted = [
             ("first", "2026-10-17T01:00:00Z"),
             ("released", "2026-10-17T01:10:00Z"),
@@ -597,7 +825,7 @@ mod tests {
             dock,
         ];
         let cars = vec![car("feat/stale", "i3", "ready", json!({}))];
-        let ranks = HashMap::from([("hot".to_string(), 1)]);
+        let ranks = HashMap::from([("hot".to_string(), Priority::Urgent)]);
         let accepted = [
             ("starved", "2026-11-28T23:15:00Z"),
             ("first", "2026-11-29T01:00:00Z"),
@@ -651,7 +879,10 @@ mod tests {
             gate("476673fa", "fix/starved", ("park_backlog_item", "plain")),
             gate("urgent", "fix/urgent", ("park_backlog_item", "hot")),
         ];
-        let ranks = HashMap::from([("plain".to_string(), 2), ("hot".to_string(), 1)]);
+        let ranks = HashMap::from([
+            ("plain".to_string(), Priority::Standard),
+            ("hot".to_string(), Priority::Urgent),
+        ]);
         let accepted = [
             ("476673fa", "2026-11-18T17:07:00Z"),
             ("urgent", "2026-11-18T18:12:00Z"),

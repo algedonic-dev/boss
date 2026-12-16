@@ -35,6 +35,7 @@ fn emp(id: &str, email: &str) -> Employee {
         status: None,
         certifications: vec![],
         annual_salary_cents: None,
+        stations: None,
     }
 }
 

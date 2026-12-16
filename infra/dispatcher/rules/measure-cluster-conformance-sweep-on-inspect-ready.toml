@@ -23,6 +23,8 @@ subject the daily spawner gives it.
 """
 on_event = "step.ready.checklist"
 when = 'subject_id = "cluster-conformance"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"forge\"", title = "\"conformance-report on forge — the cluster-conformance sweep's measurement\"", "metadata.host" = "\"forge\"", "metadata.verb" = "\"conformance-report\"", "metadata.for_sweep" = "job_id" }

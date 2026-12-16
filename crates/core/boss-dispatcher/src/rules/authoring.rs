@@ -65,6 +65,11 @@ pub struct RuleVersion {
     #[serde(rename = "do")]
     pub do_steps: Vec<RawDoStep>,
     pub delay: Option<String>,
+    /// The standing station this rule runs for (design 3d91184f D1);
+    /// `None` stands at the root. Only the reviewed seed path writes it
+    /// until the draft door checks one against the tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
     /// Who declared this row (backlog 458971ef): `None` for the
     /// product's authored directory — the seed, a migration, the
     /// SPA's editor — and `tenant:<tenant_id>` for a rule a tenant
@@ -104,6 +109,7 @@ impl RuleVersion {
             do_steps: self.do_steps.clone(),
             delay: self.delay.clone(),
             version: self.version.max(0) as u32,
+            station: self.station.clone(),
             // Authoring metadata, not a column: see `RawRule::why`.
             why: None,
         }
@@ -137,8 +143,8 @@ fn store<E: std::fmt::Display>(e: E) -> AuthoringError {
 }
 
 const SELECT_COLS: &str = "name, delivery_lane, version, status, on_event, when_expr, do_steps, delay, \
-     schedule_cadence, schedule_anchor, schedule_calendar, source, created_by, published_by, \
-     retired_by, created_at";
+     schedule_cadence, schedule_anchor, schedule_calendar, station, source, created_by, \
+     published_by, retired_by, created_at";
 
 /// The family every rule signs under: a rule's writes carry
 /// `automation:rule:<name>`, and the dispatcher's registry row answers
@@ -242,6 +248,7 @@ fn row_to_version(row: &sqlx::postgres::PgRow) -> Result<RuleVersion, AuthoringE
         when: row.try_get("when_expr").map_err(store)?,
         do_steps,
         delay: row.try_get("delay").map_err(store)?,
+        station: row.try_get("station").map_err(store)?,
         source: row.try_get("source").map_err(store)?,
         created_by: row.try_get("created_by").map_err(store)?,
         published_by: row.try_get("published_by").map_err(store)?,
@@ -401,8 +408,9 @@ pub async fn create_draft(
     sqlx::query(
         "INSERT INTO dispatcher_rules \
             (name, version, status, on_event, when_expr, do_steps, delay, \
-             schedule_cadence, schedule_anchor, schedule_calendar, source, created_by, delivery_lane) \
-         VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             schedule_cadence, schedule_anchor, schedule_calendar, source, created_by, delivery_lane, \
+             station) \
+         VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&raw.name)
     .bind(next)
@@ -416,6 +424,7 @@ pub async fn create_draft(
     .bind(source)
     .bind(author)
     .bind(&raw.delivery_lane)
+    .bind(&raw.station)
     .execute(&mut *tx)
     .await
     .map_err(store)?;
@@ -642,6 +651,7 @@ mod tests {
                 args: Default::default(),
             }],
             delay: None,
+            station: None,
             source: None,
             created_by: None,
             published_by: None,

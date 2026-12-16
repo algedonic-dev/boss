@@ -18,7 +18,7 @@
 # prompt, and completes `briefed`. From there the run is a packet like
 # any other — it sits on /it/crew, it ages, and a rule closes it.
 #
-# FOUR TERMINALS, REACHED BY FIVE DIFFERENT HANDS:
+# TERMINALS:
 #   landed  — either of two endings, both of which then require the
 #             report:
 #             `gated`, a BUILDER's ending — `building` is completed by
@@ -66,6 +66,11 @@
 #             5d1b64b3), with a `host_gone` object beside the result —
 #             unless a gate-run naming it is open or green, whose
 #             verdict ends it instead.
+#   evidence-recorded — the jobs service accepts the evidence receipt
+#             for a builder whose work produced no delivery. The
+#             acceptance checks the pinned version and current parent
+#             claim and commits both steps with the receipt. The
+#             publication hold stands until the service supports it.
 #
 # WHY `delivered` EXISTS, AND WHY IT IS NOT SPELLED `reported` (backlog
 # a9c6ed5b, 2026-09-19). Until it did, an analyst run could not close
@@ -175,9 +180,9 @@ duration_hours = 2.0
 # it once this step is claimed and the merge door never writes it
 # (review fd7f1030 F1), and a release believes it only on a step that
 # declares it.
-metadata_defaults = { at = "0409a62b-1022-4b1a-8507-a1522171d71b", worker_start_expectation = { schema = 1, minutes = 15 }, records_before_claim = ["launch.model"] }
+metadata_defaults = { at = "0409a62b-1022-4b1a-8507-a1522171d71b", worker_start_expectation = { schema = 1, minutes = 15 }, records_before_claim = ["launch.model"], completion_contract = "agent-run-evidence-acceptance-v1" }
 fields = [
-  { name = "result", field_type = "gated|delivered|handed|refused|died", required = true },
+  { name = "result", field_type = "gated|delivered|handed|refused|died|evidence-only", required = true },
 ]
 # THE BILL: one slot of the run's own model class (allocation item 5 of
 # backlog 35e9babf; design 012822ea Q3; conductor decision
@@ -233,7 +238,30 @@ fields = [
 # dev-build_test.py
 # `test_a_profile_the_bill_waives_never_binds_a_worker`: each listed
 # profile is a step-lane one whose rules never name `--local-root`.
-resources = { model = "from-run", vcpu = "2.5", workerless_profiles = ["analyst"] }
+#
+# AND ONE CLAIM OF IT IS KEPT FOR A REVIEWER (backlog e88ca65c; David
+# 2026-12-08, option B: "always keep one host:w-1 worker slot for
+# reviews"). Measured 2026-12-05 19:13-19:58Z: four build runs held all
+# 10 of engineering's floating w-1 while a reviewer's re-review was
+# refused 'host:w-1 exhausted' 16 times and 16 cars waited for review;
+# reviewer and builder draw the same 2.5 with no precedence between them.
+# `kept_slot_profiles` names the profiles the slot is kept for: a claim
+# of any other profile, or of none, is placed only where, after it, some
+# host of its line still has room for one more 2.5
+# (boss_jobs::flow_resources::resolve_host), else it is refused
+# `slot-kept`, naming the slot and the free room; where no host of its
+# line could hold the claim at all it is refused `capacity-exhausted`, as
+# any claim is (review be972a00 F1). A slot-kept refusal keeps no place in
+# a pool's line, which seats only exhaustion. When boss dispatch claimed
+# it, the refused run is ended (design 3425caf6), its work step reads held
+# for resources, and a later dispatch is admitted once the line has room
+# for two (review e779cdb9 F2).
+# Always, not only while reviews queue: the depth reading the item first
+# asked for waits on 22d20e93, and David chose not to wait. A review is
+# either kind: `tenant-reviewer` reviews an ops-request's tenant merge
+# plan (ops-request.toml's `review` step) and would otherwise wait behind
+# builds exactly as before (review e779cdb9 F4).
+resources = { model = "from-run", vcpu = "2.5", workerless_profiles = ["analyst"], kept_slot_profiles = ["reviewer", "tenant-reviewer"] }
 
 # THE BUILDER STATION'S WORK ENDS AT THE HAND-OFF (backlog 87d1ae40;
 # David 2026-11-08 ~23:30Z: "A station never needs to worry about what
@@ -366,3 +394,15 @@ ready_when = "(steps.building.done AND steps.building.metadata.result = \"died\"
 title_template = "Died — silent past twice the build's duration"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "died" }
+
+# The accepted receipt binds the exact stored report and the parent
+# claim. A public completion always refuses this terminal, including
+# the marker rule if it sees readiness without the service commit.
+[[workflow.step]]
+title = "evidence-recorded"
+kind = "outcome"
+ready_when = "steps.building.done AND steps.building.metadata.result = \"evidence-only\""
+title_template = "Evidence recorded"
+metadata_defaults = { outcome_kind = "completed", completion_contract = "agent-run-evidence-acceptance-v1" }
+fields = [{ name = "evidence_receipt", field_type = "object", required = true }]
+terminal = { outcome = "evidence-recorded" }

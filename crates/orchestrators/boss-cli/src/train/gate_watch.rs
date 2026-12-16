@@ -225,7 +225,12 @@ pub(crate) enum VerdictLock {
 /// pass takes and drops it per packet, so the watch waits at most one
 /// packet's recording, never a whole pass.
 pub(crate) async fn verdict_lock(home: &Path, budget: Duration) -> VerdictLock {
-    let path = home.join(VERDICT_LOCK_FILE);
+    home_lock(home, VERDICT_LOCK_FILE, budget).await
+}
+
+/// Take the lock file `name` in `home`, as [`verdict_lock`] takes its own.
+pub(super) async fn home_lock(home: &Path, name: &str, budget: Duration) -> VerdictLock {
+    let path = home.join(name);
     let file = match fs::create_dir_all(home).and_then(|()| {
         fs::OpenOptions::new()
             .create(true)
@@ -454,7 +459,7 @@ fn failure_line(
 /// slow recording never stalls the stream. NOTHING HERE IS FATAL: a
 /// conductor that cannot be built, or a watch that cannot run, is said,
 /// and the reconcile pass records exactly as it did before the watch.
-pub(crate) async fn watch_gate_ends() {
+pub(crate) async fn watch_gate_ends(line: std::sync::Arc<GateLine>) {
     if std::env::var(WATCH_ENV).as_deref() == Ok("0") {
         log(format!(
             "gate-end watch: off ({WATCH_ENV}=0) — gate verdicts are recorded by the reconcile \
@@ -480,12 +485,14 @@ pub(crate) async fn watch_gate_ends() {
         "gate-end watch: watching the gate pods in {namespace}; a gate's verdict is recorded \
          when its gate container ends, and the reconcile pass stays the safety net"
     ));
+    // What a freed seat is for: the next request in line (`gate_line`).
+    tokio::spawn(serve_gate_line(conductor.clone(), line.clone()));
     let mut seen = Seen::default();
     let mut failing: Option<Failing> = None;
     let mut failures = 0u32;
     loop {
         let mut on_end = |end: GateEnd| {
-            let conductor = conductor.clone();
+            let (conductor, line) = (conductor.clone(), line.clone());
             tokio::spawn(async move {
                 if let Err(e) = conductor.record_gate_end(&end.job).await {
                     log(format!(
@@ -494,6 +501,7 @@ pub(crate) async fn watch_gate_ends() {
                         end.job
                     ));
                 }
+                conductor.wake_when_the_seat_frees(&line, &end.job).await;
             });
         };
         let outcome = watch_once(
@@ -861,7 +869,7 @@ mod tests {
                 .unwrap();
         let run = &src[src.find("pub async fn run(once: bool, dry: bool)").unwrap()..];
         let start = run
-            .find("tokio::spawn(train::watch_gate_ends())")
+            .find("tokio::spawn(train::watch_gate_ends(line.clone()))")
             .expect("the cadence loop starts the gate-end watch");
         assert!(run[..start].contains("if !dry {"), "only outside a dry run");
         assert!(

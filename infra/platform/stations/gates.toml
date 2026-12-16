@@ -105,22 +105,104 @@
 # the gates' idle time. It is data: another limit is another number here
 # and a version. Nothing counts the feed yet (f8ae2894) and no claim is
 # refused by it (22d20e93). Nothing else changed.
+#
+# What the feed counts (backlog f70c4726, David's decision of
+# 2026-12-05T00:11Z; the row's data is unchanged, so no version): the
+# builder runs in progress at the stations that feed the gates, this
+# row's own depth, and the held cars whose yard row reads CHANGES at the
+# head they are held at — a car owed a repair has taken its place in
+# front of the gates and will take it again. Read 2026-12-05 00:13Z the
+# feed said 5 of 6 while five such cars stood held, and seats kept
+# starting new cars over them. A repair in hand is one car, counted where
+# it stands (its item building, or its branch at the gates), so a repair
+# takes the room its car holds and only a new build asks for more.
+#
+# Backlog 6e5570d0 (David's decision_20261207T1805Z; the row's data is
+# unchanged, so no version): a car owed a repair holds NO place. Counted,
+# it held one whether or not anyone repaired it — 2026-12-07 17:57Z the
+# feed read 7 of 6 with two such cars while Codex held no build and a bay
+# stood empty. Repairs before new cars is now the queue's: a CHANGES
+# repair drains before fresh work of its own rank
+# (station_queue::order_owed_first; since design 374a5dac, 2026-12-12,
+# it keeps its item's rank, so urgent work drains first). The owed cars
+# are named beside the count; a repair in hand is still counted where it
+# stands.
+#
+# Backlog 6e5570d0's other half (David on design dbe69786 q1, 2026-12-08
+# 14:49Z; the row's data is unchanged, so no version): "at the gates" is
+# the CAR gates, running and waiting. A train's gate and main's full gate
+# are named beside the count, never in it: no builder's car rides them,
+# and this row's bays already limit them. Read 2026-12-08 ~23:10Z the feed
+# said 6 of 6, room 0, with one builder run in it. The line below is
+# `boss_jobs::station_feed::FEED_PARTS`, pinned by
+# the_gates_row_names_the_parts_its_feed_counts.
+# The feed counts: building + at the gates.
+#
+# A GATE BAY IS A NODE'S (design f0a10a23 D1, car 1; backlog 739d417d;
+# the published row is unchanged, so no version). The row declares one
+# `[[station.gate_hosts]]` per node that may run gates, and its `bays`
+# and `capacity` are DERIVED by the seed loader as the sum of the hosts'
+# bays — never typed here, and refused if typed beside them (David's rule
+# of 2026-12-08, backlog 33fbff95: a hard-coded value becomes data).
+# BOSS_GATE_MAX_CONCURRENT, the env override that could tighten the bound,
+# is deleted with it, so the bound has one home. w-1 alone today, so the
+# derived count is three as before; w-4's row (bays 1 on its scratch
+# filesystem, David's option A of 2026-12-09) lands with car 5, which
+# activates it.
+#
+# Version 11 (design f0a10a23 D5 car 5, ACTIVATION; backlog d20e2f1f;
+# bumped from the LIVE newest, v10, read 2026-12-10 on GET
+# /api/stations/gates/versions): w-4 becomes a gate host. Its row below
+# (one bay on its scratch filesystem, claim gate-w-4) and `host:w-4` = 5,
+# D4's share: a gate pod requests 4.25 vCPU, and engineering's host:w-4
+# reservation rises 10 -> 15 in the same car so its builders keep their
+# 10. The derived bays and capacity become 4.
+#
+# DECLARED IS NOT ELIGIBLE (review fccc7983 F1 of this car, answered on
+# main by car 62d5884f, review 44e711b4 A4). This row DECLARES w-4; it
+# does not offer it. The launcher offers a host to a new gate only when
+# the row allocates it (node_binding::hosts_on_row) AND the record holds
+# a prove-gate-volume run on that node that exited 0 and showed its
+# PROVEN effect line (node_binding::proof_of, filtered in
+# bay::choose_on); an unproven or unreadable w-4 is skipped, saying so,
+# and every gate binds to w-1 as before. A request left unbound (no host
+# offered, or the proof read failed) mounts w-1's claim `gate`, so it
+# takes a bay only in w-1's range, 0..3, never index 3 (review 8ea8de65
+# F2; bay::host_of). prove-gate-volume reads the
+# node's claim and disk kind from THIS row and refuses a node it does
+# not declare, so the order is: (1) w-4 carries its gate directory live
+# (car 3's patch, David's signed staged converge, ops-request 50b7ee90,
+# then the signed w-4 reboot); (2) this car lands, after car 4
+# (4313848b, landed in train #2289 on 2026-12-11 with its review
+# 097ecdd5 F1 repaired); (3) prove-gate-volume w-4 runs (write, cp
+# --reflink=always, device is w-4's EPHEMERAL), its own signed act;
+# (4) only then is w-4 offered. Each step stays separately authorized.
+#
+# Version 12 (backlog 4d416279, design ac03ddee position 5 as d3870570
+# revised it: Testing is one station for single changes and assembled
+# trains; bumped from the LIVE newest, v11, read 2026-12-15 21:53Z on GET
+# /api/stations): the station admits with its own protocol,
+# `test-a-change` (infra/platform/workflows/test-a-change.toml), which
+# names this row its owner (D1). A packet routed here by an `at-station`
+# step is admitted as a frame pinned to that protocol and returns green,
+# red, refused or lost. No protocol routes one here yet, so this admits
+# nothing on deploy. Who is in the queue is unchanged (the open gate-runs
+# below), and so are the bays, the hosts and the feed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "gates"
-version = 10
+version = 12
 id = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
 placement = { x = 590, y = 120, w = 230, h = 170 }
-capacity = 3
-allocation = { "host:w-1" = 13 }
+allocation = { "host:w-1" = 13, "host:w-4" = 5 }
 status = "active"
 title = "Gates — branches waiting for a bay or in one"
 kind = "equipment"
 automaton = "automation:gate-runner"
-bays = 3
+admits_with = "test-a-change"
 feed_limit = 6
 discipline = ["age"]
 edges = ["loading-dock"]
@@ -128,3 +210,52 @@ edges = ["loading-dock"]
 [station.predicate]
 kind = "gate-run"
 status = "open"
+
+# w-1's gate drive, the Micron 9300 PRO: claim `gate` (local PV gate-w-1,
+# /var/mnt/gate, in infra/cluster/manifests/gate-seed-local.yaml) is the
+# ONE claim a w-1 gate mounts — its workspaces under runs/ and its warm
+# seed as seed/ on the same claim since 2026-09-30 (52ea56ac); the old
+# `gate-seed` claim was retired 2026-10-10 (backlog 1f13b894), so no
+# host names a seed claim. What the bays hold of w-1 is the row's
+# `host:w-1` allocation above and nowhere else: the loader refuses a
+# host the row allocates nothing of, and refuses a `vcpu` on the host
+# row as a second home for that number (review 160015ba F2).
+[[station.gate_hosts]]
+node = "w-1"
+claim = "gate"
+bays = 3
+disk = "dedicated"
+
+# w-4's bay (design f0a10a23 D2/D4, David's option A of 2026-12-09):
+# claim `gate-w-4` (local PV gate-w-4, /var/local/gate on w-4's EPHEMERAL,
+# in infra/cluster/manifests/gate-seed-local.yaml), a directory on the
+# scratch filesystem its builds share. Offered to a new gate only once
+# the record holds a PROVEN prove-gate-volume w-4 (node_binding::proof_of);
+# then tried after w-1 when both have room (ties go to the first host),
+# so builds keep w-4's disk unless gates are queued. Its floor, which the launcher carries onto the gate's
+# env and run.sh judges before it writes: `min_free_gb` is
+# GATE_MIN_FREE_GB in infra/build-floor.env, and `keep_free_pct` the
+# larger of Longhorn's storage-minimal-available-percentage (25, a live
+# setting no file in this tree declares) and the free share w-4's kubelet
+# image GC keeps, 100 minus imageGCHighThresholdPercent in
+# infra/cluster/talos/patches/w-4.yaml. Pinned to those files by
+# `a_shared_scratch_hosts_floor_is_read_from_where_it_is_declared`.
+# Sized by car 4's rule (review 04c0bcca F5, beside gate_scratch_floor
+# in run.sh: the floor is read once, before the gate writes, so it must
+# cover the host's bays times one gate's growth): on w-4's 1.0 TB
+# EPHEMERAL (953 GiB) the floor is 12 GiB plus half the disk, about
+# 489 GiB free at the start, and one bay's gate (car 4's wrote 78 GB,
+# 72.6 GiB, in `test build`) leaves about 416 GiB, 43% free: above
+# Longhorn's 25% and the kubelet's eviction threshold, but past the
+# image GC's high mark (50% used), so the kubelet's image GC may run
+# during a w-4 gate — it deletes unused images and evicts nothing
+# (review 8ea8de65 F3 corrected the sentence that said otherwise). The
+# keep_free_pct share carries the growth; min_free_gb stays the gate
+# floor every gate obeys.
+[[station.gate_hosts]]
+node = "w-4"
+claim = "gate-w-4"
+bays = 1
+disk = "shared-scratch"
+min_free_gb = 12
+keep_free_pct = 50

@@ -57,7 +57,7 @@ fn rows_bound_sql(rows: &str) -> String {
 #[cfg(any(test, feature = "test-support"))]
 use crate::fixture_budget::{FIXTURE_BUDGET, after_the_measured_stall};
 pub struct PgClaimsHistory {
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// `STATEMENT_BUDGET` in production. A test judging plan SHAPE sets its
     /// own, because a stalled gate drive is not the plan (backlog 97a5a57d).
     budget: std::time::Duration,
@@ -110,17 +110,17 @@ impl PgClaimsHistory {
     fn deadline(&self) -> tokio::time::Instant {
         (self.clock)() + self.budget
     }
-    fn budget(&self) -> StatementBudget {
+    pub(super) fn budget(&self) -> StatementBudget {
         StatementBudget::until(self.deadline())
     }
 }
-fn unavailable(error: impl std::fmt::Display) -> ClaimsError {
+pub(super) fn unavailable(error: impl std::fmt::Display) -> ClaimsError {
     ClaimsError::Unavailable(error.to_string())
 }
 fn invalid(error: impl std::fmt::Display) -> ClaimsError {
     ClaimsError::Invalid(error.to_string())
 }
-async fn finish<T>(
+pub(super) async fn finish<T>(
     mut tx: Transaction<'_, Postgres>,
     result: Result<T, ClaimsError>,
 ) -> Result<T, ClaimsError> {
@@ -165,12 +165,15 @@ fn dependencies(batch: &HistoryBatch) -> Result<Vec<(String, String)>, ClaimsErr
         };
         match fact.kind.as_str() {
             "jobs.pool.published" | "jobs.pool.retired" => add("pool", value["name"].as_str()),
-            "jobs.job.created" | "jobs.job.updated" => add("job", value["id"].as_str()),
+            "jobs.job.created" | "jobs.job.updated" | crate::events::JOB_CLOSED_OVER_BOUND => {
+                add("job", value["id"].as_str())
+            }
             "jobs.step.created" | "jobs.step.updated" => add("step", value["id"].as_str()),
             crate::flow_resources::RESERVED
             | crate::flow_resources::RELEASED
             | crate::resource_leases::IDENTITY_BOUND
-            | crate::resource_leases::LEASE_EXPIRED => {
+            | crate::resource_leases::LEASE_EXPIRED
+            | crate::resource_leases::LEASE_RENEWED => {
                 add("acquisition", value["claim"]["id"].as_str())
             }
             crate::resource_leases::STOCK_RETURNED => {
@@ -197,6 +200,20 @@ fn dependencies(batch: &HistoryBatch) -> Result<Vec<(String, String)>, ClaimsErr
     }
     Ok(keys.into_iter().collect())
 }
+/// The head row a read answers from: the projection's basis, then what
+/// retention last said about itself.
+type HeadWire = (
+    i64,
+    DateTime<Utc>,
+    i64,
+    Option<i64>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    i64,
+    Option<String>,
+);
 type WireRow = (String, String, i64, DateTime<Utc>, Value);
 fn row((kind, key, seq, at, body): WireRow) -> Row {
     Row {
@@ -217,9 +234,11 @@ impl PgClaimsHistory {
     ) -> Result<(), ClaimsError> {
         // Refuse before opening a transaction or allocating unbounded SQL input.
         if batch.facts.len() > 1024
-            || batch.facts.iter().map(|f| f.payload.len()).sum::<usize>() > 8 * 1024 * 1024
+            || batch.facts.iter().map(|f| f.payload.len()).sum::<usize>() > memory::MAX_BATCH_BYTES
         {
-            return Err(invalid("projection batch exceeds1024facts/8MiB"));
+            return Err(invalid(
+                "projection batch exceeds 1024 facts or the bytes one original group may weigh",
+            ));
         }
         let keys = dependencies(batch)?;
         let budget = self.budget();
@@ -276,52 +295,14 @@ impl PgClaimsHistory {
 }
 #[async_trait]
 impl ClaimsHistory for PgClaimsHistory {
+    /// The rules and their order live in `retention.rs`.
     async fn prune(
         &self,
         expected: ProjectionCursor,
         now: DateTime<Utc>,
         limit: usize,
     ) -> Result<usize, ClaimsError> {
-        if !(1..=1024).contains(&limit) {
-            return Err(invalid("retention pass must delete1..1024rows"));
-        }
-        let floor = now - chrono::Duration::hours(memory::RETENTION_HOURS);
-        let metrics_floor = floor - chrono::Duration::hours(crate::regions::MAX_WINDOW_HOURS);
-        let budget = self.budget();
-        let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let result=async {
-            budget.refresh(&mut tx).await.map_err(unavailable)?;
-            let known:Option<(i64,i64,i64)>=sqlx::query_as("SELECT generation,seq,pruned_through FROM jobs_claim_history_head WHERE singleton FOR UPDATE").fetch_optional(&mut *tx).await.map_err(unavailable)?;
-            let (generation,through,mut pruned)=known.ok_or_else(||unavailable("no observed projection to prune"))?;
-            if expected!=(ProjectionCursor{generation,through}) {return Err(invalid("prune cursor changed"))}
-            // The identifiers/predicates are private fixed source, never an API
-            // selector. One shared remaining bound covers every table. The
-            // newest pruned fact is the watermark a transaction group is
-            // reclaimed under, so facts go before groups; it was the newest
-            // pruned cut until the cuts table went (backlog 4bec011d).
-            let obsolete="((t.kind IN('step','station-claim') AND EXISTS(SELECT 1 FROM jobs_claim_history_current j WHERE j.generation=p.gen AND j.kind='job' AND j.key=t.body->>'job_id' AND j.at<p.floor AND j.body->>'status' IN('closed','cancelled'))) OR (t.kind='job' AND EXISTS(SELECT 1 FROM jobs_claim_history_current j WHERE j.generation=p.gen AND j.kind='job' AND j.key=t.key AND j.at<p.floor AND j.body->>'status' IN('closed','cancelled')) AND NOT EXISTS(SELECT 1 FROM jobs_claim_history_current s WHERE s.generation=p.gen AND s.kind IN('step','station-claim') AND s.body->>'job_id'=t.key)) OR (t.kind='acquisition' AND EXISTS(SELECT 1 FROM jobs_claim_history_current a WHERE a.generation=p.gen AND a.kind='acquisition' AND a.key=t.key AND a.at<p.floor AND a.body->'active'='false'::jsonb)))";
-            let obsolete=obsolete.replace("a.body->'active'='false'::jsonb", "a.body->'active'='false'::jsonb AND NOT jsonb_path_exists(a.body, '$.stock_obligations[*] ? (@.returned_by == null)')");
-            let rows=format!("(t.kind IN('release','refusal') AND t.at<p.metrics_floor) OR (t.kind NOT IN('release','refusal') AND t.at<p.floor AND ({obsolete} OR EXISTS(SELECT 1 FROM jobs_claim_history_rows newer WHERE newer.generation=p.gen AND newer.kind=t.kind AND newer.key=t.key AND newer.seq>t.seq AND newer.at<=p.floor)))");
-            let current=format!("(t.kind IN('release','refusal') AND t.at<p.metrics_floor) OR (t.kind NOT IN('release','refusal') AND t.at<p.floor AND {obsolete} AND NOT EXISTS(SELECT 1 FROM jobs_claim_history_rows r WHERE r.generation=p.gen AND r.kind=t.kind AND r.key=t.key))");
-            let mut total=0;
-            for (table,condition,sequence) in [
-                ("jobs_claim_history_facts","t.at<p.floor".to_owned(),"seq"),
-                ("jobs_claim_history_groups","t.hi<=p.pruned".to_owned(),"hi"),
-                ("jobs_claim_history_rows",rows,"seq"),
-                ("jobs_claim_history_current",current,"seq"),
-            ] {
-                if total==limit {break}
-                let sql=format!("WITH params AS(SELECT $1::bigint AS gen,$2::timestamptz AS floor,$3::timestamptz AS metrics_floor,$4::bigint AS lim,$5::bigint AS pruned), selected AS(SELECT t.ctid FROM {table} t CROSS JOIN params p WHERE t.generation<>p.gen OR (t.generation=p.gen AND ({condition})) LIMIT (SELECT lim FROM params)) DELETE FROM {table} d WHERE d.ctid IN(SELECT ctid FROM selected) RETURNING generation,{sequence}");
-                budget.refresh(&mut tx).await.map_err(unavailable)?;
-                let deleted:Vec<(i64,i64)>=sqlx::query_as(&sql).bind(generation).bind(floor).bind(metrics_floor).bind((limit-total) as i64).bind(pruned).fetch_all(&mut *tx).await.map_err(unavailable)?;
-                if table=="jobs_claim_history_facts" {for (row_generation,seq) in &deleted {if *row_generation==generation {pruned=pruned.max(*seq);}}}
-                total+=deleted.len();
-            }
-            budget.refresh(&mut tx).await.map_err(unavailable)?;
-            sqlx::query("UPDATE jobs_claim_history_head SET pruned_through=$1 WHERE singleton").bind(pruned).execute(&mut *tx).await.map_err(unavailable)?;
-            Ok(total)
-        }.await;
-        finish(tx, result).await
+        self.prune_expired(expected, now, limit).await
     }
     async fn cursor(&self) -> Result<ProjectionCursor, ClaimsError> {
         // The adapter's one budget, not a second literal 2 s: a fixture's
@@ -354,7 +335,7 @@ impl ClaimsHistory for PgClaimsHistory {
             if expected!=(ProjectionCursor{generation,through}) {return Err(invalid("rebuild cursor changed"))}
             let generation=generation.checked_add(1).ok_or_else(||invalid("projection generation exhausted"))?;
             budget.refresh(&mut tx).await.map_err(unavailable)?;
-            sqlx::query("UPDATE jobs_claim_history_head SET generation=$1,seq=0,at=clock_timestamp(),observed=false,pruned_through=0,source_head=NULL,source_at=NULL,source_failed_at=NULL WHERE singleton").bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
+            sqlx::query("UPDATE jobs_claim_history_head SET generation=$1,seq=0,at=clock_timestamp(),observed=false,pruned_through=0,superseded_at='epoch',superseded_seq=0,retention_drained_at=NULL,retention_refused_since=NULL,retention_refusals=0,retention_refusal=NULL,source_head=NULL,source_at=NULL,source_failed_at=NULL WHERE singleton").bind(generation).execute(&mut *tx).await.map_err(unavailable)?;
             Ok(ProjectionCursor{generation,through:0})
         }.await;
         finish(tx, result).await
@@ -413,7 +394,7 @@ impl ClaimsHistory for PgClaimsHistory {
         let result=async {
             trace.finish();trace.start("snapshot");sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             trace.finish();trace.start("head");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            let (head,head_at,generation,source_head,source_at,source_failed):(i64,DateTime<Utc>,i64,Option<i64>,Option<DateTime<Utc>>,Option<DateTime<Utc>>)=sqlx::query_as("SELECT seq,at,generation,source_head,source_at,source_failed_at FROM jobs_claim_history_head WHERE singleton AND observed")
+            let (head,head_at,generation,source_head,source_at,source_failed,drained_at,refused_since,refusals,refusal):HeadWire=sqlx::query_as("SELECT seq,at,generation,source_head,source_at,source_failed_at,retention_drained_at,retention_refused_since,retention_refusals,retention_refusal FROM jobs_claim_history_head WHERE singleton AND observed")
                 .fetch_optional(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?.ok_or_else(||unavailable("no observed materialized horizon"))?;
             if let Some(at)=source_failed {return Err(unavailable(format!("native source unavailable at{at}; materialized through{head}")))}
             if source_head.is_some_and(|source|source>head) {return Err(unavailable(format!("catch-up pending: materialized through{head}, observed audit head{source_head:?}")))}
@@ -434,26 +415,39 @@ impl ClaimsHistory for PgClaimsHistory {
             if found.len() as i64>READ_ROWS {return Err(unavailable("claims projection read exceeds4096row bound"))}
             let mut rows:Vec<_>=found.into_iter().map(row).collect();
             trace.finish();trace.start("metrics_plan");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            let metrics_sql="WITH selected AS (SELECT DISTINCT ON(kind,key) kind,key,body FROM jobs_claim_history_rows WHERE kind=ANY(ARRAY['release','refusal']) AND seq<=$1 AND at>=$2 AND generation=$4 ORDER BY kind,key,seq DESC), metrics AS (SELECT body->'reason'->>'pool' AS pool,0::bigint AS releases,1::bigint AS refusals FROM selected WHERE kind='refusal' UNION ALL SELECT a->>'pool',1::bigint,0::bigint FROM selected CROSS JOIN LATERAL jsonb_array_elements(body->'allocations') AS a WHERE kind='release') SELECT pool,SUM(releases)::bigint AS releases,SUM(refusals)::bigint AS refusals FROM metrics GROUP BY pool LIMIT $3";
-            let precheck=format!("WITH bounded AS({metrics_sql}) SELECT COUNT(*)::bigint,COALESCE(SUM(octet_length(pool)+64),0)::bigint FROM bounded");
+            // `reason` is from the fold's validated decision vector. A
+            // missing reason in a retained refusal row stays an unread
+            // refusal; NULL is reserved for releases.
+            let metrics_sql="WITH selected AS (
+                SELECT DISTINCT ON(kind,key) kind,key,body FROM jobs_claim_history_rows
+                WHERE kind=ANY(ARRAY['release','refusal']) AND seq<=$1 AND at>=$2 AND generation=$4
+                ORDER BY kind,key,seq DESC
+            ), metrics AS (
+                SELECT body->'reason'->>'pool' AS pool, COALESCE(body->'reason'->>'reason','') AS reason
+                FROM selected WHERE kind='refusal'
+                UNION ALL
+                SELECT a->>'pool', NULL::text FROM selected
+                CROSS JOIN LATERAL jsonb_array_elements(body->'allocations') AS a WHERE kind='release'
+            ) SELECT pool, reason, COUNT(*)::bigint FROM metrics GROUP BY pool,reason LIMIT $3";
+            let precheck=format!("WITH bounded AS({metrics_sql}) SELECT COUNT(*)::bigint,COALESCE(SUM(octet_length(pool)+COALESCE(octet_length(reason),0)+64),0)::bigint FROM bounded");
             trace.finish();trace.start("metrics_bound");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             let (count,bytes):(i64,i64)=sqlx::query_as(&precheck).bind(cut).bind(at-chrono::Duration::hours(hours)).bind(READ_ROWS+1).bind(generation).fetch_one(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             if count>READ_ROWS || bytes>2*MAX_READING_BYTES as i64 {return Err(unavailable("materialized metrics row/byte bound exceeded before fetch"))}
             trace.finish();trace.start("metrics");budget.refresh(&mut tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
-            let metrics:Vec<(String,i64,i64)>=sqlx::query_as(metrics_sql)
+            let metrics:Vec<(String,Option<String>,i64)>=sqlx::query_as(metrics_sql)
                 .bind(cut).bind(at-chrono::Duration::hours(hours)).bind(READ_ROWS+1).bind(generation).fetch_all(&mut *tx).await.map_err(|e|unavailable(format!("query budget/refusal: {e}; {}",trace.describe())))?;
             if metrics.len() as i64>READ_ROWS {return Err(unavailable("pool metrics exceed4096row bound"))}
-            for (key,releases,refusals) in metrics {rows.push(Row{kind:"metrics".into(),key,seq:cut,at,body:json!({"releases":releases,"refusals":refusals})});}
+            for (key,reason,count) in metrics {rows.push(Row{kind:"metrics".into(),key,seq:cut,at,body:json!({"reason":reason,"count":count})});}
             trace.finish();
             check_rows(rows.iter())?;
-            memory::reading(rows,cut,at,hours,now,projection_basis(ProjectionCursor{generation,through:head},source_head.zip(source_at).map(|(audit_head,observed_at)|SourceObservation{audit_head,observed_at}),source_failed))
+            memory::reading(rows,cut,at,hours,now,projection_basis(ProjectionCursor{generation,through:head},source_head.zip(source_at).map(|(audit_head,observed_at)|SourceObservation{audit_head,observed_at}),source_failed,RetentionReading{drained_at,refused_since,refusals,refusal}))
         }.await;
         finish(tx, result).await
     }
 }
 
 #[cfg(test)]
-mod read_plan_tests {
+pub(super) mod read_plan_tests {
     use super::*;
 
     /// The production latency claim, deterministically: a reader on the
@@ -537,7 +531,7 @@ mod read_plan_tests {
 
     /// Rows every relation scan returned or discarded, over all its loops.
     /// EXPLAIN reports both counts per loop, so each is multiplied back.
-    fn rows_scanned(plan: &serde_json::Value) -> f64 {
+    pub(in crate::claims_console) fn rows_scanned(plan: &serde_json::Value) -> f64 {
         plan_nodes(&plan[0]["Plan"])
             .into_iter()
             .filter(|node| node["Relation Name"].is_string())
@@ -623,6 +617,9 @@ mod read_plan_tests {
         let queue_rows = rows_bound_sql(HEAD_ROWS_UNTIL_635BBEF3);
         let rows_args = format!("(0,{},0)", READ_ROWS + 1);
         // The first two are the reads; the rest are the negative controls.
+        // The split is asked in the middle of the groups: at the head, the
+        // index retention reads groups by (`.._groups_by_end`) answers the
+        // old shape too, since no group ends past it.
         for (name, sql, types, args, live) in [
             (
                 "rows_bound",
@@ -631,7 +628,7 @@ mod read_plan_tests {
                 rows_args.as_str(),
                 true,
             ),
-            ("split", SPLIT_SQL, "(bigint,bigint)", "(40001,0)", true),
+            ("split", SPLIT_SQL, "(bigint,bigint)", "(20001,0)", true),
             (
                 "rows_bound_until_803f69ec",
                 control_rows.as_str(),
@@ -643,7 +640,7 @@ mod read_plan_tests {
                 "split_until_803f69ec",
                 SPLIT_UNTIL_803F69EC,
                 "(bigint,bigint)",
-                "(40001,0)",
+                "(20001,0)",
                 false,
             ),
             (

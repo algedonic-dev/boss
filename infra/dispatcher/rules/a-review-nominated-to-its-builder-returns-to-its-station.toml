@@ -35,7 +35,8 @@ assignment itself. It adds no routing beyond the return to `ready` and
 nobody's at the step's own station; it nominates nobody and claims
 nothing.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.assigned.*"
 when = 'metadata.agent_profile = "reviewer"'
 [[rule.do]]

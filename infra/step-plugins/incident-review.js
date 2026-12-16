@@ -25,13 +25,9 @@
 // already carry different metadata shapes. Keys the platform knows get
 // first-class sections in reading order; every other key renders as a
 // labeled prose block. Content is never dropped and never dumped as
-// raw JSON. `sectionsFor` below is a deliberate near-copy of
-// apps/web/src/it/incidents/postMortemDoc.ts — plugins are standalone
-// JS bundles by design (no imports from the SPA), so the ordering is
-// duplicated. apps/web/src/it/incidents/postMortemDoc.pin.test.ts reads
-// this file's KNOWN_LABELS, READING_ORDER and PLUMBING literals and fails,
-// naming the entry, when one drifts from the page's (backlog 3b9544e1).
-// Keep them single-quoted literals: the pin refuses text it cannot parse.
+// raw JSON. The labels, the reading order and PLUMBING below are the
+// only copy: the incidents page that held a twin of them was removed on
+// 2026-11-19 with the /ux business pages (backlog dfad4c2b).
 //
 // WHY A NEW KIND AND NOT A PLUGIN ON `task`. Plugins register by step
 // kind and the SPA mounts by kind; registering for `task` would hijack
@@ -181,9 +177,9 @@
     return spaced.charAt(0).toUpperCase() + spaced.slice(1);
   }
 
-  // Flatten a metadata value to prose. Mirrors postMortemDoc.ts:
-  // strings pass through, scalars stringify, arrays become lines, flat
-  // objects become labeled lines. null = nothing to render.
+  // Flatten a metadata value to prose: strings pass through, scalars
+  // stringify, arrays become lines, flat objects become labeled lines.
+  // null = nothing to render.
   function prose(value) {
     if (value === null || value === undefined) return null;
     if (typeof value === 'string') return value.trim() === '' ? null : value;
@@ -202,8 +198,7 @@
     return String(value);
   }
 
-  // Reading order + labels for the keys the platform knows — the
-  // deliberate near-copy of postMortemDoc.ts (see the header comment).
+  // Reading order + labels for the keys the platform knows.
   const KNOWN_LABELS = {
     incident_at: 'When it happened',
     incident_date: 'When it happened',
@@ -242,14 +237,21 @@
   // Plumbing keys that are not findings: authority gating and trigger
   // bookkeeping, plus agent hand-off records, plus the protocol's own
   // declarations on the review and terminal steps (human_only,
-  // outcome_kind — added with the post-mortem archive's copy of this
-  // set, backlog 434b6e0d). The same set as `PLUMBING` in
-  // apps/web/src/it/incidents/postMortemDoc.ts, held equal by its
-  // postMortemDoc.pin.test.ts (backlog 3b9544e1).
+  // outcome_kind — backlog 434b6e0d).
+  //
+  // Where a step stands is plumbing too (backlog e832a488): `at` names
+  // its station and `fulfilled_by` the protocol it hands off to, and
+  // without them here each stationed step of an incident would show an
+  // id as something it found. The last two lines are the other keys the
+  // registry itself writes onto a step from its workflow row
+  // (`merge_metadata`, boss-jobs registry.rs).
   const PLUMBING = new Set([
     'authority_role', 'trigger_kind', 'trigger_name',
     'agent_requested_at', 'agent_requested_by',
     'human_only', 'outcome_kind',
+    'at', 'fulfilled_by',
+    'audience', 'station', 'claimable', 'eligibility', 'credential_executor',
+    'agent_profile', 'agent_model', 'agent_budget_usd', 'agent_effort', 'agent_executor_provenance',
   ]);
 
   function sectionNode(s) {

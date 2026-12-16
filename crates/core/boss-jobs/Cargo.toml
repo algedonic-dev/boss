@@ -32,6 +32,14 @@ name = "boss-registry-export"
 path = "src/bin/boss_registry_export.rs"
 required-features = ["postgres"]
 
+# The factory-loop lifecycle observer's process, which its own pod runs
+# (infra/cluster/manifests/boss-factory-observer.yaml; backlog 7bfa8db1).
+# No database: it reads and files through the jobs API and reads pods
+# through the cluster API.
+[[bin]]
+name = "boss-factory-observer"
+path = "src/bin/boss_factory_observer.rs"
+
 [features]
 default = []
 postgres = ["dep:sqlx", "dep:boss-subject-kinds", "boss-policy-client/postgres", "boss-calendar/postgres", "boss-events/postgres"]
@@ -48,6 +56,10 @@ test-support = ["boss-events/test-support", "boss-core/test-support"]
 # and isolated Postgres race fixtures; both are required for this port.
 [[test]]
 name = "a_claim_ends_held_for_resources"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_cars_builder_cannot_claim_its_review"
 required-features = ["postgres"]
 
 [[test]]
@@ -104,7 +116,19 @@ name = "conditional_binding_authority"
 required-features = ["postgres"]
 
 [[test]]
+name = "conditional_metadata_event_budget"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_packets_priority_moves_through_its_own_door_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_priority_between_the_words_is_stored_and_served_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "the_priority_number_survives_an_image_rollback_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -152,6 +176,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1"
 thiserror = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true }
@@ -159,6 +184,7 @@ async-stream = "0.3"
 # A calendar-feed token rests as its SHA-256 (scheduling/feed_token.rs,
 # backlog 4aaff4dc); both crates are already boss-core's.
 sha2 = "0.11"
+rustix = { version = "1", features = ["fs", "time"] }
 hex = "0.4"
 # The broker-stage door (credentials/broker_stage.rs, design 6e28ed42)
 # verifies an RS256 ServiceAccount token. `rsa` is already in the lock
@@ -201,6 +227,10 @@ hmac = "0.13"
 workspace = true
 
 [[test]]
+name = "a_declared_protocol_keeps_the_default_duties_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_signed_session_writes_the_signers_keys"
 required-features = ["postgres"]
 
@@ -229,11 +259,19 @@ name = "a_packet_is_never_admitted_onto_a_discarded_version_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_linked_delivery_takes_its_runs_fence_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "agent_runs_pg"
 required-features = ["postgres"]
 
 [[test]]
 name = "agents_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "factory_seat_revisions_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -433,6 +471,30 @@ name = "stations_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "the_checks_cutover_keeps_its_reservation"
+required-features = ["postgres"]
+
+[[test]]
+name = "station_frame_admission_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "station_frame_return_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "platform_bundle_marshal_a_car_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "platform_bundle_test_a_change_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "station_hand_off_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "the_adapters_agree_on_the_station_registry_pg"
 required-features = ["postgres"]
 
@@ -453,6 +515,10 @@ name = "the_adapters_agree_on_the_cadence_registry_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "the_priority_band_table_is_the_directory_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "the_adapters_agree_on_the_delivery_policy_registry_pg"
 required-features = ["postgres"]
 
@@ -466,6 +532,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_release_lifts_only_the_hold_it_read_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_legacy_alias_reservation_is_corrected_once_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -502,6 +572,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "the_claim_clears_the_run_edge_when_the_holder_changes_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "the_claim_request_goes_with_the_run_edge"
 required-features = ["postgres"]
 
 [[test]]
@@ -706,4 +780,20 @@ required-features = ["postgres"]
 
 [[test]]
 name = "last_firings_order_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_closed_run_serves_its_audited_closure_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "delivery_evidence_history_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "an_evidence_receipt_commits_both_steps_or_neither"
+required-features = ["postgres"]
+
+[[test]]
+name = "the_runs_own_agent_ends_it_on_recorded_evidence"
 required-features = ["postgres"]

@@ -675,6 +675,17 @@ async fn original_first_record_read_preserves_receipt_without_a_replay_write() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(original, first["record"]);
     assert_eq!(original["value_json"], "9.0");
+    // Installed CLIs parse `canonical` as a required array of numbers, so the
+    // door keeps serving it; only the event leaves it out (backlog a00e812b).
+    assert_eq!(original["canonical"], json!(b"9.0"));
+    let mut recorded = original.clone();
+    recorded.as_object_mut().unwrap().remove("canonical");
+    let events = jobs.recorded_events();
+    let event = events
+        .iter()
+        .find(|event| event.kind == boss_jobs::events::STEP_FIRST_RECORDED)
+        .unwrap();
+    assert_eq!(event.payload["record"], recorded);
     assert_eq!(
         serde_json::to_value(jobs.recorded_events()).unwrap(),
         before

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ref=${1:-HEAD}
+if ! actual=$(git ls-tree "$ref" -- crates/core/boss-testing/tests/admission_source_discovery_sh.rs); then
+  echo 'failed: unreadable source pin crates/core/boss-testing/tests/admission_source_discovery_sh.rs' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob 302121de9f9519e6acc1d55d92f909acfb1b31ad	crates/core/boss-testing/tests/admission_source_discovery_sh.rs' ]; then
+  echo 'not yet: reviewed source pin differs crates/core/boss-testing/tests/admission_source_discovery_sh.rs'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- crates/core/boss-testing/tests/every_estate_read_is_signed.rs); then
+  echo 'failed: unreadable source pin crates/core/boss-testing/tests/every_estate_read_is_signed.rs' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob d11f1a956204825576fe9d26539d4ac22f7bf246	crates/core/boss-testing/tests/every_estate_read_is_signed.rs' ]; then
+  echo 'not yet: reviewed source pin differs crates/core/boss-testing/tests/every_estate_read_is_signed.rs'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/forge/admission-source-report.jq); then
+  echo 'failed: unreadable source pin infra/forge/admission-source-report.jq' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob 3ffb5f05a4d21d0b10b8064379894b081ff8f173	infra/forge/admission-source-report.jq' ]; then
+  echo 'not yet: reviewed source pin differs infra/forge/admission-source-report.jq'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/forge/admission-source.py); then
+  echo 'failed: unreadable source pin infra/forge/admission-source.py' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob 6f18513d1c7183609587ee2d9e4cc585a06945e7	infra/forge/admission-source.py' ]; then
+  echo 'not yet: reviewed source pin differs infra/forge/admission-source.py'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/forge/discover-admission-source.sh); then
+  echo 'failed: unreadable source pin infra/forge/discover-admission-source.sh' >&2
+  exit 1
+fi
+if [ "$actual" != '100755 blob 139fdf44851eb64426d4ef3d6710b4bbca8a317d	infra/forge/discover-admission-source.sh' ]; then
+  echo 'not yet: reviewed source pin differs infra/forge/discover-admission-source.sh'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/forge/tests/admission-source-test.py); then
+  echo 'failed: unreadable source pin infra/forge/tests/admission-source-test.py' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob ac5107800581c1d7a0f52eb3e3109496a0a48937	infra/forge/tests/admission-source-test.py' ]; then
+  echo 'not yet: reviewed source pin differs infra/forge/tests/admission-source-test.py'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/ops/admission-discovery-target.json); then
+  echo 'failed: unreadable source pin infra/ops/admission-discovery-target.json' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob 3f10ebe6f4a696f17582cdb3119972e476f2f6bb	infra/ops/admission-discovery-target.json' ]; then
+  echo 'not yet: reviewed source pin differs infra/ops/admission-discovery-target.json'
+  exit 75
+fi
+if ! actual=$(git ls-tree "$ref" -- infra/ops/verbs/discover-admission-source.json); then
+  echo 'failed: unreadable source pin infra/ops/verbs/discover-admission-source.json' >&2
+  exit 1
+fi
+if [ "$actual" != '100644 blob 2fa34062cfa55f56ba260550efa206f632fdf4d9	infra/ops/verbs/discover-admission-source.json' ]; then
+  echo 'not yet: reviewed source pin differs infra/ops/verbs/discover-admission-source.json'
+  exit 75
+fi
+echo 'admission-roster:source-delivered:v1'

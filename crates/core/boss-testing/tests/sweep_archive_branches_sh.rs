@@ -61,11 +61,19 @@
 //!   * THE REMOTE'S URL NEVER REACHES THE OUTPUT, even when git fails.
 //!   * A RECORDED DECISION IS THE ONLY DOOR FOR THE REST (backlog
 //!     a12736b1, 2026-09-18): an optional fourth argument names a job
-//!     whose review is completed with an answer, and only then do the
-//!     moved and unrecorded branches go too — `by decision <id>`, leased
-//!     and read back like the rest; a live car's or an OPEN train's
-//!     branch never. A packet that is missing, the wrong kind, unreviewed,
-//!     wordless or declined is refused by name and nothing is deleted.
+//!     whose review is completed with an answer. A packet that is
+//!     missing, the wrong kind, unreviewed, wordless or declined is
+//!     refused by name and nothing is deleted.
+//!   * A DECISION NAMES EACH BRANCH AT ITS HEAD (design 04fa0678, David
+//!     2026-12-02; backlog 02706bde). The packet's job metadata
+//!     `forge_branches_to_delete` lists `{branch, head}` pairs, and only
+//!     a named branch still at its named head goes — `by decision <id>`,
+//!     leased to that head and read back; a named head that moved is
+//!     kept and named, a named branch off the forge is named, an
+//!     unnamed moved or unrecorded head is kept exactly as without a
+//!     decision, and a live car's or an OPEN train's branch never goes.
+//!     A decision naming no branch, or anything but such pairs, is
+//!     refused whole.
 //!   * THE VERB FILE serves the forge, is MUTATING, and takes
 //!     mode/namespace/archive_db with the switch verb's patterns, plus the
 //!     optional decision as a full job id.
@@ -416,10 +424,47 @@ exit 1
     /// `/api/jobs/<id>`: a job of `kind` whose review step (`spec_slug`
     /// is the workflow's step title) is in `status` with `metadata`.
     fn set_decision(&self, kind: &str, spec_slug: &str, status: &str, metadata: serde_json::Value) {
+        self.set_decision_job(
+            kind,
+            spec_slug,
+            status,
+            metadata,
+            serde_json::json!({"area": "platform"}),
+        );
+    }
+
+    /// The same packet, its job metadata naming the `{branch, head}`
+    /// pairs the decision licenses under `forge_branches_to_delete`
+    /// (design 04fa0678: a decision names each branch at its head).
+    fn set_named_decision(
+        &self,
+        kind: &str,
+        spec_slug: &str,
+        status: &str,
+        metadata: serde_json::Value,
+        named: serde_json::Value,
+    ) {
+        self.set_decision_job(
+            kind,
+            spec_slug,
+            status,
+            metadata,
+            serde_json::json!({"area": "platform", "forge_branches_to_delete": named}),
+        );
+    }
+
+    fn set_decision_job(
+        &self,
+        kind: &str,
+        spec_slug: &str,
+        status: &str,
+        metadata: serde_json::Value,
+        job_metadata: serde_json::Value,
+    ) {
         let job = serde_json::json!({
             "id": DECISION, "kind": kind, "status": "open",
             "title": "DECISION: 37 orphan forge branches are provably landed; 13 have no merged PR — delete which?",
-            "metadata": {"area": "platform"},
+            "metadata": job_metadata,
             "steps": [
                 {"id": "f1ad3bdc-d8a4-4b78-bde2-14766ffeadf0", "kind": "task", "title": "Measure the claim",
                  "spec_slug": "triage", "status": "completed", "metadata": {"disposition": "design"}},
@@ -1619,13 +1664,176 @@ fn a_decision_that_does_not_qualify_is_refused_by_name_and_nothing_is_deleted() 
     }
 }
 
-/// With the recorded decision, the moved and unrecorded branches go
-/// too — each `by decision <id>`, leased to the forge's head, read
-/// back absent — and every protection stands: a live car's branch and
-/// an OPEN train's branch are never candidates, main is never a
-/// candidate, a closed train's branch is unrecorded and goes.
+/// One `{branch, head}` pair of a decision's named list.
+fn pair(branch: &str, head: &str) -> serde_json::Value {
+    serde_json::json!({"branch": branch, "head": head})
+}
+
+/// A decision that names no branch, or names one in any shape but a
+/// `{branch, head}` pair — a branch of the safe shape that is not main
+/// and a full 40-character lowercase head, each branch once — is
+/// REFUSED naming the packet and what it lacks, before a single delete
+/// (design 04fa0678, David 2026-12-02: a population nobody measured is
+/// not a licence). Until this car one completed, worded review licensed
+/// every moved, no-head and unrecorded head on the forge, about 148 on
+/// 2026-12-02, so an answer about two branches would have deleted them
+/// all.
 #[test]
-fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch() {
+fn a_decision_that_names_no_branch_or_a_malformed_pair_is_refused_and_nothing_is_deleted() {
+    if !has("jq") {
+        eprintln!("skipping: jq not on PATH");
+        return;
+    }
+    let c = Case::new("decision-unnamed");
+    let before = c.forge_heads();
+    let main = git(&c.seed, &["rev-parse", "main"]);
+    let nobody = c.head("feat/nobody-claims").to_string();
+    // (a) the wide form this car retires: a worded review, no list
+    c.set_decision("backlog-item", "design-review", "completed", answered());
+    let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 2, "a decision naming no branch was accepted:\n{text}");
+    contains_all(
+        &text,
+        &[
+            "REFUSED",
+            DECISION,
+            "forge_branches_to_delete",
+            "names no branch",
+            "Nothing was changed",
+        ],
+        "the unnamed-decision refusal",
+    );
+    // (b) an empty list names nothing either
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::json!([]),
+    );
+    let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 2, "an empty list was accepted:\n{text}");
+    contains_all(
+        &text,
+        &[
+            "REFUSED",
+            DECISION,
+            "names no branch",
+            "Nothing was changed",
+        ],
+        "the empty-list refusal",
+    );
+    // (c) not a list
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::json!("feat/nobody-claims"),
+    );
+    let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 2, "a string was accepted as the list:\n{text}");
+    contains_all(
+        &text,
+        &["REFUSED", DECISION, "not a list", "Nothing was changed"],
+        "the not-a-list refusal",
+    );
+    // (d) entries that are not {branch, head} pairs: a short head, a
+    // missing head, main, a name git could read as an option, a key the
+    // pair does not have, a bare string. Each refuses the whole decision.
+    for bad in [
+        pair("feat/nobody-claims", &nobody[..8]),
+        serde_json::json!({"branch": "feat/nobody-claims"}),
+        pair("main", &main),
+        pair("-rf", &nobody),
+        pair("feat/a..b", &nobody),
+        serde_json::json!({"branch": "feat/nobody-claims", "head": nobody, "car": "x"}),
+        serde_json::json!("feat/nobody-claims"),
+        pair("feat/nobody-claims", &nobody.to_uppercase()),
+    ] {
+        c.set_named_decision(
+            "backlog-item",
+            "design-review",
+            "completed",
+            answered(),
+            serde_json::json!([
+                pair(
+                    "feat/moved-after-boarding",
+                    c.head("feat/moved-after-boarding")
+                ),
+                bad
+            ]),
+        );
+        let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+        assert_eq!(rc, 2, "`{bad}` was accepted as a pair:\n{text}");
+        contains_all(
+            &text,
+            &[
+                "REFUSED",
+                DECISION,
+                "{branch, head} pair",
+                "Nothing was changed",
+            ],
+            &format!("the malformed-pair refusal for {bad}"),
+        );
+    }
+    // (e) one branch named twice — at two heads, which one is licensed?
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::json!([
+            pair("feat/nobody-claims", &nobody),
+            pair("feat/nobody-claims", &main)
+        ]),
+    );
+    let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 2, "a branch named twice was accepted:\n{text}");
+    contains_all(
+        &text,
+        &[
+            "REFUSED",
+            DECISION,
+            "feat/nobody-claims",
+            "twice",
+            "Nothing was changed",
+        ],
+        "the named-twice refusal",
+    );
+    // (f) the bound: a list longer than the verb will carry
+    let many: Vec<serde_json::Value> = (0..201)
+        .map(|i| pair(&format!("feat/n{i}"), &nobody))
+        .collect();
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::Value::Array(many),
+    );
+    let (rc, text) = c.run(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 2, "201 pairs were accepted:\n{text}");
+    contains_all(
+        &text,
+        &["REFUSED", DECISION, "201", "200", "Nothing was changed"],
+        "the bound refusal",
+    );
+    assert_eq!(
+        c.forge_heads(),
+        before,
+        "a refused decision changed the forge"
+    );
+}
+
+/// With a recorded decision that NAMES its pairs, exactly those go —
+/// each `by decision <id>`, leased to the head the decision named, read
+/// back absent — and nothing else the evidence cannot prove: an
+/// unrecorded head the decision does not name is kept and named. Every
+/// protection stands: a named live car's branch and a named OPEN
+/// train's branch are never candidates, main is never a candidate.
+#[test]
+fn a_recorded_decision_deletes_exactly_the_pairs_it_names_and_never_a_live_branch() {
     if !has("jq") {
         eprintln!("skipping: jq not on PATH");
         return;
@@ -1633,6 +1841,7 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
     let c = Case::new("decision");
     // Two train branches on the forge: one train still open in the
     // system of record, one long closed.
+    let mut trains = Vec::new();
     for b in ["train/20260918-open", "train/20260917-closed"] {
         git(&c.seed, &["checkout", "-q", "-b", b, "main"]);
         write_file(&c.seed.join(format!("{}.txt", b.replace('/', "-"))), b);
@@ -1642,6 +1851,7 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
             &["-c", "commit.gpgsign=false", "commit", "-q", "-m", b],
         );
         git(&c.seed, &["push", "-q", "forgejo", b]);
+        trains.push(git(&c.seed, &["rev-parse", "HEAD"]));
     }
     c.set_trains(&[(
         "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
@@ -1651,7 +1861,26 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
         "77777777-aaaa-4aaa-8aaa-777777777777",
         "feat/claimed-without-a-head",
     )]);
-    c.set_decision("backlog-item", "design-review", "completed", answered());
+    // Named: a moved claim, a closed train's branch, a LIVE car's
+    // branch and an OPEN train's branch. Not named: feat/nobody-claims.
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::json!([
+            pair(
+                "feat/moved-after-boarding",
+                c.head("feat/moved-after-boarding")
+            ),
+            pair("train/20260917-closed", &trains[1]),
+            pair(
+                "feat/claimed-without-a-head",
+                c.head("feat/claimed-without-a-head")
+            ),
+            pair("train/20260918-open", &trains[0]),
+        ]),
+    );
     let (rc, text) = c.run_merged(&["--for-real", "boss", "boss", DECISION]);
     assert_eq!(rc, 0, "the real run did not exit 0:\n{text}");
     no_password(&text, "decision run");
@@ -1659,7 +1888,7 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
     assert_eq!(
         first,
         format!(
-            "sweep-archive-branches: --for-real archive=boss recorded=6 planned=5 by_archive=2 by_pr=0 by_decision=3 deleted=5 moved=0 unrecorded=0 live=2 gone=2 decision={DECISION}"
+            "sweep-archive-branches: --for-real archive=boss recorded=6 planned=4 by_archive=2 by_pr=0 by_decision=2 named=4 named_moved=0 named_absent=0 deleted=4 moved=0 unrecorded=1 live=2 gone=2 decision={DECISION}"
         ),
         "the verdict does not carry the decision:\n{text}"
     );
@@ -1669,7 +1898,8 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
     assert_eq!(record["decision"]["step"], "design-review");
     assert_eq!(record["decision"]["answer"], "Delete them all");
     assert_eq!(record["decision"]["decided_by"], "emp-david");
-    assert_eq!(record["by_decision"], 3);
+    assert_eq!(record["decision"]["named"], 4);
+    assert_eq!(record["by_decision"], 2);
     let mut by_decision: Vec<(&str, &str)> = record["branches"]["deleted"]
         .as_array()
         .unwrap()
@@ -1687,43 +1917,51 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
         by_decision,
         [
             ("feat/moved-after-boarding", "absent"),
-            ("feat/nobody-claims", "absent"),
             ("train/20260917-closed", "absent"),
         ]
     );
-    // Each decision delete was leased to the head the forge held.
+    // Each decision delete was leased to the head the decision named.
     for b in record["branches"]["deleted"].as_array().unwrap() {
         if b["evidence"] == "decision" {
             let name = b["branch"].as_str().unwrap();
-            if let Some(h) = c.heads.iter().find(|(n, _)| n == name) {
-                assert_eq!(b["head"], h.1, "{name} was not leased to the forge's head");
-            }
+            let named = if name == "train/20260917-closed" {
+                trains[1].clone()
+            } else {
+                c.head(name).to_string()
+            };
+            assert_eq!(b["head"], named, "{name} was not leased to its named head");
         }
     }
     contains_all(
         &text,
         &[
             "deleted feat/moved-after-boarding (by decision 2604d814",
-            "deleted feat/nobody-claims (by decision 2604d814",
             "deleted train/20260917-closed (by decision 2604d814",
             "read back: absent",
             "deleted feat/landed-at-head (car 11111111",
             "live feat/claimed-without-a-head (open car 77777777",
             "live train/20260918-open (open train aaaaaaaa",
             "an open train's branch is never a candidate",
-            "3 by decision 2604d814-48d8-4963-aadf-0cca57ef98ac",
+            "unrecorded feat/nobody-claims",
+            "decision 2604d814 does not name it",
+            "2 by decision 2604d814-48d8-4963-aadf-0cca57ef98ac",
         ],
         "the per-branch lines",
     );
     assert!(
-        !text.contains("a human's decision"),
-        "a run carrying the decision still asks for one:\n{text}"
+        !text.contains("deleted feat/nobody-claims"),
+        "a branch the decision does not name was deleted:\n{text}"
     );
     let mut heads = c.forge_heads();
     heads.sort();
     assert_eq!(
         heads,
-        ["feat/claimed-without-a-head", "main", "train/20260918-open"],
+        [
+            "feat/claimed-without-a-head",
+            "feat/nobody-claims",
+            "main",
+            "train/20260918-open"
+        ],
         "the forge holds the wrong set after the decided sweep"
     );
     // The reads: the open cars, the open trains, the packet — each as
@@ -1750,6 +1988,76 @@ fn a_recorded_decision_deletes_the_moved_and_unrecorded_and_never_a_live_branch(
     );
 }
 
+/// A named head the forge no longer holds is KEPT and NAMED — the
+/// decision licensed that head, not the one the branch moved to — and a
+/// named branch the forge does not hold is named too, so a read-back
+/// accounts for every pair the decision named (design 04fa0678).
+#[test]
+fn a_named_branch_that_moved_or_left_the_forge_is_kept_and_named() {
+    if !has("jq") {
+        eprintln!("skipping: jq not on PATH");
+        return;
+    }
+    let c = Case::new("decision-moved");
+    let main = git(&c.seed, &["rev-parse", "main"]);
+    let never = "0123456789abcdef0123456789abcdef0123abcd";
+    c.set_named_decision(
+        "backlog-item",
+        "design-review",
+        "completed",
+        answered(),
+        serde_json::json!([
+            pair(
+                "feat/moved-after-boarding",
+                c.head("feat/moved-after-boarding")
+            ),
+            // named at main's sha; the forge holds the branch's own commit
+            pair("feat/nobody-claims", &main),
+            pair("feat/never-on-the-forge", never),
+        ]),
+    );
+    let (rc, text) = c.run_merged(&["--for-real", "boss", "boss", DECISION]);
+    assert_eq!(rc, 0, "the real run did not exit 0:\n{text}");
+    let first = text.lines().next().unwrap_or_default();
+    assert_eq!(
+        first,
+        format!(
+            "sweep-archive-branches: --for-real archive=boss recorded=6 planned=3 by_archive=2 by_pr=0 by_decision=1 named=3 named_moved=1 named_absent=1 deleted=3 moved=0 unrecorded=1 live=0 gone=2 decision={DECISION}"
+        ),
+        "the verdict does not count the named-but-kept pairs:\n{text}"
+    );
+    let record = record_line(&text);
+    assert_eq!(
+        record["branches"]["named_moved"],
+        serde_json::json!([{"branch": "feat/nobody-claims", "car": null,
+            "named": main, "current": c.head("feat/nobody-claims")}])
+    );
+    assert_eq!(
+        record["branches"]["named_absent"],
+        serde_json::json!([{"branch": "feat/never-on-the-forge", "named": never}])
+    );
+    contains_all(
+        &text,
+        &[
+            "deleted feat/moved-after-boarding (by decision 2604d814",
+            &format!(
+                "named moved feat/nobody-claims (decision 2604d814 named {}, the forge now holds {})",
+                &main[..8],
+                &c.head("feat/nobody-claims")[..8]
+            ),
+            "named absent feat/never-on-the-forge (decision 2604d814 named 01234567)",
+        ],
+        "the per-branch lines",
+    );
+    let mut heads = c.forge_heads();
+    heads.sort();
+    assert_eq!(
+        heads,
+        ["feat/claimed-without-a-head", "feat/nobody-claims", "main"],
+        "a moved named branch was deleted"
+    );
+}
+
 /// A dry run WITH a decision plans what the real run would delete on
 /// its account — `would delete … (by decision …)` — and pushes nothing;
 /// a design-doc's completed `review` with resolutions qualifies the
@@ -1762,12 +2070,23 @@ fn a_dry_run_with_a_decision_plans_the_decided_set_and_changes_nothing() {
     }
     let c = Case::new("decision-dry-run");
     let before = c.forge_heads();
-    c.set_decision(
+    c.set_named_decision(
         "design-doc",
         "review",
         "completed",
         serde_json::json!({"title": "Fifty orphan branches on the forge after the database switch",
             "resolutions": [{"anchor": "q1", "decision": "Delete them all"}]}),
+        serde_json::json!([
+            pair(
+                "feat/moved-after-boarding",
+                c.head("feat/moved-after-boarding")
+            ),
+            pair(
+                "feat/claimed-without-a-head",
+                c.head("feat/claimed-without-a-head")
+            ),
+            pair("feat/nobody-claims", c.head("feat/nobody-claims")),
+        ]),
     );
     let (rc, text) = c.run_merged(&["--dry-run", "boss", "boss", DECISION]);
     assert_eq!(rc, 0, "the dry run did not exit 0:\n{text}");
@@ -1775,7 +2094,7 @@ fn a_dry_run_with_a_decision_plans_the_decided_set_and_changes_nothing() {
     assert_eq!(
         first,
         format!(
-            "sweep-archive-branches: --dry-run archive=boss recorded=6 planned=5 by_archive=2 by_pr=0 by_decision=3 deleted=0 moved=0 unrecorded=0 live=0 gone=2 decision={DECISION}"
+            "sweep-archive-branches: --dry-run archive=boss recorded=6 planned=5 by_archive=2 by_pr=0 by_decision=3 named=3 named_moved=0 named_absent=0 deleted=0 moved=0 unrecorded=0 live=0 gone=2 decision={DECISION}"
         ),
         "the verdict is not the first line:\n{text}"
     );
@@ -1876,6 +2195,12 @@ fn the_verb_file_is_a_mutating_forge_verb_with_the_four_params() {
         "gone is a COUNT",
         "a12736b1",
         "decision",
+        // The narrowed door (design 04fa0678, backlog 02706bde): a
+        // decision names its pairs, and nothing else is planned on it.
+        "02706bde",
+        "forge_branches_to_delete",
+        "{branch, head}",
+        "names no branch",
     ] {
         assert!(about.contains(needle), "about lacks `{needle}`: {about}");
     }

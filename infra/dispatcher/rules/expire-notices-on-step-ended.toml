@@ -35,5 +35,7 @@ completed steps on 2026-09-23 (backlog 0b2bac00).
 """
 on_event = "jobs.step.updated"
 when = 'status = "completed" OR status = "skipped"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "messages.expire_notices"

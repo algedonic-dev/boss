@@ -364,6 +364,9 @@ impl JobBinding {
             pod_name: text(&pod["metadata"]["name"], "Pod name")?.into(),
             pod_uid: text(&pod["metadata"]["uid"], "Pod UID")?.into(),
             container_id: text(&agent["containerID"], "container incarnation")?.into(),
+            started_at: agent["state"]["running"]["startedAt"]
+                .as_str()
+                .map(str::to_owned),
         })
     }
 
@@ -381,6 +384,7 @@ pub(crate) struct RunningBinding {
     pod_name: String,
     pod_uid: String,
     container_id: String,
+    started_at: Option<String>,
 }
 
 impl RunningBinding {
@@ -407,6 +411,92 @@ impl RunningBinding {
         }
         Ok(())
     }
+
+    /// Native absence never proves process exit. Qualify an actual terminal
+    /// observation of the exact original incarnation before its retirement.
+    pub(crate) fn observe_stopped(
+        &self,
+        job: &Value,
+        pods: &Value,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        let pod = self
+            .job
+            .observed_pod(job, pods)?
+            .ok_or("original terminal Pod is unavailable")?;
+        if pod["metadata"]["name"] != self.pod_name
+            || pod["metadata"]["uid"] != self.pod_uid
+            || !matches!(
+                pod["status"]["phase"].as_str(),
+                Some("Succeeded" | "Failed")
+            )
+        {
+            return Err("original Pod terminal identity is unproven".into());
+        }
+        let statuses = pod["status"]["containerStatuses"]
+            .as_array()
+            .ok_or("original terminal container observations missing")?;
+        let [container] = statuses.as_slice() else {
+            return Err("terminal container census differs".into());
+        };
+        let terminal = &container["state"]["terminated"];
+        if container["name"] != self.job.intent["spec"]["template"]["spec"]["containers"][0]["name"]
+            || container["containerID"] != self.container_id
+            || terminal["containerID"] != self.container_id
+            || container["restartCount"].as_u64() != Some(0)
+            || container["ready"] != false
+            || container["state"]
+                .as_object()
+                .is_none_or(|state| state.len() != 1)
+            || terminal["exitCode"]
+                .as_i64()
+                .is_none_or(|code| !(0..=255).contains(&code))
+        {
+            return Err("original container termination is unproven".into());
+        }
+        let parse = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|_| "native terminal clock is invalid".to_owned())
+        };
+        let started = parse(
+            self.started_at
+                .as_deref()
+                .ok_or("original start clock is missing")?,
+        )?;
+        if parse(text(&terminal["startedAt"], "terminal original start")?)? != started {
+            return Err("terminal container start differs from original".into());
+        }
+        let finished = parse(text(&terminal["finishedAt"], "terminal finish")?)?;
+        if finished < started || finished > observed_at {
+            return Err("terminal native clock order is unproven".into());
+        }
+        let conditions = job["status"]["conditions"]
+            .as_array()
+            .ok_or("terminal Job conditions missing")?;
+        let terminal = conditions
+            .iter()
+            .filter(|condition| matches!(condition["type"].as_str(), Some("Complete" | "Failed")))
+            .collect::<Vec<_>>();
+        let [condition] = terminal.as_slice() else {
+            return Err("Job terminal outcome is ambiguous".into());
+        };
+        if condition["status"] != "True"
+            || job["status"]
+                .get("active")
+                .is_some_and(|active| active.as_u64() != Some(0))
+        {
+            return Err("original Job is not terminal".into());
+        }
+        let count = if condition["type"] == "Complete" {
+            &job["status"]["succeeded"]
+        } else {
+            &job["status"]["failed"]
+        };
+        if count.as_u64().is_none_or(|count| count != 1) {
+            return Err("original Job terminal count differs".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +505,77 @@ mod tests {
     use crate::launch_job::{self, Spec};
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[test]
+    fn stopped_writer_requires_original_terminal_container_evidence() {
+        let mut job = created();
+        let original = pod(&job);
+        let running = JobBinding::from_created(&job, &spec())
+            .unwrap()
+            .observe_running(&job, &listed(original.clone()))
+            .unwrap();
+        let observed_at = chrono::DateTime::parse_from_rfc3339("2026-10-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let check = |job: &Value, pods: &Value| running.observe_stopped(job, pods, observed_at);
+        assert!(
+            check(&job, &listed(original.clone())).is_err(),
+            "a still-running original is not stopped"
+        );
+        job["status"] =
+            json!({"active":0,"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]});
+        let mut stopped = original.clone();
+        stopped["status"]["phase"] = json!("Succeeded");
+        stopped["status"]["containerStatuses"][0]["ready"] = json!(false);
+        stopped["status"]["containerStatuses"][0]["state"] = json!({"terminated":{"containerID":"containerd://observed","startedAt":"2026-10-11T07:00:00Z","finishedAt":"2026-10-11T07:01:00Z","exitCode":0}});
+        assert!(check(&job, &listed(stopped.clone())).is_ok());
+        for (path, value) in [
+            ("/metadata/uid", json!("replacement")),
+            ("/status/phase", json!("Unknown")),
+            ("/status/containerStatuses/0/restartCount", json!(1)),
+            (
+                "/status/containerStatuses/0/containerID",
+                json!("containerd://replacement"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/containerID",
+                json!("containerd://replacement"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/startedAt",
+                json!("2026-10-11T07:00:01Z"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/finishedAt",
+                json!("2026-10-11T06:59:59Z"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/finishedAt",
+                json!("2099-01-01T00:00:00Z"),
+            ),
+            (
+                "/status/containerStatuses/0/state/terminated/exitCode",
+                Value::Null,
+            ),
+            (
+                "/status/containerStatuses/0/state",
+                json!({"running":{},"terminated":{}}),
+            ),
+            ("/spec/restartPolicy", json!("Always")),
+        ] {
+            let mut altered = stopped.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(check(&job, &listed(altered)).is_err(), "{path}");
+        }
+        let mut pending = job.clone();
+        pending["status"] = json!({"active":1,"conditions":[]});
+        assert!(check(&pending, &listed(stopped)).is_err());
+        let absent = json!({"apiVersion":"v1","kind":"Status","reason":"NotFound","code":404,"details":{"name":"observed-pod","kind":"pods"}});
+        assert!(
+            check(&job, &absent).is_err(),
+            "native404 alone cannot prove process termination"
+        );
+    }
 
     #[test]
     fn collector_binding_matches_the_fixed_factory() {

@@ -1,0 +1,6 @@
+{
+  "about": "READ-ONLY: measure the hub-to-forge SSH leg of the recovery-kit writer before rendering an admission line (0697c8fe, design 39bae465 Q3). Runs only on the tunnel hub, boss-gcp. Takes no arguments and reads the same forge_host address as the writer from the estate registry. The existing boss reach command attempts one TCP connection to SSH port 22 with a four-second deadline, sends no bytes, and records open, closed, or timeout and its exit status on the ops packet. The result measures TCP reachability.",
+  "hosts": ["boss-gcp"],
+  "argv": ["infra/gcp/reach-recovery-kit-ssh.sh"],
+  "params": []
+}

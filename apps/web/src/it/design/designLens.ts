@@ -22,6 +22,7 @@
 // queue echoes it, the lens renders whatever the row says.
 
 import { readEnvelope } from '../../data/shape';
+import { priorityText } from '../../jobs/priority';
 
 /** Page context declared on the station row (`stations.lens`,
  *  138-station-lens.sql; `StationLens` in boss-jobs). Optional on the
@@ -228,7 +229,7 @@ export function queueRows(
     const step = reviewStepOf(steps?.[p.id]);
     return {
       id: p.id,
-      priority: text(p.priority),
+      priority: priorityText(p.priority),
       opened_on: p.opened_on,
       title: p.title,
       progress: reviewProgress(step),

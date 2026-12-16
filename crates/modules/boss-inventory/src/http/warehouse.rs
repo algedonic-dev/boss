@@ -9,6 +9,8 @@ use axum::response::{IntoResponse, Response};
 use boss_policy_client::CurrentUser;
 
 use super::InventoryApiState;
+use super::items::require_stock_read;
+use super::orders::require_purchase_order_read;
 use crate::port::InventoryRepository;
 use crate::warehouse_status::{OutboundShipmentsRead, build_warehouse_status};
 
@@ -16,6 +18,15 @@ pub(super) async fn warehouse_status<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
     CurrentUser(caller): CurrentUser,
 ) -> Response {
+    // The inventory aggregates cover all rows of both resources (cda177ef).
+    let policy = state.policy.as_ref();
+    if let Err(response) = require_stock_read(policy, &caller).await {
+        return response;
+    }
+    if let Err(response) = require_purchase_order_read(policy, &caller).await {
+        return response;
+    }
+
     // Inventory-owned reads are cheap (in-memory or single SQL). The
     // cross-service fan-out is the expensive part; run them in
     // parallel so latency is the slowest single call, not the sum.

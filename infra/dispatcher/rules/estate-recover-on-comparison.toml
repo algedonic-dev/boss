@@ -65,7 +65,8 @@ one firing closes at most the alarms of the one series that ticked,
 each through the step the Workflow already names — and it is what lets
 the algedonic channel go quiet by itself when the pain stops.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "jobs.estate.compared"
 [[rule.do]]
 handler = "estate.recover"

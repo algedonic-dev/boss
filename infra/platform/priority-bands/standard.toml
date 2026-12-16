@@ -1,0 +1,19 @@
+# standard — everything else (David, 2026-10-31 about 16:05Z, backlog
+# 9ca42fe5). Design 67f17da0 D2 places it at floor 0, default 200. The
+# legacy word `scheduled` lands at the low end of the band (100), so a
+# scheduled chore still sorts after ordinary work, as David placed it —
+# which is the fact that fixes the number's direction (D1: higher
+# drains first).
+name = "standard"
+version = 1
+label = "Standard"
+floor = 0
+default = 200
+meaning = "Everything else: ordinary work, drained by age once nothing above it waits. Scheduled chores sit at the low end and sort after it."
+outranks_standard = false
+triggers_escalation = false
+first_dispatch_guard = false
+
+[migrates_from]
+standard = 200
+scheduled = 100

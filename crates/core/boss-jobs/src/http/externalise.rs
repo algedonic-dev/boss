@@ -13,8 +13,13 @@
 //! back (`boss job externalise`); this service has no file store (point
 //! 3) and judges each reference's hash against the value on the row it
 //! has locked. So no value leaves the row for a reference that names
-//! other bytes, but a hand-made POST can name a file never stored; that
-//! existence check is backlog 065b9d3c's.
+//! other bytes, but a hand-made POST can name a file never stored. The
+//! door cannot see that; the readers can (backlog 065b9d3c): the writer
+//! reads every reference back before it reports, and the replay reads
+//! each moved file from the store it is given
+//! ([`crate::externalise::read_back`]), refuting a file the store does
+//! not hold or holds other bytes under, and counting one it could not
+//! read as unknown, never verified.
 //!
 //! Refusals, with nothing written: 401 an unnamed caller, 403 without
 //! Update on this job, 404 no such packet, 409 the row moved since the
@@ -163,7 +168,9 @@ pub(super) async fn externalise_job<R: JobsRepository + 'static, B: EventBus + '
         .await
     {
         Ok(left) => {
-            let event = stamp.event(
+            // Measured the way the survey measures (backlog b20ef71a),
+            // so a survey after this answer agrees with it.
+            let event = crate::externalise::at_widest(&stamp).event(
                 events::JOB_UPDATED,
                 serde_json::to_value(&left.job).unwrap_or_default(),
             );

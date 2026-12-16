@@ -24,14 +24,20 @@ pub const JOB_CREATED: &str = "jobs.job.created";
 pub const JOB_UPDATED: &str = "jobs.job.updated";
 pub const STEP_CREATED: &str = "jobs.step.created";
 pub const STEP_UPDATED: &str = "jobs.step.updated";
+/// Station frame history is replayed from these events. The step
+/// state of the same packet rides the ordinary step events.
+pub const STATION_FRAME_PUSHED: &str = "jobs.job.station_frame_pushed";
+pub const STATION_FRAME_POPPED: &str = "jobs.job.station_frame_popped";
 /// The close of a packet whose whole row cannot ride one event (backlog
 /// b96df4f8). A state event, but a DELTA, not a row: the close's own
 /// fields — `status`, `closed_on`, and `merged`, the metadata keys the
 /// close owns — beside `row_sha256` / `row_bytes`, the digest and size
 /// of the whole post-close row the [`JOB_UPDATED`] would have carried.
 /// The rebuild applies the delta to the row the log already built and
-/// refuses to go on unless the result hashes to `row_sha256`, so the
-/// log still proves the row the close left. Staged only when that
+/// goes on either way: a result that does not hash to `row_sha256` is
+/// warned by name and counted in the rebuild report's
+/// `bounded_closes_unreproduced`, so a rebuild that finishes proves every
+/// bounded close only when that count is zero. Staged only when that
 /// [`JOB_UPDATED`] would encode over the outbox bound
 /// (`crate::packet_budget::close_event`): 044b189b, ~984 KB, stood open
 /// with every step terminal because its close re-emitted the whole row.
@@ -56,6 +62,10 @@ pub const JOB_EVIDENCE_EXTERNALISED: &str = "jobs.job.evidence_externalised";
 /// The holder, not the signer: a claim made FOR someone records the
 /// kind of the one it was made for, while `_actor` names who made it.
 pub const EXECUTOR_KIND_KEY: &str = "_executor_kind";
+/// The owning agent-run of its own building activation (item 70192032).
+/// Like the executor kind, this is a fact about the claim. It is not an
+/// editable run edge on the step row.
+pub(crate) const BUILDING_CLAIM_RUN_KEY: &str = "_building_claim_run";
 const CLAIM_INTENT_KEY: &str = "_claim_intent";
 
 /// Prepare the step state carried by a claim's [`STEP_UPDATED`] event.
@@ -111,6 +121,11 @@ pub const STATION_RESOLUTION_KEY: &str = "station_resolution";
 pub const STATION_RESOLUTION_REASON_KEY: &str = "station_resolution_reason";
 pub const STATION_RESOURCE_REFUSED: &str = "jobs.station.resource_refused";
 pub const STATION_CLAIMED: &str = "jobs.station.claimed";
+/// A station pull that found no ready step, at a station that serves an
+/// Empty recheck (design ecc45bb1 Q1, item 2ae53ee2). Its payload carries
+/// the Empty receipt's exact JSON as `receipt_json`, as a claim's does, so
+/// a replay of the log restores the original the receipt door serves.
+pub const STATION_PULL_EMPTY: &str = "jobs.station.pull_empty";
 pub const STATION_SELECTION_EVIDENCE: &str = "jobs.station.selection_evidence";
 /// Full step state plus the immutable first record and server receipt.
 /// Unlike a marker, this event reconstructs both projections on replay.
@@ -164,6 +179,16 @@ pub const STEP_PLUGIN_RETIRED: &str = "jobs.step_plugin.retired";
 /// not live). Recorded by the registry adapter atomically with the
 /// stations row; payload is the full `StationSpec`.
 pub const STATION_DRAFT_SAVED: &str = "jobs.station.draft_saved";
+/// A parent routing declaration was saved as an immutable draft. The
+/// event preserves the declaration and its author without activating it.
+pub const STATION_ROUTING_DRAFT_SAVED: &str = "jobs.station.routing_draft_saved";
+/// A validated parent routing publication was held for its protected destinations.
+/// Payload names the exact draft event and the authoritative destination markers.
+pub const STATION_ROUTING_PUBLICATION_HELD: &str = "jobs.station.routing_publication_held";
+/// A parent's route set went live: the exact draft, naming no protected
+/// destination, published by a platform-admin seat. Payload names the draft
+/// event, parent and version; the newest version per parent is live.
+pub const STATION_ROUTING_PUBLISHED: &str = "jobs.station.routing_published";
 /// A `StationSpec` version went live: the latest draft flipped to
 /// active, retiring any prior active row. Payload is the promoted
 /// `StationSpec`.
@@ -184,6 +209,12 @@ pub const CADENCE_PUBLISHED: &str = "jobs.cadence.published";
 /// the schedule switched off by a verb (`boss cadence retire`).
 /// Payload is the retired `CadenceRuleSpec`.
 pub const CADENCE_RETIRED: &str = "jobs.cadence.retired";
+/// A priority band version went live in `priority_bands`, published by
+/// the platform seed from `infra/platform/priority-bands/` (backlog
+/// 9ca42fe5, design 67f17da0 D2): any prior active row of the name
+/// retired, the declared version inserted active, in one transaction.
+/// Payload is the row written, as a `PriorityBandSpec`.
+pub const PRIORITY_BAND_PUBLISHED: &str = "jobs.priority_band.published";
 
 // Marker events — informational only; rebuild ignores them.
 pub const JOB_STATUS_CHANGED: &str = "jobs.job.status_changed";
@@ -315,6 +346,114 @@ pub fn void_stamps_if_moved(
     let id = uuid::Uuid::new_v4();
     let voided = step.void_stamps_if_moved(shape_before, stamp.timestamp, id);
     stamps_invalidated(stamp, id, step, &voided)
+}
+
+/// The marker events a step's move to Completed owes its consumers:
+/// [`STEP_COMPLETED`], then `step.done.<kind>` for a step with a kind —
+/// informational duplicates of state already in its STEP_UPDATED, which
+/// the rebuild ignores. `job` is the step's packet, read before the
+/// write; `None` when it could not be read, and the subject fields fall
+/// back to "". `assured` is what the completion's assurance stood on.
+///
+/// ONE BUILDER, EVERY COMPLETER (backlog 7a49a749, CLAUDE.md 9a). The
+/// step door built these inline, and the station frame's return —
+/// which completes its hand-off step in its own transaction — built
+/// neither, so a hand-off a frame returned never reached a `step.done`
+/// rule or a `jobs.step.completed` handler.
+pub fn step_completion_markers(
+    stamp: &boss_core::publisher::EventStamp,
+    job: Option<&boss_core::job::Job>,
+    step: &boss_core::job::Step,
+    assured: Option<&serde_json::Value>,
+) -> Vec<boss_core::event::Event> {
+    let mut completed = serde_json::json!({
+        "job_id": step.job_id.to_string(),
+        "step_id": step.id.to_string(),
+    });
+    // NOT a duplicate of row state, unlike the rest of this marker:
+    // what the completion's assurance stood on — the request's
+    // ticket, or the stamps named here — is a fact of this request
+    // that no column holds (design 1ce67f7e). Present only for a
+    // step that requires more than a session; the rebuild reads
+    // nothing from it.
+    if let (Some(assured), Some(payload)) = (assured, completed.as_object_mut()) {
+        payload.insert("assured".into(), assured.clone());
+    }
+    let mut markers = vec![stamp.event(STEP_COMPLETED, completed)];
+
+    // Dispatcher routing: rules in infra/dispatcher/rules/
+    // listen on `step.done.<kind>` so each StepType's side
+    // effects can be declared as a rule without a giant `match`
+    // in the subscriber. Payload mirrors the simulator's
+    // in-process SimEventBus shape so handlers don't fork by
+    // source — subject_kind / subject_id come from the parent
+    // Job so every handler has the Subject identity without an
+    // extra fetch.
+    if !step.kind.is_empty() {
+        let (subject_kind, subject_id, workflow_kind, job_owner_id) = match job {
+            Some(job) => (
+                boss_core::primitives::Subject::kind(&job.subject).to_string(),
+                boss_core::primitives::Subject::id(&job.subject).to_string(),
+                job.kind.clone(),
+                job.owner_id.clone(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        markers.push(stamp.event(
+            &format!("step.done.{}", step.kind),
+            serde_json::json!({
+                "job_id": step.job_id.to_string(),
+                "step_id": step.id.to_string(),
+                "kind": step.kind,
+                "subject_kind": subject_kind,
+                "subject_id": subject_id,
+                // The parent job's kind, always present ("" when the
+                // job could not be read, like the subject fields): a
+                // `spec_slug` repeats across workflows, and the
+                // ledger's projection `when` picks ONE workflow's step
+                // out of `step.done.task` by this (backlog a40541cb).
+                "workflow_kind": workflow_kind,
+                // The parent job's owner ("" when unread): the
+                // person a `notify_on_done` step's wait-is-over
+                // signal reaches when the step names no role. The
+                // step's own audience says who EXECUTES it — for a
+                // pr-train that is the conductor since v2 — and the
+                // one waiting on the packet is its owner. Without
+                // this, v2 silenced every train's done: signal for
+                // a week (backlog 58f0b536).
+                "job_owner_id": job_owner_id,
+                "completed_on": step.completed_on,
+                "metadata": step.metadata,
+                // `notify_on_done` and `spec_slug` are BOTH hoisted
+                // to the payload root, and BOTH always present, for
+                // one reason: the dispatcher expr binder resolves
+                // flat top-level identifiers only, and an absent
+                // identifier is a PredicateFailed → Retry →
+                // dead-letter storm, not a quiet false.
+                //
+                // `notify_on_done` defaults false; the
+                // notify-on-step-done-marked rule (migration 106)
+                // matches it.
+                //
+                // `spec_slug` is the step's stable slug, defaulting
+                // to "" when the step has none (an ad-hoc step, or
+                // one materialized before the column existed). It is
+                // WHICH step of a kind completed: every step of a
+                // pr-train is `kind = "task"`, so `step.done.task`
+                // alone cannot tell `merged` from `deployed` from
+                // `ci`, and a rule that must — `spec_slug ==
+                // "merged"` — reads it here rather than digging into
+                // the nested `metadata` the binder cannot reach.
+                "notify_on_done": step
+                    .metadata
+                    .get("notify_on_done")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                "spec_slug": step.spec_slug.clone().unwrap_or_default(),
+            }),
+        ));
+    }
+    markers
 }
 
 pub fn step_state_payload(step: &boss_core::job::Step) -> serde_json::Value {

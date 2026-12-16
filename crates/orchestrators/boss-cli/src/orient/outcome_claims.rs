@@ -85,6 +85,7 @@ enum Work {
     Outcome,
     Upkeep,
     Review,
+    Emergency,
 }
 
 async fn classify<F, Fut>(row: &Value, get: &F) -> Option<Work>
@@ -141,10 +142,20 @@ where
                     .as_object()?
                     .get(boss_jobs::COMPANY_OUTCOME_KEY),
             )?;
-            if tag == boss_jobs::COMPANY_OUTCOME_UPKEEP {
-                Some(Work::Upkeep)
-            } else if crate::company_outcomes::validate_slug(tag).is_ok() {
+            // Through the one reader (car 2b-1 of design 67f17da0): a row
+            // with no priority, or one that is not a stored word, judges
+            // nothing, as its deserialize did. An emergency is the
+            // emergency lane's, asked by name (review 1157e2b7, B1).
+            if boss_core::priority::is_emergency(boss_core::priority::on_wire(&parent["priority"])?)
+            {
+                return Some(Work::Emergency);
+            }
+            // A paused outcome's tag is still registered but takes no
+            // outcome share (backlog 4cefcaad): its build is upkeep.
+            if crate::company_outcomes::takes_outcome_share(tag) {
                 Some(Work::Outcome)
+            } else if crate::company_outcomes::validate_slug(tag).is_ok() {
+                Some(Work::Upkeep)
             } else {
                 None
             }
@@ -170,21 +181,23 @@ where
         Err(why) => return unavailable(why),
     };
     let observation = tokio::time::timeout(Duration::from_secs(8), async {
-        let (mut outcome, mut upkeep, mut reviews, mut unclassified) = (0, 0, 0, 0);
+        let (mut outcome, mut upkeep, mut reviews, mut emergency, mut unclassified) =
+            (0, 0, 0, 0, 0);
         for claim in to_classify {
             match classify(claim, &get).await {
                 Some(Work::Outcome) => outcome += 1,
                 Some(Work::Upkeep) => upkeep += 1,
                 Some(Work::Review) => reviews += 1,
+                Some(Work::Emergency) => emergency += 1,
                 None => unclassified += 1,
             }
         }
-        (outcome, upkeep, reviews, unclassified)
+        (outcome, upkeep, reviews, emergency, unclassified)
     })
     .await;
     match observation {
-        Ok((outcome, upkeep, reviews, unclassified)) => format!(
-            "  W-1 OUTCOME SHARE — agent-run claims at {} with current packet tags · {outcome} outcome · {upkeep} upkeep · {reviews} reviews · {unclassified} unclassified · {other} other w-1 claims · {expired} lease-expired (outside BINDING) · {HISTORY}",
+        Ok((outcome, upkeep, reviews, emergency, unclassified)) => format!(
+            "  W-1 OUTCOME SHARE — agent-run claims at {} with current packet priorities and tags · {outcome} outcome · {upkeep} upkeep · {reviews} reviews · {unclassified} unclassified · {other} other w-1 claims · {emergency} emergency builds (share unknown) · {expired} lease-expired (outside BINDING) · {HISTORY}",
             at.to_rfc3339()
         ),
         Err(_) => unavailable("run and packet reads timed out"),
@@ -235,7 +248,7 @@ mod tests {
 
     fn parent(tag: Value) -> Value {
         json!({
-            "id": PARENT, "kind": "backlog-item", "status": "open",
+            "id": PARENT, "kind": "backlog-item", "status": "open", "priority": "standard",
             "metadata": {"company_outcome": tag}
         })
     }
@@ -259,7 +272,7 @@ mod tests {
         let line = observe(
             &reading(),
             Some(run("build", "builder", Value::Null)),
-            Some(parent(json!("public-front-door"))),
+            Some(parent(json!("development-station"))),
         )
         .await;
         assert!(
@@ -267,6 +280,57 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("24h split unavailable"), "{line}");
+    }
+
+    /// A paused outcome keeps its tag but takes no outcome share (backlog
+    /// 4cefcaad), so a build of its item is counted as upkeep.
+    #[tokio::test]
+    async fn a_build_tagged_with_a_paused_outcome_is_counted_as_upkeep() {
+        let line = observe(
+            &reading(),
+            Some(run("build", "builder", Value::Null)),
+            Some(parent(json!("public-front-door"))),
+        )
+        .await;
+        assert!(
+            line.contains("0 outcome · 1 upkeep · 0 reviews · 0 unclassified"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn emergency_backlog_builds_are_counted_separately() {
+        for tag in [json!("public-front-door"), Value::Null] {
+            let mut source = parent(tag);
+            source["priority"] = json!("emergency");
+            let line = observe(
+                &reading(),
+                Some(run("build", "builder", Value::Null)),
+                Some(source),
+            )
+            .await;
+            assert!(line.contains("0 outcome · 0 upkeep"), "{line}");
+            assert!(
+                line.contains("1 emergency builds (share unknown)"),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_source_priority_leaves_the_build_unclassified() {
+        for priority in [Value::Null, json!("unknown")] {
+            let mut source = parent(json!("public-front-door"));
+            source["priority"] = priority;
+            let line = observe(
+                &reading(),
+                Some(run("build", "builder", Value::Null)),
+                Some(source),
+            )
+            .await;
+            assert!(line.contains("0 outcome · 0 upkeep"), "{line}");
+            assert!(line.contains("1 unclassified"), "{line}");
+        }
     }
 
     #[tokio::test]
@@ -282,12 +346,7 @@ mod tests {
             ),
         ];
         for (run, expected) in scenarios {
-            let line = observe(
-                &reading(),
-                Some(run),
-                Some(parent(json!("marketing-owns-www"))),
-            )
-            .await;
+            let line = observe(&reading(), Some(run), Some(parent(json!("build-runner")))).await;
             assert!(line.contains(expected), "{line}");
         }
     }

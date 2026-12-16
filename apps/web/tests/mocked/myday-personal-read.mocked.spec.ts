@@ -29,6 +29,17 @@ async function mocks(page: Page, shared: 'ready' | 'failed' | 'pending', owned =
       metadata: { human_presentation: { ask: 'Prove this step', why_person: 'The step holder sees this',
         action: 'Open proof step', after: 'The proof ends', evidence: 'current-step' } } },
   })) : [];
+  // A held car whose release is reserved for the viewer: its review step
+  // stays the reviewer's (backlog ee9a627a).
+  const reserved = owned ? [{
+    job_id: 'reserved-car', job_title: 'Restart production Postgres', workflow: 'ship-a-change',
+    subject_kind: 'custom', subject_id: 'pipeline', priority: 'standard',
+    owned_wait: { owner: EMP.id, on: 'your release: RELEASE stands at a0a97f0c', car: 'reserved-car',
+      release: { waits_on: 'release' } },
+    step: { id: 'reserved-review', job_id: 'reserved-car', kind: 'task', spec_slug: 'review',
+      title: 'Open for review', status: 'active', assignee_id: 'agent-claude-b', completion: 'human',
+      agent_takes: true, metadata: { authority_role: EMP.role } },
+  }] : [];
   let pending: Route | null = null;
   const json = (r: Route, body: unknown) => r.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
   await page.route('**/api/**', r => json(r, { data: [], total: 0 }));
@@ -38,10 +49,10 @@ async function mocks(page: Page, shared: 'ready' | 'failed' | 'pending', owned =
   await page.route(/\/api\/jobs\/assignments/, r => {
     const url = new URL(r.request().url());
     if (url.searchParams.get('for') !== 'me') return json(r, { data: offers.slice(0, 100), total: 101, truncated: true });
-    if (url.searchParams.get('held') === 'own') return json(r, assignmentPage(r.request().url(), [decision, ...waits]));
+    if (url.searchParams.get('held') === 'own') return json(r, assignmentPage(r.request().url(), [decision, ...waits, ...reserved]));
     if (shared === 'failed') return r.fulfill({ status: 503, body: 'shared unavailable' });
     if (shared === 'pending') { pending = r; return; }
-    return json(r, assignmentPage(r.request().url(), [...offers, decision, ...waits]));
+    return json(r, assignmentPage(r.request().url(), [...offers, decision, ...waits, ...reserved]));
   });
   return { stop: async () => { if (pending) await pending.abort(); } };
 }
@@ -67,7 +78,9 @@ test('routed foreign and unassigned proof waits show the owners act beside their
   await expect(mine.getByText('Release waiting on your act 1', { exact: true })).toBeVisible();
   await expect(mine.getByText('Waiting on your act: Publish reviewed release 0', { exact: true })).toBeVisible();
   await expect(mine.getByText('Waiting on your act: Publish reviewed release 1', { exact: true })).toBeVisible();
-  await expect(mine.getByRole('button', { name: /claim|decide|open proof step/i })).toHaveCount(0);
+  await expect(mine.getByText('Restart production Postgres', { exact: true })).toBeVisible();
+  await expect(mine.getByText('Waiting on your act: your release: RELEASE stands at a0a97f0c', { exact: true })).toBeVisible();
+  await expect(mine.getByRole('button', { name: /claim|decide|complete|open proof step/i })).toHaveCount(0);
   await expect(page.getByRole('alert').filter({ hasText: 'Shared work could not be read in full' })).toBeVisible();
   expect(writes).toEqual([]);
 });

@@ -15,6 +15,27 @@ derived from, so a builder in a worktree reads the rules of the tree
 it builds and an edit here reaches the next dispatch with no seed and
 no deploy.
 
+A SPAN ANOTHER SECTION STATES. A rule that a section of the same START
+already states is written `{{unless:<SECTION>}}…{{end}}`: a START that
+prints that section prints a pointer in the span's place, and every
+other START prints the span (backlog f99ef3bb). The sections are
+`documents::STATING`, and an unknown one is refused. A rule that binds
+only some files is NOT such a span: nothing at dispatch knows which
+files a car will touch.
+
+THE BYTES A RULE SPENDS. A bounded START holds its rules, invariants,
+packet, run section and originals in 131,072 bytes, so a new rule is
+paid for by every dispatch of its profile. `infra/gate.sh --lint` prints
+each profile's size, headroom and sections whenever one of these
+documents, an invariant source or boss-cli changes. The same check by
+itself, with no jobs API, claim or run behind it:
+
+    wt-cargo test -p boss-cli --all-features --bin boss -- bounded_start_headroom_before_the_gate
+
+It measures one fixed, large fixture packet; a live dispatch still
+checks its own START. Over the bound is a missing structure, not a
+higher bound or a trimmed rule (backlog f99ef3bb, design cc50af09).
+
 TWO PROFILES, TWO DOCUMENTS. `builder-rules.md` is about shipping a
 car — the base, the gate, the push. `analyst-rules.md` (backlog
 8d32cc88, 2026-09-19) is about the profile that ships none: eleven

@@ -62,6 +62,7 @@ path, and keeps the temporary, named in `retained`.
 """
 import base64
 import binascii
+import contextlib
 import gzip
 import hashlib
 import io
@@ -84,6 +85,16 @@ EXEC_ID = re.compile(r"[0-9a-f]{32}")
 TERMINAL_COMPLETIONS = ("observed", "interrupted", "unproven")
 STREAMS = ("stdout", "stderr")
 CHUNK = 1 << 20
+# Bound decompressed input, including members the receipt reader does not
+# retain. The roll-up must honor the reader's bound before removing a copy.
+MAX_LOOKUP_BYTES = 64 * 2 ** 20
+MAX_LOOKUP_MEMBERS = 8192
+MAX_MANIFEST_BYTES = 4 * 2 ** 20
+MONTH_SHARD = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+# Leave room for decoded streams and manifest in the archive reader's
+# budget. The archive still has to be verified against that reader.
+MAX_ROLL_UP_SOURCE_BYTES = 16 * 2 ** 20
+MAX_ROLL_UP_SOURCE_FILES = 2048
 
 
 class Refused(ValueError):
@@ -192,6 +203,66 @@ def decoded_stream(terminal, stream):
         return base64.b64decode(value, validate=True), None
     except (binascii.Error, ValueError) as error:
         return None, "the terminal record's %s does not decode: %s" % (stream, error)
+
+
+def roll_up_census(root, sessions):
+    files, size = {}, 0
+    with archive_directory(root) as directory, os.scandir(directory) as entries:
+        for entry in entries:
+            session, separator, suffix = entry.name.partition(".exec-")
+            if not separator or session not in sessions or not suffix.endswith(".json"):
+                continue
+            stem = suffix.removesuffix(".json")
+            started = stem.endswith(".started")
+            exec_id = stem.removesuffix(".started")
+            if not EXEC_ID.fullmatch(exec_id):
+                raise Refused("unrecognized exec receipt name %s" % entry.name)
+            if len(files) == MAX_ROLL_UP_SOURCE_FILES:
+                raise Refused("the run exceeds the roll-up source file bound")
+            witness = identity(entry.stat(follow_symlinks=False))
+            size += witness[0]
+            if size > MAX_ROLL_UP_SOURCE_BYTES:
+                raise Refused("the run exceeds the roll-up source byte bound")
+            files[(session, exec_id, started)] = witness
+    return files
+
+
+def plan_flat_records(root, run, sessions):
+    """Witness a complete, bounded set of flat originals without writing.
+
+    A missing phase or ambiguous file keeps the whole run out of the plan.
+    A subsequent copier must still verify the resulting archive and check
+    these originals again under writer exclusion before any release.
+    """
+    sessions = set(sessions)
+    first = roll_up_census(root, sessions)
+    if not first:
+        raise Refused("the owning run has no flat exec receipts")
+    if any((session, exec_id, not started) not in first for session, exec_id, started in first):
+        raise Refused("every planned exec must have both its started and terminal records")
+
+    uids, members = {}, []
+    for (session, exec_id, started), witness in sorted(first.items()):
+        path = published(root, session, exec_id, started)
+        raw = read_record(path, witness, MAX_ROLL_UP_SOURCE_BYTES)
+        record, why = parse(raw)
+        if record is None:
+            raise Refused("%s: %s" % (path, why))
+        uid = check_identity(record, run, session, exec_id, str(path))
+        if uids.setdefault(session, uid) != uid:
+            raise Refused("planned receipts disagree on the Job UID for %s" % session)
+        phases = ("started",) if started else TERMINAL_COMPLETIONS
+        if record.get("completion") not in phases:
+            raise Refused("record %s has the wrong completion phase" % path)
+        if not started:
+            for stream in STREAMS:
+                _, why = decoded_stream(record, stream)
+                if why is not None:
+                    raise Refused("%s: %s" % (path, why))
+        members.append({"path": str(path), "identity": witness, "sha256": sha256(raw)})
+    if roll_up_census(root, sessions) != first:
+        raise Refused("the flat exec receipt census changed while planning the archive")
+    return members
 
 
 class CheckedWriter(io.RawIOBase):
@@ -309,6 +380,151 @@ def read_back(path, expected, manifest_bytes):
                 raise Refused("round trip: member %s is not the bytes the manifest names" % name)
         if tar.extractfile(members[-1]).read() != manifest_bytes:
             raise Refused("round trip: MANIFEST.json is not the manifest written")
+
+
+@contextlib.contextmanager
+def archive_directory(path, *, parent=None):
+    """Open one controller-owned directory without following an alias."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise Refused("archive directory %s ownership or mode is unsafe" % path)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def lookup_records(root, run, sessions):
+    """Read the one canonical archive for `run`, when it exists.
+
+    The closed month is not in the controller binding. Read only the exact
+    run filename within each month shard. A non-absence error or a second
+    copy makes the lookup indeterminate, including for an empty flat store.
+    """
+    if not isinstance(run, str) or str(uuid.UUID(run)) != run:
+        raise ValueError("archive lookup requires a canonical run id")
+    records = None
+    try:
+        with archive_directory(root / "archive") as directory:
+            with os.scandir(directory) as shards:
+                for shard in shards:
+                    if not MONTH_SHARD.fullmatch(shard.name):
+                        continue
+                    with archive_directory(shard.name, parent=directory) as month:
+                        try:
+                            fd = os.open(run + ".tar.gz", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=month)
+                        except FileNotFoundError:
+                            continue
+                        with os.fdopen(fd, "rb") as stream:
+                            if records is not None:
+                                raise Refused("more than one archive stands for run %s" % run)
+                            records = verified_records(stream, root, run, sessions)
+    except FileNotFoundError as error:
+        if error.filename != os.fspath(root / "archive"):
+            raise Refused("receipt archive lookup changed while reading run %s: %s" % (run, error)) from None
+    except (tarfile.TarError, EOFError, zlib.error, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise Refused("receipt archive lookup for run %s: %s" % (run, error)) from None
+    return {} if records is None else records
+
+
+class BoundedArchiveInput:
+    """Apply a bound to all decompressed TAR input, even extension headers."""
+
+    def __init__(self, packed):
+        self.packed = packed
+        self.remaining = MAX_LOOKUP_BYTES
+
+    def read(self, size):
+        data = self.packed.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise Refused("archive exceeds the decompressed lookup bound")
+        return data
+
+
+def verified_records(stream, root, run, sessions):
+    """Return exact records only after every member agrees with the run manifest."""
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Refused("archive file ownership or mode is unsafe")
+    if info.st_size > MAX_LOOKUP_BYTES:
+        raise Refused("archive file exceeds the lookup byte bound")
+
+    witnesses, records = {}, {}
+    manifest = None
+    with gzip.GzipFile(fileobj=stream, mode="rb") as packed:
+        bounded = BoundedArchiveInput(packed)
+        with tarfile.open(fileobj=bounded, mode="r|") as tar:
+            for entry in tar:
+                if manifest is not None or entry.name in witnesses or not entry.isreg():
+                    raise Refused("unexpected or duplicate archive member %s" % entry.name)
+                bound = MAX_MANIFEST_BYTES if entry.name == "MANIFEST.json" else MAX_RECORD_BYTES
+                if len(witnesses) >= MAX_LOOKUP_MEMBERS or not 0 <= entry.size <= bound:
+                    raise Refused("archive exceeds the lookup bounds")
+                raw = tar.extractfile(entry).read()
+                if len(raw) != entry.size:
+                    raise Refused("archive member is truncated: %s" % entry.name)
+                if entry.name == "MANIFEST.json":
+                    manifest = json.loads(raw)
+                    if not isinstance(manifest, dict):
+                        raise Refused("archive manifest is not an object")
+                    continue
+                witnesses[entry.name] = (entry.size, sha256(raw))
+                if entry.name.startswith("records/"):
+                    records[entry.name] = raw
+        # Finish the gzip read so a bad trailer cannot look like a valid tar.
+        # Only normal tar padding may follow the end of the member stream.
+        padding = bounded.read(tarfile.RECORDSIZE)
+        if padding.strip(b"\0") or bounded.read(1):
+            raise Refused("unexpected data follows the archive")
+    if identity(os.fstat(stream.fileno())) != identity(info):
+        raise Refused("archive changed while verifying its members")
+    if manifest is None or manifest.get("schema") != SCHEMA or manifest.get("run") != run:
+        raise Refused("archive manifest does not name the requested run and schema")
+
+    def verify(entry, expected):
+        if entry["member"] != expected or witnesses.pop(expected, None) != (entry["bytes"], entry["sha256"]):
+            raise Refused("archive member %s disagrees with its manifest" % expected)
+
+    verified = {}
+    for row in manifest["rows"]:
+        session, exec_id = row["session"], row["id"]
+        if session not in sessions or not EXEC_ID.fullmatch(exec_id):
+            raise Refused("archive row names an unbound session or an invalid exec id")
+        terminal = None
+        for key, started in (("started_record", True), ("terminal_record", False)):
+            entry = row[key]
+            if entry is None:
+                continue
+            path = published(root, session, exec_id, started)
+            if entry["path"] != str(path):
+                raise Refused("archive row names a different literal receipt path")
+            name = "records/" + path.name
+            verify(entry, name)
+            raw = records[name]
+            record, _ = parse(raw)
+            if record is None or check_identity(record, run, session, exec_id, key) != row["job_uid"]:
+                raise Refused("archive record %s does not attest to its run, session and Job UID" % name)
+            if row["job_uid"] != manifest["sessions"].get(session):
+                raise Refused("archive row disagrees with the session's Job UID")
+            completion = record.get("completion")
+            if completion not in (("started",) if started else TERMINAL_COMPLETIONS):
+                raise Refused("archive record %s has the wrong completion phase" % name)
+            if not started:
+                terminal = record
+            verified[path] = raw
+        for key in STREAMS:
+            if row[key] is not None:
+                name = "streams/%s.exec-%s.%s" % (session, exec_id, key)
+                verify(row[key], name)
+                decoded, _ = decoded_stream(terminal or {}, key)
+                if decoded is None or (len(decoded), sha256(decoded)) != (row[key]["bytes"], row[key]["sha256"]):
+                    raise Refused("archive stream %s disagrees with its terminal record" % name)
+    verify(manifest["receipt"], "receipt.json")
+    if witnesses or not verified:
+        raise Refused("archive contains unaccounted members or no receipts")
+    return verified
 
 
 def after_link(errors, step, action, *args, **detail):

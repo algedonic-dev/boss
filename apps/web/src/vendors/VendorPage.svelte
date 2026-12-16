@@ -235,6 +235,9 @@
   function counted(read: ReadState, n: number): string | number {
     return known(read.kind !== 'ok', n);
   }
+  function readFailureTitle(what: string, refused: boolean | undefined): string {
+    return refused ? `Access denied for ${what}` : `Couldn't load ${what}`;
+  }
   // Each failed side read, with what it leaves unknown on this page.
   let failedReads = $derived(
     [
@@ -245,7 +248,12 @@
       { what: 'contacts', read: contactsRead, blanks: 'The Contacts figure and section are unknown, not zero.' },
       { what: 'interactions', read: interactionsRead, blanks: 'The Interactions timeline is unknown, not empty.' },
       { what: 'people', read: peopleRead, blanks: 'Employees below show as ids rather than names.' },
-    ].flatMap((f) => (f.read.kind === 'failed' ? [{ ...f, error: f.read.error }] : [])),
+    ].flatMap((f) => f.read.kind === 'failed' ? [{
+      what: f.what,
+      title: readFailureTitle(f.what, f.read.refused),
+      error: f.read.error,
+      blanks: f.blanks,
+    }] : []),
   );
 
 </script>
@@ -303,7 +311,7 @@
 
     {#each failedReads as f (f.what)}
       <p class="empty load-failed" role="alert">
-        Couldn't load {f.what} — {f.error}. {f.blanks}
+        {f.title} — {f.error}. {f.blanks}
       </p>
     {/each}
 
@@ -349,7 +357,7 @@
 
       <Section title={`Account team (${counted(teamRead, team.length)})`}>
           {#if teamRead.kind === 'failed'}
-            <p class="empty load-failed">Couldn't load the account team — {teamRead.error}</p>
+            <p class="empty load-failed">{readFailureTitle('the account team', teamRead.refused)} — {teamRead.error}</p>
           {:else if teamRead.kind === 'loading'}
             <p class="empty">Loading the account team…</p>
           {:else if team.length === 0}
@@ -375,7 +383,7 @@
 
       <Section title={`Active contracts (${counted(contractsRead, activeContracts.length)})`} wide>
           {#if contractsRead.kind === 'failed'}
-            <p class="empty load-failed">Couldn't load contracts — {contractsRead.error}</p>
+            <p class="empty load-failed">{readFailureTitle('contracts', contractsRead.refused)} — {contractsRead.error}</p>
           {:else if contractsRead.kind === 'loading'}
             <p class="empty">Loading contracts…</p>
           {:else if activeContracts.length === 0}
@@ -421,7 +429,7 @@
     <!-- Section 2 — People -->
     <Section title={`Contacts (${counted(contactsRead, contacts.length)})`} wide>
         {#if contactsRead.kind === 'failed'}
-          <p class="empty load-failed">Couldn't load contacts — {contactsRead.error}</p>
+          <p class="empty load-failed">{readFailureTitle('contacts', contactsRead.refused)} — {contactsRead.error}</p>
         {:else if contactsRead.kind === 'loading'}
           <p class="empty">Loading contacts…</p>
         {:else if contacts.length === 0}
@@ -469,7 +477,7 @@
     <!-- Section 3 — Facts (interactions) -->
     <Section title={interactions.length > 20 ? `Interactions (20 of ${interactions.length})` : `Interactions (${counted(interactionsRead, interactions.length)})`} wide>
         {#if interactionsRead.kind === 'failed'}
-          <p class="empty load-failed">Couldn't load interactions — {interactionsRead.error}</p>
+          <p class="empty load-failed">{readFailureTitle('interactions', interactionsRead.refused)} — {interactionsRead.error}</p>
         {:else if interactionsRead.kind === 'loading'}
           <p class="empty">Loading interactions…</p>
         {:else if interactions.length === 0}

@@ -355,16 +355,18 @@ fn a_gate_requests_what_the_new_layout_uses_and_the_bays_fit() {
     );
 
     // The gate capacity's one home since item 0a78f8f8: the `gates`
-    // equipment station's bays (it was the delivery policy's
-    // gate_max_concurrent).
-    let gates = read("infra/platform/stations/gates.toml");
-    let bays: f64 = gates
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("bays ="))
-        .expect("gates.toml declares bays")
-        .trim()
-        .parse()
-        .expect("bays is a number");
+    // equipment station (it was the delivery policy's
+    // gate_max_concurrent). Since design f0a10a23 D1 a bay is a node's,
+    // so what lands on w-1's disk is w-1's own host row, not the total.
+    let gates: toml::Value =
+        toml::from_str(&read("infra/platform/stations/gates.toml")).expect("gates.toml is TOML");
+    let bays = gates["station"][0]["gate_hosts"]
+        .as_array()
+        .expect("gates.toml declares gate_hosts")
+        .iter()
+        .find(|h| h["node"].as_str() == Some("w-1"))
+        .and_then(|h| h["bays"].as_integer())
+        .expect("gates.toml declares w-1's bays") as f64;
     let dev: f64 = ephemeral_requests(&read("infra/cluster/manifests/boss-dev.yaml"))
         .iter()
         .sum();
@@ -728,6 +730,82 @@ fn the_gate_disk_guard_reports_refused_before_any_write() {
     );
 }
 
+#[test]
+fn the_gate_refuses_an_unreachable_forge_and_keeps_missing_refs_lost() {
+    let sh = printed_run_sh();
+    let (_, verdict) = sh.split_once("early_receipt() {").unwrap();
+    let (verdict, _) = verdict.split_once("trap 'fail_lost").unwrap();
+    let (_, checkout) = sh.split_once("git init -q /gate-target/repo").unwrap();
+    let (_, fetch) = checkout
+        .split_once("if [ -n \"$GATE_SHA\" ]; then")
+        .unwrap();
+    let (fetch, _) = fetch.split_once("FORGE_FETCHES=1").unwrap();
+    let script = format!(
+        r#"
+set -euo pipefail
+early_receipt() {{{verdict}
+retain_runtime_raw() {{ :; }}
+carried() {{ return 0; }}
+leave_verdict() {{ printf '%s\n' "$2"; }}
+git() {{ printf '%s\n' "$FETCH_FAILURE" >&2; return 128; }}
+GATE_SHA=
+GATE_BRANCH=fix/example
+if [ -n "$GATE_SHA" ]; then{fetch}
+"#
+    );
+    let connection_failure = r#"fatal: unable to access 'https://example.invalid/repo/': Failed to connect to example.invalid port 443: Connection refused"#;
+    for (diagnostic, expected_verdict, expected_exit) in [
+        (connection_failure, "refused", 2),
+        (
+            "fatal: unable to access 'https://example.invalid/repo/': Could not resolve host: example.invalid",
+            "refused",
+            2,
+        ),
+        (
+            "fatal: unable to access 'https://example.invalid/repo/': The requested URL returned error: 503",
+            "refused",
+            2,
+        ),
+        (
+            "fatal: couldn't find remote ref refs/heads/fix/example",
+            "lost",
+            1,
+        ),
+        (
+            "fatal: remote error: upload-pack: not our ref abc123",
+            "lost",
+            1,
+        ),
+        (
+            "remote: Failed to connect to a downstream server\nfatal: Authentication failed",
+            "lost",
+            1,
+        ),
+    ] {
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("FETCH_FAILURE", diagnostic)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected_exit),
+            "{diagnostic}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["verdict"], expected_verdict);
+        if expected_verdict == "refused" {
+            assert!(
+                receipt["refused_because"]
+                    .as_str()
+                    .unwrap()
+                    .contains("forge")
+            );
+        }
+    }
+}
+
 /// A run holds its liveness lock from the start and empties its own
 /// workspace on the way out — the ~100G a finished gate leaves is freed
 /// at once rather than at the next gate's sweep.
@@ -775,9 +853,13 @@ fn a_run_holds_its_liveness_lock_and_empties_its_workspace_at_exit() {
         .unwrap();
     assert!(execution.status.success());
     assert_eq!(execution.stdout, b"retain\ncleanup\n");
+    // Keyed on a declared layout: a gate drive (required) or, since car 4
+    // of design f0a10a23, a shared-scratch directory — one trap for both.
     let key = sh
-        .find("if [ \"${GATE_DISK:-}\" = required ]; then")
-        .expect("the gate-volume layout is keyed on GATE_DISK=required");
+        .find(
+            "if [ \"${GATE_DISK:-}\" = required ] || [ \"${GATE_DISK:-}\" = shared-scratch ]; then",
+        )
+        .expect("the gate-volume layout is keyed on GATE_DISK=required or shared-scratch");
     let trap = sh.find(exit_trap).unwrap();
     let block_end = sh[key..].find("\nfi").map(|i| i + key).unwrap();
     assert!(

@@ -59,5 +59,7 @@ firing raises at most one packet per finding key, deduped — and it is
 the algedonic channel BOSS is named for, wired to the cluster itself.
 """
 on_event = "jobs.estate.compared"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "estate.alarm"

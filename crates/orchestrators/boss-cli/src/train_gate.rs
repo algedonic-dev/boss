@@ -25,7 +25,9 @@
 //!     gate again, up to `MAX_RELAUNCHES` times, and only then reads the
 //!     train as `aborted` — released unstruck, the CI-refusal path;
 //!   - a LOST gate (the Job died without a verdict) is treated as a
-//!     refusal: relaunched, then aborted.
+//!     refusal: relaunched, then aborted;
+//!   - a WITHDRAWN gate (stood down in the line before it launched) is a
+//!     refusal too: no check ran, and the train still owes a verdict.
 //!
 //! The gate-run packet carries `train_gate: true`, `train: <id>` and a
 //! `hold`, so the stranded-green sweep reads it as HELD (no car ever
@@ -206,7 +208,7 @@ pub(crate) fn recorded_facts(gate_run: &Value) -> Option<boss_jobs::failure_fact
 }
 
 /// PURE: the standing of one gate-run packet, from its `record-verdict`
-/// step (`verdict` green|failed|lost|refused) and the receipt it carries (a
+/// step (`verdict` green|failed|lost|refused|withdrawn) and the receipt it carries (a
 /// JSON string or object), with recorded failure facts when present.
 /// A legacy unreadable receipt outranks every step word, including green.
 pub(crate) fn standing(gate_run: &Value) -> Standing {
@@ -261,6 +263,17 @@ pub(crate) fn standing(gate_run: &Value) -> Standing {
         // Pending a refusal would hold a train waiting for a verdict
         // that has already been given.
         Some("refused") => Standing::Refused(NO_REASON.to_string()),
+        // A train gate can wait in the resident line (bb8354b1), which
+        // withdraws a request it proves can never launch. Its packet is
+        // closed, so Pending would hold the train for a verdict nobody
+        // will write (review 3e407a24 F2).
+        Some(boss_jobs::yard::WITHDRAWN_VERDICT) => Standing::Refused(format!(
+            "withdrawn before it launched: {}",
+            receipt
+                .as_ref()
+                .and_then(|r| r["withdrawn_because"].as_str())
+                .unwrap_or("no reason recorded")
+        )),
         _ => Standing::Pending,
     }
 }
@@ -851,6 +864,36 @@ mod tests {
             standing(&run(Some("refused"), None)),
             Standing::Refused("the gate refused before any check ran (no reason recorded)".into())
         );
+    }
+
+    /// Review 3e407a24 F2 of car 6dd75044: the resident withdraws a queued
+    /// train gate it proved can never launch (a node that is no longer a
+    /// gate host, a moved branch). Read as Pending, the train stayed bound
+    /// to that closed gate-run until the stall rule; no check ran, so it
+    /// is a refusal: filed again, then aborted unstruck.
+    #[test]
+    fn a_withdrawn_gate_owes_the_train_a_relaunch_and_strikes_no_car() {
+        let because = "the request is bound to node w-9, which is no longer a gate host";
+        let withdrawn = standing(&run(
+            Some("withdrawn"),
+            Some(crate::gate::withdrawal_receipt(because, None)),
+        ));
+        assert_eq!(
+            withdrawn,
+            Standing::Refused(format!("withdrawn before it launched: {because}"))
+        );
+        assert!(wants_relaunch(&withdrawn, 0));
+        assert!(!wants_relaunch(&withdrawn, MAX_RELAUNCHES));
+        for (relaunches, verdict) in [(0, "pending"), (MAX_RELAUNCHES, "aborted")] {
+            let read = combined_verdict("green", Some(&withdrawn), relaunches, true);
+            assert_eq!(read, verdict);
+            assert!(!crate::train::verdict_strikes_cars(read, None));
+        }
+        // A withdrawal that recorded no reason is a refusal all the same.
+        assert!(matches!(
+            standing(&run(Some("withdrawn"), None)),
+            Standing::Refused(_)
+        ));
     }
 
     #[test]

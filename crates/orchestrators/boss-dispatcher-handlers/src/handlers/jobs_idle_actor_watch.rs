@@ -39,13 +39,21 @@
 //!   - NO alarm of this rule for the actor is OPEN and unrecovered.
 //!     Agent-run movement or vanished actionable nominations start its
 //!     shared recovery hold (595e32f6); a relapse appends to that alarm,
-//!     and only the quiet window withdraws it. A closed alarm re-arms.
+//!     and only the quiet window withdraws it. A closed alarm answers
+//!     for the nominations it named inside the rule's `refile_hours`
+//!     (`alarm_item::answered`, backlog e83a95c6); a changed set, or a
+//!     passed bound, files again.
 //!   - only actionable nominations count: structured STEP waiting_on
 //!     {on,id,since,why} skips a registered person or eligible open packet
 //!     inside the declared wait bound from an immutable server observation.
 //!     Rewrites, self-packets and work-sessions never suppress. Versions
 //!     without a declared bound never suppress waits. Unknown,
 //!     malformed, future-stamped and unread waits remain actionable.
+//!   - a nomination whose PACKET waits on an open packet (`boss block`,
+//!     the job's own `waiting_on`), or whose build an open car already
+//!     carries, is nobody's idle work either (`open_work`, backlog
+//!     e83a95c6). A blocker that closed, a car owed a repair, and a read
+//!     that failed each leave it counted.
 //!
 //! IT CARRIES THE CAUSE, NOT THE SYMPTOM. The alarm names the actor,
 //! every ready urgent nomination (packet, step, when and by whom it was
@@ -80,19 +88,20 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Failures, Hold, Retraction, api_client, complete_step, dispatcher_actor_header,
-    empty_roster_refusal, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
-    hold_window, jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse,
-    tell_owner, told_recovered, with_lane, with_note, withdrawal_fields, write_json,
+    Failures, Hold, api_client, complete_step, dispatcher_actor_header, empty_roster_refusal,
+    get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority, hold_window,
+    jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner,
+    told_recovered, with_lane, with_note, withdrawal_fields, write_json,
 };
 use super::jobs_age_out_step::last_moved;
+use super::open_work::{Carried, OpenWork, changes_note, names};
 
 /// The handler's registered name.
 pub const HANDLER: &str = "jobs.idle_actor_watch";
 
 /// The alarm's dedup key: the agent id it names. Read with
-/// `metadata_has` over OPEN backlog items only, so a closed alarm
-/// re-arms.
+/// `metadata_has` over OPEN backlog items; a closed one only answers for
+/// the set it named, inside the rule's bound (`alarm_item::is_answered`).
 pub const ACTOR_KEY: &str = "idle_actor";
 
 /// The `scope` every alarm this handler files carries.
@@ -141,6 +150,8 @@ pub struct Bounds {
     pub person_wait_minutes: Option<i64>,
     pub wait_minutes: Option<i64>,
     pub hold_window: Duration,
+    /// How long a closed alarm answers for the set it named.
+    pub refile: Option<Duration>,
 }
 
 /// Parse the rule's args. Both are required; a malformed one refuses by
@@ -201,6 +212,7 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
         person_wait_minutes,
         wait_minutes,
         hold_window: hold_window(args)?,
+        refile: alarm_item::refile_bound(args)?,
     })
 }
 
@@ -284,6 +296,16 @@ pub struct Nomination {
     pub nominated_at: Option<DateTime<Utc>>,
     pub nominated_by: Option<String>,
     waiting_on: Option<WaitingOn>,
+    /// The step's `returned_for_changes` note, null without one.
+    returned: Json,
+}
+
+impl Nomination {
+    /// What makes this nomination the same one at the next reading: its
+    /// step and when it was given. Nominated anew, it is another.
+    fn member(&self) -> String {
+        format!("{}@{}", self.step_id, stamp(self.nominated_at))
+    }
 }
 
 /// The actor's ready nominations of a watched priority, OLDEST first
@@ -293,8 +315,11 @@ pub struct Nomination {
 pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> {
     let mut out: Vec<Nomination> = rows
         .iter()
-        .filter(|r| b.priorities.contains(text(r, "priority")))
         .filter_map(|r| {
+            // The packet's priority as served, word or number, spelt as
+            // the rule declares it (design 67f17da0 D3).
+            let priority =
+                boss_core::priority::spelt(&r["priority"]).filter(|p| b.priorities.contains(p))?;
             let step = r.get("step")?;
             let assignee = text(step, "assignee_id");
             if text(step, "status") != "ready" || !actor.spellings.contains(assignee) {
@@ -306,7 +331,7 @@ pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> 
             Some(Nomination {
                 packet: text(r, "job_id").to_string(),
                 packet_title: text(r, "job_title").to_string(),
-                priority: text(r, "priority").to_string(),
+                priority,
                 step_id: text(step, "id").to_string(),
                 slug: text(step, "spec_slug").to_string(),
                 assignee: assignee.to_string(),
@@ -318,6 +343,7 @@ pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> 
                 waiting_on: step
                     .pointer("/metadata/waiting_on")
                     .and_then(WaitingOn::parse),
+                returned: changes_note(step),
             })
         })
         .collect();
@@ -401,6 +427,33 @@ pub struct Idle {
     pub last_run: Option<LastRun>,
     pub session: Option<Session>,
     pub bound_minutes: i64,
+    /// The rule's refile bound, for the alarm to say what a close does.
+    pub refile: Option<Duration>,
+}
+
+/// The nominations as the alarm records them.
+fn listed(nominations: &[Nomination]) -> Json {
+    nominations
+        .iter()
+        .map(|n| {
+            json!({
+                "packet": n.packet,
+                "packet_title": n.packet_title,
+                "priority": n.priority,
+                "step": n.slug,
+                "step_id": n.step_id,
+                "assignee": n.assignee,
+                "nominated_at": n.nominated_at.map(|t| t.to_rfc3339()),
+                "nominated_by": n.nominated_by,
+                "waiting_on": n.waiting_on,
+            })
+        })
+        .collect()
+}
+
+/// The fingerprint of the nominations an alarm names ([`alarm_item::HELD_SET`]).
+fn held_set(nominations: &[Nomination]) -> String {
+    alarm_item::held_set(nominations.iter().map(Nomination::member))
 }
 
 fn stamp(t: Option<DateTime<Utc>>) -> String {
@@ -465,8 +518,14 @@ pub fn alarm_body(i: &Idle, owner: &str, now: DateTime<Utc>, rule: &str) -> Json
          ({oldest_age}). {run}; {session}. Nothing is executing this work. Either start a \
          session that dispatches it (`boss dispatch <packet> --step <slug>`), or release it to \
          someone who will (`boss step release <packet> --step <slug> --why <text>`). This \
-         alarm files once per idle stretch: closing it re-arms the watch. It refuses nothing \
-         and routes nothing.",
+         alarm files once per idle stretch: {closing}. It refuses nothing and routes nothing.",
+        closing = match i.refile {
+            Some(bound) => format!(
+                "closed, it is not filed again for these same nominations for {} hour(s)",
+                bound.num_hours()
+            ),
+            None => "closing it re-arms the watch".into(),
+        },
         now = now.to_rfc3339(),
         actor = i.actor,
         n = i.nominations.len(),
@@ -483,17 +542,8 @@ pub fn alarm_body(i: &Idle, owner: &str, now: DateTime<Utc>, rule: &str) -> Json
         "area": "agents",
         "scope": SCOPE,
         ACTOR_KEY: i.actor,
-        "nominations": i.nominations.iter().map(|n| json!({
-            "packet": n.packet,
-            "packet_title": n.packet_title,
-            "priority": n.priority,
-            "step": n.slug,
-            "step_id": n.step_id,
-            "assignee": n.assignee,
-            "nominated_at": n.nominated_at.map(|t| t.to_rfc3339()),
-            "nominated_by": n.nominated_by,
-            "waiting_on": n.waiting_on,
-        })).collect::<Vec<_>>(),
+        "nominations": listed(&i.nominations),
+        alarm_item::HELD_SET: held_set(&i.nominations),
         "oldest_nomination": oldest.packet,
         "last_run": i.last_run.as_ref().map(|r| json!({
             "id": r.id,
@@ -611,6 +661,7 @@ impl JobsIdleActorWatch {
         self.jobs_base.trim_end_matches('/')
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// Read recovery independently of the filing short-circuit: an open
     /// alarm must not prevent the read that would tell it work resumed.
     /// Three witnesses clear it: an open own agent-run, agent-run movement
@@ -624,10 +675,11 @@ impl JobsIdleActorWatch {
         b: &Bounds,
         now: DateTime<Utc>,
         working: bool,
+        work: &OpenWork<'_>,
         rule: &str,
     ) -> Result<(), HandlerError> {
         let id = text(alarm, "id");
-        let alarm = get_json(
+        let alarm = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{id}", self.base()),
             rule,
@@ -643,26 +695,6 @@ impl JobsIdleActorWatch {
         }
         let Some(retract) = retraction(&alarm) else {
             return Ok(());
-        };
-        // The shared helper still treats an active triage as withdrawable
-        // (broader policy follow-up 88f37c52). This new caller never takes
-        // a step from its executor: only an actually READY target may end.
-        let retract = match retract {
-            Retraction::Complete { slug, step_id }
-                if !alarm
-                    .get("steps")
-                    .and_then(Json::as_array)
-                    .is_some_and(|steps| {
-                        steps.iter().any(|step| {
-                            text(step, "id") == step_id && text(step, "status") == "ready"
-                        })
-                    }) =>
-            {
-                Retraction::Annotate {
-                    why_open: format!("the `{slug}` withdrawal target is not ready"),
-                }
-            }
-            other => other,
         };
         let (queue, complete) = if working {
             (Vec::new(), true)
@@ -684,7 +716,8 @@ impl JobsIdleActorWatch {
         let mut actionable = !complete;
         if complete {
             for nomination in nominations(&queue, actor, b) {
-                if nomination.packet != id && !self.is_waiting(&nomination, b, now, rule).await {
+                if nomination.packet != id && !self.set_aside(&nomination, b, now, work, rule).await
+                {
                     actionable = true;
                     break;
                 }
@@ -767,11 +800,41 @@ impl JobsIdleActorWatch {
         hold_priority(&self.client, self.base(), &with_note(&alarm, &note), rule).await
     }
 
+    /// Is `nomination` nobody's to start now: its step waits
+    /// ([`Self::is_waiting`]), its packet does, or an open car carries its
+    /// build? Only a reading that shows so answers yes (`open_work`).
+    async fn set_aside(
+        &self,
+        nomination: &Nomination,
+        b: &Bounds,
+        now: DateTime<Utc>,
+        work: &OpenWork<'_>,
+        rule: &str,
+    ) -> bool {
+        let n = nomination;
+        let why = if self.is_waiting(n, b, now, work, rule).await {
+            "its step waits"
+        } else if work.blocked_id(&n.packet).await {
+            "its packet waits on an open packet"
+        } else if matches!(
+            work.carried(&n.packet, &n.slug, &n.returned).await,
+            Some(Carried::InHand(_))
+        ) {
+            "an open car carries its fix"
+        } else {
+            return false;
+        };
+        tracing::info!(rule, packet = %n.packet, step = %n.step_id, why,
+            "nomination is not idle work");
+        true
+    }
+
     async fn is_waiting(
         &self,
         nomination: &Nomination,
         b: &Bounds,
         now: DateTime<Utc>,
+        work: &OpenWork<'_>,
         rule: &str,
     ) -> bool {
         let Some(wait) = nomination.waiting_on.as_ref().filter(|w| w.since <= now) else {
@@ -783,33 +846,10 @@ impl JobsIdleActorWatch {
             }
             return self.original_wait(nomination, wait, b, now, rule).await;
         }
-        if wait.id == nomination.packet {
-            return false;
-        }
-        // A target is one encoded path segment, never a caller-supplied URL.
-        let Ok(mut url) = reqwest::Url::parse(&format!("{}/api/jobs/", self.base())) else {
-            return false;
-        };
-        if let Ok(mut path) = url.path_segments_mut() {
-            path.pop_if_empty().push(&wait.id);
-        } else {
-            return false;
-        }
-        match get_json(&self.client, url.as_str(), rule).await {
-            Ok(packet)
-                if text(&packet, "id") == wait.id
-                    && text(&packet, "status") == "open"
-                    && !text(&packet, "kind").is_empty()
-                    && text(&packet, "kind") != SESSION_KIND =>
-            {
-                self.original_wait(nomination, wait, b, now, rule).await
-            }
-            Ok(_) => false,
-            Err(error) => {
-                tracing::warn!(rule, packet = %wait.id, %error, "waiting_on target unread; nomination remains actionable");
-                false
-            }
-        }
+        // An open packet, never this one and never a session.
+        !names(&wait.id, &nomination.packet)
+            && work.open_packet(&wait.id).await.is_some()
+            && self.original_wait(nomination, wait, b, now, rule).await
     }
 
     async fn original_wait(
@@ -1095,6 +1135,7 @@ impl Handler for JobsIdleActorWatch {
             .filter(|alarm| alarm.pointer("/metadata/scope").and_then(Json::as_str) == Some(SCOPE))
             .map(|alarm| text(alarm, "id"))
             .collect();
+        let work = OpenWork::new(&self.client, self.base(), rule);
         // An open alarm is assigned to nobody, so its owner is told
         // directly; the re-send collapses on its id, and repairs a send
         // that failed after the filing (backlog 35dabc3d).
@@ -1142,7 +1183,7 @@ impl Handler for JobsIdleActorWatch {
             }) {
                 failures.note(
                     format!("recovery of {}", actor.id),
-                    self.recover_open(alarm, actor, &b, now, busy.contains(&actor.id), rule)
+                    self.recover_open(alarm, actor, &b, now, busy.contains(&actor.id), &work, rule)
                         .await,
                 );
             }
@@ -1172,26 +1213,42 @@ impl Handler for JobsIdleActorWatch {
                     .into_iter()
                     .filter(|nomination| !own_alarm_ids.contains(nomination.packet.as_str()))
                 {
-                    if self.is_waiting(&nomination, &b, now, rule).await {
-                        if let Some(wait) = &nomination.waiting_on {
-                            tracing::info!(rule, actor = %actor.id, packet = %nomination.packet,
-                            step = %nomination.step_id, target_on = ?wait.on, target_id = %wait.id,
-                            since = %wait.since, person_wait_minutes = ?b.person_wait_minutes,
-                            "idle nomination honors its declared wait");
-                        }
-                    } else {
+                    if !self.set_aside(&nomination, &b, now, &work, rule).await {
                         held.push(nomination);
                     }
                 }
                 if held.is_empty() || self.moved_since(actor, cutoff, rule).await? {
                     return Ok(());
                 }
+                let named = held_set(&held);
+                if open.is_none()
+                    && alarm_item::is_answered(
+                        &self.client,
+                        self.base(),
+                        ACTOR_KEY,
+                        &actor.id,
+                        &named,
+                        now,
+                        b.refile,
+                        rule,
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+                // A relapse is told with what is held now, so a close
+                // answers for the set the alarm shows.
+                let refresh = serde_json::Map::from_iter([
+                    ("nominations".to_string(), listed(&held)),
+                    (alarm_item::HELD_SET.to_string(), json!(named)),
+                ]);
                 let idle = Idle {
                     actor: actor.id.clone(),
                     nominations: held,
                     last_run: self.newest_run(actor, rule).await?,
                     session: self.session(actor, rule).await?,
                     bound_minutes: b.idle_minutes,
+                    refile: b.refile,
                 };
                 let occ = Occurrence::new(
                     now.to_rfc3339(),
@@ -1209,7 +1266,7 @@ impl Handler for JobsIdleActorWatch {
                     open,
                     alarm.clone(),
                     &occ,
-                    Default::default(),
+                    refresh,
                     rule,
                 )
                 .await?;
@@ -1277,6 +1334,7 @@ mod tests {
             ),
             ("idle_minutes".to_string(), Value::Int(30)),
             ("wait_minutes".to_string(), Value::Int(1440)),
+            ("refile_hours".to_string(), Value::Int(24)),
         ]
     }
 
@@ -1782,7 +1840,15 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|(p, b)| p == "PATCH /api/jobs/idle-alarm/metadata"
-                    && b["recovery"].as_str().unwrap().contains("not ready")),
+                    && b["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("`triage` is active")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .all(|(p, _)| p != "PUT /api/jobs/idle-alarm/steps/idle-triage"),
             "{sent:?}"
         );
     }
@@ -2174,9 +2240,11 @@ mod tests {
         let held = nominations(&rows, &actor_b(), &b());
         let order: Vec<&str> = held.iter().map(|n| &n.packet[..8]).collect();
         assert_eq!(order, ["3e2c8ddc", "870dbfe4", "bbc13a4e", "f17627b6"]);
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
         assert!(
             held.iter()
-                .all(|n| n.priority == "urgent" && n.slug == "build")
+                .all(|n| n.priority == urgent && n.slug == "build")
         );
         assert_eq!(held[0].nominated_at, Some(at("2026-10-18T03:28:00Z")));
         assert_eq!(
@@ -2188,6 +2256,29 @@ mod tests {
             .filter(|r| r["priority"] == "standard")
             .collect();
         assert!(nominations(&standard_only, &actor_b(), &b()).is_empty());
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the same queue
+    /// served with each priority as its NUMBER holds the same work,
+    /// spelt the same, so the alarm's body does not change when the
+    /// wire does. As a string read, the numbers matched no watched
+    /// priority and an idle actor's urgent work went unalarmed.
+    #[test]
+    fn a_served_priority_number_holds_the_same_work_spelt_the_same() {
+        let as_numbers: Vec<Json> = measured_queue()
+            .into_iter()
+            .map(|mut r| {
+                let p: boss_core::job::Priority =
+                    serde_json::from_value(r["priority"].clone()).expect("a stored word");
+                r["priority"] = json!(p.number());
+                r
+            })
+            .collect();
+        assert!(as_numbers.iter().all(|r| r["priority"].is_u64()));
+        assert_eq!(
+            nominations(&as_numbers, &actor_b(), &b()),
+            nominations(&measured_queue(), &actor_b(), &b())
+        );
     }
 
     // -- the measured shape, replayed --------------------------------------
@@ -2652,11 +2743,9 @@ mod tests {
         record.queue.retain(|r| r["priority"] == "standard");
         assert!(tick(&record, "2026-10-19T13:40:00Z").await.is_empty());
         let mut record = Record::measured();
-        for r in record
-            .queue
-            .iter_mut()
-            .filter(|r| r["priority"] == "urgent")
-        {
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
+        for r in record.queue.iter_mut().filter(|r| r["priority"] == urgent) {
             r["step"]["status"] = json!("active");
         }
         assert!(tick(&record, "2026-10-19T13:40:00Z").await.is_empty());
@@ -2749,6 +2838,7 @@ mod tests {
         );
         assert_eq!(declared.idle_minutes, 30);
         assert_eq!(declared.wait_minutes, Some(1440));
+        assert_eq!(declared.refile, Some(Duration::hours(24)));
         // The hold is the row's declaration, not a default it inherits
         // unread (landed review c2eb4153 F2, 595e32f6).
         assert!(
@@ -2807,5 +2897,362 @@ mod tests {
             1,
             "a genuine directly assigned urgent item still alarms without a nomination stamp"
         );
+    }
+
+    /// The packets of the record's watched nominations, oldest first.
+    fn packets(record: &Record) -> Vec<String> {
+        nominations(&record.queue, &actor_b(), &b())
+            .into_iter()
+            .map(|n| n.packet)
+            .collect()
+    }
+
+    fn path(id: &str) -> &'static str {
+        Box::leak(format!("/api/jobs/{id}").into_boxed_str())
+    }
+
+    /// Serve each of `ids` as an open item whose JOB carries `metadata`.
+    fn items(ids: &[String], metadata: &Json) -> Vec<(&'static str, Json)> {
+        ids.iter()
+            .map(|id| {
+                (
+                    path(id),
+                    json!({"id": id, "kind": "backlog-item", "status": "open",
+                           "metadata": metadata}),
+                )
+            })
+            .collect()
+    }
+
+    const TICK: &str = "2026-10-19T13:40:00Z";
+
+    /// How many nominations the one alarm of a tick names; zero when the
+    /// tick filed none.
+    async fn held(record: &Record) -> usize {
+        let sent = tick(record, TICK).await;
+        assert!(sent.len() <= 1, "{sent:?}");
+        sent.first().map_or(0, |(_, b)| {
+            b["metadata"]["nominations"].as_array().unwrap().len()
+        })
+    }
+
+    /// A NOMINATION WAITS ON ITS PACKET'S OWN BLOCK TOO (backlog e83a95c6).
+    /// Measured 2026-12-01: of the four nominations alarmed for agent-codex
+    /// three times in 35 minutes, 78cf1eba and 325608c5 stood behind a
+    /// `boss block`, which is the JOB's `waiting_on`, and this watch read
+    /// the step's alone. The block counts while its blocker is open, and
+    /// the nomination counts again at the first tick after it closes —
+    /// whether or not the edge was cleared. Every read that does not show
+    /// an open blocker leaves the nomination counted.
+    #[tokio::test]
+    async fn a_block_on_the_packet_is_not_idle_work_until_its_blocker_closes() {
+        const ON: &str = "22222222-0000-4000-8000-000000000002";
+        let mut record = Record::measured();
+        let ids = packets(&record);
+        assert_eq!(ids.len(), 4);
+        let board = |metadata: Json, blocker: Option<Json>| {
+            let mut answers = items(&ids, &metadata);
+            answers.extend(blocker.map(|b| (path(ON), b)));
+            answers
+        };
+        let whole = json!({"waiting_on": ON});
+        let open = json!({"id": ON, "kind": "backlog-item", "status": "open"});
+        record.wait_targets = board(whole.clone(), Some(open.clone()));
+        assert_eq!(held(&record).await, 0, "all four wait on an open packet");
+
+        // One of the four does not wait: it alone is the idle work.
+        let mut mixed = board(whole.clone(), Some(open.clone()));
+        mixed[0].1["metadata"] = json!({"waiting_on": ""});
+        record.wait_targets = mixed;
+        assert_eq!(held(&record).await, 1);
+
+        for (blocker, why) in [
+            (
+                Some(json!({"id": ON, "kind": "backlog-item", "status": "closed"})),
+                "closed",
+            ),
+            (None, "unread (404)"),
+            (
+                Some(json!({"id": "other", "kind": "x", "status": "open"})),
+                "another row",
+            ),
+            (
+                Some(json!({"id": ON, "kind": "work-session", "status": "open"})),
+                "a session",
+            ),
+            (Some(json!({"data": [open.clone()], "total": 1})), "no row"),
+        ] {
+            record.wait_targets = board(whole.clone(), blocker);
+            assert_eq!(held(&record).await, 4, "blocker {why}");
+        }
+
+        // A packet that names itself waits on nothing.
+        record.wait_targets = items(&ids[..1], &json!({"waiting_on": ids[0]}));
+        assert_eq!(held(&record).await, 4);
+
+        // A block on ONE STEP ends when that step does, its packet still open.
+        let step = json!({"waiting_on": ON, "waiting_on_step": "merged"});
+        for (status, want) in [
+            ("pending", 0),
+            ("ready", 0),
+            ("active", 0),
+            ("completed", 4),
+            ("skipped", 4),
+        ] {
+            let mut on = open.clone();
+            on["steps"] = json!([{"spec_slug": "merged", "status": status}]);
+            record.wait_targets = board(step.clone(), Some(on));
+            assert_eq!(held(&record).await, want, "its step is {status}");
+        }
+        record.wait_targets = board(step, Some(open));
+        assert_eq!(held(&record).await, 4, "the blocker has no such step");
+    }
+
+    /// The open alarm reads the same judgement: every nomination blocked is
+    /// no idle work, and a block that could not be read is no recovery.
+    #[tokio::test]
+    async fn an_open_alarm_recovers_on_blocked_work_and_never_on_an_unread_block() {
+        const ON: &str = "22222222-0000-4000-8000-000000000002";
+        let mut record = Record::measured();
+        record.alarms = vec![idle_alarm()];
+        let ids = packets(&record);
+        let blocked = items(&ids, &json!({"waiting_on": ON}));
+        record.wait_targets = blocked.clone();
+        assert!(
+            tick(&record, TICK).await.is_empty(),
+            "the blocker was not read, so nothing recovered"
+        );
+        record.wait_targets.push((
+            path(ON),
+            json!({"id": ON, "kind": "backlog-item", "status": "open"}),
+        ));
+        let sent = tick(&record, TICK).await;
+        assert!(
+            sent.iter()
+                .any(|(_, b)| b.get("recovered_at").is_some_and(|v| !v.is_null())),
+            "{sent:?}"
+        );
+    }
+
+    const CARS: &str = "/api/jobs?kind=ship-a-change&status=open";
+    const CAR: &str = "81955a61-0000-4000-8000-000000000001";
+
+    /// A green car standing at its review that answers `item` whole.
+    fn car(item: &str) -> Json {
+        json!({
+            "id": CAR, "kind": "ship-a-change", "status": "open",
+            "metadata": {"branch": "feat/its-fix", "backlog_item": item},
+            "steps": [
+                {"spec_slug": "gate", "status": "completed"},
+                {"spec_slug": "review", "status": "active", "metadata": {"hold_sha": "b".repeat(40)}},
+            ],
+        })
+    }
+
+    /// AN ITEM WHOSE FIX IS IN AN OPEN CAR IS NOT IDLE WORK (backlog
+    /// e83a95c6, scope_note_carried_work): a closed run's claim is handed
+    /// back while its car stands in review (item 70192032), so the build
+    /// reads ready with nothing left to start. What is still owed stays
+    /// counted: a car returned for changes, one that has not passed its
+    /// gate, one that answers only part, and cars that could not be read.
+    #[tokio::test]
+    async fn a_build_whose_fix_is_in_an_open_car_is_not_idle_work() {
+        let mut record = Record::measured();
+        let item = packets(&record)[0].clone();
+        record.queue.retain(|r| r["job_id"] == json!(item));
+        let board = |car: Json| vec![(CARS, listing(vec![car.clone()])), (path(CAR), car)];
+
+        record.wait_targets = board(car(&item));
+        assert_eq!(held(&record).await, 0, "in review");
+        let mut bundled = car("another");
+        bundled["metadata"]["also_answers"] = json!([item]);
+        record.wait_targets = board(bundled);
+        assert_eq!(held(&record).await, 0, "a bundle member");
+
+        let with = |key: &str, value: Json| {
+            let mut c = car(&item);
+            c[key] = value;
+            c
+        };
+        let mut part = car(&item);
+        part["metadata"] = json!({"branch": "feat/a-piece", "partial_item": item});
+        let mut red = car(&item);
+        red["metadata"]["base_regate"] = json!({"head": "h1",
+            "red": {"gate_run": "g1", "head": "h1", "returned": true, "verdict": "failed"}});
+        for (c, why) in [
+            (with("status", json!("closed")), "closed"),
+            (
+                with("steps", json!([{"spec_slug": "gate", "status": "ready"}])),
+                "has not passed its gate",
+            ),
+            (with("steps", json!([])), "shows no gate"),
+            (part, "answers part of it"),
+            (red, "returned for a dock red"),
+            (car("another"), "answers another item"),
+        ] {
+            record.wait_targets = board(c);
+            assert_eq!(held(&record).await, 1, "a car that {why}");
+        }
+        record.wait_targets = vec![(CARS, json!({"total": 1}))];
+        assert_eq!(held(&record).await, 1, "cars unread");
+        record.wait_targets.clear();
+        assert_eq!(held(&record).await, 1, "cars unread (404)");
+
+        // Only the build is the car's: the item's other steps are not.
+        record.wait_targets = board(car(&item));
+        record.queue[0]["step"]["spec_slug"] = json!("prove-delivery");
+        assert_eq!(held(&record).await, 1);
+    }
+
+    /// A CHANGES verdict returned the build to its nominee: the car is open
+    /// and the repair is the idle work (74515a2c, alarmed 2026-12-15). Once
+    /// the repaired head is the one held, the same note is history.
+    #[tokio::test]
+    async fn a_car_returned_for_changes_is_idle_work_until_its_repair_is_in() {
+        let mut record = Record::measured();
+        let item = packets(&record)[0].clone();
+        record.queue.retain(|r| r["job_id"] == json!(item));
+        let note = |car: &str, head: &str| json!({"car": car, "head": head, "review": "r1"});
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        record.wait_targets = vec![(CARS, listing(vec![car(&item)])), (path(CAR), car(&item))];
+        record.queue[0]["step"]["metadata"]["returned_for_changes"] = note(CAR, &new);
+        assert_eq!(held(&record).await, 1, "the held head is the one refused");
+        record.queue[0]["step"]["metadata"]["returned_for_changes"] = note(CAR, &old);
+        assert_eq!(held(&record).await, 0, "the repair is in");
+        record.queue[0]["step"]["metadata"]["returned_for_changes"] = note("another-car", &new);
+        assert_eq!(held(&record).await, 0, "another car's note");
+        // The car could not be read whole, so the repair may be owed.
+        record.queue[0]["step"]["metadata"]["returned_for_changes"] = note(CAR, &old);
+        record.wait_targets.pop();
+        assert_eq!(held(&record).await, 1, "unread");
+    }
+
+    const CLOSED: &str = "/api/jobs?kind=backlog-item&status=closed&metadata_has=idle_actor";
+
+    /// The alarm a tick filed, closed at `at`.
+    fn closed(body: &Json, at: &str) -> Json {
+        let mut row = body.clone();
+        row["id"] = json!("8d2c735a-closed");
+        row["status"] = json!("closed");
+        row["metadata"]["closed_at"] = json!(at);
+        row
+    }
+
+    /// A CLOSED ALARM ANSWERS FOR THE SET IT NAMED, INSIDE ITS BOUND
+    /// (backlog e83a95c6). Measured 2026-12-01: d61c5d9d filed 15:50Z and
+    /// closed 15:59:56Z, 8d2c735a filed 16:00Z and closed 16:16Z, 2c745669
+    /// filed 16:20Z, one held set in all three. The bound is the rule's
+    /// `refile_hours`; a set that changed, an alarm the machine had read
+    /// recovered, a bound that passed and a read that failed each file.
+    #[tokio::test]
+    async fn a_closed_alarm_is_not_refiled_for_the_same_set_inside_its_bound() {
+        let mut record = Record::measured();
+        let filed = tick(&record, TICK).await.remove(0).1;
+        let answered = |row: Json| vec![(CLOSED, listing(vec![row]))];
+
+        // Closed AFTER this tick's instant too: 465fac00 closed 06:04:38Z
+        // while the 06:00Z firing was still running.
+        for at in [
+            "2026-10-19T13:35:00Z",
+            "2026-10-19T13:44:38Z",
+            "2026-10-18T13:41:00Z",
+        ] {
+            record.wait_targets = answered(closed(&filed, at));
+            assert_eq!(held(&record).await, 0, "closed {at}");
+        }
+
+        record.wait_targets = answered(closed(&filed, "2026-10-18T13:40:00Z"));
+        assert_eq!(held(&record).await, 4, "the bound passed");
+        for (key, value, why) in [
+            ("closed_at", Json::Null, "no closing instant"),
+            ("held_set", Json::Null, "an alarm that recorded no set"),
+            (
+                "recovered_at",
+                json!("2026-10-19T13:30:00Z"),
+                "it had recovered",
+            ),
+            (ACTOR_KEY, json!("agent-codex"), "another actor's"),
+        ] {
+            let mut row = closed(&filed, "2026-10-19T13:35:00Z");
+            row["metadata"][key] = value;
+            record.wait_targets = answered(row);
+            assert_eq!(held(&record).await, 4, "{why}");
+        }
+        record.wait_targets = vec![(CLOSED, json!({"total": 1}))];
+        assert_eq!(held(&record).await, 4, "the closed alarms were not read");
+
+        // The newest close answers, not an older one with the same set.
+        let mut other = closed(&filed, "2026-10-19T13:36:00Z");
+        other["metadata"]["held_set"] = json!("another set");
+        record.wait_targets = vec![(
+            CLOSED,
+            listing(vec![closed(&filed, "2026-10-19T13:35:00Z"), other]),
+        )];
+        assert_eq!(held(&record).await, 4);
+    }
+
+    /// A changed held set alarms again at once: one gone, one added, one
+    /// nominated anew, and one whose block closed.
+    #[tokio::test]
+    async fn a_changed_held_set_alarms_again_inside_the_bound() {
+        const ON: &str = "22222222-0000-4000-8000-000000000002";
+        let mut record = Record::measured();
+        let ids = packets(&record);
+        let blocked = |status: &str| {
+            let mut answers = items(&ids[..1], &json!({"waiting_on": ON}));
+            answers.push((
+                path(ON),
+                json!({"id": ON, "kind": "backlog-item", "status": status}),
+            ));
+            answers
+        };
+        record.wait_targets = blocked("open");
+        let filed = tick(&record, TICK).await.remove(0).1;
+        assert_eq!(
+            filed["metadata"]["nominations"].as_array().unwrap().len(),
+            3
+        );
+        let answer = (
+            CLOSED,
+            listing(vec![closed(&filed, "2026-10-19T13:35:00Z")]),
+        );
+        let with = |mut answers: Vec<(&'static str, Json)>| {
+            answers.push(answer.clone());
+            answers
+        };
+        record.wait_targets = with(blocked("open"));
+        assert_eq!(held(&record).await, 0, "the same three");
+        record.wait_targets = with(blocked("closed"));
+        assert_eq!(held(&record).await, 4, "its block closed");
+
+        record.wait_targets = with(blocked("open"));
+        let same = record.queue.clone();
+        record.queue.retain(|r| r["job_id"] != json!(ids[1]));
+        assert_eq!(held(&record).await, 2, "one gone");
+        record.queue = same;
+        let row = record
+            .queue
+            .iter_mut()
+            .find(|r| r["job_id"] == json!(ids[1]))
+            .unwrap();
+        row["step"]["metadata"][NOMINATION]["at"] = json!("2026-10-19T13:00:00Z");
+        assert_eq!(held(&record).await, 3, "one nominated anew");
+    }
+
+    /// A rule row that declares no bound files as it did before: the bound
+    /// is the row's to state, never a default.
+    #[tokio::test]
+    async fn a_row_with_no_refile_bound_files_on_every_close() {
+        let mut record = Record::measured();
+        let filed = tick(&record, TICK).await.remove(0).1;
+        record.wait_targets = vec![(
+            CLOSED,
+            listing(vec![closed(&filed, "2026-10-19T13:35:00Z")]),
+        )];
+        let stub = record.serve(at(TICK)).await;
+        let mut bare = args();
+        bare.retain(|(k, _)| k != "refile_hours");
+        handler(&stub).invoke(&bare, &ctx(TICK)).await.unwrap();
+        assert!(stub.writes().contains(&"POST /api/jobs".to_string()));
     }
 }

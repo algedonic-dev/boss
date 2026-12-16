@@ -148,6 +148,20 @@ describe('the release', () => {
     });
   });
 
+  test('keeps the run the last release named when the step names none', () => {
+    // `boss_jobs::step_release::last_run`, the reading release_patch
+    // writes: on car 360f2842 a nomination returned unclaimed wrote
+    // `from_run: null` over the run whose CHANGES verdict stood, and the
+    // review read as never answered (backlog 6d28de49).
+    const prior = { [RELEASED_KEY]: { why: 'freed', from_run: 'run-1' } };
+    const fromRun = (metadata: Record<string, unknown>) =>
+      (releaseMetadata(metadata, 'why', null, AT, null)[RELEASED_KEY] as { from_run: unknown })
+        .from_run;
+    expect(fromRun(prior)).toBe('run-1');
+    expect(fromRun({ ...prior, [AGENT_RUN_EDGE]: 'run-2' })).toBe('run-2');
+    expect(fromRun({ [RELEASED_KEY]: { why: 'freed', from_run: null } })).toBeNull();
+  });
+
   test('names the stamp the core names (boss_jobs::step_release::KEY and FROM)', () => {
     // A fact that lives twice gets an equality test (CLAUDE.md §9a).
     // The CLI's RELEASED_KEY is core's since backlog ff0f0ff5, because

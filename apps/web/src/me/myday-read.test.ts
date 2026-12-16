@@ -83,6 +83,40 @@ function ownedProof(assignee: string | null, owner = 'me') {
       decision_shaped: false, agent_takes: false } };
 }
 
+// A held car's review stays its reviewer's; the release reserved for the
+// viewer rides it under `owned_wait` (backlog ee9a627a).
+function reservedRelease(owner = 'me', release: unknown = { waits_on: 'release' }) {
+  const review = row('held-car', 'agent-reviewer');
+  return { ...review, workflow: 'ship-a-change',
+    owned_wait: { owner, on: 'your release: RELEASE stands at a0a97f0c', car: review.job_id, release },
+    step: { ...review.step, kind: 'task', spec_slug: 'review', status: 'active', completion: 'human',
+      decision_shaped: false, agent_takes: true } };
+}
+
+test('a release reserved for the viewer is in their queue and offers no action on the review', async () => {
+  const car = reservedRelease();
+  mock(url => page(url, [row('personal', 'me'), car]));
+  const result = await fetchMyDay('me', 'brewer');
+  expect(result.kind).toBe('ready');
+  if (result.kind !== 'ready') return;
+  expect(result.sharedError).toBeNull();
+  // "My queue" draws a packet card alone: Decide rides verdicts and
+  // Claim rides up-for-grabs, so the row must be in neither.
+  expect(result.queues.mine).toEqual([car]);
+  expect(result.queues.verdicts.map(r => r.job_id)).toEqual(['personal']);
+  expect(result.queues.upForGrabs).toHaveLength(0);
+  expect(result.queues.inFlightElsewhere).toHaveLength(0);
+  const card = assignmentPacket(car);
+  expect(card.id).toBe('held-car');
+  expect(card.branch).toBe('Waiting on your act: your release: RELEASE stands at a0a97f0c');
+});
+
+test.each([reservedRelease('someone-else'), reservedRelease('me', null), reservedRelease('me', 'release')])(
+  'a peer review without the viewers own release still fails the personal read: %j', async car => {
+    mock(url => page(url, [car]));
+    expect((await fetchMyDay('me', 'brewer')).kind).toBe('error');
+  });
+
 test.each(['agent-claude', null])('a routed owned wait keeps the personal decision visible with assignee %s', async assignee => {
   const proof = ownedProof(assignee, 'canonical-agent');
   mock(url => page(url, [row('personal', 'me'), proof], { ids: ['me', 'canonical-agent'] }));
@@ -320,6 +354,21 @@ test('optional null and absent values remain unknown, with extensible strings an
   expect(result.kind).toBe('ready');
   if (result.kind !== 'ready') return;
   expect(result.queues.verdicts[0]).toMatchObject(own);
+});
+
+// Car 2b-2b-1 of design 67f17da0 (2026-12-07): the next car serves the
+// priority as a NUMBER (D1), and this read refused a row whose priority
+// was not a non-empty string, so My Day would have read as failed the day
+// it landed. A number 0..1000 is read; one outside it is refused.
+test('a numeric priority is read, and one outside 0..1000 is refused', async () => {
+  const numbered = { ...row('mine', 'me'), priority: 800 } as unknown as AssignmentRow;
+  mock(url => page(url, [numbered]));
+  const result = await fetchMyDay('me', 'brewer');
+  expect(result.kind).toBe('ready');
+  if (result.kind !== 'ready') return;
+  expect(result.queues.verdicts[0]?.priority).toBe(800);
+  mock(url => page(url, [{ ...numbered, priority: 1001 } as unknown as AssignmentRow]));
+  expect((await fetchMyDay('me', 'brewer')).kind).toBe('error');
 });
 
 test('an absent full-queue held qualifier may also be null', async () => {

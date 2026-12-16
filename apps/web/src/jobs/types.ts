@@ -14,6 +14,8 @@
 // canonical list in boss-core; reference it from new code instead
 // of inlining string literals.
 
+import type { Priority } from './priority';
+
 /// Canonical Subject kind strings, mirrored from
 /// boss-core::primitives::SUBJECT_KINDS. Keep in sync when Wave 7
 /// introduces new per-kind Subject impls on the Rust side.
@@ -145,7 +147,8 @@ export type Job = {
   title: string;
   owner_id: string;
   status: JobStatus;
-  priority: 'emergency' | 'urgent' | 'standard' | 'scheduled';
+  /** Today's stored word, or the number the next car serves (design 67f17da0 D1). */
+  priority: Priority;
   opened_on: string;
   opened_at?: string | null;
   due_on: string | null;

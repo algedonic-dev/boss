@@ -218,6 +218,10 @@ fn step_named<'a>(job: &'a serde_json::Value, slug: &str) -> &'a serde_json::Val
 
 /// A packet opened under the active version, standing at `build`.
 async fn open_at_build(app: &axum::Router) -> String {
+    open_with_completed_scope(app, serde_json::json!({"summary": "s", "excludes": "e"})).await
+}
+
+async fn open_with_completed_scope(app: &axum::Router, fields: serde_json::Value) -> String {
     let (status, job) = send(
         app,
         req(
@@ -235,13 +239,7 @@ async fn open_at_build(app: &axum::Router) -> String {
     .await;
     assert_eq!(status, StatusCode::CREATED, "job create: {job}");
     let id = job["id"].as_str().expect("job id").to_string();
-    complete(
-        app,
-        &id,
-        "scope",
-        serde_json::json!({"summary": "s", "excludes": "e"}),
-    )
-    .await;
+    complete(app, &id, "scope", fields).await;
     id
 }
 
@@ -414,6 +412,117 @@ async fn a_move_that_demands_evidence_retroactively_is_refused_and_writes_nothin
     assert_eq!(after["workflow_version"], pinned, "the pin stays");
     assert!(after["metadata"].get("repins").is_none(), "{after}");
     assert!(repinned_events(&jobs).is_empty());
+}
+
+#[tokio::test]
+async fn a_narrowed_predicate_reads_the_completed_steps_under_the_target_version() {
+    let App {
+        router: app,
+        kinds,
+        jobs,
+    } = app();
+    let matching = open_with_completed_scope(
+        &app,
+        serde_json::json!({"summary": "documentation", "excludes": "e"}),
+    )
+    .await;
+    let other = open_with_completed_scope(
+        &app,
+        serde_json::json!({"summary": "maintenance", "excludes": "e"}),
+    )
+    .await;
+    for id in [&matching, &other] {
+        complete(&app, id, "build", serde_json::json!({"test": "passed"})).await;
+    }
+    let to = next_version(&kinds, 1, |s| {
+        let build = s.steps.iter_mut().find(|st| st.title == "build").unwrap();
+        build.ready_when =
+            r#"steps.scope.done AND steps.scope.metadata.summary = "documentation""#.into();
+    })
+    .await;
+
+    let before_other = get_job(&app, &other).await;
+    assert_eq!(step_named(&before_other, "scope")["status"], "completed");
+    assert_eq!(step_named(&before_other, "build")["status"], "completed");
+    let (status, body) = convert(&app, &other, to).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["converted"], false, "{body}");
+    assert!(
+        body["obstacles"].as_array().unwrap().iter().any(|o| {
+            o["step"] == "build" && o["reason"].as_str().unwrap().contains("ready_when")
+        }),
+        "{body}"
+    );
+    assert_eq!(get_job(&app, &other).await, before_other);
+    assert!(repinned_events(&jobs).is_empty());
+
+    let before_matching = get_job(&app, &matching).await;
+    assert_eq!(step_named(&before_matching, "scope")["status"], "completed");
+    assert_eq!(step_named(&before_matching, "build")["status"], "completed");
+    let (status, body) = convert(&app, &matching, to).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["converted"], true, "{body}");
+    let after = get_job(&app, &matching).await;
+    assert_eq!(after["workflow_version"], to);
+    for slug in ["scope", "build"] {
+        assert_eq!(step_named(&after, slug), step_named(&before_matching, slug));
+    }
+    assert_eq!(repinned_events(&jobs).len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_required_field_must_already_validate_on_the_completed_row() {
+    let App {
+        router: app,
+        kinds,
+        jobs,
+    } = app();
+    let valid = open_with_completed_scope(
+        &app,
+        serde_json::json!({"summary": "s", "excludes": "e", "blast_radius": "one service"}),
+    )
+    .await;
+    let invalid = open_with_completed_scope(
+        &app,
+        serde_json::json!({"summary": "s", "excludes": "e", "blast_radius": 1}),
+    )
+    .await;
+    let to = next_version(&kinds, 1, |s| {
+        let scope = s.steps.iter_mut().find(|st| st.title == "scope").unwrap();
+        scope.fields.push(boss_core::job::StepField {
+            required: true,
+            ..boss_core::job::StepField::new("blast_radius", "string")
+        });
+    })
+    .await;
+
+    let before_invalid = get_job(&app, &invalid).await;
+    let scope = step_named(&before_invalid, "scope");
+    assert_eq!(scope["status"], "completed");
+    assert_eq!(scope["metadata"]["blast_radius"], 1);
+    let (status, body) = convert(&app, &invalid, to).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["converted"], false, "{body}");
+    assert!(
+        body["obstacles"].as_array().unwrap().iter().any(|o| {
+            o["step"] == "scope" && o["reason"].as_str().unwrap().contains("blast_radius")
+        }),
+        "{body}"
+    );
+    assert_eq!(get_job(&app, &invalid).await, before_invalid);
+    assert!(repinned_events(&jobs).is_empty());
+
+    let before_valid = get_job(&app, &valid).await;
+    let scope = step_named(&before_valid, "scope");
+    assert_eq!(scope["status"], "completed");
+    assert_eq!(scope["metadata"]["blast_radius"], "one service");
+    let (status, body) = convert(&app, &valid, to).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["converted"], true, "{body}");
+    let after = get_job(&app, &valid).await;
+    assert_eq!(after["workflow_version"], to);
+    assert_eq!(step_named(&after, "scope"), scope);
+    assert_eq!(repinned_events(&jobs).len(), 1);
 }
 
 /// Q4: moving a packet is the registry owner's act. A caller who may

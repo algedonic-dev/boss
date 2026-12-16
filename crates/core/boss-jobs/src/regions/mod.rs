@@ -65,7 +65,7 @@ use crate::region_states::{self as bands, Finding, OutRail, Settled, at_capacity
 use crate::registry::WorkflowSpec;
 use crate::yard::{ConductorHealth, Reading, YardStatus};
 
-mod alone;
+pub(crate) mod alone;
 mod arrivals;
 pub(crate) mod automation;
 mod dock;
@@ -520,8 +520,10 @@ pub struct Regions {
     #[serde(default)]
     pub plant: Vec<Machine>,
     /// WHAT OUTRANKS REGULAR ORDER (backlog 74569e94, design ea906603
-    /// Q1): every open real packet whose priority drains before
-    /// standard, oldest first, each with where it stands —
+    /// Q1): every open real packet whose band's `outranks_standard`
+    /// flag is set (backlog 9ca42fe5; High drains before Standard but
+    /// carries no flag, so it is not here), oldest first, each with
+    /// where it stands —
     /// [`crate::outranks::outranks`]'s one definition, which the top
     /// board and `boss orient` both print. The handler fills it from its
     /// own narrowed read, after [`regions`] (as the moves record's
@@ -686,8 +688,9 @@ pub struct RegionInputs<'a> {
     /// handler caps the page instead. `None` on a failed read, which is
     /// a troubled region and never a mirror that reads as current.
     pub publish_packets: Option<&'a [(Job, Vec<Step>)]>,
-    /// [`run_capacity`] over the `robots:<model>` pools, or `None` where
-    /// none is configured or the pool registry could not be read.
+    /// [`run_capacity`] over the active pools and the agents rows, or
+    /// `None` where no robot slot is configured or one of the two
+    /// registries it needs could not be read.
     pub run_capacity: Option<usize>,
     /// The hosts the ESTATE REGISTRY says should be answering
     /// ops-requests — [`runner_hosts_of`] over `/api/estate/nodes`.

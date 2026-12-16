@@ -13,7 +13,7 @@
 // rail and the station line it replaced are gone.
 
 import { expect, test, type Page, type Route } from './_test';
-import { TREE_ROWS, claimsRead, heldClaim, nameOf, queueRead, stationList, stationLoad, treeRead } from '../fixtures/station-tree';
+import { TREE_ROWS, claimsRead, heldClaim, nameOf, queueSummary, stationList, stationLoad, treeRead } from '../fixtures/station-tree';
 import { EVENTS_STREAM, STATIONS_FLOW, STATIONS_LOAD, installSmokeMocks } from './_smokeMocks';
 
 // The viewer's zone, pinned so the local half of every time reads the
@@ -21,7 +21,7 @@ import { EVENTS_STREAM, STATIONS_FLOW, STATIONS_LOAD, installSmokeMocks } from '
 test.use({ timezoneId: 'America/Los_Angeles' });
 
 const STATIONS = /\/api\/stations(\?|$)/;
-const QUEUE = /\/api\/stations\/[^/]+\/queue$/;
+const QUEUE = /\/api\/stations\/[^/]+\/queue\/summary(\?|$)/;
 const CLAIMS = /\/api\/claims(\?|$)/;
 const NEEDS = /\/api\/jobs\?.*human_required_view=true/;
 
@@ -41,16 +41,16 @@ const day = (d: number): string => new Date(Date.now() - d * 86_400_000).toISOSt
  *  every age band, and the forge's subtree empty. A function the queue
  *  handler calls, so its ages are read when it answers, never when the
  *  file loads (backlog de205627). */
-const queueReads = (): Readonly<Record<string, ReturnType<typeof queueRead>>> => ({
-  gates: queueRead('gates', [
+const queueReads = (head: number): Readonly<Record<string, ReturnType<typeof queueSummary>>> => ({
+  gates: queueSummary('gates', [
     { id: 'j-gate-1', title: 'Seated at the gates', openedAt: day(0.1) },
     { id: 'j-g-2', title: 'Next for the gates', openedAt: day(0.2) },
     { id: 'j-g-3', title: 'Waiting long', openedAt: day(12) },
-  ]),
-  'loading-dock': queueRead('loading-dock', Array.from({ length: 30 }, (_, i) => ({
+  ], head),
+  'loading-dock': queueSummary('loading-dock', Array.from({ length: 30 }, (_, i) => ({
     id: `j-dock-${i + 1}`, title: `Car ${i + 1}`, openedAt: day([0.2, 3, 12, 40][i % 4]!),
-  }))),
-  forge: queueRead('forge', []),
+  })), head),
+  forge: queueSummary('forge'),
 });
 
 const flowRead = () => ({
@@ -81,6 +81,7 @@ type Opts = Readonly<{
   frames?: ReadonlyArray<Readonly<Record<string, unknown>>>;
   /** The tree's rows, when a test serves other than the fixture's. */
   rows?: Parameters<typeof treeRead>[1];
+  load?: () => unknown;
 }>;
 
 async function mocks(page: Page, o: Opts = {}): Promise<Readonly<{ queues: string[]; release: () => void }>> {
@@ -94,13 +95,14 @@ async function mocks(page: Page, o: Opts = {}): Promise<Readonly<{ queues: strin
     if (o.tree === 'down') return r.fulfill({ status: 503, body: 'the station registry is not configured' });
     return json(r, treeRead(nameOf(under), o.rows));
   });
-  await page.route(STATIONS_LOAD, (r) => json(r, stationLoad()));
+  await page.route(STATIONS_LOAD, (r) => json(r, o.load === undefined ? stationLoad() : o.load()));
   await page.route(STATIONS_FLOW, (r) => json(r, flowRead()));
   await page.route(QUEUE, (r) => {
     const station = decodeURIComponent(new URL(r.request().url()).pathname.split('/')[3] ?? '');
     queues.push(station);
     if (station === o.queueDown) return r.fulfill({ status: 500, body: 'queue read deadline exhausted' });
-    return json(r, queueReads()[station] ?? queueRead(station, []));
+    const head = Number(new URL(r.request().url()).searchParams.get('head'));
+    return json(r, queueReads(head)[station] ?? queueSummary(station));
   });
   await page.route(NEEDS, (r) => json(r, needsRead(r.request().url())));
   await page.route(CLAIMS, (r) => (o.claims === 'down'
@@ -120,6 +122,57 @@ async function mocks(page: Page, o: Opts = {}): Promise<Readonly<{ queues: strin
   });
   return { queues, release };
 }
+
+const feedRows = TREE_ROWS.map((row) => {
+  if (row.name === 'gates') return { ...row, feed_limit: 6 };
+  if (row.name === 'forge') return { ...row, feeds: ['gates'] };
+  return row;
+});
+
+const builderFeedLoad = (feed: unknown) => {
+  const load = stationLoad();
+  return { ...load, data: load.data.map((row) => row.station === 'gates' ? { ...row, feed } : row) };
+};
+
+const feedAt = '2026-11-27T12:00:00Z';
+const fullFeed = { limit: 6, count: 6, room: 0, may_start: false, fed_by: ['forge'], unread: [], read_at: feedAt };
+
+test('both stations show the receiving bay’s served builder feed', async ({ page }) => {
+  let feed = fullFeed;
+  await mocks(page, { rows: feedRows, load: () => builderFeedLoad(feed) });
+  await page.goto('/tree/forge');
+  const reading = page.locator('[data-builder-feed="gates"]');
+  await expect(reading).toContainText('6 of 6');
+  await expect(reading).toContainText('Full');
+  await expect(reading).toContainText('Advisory');
+  await expect(reading).toContainText('A build or repair would wait at this limit');
+  await expect(reading.locator('time')).toHaveAttribute('datetime', feedAt);
+
+  feed = { ...fullFeed, count: 0, may_start: true, room: 6 };
+  await page.goto('/tree/gates');
+  await expect(reading).toContainText('0 of 6');
+  await expect(reading).toContainText('Open');
+  await expect(reading).toContainText('6 slots available');
+});
+
+test('missing or unread feed telemetry never becomes an open or empty feed', async ({ page }) => {
+  let feed: unknown = { ...fullFeed, count: null, room: null, may_start: null, unread: ['the builder runs could not be read'] };
+  await mocks(page, { rows: feedRows, load: () => builderFeedLoad(feed) });
+  await page.goto('/tree/forge');
+  const reading = page.locator('[data-builder-feed="gates"]');
+  await expect(reading).toContainText('Unread');
+  await expect(reading).toContainText('the builder runs could not be read');
+  await expect(reading).not.toContainText('0 of 6');
+
+  feed = undefined;
+  await page.goto('/tree/gates');
+  await expect(reading).toContainText('Unread');
+  await expect(reading).toContainText('The station load did not report this feed');
+  await expect(reading).not.toContainText('Open');
+
+  await page.goto('/tree/loading-dock');
+  await expect(page.locator('[data-builder-feed]')).toHaveCount(0);
+});
 
 test('opening a station: the answer band, then the live floor in place of the cards, the rail and the line', async ({ page }, testInfo) => {
   const { queues } = await mocks(page);
@@ -211,6 +264,38 @@ test('a part whose row serves a placement stands where it says; the rest keep th
   const floor = page.locator('[data-floor="engineering"]');
   await expect(floor.locator('[data-floor-station="gates"]')).toHaveAttribute('data-placed', 'declared');
   await expect(floor.locator('[data-floor-station="loading-dock"]')).toHaveAttribute('data-placed', 'grid');
+});
+
+test('a part whose load empties stops drawing the packet that left it, and one that holds work keeps its own', async ({ page }) => {
+  const { release } = await mocks(page, {
+    frames: [{ event_id: 'e-left', timestamp: new Date().toISOString(), source: 'boss-jobs-api', kind: 'jobs.job.status_changed', payload: { id: 'j-g-2', old_status: 'open', new_status: 'closed' } }],
+    held: [],
+  });
+  // The load after the packet left: the gates hold nothing.
+  let left = false;
+  await page.route(STATIONS_LOAD, (r) => {
+    const load = stationLoad();
+    return json(r, left ? { ...load, data: load.data.map((row) => (row.station === 'gates' ? { ...row, depth: 0, oldest_age_days: null } : row)) } : load);
+  });
+  await page.goto('/tree/engineering');
+  const floor = page.locator('[data-floor="engineering"]');
+  await expect(floor.locator('[data-token="j-g-2"]')).toBeVisible();
+  left = true;
+  release();
+  await expect(floor.locator('[data-token="j-g-2"]')).toHaveCount(0);
+  await expect(floor.locator('[data-floor-station="gates"] [data-queue-state]')).toHaveAttribute('data-queue-state', 'empty');
+  await expect(floor.locator('[data-token="j-dock-1"]')).toBeVisible();
+});
+
+test('a row’s own stillness bound colours its tokens, and the legend names it beside the page’s default', async ({ page }) => {
+  await mocks(page, { rows: TREE_ROWS.map((r) => (r.name === 'gates' ? { ...r, still_bound: { waiting_hours: 400 } } : r)) });
+  await page.goto('/tree/engineering');
+  const floor = page.locator('[data-floor="engineering"]');
+  // Twelve days: past the page's week, inside the row's 400 hours.
+  await expect(floor.locator('[data-token="j-g-3"]')).toBeVisible();
+  await expect(floor.locator('[data-token="j-g-3"]')).not.toHaveAttribute('data-token-past', 'true');
+  await expect(floor.locator('[data-floor-legend] [data-bounds]')).toHaveText('gates waiting over 400 h');
+  await expect(floor.locator('[data-floor-legend]')).toContainText('this page\'s default: waiting over 7 d, held or quiet over 24 h');
 });
 
 test('opening a part opens the same view one level down', async ({ page }) => {

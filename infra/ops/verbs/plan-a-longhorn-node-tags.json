@@ -1,0 +1,23 @@
+{
+  "about": "READ-ONLY: renders what `set-longhorn-node-tags` WOULD do to set the tags of ONE Longhorn node, and does nothing (infra/forge/tag-longhorn-node.sh --plan <node> <tags>; backlog e4fdfd80 slice 1, measured on origin/main 3b3c7e09a1 2026-12-07: plan A step 4 (a4f981e4) pins pgdata to w-3 with a nodeSelector, which admits only nodes carrying every tag it names, and no door wrote a Longhorn node's spec.tags — they came only from the Talos annotation node.longhorn.io/default-node-tags, and read-longhorn-node-tags only reads). It runs every bound the write runs — the node is one the estate registry declares, not retired, as a talos-worker, and the cluster agrees on its address and carries no control-plane label; the tags are one of the script's fixed spellings, durable, dev-build, dev-build,durable, or none; Longhorn reads the node Ready=True and Schedulable=True; the node does not already carry those tags; no tag the node's Talos annotation declares is dropped; and no replicas.longhorn.io on the node belongs to a volume whose nodeSelector the new tags would no longer hold (a volume with no nodeSelector is judged by Longhorn's allow-empty-node-selector-volume, read, never assumed), because Longhorn moves nothing when tags change — and then prints the plan: the node, its address, role and Node uid, what Talos declares, its tags now and after, the setting's value, every volume with a replica on the node and its nodeSelector, the volumes whose admission the tags change, the one compare-and-set patch, the read-back, and the node's spec before (the compare-and-set's value). No clock and no replica count in the bytes (the count rides stderr); its sha256 is printed on stderr as `plan-sha256:`, and that hash is what David's passkey signs (design 17835005 q1). Every read goes through the forge's ops_kubectl door; a read that could not look is CANNOT ANSWER (exit 1), never a plan. Any refusal renders no plan (exit 78). Timeout 300: the registry read (15 s), a bounded first pull of the door's image (120 s), and the Node, Longhorn node, setting, replica and volume reads (20-30 s each).",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/tag-longhorn-node.sh",
+    "--plan",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "node",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "tags",
+      "pattern": "^[a-z][a-z-]*(,[a-z][a-z-]*)?$"
+    }
+  ],
+  "timeout": 300
+}

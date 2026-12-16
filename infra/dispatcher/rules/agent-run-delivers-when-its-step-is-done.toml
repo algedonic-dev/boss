@@ -54,7 +54,8 @@ ran its step at all. Measured 2026-09-19 on the first live analyst run
 true to go, and ~94 more such runs are queued behind the page march,
 each needing a hand at the end — the act the protocol exists to remove.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.*"
 [[rule.do]]
 handler = "jobs.complete_linked_step"

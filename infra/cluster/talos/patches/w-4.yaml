@@ -1,0 +1,107 @@
+# w-4 (the second build node, boss.dev/purpose=build; the Dell Precision
+# 3660 at 10.20.0.18) — the non-secret Talos machine-config entries the
+# pipeline depends on (README.md beside this file says how they are
+# applied: the forge's plan-a-node-converge / node-converge).
+#
+# WHY IT EXISTS (backlog a4f981e4). w-4 joined 2026-12-04 (join-a-node
+# 780e99f4) and its estate row lands with this file: every Talos node the
+# estate declares has a declaration here, and the pins in
+# talos_check_declared_sh.rs and dev_build_volume_class.rs hold the two
+# sets equal. The values are the patch the join APPLIED (the item's
+# `applied_patch`, on top of base-worker.yaml at 04:19:36Z), so each
+# entry below is expected live; the first `check-declared.sh w-4` read
+# says so. Three applied entries are not declared, because no
+# node-converge class reads them (check-declared.sh READ_CLASSES) and the
+# join packet already records each: the hostname, the
+# boss.dev/purpose=build label (whose declaration is the estate row's
+# notes, read by node-labels at the join's verify-role step), and the
+# install selector, below.
+#
+# THE DISK, ALL OF IT BUILD SCRATCH (David, 2026-12-04 ~14:52Z, recorded
+# on the item: "All of w-4's disk for build scratch. Durable data stays
+# off the build node."). w-4 has ONE drive, the Micron 3500 1 TB NVMe it
+# was installed on, and Talos gives everything past its boot partitions
+# to EPHEMERAL (1.0 TB xfs, read at the join's apply step), where
+# Longhorn's default disk lives at /var/lib/longhorn. So, unlike w-1's
+# Kingston, there is no user volume to declare: the scratch disk IS that
+# default disk, and the disk-tag door tags it `scratch`
+# (set-longhorn-disk-tags, README.md, "w-4's default disk becomes a
+# scratch disk"). The class longhorn-dev-scratch then places a dev-build
+# worker volume there, and nothing durable may use it (design 3c475a19
+# D3), exactly as u-scratch on w-1.
+#
+# THE INSTALL DISK is selected live by its wwid (the applied patch), an
+# identity, never a kernel name. It is NOT redeclared here by model, as
+# w-1's and w-3's are: node-converge admits only `model` in the install
+# selector, and a declared model beside the live wwid reads DRIFT on the
+# retained wwid and refuses every converge of this node
+# (an_add_only_patch_refuses_a_retained_install_selector_criterion). The
+# rule that needs a model selector (design ae40927c) is for a node with a
+# second disk, where a kernel name could flip; w-4 has one.
+#
+# THE GATE DIRECTORY (design f0a10a23 D2, car 3; backlog 739d417d) was
+# declared 2026-12-10, BEFORE it was live, as w-1's gate volume was: its
+# two entries (the /var/local/gate marker under `files` and its kubelet
+# bind) read ABSENT until David's signed node-converge applies them, and
+# the plan narrows to exactly those two, never re-sending the live
+# entries above. David decided on 2026-12-09 ~01:05Z (option A, recorded
+# on 739d417d) that w-4's gate bay keeps its seed and workspaces in a
+# directory on this same EPHEMERAL, shared with builds: a gate workspace
+# is scratch, so it is consistent with the 12-04 rule.
+machine:
+  # w-4's gate bay's directory, the local PersistentVolume gate-w-4
+  # (infra/cluster/manifests/gate-seed-local.yaml). A local PV refuses a
+  # path that does not exist and nothing in the cluster may create one
+  # (boss-dev's `baseline` refuses hostPath, measured 2026-09-12), so the
+  # node's own config makes it, as w-1's /var/local/gate-seed. Talos
+  # creates the parents at boot. It is on EPHEMERAL (xfs, reflink), so
+  # the seed and the per-run workspaces under it are ONE filesystem and
+  # seeding stays a reflink.
+  files:
+    - content: |
+        local PV gate-w-4 (infra/cluster/manifests/gate-seed-local.yaml) mounts this directory
+      permissions: 0o644
+      path: /var/local/gate/.declared-by-talos
+      op: create
+  # Every image the cluster runs is pulled through the forge's registry
+  # (infra/forge; plain http on the LAN).
+  registries:
+    mirrors:
+      10.20.0.15:3000:
+        endpoints:
+          - http://10.20.0.15:3000
+  kubelet:
+    # Longhorn's data path, bound into the kubelet's mount namespace with
+    # shared propagation, as the join applied it.
+    extraMounts:
+      - destination: /var/lib/longhorn
+        type: bind
+        source: /var/lib/longhorn
+        options:
+          - bind
+          - rshared
+          - rw
+      # The gate directory above, bound into the kubelet's mount
+      # namespace: /var/local is not one of the host paths the kubelet
+      # sees on Talos, and without this bind w-1's PV sat nine hours at
+      # ContainerCreating with `path "/var/local/gate-seed" does not
+      # exist` (2026-09-12). Unlike w-1's /var/mnt/gate, this path is on
+      # EPHEMERAL by design, so the kubelet making it when absent writes
+      # nowhere it should not.
+      - destination: /var/local/gate
+        type: bind
+        source: /var/local/gate
+        options:
+          - bind
+          - rshared
+          - rw
+    # THE IMAGE-GC PAIR (backlogs 67e98635, 666e0570): every worker's.
+    # Longhorn's default disk shares EPHEMERAL with the images here too,
+    # so the kubelet collects unused images at 50% used, down to 40%.
+    extraConfig:
+      imageGCHighThresholdPercent: 50
+      imageGCLowThresholdPercent: 40
+  # THE LONGHORN NODE TAG (backlog e14a472d): this node's disks may hold
+  # a dev-build worker's replica, as every build worker's may.
+  nodeAnnotations:
+    node.longhorn.io/default-node-tags: '["dev-build"]'

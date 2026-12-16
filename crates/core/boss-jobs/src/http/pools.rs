@@ -33,7 +33,9 @@
 //! The lint is the seed's own, judged live: what a file publish would
 //! check across the station and pool bundles, run here on the active
 //! registries before and after the change, answering only what the change
-//! breaks ([`crate::pools::registry_change_failures`]).
+//! breaks ([`crate::pools::registry_change_failures`]). A row that names
+//! an agent is also held to the agents registry: one the claim door could
+//! not move is refused ([`crate::pools::validate_draw_claimants`]).
 //!
 //! Every handler asks policy BEFORE it touches the port, so an unwired
 //! registry never answers a caller the policy would refuse.
@@ -147,12 +149,26 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
         Err(e) => return Ok(Err(vec![e.to_string()])),
     };
     let (active, stations, workflows) = lint_context(state, reg).await?;
-    let failures = crate::pools::registry_change_failures(
+    let mut failures = crate::pools::registry_change_failures(
         &active,
         &changed(&active, &spec.name, Some(&spec)),
         &stations,
         &workflows,
     );
+    // The agents are read only for a row that names one (backlog
+    // e97cb864), so every other publish owes the registry nothing.
+    if !spec.draws.is_empty()
+        && let Some(agents) = &state.agents
+    {
+        let agents = agents.list().await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the agents rows the lint reads could not be read: {e}"),
+            )
+                .into_response()
+        })?;
+        failures.extend(crate::pools::validate_draw_claimants(&spec, &agents));
+    }
     Ok(if failures.is_empty() {
         Ok(spec)
     } else {

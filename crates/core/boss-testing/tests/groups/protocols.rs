@@ -80,6 +80,8 @@ mod no_employee_id_literal_sh;
 mod nothing_starts_a_step_by_put;
 #[path = "../policy_insert_wallclock.rs"]
 mod policy_insert_wallclock;
+#[path = "../priority_is_read_through_its_reader_sh.rs"]
+mod priority_is_read_through_its_reader_sh;
 #[path = "../probe_account_sh.rs"]
 mod probe_account_sh;
 #[path = "../protect_main_sh.rs"]
@@ -110,6 +112,8 @@ mod the_dev_pod_resumes_the_drain_on_boot;
 mod the_dev_pod_starts_its_own_session;
 #[path = "../the_drift_facets_are_one_list.rs"]
 mod the_drift_facets_are_one_list;
+#[path = "../the_factory_loop_reads_limits_with_the_compiled_words.rs"]
+mod the_factory_loop_reads_limits_with_the_compiled_words;
 #[path = "../the_floor_sweep_keeps_the_compilers_cache.rs"]
 mod the_floor_sweep_keeps_the_compilers_cache;
 #[path = "../the_observer_settles_a_lost_verdict_through_the_merge_door.rs"]
@@ -126,6 +130,8 @@ mod the_step_race_is_matched_by_its_code;
 mod the_units_observer_sees_a_running_unit_nobody_declared;
 #[path = "../the_watchdog_reads_the_admin_kubeconfig_david_placed.rs"]
 mod the_watchdog_reads_the_admin_kubeconfig_david_placed;
+#[path = "../the_web_priority_reader_ranks_as_the_registry.rs"]
+mod the_web_priority_reader_ranks_as_the_registry;
 #[path = "../tiers_sh.rs"]
 mod tiers_sh;
 #[path = "../uninstall_not_in_role_sh.rs"]

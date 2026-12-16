@@ -194,6 +194,24 @@ fn a_token_without_its_instants_is_malformed_not_unbounded() {
 }
 
 #[test]
+fn signed_future_iat_and_nbf_hold_at_thirty_seconds_and_refuse_thirty_one() {
+    for field in ["iat", "nbf"] {
+        for offset in [30, 31] {
+            let mut value = with(json!({"iat":NOW,"nbf":NOW,"exp":NOW+600}));
+            value[field] = json!(NOW + offset);
+            assert_eq!(judged(&value).is_ok(), offset == 30, "{field} +{offset}");
+        }
+    }
+    assert_eq!(
+        judged(&with(json!({"iat":NOW+30,"nbf":NOW+30,"exp":NOW+630}))),
+        Ok(Verified {
+            expires_at: NOW + 630,
+            lifetime_secs: 600
+        })
+    );
+}
+
+#[test]
 fn a_token_from_the_future_is_not_valid_yet() {
     assert_eq!(
         judged(&with(
@@ -922,4 +940,16 @@ fn the_stage_actor_is_a_registered_automation_of_its_own() {
     // The role the stage command already carries (the dispatcher rule's
     // `platform-admin`); the door replaces the id and keeps the role.
     assert_eq!(row.role, "platform-admin");
+}
+
+/// The generation authority (credentials/generation.rs, 68e53553 slice 2)
+/// binds its policy to the broker stage's own bounds, so those bounds are
+/// public and expiry keeps no grace: a token expired by one second is
+/// refused exactly as before.
+#[test]
+fn the_stage_bounds_the_generation_policy_reads_are_public_and_expiry_has_no_grace() {
+    assert_eq!(super::EXPIRY_GRACE_SECS, 0);
+    assert_eq!(super::NOT_BEFORE_LEEWAY_SECS, 30);
+    assert_eq!(super::MAX_LIFETIME_SECS, 600);
+    assert!(judged(&with(json!({"iat":NOW-600,"nbf":NOW-600,"exp":NOW}))).is_err());
 }

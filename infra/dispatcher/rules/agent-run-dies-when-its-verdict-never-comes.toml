@@ -35,7 +35,8 @@ it. Backlog 87d1ae40 moved a handed run's wait off `building` (whose
 clock this mirrors) onto `verdict`, so without this a lost gate leaves
 the run open and its item's step held forever.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-09" }
 [[rule.do]]
 handler = "jobs.age_out_step"

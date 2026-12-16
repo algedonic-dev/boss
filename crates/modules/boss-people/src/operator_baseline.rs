@@ -270,6 +270,7 @@ pub fn bootstrap_admin_row(email: &str) -> Employee {
         status: Some("active".to_string()),
         certifications: Vec::new(),
         annual_salary_cents: None,
+        stations: None,
     }
 }
 

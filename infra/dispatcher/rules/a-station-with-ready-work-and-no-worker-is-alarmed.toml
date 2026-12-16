@@ -1,0 +1,21 @@
+[[rule]]
+name = "a-station-with-ready-work-and-no-worker-is-alarmed"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+why = """
+Design 4677de82 Q4, backlog 529d849b. Watch drafting hourly. If its oldest
+eligible ready step has waited four hours, its load has no active step,
+and the station's complete four-hour flow shows no departures, file one
+alarm for the platform owner. A later reading of work moving withdraws it.
+Unread load or flow cannot raise or withdraw an alarm.
+
+Until stations declare staffing rules, enroll only the measured drafting
+queue. Folding already has a batch-offer rule and probe-shed declares an
+equipment executor. This watch is explicit data so an unconfigured station
+does not become an alarm on deployment. Update the enrollments when
+staffing rules are published.
+"""
+schedule = { cadence = "hourly", anchor_date = "2026-12-08" }
+[[rule.do]]
+handler = "jobs.station_dead_end_alarm"
+args = { station = "\"drafting\"", hours = "4" }

@@ -24,12 +24,28 @@
 # never typed there, so a proof cannot vouch for a layout the gate does
 # not use.
 #
-# TWO SUBSTITUTIONS, ONE FROM A CALLER. $GATE_PROOF_NODE is the verb's
+# FOUR SUBSTITUTIONS, ONE FROM A CALLER. $GATE_PROOF_NODE is the verb's
 # node, filled in by the script after the estate registry and the cluster
 # have agreed it is a worker; nothing else here comes from a caller.
 # $GATE_PROOF_IMAGE is the gate container's image, read by the script off
 # the line after `- name: gate` in gate-runner.yaml in the same checkout
 # (backlog dafb35b4), so the digest the gate pins lives in one file.
+# $GATE_PROOF_CLAIM and $GATE_PROOF_DISK are the node's
+# `[[station.gate_hosts]]` row in infra/platform/stations/gates.toml
+# (design f0a10a23 D1, backlog 739d417d): the claim a gate on that node
+# mounts and the kind of disk it is, read there by the script and never
+# taken from a caller, so a kind has one home and a packet cannot choose
+# which judgement its volume gets.
+#
+# TWO DISK KINDS, ONE JUDGEMENT EACH. `dedicated` (w-1's own gate
+# drive) must be OFF the node's EPHEMERAL: on it, the drive is not
+# mounted and a gate would write the install disk. `shared-scratch` (a
+# directory on the node's build-scratch filesystem, w-4's, David's
+# option A of 2026-12-09) must be ON it: that is where the node's Talos
+# config makes the directory, and run.sh's shared-scratch guard compares
+# the same two devices (car 4). Either way the marker names the kind it
+# proved, `disk=<kind>`, so a marker cannot vouch for the other kind's
+# layout (review 04c0bcca F2).
 #
 # A FIXED NAME. The name is gate-volume-proof, so the API server itself
 # refuses a second proof while one stands (AlreadyExists). A FINISHED one
@@ -101,10 +117,12 @@ spec:
           env:
             - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: GATE_HOST_DISK, value: "$GATE_PROOF_DISK"}
           command: ["/bin/bash", "-c"]
           # THE PROOF, in the order that makes it one: read the devices,
           # refuse before writing anything if the seed and the runs
-          # directory are two filesystems or either is EPHEMERAL's; write
+          # directory are two filesystems, or the runs directory is
+          # EPHEMERAL's (dedicated) or is not (shared-scratch); write
           # a file as the gate's identity and read its owner back;
           # reflink it from the seed into the runs directory and compare;
           # print df; and only then write the marker, by rename, and read
@@ -122,6 +140,7 @@ spec:
               MARKER="$RUNS/.gate-volume"
               NODE="${NODE_NAME:-}"
               POD="${POD_NAME:-}"
+              DISK="${GATE_HOST_DISK:-}"
               WROTE=""
               # A refusal after the marker was written takes it away again:
               # its absence stops gates, an unproven one would let them run.
@@ -132,13 +151,21 @@ spec:
                   exit 1
               }
               [ -n "$NODE" ] && [ -n "$POD" ] || no "NODE_NAME or POD_NAME is not set — the marker could not say where it was proven"
-              say "running as uid $(id -u) gid $(id -g) on node $NODE, pod $POD"
+              case "$DISK" in
+                  dedicated | shared-scratch) ;;
+                  *) no "GATE_HOST_DISK is '$DISK', not dedicated or shared-scratch — the node's gate host row names the kind this proof judges, and none reached it" ;;
+              esac
+              say "running as uid $(id -u) gid $(id -g) on node $NODE, pod $POD, disk $DISK"
               d_s=$(stat -c %d "$SEED") || no "cannot read the device of $SEED"
               d_r=$(stat -c %d "$RUNS") || no "cannot read the device of $RUNS"
               d_e=$(stat -c %d "$EPHEMERAL") || no "cannot read the device of $EPHEMERAL"
               say "devices gate-seed=$d_s gate-runs=$d_r etc-hosts(EPHEMERAL)=$d_e"
               [ "$d_s" = "$d_r" ] || no "$SEED (device $d_s) and $RUNS (device $d_r) are on different filesystems — the gate volume is not one mount, and the seeding copy could not be a reflink"
-              [ "$d_r" != "$d_e" ] || no "$RUNS is on the same filesystem as $EPHEMERAL (device $d_e), the pod's EPHEMERAL — the gate volume is not mounted on $NODE, and a gate here would write the install disk"
+              if [ "$DISK" = shared-scratch ]; then
+                  [ "$d_r" = "$d_e" ] || no "$RUNS (device $d_r) is not on the node's scratch filesystem, $EPHEMERAL's (device $d_e) — a shared-scratch gate directory is made there by $NODE's Talos config, so this claim is some other disk"
+              else
+                  [ "$d_r" != "$d_e" ] || no "$RUNS is on the same filesystem as $EPHEMERAL (device $d_e), the pod's EPHEMERAL — the gate volume is not mounted on $NODE, and a gate here would write the install disk"
+              fi
               fstype=$(stat -f -c %T "$RUNS") || no "cannot read the filesystem type of $RUNS"
               source=$(df -P "$RUNS" | awk 'NR == 2 { print $1 }')
               say "filesystem $fstype on ${source:-an unread source}"
@@ -153,7 +180,7 @@ spec:
               say "wrote as 65534:1500, cp --reflink=always seed to runs succeeded, cmp equal"
               df -h "$SEED" "$RUNS" | sed "s|^|$ME: df: |"
               if [ -f "$MARKER" ]; then say "the previous marker read: $(cat "$MARKER")"; fi
-              line="proven $(date -u +%Y-%m-%dT%H:%M:%SZ) node=$NODE device=$d_r fstype=$fstype source=${source:-unread} pod=$POD"
+              line="proven $(date -u +%Y-%m-%dT%H:%M:%SZ) node=$NODE disk=$DISK device=$d_r fstype=$fstype source=${source:-unread} pod=$POD"
               printf '%s\n' "$line" > "$MARKER.$POD" || no "cannot write $MARKER.$POD"
               mv -f "$MARKER.$POD" "$MARKER" || no "cannot rename the marker into place at $MARKER"
               WROTE=1
@@ -167,6 +194,7 @@ spec:
           volumeMounts:
             - {name: gate-disk, mountPath: /gate-seed, subPath: seed}
             - {name: gate-disk, mountPath: /gate-runs, subPath: runs}
+      # The node's own claim, from its gate host row: `gate` on w-1.
       volumes:
         - name: gate-disk
-          persistentVolumeClaim: {claimName: gate}
+          persistentVolumeClaim: {claimName: $GATE_PROOF_CLAIM}

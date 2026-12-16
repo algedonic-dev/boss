@@ -49,6 +49,18 @@ pub enum JobsError {
     },
     #[error("station selection refused: {0}")]
     SelectionConflict(String),
+    /// A new builder claim refused by the declared downstream feed, full
+    /// or unread, judged inside the claim transaction (22d20e93). Typed so
+    /// the claim doors answer it as a JSON 409 with the feed's numbers
+    /// (review 181512c5 F1). Nothing is written; the step stays ready.
+    #[error("{0}")]
+    FeedRefused(crate::station_feed::FeedRefusal),
+    /// Every candidate of a station pull was withheld for urgent work the
+    /// puller holds ([`crate::urgent_first::WithheldPull`]). Nothing is
+    /// written; the claim-next door answers it with its own body, so a
+    /// pull can tell it from an empty station and from every conflict.
+    #[error("{0}")]
+    WithheldForUrgent(crate::urgent_first::WithheldPull),
     #[error("station calendar conflict: {existing:?}")]
     SelectionCalendarConflict {
         existing: Vec<boss_core::calendar::Reservation>,
@@ -443,6 +455,8 @@ pub(crate) fn validate_job_list_request(
 /// Optional filters for listing jobs.
 #[derive(Debug, Clone, Default)]
 pub struct JobFilter {
+    /// Internal review-history selection by dispatch edge or recorded review car.
+    pub review_car: Option<String>,
     /// Absolute inclusive completion frontier over ANY actual step.
     /// Applied before count and pagination; unrelated to the domain
     /// clock, admission date, step title/slug or Job close date.
@@ -508,6 +522,24 @@ pub struct JobFilter {
     /// its own `total`.
     pub terminal: Option<bool>,
     pub priority: Option<Priority>,
+    /// Keep only packets whose priority NUMBER is inside this inclusive
+    /// `(floor, ceiling)`; a floor above its ceiling keeps nothing.
+    /// ANDed with `priority`.
+    ///
+    /// Why it exists (backlog 9ca42fe5, design 67f17da0 D1-D3): a band
+    /// is a contiguous range over the number, and `priority` asks for
+    /// one exact value, so the top board's outranks read asked for
+    /// `emergency` and then `urgent` and never fetched a 750, which is
+    /// Critical. The board asks for each flagged band's floor and
+    /// ceiling ([`crate::outranks::outranking_ranges`]). Postgres
+    /// compares `jobs.priority_number`.
+    ///
+    /// A plain pair, not a `RangeInclusive` (review b6a8944d F1): an
+    /// iterator range carries an `exhausted` flag its endpoints do not
+    /// show, so Postgres, reading the endpoints, listed the 800s for an
+    /// exhausted `800..=800` that in-memory's `contains` kept empty.
+    /// Two numbers hold no state either adapter can read differently.
+    pub priority_range: Option<(u16, u16)>,
     pub owner_id: Option<String>,
     /// Filter by subject reference (e.g., device serial, account id).
     pub subject_id: Option<String>,
@@ -1503,6 +1535,104 @@ pub(crate) fn node_declared_event_with_disk(
 /// overloads pass no events (test-path ergonomics).
 #[async_trait]
 pub trait JobsRepository: Send + Sync {
+    /// Commit a resolved station acceptance after its route has been authorized.
+    ///
+    /// The caller retains one push ID for retries of the same acceptance.
+    /// An active station without a declaration has no frame to write. The
+    /// activation edge must wait for frame-aware completion and routing.
+    async fn admit_station_frame_at(
+        &self,
+        _job: &JobId,
+        _station_id: &str,
+        _push_id: uuid::Uuid,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<Option<crate::station_frames::FramePushed>, JobsError> {
+        Err(JobsError::Storage(
+            "station frame admission is unsupported by this adapter".into(),
+        ))
+    }
+
+    /// RETURN the packet's open station frame once `terminal_step_id`, a
+    /// completed terminal of that frame's pinned protocol, has completed
+    /// (backlog 074cb7c8, design ac03ddee D4). In one transaction: the
+    /// frame's other open steps are skipped, the pinned protocol's return
+    /// contract judges the pop (`station_returns::plan_frame_return`), and
+    /// the skips' events and the pop are staged together, so a refusal
+    /// leaves the frame exactly as it was.
+    ///
+    /// The parent station's live route for the outcome is applied in the
+    /// same transaction: a child station is admitted, and a `return` row
+    /// returns the parent's own frame when its terminal asks for nothing
+    /// more (design a46cd727). Otherwise the packet stands at the parent,
+    /// and the completed terminal names why (`held_for_parent_route`).
+    ///
+    /// `Ok(None)` when the step is no terminal of any frame on the packet.
+    /// A retry for the terminal a frame already returned through reads
+    /// that pop and writes nothing; another terminal of a returned frame,
+    /// or an outer frame while one admitted after it is open, is refused.
+    /// An adapter that cannot admit frames holds none, so it answers
+    /// `Ok(None)`.
+    async fn return_station_frame_at(
+        &self,
+        _job: &JobId,
+        _terminal_step_id: StepId,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<Option<crate::station_frames::FramePopped>, JobsError> {
+        Ok(None)
+    }
+
+    /// The packet's station frames, replayed from its frame events in
+    /// admission order, returned ones included — the stack the frame
+    /// writers judge, read in one snapshot. The step door's frame
+    /// readiness pass reads it (backlog e922df39). An adapter that cannot
+    /// admit frames holds none, so it answers an empty stack, exactly as
+    /// its `return_station_frame_at` answers `None`.
+    async fn station_frames(
+        &self,
+        _job: &JobId,
+    ) -> Result<Vec<crate::station_frames::StationFrame>, JobsError> {
+        Ok(Vec::new())
+    }
+
+    /// The open packets standing at `parent` because a child returned
+    /// there and no route moved them on: the pop read no live route set
+    /// for the parent, or one with no row for its outcome (design
+    /// a46cd727 points 3 and 4). A route publication moves none of them;
+    /// its answer names them, read after it commits. At most
+    /// `station_frames::STANDING_READ_BOUND` candidates are read, and
+    /// `read_whole` says whether that was all of them. An adapter that
+    /// cannot admit frames holds none, so it answers none, read whole,
+    /// as its `station_frames` answers an empty stack.
+    async fn standing_without_route(
+        &self,
+        _parent: &str,
+    ) -> Result<crate::station_frames::StandingAtParent, JobsError> {
+        Ok(crate::station_frames::StandingAtParent {
+            packets: Vec::new(),
+            read_whole: true,
+        })
+    }
+
+    /// HAND A PACKET TO A STATION (074cb7c8): `step`, a ready
+    /// `at-station` step, hands its packet to the station it names. In
+    /// one transaction the station's frame is admitted under a push id
+    /// derived from the step (`hand_off_push_id`) and the step goes
+    /// active, recording `frame_id` and `station`; a retry answers the
+    /// recorded frame and writes nothing. A station that cannot take it
+    /// (no `admits_with`, a declared trust boundary, retired, or an
+    /// admission refusal) answers `Refused`, recorded on the step as
+    /// `admission_refused`, and the step stays ready.
+    async fn hand_off_to_station_at(
+        &self,
+        _job: &JobId,
+        _step: StepId,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::station_frames::HandOff, JobsError> {
+        Err(JobsError::Storage(
+            "a station hand-off is unsupported by this adapter".into(),
+        ))
+    }
+
     /// Read the active row and the newest bounded page in one snapshot.
     /// The optional cursor bounds the history page, independently of the active row.
     async fn operating_rule_lineage(
@@ -1523,6 +1653,20 @@ pub trait JobsRepository: Send + Sync {
     ) -> Result<crate::resource_occupancy::Reading, JobsError> {
         Err(JobsError::Storage(
             "current reservation ledger read unsupported".into(),
+        ))
+    }
+
+    /// Read the station line and pool ledger for a prospective run.
+    /// This does not reserve resources or record a wait.
+    async fn observe_dispatch_demands(
+        &self,
+        _bill: &crate::resources::ResourceBill,
+        _metadata: &serde_json::Value,
+        _holder: &str,
+        _station: Option<&str>,
+    ) -> Result<Vec<crate::flow_resources::Demand>, JobsError> {
+        Err(JobsError::Storage(
+            "dispatch capacity read unsupported".into(),
         ))
     }
     async fn bind_resource_identity_at(
@@ -1953,6 +2097,45 @@ pub trait JobsRepository: Send + Sync {
         self.set_priority_at(id, to, why, stamp).await
     }
 
+    /// The whole priority door (backlog 227e8b8a): the move
+    /// [`Self::set_priority_expecting_at`] makes, plus the bundle parent
+    /// the moved packet waits on, raised in the SAME write when
+    /// [`crate::priority::parent_must_rise`] holds on both rows as they
+    /// stand under the write's locks — to `to`, never lower than it was,
+    /// with its own `priority_changes` record naming the member
+    /// ([`crate::priority::parent_why`]) and its own JOB_UPDATED state
+    /// event, partitioned as the parent's row. `expected` guards the
+    /// member only.
+    ///
+    /// `parent` is the bundle parent the CALLER was authorised to raise
+    /// (the door matched Update against the parent's row). A move whose
+    /// parent must rise and is not the one named refuses whole with
+    /// [`JobsError::JobChanged`] on the member: nothing is written on
+    /// either row, and the caller re-reads and re-judges. Naming a
+    /// parent obliges nothing: one that need not rise is not written.
+    ///
+    /// Locks are taken in ONE fixed order — by id, over every row the
+    /// write may touch — so a member move cannot deadlock against a
+    /// concurrent move of its parent. [`Self::set_priority_at`] and
+    /// [`Self::set_priority_expecting_at`] are this call naming no parent.
+    async fn set_priority_raising_parent_at(
+        &self,
+        id: &JobId,
+        to: boss_core::job::Priority,
+        why: &str,
+        expected: Option<&crate::priority::PriorityExpectation>,
+        parent: Option<&JobId>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::priority::PriorityMove, JobsError> {
+        if parent.is_some() {
+            return Err(JobsError::Storage(
+                "adapter cannot raise a bundle parent in a priority write".into(),
+            ));
+        }
+        self.set_priority_expecting_at(id, to, why, expected, stamp)
+            .await
+    }
+
     /// Atomically test exact key presence/value, apply and retain the
     /// actor-bound idempotency receipt and full state event. A replay
     /// returns its ORIGINAL receipt even after the row moves.
@@ -2040,6 +2223,40 @@ pub trait JobsRepository: Send + Sync {
         stamp: &boss_core::publisher::EventStamp,
         markers: &(dyn for<'j> Fn(&'j Job) -> Vec<boss_core::event::Event> + Send + Sync),
     ) -> Result<Option<Job>, JobsError>;
+
+    /// Accept an evidence-only run's receipt in ONE transaction (backlog
+    /// dd49f300, design a0951d90 Q1): `building` completes with result
+    /// `evidence-only` and the `evidence-recorded` terminal completes
+    /// carrying the receipt, with their events and the release of what
+    /// `building` held, or nothing is written.
+    ///
+    /// Judged on rows no other writer can move before the commit: the
+    /// exact parent claim, the run, its steps and its pinned protocol.
+    /// Delivery evidence is counted AFTER the run's row is locked, and
+    /// every write that links a packet to a run takes that row first
+    /// (backlog ea0b576b), so no link can land between the
+    /// count and the receipt. A source that did not answer refuses as
+    /// `DeliveryUnread`; it is never read as no delivery.
+    ///
+    /// The exact request again answers the receipt it was given, however
+    /// the parent or the run has moved since. Another request for a run
+    /// already accepted is a conflict. The parent is read and never
+    /// written: its wait, holder and edge stand, and its return is a
+    /// separate act (design a0951d90 Q2, Q3). The run stays open; its
+    /// caller settles it as any completed terminal is settled.
+    ///
+    /// This judges no caller: whoever exposes it authenticates the actor
+    /// in `stamp`. An adapter without it refuses.
+    async fn accept_evidence_receipt_at(
+        &self,
+        request: &crate::agent_runs::evidence_only::AcceptanceRequest,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::agent_runs::evidence_only::Acceptance, JobsError> {
+        let _ = (request, stamp);
+        Err(JobsError::Storage(
+            "evidence receipt acceptance is unsupported by this adapter".into(),
+        ))
+    }
 
     /// Admit a delayed rule's child under its intent's guard, in ONE
     /// transaction (backlog 84a010cb, car 3; design f1d66249): the
@@ -2203,7 +2420,8 @@ pub trait JobsRepository: Send + Sync {
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<(Job, usize), JobsError>;
 
-    /// Every machine the estate declares.
+    /// Every machine the estate declares, in byte order by primary role
+    /// and node ID. Each machine's declared roles are also in byte order.
     ///
     /// Declaring a machine is a change to the TREE that converges
     /// (infra/estate/estate.toml), never a hand write: until backlog
@@ -2332,6 +2550,30 @@ pub trait JobsRepository: Send + Sync {
         job_id: &JobId,
         limit: i64,
     ) -> Result<Vec<boss_core::event::Event>, JobsError>;
+
+    /// Number of distinct packets whose full state history names this agent run
+    /// as their builder. Includes events that have committed but await relay.
+    /// A storage backend without that history cannot establish a zero.
+    async fn count_builder_history(
+        &self,
+        _kind: &str,
+        _run: &JobId,
+        _partition: Partition,
+        _deadline: tokio::time::Instant,
+    ) -> Result<i64, JobsError> {
+        Err(JobsError::Storage("builder history unavailable".into()))
+    }
+
+    /// The run's row and what the log says of its status, read in ONE
+    /// snapshot, for [`crate::agent_runs::closure`] to judge. `None` when
+    /// there is no such packet. An adapter without a log refuses.
+    async fn closure_history(
+        &self,
+        _run: &JobId,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Option<crate::agent_runs::closure::ClosureHistory>, JobsError> {
+        Err(JobsError::Storage("status history unavailable".into()))
+    }
 
     /// Exact immutable receipt read; a bounded recent page cannot prove
     /// an old completion's provenance. Adapters without a log refuse.
@@ -2681,6 +2923,24 @@ pub trait JobsRepository: Send + Sync {
             .await
     }
 
+    /// Correct one legacy alias reservation on the founder's approval
+    /// (backlog c3e83668, [`crate::release_reservation`]). In ONE
+    /// transaction: the approval and the car's review step read under
+    /// their locks, judged by [`crate::release_reservation::decide`], and
+    /// the reservation moved with the immutable first record that spends
+    /// the approval. A refusal and a replay write nothing. An adapter
+    /// without that transaction refuses, and is never made to grow one.
+    async fn correct_release_reservation_at(
+        &self,
+        ask: &crate::release_reservation::Ask,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::release_reservation::Outcome, JobsError> {
+        let _ = (ask, stamp);
+        Err(JobsError::Storage(
+            "adapter cannot correct a release reservation in one transaction".into(),
+        ))
+    }
+
     /// Claim a ready step for an actor — the Ready→Active
     /// compare-and-set (queue-visibility Q2, in the decision record). Succeeds only while
     /// the step is `ready` and unassigned; a re-claim by the current
@@ -2746,6 +3006,29 @@ pub trait JobsRepository: Send + Sync {
         ))
     }
 
+    /// Store `receipt`, an Empty original
+    /// ([`crate::station_claim::empty_pull`]), as the original for
+    /// `request_id`, with `event` conserving it, in one transaction (design
+    /// ecc45bb1 Q1, item 2ae53ee2). A request that already has an original
+    /// keeps it: the stored original is returned and nothing is written,
+    /// so the caller judges a replay against what the store holds.
+    ///
+    /// `ingress` is the pull's own, when it has one: the write spends what
+    /// is left of its budget and no more, and one that cannot start its
+    /// COMMIT in time is refused with nothing stored (review 0f96725c F4).
+    async fn record_empty_pull(
+        &self,
+        ingress: Option<&crate::station_claim::AuthenticatedSelectionIngress>,
+        request_id: uuid::Uuid,
+        receipt: crate::station_claim::SelectionReceipt,
+        event: boss_core::event::Event,
+    ) -> Result<crate::station_claim::SelectionReceipt, JobsError> {
+        let _ = (ingress, request_id, receipt, event);
+        Err(JobsError::Storage(
+            "adapter does not support durable station selection".into(),
+        ))
+    }
+
     /// Optional real native read owner, including current-scope original replay.
     /// None means this adapter does not supply that owner; no copied transport
     /// response can be turned into a native authority witness.
@@ -2770,6 +3053,19 @@ pub trait JobsRepository: Send + Sync {
         station: &str,
     ) -> Result<Option<crate::station_claim::NativeAuthorityObservation>, JobsError> {
         let _ = (ingress, request_id, station);
+        Ok(None)
+    }
+
+    /// Every open packet `scope` admits with its steps, each row with the
+    /// version it was read at, so the claim can tell under its locks which
+    /// of them moved since (backlog 312c9917). None means this adapter
+    /// keeps no row versions: the caller reads the population through the
+    /// list, and the claim reads all of it again.
+    async fn prepared_population(
+        &self,
+        scope: &JobScope,
+    ) -> Result<Option<crate::selection_population::PreparedPopulation>, JobsError> {
+        let _ = scope;
         Ok(None)
     }
 
@@ -2939,6 +3235,15 @@ pub trait JobsRepository: Send + Sync {
 
     async fn list_steps(&self, job_id: &JobId) -> Result<Vec<Step>, JobsError>;
 
+    /// Open agent-run headers and building claims from one storage
+    /// snapshot. The station feed may request the whole population only.
+    /// Adapters without this observation report it as unread.
+    async fn open_feed_runs(&self) -> Result<Vec<crate::station_feed::OpenFeedRun>, JobsError> {
+        Err(JobsError::Storage(
+            "atomic feed run observation is unsupported by this adapter".into(),
+        ))
+    }
+
     /// All steps belonging to the distinct requested packets, ordered by
     /// packet id then step order. Missing packets contribute no rows; a
     /// failed read remains an error. Adapters can replace the compatible
@@ -2958,8 +3263,10 @@ pub trait JobsRepository: Send + Sync {
     /// Open, workable steps for an executor — the pull side of the
     /// "human-powered state machine" dispatcher. Returns steps whose
     /// status is `Ready | Active` AND that are either assigned to
-    /// `assignee_id` OR unassigned with a `metadata.authority_role`
-    /// in `roles` (claimable by role). Only steps on `Open` Jobs.
+    /// `assignee_id` or match a `metadata.authority_role` in `roles`
+    /// while unassigned or active. An active peer match is visible to
+    /// the workforce. A ready step assigned to a peer is excluded.
+    /// Pass no roles for a personal assignment read. Only steps on `Open` Jobs.
     /// `limit` caps the result.
     ///
     /// The default impl scans open Jobs + their steps in Rust — correct

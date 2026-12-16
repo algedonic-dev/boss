@@ -53,8 +53,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use boss_jobs::car::PROOF_ENVIRONMENT_REFUSAL;
 use boss_jobs::probe::{CAR_CONVERGED_AT_VAR, CAR_MERGE_REF_VAR};
 use serde_json::{Value, json};
+
+#[path = "prove_probe_key_sample.rs"]
+mod probe_key_sample;
+#[path = "prove_path_sample.rs"]
+mod probe_path_sample;
 
 /// The step this verb fills. Job step titles come from the registry, so
 /// a rename there is a rename here — pinned the same way `boss park`
@@ -1156,10 +1162,6 @@ pub(crate) fn environment_attempt_json(
     a
 }
 
-/// The car key that holds the latest environment refusal, beside
-/// `proof_attempt` rather than inside it.
-pub(crate) const PROOF_ENVIRONMENT_REFUSAL: &str = "proof_environment_refusal";
-
 /// WHAT A REFUSAL WRITES ON THE CAR — the metadata PATCH, as a pure
 /// function of the car (backlog 2e1f609e, review 2d0043ad F2).
 ///
@@ -1536,6 +1538,33 @@ fn execute_gated(
     no_token: Result<crate::door_env::NoTokenInReach>,
     marker: Option<&Path>,
 ) -> Result<Outcome> {
+    execute_gated_with_sample(probe, shell, no_token, marker, false).map(|(outcome, _)| outcome)
+}
+
+fn execute_unattended_probe(
+    probe: &str,
+    shell: &Shell,
+    unverified: Option<String>,
+) -> Result<(Outcome, Option<Value>)> {
+    if let Some(cause) = unverified {
+        return not_run(cause).map(|outcome| (outcome, None));
+    }
+    execute_gated_with_sample(
+        probe,
+        shell,
+        crate::door_env::NoTokenInReach::new(),
+        probe_account_marker().as_deref(),
+        true,
+    )
+}
+
+fn execute_gated_with_sample(
+    probe: &str,
+    shell: &Shell,
+    no_token: Result<crate::door_env::NoTokenInReach>,
+    marker: Option<&Path>,
+    sample_keys: bool,
+) -> Result<(Outcome, Option<Value>)> {
     // Car-written text runs below: no machine token in reach of it, at
     // EITHER door, and not by the shell's own `strip` — removing the
     // directory's name falls back to boss-core's default, where a host
@@ -1692,13 +1721,24 @@ fn execute_gated(
             stderr.push_str(&format!("[boss prove: {notice}]\n"));
         }
     }
-    Ok(Outcome {
+    let outcome = Outcome {
         exit,
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr,
         missing_tools: missing_tools(&caught),
         timing: Some(timing),
-    })
+    };
+    // The completed attempt's verdict and reader log are frozen before
+    // sampling. An advisory read cannot become part of either input.
+    let sample = if sample_keys
+        && exit == NOT_YET_EXIT
+        && matches!(verdict(probe, &outcome, None), Verdict::NotYet { .. })
+    {
+        probe_key_sample::for_attempt(probe, &outcome, shell, reader.as_ref(), &no_token)
+    } else {
+        None
+    };
+    Ok((outcome, sample))
 }
 
 /// What `timeout(1)` exits when the command it ran did not finish.
@@ -3390,8 +3430,28 @@ pub(crate) enum Eligible {
     /// `--recheck` re-runs a probe already recorded on the car and
     /// writes nothing, so a finished car is a legitimate target — which
     /// is the whole reason [`crate::sor_client::all_cars_at`] pages over closed
-    /// cars instead of filtering `status=open` at the API.
+    /// cars instead of filtering `status=open` at the API. `--replace`
+    /// appends beside the record rather than over it, so it is one too
+    /// ([`eligible_for`]).
     AnyStatus,
+}
+
+/// Which cars this invocation may resolve to.
+///
+/// `--recheck` writes nothing, and `--replace` writes nothing OVER the
+/// record: it appends to the car's `reproof` list and leaves the step
+/// and its original proof as they were. So both may name a finished
+/// car. Before backlog 90f6ede0 only `--recheck` could, which left a
+/// closed, merged car whose recorded probe can never pass (ff0eb3bb,
+/// cd58450a, 9b0a8ed7, e9cdc638) holding that proof forever — and
+/// seven W41 cars carrying a better probe under an invented dated key
+/// that no reader of the step sees and nothing re-runs.
+pub(crate) fn eligible_for(recheck: bool, replace: bool) -> Eligible {
+    if recheck || replace {
+        Eligible::AnyStatus
+    } else {
+        Eligible::Live
+    }
 }
 
 /// The car's `status` as the jobs API spelled it, or `"?"` when the row
@@ -3480,7 +3540,8 @@ pub(crate) fn find_car<'a>(
             "no car for {given:?} that can take a proof — every match is finished:{}\n\n\
              A closed or cancelled car is done, and recording a new proof on one would be \
              writing to a terminal. Use --recheck to re-run the probe already recorded on \
-             it, or name the car that carries this work now.",
+             it, --replace to record a better probe beside its proof, or name the car that \
+             carries this work now.",
             listed(&matched)
         ),
         0 => bail!(
@@ -3514,7 +3575,22 @@ pub(crate) fn proven_step(car: &Value, replace: bool) -> Result<&Value> {
             )
         })?;
 
-    match step.get("status").and_then(Value::as_str) {
+    // A FINISHED CAR TAKES A REPLACEMENT ONLY BESIDE A COMPLETED PROOF
+    // (backlog 90f6ede0). [`eligible_for`] lets `--replace` name a closed
+    // car because a replacement sits beside a frozen proof; one closed
+    // with its `proven` step still open was never proven, and a reproof
+    // there would read as the proof it never had.
+    let step_status = step.get("status").and_then(Value::as_str);
+    if !boss_jobs::car::is_open(car) && step_status != Some("completed") {
+        bail!(
+            "this car is {}, and its `{PROVEN}` step is {} — a finished car takes a \
+             replacement only beside a completed proof, and this one was never proven",
+            status_of(car),
+            step_status.unwrap_or("?"),
+        );
+    }
+
+    match step_status {
         // --replace WITH NOTHING TO REPLACE (backlog 251dba77, measured
         // 2026-09-11). The flag's write path appends to `reproof` in JOB
         // metadata and never touches the step, because a COMPLETED step
@@ -3604,19 +3680,27 @@ pub(crate) struct Recorded {
     pub source: Source,
 }
 
+/// The newest `reproof` entry, when it carries a proof — the one entry
+/// [`recorded_probe_for`] reads in preference to the step. ONE copy of
+/// that precedence: `boss prove --sweep` reads the same entry for the
+/// claim (`verified`) and date (`recorded_at`) that proof was recorded
+/// with, because judging a reproof's probe against the original step's
+/// claim judges a pair nobody recorded (review b515302c B2).
+pub(crate) fn newest_reproof(car: &Value) -> Option<&Value> {
+    car.get("metadata")
+        .and_then(|m| m.get("reproof"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .filter(|last| last.get("proof").is_some())
+}
+
 /// Read back a recorded proof so `--recheck` can re-run it.
 pub(crate) fn recorded_probe_for(car: &Value, step: &Value) -> Result<Recorded> {
     // A REPLACEMENT SUPERSEDES THE ORIGINAL, and is read in preference
     // to it — the same precedence `regate_receipt` has over a stale
     // gate receipt. The original stays on the step; this is which proof
     // `--recheck` should be re-running, not which one happened.
-    if let Some(last) = car
-        .get("metadata")
-        .and_then(|m| m.get("reproof"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.last())
-        && let Some(p) = last.get("proof")
-    {
+    if let Some(p) = newest_reproof(car).and_then(|last| last.get("proof")) {
         return read_proof(p);
     }
     if recorded_proof_on(step).is_some() {
@@ -3869,6 +3953,8 @@ fn probe_registration_patch(
     let mut patch = json!({
         boss_jobs::car::PROOF_PROBE: probe,
         boss_jobs::car::PROOF_EXPECT: expect,
+        // Manual registration supplies no sample for its explicit probe.
+        boss_jobs::car::PROOF_PROBE_UNPRODUCED: Value::Null,
         "proof_probe_verified": meaning,
     });
     patch[format!("proof_probe_registration_{registration}")] = json!({
@@ -3937,7 +4023,7 @@ pub(crate) async fn record_probe(
         .ok_or_else(|| anyhow::anyhow!("registered probe patch is not an object"))?;
     if expected
         .iter()
-        .any(|(key, value)| actual.get(key) != Some(value))
+        .any(|(key, value)| actual.get(key) != (!value.is_null()).then_some(value))
     {
         bail!("registered probe readback differs; no execution or proof was claimed");
     }
@@ -4251,7 +4337,9 @@ impl Shell {
 
 /// The proven step, by slug first and title second — the twin's read,
 /// and the one the arrival handler uses to decide a car is probe-able.
-fn proven_step_unattended(car: &Value) -> Option<&Value> {
+/// `boss prove --sweep` reads it too, so the sweep judges the step this
+/// door would prove (design acadeac5).
+pub(crate) fn proven_step_unattended(car: &Value) -> Option<&Value> {
     let steps = car.get("steps").and_then(Value::as_array)?;
     steps
         .iter()
@@ -4615,8 +4703,8 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
         println!("boss prove: NOT YET {short} — {why}");
         std::process::exit(NOT_YET_EXIT)
     }
-    let o = match unverified.map_or_else(|| execute_with(&probe, &shell), not_run) {
-        Ok(o) => o,
+    let (o, key_sample) = match execute_unattended_probe(&probe, &shell, unverified) {
+        Ok(result) => result,
         // The host refused the probe's environment: recorded on the car
         // as a NOT YET naming the host and the cause, so the hourly
         // recheck retries it and the shed shows it — never red, and
@@ -4717,12 +4805,20 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
     };
     let prior = car.pointer("/metadata/proof_attempt");
     let attempt = attempt_json(&probe, Some(&expect), &o, &here, &actor, &at, &why, prior);
-    let attempt = with_wait_observed(attempt, &car, &shell, prior, &at);
+    let mut attempt = with_wait_observed(attempt, &car, &shell, prior, &at);
+    if matches!(verdict, Verdict::NotYet { .. } | Verdict::NotProven(_))
+        && (0..TIMEOUT_EXIT).contains(&o.exit)
+    {
+        let paths = probe_path_sample::observe(&probe, &shell);
+        if !paths.is_empty() {
+            attempt[boss_jobs::car::PROOF_ATTEMPT_PATHS_READ] = json!(paths);
+        }
+    }
     crate::sor_client::api(
         &http,
         reqwest::Method::PATCH,
         &format!("/api/jobs/{car_id}/metadata"),
-        Some(json!({ boss_jobs::car::PROOF_ATTEMPT: attempt })),
+        Some(unattended_attempt_patch(attempt, key_sample)),
     )
     .await
     .map_err(|e| {
@@ -4757,6 +4853,13 @@ pub(crate) async fn run_unattended(car_id: &str, now: chrono::DateTime<chrono::U
         }
     );
     std::process::exit(unattended_exit(&verdict))
+}
+
+fn unattended_attempt_patch(mut attempt: Value, key_sample: Option<Value>) -> Value {
+    if let Some(sample) = key_sample {
+        attempt[boss_jobs::car::PROOF_ATTEMPT_UNPRODUCED] = sample;
+    }
+    json!({ boss_jobs::car::PROOF_ATTEMPT: attempt })
 }
 
 /// What the worker that would run this probe says of its own tree, asked
@@ -4892,17 +4995,14 @@ pub(crate) async fn run_at(
             reader = boss_jobs::probe::SOR_READER,
         );
     }
-    // `--recheck` RE-RUNS a recorded probe and writes nothing, so a
-    // finished car is a legitimate target for it and for nothing else.
-    // Every other path records a proof, which a closed or cancelled car
-    // cannot take — so those are not candidates, and naming them as
-    // "open" is what sent an operator after a dead twin (0a58827d).
-    let eligible = if recheck {
-        Eligible::AnyStatus
-    } else {
-        Eligible::Live
-    };
-    let car = find_car(&cars, car_ref, eligible)?;
+    // `--recheck` RE-RUNS a recorded probe and writes nothing, and
+    // `--replace` appends a better one BESIDE the frozen proof (backlog
+    // 90f6ede0), so a finished car is a legitimate target for those two
+    // and for nothing else. Every other path records a FIRST proof, which
+    // a closed or cancelled car cannot take — so those are not
+    // candidates, and naming them as "open" is what sent an operator
+    // after a dead twin (0a58827d).
+    let car = find_car(&cars, car_ref, eligible_for(recheck, replace))?;
     let car_id = car
         .get("id")
         .and_then(Value::as_str)
@@ -5688,7 +5788,8 @@ mod tests {
     #[test]
     fn registering_a_probe_retains_prior_intent_and_never_records_a_verdict() {
         let car = json!({"id":"c0ffee12", "kind":"ship-a-change", "status":"open",
-            "metadata":{"merged":"true", "proof_event":"actual native event", "proof_probe":"old", "proof_expect":"old-expect"},
+            "metadata":{"merged":"true", "proof_event":"actual native event", "proof_probe":"old", "proof_expect":"old-expect",
+                boss_jobs::car::PROOF_PROBE_UNPRODUCED: [{"kind":"maintenance-forge-converge", "key":"exit_status", "sampled":40}]},
             "steps":[{"title":PROVEN,"status":"ready"}]});
         let original = car.clone();
         let patch = probe_registration_patch(
@@ -5714,6 +5815,10 @@ mod tests {
             "actual native event"
         );
         assert_eq!(patch["proof_probe"], "boss-sor-read /api/jobs/known");
+        assert_eq!(
+            patch.get(boss_jobs::car::PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null),
+        );
         for state in ["pending", "completed", "skipped"] {
             let mut bad = car.clone();
             bad["steps"][0]["status"] = json!(state);
@@ -6672,6 +6777,10 @@ mod tests {
             e.contains("--recheck"),
             "names what a closed car can do: {e}"
         );
+        assert!(
+            e.contains("--replace"),
+            "both things it can do (90f6ede0): {e}"
+        );
     }
 
     /// `--recheck` re-runs a probe already recorded on the car, which is
@@ -6681,6 +6790,37 @@ mod tests {
     fn a_recheck_can_still_name_a_closed_car() {
         let cars = vec![car_at("538775dd-bbb", "feat/x", "closed")];
         assert!(find_car(&cars, "feat/x", Eligible::AnyStatus).is_ok());
+    }
+
+    /// THE DEFECT (backlog 90f6ede0). Cars ff0eb3bb, cd58450a, 9b0a8ed7
+    /// and e9cdc638 are closed and merged, each with a recorded probe
+    /// that can never pass, and `--replace` — the door that records a
+    /// better probe BESIDE a frozen proof, never over it — refused every
+    /// one, because a finished car was a candidate for `--recheck` alone.
+    /// A replacement appends to `reproof`; the step and its original
+    /// proof are untouched, so a finished car IS its candidate.
+    #[test]
+    fn a_replacement_can_name_a_closed_car() {
+        let cars = vec![car_at("538775dd-bbb", "feat/x", "closed")];
+        assert_eq!(eligible_for(false, true), Eligible::AnyStatus);
+        assert!(find_car(&cars, "feat/x", eligible_for(false, true)).is_ok());
+        // A first proof still takes a live car only; a recheck takes any.
+        assert_eq!(eligible_for(false, false), Eligible::Live);
+        assert_eq!(eligible_for(true, false), Eligible::AnyStatus);
+    }
+
+    /// A finished car takes a replacement ONLY beside a completed proof:
+    /// one closed with its `proven` step still open was never proven, and
+    /// a reproof there would read as a proof nobody recorded.
+    #[test]
+    fn a_finished_car_takes_a_replacement_only_beside_a_completed_proof() {
+        let mut c = car_at("538775dd-bbb", "feat/x", "closed");
+        c["steps"][0]["metadata"] = json!({"proof": "{\"exit\":0,\"probe\":\"true\"}"});
+        let e = proven_step(&c, true).unwrap_err().to_string();
+        assert!(e.contains("closed"), "names the car's status: {e}");
+        assert!(e.contains("ready"), "and the step's: {e}");
+        c["steps"][0]["status"] = json!("completed");
+        assert!(proven_step(&c, true).is_ok());
     }
 
     /// A listing is not homogeneous, so one collective word cannot
@@ -8838,6 +8978,91 @@ ugrep: warning: complete\": No such file or directory\n";
         shell
     }
 
+    #[test]
+    fn the_unattended_attempt_patch_keeps_the_recorded_sample() {
+        let attempt = json!({"exit": 75, "not_yet": true, "waits_on_exit": 1});
+        let samples = [
+            Some(json!([{"kind": "ops-request", "key": "at", "sampled": 40}])),
+            Some(json!([])),
+            Some(json!([{"kind": "ops-request", "key": null, "sampled": 0}])),
+            None,
+        ];
+        for sample in samples {
+            let patch = unattended_attempt_patch(attempt.clone(), sample.clone());
+            let recorded = &patch[boss_jobs::car::PROOF_ATTEMPT];
+            assert_eq!(
+                recorded.get(boss_jobs::car::PROOF_ATTEMPT_UNPRODUCED),
+                sample.as_ref()
+            );
+            assert_eq!(recorded["exit"], attempt["exit"]);
+            assert_eq!(recorded["not_yet"], attempt["not_yet"]);
+            assert_eq!(recorded["waits_on_exit"], attempt["waits_on_exit"]);
+        }
+    }
+
+    #[test]
+    fn the_unattended_key_sample_reuses_the_attempts_reader_without_changing_its_verdict() {
+        use crate::probe_reader::fixture;
+        let upstream = fixture::serve(|seen| {
+            fixture::accepts_route("reader.current").route(
+                "/api/jobs",
+                axum::routing::get(move |request: axum::extract::Request| {
+                    let seen = seen.clone();
+                    async move {
+                        let diagnostic = request
+                            .uri()
+                            .query()
+                            .is_some_and(|query| query.contains("order=newest"));
+                        seen.lock().unwrap().push((
+                            request.method().to_string(),
+                            request.uri().to_string(),
+                            request.headers().clone(),
+                        ));
+                        if diagnostic {
+                            return (reqwest::StatusCode::FORBIDDEN, axum::Json(Value::Null));
+                        }
+                        (reqwest::StatusCode::OK, axum::Json(json!({"data": []})))
+                    }
+                }),
+            )
+        });
+        let held = tempfile::tempdir().unwrap();
+        let credential = fixture::credential(held.path(), fixture::VALUE, 0o600);
+        let shell = reader_shell(&upstream.base, &credential, "");
+        let probe = "boss-sor-read '/api/jobs?kind=maintenance-forge-converge&limit=40' | jq '.data[].metadata.exit_status'; echo 'not yet: waiting for converge'; exit 75";
+        let (outcome, sample) = execute_gated_with_sample(
+            probe,
+            &shell,
+            crate::door_env::NoTokenInReach::new(),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            verdict(probe, &outcome, Some("EXPECTED")),
+            Verdict::NotYet { .. }
+        ));
+        let logged = outcome.timing.unwrap().reads;
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].status, Some(200));
+        assert_eq!(
+            sample,
+            Some(json!([{"kind": "maintenance-forge-converge", "key": null, "sampled": 0}]))
+        );
+        let seen = upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[1].1,
+            "/api/jobs?kind=maintenance-forge-converge&order=newest&limit=40&full=true"
+        );
+        assert!(seen.iter().all(|(_, _, headers)| {
+            headers
+                .get(boss_core::machine_token::HEADER)
+                .and_then(|h| h.to_str().ok())
+                == Some(fixture::VALUE)
+        }));
+    }
+
     /// N5 (review 991bb439), THE WHOLE DOOR AGAINST A GATE THAT ENFORCES
     /// — the reviewer's first measurement, in the tree. Every fixture
     /// before this reported, and the estate's gates enforce at row C of
@@ -9464,7 +9689,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         else {
             panic!("not a prove");
         };
-        assert_eq!(car, "c0ffee12");
+        assert_eq!(car.as_deref(), Some("c0ffee12"));
         assert!(!from_car);
         assert!(
             probe.is_some() && expect.is_some() && verified.is_some(),
@@ -10856,7 +11081,9 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             .expect("run_unattended");
         assert_eq!(door.matches("api_presenting_runner(").count(), 1, "{door}");
         assert_eq!(prod.matches("api_presenting_runner(").count(), 1);
-        let ran = door.find("execute_with(").expect("the probe runs");
+        let ran = door
+            .find("execute_unattended_probe(")
+            .expect("the probe runs");
         let read = door
             .find("runner_credential()")
             .expect("the credential is read");
@@ -11633,9 +11860,14 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
     }
 
-    /// Every site in non-test source where a door runs a car's probe —
-    /// `match [prove::]execute_with(&probe, &shell)` — as (the function
-    /// it sits in, the `Door::` its refusal arm names). A door that went
+    fn is_probe_execution_line(line: &str) -> bool {
+        line.contains("execute_with(&probe, &shell)")
+            || line.contains("execute_unattended_probe(&probe, &shell, unverified)")
+    }
+
+    /// Every site in non-test source where a door runs a car's probe,
+    /// as the function it sits in and the `Door::` its refusal arm names.
+    /// A door that went
     /// back to `?` or a bare call has no `match` and no Door, and the
     /// bare-call count below names it.
     fn door_sites() -> Vec<(String, String, String)> {
@@ -11644,7 +11876,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             let prod = src.split("#[cfg(test)]").next().unwrap_or("");
             let lines: Vec<&str> = prod.lines().collect();
             for (i, l) in lines.iter().enumerate() {
-                if !l.contains("execute_with(&probe, &shell)") {
+                if !is_probe_execution_line(l) {
                     continue;
                 }
                 let func = lines[..i]
@@ -12548,7 +12780,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             let prod = src.split("#[cfg(test)]").next().unwrap_or("");
             let lines: Vec<&str> = prod.lines().collect();
             for (i, l) in lines.iter().enumerate() {
-                if !l.contains("execute_with(&probe, &shell)") {
+                if !is_probe_execution_line(l) {
                     continue;
                 }
                 let door = lines[i..lines.len().min(i + 40)]

@@ -184,6 +184,44 @@ fn questions_always_require_review_and_complete_resolutions_before_fold() {
     }
 }
 
+/// A design that replaces an answer another design recorded reaches its
+/// fold only through an answer of its own (backlog d47d28d0). The
+/// declaration rides the question that asks for it (`replaces`, written by
+/// `boss design --replaces`), so a hand-filed packet carrying one and the
+/// bypass flag is still held: e7da3143 folded unasked because it carried
+/// neither.
+#[test]
+fn a_design_that_replaces_a_recorded_answer_folds_only_after_its_own_is_recorded() {
+    let replacing = json!([{"anchor": "Q1", "title": "Where do incidents stand?",
+        "proposal": "Operations.", "replaces": [{
+            "design": "4c92860f-b0dd-4bac-8306-d002ed3d1d8a", "anchor": "q2-incident-sweep",
+            "answered_by": "emp-david", "answered_at": "2026-12-10T03:43:15Z"}]}]);
+    let (spec, job, mut steps) = routed(Some(json!("true")), replacing.clone());
+    assert_eq!(status(&steps, "fold"), StepStatus::Pending);
+    assert_eq!(status(&steps, "review"), StepStatus::Ready);
+    let review = steps
+        .iter_mut()
+        .find(|s| s.spec_slug.as_deref() == Some("review"))
+        .unwrap();
+    assert_eq!(
+        review.metadata["questions"], replacing,
+        "the declaration reaches the review step"
+    );
+    let unanswered =
+        StepRegistry::validate_authored_fields(&review.fields, &review.metadata).unwrap_err();
+    assert!(
+        unanswered
+            .iter()
+            .any(|e| e.field == "resolutions" && e.message.contains("Q1")),
+        "a review with no answer does not complete: {unanswered:?}"
+    );
+    review.metadata["resolutions"] = json!([{"anchor": "Q1", "decision": "Operations."}]);
+    StepRegistry::validate_authored_fields(&review.fields, &review.metadata).unwrap();
+    review.status = StepStatus::Completed;
+    reevaluate(&spec, &mut steps, &job.subject, &job.metadata);
+    assert_eq!(status(&steps, "fold"), StepStatus::Ready);
+}
+
 #[test]
 fn only_the_explicit_string_flag_bypasses_even_an_empty_question_list() {
     for flag in [None, Some(json!("false")), Some(json!(true))] {

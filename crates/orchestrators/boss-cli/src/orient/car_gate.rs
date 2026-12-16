@@ -220,7 +220,7 @@ mod tests {
             async move { one }
         })
         .await;
-        carried_items(&cars, &reads).whole[ITEM].clone()
+        carried_items(&cars, &reads, &[]).whole[ITEM].clone()
     }
 
     fn page(rows: &[Value]) -> anyhow::Result<Option<Value>> {
@@ -315,7 +315,7 @@ mod tests {
         assert!(state.contains("read without metadata"), "{state}");
         // And a caller that read no gates does not claim one.
         let cars = [at_its_gate("active", json!({ "gate_run": RUN }))];
-        let state = &carried_items(&cars, &GateReads::new()).whole[ITEM];
+        let state = &carried_items(&cars, &GateReads::new(), &[]).whole[ITEM];
         assert!(state.contains("its gate-runs were not read"), "{state}");
     }
 
@@ -341,7 +341,7 @@ mod tests {
         assert!(reads.is_empty());
         for (car, at) in [(building, "Build it"), (parked, "Open for review")] {
             assert_eq!(
-                carried_items(&[car], &reads).whole[ITEM],
+                carried_items(&[car], &reads, &[]).whole[ITEM],
                 format!("IN FLIGHT (car {BRANCH} at {at})")
             );
         }

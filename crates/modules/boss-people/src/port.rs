@@ -50,7 +50,36 @@ pub fn refuse_malformed(emp: &Employee) -> Result<(), PeopleError> {
             "skill `{twice}` is listed twice"
         )));
     }
+    // A seat names a station (design 59728673 D4): blank names none, and
+    // a station listed twice is one seat written two ways. The agents
+    // registry refuses both on its `stations` for the same reason.
+    let mut seated = std::collections::BTreeSet::new();
+    for station in emp.stations.iter().flatten() {
+        if station.trim().is_empty() {
+            return Err(PeopleError::Conflict(
+                "a seat names no station: `stations` holds a blank name".into(),
+            ));
+        }
+        if !seated.insert(station.as_str()) {
+            return Err(PeopleError::Conflict(format!(
+                "station `{station}` is listed twice in `stations`"
+            )));
+        }
+    }
     Ok(())
+}
+
+/// The row an update stores: the body, except that a body which does
+/// not state `stations` keeps the seats `held` already has (design
+/// 59728673 D4, the agents registry's rule). Both adapters write
+/// through this, so a PUT from a client that predates the key — the
+/// people form, an import — never unseats anyone.
+pub fn keeping_seats(emp: &Employee, held: Option<&Employee>) -> Employee {
+    let mut next = emp.clone();
+    if next.stations.is_none() {
+        next.stations = held.and_then(|h| h.stations.clone());
+    }
+    next
 }
 
 /// An update names its row twice — the id it is called with and the

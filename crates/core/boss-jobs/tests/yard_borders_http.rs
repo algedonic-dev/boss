@@ -142,6 +142,7 @@ fn app_over(
                 firing_id: "dispatcher:auto-park-on-gate-green:evt-1".into(),
                 fired_on: "jobs.gate.green".into(),
                 fired_at: t("2026-09-19T11:00:00Z"),
+                executed_by: None,
             },
         )]));
     let stations = Arc::new(boss_jobs::InMemoryStations::new());

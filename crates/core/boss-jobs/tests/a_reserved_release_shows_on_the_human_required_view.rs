@@ -197,6 +197,8 @@ async fn held_car(jobs: &InMemoryJobs, n: u128, c: Car) -> (Uuid, Uuid, StepId) 
     step.id = StepId::new();
     step.spec_slug = Some("review".into());
     step.status = c.review_status;
+    // The reviewer holds the review, as `boss dispatch` leaves it.
+    step.assignee_id = Some("agent-codex".into());
     step.metadata = md;
     jobs.add_step_at(&step, t(NOW), &[]).await.unwrap();
     jobs.create_job_at(
@@ -420,5 +422,187 @@ async fn a_reserved_agent_release_stays_out_of_the_human_required_view() {
             json!([]),
             "a release reserved for {releaser} is absent from human work"
         );
+    }
+}
+
+/// `who`'s queue as `GET /api/jobs/assignments?assignee_id=` answers it.
+async fn queue(app: &Router, who: &str) -> Vec<Value> {
+    let uri = format!("/api/jobs/assignments?assignee_id={who}");
+    let body = call(app, "agent-codex", "GET", &uri, None).await;
+    let rows = body["data"].as_array().unwrap().clone();
+    assert_eq!(body["total"], rows.len(), "the total counts every row");
+    rows
+}
+
+/// THE RELEASER'S OWN QUEUE CARRIES IT TOO (backlog ee9a627a). On
+/// 2026-12-15 car 7e0a5c09 stood RELEASE-reviewed and reserved for
+/// emp-david, and his assignments named nothing: the review step is
+/// assigned to its reviewer. The row is that step, with the act's words
+/// under `owned_wait`, judged as the door judges it.
+#[tokio::test]
+async fn a_reserved_release_is_in_its_releasers_assignments_and_nobody_elses() {
+    let (app, jobs) = app();
+    let (car, run, review) = held_car(&jobs, 1, Car::reserved()).await;
+    let (unreserved, _, _) = held_car(
+        &jobs,
+        2,
+        Car {
+            mark: json!({}),
+            ..Car::reserved()
+        },
+    )
+    .await;
+
+    let david = queue(&app, "emp-david").await;
+    assert_eq!(david.len(), 1, "an unreserved hold adds nothing: {david:?}");
+    let row = &david[0];
+    assert_eq!(row["job_id"], json!(car.to_string()));
+    assert_eq!(row["step"]["id"], json!(review.to_string()));
+    assert_eq!(
+        row["step"]["assignee_id"], "agent-codex",
+        "the reviewer's assignment is served as it stands"
+    );
+    let wait = &row["owned_wait"];
+    assert_eq!(wait["owner"], "emp-david");
+    assert_eq!(wait["car"], json!(car.to_string()));
+    assert_eq!(
+        wait["release"],
+        json!({"waits_on": "release", "verdict": "release", "head": H1, "hold": HOLD,
+               "review": run.to_string(), "since": "2026-11-20T11:00:00Z", "refusal": null})
+    );
+    let on = wait["on"].as_str().unwrap();
+    for named in ["your release", "RELEASE", "11111111", HOLD] {
+        assert!(on.contains(named), "the words name {named}: {on}");
+    }
+
+    // The reviewer keeps both reviews, as plain rows.
+    let reviewer = queue(&app, "agent-codex").await;
+    let held: std::collections::BTreeSet<_> =
+        reviewer.iter().map(|r| r["job_id"].to_string()).collect();
+    assert_eq!(
+        held,
+        [car, unreserved]
+            .map(|c| json!(c.to_string()).to_string())
+            .into()
+    );
+    assert!(
+        reviewer.iter().all(|r| r.get("owned_wait").is_none()),
+        "{reviewer:?}"
+    );
+    for other in ["emp-other", "agent-claude-b", "platform-admin"] {
+        assert_eq!(queue(&app, other).await, Vec::<Value>::new(), "{other}");
+    }
+
+    // The strict personal read — the website's and orient's — carries it.
+    let own = call(
+        &app,
+        "emp-david",
+        "GET",
+        "/api/jobs/assignments?for=me&held=own&limit=1000&offset=0",
+        None,
+    )
+    .await;
+    assert_eq!(own["total"], 1, "{own}");
+    assert_eq!(own["data"][0]["owned_wait"], *wait);
+
+    // Released through the one door, it leaves on the next read.
+    call(
+        &app,
+        "emp-david",
+        "POST",
+        &format!("/api/jobs/{car}/release"),
+        Some(json!({"review": run.to_string(), "hold": {"reason": HOLD, "sha": H1}})),
+    )
+    .await;
+    assert_eq!(queue(&app, "emp-david").await, Vec::<Value>::new());
+}
+
+/// Before a RELEASE stands at the held head the car still waits on
+/// somebody else first, and the row says whom: it never reads as ready.
+#[tokio::test]
+async fn a_reserved_release_with_no_verdict_at_its_head_says_what_it_waits_on_first() {
+    let (app, jobs) = app();
+    for (n, why, waits_on, c) in [
+        (
+            1,
+            "no verdict yet",
+            "review",
+            Car {
+                verdict: "",
+                reviewed_sha: "",
+                ..Car::reserved()
+            },
+        ),
+        (
+            2,
+            "a RELEASE at an old head",
+            "review",
+            Car {
+                reviewed_sha: H2,
+                ..Car::reserved()
+            },
+        ),
+        (
+            3,
+            "CHANGES at the held head",
+            "repair",
+            Car {
+                verdict: "changes",
+                ..Car::reserved()
+            },
+        ),
+    ] {
+        let (car, _, _) = held_car(&jobs, n, c).await;
+        let rows = queue(&app, "emp-david").await;
+        let row = rows
+            .iter()
+            .find(|r| r["job_id"] == json!(car.to_string()))
+            .unwrap_or_else(|| panic!("{why}: {rows:?}"));
+        let wait = &row["owned_wait"];
+        assert_eq!(wait["release"]["waits_on"], waits_on, "{why}: {wait}");
+        assert_eq!(wait["release"]["since"], Value::Null, "{why}: {wait}");
+        assert!(
+            wait["on"].as_str().unwrap().contains(" first"),
+            "{why}: {wait}"
+        );
+    }
+    let (done, _, _) = held_car(
+        &jobs,
+        4,
+        Car {
+            review_status: StepStatus::Completed,
+            ..Car::reserved()
+        },
+    )
+    .await;
+    let (folded, _, _) = held_car(
+        &jobs,
+        5,
+        Car {
+            mark: json!({boss_jobs::car::RELEASER: "emp-david",
+                         boss_jobs::car_fold::FOLDED_INTO: Uuid::from_u128(0xca01).to_string()}),
+            ..Car::reserved()
+        },
+    )
+    .await;
+    // Reserved for an agent: that agent's door, never a person's list,
+    // and no second row on its own.
+    let (agents, _, _) = held_car(
+        &jobs,
+        6,
+        Car {
+            mark: json!({boss_jobs::car::RELEASER: "agent-claude-b"}),
+            ..Car::reserved()
+        },
+    )
+    .await;
+    assert_eq!(queue(&app, "agent-claude-b").await, Vec::<Value>::new());
+    let ids: Vec<_> = queue(&app, "emp-david")
+        .await
+        .iter()
+        .map(|r| r["job_id"].clone())
+        .collect();
+    for absent in [done, folded, agents] {
+        assert!(!ids.contains(&json!(absent.to_string())), "{ids:?}");
     }
 }

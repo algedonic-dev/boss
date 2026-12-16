@@ -10,6 +10,8 @@ use std::path::Path;
 const CACHE_LIMIT: usize = 256 * 1024;
 const STATE_LIMIT: usize = 32 * 1024;
 
+pub(crate) mod publication;
+
 /// Supported account/format verification stays inside the private broker;
 /// private provider output must never become a diagnostic. No native verifier
 /// or enrollment selector is installed by this source checkpoint.
@@ -114,6 +116,23 @@ impl super::verification::PrivateRenewal for FileRenewal {
         })
         .await
     }
+    async fn quarantine(&mut self) -> Result<(), CacheError> {
+        self.filesystem(|store, lease| {
+            if store.state()? == State::Quarantined(lease.clone()) {
+                return Ok(());
+            }
+            let _: Result<(), CacheError> = super::quarantine(lease, store);
+            if store.state()? == State::Quarantined(lease.clone()) {
+                Ok(())
+            } else {
+                Err(CacheError::Unavailable)
+            }
+        })
+        .await
+    }
+}
+#[async_trait::async_trait]
+impl super::verification::PrivateOriginals for FileRenewal {
     async fn input(&mut self) -> Result<Vec<u8>, CacheError> {
         self.filesystem(|store, lease| {
             if store.state()? != State::Leased(lease.clone()) {
@@ -131,9 +150,11 @@ impl super::verification::PrivateRenewal for FileRenewal {
     async fn retain(&mut self, phase: &'static str, bytes: &[u8]) -> Result<(), CacheError> {
         if ![
             "original",
+            "keys",
             "access-before",
             "refresh-intent",
             "refresh-response",
+            "replacement-keys",
             "access-after",
             "replacement",
         ]
@@ -147,26 +168,7 @@ impl super::verification::PrivateRenewal for FileRenewal {
             if store.state()? != State::Leased(lease.clone()) {
                 return Err(CacheError::Conflict);
             }
-            retain_once(
-                &store.root,
-                &format!("renew-{}-{phase}.private", lease.nonce),
-                &bytes,
-                store.owner,
-            )
-        })
-        .await
-    }
-    async fn quarantine(&mut self) -> Result<(), CacheError> {
-        self.filesystem(|store, lease| {
-            if store.state()? == State::Quarantined(lease.clone()) {
-                return Ok(());
-            }
-            let _: Result<(), CacheError> = super::quarantine(lease, store);
-            if store.state()? == State::Quarantined(lease.clone()) {
-                Ok(())
-            } else {
-                Err(CacheError::Unavailable)
-            }
+            store.retain_private(&format!("renew-{}-{phase}.private", lease.nonce), &bytes)
         })
         .await
     }
@@ -252,6 +254,26 @@ fn retain_once(root: &File, name: &str, bytes: &[u8], owner: u32) -> Result<(), 
     }
 }
 
+/// A lock file is created only with its store: in a private directory that
+/// holds nothing yet. One missing from a store with contents is lost custody,
+/// and a new file there would be a second lock beside a live owner's.
+fn create_lock(root: &File) -> Result<File, CacheError> {
+    for entry in rustix::fs::Dir::read_from(root).map_err(|_| CacheError::Unavailable)? {
+        let entry = entry.map_err(|_| CacheError::Unavailable)?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            return Err(CacheError::Unavailable);
+        }
+    }
+    let lock = open_file(
+        root,
+        "lease.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+    )?;
+    lock.sync_all().map_err(|_| CacheError::Unavailable)?;
+    root.sync_all().map_err(|_| CacheError::Unavailable)?;
+    Ok(lock)
+}
+
 /// The trusted collector opens a fixed retained mount after the controller
 /// established exact run/Job/Pod/container and terminal evidence. This pins
 /// its directory descriptor; no worker-supplied pathname or metadata proof
@@ -322,6 +344,9 @@ impl RetainedMount {
 }
 
 /// One exclusive OS lock and durable generation CAS; no expiry unlock.
+/// Every state read and private write checks that `lease.lock` still names the
+/// descriptor this store holds, so an owner whose lock was removed or replaced
+/// stops instead of writing beside a second owner.
 /// The IPC adapter runs filesystem operations on the blocking pool.
 pub(crate) struct FileStore<V: PrivateVerifier> {
     root: File,
@@ -346,7 +371,10 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
     }
     pub(crate) fn open(path: &Path, owner: u32, verifier: V) -> Result<Self, CacheError> {
         let root = private_directory(path, owner)?;
-        let lock = open_file(&root, "lease.lock", OFlags::RDWR | OFlags::CREATE)?;
+        let lock = match open_file(&root, "lease.lock", OFlags::RDWR) {
+            Ok(lock) => lock,
+            Err(_) => create_lock(&root)?,
+        };
         let metadata = lock.metadata().map_err(|_| CacheError::Unavailable)?;
         if !metadata.is_file()
             || metadata.uid() != owner
@@ -356,7 +384,7 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
             return Err(CacheError::Unavailable);
         }
         lock.try_lock().map_err(|_| CacheError::Unavailable)?;
-        Ok(Self {
+        let store = Self {
             root,
             owner,
             _lock: crate::file_lock::FileLock::held(lock),
@@ -364,12 +392,35 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
             verifier,
             #[cfg(test)]
             fail_after_rename: false,
-        })
+        };
+        store.check_lock()?;
+        Ok(store)
+    }
+    fn check_lock(&self) -> Result<(), CacheError> {
+        let held = self._lock.metadata().map_err(|_| CacheError::Unavailable)?;
+        let named = open_file(&self.root, "lease.lock", OFlags::RDONLY)?
+            .metadata()
+            .map_err(|_| CacheError::Unavailable)?;
+        if !named.is_file()
+            || named.uid() != self.owner
+            || named.mode() & 0o777 != 0o600
+            || named.nlink() != 1
+            || (named.dev(), named.ino()) != (held.dev(), held.ino())
+        {
+            return Err(CacheError::Unavailable);
+        }
+        Ok(())
+    }
+    fn retain_private(&self, name: &str, bytes: &[u8]) -> Result<(), CacheError> {
+        self.check_lock()?;
+        retain_once(&self.root, name, bytes, self.owner)?;
+        self.check_lock()
     }
     pub(crate) fn attach_retained(&mut self, retained: RetainedCache) {
         self.retained = Some(retained);
     }
     pub(super) fn state(&self) -> Result<State, CacheError> {
+        self.check_lock()?;
         serde_json::from_slice(&read_private(
             &self.root,
             "state.json",
@@ -426,7 +477,7 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(CacheError::Unavailable);
         }
-        retain_once(&self.root, name, bytes, self.owner)?;
+        self.retain_private(name, bytes)?;
         if read_private(&self.root, name, self.owner, 16 * 1024 * 1024)? != bytes {
             return Err(CacheError::Unavailable);
         }
@@ -540,14 +591,9 @@ impl<V: PrivateVerifier + 'static> Store for FileStore<V> {
         let transaction = uuid::Uuid::new_v4();
         let witness = serde_json::to_vec(&serde_json::json!({"expected":expected,"next":next}))
             .map_err(|_| CacheError::InvalidBinding)?;
-        retain_once(
-            &self.root,
-            &format!("transition-{transaction}.json"),
-            &witness,
-            self.owner,
-        )?;
+        self.retain_private(&format!("transition-{transaction}.json"), &witness)?;
         let temporary = format!("state-{transaction}.pending");
-        retain_once(&self.root, &temporary, &raw, self.owner)?;
+        self.retain_private(&temporary, &raw)?;
         renameat(&self.root, &temporary, &self.root, "state.json")
             .map_err(|_| CacheError::Unavailable)?;
         self.root.sync_all().map_err(|_| CacheError::Unavailable)?;
@@ -573,23 +619,16 @@ impl<V: PrivateVerifier + 'static> Store for FileStore<V> {
         if bytes.len() > CACHE_LIMIT {
             return Err(CacheError::InvalidBinding);
         }
-        retain_once(
-            &self.root,
-            &format!("collected-{}.auth", lease.nonce),
-            &bytes,
-            self.owner,
-        )?;
+        self.retain_private(&format!("collected-{}.auth", lease.nonce), &bytes)?;
         let witness = CollectionWitness {
             lease: lease.clone(),
             generation: lease.nonce.to_string(),
             sha256: crate::launch_controller::hash(&bytes),
             bytes: bytes.len() as u64,
         };
-        retain_once(
-            &self.root,
+        self.retain_private(
             &format!("collected-{}.json", lease.nonce),
             &serde_json::to_vec(&witness).map_err(|_| CacheError::InvalidBinding)?,
-            self.owner,
         )?;
         Ok(Renewed {
             issuer: lease.installed.issuer.clone(),
@@ -702,6 +741,202 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_missing_lease_lock_is_lost_custody_and_is_never_recreated() {
+        let (root, store) = seeded();
+        std::fs::remove_file(root.join("lease.lock")).unwrap();
+        assert!(
+            FileStore::open(&root, store.owner, FixtureVerifier).is_err(),
+            "a second owner opened beside the live one"
+        );
+        assert!(!root.join("lease.lock").exists());
+        assert_eq!(
+            store.state(),
+            Err(CacheError::Unavailable),
+            "the first owner stops too: its lock no longer has a name"
+        );
+    }
+
+    #[test]
+    fn a_lock_replaced_during_verification_refuses_before_any_state_write() {
+        struct ReplacesLock(std::path::PathBuf);
+        impl PrivateVerifier for ReplacesLock {
+            fn verify(&mut self, bytes: &[u8], _: &str) -> Result<Vec<u8>, CacheError> {
+                let replacement = self.0.join("replacement.lock");
+                std::fs::write(&replacement, b"").unwrap();
+                std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                std::fs::rename(replacement, self.0.join("lease.lock")).unwrap();
+                Ok(bytes.to_vec())
+            }
+        }
+        let (root, store) = seeded();
+        let initial = store.state().unwrap();
+        let State::Ready(installed) = initial.clone() else {
+            panic!("fixture Ready")
+        };
+        let next = State::Leased(Lease {
+            installed,
+            run: uuid::Uuid::new_v4().to_string(),
+            nonce: uuid::Uuid::new_v4(),
+            binding: None,
+        });
+        let before = std::fs::read(root.join("state.json")).unwrap();
+        let mut store = store.with_verifier(ReplacesLock(root.clone()));
+        assert_eq!(
+            store.compare_swap(&initial, &next),
+            Err(CacheError::Unavailable)
+        );
+        assert_eq!(std::fs::read(root.join("state.json")).unwrap(), before);
+        assert!(!names(&root).iter().any(|n| n.starts_with("transition-")));
+    }
+
+    fn names(root: &Path) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+    fn published_names(root: &Path) -> Vec<String> {
+        names(root)
+            .into_iter()
+            .filter(|n| n.starts_with("publication-") || n.starts_with("generation-"))
+            .collect()
+    }
+
+    #[test]
+    fn publication_stages_only_the_exact_collected_generation_and_keeps_lease() {
+        let (root, mut store) = seeded();
+        let lease = collected(&mut store);
+        assert_eq!(
+            store.stage_publication(&lease),
+            Err(CacheError::Conflict),
+            "a bound lease that was never collected has nothing to publish"
+        );
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        let held = store.state().unwrap();
+        for change in 0..4 {
+            let mut foreign = lease.clone();
+            match change {
+                0 => foreign.nonce = uuid::Uuid::new_v4(),
+                1 => foreign.run = uuid::Uuid::new_v4().to_string(),
+                2 => foreign.installed.principal = "foreign".into(),
+                _ => foreign.binding = None,
+            }
+            assert_eq!(
+                store.stage_publication(&foreign),
+                Err(CacheError::InvalidBinding),
+                "change={change}"
+            );
+        }
+        assert_eq!(published_names(&root), Vec::<String>::new());
+
+        let request = store.stage_publication(&lease).unwrap();
+        assert_eq!(request.generation(), lease.nonce.to_string());
+        assert_eq!(store.state().unwrap(), held);
+        assert_eq!(store.stage_publication(&lease).unwrap(), request);
+        assert_eq!(
+            std::fs::read(root.join(format!("generation-{}.auth", lease.nonce))).unwrap(),
+            b"synthetic private cache"
+        );
+        let intent =
+            std::fs::read_to_string(root.join(format!("publication-{}.json", lease.nonce)))
+                .unwrap();
+        assert!(!intent.contains("synthetic private cache"));
+        std::fs::remove_file(root.join(format!("collected-{}.json", lease.nonce))).unwrap();
+        assert!(store.stage_publication(&lease).is_err());
+        assert_eq!(store.state().unwrap(), held);
+    }
+
+    #[test]
+    fn a_publication_receipt_survives_reply_loss_without_releasing_or_recreating_evidence() {
+        let (root, mut store) = seeded();
+        let lease = collected(&mut store);
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        let held = store.state().unwrap();
+        let original = store.publish(&lease).unwrap();
+        assert_eq!(original.generation(), lease.nonce.to_string());
+        let written = published_names(&root);
+        assert_eq!(store.publish(&lease).unwrap(), original);
+        assert_eq!(published_names(&root), written);
+        assert_eq!(store.state().unwrap(), held);
+
+        // Lost before the receipt was written: the same effect, one receipt.
+        let receipt = root.join(format!("publication-{}-receipt.json", lease.nonce));
+        let bytes = std::fs::read(&receipt).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        assert_eq!(store.publish(&lease).unwrap(), original);
+        assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
+
+        // After a restart, still this publication and still no availability.
+        drop(store);
+        let mut store =
+            FileStore::open(&root, rustix::process::geteuid().as_raw(), FixtureVerifier).unwrap();
+        assert_eq!(store.publish(&lease).unwrap(), original);
+        assert_eq!(store.state().unwrap(), held);
+
+        // Evidence missing beneath a receipt is refused and stays missing.
+        for name in [
+            format!("publication-{}-effect.json", lease.nonce),
+            format!("publication-{}.json", lease.nonce),
+            format!("generation-{}.auth", lease.nonce),
+        ] {
+            let path = root.join(&name);
+            let conserved = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(store.publish(&lease).is_err(), "{name}");
+            assert!(!path.exists(), "{name}");
+            assert_eq!(store.state().unwrap(), held);
+            retain_once(&store.root, &name, &conserved, store.owner).unwrap();
+            assert_eq!(store.publish(&lease).unwrap(), original);
+        }
+    }
+
+    /// The id_token a generation carries is short-lived, so a reply can be
+    /// lost for longer than the proof stays good. Before the receipt an
+    /// expired proof publishes nothing; after it the retained receipt answers.
+    #[test]
+    fn an_expired_proof_publishes_nothing_but_still_answers_a_retained_receipt() {
+        let (root, mut store) = seeded();
+        let lease = collected(&mut store);
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        let mut expired = store.with_verifier(AwaitingVerification);
+        assert_eq!(expired.publish(&lease), Err(CacheError::Unavailable));
+        assert_eq!(published_names(&root), Vec::<String>::new());
+
+        let mut store = expired.with_verifier(FixtureVerifier);
+        let original = store.publish(&lease).unwrap();
+        let mut expired = store.with_verifier(AwaitingVerification);
+        assert_eq!(expired.publish(&lease).unwrap(), original);
+    }
+
+    #[test]
+    fn a_changed_receipt_or_published_generation_is_refused_and_left_as_found() {
+        for name in ["receipt", "generation"] {
+            let (root, mut store) = seeded();
+            let lease = collected(&mut store);
+            super::super::finish(&lease, &terminal(), &mut store).unwrap();
+            store.publish(&lease).unwrap();
+            let path = root.join(match name {
+                "receipt" => format!("publication-{}-receipt.json", lease.nonce),
+                _ => format!("generation-{}.auth", lease.nonce),
+            });
+            std::fs::write(&path, b"changed").unwrap();
+            assert_eq!(store.publish(&lease), Err(CacheError::Conflict), "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"changed", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_verifier_that_answers_other_bytes_cannot_publish_them() {
+        let (root, mut store) = seeded();
+        let lease = collected(&mut store);
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        let mut store = store.with_verifier(ReplacementVerifier);
+        assert_eq!(store.publish(&lease), Err(CacheError::InvalidBinding));
+        assert_eq!(published_names(&root), Vec::<String>::new());
+    }
+
     struct ReplacementVerifier;
     impl PrivateVerifier for ReplacementVerifier {
         fn verify(&mut self, _: &[u8], _: &str) -> Result<Vec<u8>, CacheError> {
@@ -725,9 +960,11 @@ mod tests {
             b"synthetic private changed cache"
         );
     }
-    #[tokio::test]
-    async fn async_renewal_uses_the_owned_store_and_leaves_a_durable_unavailable_collection() {
-        let (mut expected, provider, bytes) = super::super::verification::tests::provider_fixture();
+    /// A store leased to a Job that has stopped and left `bytes` as its cache.
+    fn stopped_with(
+        expected: &mut super::super::verification::Expected,
+        bytes: &[u8],
+    ) -> (FileStore<AwaitingVerification>, Lease) {
         let (prepared, mut binding, running, _) = super::super::tests::fixture();
         expected.run = prepared.run.clone();
         binding.issuer = super::super::verification::ISSUER.into();
@@ -760,10 +997,60 @@ mod tests {
         // mode-bits-ok: private retained-volume fixture directory, never an executable file
         std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o700)).unwrap();
         let directory = private_directory(&mount, store.owner).unwrap();
-        retain_once(&directory, "auth.json", &bytes, store.owner).unwrap();
+        retain_once(&directory, "auth.json", bytes, store.owner).unwrap();
         store.attach_retained(
             RetainedCache::open(&mount, store.owner, &lease, &running, &terminal()).unwrap(),
         );
+        (store, lease)
+    }
+    /// Review 96ca2231 F1 (68e53553), through the owned store: a Job that ran
+    /// longer than the id_token it was given is collected like any other.
+    #[tokio::test]
+    async fn a_job_that_outlives_its_signed_identity_is_still_renewed_and_collected() {
+        let (mut expected, provider, bytes) = super::super::verification::tests::outlived_fixture();
+        let (store, lease) = stopped_with(&mut expected, &bytes);
+        let renewed =
+            super::super::verification::renew_store(&expected, &provider, store, lease.clone())
+                .await;
+        assert_eq!(renewed.as_ref().err(), None);
+        let mut store = renewed.unwrap();
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        assert!(matches!(store.state().unwrap(), State::Collected(owner, _) if owner == lease));
+        assert_ne!(store.original_collection(&lease).unwrap(), bytes);
+    }
+    /// The proof is made after the Job stopped, so its age counts from there
+    /// and not from the Job. One held past its own `exp` collects nothing; the
+    /// replacement it named stays retained for recovery.
+    #[tokio::test]
+    async fn a_proof_that_expires_before_collection_quarantines_and_keeps_the_replacement() {
+        let (mut expected, provider, bytes) = super::super::verification::tests::provider_fixture();
+        let (store, lease) = stopped_with(&mut expected, &bytes);
+        let mut store =
+            super::super::verification::renew_store(&expected, &provider, store, lease.clone())
+                .await
+                .unwrap();
+        super::super::verification::tests::expire(&mut store.verifier);
+        assert_eq!(
+            super::super::finish(&lease, &terminal(), &mut store),
+            Err(CacheError::Quarantined)
+        );
+        assert_eq!(store.state().unwrap(), State::Quarantined(lease.clone()));
+        assert!(store.original_collection(&lease).is_err());
+        assert_eq!(
+            read_private(
+                &store.root,
+                &format!("renew-{}-replacement.private", lease.nonce),
+                store.owner,
+                CACHE_LIMIT
+            )
+            .unwrap(),
+            store.verifier.replacement()
+        );
+    }
+    #[tokio::test]
+    async fn async_renewal_uses_the_owned_store_and_leaves_a_durable_unavailable_collection() {
+        let (mut expected, provider, bytes) = super::super::verification::tests::provider_fixture();
+        let (store, lease) = stopped_with(&mut expected, &bytes);
         let mut store =
             super::super::verification::renew_store(&expected, &provider, store, lease.clone())
                 .await
@@ -808,9 +1095,11 @@ mod tests {
         assert!(matches!(store.state().unwrap(), State::Collected(_, _)));
         for phase in [
             "original",
+            "keys",
             "access-before",
             "refresh-intent",
             "refresh-response",
+            "replacement-keys",
             "access-after",
             "replacement",
         ] {

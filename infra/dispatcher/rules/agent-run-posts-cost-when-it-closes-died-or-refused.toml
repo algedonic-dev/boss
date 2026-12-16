@@ -1,0 +1,18 @@
+[[rule]]
+name = "agent-run-posts-cost-when-it-closes-died-or-refused"
+why = """
+A CROSS-RECORD REACTOR (4f45f5ec): a run's completed outcome must reach
+the separate agent_runs cost ledger. The green-report rule posts a
+stored finish record when reported opens. A run that dies or is refused
+never opens reported, even when its handback reached the packet first.
+On 2026-12-10, 58 of 64 recent refused runs with stored finish records
+had no cost row. Post the stored record on its evidenced close through
+the same run-id keyed door, preserving measured or unknown usage.
+"""
+version = 2
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+on_event = "jobs.job.closed"
+when = 'kind = "agent-run" AND (outcome = "died" OR outcome = "refused")'
+[[rule.do]]
+handler = "jobs.complete_step_from_record"
+args = { kind = '"agent-run"', post_closed_outcomes = '"{\"died\":\"failed\",\"refused\":\"cancelled\"}"', post_to = '"/api/agent-runs"', post_record = '"finish_record"', post_id_key = '"run_id"', post_actor_step = '"building"', post_fill = '"{\"branch\":{\"step\":\"verdict\",\"from\":[\"/metadata/gate_run/branch\",\"/metadata/car/branch\"]}}"' }

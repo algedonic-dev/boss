@@ -1,0 +1,90 @@
+# ---------------------------------------------------------------------------
+# correct-a-release-reservation — the founder's passkey approval of
+# correcting ONE car's release reservation from an agent's alias to that
+# agent's own id (backlog c3e83668, design 2b3a267e Q1, approved
+# 2026-11-22 on packet 9885f815).
+#
+# WHY IT EXISTS. The release rule matches a reservation to a native id and
+# follows no alias from it to its owner (7c5487ae F2), so a car reserved
+# for an agent's login cannot be released, or reserved again, by that
+# agent under its own id. The server refuses new ones; this puts an old
+# one right, on the founder's word and once.
+#
+# THE PACKET IS THE APPROVAL, AND THE DOOR READS IT FROM THE RECORD. The
+# filer names the whole case, and `approve` carries those words, so the
+# passkey stamp, which binds step_shape_hash(title, metadata), signs
+# exactly them. `POST /api/jobs/{car}/release-reservation/corrections`
+# (boss_jobs::release_reservation, in the write's own transaction) writes
+# only when the approval is an approver's presence stamp over the step's
+# CURRENT shape, the car, its review step, the reservation, the hold, its
+# head and the step's version are still the ones named, the alias is
+# exactly one agent's and no person's, and `expires_at` has not passed.
+# Approving this protocol's design approved no correction: each needs its
+# own packet.
+#
+# WHERE THE WORDS COME FROM. `GET /api/jobs/{car}/steps/{review}/version`
+# serves the step and its `version` in one read; copy `releaser`, `hold`
+# and `hold_sha` from that same answer. Any write to the step after that
+# read makes the approval stale, and a new one is asked.
+#
+# NO STEP HERE WRITES THE CAR. The packet closes when the founder signs;
+# the correction is the door's, and its record names this packet. It is no
+# release: the hold stays, and the release door judges the new owner, and
+# the verdict rule over an agent's reservation (3fa58e94), as ever.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "correct-a-release-reservation"
+label = "Correct a release reservation"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "The founder's passkey approval of correcting one car's release reservation from an agent's alias to that agent's own id (backlog c3e83668, design 2b3a267e Q1). The filer names the car, its review step, the reservation, the hold and its head, the step's version, the agent and when the approval expires; approve carries exactly those words, and the founder's passkey signs them. The door, POST /api/jobs/{car}/release-reservation/corrections, writes only while every one of them still stands, changes only the reservation, and records the approval as spent in the same transaction. It releases nothing: the hold stays, and the ordinary release rules decide."
+# department stays until boss_jobs::department reads the station owner.
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", department = "it", owner_role = "platform-admin" }
+metadata_schema = { type = "object", required = ["car_id", "review_step_id", "old_releaser", "hold_reason", "hold_sha", "step_version", "new_releaser", "expires_at", "why"], properties = { car_id = { type = "string", description = "The held car's full id." }, review_step_id = { type = "string", description = "The full id of the car's review step, which carries the reservation." }, old_releaser = { type = "string", description = "The reservation exactly as stored: the alias." }, hold_reason = { type = "string", description = "The hold exactly as stored on the review step." }, hold_sha = { type = "string", description = "The head the hold was placed at, as stored." }, step_version = { type = "string", description = "The review step's version, as GET /api/jobs/{car}/steps/{step}/version serves it beside the words above." }, new_releaser = { type = "string", description = "The registered agent that lists the alias: agent-<slug>." }, expires_at = { type = "string", description = "The RFC 3339 instant this approval stops working at." }, why = { type = "string", description = "Why the reservation is corrected rather than left." } } }
+
+[[workflow.step]]
+title = "filed"
+kind = "trigger"
+ready_when = "true"
+title_template = "Asked: reserve car {metadata.car_id} for {metadata.new_releaser}"
+metadata_defaults = { trigger_kind = "operator", trigger_name = "a-car-is-reserved-for-an-alias" }
+
+[[workflow.step]]
+title = "approve"
+kind = "sign-off"
+ready_when = "steps.filed.done"
+assurance_required = "presence"
+sign_offs_required = ["platform-admin"]
+title_template = "Approve reserving car {metadata.car_id} for {metadata.new_releaser} (now {metadata.old_releaser})"
+authority_role = "platform-admin"
+metadata_defaults = { human_only = true, human_presentation = { ask = "Decide whether this car's release is reserved for this agent instead of the alias it names now", why_person = "Your passkey assigns who may release one held car; an agent may ask for it, never assign it.", action = "Read the car, the alias, the agent and the hold, then approve or reject", after = "Approval lets the correction door change this one reservation once, before it expires and only while nothing on the car's review step has changed. The car stays held. Releasing it still needs a review that releases its head: then this agent may release it, and so may the standing rule that releases an agent's car on its reviewer's word.", evidence = "current-step" }, car_id = "{metadata.car_id}", review_step_id = "{metadata.review_step_id}", old_releaser = "{metadata.old_releaser}", hold_reason = "{metadata.hold_reason}", hold_sha = "{metadata.hold_sha}", step_version = "{metadata.step_version}", new_releaser = "{metadata.new_releaser}", expires_at = "{metadata.expires_at}", why = "{metadata.why}", procedure = "YOUR PASSKEY SIGNS THIS STEP'S CONTENT, and you type nothing: the filer named every word. `old_releaser` is the alias the car is reserved for now, and `new_releaser` the agent it would be reserved for. Approve only if you mean that agent to be the one who may release this car; the standing rule that releases an agent's reserved car on its dispatched reviewer's RELEASE then applies to it as well. The door then changes that reservation ONCE, and refuses if the car's review step changed in any way since it was read, if the alias is not exactly that agent's or is a person's, if `expires_at` has passed, if this step was edited after you signed, or if anyone but a named approver stamped it. It lifts no hold and releases nothing. Reject to close it declined." }
+fields = [
+  { name = "car_id", field_type = "string", required = true, filled_by = "filer" },
+  { name = "review_step_id", field_type = "string", required = true, filled_by = "filer" },
+  { name = "old_releaser", field_type = "string", required = true, filled_by = "filer" },
+  { name = "hold_reason", field_type = "string", required = true, filled_by = "filer" },
+  { name = "hold_sha", field_type = "string", required = true, filled_by = "filer" },
+  { name = "step_version", field_type = "string", required = true, filled_by = "filer" },
+  { name = "new_releaser", field_type = "string", required = true, filled_by = "filer" },
+  { name = "expires_at", field_type = "string", required = true, filled_by = "filer" },
+  { name = "why", field_type = "string", required = true, filled_by = "filer" },
+  { name = "decision", field_type = "approved|rejected", required = true },
+]
+
+[[workflow.step]]
+title = "approved"
+kind = "outcome"
+ready_when = "steps.approve.done AND steps.approve.metadata.decision = \"approved\""
+title_template = "Approved: car {metadata.car_id} may be reserved for {metadata.new_releaser}, once"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "approved" }
+
+[[workflow.step]]
+title = "declined"
+kind = "outcome"
+ready_when = "steps.approve.done AND steps.approve.metadata.decision != \"approved\""
+title_template = "Declined: the reservation stays as it is"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "declined" }

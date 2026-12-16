@@ -6,7 +6,7 @@
 #
 # WHY A FILE (backlog 683d7fe9). The record is what the broker's revoke
 # waits for (`credential.rotate.forgejo`, delivery = "off-host"): the
-# packet's `delivered` step, completed with the last eight of the value
+# packet's `delivered` step, completed with the fingerprint of the value
 # the host installed. It was written inline in credential-deposit.sh, and
 # every line of it was paid for in review — the row count held to
 # `.total`, two packets refused rather than guessed between, the Secret
@@ -22,7 +22,6 @@
 #   $1                the file the value was installed into
 #   SECRET_VALUE      the Secret's value as this pass read it at its start
 #   read_secret       re-reads the Secret into READ_VALUE and READ_STATE
-#   last8             the last eight characters of its argument
 #   delivery_proof    returns 0 when the INSTALLED value is proven to
 #                     work on this host; on 1, DELIVERY_PROOF_WHY says why
 #   rc                the script's exit status, set to 1 on a fault here
@@ -36,11 +35,23 @@
 # (every_script_sender_signs_as_a_registered_automation.rs). Which
 # deposit wrote a record is read off `delivered_to`, the installed path.
 #
-# NO VALUE LEAVES A VARIABLE HERE: the request carries a last eight and a
+# NO VALUE LEAVES A VARIABLE HERE: the request carries a fingerprint and a
 # path. Always returns 0; the line and `rc` are the verdict.
+#
+# DELIVERY_STATE and the request name the value by its sha256 fingerprint
+# and by no part of it (backlog 0d9a9b86 car 2, design c55a1862): the one
+# lands on the forge-converge packet every ten minutes, the other on a
+# step nobody can edit afterwards. The request carried the last eight
+# characters as well until the rotate-a-credential row that requires
+# `delivered_fingerprint` in their place was published (v10, 2026-12-11).
+# That row is what requires it: the credential-delivery kind, which has
+# no versions, requires neither name.
+
+# shellcheck source=infra/lib/credential-fingerprint.sh
+. "$INFRA/lib/credential-fingerprint.sh"
 
 record_credential_delivery() {
-    local dest="$1" jobs rows total pending n job step body l8 hdrs boss_user api_curl
+    local dest="$1" jobs rows total pending n job step body fp hdrs boss_user api_curl
     boss_user="{\"id\":\"automation:credential-deposit\",\"role\":\"platform-admin\",\"access_tier\":\"operator\",\"territory_account_ids\":[],\"direct_report_ids\":[],\"department\":\"platform\"}"
     api_curl="$INFRA/boss-api-curl.sh"
     [ -x "$api_curl" ] || api_curl=boss-api-curl.sh
@@ -99,7 +110,7 @@ record_credential_delivery() {
     # broker may since have installed a NEW value and readied this very
     # step — it readies only after its install, so a read made now sees
     # whatever value readied it. Recording the start-of-pass value would
-    # complete `delivered` with the OLD last eight: the broker refuses
+    # complete `delivered` with the OLD fingerprint: the broker refuses
     # the mismatch, and a completed step cannot be recorded again, so
     # the rotation could never finish. A value that moved is recorded
     # by the next pass, which installs it first.
@@ -111,16 +122,23 @@ record_credential_delivery() {
                 rc=1
                 ;;
             *)
-                DELIVERY_STATE="not recorded: the Secret moved during this pass (…$(last8 "$SECRET_VALUE") when read, $READ_STATE now); the next pass installs it and records that"
+                DELIVERY_STATE="not recorded: the Secret moved during this pass ($(fingerprint "$SECRET_VALUE") when read, $READ_STATE now); the next pass installs it and records that"
                 ;;
         esac
         return 0
     fi
     job="$(jq -r '.[0].job' <<< "$pending")"
     step="$(jq -r '.[0].step' <<< "$pending")"
-    l8="$(last8 "$SECRET_VALUE")"
-    body="$(jq -nc --arg l8 "$l8" --arg to "${BOSS_NODE_ID:-$(hostname)}:$dest" \
-        '{delivered_last_eight: $l8, delivered_to: $to}')"
+    # A fingerprint that could not be computed records nothing: the broker
+    # refuses a delivery without one, and a completed step cannot be
+    # recorded again.
+    if ! fp="$(fingerprint "$SECRET_VALUE")" || [ -z "$fp" ]; then
+        DELIVERY_STATE="not recorded: the installed value's fingerprint could not be computed; the next pass retries"
+        rc=1
+        return 0
+    fi
+    body="$(jq -nc --arg fp "$fp" --arg to "${BOSS_NODE_ID:-$(hostname)}:$dest" \
+        '{delivered_fingerprint: $fp, delivered_to: $to}')"
     if ! "$api_curl" -fsS -X PATCH "${hdrs[@]}" -H "content-type: application/json" \
             -d "$body" "$BOSS_JOBS_URL/api/jobs/$job/steps/$step/metadata" >/dev/null 2>&1 \
         || ! "$api_curl" -fsS -X PUT "${hdrs[@]}" -H "content-type: application/json" \
@@ -129,5 +147,5 @@ record_credential_delivery() {
         rc=1
         return 0
     fi
-    DELIVERY_STATE="recorded on ${job:0:8}: delivered …$l8"
+    DELIVERY_STATE="recorded on ${job:0:8}: delivered $(fingerprint "$SECRET_VALUE")"
 }

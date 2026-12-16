@@ -285,7 +285,9 @@ pub fn successor_body(pred: &Value) -> Result<Value, String> {
         "title": pred.get("title").and_then(Value::as_str).unwrap_or(summary),
         "subject": {"subject_kind": "custom", "id": branch},
         "owner_id": pred.get("owner_id").and_then(Value::as_str).unwrap_or(""),
-        "priority": pred.get("priority").and_then(Value::as_str).unwrap_or("standard"),
+        // Word or number, as the read served it (design 67f17da0 D3).
+        "priority": boss_core::priority::on_wire(&pred["priority"])
+            .unwrap_or(boss_core::job::Priority::Standard),
         "status": "open",
         "tags": [],
         "metadata": Value::Object(metadata),
@@ -752,6 +754,25 @@ mod tests {
             Some(&json!("s2"))
         );
         assert_eq!(successor_of(&cars, "other"), None);
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the successor
+    /// carries its predecessor's priority whether the read served it as
+    /// the stored word or as the number, and a priority it cannot read
+    /// is standard, as a missing one always was. Served as `800`, the
+    /// string read fell back to standard and demoted an urgent car.
+    #[test]
+    fn the_successor_carries_a_served_priority_number_or_word() {
+        let with = |p: Value| {
+            let mut car = landed_car();
+            car["priority"] = p;
+            successor_body(&car).unwrap()["priority"].clone()
+        };
+        assert_eq!(with(json!("urgent")), json!("urgent"));
+        assert_eq!(with(json!(800)), json!("urgent"));
+        assert_eq!(with(json!(650)), json!(650));
+        assert_eq!(with(Value::Null), json!("standard"));
+        assert_eq!(with(json!("loud")), json!("standard"));
     }
 
     /// Car bfa6f7be's shape on 2026-11-20: closed merged, answering the

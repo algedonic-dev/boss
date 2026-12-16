@@ -77,7 +77,8 @@ is touched: removing a line from authorized_keys stays David's hand act.
 # clean ticks reach the judge, which closes what a tick no longer prints.
 # Without the bump the seed keeps the old row and the edit never goes
 # live (732c3cf9).
-version = 3
+version = 4
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.task"
 when = 'workflow_kind = "maintenance-boss-gcp-converge" AND spec_slug = "run" AND (metadata.deposit_key_verdict = "unconfined" OR metadata.deposit_key_verdict = "clean")'
 [[rule.do]]

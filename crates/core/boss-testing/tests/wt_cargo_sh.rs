@@ -29,8 +29,13 @@
 //!     (backlog 1150c518), so a seed built after this tree's checkout,
 //!     from other sources, is rebuilt rather than trusted — pinned with
 //!     real cargo on a two-crate workspace, not the stub.
+//!
+//! tree-wide pin — it reads infra/dev/dev-build.py (the controller's
+//! WORKER_FULL_BYTES, which the suite's disk floor must equal) and the
+//! builder rules under infra/platform/documents/, files no changed-file
+//! map attributes to boss-testing (backlog e9e9c2b6).
 
-use boss_testing::{repo_root, scratch_dir, write_exec};
+use boss_testing::{pinned_toolchain, repo_root, scratch_dir, write_exec};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1196,6 +1201,7 @@ fn a_seed_built_after_the_checkout_from_other_sources_is_rebuilt_not_trusted() {
     let built = Command::new(&cargo)
         .args(["build", "-q", "--offline", "-p", "app"])
         .current_dir(&repo)
+        .env("RUSTUP_TOOLCHAIN", pinned_toolchain())
         .env("CARGO_TARGET_DIR", &seed)
         .output()
         .expect("cargo builds the seed");
@@ -1216,6 +1222,7 @@ fn a_seed_built_after_the_checkout_from_other_sources_is_rebuilt_not_trusted() {
                 std::env::var("PATH").unwrap_or_default()
             ),
         )
+        .env("RUSTUP_TOOLCHAIN", pinned_toolchain())
         .env("WT_SEED", &seed)
         .env("WT_TARGET_ROOT", root.join("targets"))
         .env("WT_RECLAIM", root.join("no-floor-pass"))
@@ -1312,10 +1319,13 @@ impl Suite {
 
     /// `wt-cargo suite fx` with a chunk cap of 20 s and an unmeasured
     /// target estimated at 10 s, so two unmeasured targets fill a chunk.
+    /// The crate is outside the repository, so its cargo is named: the
+    /// pin, never the host's default (backlog 42041d35).
     fn run(&self, env: &[(&str, &str)]) -> (i32, String) {
         let mut cmd = Command::new(repo_root().join(SCRIPT));
         cmd.args(["suite", "fx"])
             .current_dir(&self.wt)
+            .env("RUSTUP_TOOLCHAIN", pinned_toolchain())
             .env("WT_SEED", self.root.join("no-such-seed"))
             .env("WT_TARGET_ROOT", self.targets())
             .env("WT_RECLAIM", self.root.join("no-floor-pass"))
@@ -1516,6 +1526,449 @@ fn a_failing_target_is_named_its_log_is_shown_and_only_it_runs_again() {
         "only the target that had not passed runs again: {out}"
     );
     assert!(out.contains("suite result: ok. 5 of 5"), "{out}");
+}
+
+// ---------------------------------------------------------------------
+// The suite is DISK-bounded too (backlog e9e9c2b6, design 831a2f20 D2).
+// ---------------------------------------------------------------------
+// Time-chunking was not disk-chunking. The verb read its target list off
+// a `--no-run` build that linked EVERY test binary before the first
+// chunk ran, and nothing removed one afterwards, so the whole of
+// boss-jobs (424 binaries plus the lib, `--all-features`) filled a 40 GiB
+// dev-build worker twice — "DISK FULL IN THE WORKER: 0.0 GiB free of
+// 39.1" (run 784ddafc, backlog 250d01da) — and boss-jobs plus boss-cli
+// did the same in run a480ed50 (ld Bus error, ENOSPC, no test ran). The
+// list now comes from `cargo metadata`, which links nothing; each chunk
+// links only its own targets and deletes their test executables once
+// they have run, keeping the dependency rlibs warm; and a volume below
+// the floor stops the call NOT GREEN YET rather than reading as red.
+
+impl Suite {
+    /// The dev profile's dir in this worktree's own cargo target dir
+    /// (wt-target-dir.sh).
+    fn debug(&self) -> PathBuf {
+        let name = self.wt.file_name().expect("worktree name");
+        self.targets()
+            .join(format!("target-{}", name.to_string_lossy()))
+            .join("debug")
+    }
+
+    /// Every file the build left whose name starts `<stem>-`: a target's
+    /// test executable, its dep-info, its rlib. Looked for in the whole
+    /// profile dir but the incremental caches, never in a directory cargo
+    /// happens to use: read from `deps/` alone, this found nothing once
+    /// cargo 1.100 moved them to `build/<package>/<hash>/out/`, and a
+    /// test of absence then passed without looking (backlog 42041d35).
+    fn built(&self, stem: &str) -> Vec<PathBuf> {
+        fn walk(dir: &Path, prefix: &str, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if entry.path().is_dir() {
+                    if name != "incremental" {
+                        walk(&entry.path(), prefix, found);
+                    }
+                } else if name.to_string_lossy().starts_with(prefix) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.debug(), &format!("{stem}-"), &mut found);
+        found.sort_unstable();
+        found
+    }
+}
+
+/// A target's test executable is `<name>-<hash>`, with no extension.
+fn executables(files: &[PathBuf]) -> Vec<&PathBuf> {
+    files.iter().filter(|f| f.extension().is_none()).collect()
+}
+
+/// What makes the PINNED cargo lay its target dir out as cargo 1.100 and
+/// later do by default: no `deps/`, the rlib and the test executables
+/// under `build/<package>/<hash>/out/`. Measured 2026-12-16: the tree a
+/// fixture crate leaves is the same under 1.96.1 with these set and under
+/// 1.100.1 without. Once the pin is past 1.100 they change nothing.
+const CARGO_1_100_LAYOUT: [(&str, &str); 2] = [
+    ("RUSTC_BOOTSTRAP", "1"),
+    ("CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT", "true"),
+];
+
+/// A green suite leaves no test executable behind — the library's unit
+/// test binary included — and keeps the library's rlib, which every
+/// next chunk links against rather than rebuilding.
+#[test]
+fn a_green_suite_leaves_no_test_executable_behind_and_keeps_the_rlib() {
+    assert_a_green_suite_frees_its_chunks(&Suite::new("frees"), &[]);
+}
+
+/// And it does under the layout the next toolchain brings: the clean-up
+/// used to match `*/deps/*` by name, so a bump past cargo 1.100 would
+/// have deleted nothing, said nothing, and filled the worker's volume
+/// again (backlog 42041d35).
+#[test]
+fn a_green_suite_frees_its_chunks_under_the_layout_of_cargo_1_100() {
+    let s = Suite::new("newlayout");
+    assert_a_green_suite_frees_its_chunks(&s, &CARGO_1_100_LAYOUT);
+    assert!(
+        !s.debug().join("deps").exists(),
+        "control: this cargo did lay its target dir out the new way"
+    );
+}
+
+fn assert_a_green_suite_frees_its_chunks(s: &Suite, env: &[(&str, &str)]) {
+    // Incremental is cargo's dev default, which a worker's wt-cargo
+    // keeps; the gate exports CARGO_INCREMENTAL=0, so say it here.
+    let env = [&[("CARGO_INCREMENTAL", "1")], env].concat();
+    let (rc, out) = s.run(&env);
+    assert_eq!(rc, 0, "{out}");
+    for stem in ["fx", "alpha", "beta", "gamma"] {
+        let files = s.built(stem);
+        assert!(
+            !files.is_empty(),
+            "control: {stem} was built where this test looks, its dep-info stays\n{out}"
+        );
+        assert!(
+            executables(&files).is_empty(),
+            "{stem}'s test executable is deleted once its chunk ran: {files:?}\n{out}"
+        );
+    }
+    assert!(
+        !out.contains("not deleted"),
+        "and the clean-up had nothing to report: {out}"
+    );
+    let fx = s.built("libfx");
+    assert!(
+        fx.iter()
+            .any(|f| f.extension().is_some_and(|x| x == "rlib")),
+        "the library's rlib stays warm for the next chunk: {fx:?}\n{out}"
+    );
+    // MEASURED in this car's own worker (run 91c9565e, 2026-12-07): with
+    // the executables deleted, boss-jobs still grew 4.3 GiB over 60 test
+    // targets, and debug/incremental held 8.1 GiB — each integration
+    // test crate's incremental cache, 12-150 MB apiece, which no later
+    // chunk reads. A chunk's integration-test crates leave none behind.
+    let incremental = s.debug().join("incremental");
+    let caches: Vec<String> = std::fs::read_dir(&incremental)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        caches.iter().any(|n| n.starts_with("fx-")),
+        "control: the build was incremental, and the library's cache stays: {caches:?}\n{out}"
+    );
+    let left: Vec<&String> = caches
+        .iter()
+        .filter(|n| {
+            ["alpha-", "beta-", "gamma-"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "an integration test's incremental cache is deleted with its chunk: {left:?}\n{out}"
+    );
+}
+
+/// The clean-up deletes what cargo names, and only inside the worktree's
+/// own target dir. A cargo told to build elsewhere (`build.build-dir`)
+/// names its executables there: they are left alone, and the call says
+/// so and where, because a clean-up that stops working silently is the
+/// volume filling up again (backlog 42041d35).
+#[test]
+fn an_executable_outside_the_target_dir_is_kept_and_said_so() {
+    let s = Suite::new("elsewhere");
+    let elsewhere = s.root.join("elsewhere");
+    let (rc, out) = s.run(&[(
+        "CARGO_BUILD_BUILD_DIR",
+        elsewhere.to_str().expect("a utf8 scratch path"),
+    )]);
+    assert_eq!(rc, 0, "the tests themselves passed: {out}");
+    let said: Vec<&str> = out.lines().filter(|l| l.contains("not deleted")).collect();
+    assert_eq!(said.len(), 2, "one line per chunk that linked: {out}");
+    for line in said {
+        assert!(line.contains("WARNING"), "{line}");
+        let named = line
+            .split(" — ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_default();
+        assert!(
+            Path::new(named).starts_with(&elsewhere) && Path::new(named).is_file(),
+            "it names a file that is still there ({named:?}): {line}"
+        );
+    }
+}
+
+/// Inside the target dir is where a path RESOLVES, not how it is
+/// spelled. Here `debug` is a link out of the target, so every path
+/// cargo names reads as inside while its file is elsewhere: the clean-up
+/// deletes none of them, says so, and the suite's own verdict stands
+/// (review e9e0cf59 F1 of this car, backlog 42041d35).
+#[test]
+fn a_link_out_of_the_target_dir_keeps_what_it_leads_to() {
+    let s = Suite::new("linkout");
+    let outside = s.root.join("outside");
+    boss_testing::create_dir(&outside);
+    boss_testing::create_dir(s.debug().parent().expect("the target dir"));
+    std::os::unix::fs::symlink(&outside, s.debug()).expect("link debug out of the target");
+    let (rc, out) = s.run(&[("CARGO_INCREMENTAL", "1")]);
+    assert_eq!(rc, 0, "the tests themselves passed: {out}");
+    for stem in ["fx", "alpha", "beta", "gamma"] {
+        let files = s.built(stem);
+        assert_eq!(
+            executables(&files).len(),
+            1,
+            "{stem}'s executable is outside the target, so it stays: {files:?}\n{out}"
+        );
+    }
+    let caches = std::fs::read_dir(outside.join("incremental"))
+        .expect("the build was incremental")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("alpha-"))
+        .count();
+    assert_eq!(caches, 1, "and so does its incremental cache: {out}");
+    let said = out
+        .lines()
+        .filter(|l| l.contains("WARNING") && l.contains("not deleted"))
+        .count();
+    assert_eq!(said, 2, "one line per chunk that linked: {out}");
+}
+
+/// `wt_suite_unlink` alone, with no build, over a pending file naming
+/// `entries`: whether it succeeded under wt-cargo's own shell options,
+/// and what it said.
+fn unlink(target: &str, pending: &Path, entries: &[PathBuf]) -> (bool, String) {
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|p| format!("{}\n", p.display()))
+        .collect();
+    unlink_list(target, pending, &lines.concat())
+}
+
+/// The same over a pending file holding exactly `list`.
+fn unlink_list(target: &str, pending: &Path, list: &str) -> (bool, String) {
+    boss_testing::write_file(pending, list);
+    let out = Command::new("bash")
+        .args(["-euo", "pipefail", "-c"])
+        .arg(". \"$1\"; CARGO_TARGET_DIR=$2; wt_suite_unlink \"$3\"")
+        .arg("unlink")
+        .arg(repo_root().join("infra/dev/wt-cargo-suite.sh"))
+        .arg(target)
+        .arg(pending)
+        .output()
+        .expect("run wt_suite_unlink");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The same rule, entry by entry: refused where an entry's directory
+/// leads out or cannot be established, deleted where it stands inside.
+#[test]
+fn the_clean_up_deletes_only_what_it_can_place_inside_the_target_dir() {
+    let root = scratch_dir("wt-cargo-suite-places");
+    let (real, outside) = (root.join("real"), root.join("outside"));
+    let pending = root.join("pending");
+    for dir in [
+        real.join("debug/deps"),
+        real.join("debug/incremental/alpha-1"),
+        outside.join("incremental/alpha-1"),
+    ] {
+        boss_testing::create_dir(&dir);
+        boss_testing::write_file(&dir.join("alpha-1"), "x");
+    }
+    boss_testing::write_file(&outside.join("alpha-1"), "x");
+    let link = |to: &Path, at: &Path| {
+        std::os::unix::fs::symlink(to, at).expect("a link in this test's scratch");
+    };
+    // The target dir may itself be reached through a link.
+    let target = root.join("target");
+    link(&real, &target);
+    link(&outside, &target.join("out"));
+    link(
+        &outside.join("incremental"),
+        &target.join("debug/deps/incremental"),
+    );
+    link(&outside.join("alpha-1"), &target.join("debug/alpha-2"));
+    let target_dir = target.to_str().expect("a utf8 scratch path");
+
+    let escapes = [
+        target.join("out/alpha-1"),
+        target.join("debug/deps/incremental/alpha-1"),
+    ];
+    let (ok, said) = unlink(target_dir, &pending, &escapes);
+    assert!(ok, "a refusal is not a failure: {said}");
+    assert!(outside.join("alpha-1").is_file(), "the file outside stays");
+    assert!(
+        outside.join("incremental/alpha-1/alpha-1").is_file(),
+        "the directory outside stays"
+    );
+    assert!(said.contains("the first of 2 such"), "{said}");
+
+    // No place to stand, no deletion: a target dir that is unset, not
+    // there or the root, and an entry whose own directory is not there.
+    let inside = target.join("debug/deps/alpha-1");
+    for nowhere in ["", "/", "/no-such-target-dir"] {
+        let (ok, said) = unlink(nowhere, &pending, std::slice::from_ref(&inside));
+        assert!(ok, "target {nowhere:?}: {said}");
+        assert!(inside.is_file(), "target {nowhere:?}: the file stays");
+        assert!(said.contains("the first of 1 such"), "{nowhere:?}: {said}");
+    }
+    let (ok, said) = unlink(target_dir, &pending, &[target.join("gone/alpha-1")]);
+    assert!(ok && said.contains("the first of 1 such"), "{said}");
+
+    // What does stand inside goes, in silence; a link goes as a link.
+    let own = [
+        inside.clone(),
+        target.join("debug/incremental/alpha-1"),
+        target.join("debug/alpha-2"),
+        target.join("debug/deps/already-deleted"),
+    ];
+    let (ok, said) = unlink(target_dir, &pending, &own);
+    assert!(ok && said.is_empty(), "{said}");
+    for p in &own {
+        assert!(p.symlink_metadata().is_err(), "{} is deleted", p.display());
+    }
+    assert!(outside.join("alpha-1").is_file(), "never what a link names");
+}
+
+/// Two directories whose names differ only by a trailing newline are two
+/// places. `$(pwd -P)` drops that newline, so the one read as the other
+/// and a file outside the target was deleted as if inside it (the second
+/// review of this car, backlog 42041d35). Each holds the other's target
+/// here; the links are how a list of lines can name the newline's side.
+#[test]
+fn a_sibling_whose_name_differs_by_a_newline_is_outside_the_target_dir() {
+    let root = scratch_dir("wt-cargo-suite-newline");
+    let (plain, newline) = (root.join("t"), root.join("t\n"));
+    let pending = root.join("pending");
+    for dir in [&plain, &newline] {
+        boss_testing::create_dir(&dir.join("deps"));
+        boss_testing::write_file(&dir.join("alpha-1"), "x");
+        boss_testing::write_file(&dir.join("deps/alpha-1"), "x");
+    }
+    let to_newline = root.join("to-newline");
+    for at in [&to_newline, &plain.join("out")] {
+        std::os::unix::fs::symlink(&newline, at).expect("a link in this test's scratch");
+    }
+
+    for (target, outside) in [(&plain, plain.join("out")), (&to_newline, plain.clone())] {
+        let entries = [outside.join("alpha-1"), outside.join("deps/alpha-1")];
+        let target = target.to_str().expect("a utf8 scratch path");
+        let (ok, said) = unlink(target, &pending, &entries);
+        assert!(ok, "a refusal is not a failure: {said}");
+        for p in &entries {
+            assert!(p.is_file(), "{p:?} is outside {target:?}, so it stays");
+        }
+        assert!(said.contains("the first of 2 such"), "{said}");
+    }
+
+    // The newline is part of the name, not a reason to refuse it.
+    let own = to_newline.join("alpha-1");
+    let target = to_newline.to_str().expect("a utf8 scratch path");
+    let (ok, said) = unlink(target, &pending, std::slice::from_ref(&own));
+    assert!(ok && said.is_empty() && !own.exists(), "{said}");
+}
+
+/// A list cut off mid-line (a full volume, a killed call) ends in what
+/// may be half a path: it is not deleted, and the call says so.
+#[test]
+fn a_pending_list_cut_off_mid_line_keeps_and_names_its_last_entry() {
+    let target = scratch_dir("wt-cargo-suite-cut-off");
+    let (whole, cut) = (target.join("alpha-1"), target.join("beta-1"));
+    for p in [&whole, &cut] {
+        boss_testing::write_file(p, "x");
+    }
+    let (ok, said) = unlink_list(
+        target.to_str().expect("a utf8 scratch path"),
+        &target.join("pending"),
+        &format!("{}\n{}", whole.display(), cut.display()),
+    );
+    assert!(ok && !whole.exists() && cut.is_file(), "{said}");
+    assert!(
+        said.contains(&format!(
+            "{} is not deleted, the first of 1 such",
+            cut.display()
+        )),
+        "{said}"
+    );
+}
+
+/// A call links only the chunks it runs: with one chunk per call, the
+/// first call (the library and alpha) never builds beta or gamma, so
+/// the target holds no more than the shared rlibs and ONE chunk.
+#[test]
+fn a_call_links_only_the_chunks_it_runs() {
+    let s = Suite::new("onlyruns");
+    let (rc, out) = s.run(&[("WT_SUITE_BUDGET_SECS", "1")]);
+    assert_eq!(rc, 75, "{out}");
+    assert!(chunk_lines(&out)[0].ends_with("lib test:alpha"), "{out}");
+    assert!(
+        !s.built("alpha").is_empty(),
+        "control: what the call did build is where this test looks\n{out}"
+    );
+    for stem in ["beta", "gamma"] {
+        let files = s.built(stem);
+        assert!(
+            files.is_empty(),
+            "{stem} is not in this call's chunk, so nothing of it is built: {files:?}\n{out}"
+        );
+    }
+}
+
+/// Free space is read before every chunk. Below the floor the call stops
+/// before building anything more, exits 75 (NOT GREEN YET, never a red
+/// verdict on the branch) and names the free space it read; the next
+/// call with room runs the suite to green.
+#[test]
+fn a_volume_below_the_floor_stops_the_suite_not_green_naming_its_free_space() {
+    let s = Suite::new("floor");
+    let (rc, out) = s.run(&[("WT_SUITE_MIN_FREE_BYTES", "9223372036854775807")]);
+    assert_eq!(rc, 75, "a full volume is not a pass and not a fail: {out}");
+    assert!(chunk_lines(&out).is_empty(), "no chunk runs: {out}");
+    assert!(out.contains("NOT GREEN YET"), "{out}");
+    assert!(
+        out.contains("GiB free") && out.contains("below the"),
+        "it names the free space it read and the floor: {out}"
+    );
+    assert!(
+        s.built("alpha").is_empty(),
+        "nothing was built past the floor: {out}"
+    );
+    let (rc, out) = s.run(&[]);
+    assert!(
+        !s.built("alpha").is_empty(),
+        "control: built, it is found: {out}"
+    );
+    assert_eq!(rc, 0, "with room the suite runs: {out}");
+    assert!(out.contains("suite result: ok. 5 of 5"), "{out}");
+}
+
+/// The floor is the controller's own (CLAUDE.md 9a): below
+/// WORKER_FULL_BYTES dev-build names a failure DISK FULL IN THE WORKER,
+/// and the suite stops at the same number rather than walking into it.
+#[test]
+fn the_suites_floor_is_the_controllers_disk_full_bound() {
+    let suite = std::fs::read_to_string(repo_root().join("infra/dev/wt-cargo-suite.sh"))
+        .expect("wt-cargo-suite.sh");
+    let controller =
+        std::fs::read_to_string(repo_root().join("infra/dev/dev-build.py")).expect("dev-build.py");
+    let bound = controller
+        .lines()
+        .find_map(|l| l.strip_prefix("WORKER_FULL_BYTES = "))
+        .expect("dev-build.py declares WORKER_FULL_BYTES")
+        .trim();
+    assert!(
+        suite.contains(&format!("WT_SUITE_MIN_FREE_BYTES:-$(({bound}))")),
+        "the suite's default floor is WORKER_FULL_BYTES ({bound})"
+    );
 }
 
 /// Rule 4 of the builder rules is where a builder learns to run a whole

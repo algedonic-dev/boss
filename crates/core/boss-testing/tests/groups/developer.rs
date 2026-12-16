@@ -49,7 +49,5 @@ mod the_dev_pod_starts_its_factory_on_boot;
 mod the_gate_reads_a_foreign_owned_checkout;
 #[path = "../the_standby_stands_off_the_dev_pods_node.rs"]
 mod the_standby_stands_off_the_dev_pods_node;
-#[path = "../wt_cargo_sh.rs"]
-mod wt_cargo_sh;
 #[path = "../wt_web_sh.rs"]
 mod wt_web_sh;

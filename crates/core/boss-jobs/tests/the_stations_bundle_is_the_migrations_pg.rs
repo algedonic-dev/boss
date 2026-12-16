@@ -48,6 +48,20 @@ fn actor() -> ActorId {
     ActorId::Automation("platform-workflow-seed".into())
 }
 
+/// The Workflow bundle, published first as boss-platform-workflow-seed
+/// publishes it, so a row declaring `admits_with` (admission v2,
+/// 00fa31bf) is judged against its protocol's owner.
+async fn publish_the_workflow_bundle(db: &TestDb) {
+    use boss_jobs::WorkflowRegistry as _;
+    let bundle =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the Workflow bundle parses");
+    boss_jobs::registry::PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(&bundle, &actor(), chrono::Utc::now())
+        .await
+        .expect("the Workflow bundle publishes");
+}
+
 /// A row as a declaration: everything but `created_at`, keyed by name.
 fn declarations(rows: &[StationSpec]) -> BTreeMap<String, serde_json::Value> {
     rows.iter()
@@ -59,6 +73,10 @@ fn declarations(rows: &[StationSpec]) -> BTreeMap<String, serde_json::Value> {
             (s.name.clone(), v)
         })
         .collect()
+}
+
+fn pools() -> Vec<boss_jobs::pools::PoolSpec> {
+    boss_jobs::pools::load_pools(boss_jobs::pools::platform_pools_path()).expect("the pools")
 }
 
 fn bundle() -> Vec<StationSpec> {
@@ -93,6 +111,7 @@ fn ahead_of(live: &[StationSpec]) -> (usize, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bundle_declares_every_active_row_the_migrations_produce() {
     let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
     let registry = PgStations::new(db.pool.clone());
     let live = registry.list_active().await.expect("list_active");
     assert!(!live.is_empty(), "the migrations seed at least one station");
@@ -147,6 +166,7 @@ async fn the_bundle_declares_every_active_row_the_migrations_produce() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_emptied_registry_is_rebuilt_from_the_bundle_alone() {
     let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
     let registry = PgStations::new(db.pool.clone());
     // WHAT THE SEED MUST REBUILD IS THE BUNDLE, because the bundle is the
     // home. Reading the expectation off the migrations would assert that
@@ -167,9 +187,16 @@ async fn an_emptied_registry_is_rebuilt_from_the_bundle_alone() {
         "the table is empty before the seed runs"
     );
 
-    let report = seed_stations(&registry, &bundle(), &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("the seed publishes into an empty registry");
+    let report = seed_stations(
+        &registry,
+        &bundle(),
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the seed publishes into an empty registry");
     assert_eq!(
         report.count(|o| matches!(o, SeedOutcome::Inserted)),
         expected.len(),
@@ -213,15 +240,23 @@ async fn an_emptied_registry_is_rebuilt_from_the_bundle_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_present_registry_is_left_untouched() {
     let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
     let registry = PgStations::new(db.pool.clone());
     let migrated = registry.list_active().await.expect("list_active");
     let before = declarations(&migrated);
     // BEFORE the seed, because the seed is what changes it.
     let (ahead, new) = ahead_of(&migrated);
 
-    let first = seed_stations(&registry, &bundle(), &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("a present registry is not a failure");
+    let first = seed_stations(
+        &registry,
+        &bundle(),
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("a present registry is not a failure");
     assert_eq!(
         first.count(|o| matches!(o, SeedOutcome::Present)),
         bundle().len() - ahead - new,
@@ -262,9 +297,16 @@ async fn a_present_registry_is_left_untouched() {
         .expect("count station events")
     };
     let events_before = events().await;
-    let second = seed_stations(&registry, &bundle(), &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("a present registry is not a failure");
+    let second = seed_stations(
+        &registry,
+        &bundle(),
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("a present registry is not a failure");
     assert_eq!(
         second.count(|o| matches!(o, SeedOutcome::Present)),
         bundle().len(),
@@ -287,12 +329,20 @@ async fn a_present_registry_is_left_untouched() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bundle_row_that_differs_from_the_live_row_is_refused_by_field() {
     let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
     let registry = PgStations::new(db.pool.clone());
     // A declaration can lead migration history. Test same-version drift
     // against that actual declaration, not the superseded schema seed.
-    seed_stations(&registry, &bundle(), &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("the bundle seeds over the migrations");
+    seed_stations(
+        &registry,
+        &bundle(),
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the bundle seeds over the migrations");
     let before = declarations(&registry.list_active().await.expect("list_active"));
 
     let mut specs = bundle();
@@ -303,9 +353,16 @@ async fn a_bundle_row_that_differs_from_the_live_row_is_refused_by_field() {
     edited.title = "Repair — edited without a version bump".into();
     let edited_version = edited.version;
 
-    let err = seed_stations(&registry, &specs, &actor(), chrono::Utc::now(), false)
-        .await
-        .expect_err("a drifted bundle row is refused");
+    let err = seed_stations(
+        &registry,
+        &specs,
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect_err("a drifted bundle row is refused");
     match &err {
         StationSeedError::Refused { rows: refusals, .. } => {
             assert_eq!(refusals.len(), 1, "{err}");
@@ -337,13 +394,21 @@ async fn a_bundle_row_that_differs_from_the_live_row_is_refused_by_field() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_version_bump_publishes_and_retires_the_live_row() {
     let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
     let registry = PgStations::new(db.pool.clone());
     // Bring the registry to the bundle first, so the ONE bump this test
     // makes is the only thing the seed below can publish — the bundle
     // itself may lead the migrations (see `ahead_of`).
-    seed_stations(&registry, &bundle(), &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("the bundle seeds over the migrations");
+    seed_stations(
+        &registry,
+        &bundle(),
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the bundle seeds over the migrations");
     let live = registry
         .get_active("repair")
         .await
@@ -356,9 +421,16 @@ async fn a_version_bump_publishes_and_retires_the_live_row() {
         .expect("the bundle declares the repair station");
     bumped.version = live.version + 1;
 
-    let report = seed_stations(&registry, &specs, &actor(), chrono::Utc::now(), false)
-        .await
-        .expect("a version bump publishes");
+    let report = seed_stations(
+        &registry,
+        &specs,
+        &pools(),
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("a version bump publishes");
     assert_eq!(
         report.count(|o| matches!(o, SeedOutcome::Published { .. })),
         1,
@@ -375,4 +447,350 @@ async fn a_version_bump_publishes_and_retires_the_live_row() {
         .await
         .expect("the prior version is history");
     assert_eq!(old.status, WorkflowStatus::Retired);
+}
+
+/// A SEED'S WRITE IS JUDGED AGAINST THE TREE AS IT STANDS WHEN IT IS
+/// WRITTEN, on the real adapter (review a6433bff B1). Operations holds 9
+/// of host:w-1 and its Estate draws 5; the bundle has Estate give its 5
+/// up and Operations shrink to nothing, an order the seed finds against
+/// the tree it reads. Another writer has a station under Operations
+/// drawing the 4 Operations holds free inserted and not yet committed,
+/// so the seed's read cannot see it — valid when it commits. The seed
+/// writes the two rows at once, since their shares move together (backlog
+/// 58ee2187); the write waits for that transaction, and once it commits
+/// is judged against the tree with the new station in it: Operations'
+/// shrink would leave its children holding 4 from a parent holding
+/// none, so it is refused, and Estate's release with it. A seed that wrote its plan
+/// without that judgement commits the shrink and leaves the parent
+/// overallocated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_committed_while_the_seed_waits_is_judged_at_its_write() {
+    let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
+    let registry = PgStations::new(db.pool.clone());
+    let pools = pools();
+    sqlx::query("DELETE FROM stations")
+        .execute(&db.pool)
+        .await
+        .expect("empty the stations table");
+    let before: Vec<StationSpec> = bundle()
+        .into_iter()
+        .map(|mut s| {
+            if s.name == "estate" {
+                s.allocation
+                    .insert("host:w-1".into(), boss_jobs::resources::Quantity::from(5));
+            }
+            s
+        })
+        .collect();
+    seed_stations(
+        &registry,
+        &before,
+        &pools,
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the before tree publishes");
+    let after: Vec<StationSpec> = before
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if s.name == "estate" || s.name == "operations" {
+                s.version += 1;
+                s.allocation.clear();
+            }
+            s
+        })
+        .collect();
+    let version = |rows: &[StationSpec], name: &str| {
+        rows.iter()
+            .find(|s| s.name == name)
+            .map(|s| s.version)
+            .unwrap_or_else(|| panic!("a row named {name}"))
+    };
+    let operations = before
+        .iter()
+        .find(|s| s.name == "operations")
+        .and_then(|s| s.id.clone())
+        .expect("operations has an id");
+
+    let result = seed_while_another_writer_commits(
+        &db,
+        &after,
+        OtherWriter {
+            name: "sidecar",
+            id: "5ddeca45-0000-4000-8000-00000000a643",
+            parent: &operations,
+            allocation: serde_json::json!({"host:w-1": boss_jobs::resources::Quantity::from(4)}),
+        },
+    )
+    .await;
+
+    let live = registry.list_active().await.expect("list_active");
+    assert!(live.iter().any(|s| s.name == "sidecar"));
+    assert_eq!(
+        boss_jobs::station_tree::validate_station_tree(&live, &pools),
+        Vec::<String>::new(),
+        "the tree after the seed and the other writer ({result:?})"
+    );
+    let err = result.expect_err("Operations' shrink is refused at its write");
+    let text = err.to_string();
+    assert!(
+        text.contains("operations") && text.contains("host:w-1"),
+        "the refusal names the row and the books it would break: {text}"
+    );
+    assert_eq!(version(&live, "operations"), version(&before, "operations"));
+    assert_eq!(version(&live, "estate"), version(&before, "estate"));
+}
+
+/// AN ID ANOTHER WRITER TAKES WHILE THE SEED WAITS IS JUDGED AT THE
+/// WRITE, on the real adapter (review 97b55cfe B1). The seed plans to add
+/// Alpha under the root at a new id. Another writer has Beta under the
+/// root at that same id inserted and not yet committed, so the seed's
+/// read cannot see it — valid when it commits, since no row held the id
+/// before. The active-row index is on the station NAME, so nothing in the
+/// table refuses the pair: Alpha's write, judged against the tree with
+/// Beta in it, would leave two active stations at one id, which the
+/// validator refuses and `lock_active_by_id` answers as ambiguous, so it
+/// is refused at its write, naming the id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_another_writer_commits_while_the_seed_waits_is_refused_at_its_write() {
+    let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
+    let registry = PgStations::new(db.pool.clone());
+    let pools = pools();
+    sqlx::query("DELETE FROM stations")
+        .execute(&db.pool)
+        .await
+        .expect("empty the stations table");
+    let before = bundle();
+    seed_stations(
+        &registry,
+        &before,
+        &pools,
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the bundle publishes");
+    let root = before
+        .iter()
+        .find(|s| s.id.is_some() && s.parent.is_none())
+        .and_then(|s| s.id.clone())
+        .expect("the bundle has a root");
+    let id = "5ddeca45-0000-4000-8000-0000000097b5";
+    let mut alpha = before
+        .iter()
+        .find(|s| s.name == "estate")
+        .cloned()
+        .expect("estate");
+    alpha.name = "alpha".into();
+    alpha.version = 1;
+    alpha.id = Some(id.into());
+    alpha.parent = Some(root.clone());
+    alpha.placement = None;
+    alpha.allocation.clear();
+    let after: Vec<StationSpec> = before.iter().cloned().chain([alpha]).collect();
+    assert_eq!(
+        boss_jobs::station_tree::validate_station_tree(&after, &pools),
+        Vec::<String>::new()
+    );
+
+    let result = seed_while_another_writer_commits(
+        &db,
+        &after,
+        OtherWriter {
+            name: "beta",
+            id,
+            parent: &root,
+            allocation: serde_json::json!({}),
+        },
+    )
+    .await;
+
+    let live = registry.list_active().await.expect("list_active");
+    assert!(live.iter().any(|s| s.name == "beta"), "{result:?}");
+    assert_eq!(
+        boss_jobs::station_tree::validate_station_tree(&live, &pools),
+        Vec::<String>::new(),
+        "the tree after the seed and the other writer ({result:?})"
+    );
+    let err = result.expect_err("Alpha's write is refused: Beta holds its id");
+    let text = err.to_string();
+    assert!(
+        text.contains("alpha") && text.contains(id),
+        "the refusal names the row and the id it would share: {text}"
+    );
+    assert!(!live.iter().any(|s| s.name == "alpha"), "{text}");
+}
+
+/// A WRITE BESIDE AN ID TWO STATIONS ALREADY HOLD IS JUDGED IN THE ORDER
+/// THE REGISTRY HOLDS ITS ROWS, on the real adapter (review 062313bc B1).
+/// The registry already holds Alpha and Beta at one id X, and Child at Y
+/// names X; the rows come back in byte order by name, so every reader
+/// resolves X to Alpha. A seed that makes Alpha name Y keeps the
+/// collision exactly as it was and puts Alpha and Child in a cycle. The
+/// seed judged a candidate it had appended Alpha to, where X resolved to
+/// Beta and every line reached the root, and committed the cycle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_beside_an_id_two_stations_hold_is_judged_in_the_registrys_order() {
+    let db = TestDb::new().await;
+    publish_the_workflow_bundle(&db).await;
+    let registry = PgStations::new(db.pool.clone());
+    let pools = pools();
+    sqlx::query("DELETE FROM stations")
+        .execute(&db.pool)
+        .await
+        .expect("empty the stations table");
+    let before = bundle();
+    seed_stations(
+        &registry,
+        &before,
+        &pools,
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("the bundle publishes");
+    let root = before
+        .iter()
+        .find(|s| s.id.is_some() && s.parent.is_none())
+        .and_then(|s| s.id.clone())
+        .expect("the bundle has a root");
+    let template = before
+        .iter()
+        .find(|s| s.name == "estate")
+        .cloned()
+        .expect("estate");
+    let row = |name: &str, version: i32, id: &str, parent: &str| {
+        let mut s = template.clone();
+        s.name = name.into();
+        s.version = version;
+        s.id = Some(id.into());
+        s.parent = Some(parent.into());
+        s.placement = None;
+        s.allocation.clear();
+        s.borrow_limit.clear();
+        s
+    };
+    let x = "5ddeca45-0000-4000-8000-000000062313";
+    let y = "5ddeca45-0000-4000-8000-000000062314";
+    for s in [
+        row("alpha", 1, x, &root),
+        row("beta", 1, x, &root),
+        row("child", 1, y, x),
+    ] {
+        registry
+            .publish_declared(s, &actor(), chrono::Utc::now())
+            .await
+            .expect("the collision the registry already holds");
+    }
+    let valid = boss_jobs::station_tree::validate_station_tree;
+    let live = registry.list_active().await.expect("list_active");
+    assert_eq!(
+        valid(&live, &pools),
+        vec![format!(
+            "station id `{x}` is declared by `alpha` and `beta`; an id names one station"
+        )],
+        "the tree before: the collision, and every line reaches the root"
+    );
+
+    let result = seed_stations(
+        &registry,
+        &[row("alpha", 2, x, y)],
+        &pools,
+        &actor(),
+        chrono::Utc::now(),
+        false,
+    )
+    .await;
+
+    let live = registry.list_active().await.expect("list_active");
+    assert_eq!(
+        valid(&live, &pools).len(),
+        1,
+        "nothing written beside the collision ({result:?}): {:?}",
+        valid(&live, &pools)
+    );
+    let err = result.expect_err("Alpha under Child is a cycle in the registry's own reading");
+    assert!(err.to_string().contains("cycle"), "{err}");
+}
+
+/// The station another writer publishes in the races above.
+struct OtherWriter<'a> {
+    name: &'a str,
+    id: &'a str,
+    parent: &'a str,
+    allocation: serde_json::Value,
+}
+
+/// Seed `after` while another writer holds `other` inserted active and
+/// not yet committed, so the seed's read cannot see it; commit it once
+/// the seed's first write waits on it, and answer what the seed answered.
+async fn seed_while_another_writer_commits(
+    db: &TestDb,
+    after: &[StationSpec],
+    other: OtherWriter<'_>,
+) -> Result<boss_jobs::station_seed::SeedReport, StationSeedError> {
+    let mut tx = db
+        .pool
+        .begin()
+        .await
+        .expect("the other writer's transaction");
+    sqlx::query(
+        "INSERT INTO stations (name, version, status, title, kind, predicate, id, parent, mode, allocation)
+         VALUES ($1, 1, 'active', $1, 'group', $2, $3, $4, 'standing', $5)",
+    )
+    .bind(other.name)
+    .bind(serde_json::json!({"tags_any": [format!("station:{}", other.name)]}))
+    .bind(other.id)
+    .bind(other.parent)
+    .bind(other.allocation)
+    .execute(&mut *tx)
+    .await
+    .expect("the other writer's station");
+
+    let seed = tokio::spawn({
+        let pool = db.pool.clone();
+        let after = after.to_vec();
+        async move {
+            seed_stations(
+                &PgStations::new(pool),
+                &after,
+                &pools(),
+                &actor(),
+                chrono::Utc::now(),
+                false,
+            )
+            .await
+        }
+    });
+    // The seed reads its tree and comes to its first write, which waits
+    // on the other writer's transaction — or, a seed that takes no lock,
+    // finishes without it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE 'LOCK TABLE stations%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the lock waiters");
+        if waiting > 0 || seed.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the seed neither waited on the other writer nor finished in 60 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tx.commit().await.expect("the other writer commits");
+    seed.await.expect("the seed task")
 }

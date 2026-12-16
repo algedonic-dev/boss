@@ -81,6 +81,27 @@ pub async fn history(
     }
 }
 
+/// A [`history`] reading with each page's rows replaced by their count:
+/// the verdict, its reason and the winning record stay whole, and so does
+/// which pages were read (backlog e150d1aa). `pages` beside an absent
+/// `reads` says the rows were left out; they are never an empty page.
+pub fn without_rows(mut reading: Value) -> Value {
+    let Some(object) = reading.as_object_mut() else {
+        return reading;
+    };
+    if let Some(Value::Array(reads)) = object.remove("reads") {
+        let pages: Vec<Value> = reads
+            .iter()
+            .map(|read| {
+                json!({"rule":read["rule"],"before":read["before"],
+                    "rows":read["rows"].as_array().map(Vec::len)})
+            })
+            .collect();
+        object.insert("pages".into(), json!(pages));
+    }
+    reading
+}
+
 pub fn project(
     rules: &[CadenceRuleRow],
     firings: &[(String, LastFiring)],

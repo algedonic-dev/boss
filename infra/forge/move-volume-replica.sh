@@ -61,12 +61,15 @@
 #     attached volume), robustness healthy, and exactly
 #     spec.numberOfReplicas replicas, every one healthy AND active
 #     (isHealthyAndActiveReplica: spec.healthyAt set, spec.failedAt empty,
-#     spec.active, not being deleted) on a distinct node;
-#   * one replica per node — replica-soft-anti-affinity resolves to false
-#     (the volume's spec.replicaSoftAntiAffinity, or the setting when the
-#     volume says `ignored`). Only then is the set of disks Longhorn can
-#     put the new replica on a thing this plan can NAME: the disks of the
-#     nodes holding no replica of the volume;
+#     spec.active, not being deleted) on a distinct place;
+#   * for a move to another node, the volume's placement rule (backlog
+#     f50996f0): distinct nodes under hard node anti-affinity, otherwise
+#     distinct disks under hard disk anti-affinity. A destination must be
+#     selector-admitted and its place free. If Longhorn could instead
+#     place the new replica on a different disk of the source node, a
+#     node-target move cannot sign that destination.
+#     Named-disk moves and decisive discovery still require one copy per
+#     node at the start;
 #   * LONGHORN TRIMS NOTHING ON ITS OWN when the count is lowered. In
 #     v1.11.3, cleanupExtraHealthyReplicas (controller/volume_controller.go)
 #     removes a replica a lowered count leaves over only through
@@ -297,13 +300,33 @@
 # growth room the move's read-back judges is not the finish's question:
 # deleting a replica changes no remaining replica's disk.
 #
+# EVERY REASON, NOT THE FIRST (backlog c9cd261b). --plan and
+# --plan-to-disk judge every bound they can in one read and refuse with
+# all of them. WHY: on 2026-12-12T00:16Z the plan to put boss/boss-backups
+# on w-1's u-scratch refused because the volume was detached (ops-request
+# 69d42cb3). It was read again at 09:12Z, attached by its backup CronJob,
+# and refused the TARGET (26fd4421): its empty diskSelector does not admit
+# a tagged disk. The second reason had held all along, and the first one
+# hid it for nine hours. So a detached volume is one reason among them,
+# with the CronJob that attaches its claim, read and never assumed.
+#   * Nothing is admitted that was refused before. One reason is exit 78,
+#     with no byte on stdout and no plan-sha256, so a plan made while the
+#     volume is detached is not a plan anyone can approve; the runner
+#     renders nothing from it.
+#   * The writes and the decisive read still stop at their FIRST refusal
+#     (COLLECT=0): they act or propose, and need no second reason not to.
+#     The finish does too: its bounds each rest on the one before.
+#   * What could not be judged is said. A read that cannot look after a
+#     reason is found rides that refusal as `not judged`; with no reason
+#     found it is CANNOT ANSWER, exit 1, as it always was.
+#
 # NO EVIDENCE IS NOT A PASS: a read that could not look is CANNOT ANSWER
 # and exit 1, never a plan; a read that fails between steps stops the
 # run before the next mutation. Exit 78 is a refusal (the request was
 # wrong, or is no longer true).
 set -uo pipefail
 
-# MODE node: the new replica on a node holding none. MODE disk: on a
+# MODE node: the new replica on another node. MODE disk: on a
 # named disk of the replica's own node (TO A DISK OF THE SAME NODE).
 MODE=node
 case "${1-}" in
@@ -344,6 +367,37 @@ LABEL='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 # which claim: one line a reader of the discovery request can act on.
 WHOSE=""
 refuse() { echo "$ME: REFUSED — $WHOSE$*" >&2; exit 78; }
+# bar — a bound that does not hold. In a move's own plan (COLLECT=1) it
+# is kept and the next bound is judged (EVERY REASON, NOT THE FIRST, in
+# the header); everywhere else it is refuse, at once. unjudged names what
+# a kept reason left without an answer, so the refusal never says more
+# holds than was read.
+COLLECT=0
+REASONS=()
+NOT_JUDGED=""
+bar() {
+    [ "$COLLECT" -eq 1 ] || refuse "$@"
+    REASONS+=("$*")
+}
+unjudged() { NOT_JUDGED="${NOT_JUDGED:+$NOT_JUDGED; }$*"; }
+# refuse_barred — the one exit of a plan holding a reason, taken before
+# any plan is written. Returns only when there is none.
+refuse_barred() {
+    local n="${#REASONS[@]}" i=0 r
+    [ "$n" -gt 0 ] || return 0
+    if [ "$n" -eq 1 ]; then
+        echo "$ME: REFUSED — ${REASONS[0]}" >&2
+    else
+        echo "$ME: REFUSED — $n reasons this move cannot run now, all found in one read; clearing one leaves the others" >&2
+        for r in "${REASONS[@]}"; do
+            i=$((i + 1))
+            echo "$ME: reason $i of $n — $r" >&2
+        done
+    fi
+    [ -z "$NOT_JUDGED" ] || echo "$ME: not judged: $NOT_JUDGED" >&2
+    echo "$ME: every bound not named above was judged in the same read and holds" >&2
+    exit 78
+}
 # HELD is 1 only in MODE disk, from the raise Longhorn accepted to the
 # lower it accepted: every failure then puts the move's two fields back
 # before it exits, and says what the volume reads (put_back, below).
@@ -357,7 +411,13 @@ fail() {
     echo "$ME: FAILED — $WHOSE$*$back" >&2
     exit 1
 }
-unread() { fail "CANNOT ANSWER — $* — an unread volume has no plan, and nothing was written"; }
+unread() {
+    if [ "${#REASONS[@]}" -gt 0 ]; then
+        unjudged "$*, and every bound after it"
+        refuse_barred
+    fi
+    fail "CANNOT ANSWER — $* — an unread volume has no plan, and nothing was written"
+}
 
 PLAN=0
 DECISIVE=0
@@ -405,6 +465,7 @@ else
     [[ "$3" =~ ^[0-9a-f]{64}$ ]] || refuse "the plan hash must be 64 hex characters, got '$3'"
     APPROVED="$3"
 fi
+[ "$PLAN" -eq 0 ] || [ "$DECISIVE" -eq 1 ] || [ "$MODE" = finish ] || COLLECT=1
 VOL="$1"
 [[ "$VOL" =~ $VOL_RE ]] || refuse "the volume must be one Longhorn volume name, pvc-<uuid> in lower case, got '$VOL'"
 if [ "$DECISIVE" -eq 1 ]; then
@@ -489,12 +550,32 @@ read_list() {
     fi
 }
 
-# facts — one JSON object judged from the reads: the volume, its
-# replicas, the replica to move, the trim settings, every Longhorn disk's
-# verdict, and the sums. `live*` fields carry storageAvailable and
-# actualSize and never reach the signed bytes.
+MOVE_FIELDS='["size","dataEngine","dataLocality","replicaAutoBalance","diskSelector","nodeSelector","replicaSoftAntiAffinity","replicaDiskSoftAntiAffinity"]'
+
+# Read the settings lh_rule uses before planning and while proving a
+# node-target move. A setting cannot be tested by a patch to the volume.
+read_move_settings() {
+    local output="$1" setting file
+    local files=()
+    for setting in replica-soft-anti-affinity replica-disk-soft-anti-affinity \
+        allow-empty-disk-selector-volume allow-empty-node-selector-volume; do
+        file="$WORK/setting-$setting.json"
+        # shellcheck disable=SC2086 # K is the door's word-split command
+        if ! $K get settings.longhorn.io "$setting" -n "$LH" -o json --request-timeout=20s > "$file" 2> "$WORK/settings.err" \
+            || ! lh_one_object "$file" Setting "$setting" "$LH" \
+            || ! jq_doc_file "$file" || ! jq -e '.value == "true" or .value == "false"' "$file" >/dev/null 2>&1; then
+            printf '%s\n' "setting $setting did not read as true or false: $(tr '\n' ' ' < "$WORK/settings.err" | cut -c1-200)" >&2
+            return 1
+        fi
+        files+=("$file")
+    done
+    jq -se 'map({(.metadata.name): .value}) | add' "${files[@]}" > "$output"
+}
+
+# facts — one JSON object judged from the reads. `live*` fields carry
+# storageAvailable and actualSize and never reach the signed bytes.
 facts() {
-    jq -n --arg vol "$VOL" --arg rep "$REP" --arg mode "$MODE" --arg disk "$DISK" \
+    jq -n --arg vol "$VOL" --arg rep "$REP" --arg mode "$MODE" --arg disk "$DISK" --argjson fields "$MOVE_FIELDS" \
         --slurpfile v "$WORK/vol.json" \
         --slurpfile reps "$WORK/replicas.json" \
         --slurpfile nodes "$WORK/lhnodes.json" \
@@ -503,6 +584,7 @@ facts() {
         --slurpfile aa "$WORK/antiaff.json" \
         --slurpfile za "$WORK/zoneaff.json" \
         --slurpfile ae "$WORK/allowempty.json" \
+        --slurpfile placement "$WORK/move-settings.json" \
         --slurpfile ab "$WORK/autobal.json" "$LONGHORN_LEDGER_JQ"'
         def state_of: if lh_deleting then "being deleted" elif lh_failed then "failed"
                       elif lh_healthy then "healthy" elif .spec.active != true and (.spec.healthyAt // "") != "" then "healthy but not active"
@@ -524,8 +606,10 @@ facts() {
         | ($V.spec.dataEngine // "v1") as $engine
         | ($V.spec.nodeSelector // []) as $nsel
         | ($V.spec.diskSelector // []) as $dsel
+        | (if $mode == "node" then lh_rule($V; $placement[0]) else null end) as $rule
         | [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
         | [$mine[] | .spec.nodeID // "" | select(. != "")] as $occ
+        | [$mine[] | .spec.diskID // "" | select(. != "")] as $occ_disks
         | lh_disks($nodes[0].items) as $all
         | [$all[] | . + {room: lh_room($opct), limit: lh_limit($opct)}] as $all
         | ([$mine[] | select(.metadata.name == $rep)] | .[0] // null) as $R
@@ -569,11 +653,13 @@ facts() {
         # pass there today? Stderr only.
         | [$remain[] | . as $r | ($r.d | lh_expansion($r.count * $size; $opct; $mpct)) as $p | select($p != [])
             | "disk \($r.uuid) (\($r.d.name) on \($r.d.node)): \($p | join("; "))"] as $after_live
-        # Which disks Longhorn can put the new replica on: a node holding
-        # no replica of the volume, node and disk schedulable, selectors
+        # Which disks Longhorn can put the new replica on: an unoccupied
+        # place under the volume rule, node and disk schedulable, selectors
         # held, the engine'"'"'s disk type, a UUID, and ledger room for it.
         | [$all[] | . as $d
-            | ([(if $mode == "node" and ($occ | index($d.node)) != null then "node \($d.node) holds a replica of this volume" else empty end)]
+            | ([(if $rule.place == "node" and ($occ | index($d.node)) != null then "node \($d.node) holds a replica of this volume"
+                elif $rule.place == "disk" and ($occ_disks | index($d.uuid)) != null then "disk \($d.name) holds a replica of this volume"
+                else empty end)]
                + $d.node_why
                + [$d.why[] | "disk: \(.)"]
                + [(if $d.uuid == null then "reports no diskUUID" else empty end),
@@ -588,6 +674,8 @@ facts() {
                   (if ($sel - $d.tags) != []
                    then (if $mode == "node" then "disk tags \($d.tags) do not hold the volume'"'"'s diskSelector \($dsel)"
                          else "disk tags \($d.tags) do not hold the move'"'"'s diskSelector \($sel)" end) else empty end),
+                  (if $rule != null and ($sel - $d.tags) == [] and ($nsel - $d.node_tags) == [] and ($d | lh_admits($rule) | not)
+                   then "an empty volume selector cannot admit these disk or node tags under the cluster settings" else empty end),
                   (if $d.room == null then "its ledger is unreported"
                    elif $d.room < $size then "ledger headroom is short of one replica" else empty end)]) as $why
             | {uuid: $d.uuid, node: $d.node, name: $d.name, room: $d.room,
@@ -607,12 +695,17 @@ facts() {
                           else "disk \($d.uuid // $d.name) (\($d.name) on \($d.node)): not a target" end),
                live: "disk \($d.uuid // $d.name) (\($d.name) on \($d.node)): ProvisionedLimit (\($d.max) - \($d.reserved)) x \($opct)% = \($d.limit); storageScheduled \($d.scheduled); room \($d.room) bytes; storageAvailable \(if $d.available == null then "unreported" else "\($d.available) bytes" end) against the floor \(($d | lh_floor($mpct)) // "unknown"); the volume'"'"'s actualSize \($actual // "unreported")"}]
             | sort_by(.node, .name) as $verdicts
-        | {size: $size, opct: $opct, mpct: $mpct,
+        # MODE disk judges headroom on the named disk alone: while a plan
+        # holds the reason that others are targets too, theirs is no
+        # further reason against this one.
+        | def judged_target: $mode != "disk" or $D == null or .uuid == $D.uuid;
+          {size: $size, opct: $opct, mpct: $mpct,
            current: ($V.spec.numberOfReplicas // null),
            claim: (($V.status.kubernetesStatus // {}) as $k
                    | if ($k.pvcName // "") != "" then "\($k.namespace)/\($k.pvcName)" else "none" end),
            state: ($V.status.state // "unreported"),
            on: ($V.status.currentNodeID // ""),
+           live_actual: ($actual // "unreported"),
            robustness: ($V.status.robustness // "unreported"),
            locality: (if $loc == "" then "unset" else $loc end),
            locality_off: ($loc == "" or $loc == "disabled"),
@@ -623,9 +716,13 @@ facts() {
            anti: "the volume says \($avol), the setting replica-soft-anti-affinity says \($aset)",
            anti_hard: (if $avol == "disabled" then true elif $avol == "enabled" then false
                        else ($aset == "false") end),
+           move_rule: $rule,
+           move_holds: (if $rule == null then [] else lh_holds($V; $fields) end),
            n: ($mine | length),
            nhealthy: ([$mine[] | select(lh_healthy)] | length),
-           distinct: ([$mine[] | select(lh_healthy) | .spec.nodeID] | unique | length),
+           distinct: ([$mine[] | select(lh_healthy)
+                       | if $rule == null then .spec.nodeID else lh_place($rule) end
+                       | select(. != null and . != "")] | unique | length),
            names: [$mine[] | .metadata.name],
            replicas: [$mine[] | "replica \(.metadata.name) on \(.spec.nodeID // "no node") (disk \(.spec.diskID // "none")): \(state_of)"],
            rep: (if $R == null then null
@@ -638,8 +735,10 @@ facts() {
            blocked: $blocked,
            after_fit: (if $remain == [] then null else ([$remain[] | .per] | min) + $size end),
            targets: [$verdicts[] | select(.target) | .uuid],
-           short_targets: [$verdicts[] | select(.target and (.ok | not)) | .line],
-           live_short: [$verdicts[] | select(.target and .live_why != []) | "disk \(.uuid) (\(.name) on \(.node)): \(.live_why | join("; "))"],
+           target_nodes: ([$verdicts[] | select(.target) | {key: .uuid, value: .node}] | from_entries),
+           source_targets: [$verdicts[] | select($mode == "node" and .target and .node == $R.spec.nodeID) | .name],
+           short_targets: [$verdicts[] | select(.target and (.ok | not) and judged_target) | .line],
+           live_short: [$verdicts[] | select(.target and .live_why != [] and judged_target) | "disk \(.uuid) (\(.name) on \(.node)): \(.live_why | join("; "))"],
            after_live: $after_live,
            verdicts: [$verdicts[] | .decision],
            live: [$verdicts[] | .line, .live],
@@ -718,18 +817,22 @@ read_all() {
     read_list nodes.longhorn.io lhnodes.json
     read_obj unread overprov.json settings.longhorn.io storage-over-provisioning-percentage -n "$LH"
     read_obj unread minavail.json settings.longhorn.io storage-minimal-available-percentage -n "$LH"
-    read_obj unread antiaff.json settings.longhorn.io replica-soft-anti-affinity -n "$LH"
     read_obj unread autobal.json settings.longhorn.io replica-auto-balance -n "$LH"
-    if [ "$MODE" != node ]; then
+    if [ "$MODE" = node ]; then
+        read_move_settings "$WORK/move-settings.json" 2> "$WORK/move-settings.err" \
+            || unread "$(cat "$WORK/move-settings.err")"
+        cp "$WORK/setting-replica-soft-anti-affinity.json" "$WORK/antiaff.json"
+        echo null > "$WORK/zoneaff.json"
+        echo null > "$WORK/allowempty.json"
+    else
+        read_obj unread antiaff.json settings.longhorn.io replica-soft-anti-affinity -n "$LH"
         # The two settings only a move to the same node turns on: whether
         # Longhorn admits a second replica in one zone, and where the
         # selector put back after the move (or the finish) admits the
         # replica that stays.
         read_obj unread zoneaff.json settings.longhorn.io replica-zone-soft-anti-affinity -n "$LH"
         read_obj unread allowempty.json settings.longhorn.io allow-empty-disk-selector-volume -n "$LH"
-    else
-        echo null > "$WORK/zoneaff.json"
-        echo null > "$WORK/allowempty.json"
+        echo null > "$WORK/move-settings.json"
     fi
     [ "$DECISIVE" -eq 1 ] || return 0
     local file
@@ -752,8 +855,37 @@ judge() {
     fi
 }
 
+# attached_by — for a plan's detached refusal: which CronJob mounts the
+# claim, and when, read from the claim's namespace. Never a bound: a read
+# that cannot look, or a claim no CronJob mounts, is said and the refusal
+# stands as it is.
+attached_by() {
+    local claim ns pvc jobs
+    claim="$(q .claim)"
+    ns="${claim%%/*}"
+    pvc="${claim#*/}"
+    if [ "$claim" = none ] || ! [[ "$ns" =~ $LABEL ]] || ! [[ "$pvc" =~ $LABEL ]]; then
+        echo "Longhorn names no claim bound to it, so what attaches it was not read"
+        return
+    fi
+    # shellcheck disable=SC2086 # K is one line the door prints to be word-split
+    if ! $K get cronjobs.batch -n "$ns" -o json --request-timeout=20s > "$WORK/cronjobs.json" 2> "$WORK/cronjobs.err" \
+        || ! jq_doc_file "$WORK/cronjobs.json" \
+        || ! jobs="$(jq -r --arg ns "$ns" --arg pvc "$pvc" '
+            if (.items | type) != "array" then error("not a list") else
+            [.items[] | select(any((.spec.jobTemplate.spec.template.spec.volumes // [])[]; .persistentVolumeClaim.claimName == $pvc))
+             | "cronjob \($ns)/\(.metadata.name), schedule '"'"'\(.spec.schedule)'"'"' \(.spec.timeZone // "in the controller'"'"'s own timezone, none declared")\(if .spec.suspend == true then ", SUSPENDED" else "" end)"]
+            | .[0:5] | join("; ") end' "$WORK/cronjobs.json" 2> "$WORK/cronjobs.err")"; then
+        echo "what mounts $claim, and when, was not read ($(tr '\n' ' ' < "$WORK/cronjobs.err" | cut -c1-200))"
+    elif [ -z "$jobs" ]; then
+        echo "no CronJob in $ns mounts $pvc, so no schedule read here says when it is next attached"
+    else
+        echo "it is attached only while its consumer runs: $jobs"
+    fi
+}
+
 bounds_volume() {
-    local n_reps nh dist
+    local n_reps nh dist place_label='distinct node(s)'
     judge
     SIZE="$(q '.size // "none"')"
     N="$(q '.current // "none"')"
@@ -766,19 +898,44 @@ bounds_volume() {
         [ "$(q '.rep != null')" = true ] \
             || refuse "$REP is not a replica of $VOL — its replicas are: $(q '.replicas | join("; ")')"
     fi
-    [ "$(q .state)" = attached ] \
-        || refuse "$VOL is $(q .state), not attached — Longhorn rebuilds a replica of an attached volume, and a move is a rebuild"
-    [ "$(q .robustness)" = healthy ] \
-        || refuse "$VOL reads robustness $(q .robustness) — only a healthy volume moves a replica: $(q '.replicas | join("; ")')"
+    if [ "$(q .state)" != attached ]; then
+        local more=""
+        # The wait is said beside the bytes because attaching alone is not
+        # enough: the rebuild has to finish inside both (design 9ec9f701 3c).
+        [ "$COLLECT" -eq 0 ] \
+            || more=". The move needs it attached until the rebuild ends: $(attached_by). The rebuild copies the volume's actualSize, $(q .live_actual) bytes, and the move waits ${REBUILD_S}s for it"
+        bar "$VOL is $(q .state), not attached — Longhorn rebuilds a replica of an attached volume, and a move is a rebuild$more"
+    fi
+    # Longhorn reports no robustness for a volume that is not attached:
+    # that is the reason above, not a second one, and not a health read.
+    if [ "$(q .state)" != attached ] && [ "$(q .robustness)" = unknown ]; then
+        unjudged "robustness, which Longhorn reports only for an attached volume"
+    else
+        [ "$(q .robustness)" = healthy ] \
+            || bar "$VOL reads robustness $(q .robustness) — only a healthy volume moves a replica: $(q '.replicas | join("; ")')"
+    fi
+    if [ "$MODE" = node ]; then
+        [ "$(q '.move_rule != null')" = true ] \
+            || unread "$VOL has no complete placement rule"
+        [ "$(q '.move_holds[0].value | type == "string" and length > 0')" = true ] \
+            || unread "$VOL reports no metadata.uid for the move"
+        if [ "$(q .move_rule.place)" = disk ]; then
+            place_label="distinct disk(s)"
+            [ "$(q .move_rule.disk_soft)" = false ] \
+                || bar "$VOL may place two replicas on the same disk — this move requires either hard node or hard disk anti-affinity"
+        fi
+    fi
     n_reps="$(q .n)"
     nh="$(q .nhealthy)"
     dist="$(q .distinct)"
     if [ "$n_reps" != "$N" ] || [ "$nh" != "$N" ] || [ "$dist" != "$N" ]; then
-        refuse "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy and active on $dist distinct node(s) — only a volume whose every declared replica is healthy, one per node, moves one: $(q '.replicas | join("; ")')"
+        bar "$VOL declares spec.numberOfReplicas $N and has $n_reps replica(s), $nh healthy and active on $dist $place_label — only a volume whose every declared replica is healthy at a distinct place moves one: $(q '.replicas | join("; ")')"
     fi
-    [ "$N" -ge 1 ] || refuse "$VOL declares spec.numberOfReplicas $N"
-    [ "$(q .anti_hard)" = true ] \
-        || refuse "$VOL may place two replicas on one node ($(q .anti)) — then this plan cannot name the disks the new replica can land on, and a move could leave two copies on one node"
+    [ "$N" -ge 1 ] || bar "$VOL declares spec.numberOfReplicas $N"
+    if [ "$MODE" != node ] || [ "$DECISIVE" -eq 1 ]; then
+        [ "$(q .anti_hard)" = true ] \
+            || bar "$VOL may place two replicas on one node ($(q .anti)) — this door requires one healthy replica per node at the start"
+    fi
     bounds_trims
 }
 
@@ -787,25 +944,42 @@ bounds_volume() {
 # node reports.
 bounds_trims() {
     [ "$(q .locality_off)" = true ] \
-        || refuse "$VOL has data locality $(q .locality) — on a lowered count Longhorn deletes the smallest-named replica not on the engine's node (cleanupDataLocalityReplicas), which can be the new one; only a volume whose data locality is disabled moves a replica here"
+        || bar "$VOL has data locality $(q .locality) — on a lowered count Longhorn deletes the smallest-named replica not on the engine's node (cleanupDataLocalityReplicas), which can be the new one; only a volume whose data locality is disabled moves a replica here"
     [ "$(q .autobal_off)" = true ] \
-        || refuse "replica auto-balance is on for $VOL ($(q .autobal)) — on a lowered count Longhorn deletes a replica of its own choosing (cleanupAutoBalancedReplicas); only a volume whose auto-balance resolves to disabled moves a replica here"
+        || bar "replica auto-balance is on for $VOL ($(q .autobal)) — on a lowered count Longhorn deletes a replica of its own choosing (cleanupAutoBalancedReplicas); only a volume whose auto-balance resolves to disabled moves a replica here"
     [ "$(q '.evictions | length')" -eq 0 ] \
-        || refuse "an eviction is requested where $VOL's replicas live — Longhorn trims an evicting replica itself and builds an extra one for it (cleanupEvictionRequestedReplicas, getReplenishReplicasCount), so a move here would race it: $(q '.evictions | join("; ")')"
+        || bar "an eviction is requested where $VOL's replicas live — Longhorn trims an evicting replica itself and builds an extra one for it (cleanupEvictionRequestedReplicas, getReplenishReplicasCount), so a move here would race it: $(q '.evictions | join("; ")')"
     [ "$(q '.unknown | length')" -eq 0 ] \
         || unread "no Longhorn node reports the disk of $(q '.unknown | join(", ")') (spec.diskID against status.diskStatus[].diskUUID), or its ledger is missing — the webhook could not sum it either"
 }
 
-bounds_targets() {
+# say_live — every disk's live figures on stderr, once a render.
+LIVE_SAID=0
+say_live() {
+    [ "$LIVE_SAID" -eq 0 ] || return 0
+    LIVE_SAID=1
     jq -r --arg me "$ME" '.live[] | "\($me): live, not signed (judged again when the write re-renders): \(.)"' "$F" >&2
-    [ "$(q '.targets | length')" -gt 0 ] \
-        || refuse "no disk on a node without a replica of $VOL can take a $SIZE-byte replica: $(q '.verdicts | join("; ")')"
+}
+
+bounds_targets() {
+    local target_place="a node without a replica"
+    if [ "$(q .move_rule.place)" = disk ]; then
+        target_place="a disk without a replica on another node"
+    fi
+    say_live
+    [ "$(q '.source_targets | length')" -eq 0 ] \
+        || bar "Longhorn could put the new replica back on $(q .rep.node), on disk(s) $(q '.source_targets | join(", ")'). A node-target move requires another node"
+    [ "$(q '.targets | length')" -gt 0 ] || {
+        bar "no disk on $target_place of $VOL can take a $SIZE-byte replica: $(q '.verdicts | join("; ")')"
+        unjudged "the next growth on a target, since there is none"
+        return
+    }
     [ "$(q '.short_targets | length')" -eq 0 ] \
-        || refuse "Longhorn could place the new replica on a disk without ledger headroom for twice the volume ($((2 * SIZE)) bytes), and the volume's next growth would then fail on THAT disk: $(q '.short_targets | join("; ")')"
+        || bar "Longhorn could place the new replica on a disk without ledger headroom for twice the volume ($((2 * SIZE)) bytes), and the volume's next growth would then fail on THAT disk: $(q '.short_targets | join("; ")')"
     # The live half, judged now and again when the write re-renders; the
     # figures ride the refusal and stderr, never the signed bytes.
     [ "$(q '.live_short | length')" -eq 0 ] \
-        || refuse "a disk Longhorn could place the new replica on fails Longhorn v1.11.3's live test, for the placement or for the volume's next growth there: $(q '.live_short | join("; ")')"
+        || bar "a disk Longhorn could place the new replica on fails Longhorn v1.11.3's live test, for the placement or for the volume's next growth there: $(q '.live_short | join("; ")')"
     TARGETS="$(q '.targets | join(" ")')"
 }
 
@@ -817,24 +991,36 @@ bounds_targets() {
 bounds_to_disk() {
     local node
     node="$(q .to_disk.node)"
-    [ "$(q .to_disk.found)" = 1 ] \
-        || refuse "$REP is on $node, and $node has $(q .to_disk.found) Longhorn disk(s) named $DISK — this moves a replica only to a disk of the node that holds it. $node's disks: $(q '.to_disk.on_node | join(", ")')"
+    [ "$(q .to_disk.found)" = 1 ] || {
+        bar "$REP is on $node, and $node has $(q .to_disk.found) Longhorn disk(s) named $DISK — this moves a replica only to a disk of the node that holds it. $node's disks: $(q '.to_disk.on_node | join(", ")')"
+        unjudged "anything about where the new replica would land, since $node has no one disk named $DISK"
+        return
+    }
     [ "$(q '.to_disk.uuid != null')" = true ] \
         || unread "Longhorn reports no diskUUID for $DISK on $node — a disk with no UUID can neither take a replica nor be read back"
-    [ "$(q '.to_disk.holds | length')" -eq 0 ] \
-        || refuse "$DISK on $node already holds $(q '.to_disk.holds | join(", ")') of $VOL — there is nothing to move there"
+    [ "$(q '.to_disk.holds | length')" -eq 0 ] || {
+        bar "$DISK on $node already holds $(q '.to_disk.holds | join(", ")') of $VOL — there is nothing to move there"
+        unjudged "$DISK as a target, since it already holds a copy"
+        return
+    }
     [ "$(q '.to_disk.tags | length')" -gt 0 ] \
-        || refuse "$DISK on $node carries no tags, and Longhorn places by tag, never by disk name — an untagged disk cannot be singled out by a diskSelector, so no run of this verb can say where the new replica lands. Tag it first (plan-a-longhorn-disk-tags)"
+        || bar "$DISK on $node carries no tags, and Longhorn places by tag, never by disk name — an untagged disk cannot be singled out by a diskSelector, so no run of this verb can say where the new replica lands. Tag it first (plan-a-longhorn-disk-tags)"
     [ "$(q .to_disk.zone_soft)" = true ] \
-        || refuse "zone anti-affinity is hard for $VOL ($(q .to_disk.zone)) — the new replica would be in the same zone as $REP, on $node, and Longhorn would not place it"
+        || bar "zone anti-affinity is hard for $VOL ($(q .to_disk.zone)) — the new replica would be in the same zone as $REP, on $node, and Longhorn would not place it"
     [ "$(q .to_disk.admits)" = true ] \
-        || refuse "after the move $VOL's diskSelector goes back to $(q '.to_disk.prior_sel | tojson'), and that does not admit $DISK (tags $(q '.to_disk.tags | tojson'); allow-empty-disk-selector-volume $(q .to_disk.allow_empty)) — the new replica would be stranded, never rebuilt where it stands. Which selector the volume carries is a placement decision (design 3c475a19 car 4), not this verb's"
+        || bar "after the move $VOL's diskSelector goes back to $(q '.to_disk.prior_sel | tojson'), and that does not admit $DISK (tags $(q '.to_disk.tags | tojson'); allow-empty-disk-selector-volume $(q .to_disk.allow_empty)) — the new replica would be stranded, never rebuilt where it stands. Which selector the volume carries is a placement decision (design 3c475a19 car 4), not this verb's; plan-a-volume-placement renders one to sign (plan-a-volume-node-selector sets NODE tags, which decide no disk)"
+    [ "$(q '.to_disk.tags | length')" -gt 0 ] || {
+        unjudged "where the new replica would land, since an untagged disk cannot be named by a selector"
+        return
+    }
     [ "$(q '.targets == [.to_disk.uuid]')" = true ] || {
-        jq -r --arg me "$ME" '.live[] | "\($me): live, not signed: \(.)"' "$F" >&2
+        say_live
         if [ "$(q '.targets | index(.to_disk.uuid) == null')" = true ]; then
-            refuse "Longhorn could not place the new replica on $DISK under the move's diskSelector $(q '.to_disk.tags | tojson'): $(q .to_disk.verdict)"
+            bar "Longhorn could not place the new replica on $DISK under the move's diskSelector $(q '.to_disk.tags | tojson'): $(q .to_disk.verdict)"
+            unjudged "the volume's next growth on $DISK, since it is no target"
+            return
         fi
-        refuse "the move's diskSelector $(q '.to_disk.tags | tojson') (the tags of $DISK) admits other disks Longhorn could place the new replica on, so this plan cannot say it lands on $DISK: $(q '.to_disk.others | join("; ")')"
+        bar "the move's diskSelector $(q '.to_disk.tags | tojson') (the tags of $DISK) admits other disks Longhorn could place the new replica on, so this plan cannot say it lands on $DISK: $(q '.to_disk.others | join("; ")')"
     }
     bounds_targets
 }
@@ -898,12 +1084,13 @@ write_plan() {
         echo "state: $(q .state)"
         echo "robustness: healthy"
         echo "data engine: $(q .engine)"
-        echo "anti-affinity: one replica per node ($(q .anti))"
+        echo "placement: $(q .move_rule.place_word); $(jq -c .move_rule "$F")"
+        echo "volume fields tested before changing count: $(jq -c .move_holds "$F")"
         echo "trims: none of Longhorn's own — data locality $(q .locality); replica auto-balance: $(q .autobal); no eviction requested on any replica, or its node or disk"
         echo "longhorn settings: storage-over-provisioning-percentage $(q .opct), storage-minimal-available-percentage $(q .mpct)"
         echo "move: replica $REP on $(q .rep.node) (disk $(q .rep.disk))"
         echo "numberOfReplicas: $N -> $((N + 1)) -> $N — the count never below $N, and $REP deleted only after a read of $((N + 1)) healthy replicas"
-        echo "targets: the new replica lands on a node holding none, on one of these $(q '.targets | length') disk(s), each with ledger headroom for at least twice the volume ($((2 * SIZE)) bytes): $TARGETS"
+        echo "targets: the new replica must land on another node, on one of these $(q '.targets | length') admitted disk(s) with a free place, each with ledger headroom for at least twice the volume ($((2 * SIZE)) bytes): $TARGETS"
         echo "live: each target passes Longhorn v1.11.3's placement test, IsSchedulableToDisk(size, actualSize), and the volume's next growth there by CheckReplicasSizeExpansion's per-disk test — judged at this render and again at the write's; the figures ride stderr, not these bytes"
         if [ "$(q '.short_after | length')" -eq 0 ]; then
             echo "after: every replica's disk admits growth to twice the volume in its ledger"
@@ -913,7 +1100,7 @@ write_plan() {
         echo "step 1: kubectl patch volumes.longhorn.io $VOL -n $LH --type=json — test that spec.numberOfReplicas is still $N, replace it with $((N + 1))"
         echo "step 2: wait up to ${REBUILD_S}s for a replica not listed below to read healthy on a target disk; otherwise the count STAYS $((N + 1)), $REP is NOT deleted, and the run says so"
         echo "step 3: kubectl patch volumes.longhorn.io $VOL -n $LH --type=json — test that spec.numberOfReplicas is still $((N + 1)), replace it with $N; then, after ${SETTLE_S}s in which no replica was removed, kubectl delete replicas.longhorn.io $REP -n $LH (lower first: a replica deleted under a count of $((N + 1)) is replenished onto the node it left)"
-        echo "step 4: read back for up to ${READBACK_S}s: $REP gone, spec.numberOfReplicas $N, $N healthy replicas on $N distinct nodes including the new one, robustness healthy, and every replica's disk admitting the volume's growth to $((2 * SIZE)) bytes on live figures"
+        echo "step 4: read back for up to ${READBACK_S}s: $REP gone, spec.numberOfReplicas $N, $N healthy replicas on $N $(q .move_rule.place_word) including the new one, robustness healthy, and every replica's disk admitting the volume's growth to $((2 * SIZE)) bytes on live figures"
         echo
         echo "== replicas of $VOL ($(q .n)) =="
         q '.replicas[]'
@@ -1106,9 +1293,11 @@ render() {
     bounds_volume
     if [ "$MODE" = disk ]; then
         bounds_to_disk
+        refuse_barred
         write_plan_to_disk
     else
         bounds_targets
+        refuse_barred
         write_plan
     fi
 }
@@ -1216,6 +1405,11 @@ cas() {
     elif [ "$MODE" = disk ]; then
         if [ "$2" -gt "$1" ]; then p="$(disk_patch raise "" "$WORK/planned.json")"; else p="$(disk_patch lower "" "$WORK/planned.json")"; fi \
             || fail "the patch for $VOL could not be built from the plan — nothing was written by this call"
+    else
+        p="$(jq -c --argjson from "$1" --argjson to "$2" '
+            .move_holds + [{op: "test", path: "/spec/numberOfReplicas", value: $from},
+                           {op: "replace", path: "/spec/numberOfReplicas", value: $to}]' "$WORK/planned.json")" \
+            || fail "the compare-and-set for $VOL ($1 -> $2) could not be built from the signed placement rule"
     fi
     # shellcheck disable=SC2086 # K is one line the door prints to be word-split
     $K patch volumes.longhorn.io "$VOL" -n "$LH" --type=json --request-timeout=20s \
@@ -1282,13 +1476,29 @@ snapshot() {
             return 1
         fi
     done
+    if [ "$MODE" = node ]; then
+        read_move_settings "$WORK/s-move-settings.json" 2> "$WORK/snap.why" || return 1
+    else
+        echo null > "$WORK/s-move-settings.json"
+    fi
     jq -n --arg vol "$VOL" --arg rep "$REP" --argjson orig "$ORIG" --argjson targets "$TARGETS_JSON" \
         --arg pinned "${NEW:-}" --arg pinned_node "${NEW_NODE:-}" --arg pinned_disk "${NEW_DISK:-}" \
         --argjson opct "$OPCT" --argjson mpct "$MPCT" --argjson size "$SIZE" \
         --slurpfile v "$WORK/s-vol.json" --slurpfile reps "$WORK/s-reps.json" --slurpfile nodes "$WORK/s-nodes.json" \
+        --slurpfile plan "$WORK/planned.json" --slurpfile settings "$WORK/s-move-settings.json" --argjson fields "$MOVE_FIELDS" \
         "$LONGHORN_LEDGER_JQ"'
-        lh_disks($nodes[0].items) as $all
-        | [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
+        $v[0] as $V | $plan[0] as $P | $P.move_rule as $rule
+        | if $rule != null and (lh_rule($V; $settings[0]) != $rule
+                                 or lh_holds($V; $fields) != $P.move_holds)
+          then error("the volume identity or fields of the signed move changed, or its placement rule changed")
+          else . end
+        | lh_disks($nodes[0].items) as $all
+        | def on_target:
+            (.spec.diskID // "") as $u | (.spec.nodeID // "") as $n
+            | (($targets | index($u)) != null)
+              and ($rule == null or ($P.target_nodes[$u] == $n
+                                    and any($all[]; .uuid == $u and .node == $n and lh_admits($rule))));
+          [$reps[0].items[] | select(.spec.volumeName == $vol)] | sort_by(.metadata.name) as $mine
         | [$mine[] | select(lh_healthy)] as $h
         | [$mine[] | select(.metadata.name as $n | $orig | index($n) | not)] as $new
         # CheckReplicasSizeExpansion counts every assigned CR, including
@@ -1309,12 +1519,14 @@ snapshot() {
            rep_present: (($mine | map(.metadata.name) | index($rep)) != null),
            rep_leaving: ([$mine[] | select(.metadata.name == $rep)] | (. == [] or (.[0] | lh_deleting))),
            nhealthy: ($h | length),
-           healthy_nodes: ([$h[] | .spec.nodeID] | unique),
+           healthy_place_count: ([$h[] | if $rule == null then .spec.nodeID else lh_place($rule) end
+                                      | select(. != null and . != "")] | unique | length),
+           healthy_places: ([$h[] | if $rule.place == "disk" then "\(.spec.nodeID)/\(.spec.diskID)"
+                                     else .spec.nodeID end] | unique),
            # Among all replicas: the move'"'"'s pinned replica is a new one by
            # construction, and the finish'"'"'s is the one that stays.
            pinned_proven: any($mine[]; .metadata.name == $pinned and lh_healthy and
-                              .spec.nodeID == $pinned_node and .spec.diskID == $pinned_disk and
-                              ((.spec.diskID // "") as $u | $targets | index($u) != null)),
+                              .spec.nodeID == $pinned_node and .spec.diskID == $pinned_disk and on_target),
            orig_gone: [$orig[] | . as $n | select(($mine | map(.metadata.name) | index($n)) == null)],
            orig_unwell: [$mine[] | select(.metadata.name as $n | $orig | index($n)) | select(lh_healthy | not) | .metadata.name],
            # Removed or terminating, other than the named replica.
@@ -1322,7 +1534,7 @@ snapshot() {
                               | select(([$mine[] | select(.metadata.name == $n)] | . == [] or (.[0] | lh_deleting)))]
                             + [$new[] | select(lh_deleting) | .metadata.name]),
            new_healthy: [$new[] | select(lh_healthy) | {name: .metadata.name, node: (.spec.nodeID // "no node"), disk: (.spec.diskID // "none"),
-                                                         target: ((.spec.diskID // "") as $u | $targets | index($u) != null)}],
+                                                         target: on_target}],
            new_pending: [$new[] | select(lh_healthy | not) | "\(.metadata.name) on \(.spec.nodeID // "no node yet") (disk \(.spec.diskID // "none")): \(if lh_deleting then "being deleted" elif lh_failed then "failed" else "rebuilding, or not yet active" end)"],
            short: [$rd[] | select(.why != []) | "disk \(.uuid)\(if .d == null then "" else " (\(.d.name) on \(.d.node))" end), \(.count) replica(s) growing \($size) each: \(.why | join("; "))"]}' \
         > "$WORK/now.json" 2> "$WORK/snap.err" || {
@@ -1332,12 +1544,12 @@ snapshot() {
 }
 n() { jq -r "$1" "$WORK/now.json"; }
 
-# UP_NODES: the distinct nodes N+1 healthy replicas stand on before the
-# lower — N+1 when the new one is on a node holding none, N when it
-# shares the old one's node (MODE disk).
-UP_NODES="$UP"
+# A node-target move checks N+1 places under the signed rule before the
+# lower. A named-disk move temporarily shares the old copy's node.
+PLACES="$(jq -r '.move_rule.place_word // "distinct nodes"' "$WORK/planned.json")"
+UP_PLACES="$UP"
 if [ "$MODE" = disk ]; then
-    UP_NODES="$N"
+    UP_PLACES="$N"
     D_NODE="$(jq -r .to_disk.node "$WORK/planned.json")"
     D_UUID="$(jq -r .to_disk.uuid "$WORK/planned.json")"
     D_PATH="$(jq -r .to_disk.path "$WORK/planned.json")"
@@ -1349,7 +1561,7 @@ elif [ "$MODE" = finish ]; then
     # The finish starts at step 3 (FINISHING A STOPPED DISK MOVE, in the
     # header): the replica that stays stands where the move's new one did,
     # and the fields read back are the ones its one patch leaves.
-    UP_NODES="$N"
+    UP_PLACES="$N"
     NEW="$(jq -r .finish.keep "$WORK/planned.json")"
     NEW_DISK="$(jq -r .finish.keep_disk "$WORK/planned.json")"
     NEW_NODE="$(jq -r .finish.node "$WORK/planned.json")"
@@ -1395,7 +1607,7 @@ if [ "$MODE" != finish ]; then
                 NEW_AT="$NEW_NODE (disk $NEW_DISK)"
                 break
             fi
-            why="spec.numberOfReplicas $(n .spec), robustness $(n .robustness), healthy on $(n '.healthy_nodes | join(", ")'); new and not yet healthy: $(n 'if .new_pending == [] then "none — Longhorn has not scheduled one" else .new_pending | join(", ") end')"
+            why="spec.numberOfReplicas $(n .spec), robustness $(n .robustness), healthy on $(n '.healthy_places | join(", ")'); new and not yet healthy: $(n 'if .new_pending == [] then "none — Longhorn has not scheduled one" else .new_pending | join(", ") end')"
         else
             why="$(cat "$WORK/snap.why")"
         fi
@@ -1409,16 +1621,19 @@ fi
 
 # --- step 3: lower, then delete ------------------------------------------------
 snapshot || fail "the read before lowering the count could not look ($(cat "$WORK/snap.why")) — spec.numberOfReplicas STAYS $FROM and $REP is NOT deleted"
-if [ "$(n .spec)" != "$FROM" ] || [ "$(n .nhealthy)" != "$UP" ] || [ "$(n '.healthy_nodes | length')" != "$UP_NODES" ] \
+if [ "$(n .spec)" != "$FROM" ] || [ "$(n .nhealthy)" != "$UP" ] || [ "$(n .healthy_place_count)" != "$UP_PLACES" ] \
     || [ "$(n '.orig_unwell | length')" -ne 0 ] || [ "$(n '.orig_gone | length')" -ne 0 ]; then
-    fail "$(if [ "$MODE" = finish ]; then echo "$NEW, the replica that stays,"; else echo "the new replica $NEW"; fi) is healthy on $NEW_AT, but $VOL does not read $UP healthy replicas on $UP_NODES distinct nodes (spec.numberOfReplicas $(n .spec), healthy on $(n '.healthy_nodes | join(", ")'); not healthy: $(n '.orig_unwell | join(", ") | if . == "" then "none" else . end'); gone: $(n '.orig_gone | join(", ") | if . == "" then "none" else . end')) — spec.numberOfReplicas STAYS $(n .spec) and $REP is NOT deleted"
+    fail "$(if [ "$MODE" = finish ]; then echo "$NEW, the replica that stays,"; else echo "the new replica $NEW"; fi) last read healthy on $NEW_AT, but $VOL does not read $UP healthy replicas on $UP_PLACES $PLACES (spec.numberOfReplicas $(n .spec), healthy on $(n '.healthy_places | join(", ")'); not healthy: $(n '.orig_unwell | join(", ") | if . == "" then "none" else . end'); gone: $(n '.orig_gone | join(", ") | if . == "" then "none" else . end')) — spec.numberOfReplicas STAYS $(n .spec) and $REP is NOT deleted"
+fi
+if [ "$MODE" = node ] && [ "$(n .pinned_proven)" != true ]; then
+    fail "the new replica $NEW no longer reads healthy on the same admitted target $NEW_AT — spec.numberOfReplicas STAYS $FROM and $REP is NOT deleted"
 fi
 if [ "$MODE" = finish ]; then
-    echo "$ME: $NEW stays healthy on $NEW_AT — $UP healthy on $(n '.healthy_nodes | join(", ")'); sending the finish's compare-and-set (spec.numberOfReplicas $FROM -> $N, spec.diskSelector $PRIOR_SEL, spec.replicaSoftAntiAffinity $PRIOR_SOFT), then deleting $REP"
+    echo "$ME: $NEW stays healthy on $NEW_AT — $UP healthy on $(n '.healthy_places | join(", ")'); sending the finish's compare-and-set (spec.numberOfReplicas $FROM -> $N, spec.diskSelector $PRIOR_SEL, spec.replicaSoftAntiAffinity $PRIOR_SOFT), then deleting $REP"
 elif [ "$MODE" = disk ]; then
-    echo "$ME: new replica $NEW is healthy on $NEW_AT — $UP healthy on $(n '.healthy_nodes | join(", ")'); lowering spec.numberOfReplicas to $N and putting back spec.diskSelector $PRIOR_SEL and spec.replicaSoftAntiAffinity $PRIOR_SOFT, then deleting $REP"
+    echo "$ME: new replica $NEW is healthy on $NEW_AT — $UP healthy on $(n '.healthy_places | join(", ")'); lowering spec.numberOfReplicas to $N and putting back spec.diskSelector $PRIOR_SEL and spec.replicaSoftAntiAffinity $PRIOR_SOFT, then deleting $REP"
 else
-    echo "$ME: new replica $NEW is healthy on $NEW_AT — $UP healthy on $(n '.healthy_nodes | join(", ")'); lowering spec.numberOfReplicas to $N, then deleting $REP"
+    echo "$ME: new replica $NEW is healthy on $NEW_AT — $UP healthy on $(n '.healthy_places | join(", ")'); lowering spec.numberOfReplicas to $N, then deleting $REP"
 fi
 if ! cas "$UP" "$N"; then
     sed 's/^/    /' "$WORK/patch.err" >&2
@@ -1438,7 +1653,10 @@ while :; do
         break
     fi
     if [ "$(n '.others_leaving | length')" -gt 0 ] || [ "$(n .nhealthy)" != "$UP" ]; then
-        fail "after spec.numberOfReplicas was lowered to $N, $VOL no longer holds $UP healthy replicas (removed or terminating: $(n '.others_leaving | join(", ") | if . == "" then "none" else . end'); healthy on $(n '.healthy_nodes | join(", ")')) — a replica that is not $REP left or failed, so $REP is NOT deleted: that would leave fewer than $N. The volume holds $(n .nhealthy) healthy; read it again with $PLAN_VERB"
+        fail "after spec.numberOfReplicas was lowered to $N, $VOL no longer holds $UP healthy replicas (removed or terminating: $(n '.others_leaving | join(", ") | if . == "" then "none" else . end'); healthy on $(n '.healthy_places | join(", ")')) — a replica that is not $REP left or failed, so $REP is NOT deleted: that would leave fewer than $N. The volume holds $(n .nhealthy) healthy; read it again with $PLAN_VERB"
+    fi
+    if [ "$MODE" = node ] && { [ "$(n .healthy_place_count)" != "$UP_PLACES" ] || [ "$(n .pinned_proven)" != true ]; }; then
+        fail "after spec.numberOfReplicas was lowered to $N, the signed placement no longer holds (healthy on $(n '.healthy_places | join(", ")'), new replica $NEW on its admitted target: $(n .pinned_proven)) — $REP is NOT deleted"
     fi
     [ $(($(date -u +%s) - start)) -ge "$SETTLE_S" ] && break
     sleep "$POLL_S"
@@ -1454,7 +1672,7 @@ if [ -z "$gone_already" ]; then
     if [ "$MODE" = finish ]; then
         echo "$ME: deleted $REP — reading it back (up to ${READBACK_S}s: $REP gone once its finalizer clears, $N healthy replicas on $N distinct nodes, $NEW on disk $NEW_DISK)"
     else
-        echo "$ME: deleted $REP — reading it back (up to ${READBACK_S}s: $REP gone once its finalizer clears, $N healthy replicas on $N distinct nodes, every replica's disk admitting growth to $((2 * SIZE)) bytes)"
+        echo "$ME: deleted $REP — reading it back (up to ${READBACK_S}s: $REP gone once its finalizer clears, $N healthy replicas on $N $PLACES, every replica's disk admitting growth to $((2 * SIZE)) bytes)"
     fi
 fi
 
@@ -1473,27 +1691,27 @@ while :; do
             fi
         fi
         if [ "$(n .rep_present)" = false ] && [ "$(n .spec)" = "$N" ] && [ "$(n .nhealthy)" = "$N" ] \
-            && [ "$(n '.healthy_nodes | length')" = "$N" ] && [ "$(n .robustness)" = healthy ] \
+            && [ "$(n .healthy_place_count)" = "$N" ] && [ "$(n .robustness)" = healthy ] \
             && [ "$(n .pinned_proven)" = true ] && [ "$fields_back" = true ]; then
             if [ "$MODE" = finish ]; then
                 # Growth is not the finish's question (the header); a
                 # remaining disk short of it is named, beside the effect.
                 [ "$(n '.short | length')" -eq 0 ] \
                     || echo "$ME: not judged by this door, read for the next one: $(n '.short | join("; ")')"
-                echo "$ME: $VOL has $N healthy replicas on $N distinct nodes ($(n '.healthy_nodes | join(", ")')) — $REP is gone, $NEW stays healthy on $NEW_NODE disk $DISK (diskUUID $NEW_DISK) — read back: spec.numberOfReplicas=$N, spec.diskSelector $(jq -c .selector "$WORK/now.json"), spec.replicaSoftAntiAffinity $(n .soft), robustness healthy (after $(($(date -u +%s) - start))s)"
+                echo "$ME: $VOL has $N healthy replicas on $N $PLACES ($(n '.healthy_places | join(", ")')) — $REP is gone, $NEW stays healthy on $NEW_NODE disk $DISK (diskUUID $NEW_DISK) — read back: spec.numberOfReplicas=$N, spec.diskSelector $(jq -c .selector "$WORK/now.json"), spec.replicaSoftAntiAffinity $(n .soft), robustness healthy (after $(($(date -u +%s) - start))s)"
                 exit 0
             fi
             if [ "$(n '.short | length')" -eq 0 ]; then
                 if [ "$MODE" = disk ]; then
-                    echo "$ME: $VOL has $N healthy replicas on $N distinct nodes ($(n '.healthy_nodes | join(", ")')) — $REP is gone, $NEW is healthy on $NEW_NODE disk $DISK (diskUUID $NEW_DISK, $D_PATH), and every replica's disk has room for growth to $((2 * SIZE)) bytes — read back: spec.numberOfReplicas=$N, spec.diskSelector $(jq -c .selector "$WORK/now.json"), spec.replicaSoftAntiAffinity $(n .soft), robustness healthy (after $(($(date -u +%s) - start))s)"
+                    echo "$ME: $VOL has $N healthy replicas on $N $PLACES ($(n '.healthy_places | join(", ")')) — $REP is gone, $NEW is healthy on $NEW_NODE disk $DISK (diskUUID $NEW_DISK, $D_PATH), and every replica's disk has room for growth to $((2 * SIZE)) bytes — read back: spec.numberOfReplicas=$N, spec.diskSelector $(jq -c .selector "$WORK/now.json"), spec.replicaSoftAntiAffinity $(n .soft), robustness healthy (after $(($(date -u +%s) - start))s)"
                     exit 0
                 fi
-                echo "$ME: $VOL has $N healthy replicas on $N distinct nodes ($(n '.healthy_nodes | join(", ")')) — $REP is gone, $NEW is healthy on $NEW_NODE (disk $NEW_DISK), and every replica's disk has room for growth to $((2 * SIZE)) bytes — read back: spec.numberOfReplicas=$N, robustness healthy (after $(($(date -u +%s) - start))s)"
+                echo "$ME: $VOL has $N healthy replicas on $N $PLACES ($(n '.healthy_places | join(", ")')) — $REP is gone, $NEW is healthy on $NEW_NODE (disk $NEW_DISK), and every replica's disk has room for growth to $((2 * SIZE)) bytes — read back: spec.numberOfReplicas=$N, robustness healthy (after $(($(date -u +%s) - start))s)"
                 exit 0
             fi
-            fail "$REP is gone and $NEW is healthy on $NEW_AT — $VOL has $N healthy replicas on $N distinct nodes ($(n '.healthy_nodes | join(", ")')), but NOT every replica's disk has room for growth to $((2 * SIZE)) bytes: $(n '.short | join("; ")'). The move stands; that disk is the next to clear"
+            fail "$REP is gone and $NEW is healthy on $NEW_AT — $VOL has $N healthy replicas on $N $PLACES ($(n '.healthy_places | join(", ")')), but NOT every replica's disk has room for growth to $((2 * SIZE)) bytes: $(n '.short | join("; ")'). The move stands; that disk is the next to clear"
         fi
-        why="$REP $(if [ "$(n .rep_present)" = true ]; then echo "still listed"; else echo gone; fi), spec.numberOfReplicas $(n .spec), robustness $(n .robustness), healthy on $(n '.healthy_nodes | join(", ")'), pinned new replica $NEW healthy on its observed target $NEW_AT: $(n .pinned_proven), replicas $(n '.names | join(", ")'); pending or failed: $(n '.new_pending | join("; ")')"
+        why="$REP $(if [ "$(n .rep_present)" = true ]; then echo "still listed"; else echo gone; fi), spec.numberOfReplicas $(n .spec), robustness $(n .robustness), healthy on $(n '.healthy_places | join(", ")'), pinned new replica $NEW healthy on its observed target $NEW_AT: $(n .pinned_proven), replicas $(n '.names | join(", ")'); pending or failed: $(n '.new_pending | join("; ")')"
         if [ "$MODE" != node ]; then
             why="$why; spec.diskSelector $(jq -c .selector "$WORK/now.json") (planned $PRIOR_SEL), spec.replicaSoftAntiAffinity $(n .soft) (planned $PRIOR_SOFT)"
         fi

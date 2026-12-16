@@ -110,6 +110,7 @@ ALERT_SPOOL="${ALERT_SPOOL:-$CONVERGE_ALERT_SPOOL}"
 # it knows them, and a run that dies keeps what it had recorded.
 . "$REPO/infra/run-summary.sh"
 run_summary_reset
+ROLL_WINDOW_DIR=''
 _stage_started=$(date +%s)
 _stage_done() { # <field>  — seconds since the previous stage boundary
     local now; now=$(date +%s)
@@ -133,6 +134,20 @@ _finish() {
     # what failed (CLAUDE.md §Diagnosis), on the packet that carries it.
     if [ "$rc" -ne 0 ]; then
         run_summary_field failed_stage "$STAGE"
+    fi
+    if [ -n "${ROLL_WINDOW_DIR:-}" ]; then
+        local receipt ns
+        for receipt in "$ROLL_WINDOW_DIR"/*.from; do
+            [ -f "$receipt" ] || continue
+            ns=${receipt##*/}
+            ns=${ns%.from}
+            if [ "$ns" = "$SOURCE_NS" ]; then
+                roll_window_finish "$ns" ''
+            else
+                roll_window_finish "$ns" "roll_${ns}_"
+            fi
+        done
+        rm -rf "$ROLL_WINDOW_DIR" || true
     fi
     exit "$rc"
 }
@@ -908,6 +923,10 @@ rm -f "$APPLY_DIR/$SOURCE_NS/$TUNNEL_CONFIG_FILE"
 apply_namespaces "$SOURCE_NS"
 converge_dev_door "$SOURCE_NS"
 run_summary_field dev_door_declaration_sha256 "$(sha256sum "$APPLY_DIR/dev-door-$SOURCE_NS/dev-door.json" | cut -d ' ' -f 1)"
+if ! ROLL_WINDOW_DIR=$(mktemp -d "${RUNTIME_DIRECTORY:-$CONVERGE_STATE}/roll-windows.XXXXXX"); then
+    echo 'cluster-deploy-runner: roll window recording directory unavailable' >&2
+fi
+roll_window_baseline "$K" "$SOURCE_NS"
 apply_instance "$SOURCE_NS"
 
 # StepPlugin bundles converge from the tree too (job d35aec77).
@@ -1043,8 +1062,10 @@ fi
 # apply had just created and could not boot.
 STAGE="roll $HEAD"
 if ! roll_deployment "$K" "$REGISTRY" "$HEAD" "$LAST" "$FAILED_FILE" "$SOURCE_NS"; then
+    roll_window_count_after "$K" "$SOURCE_NS"
     exit 1
 fi
+roll_window_count_after "$K" "$SOURCE_NS"
 $K set image -n "$SOURCE_NS" cronjobs -l boss-chore=true "chore=$REGISTRY:$HEAD" || true
 
 # THE CLUSTER-RESIDENT CONDUCTOR runs the same boss image and converges
@@ -1057,6 +1078,12 @@ $K set image -n "$SOURCE_NS" cronjobs -l boss-chore=true "chore=$REGISTRY:$HEAD"
 # must not fail the converge; a patch refusal remains visible in its log.
 # The journal preparation and executor must run the same source revision.
 $K set image -n boss-dev deploy/boss-conductor "conductor=$REGISTRY:$HEAD" "prepare-diagnostics=$REGISTRY:$HEAD" || true
+# THE FACTORY OBSERVER (boss-factory-observer.yaml; backlog 7bfa8db1) runs
+# the same image, a binary of it, and the apply above pinned it to the
+# build already converged — the build BEFORE the one that first carries
+# its binary, on the converge that first creates it. Same patch, same
+# reason, same `|| true` as the conductor's.
+$K set image -n boss deploy/factory-observer "observer=$REGISTRY:$HEAD" || true
 
 echo "$HEAD" > "$STAMP_FILE"
 rm -f "$FAILED_FILE"
@@ -1067,7 +1094,8 @@ _stage_done roll_s
 # than in the summary its ExecStopPost delivers when the run ends. The
 # dispatcher rule complete-train-converged-on-runner-rolled converges
 # the train that merged it (cluster-deploy-lib.sh report_rolled).
-report_rolled "$REPO/infra/boss-step.sh" "$HEAD_FULL"
+roll_window_finish "$SOURCE_NS" ''
+report_rolled "$REPO/infra/boss-step.sh" "$HEAD_FULL" "${ROLL_WINDOW_VALUES[@]}"
 # The roll is real from here; a failed verification below is a finding
 # about it, not a failed converge — the request reads converged either
 # way for unrelated verification, and the maintenance packet carries that
@@ -1207,6 +1235,7 @@ while IFS="$IFS_ROW" read -r iname ins_ns tdir _s _h share_ns trepo tref site; d
     fi
     apply_namespaces "$ins_ns"
     converge_dev_door "$ins_ns"
+    roll_window_baseline "$K" "$ins_ns"
     apply_instance "$ins_ns"
     converge_step_plugins "$ins_ns"
     $K set image -n "$ins_ns" cronjobs -l boss-chore=true "chore=$REGISTRY:$HEAD" || true
@@ -1433,10 +1462,12 @@ while IFS="$IFS_ROW" read -r iname ins_ns _t _s _h; do
     STAGE="roll $ins_ns $HEAD"
     echo "cluster-deploy-runner: rolling instance $iname ($ins_ns) to $REGISTRY:$HEAD"
     if ! roll_deployment "$K" "$REGISTRY" "$HEAD" "$LAST" "$FAILED_FILE.$ins_ns" "$ins_ns"; then
+        roll_window_count_after "$K" "$ins_ns"
         run_summary_field "roll_$ins_ns" failed
         echo "cluster-deploy-runner: INSTANCE $ins_ns DID NOT REACH $HEAD — prod is converged and stamped; its Secrets exist (the apply gate passed), so this is the instance's own environment: read its pods" >&2
         exit 1
     fi
+    roll_window_count_after "$K" "$ins_ns"
     run_summary_field "roll_$ins_ns" "$HEAD"
 done <<< "$(instance_rows "$INSTANCES")"
 

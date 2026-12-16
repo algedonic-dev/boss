@@ -29,5 +29,5 @@
     }
   ],
   "timeout": 1800,
-  "effect": "^rebuild-a-failed-replica: pvc-[0-9a-f-]{36} has [0-9]+ healthy RW replicas on [0-9]+ distinct nodes \\([a-z0-9-]+(, [a-z0-9-]+)*\\) — [0-9a-z-]+-r-[0-9a-f]{8} is gone, rebuilt as [0-9a-z-]+-r-[0-9a-f]{8} on [a-z0-9-]+ — read back: spec\\.numberOfReplicas=[0-9]+ unchanged, robustness healthy"
+  "effect": "^rebuild-a-failed-replica: pvc-[0-9a-f-]{36} has [0-9]+ healthy RW replicas on [0-9]+ distinct (nodes \\([a-z0-9-]+(, [a-z0-9-]+)*\\)|disks \\([a-z0-9-]+/[a-z0-9-]+(, [a-z0-9-]+/[a-z0-9-]+)*\\)) — [0-9a-z-]+-r-[0-9a-f]{8} is gone, rebuilt as [0-9a-z-]+-r-[0-9a-f]{8} on [a-z0-9-]+ — read back: spec\\.numberOfReplicas=[0-9]+ unchanged, robustness healthy"
 }

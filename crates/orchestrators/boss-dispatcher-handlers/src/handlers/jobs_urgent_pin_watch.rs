@@ -29,12 +29,35 @@
 //! each named with its reason: they are why the item is not moving, not
 //! a reason to say nothing.
 //!
+//! AN UNOWNED STEP IS A PIN TOO (backlog 8756ed61; design 374a5dac
+//! decision 1, 2026-12-12): a ready step of agent work (it carries the
+//! protocol's `agent_profile` block) that nobody holds, standing since its
+//! ready flip, named unowned. Measured 2026-12-12 ~20:30Z: 25 of 31 open
+//! urgent items stood ready with no assignee, the oldest from 11-22, and
+//! this watch saw none of them, because
+//! `an-urgent-item-is-released-when-unrun-and-rescoped-when-long` hands an
+//! unrun urgent claim back to nobody after 6 h. That release stays: freeing
+//! a dead claim is right, and it no longer hides the step from here.
+//!
 //! ONE ALARM PER STATION, AND IT FOLLOWS THE NEWEST PIN. The episode is
 //! the pin that crossed the bound last, so a new one is appended to the
 //! open alarm instead of filing a second, and `pins` is kept current.
 //! An alarm per item would be urgent packets this same door counts. A
 //! reading with no pin past the bound holds the alarm open RECOVERED for
 //! the rule's window (`alarm_item::Recovery`).
+//!
+//! A CAR ALREADY CARRIES IT, AND THE LINE SAYS SO (backlog e83a95c6). A
+//! closed run's claim is handed back while its car stands in review, so
+//! the build reads ready with nothing to start, and the line said "the
+//! record names no reason; start it, or lower it". It stays a pin and
+//! names the open car (`open_work`).
+//!
+//! A CLOSED ALARM ANSWERS FOR THE PINS IT NAMED, inside the rule's
+//! `refile_hours` (`alarm_item::answered`; the same item: 465fac00 closed
+//! 2026-12-14 06:04:38Z and was back as a82e6944 at 06:05:11Z). The set is
+//! the pins somebody could start: one that waits on an open packet or
+//! stands in an open car's hands is listed and not in it, so its wait
+//! ending or its car going away changes the set, and that files at once.
 //!
 //! It files and never routes: no step is claimed, released, unnamed or
 //! reordered here.
@@ -56,6 +79,7 @@ use super::common::{
 };
 use super::jobs_agent_step_overdue::agent_identities;
 use super::jobs_changes_return_the_build::text;
+use super::open_work::{Carried, OpenWork, changes_note, names};
 
 /// The handler's registered name.
 pub const HANDLER: &str = "jobs.urgent_pin_watch";
@@ -131,6 +155,8 @@ struct Config {
     kinds: BTreeSet<String>,
     priorities: BTreeSet<String>,
     bound: TimeDelta,
+    /// How long a closed alarm answers for the pins it named.
+    refile: Option<TimeDelta>,
 }
 
 /// Parse the rule's args. Each is required, and a malformed one refuses
@@ -177,6 +203,7 @@ fn config(args: &[(String, Value)]) -> Result<Config, String> {
         kinds: words("kinds")?,
         priorities,
         bound,
+        refile: alarm_item::refile_bound(args)?,
     })
 }
 
@@ -186,7 +213,21 @@ fn parse_time(value: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// The ready steps of `packet` an agent holds.
+/// Is `step` agent work nobody holds: no assignee, and the agent block a
+/// protocol's agent spec projects onto its steps
+/// (`boss_jobs::agent_spec::PROFILE_KEY`)? A step without that block is
+/// no agent's to start — a person's decision, a trigger — so it is not
+/// an unowned pin.
+fn unowned_agent_step(step: &Json) -> bool {
+    text(step, "/assignee_id").trim().is_empty()
+        && step
+            .pointer(&format!("/metadata/{}", boss_jobs::agent_spec::PROFILE_KEY))
+            .is_some_and(|p| !p.is_null())
+}
+
+/// The ready steps of `packet` an agent holds, or agent work nobody
+/// holds (backlog 8756ed61: the 6 h release rule hands an unrun urgent
+/// claim back to nobody, which took it out of this watch's view).
 fn agent_ready<'a>(
     packet: &'a Json,
     agents: &'a BTreeSet<String>,
@@ -196,15 +237,50 @@ fn agent_ready<'a>(
         .and_then(Json::as_array)
         .into_iter()
         .flatten()
-        .filter(move |s| text(s, "/status") == "ready" && agents.contains(text(s, "/assignee_id")))
+        .filter(move |s| {
+            text(s, "/status") == "ready"
+                && (agents.contains(text(s, "/assignee_id")) || unowned_agent_step(s))
+        })
+}
+
+/// Might `row`, as the SLIM listing serves it, hold a pin: a ready step
+/// an agent holds or nobody holds? The slim listing carries no step
+/// `metadata` (boss-jobs http/jobs.rs `SLIM_STEP_DROPS`), so the
+/// `agent_profile` test of [`agent_ready`] cannot be asked of it, and
+/// asked anyway it answered no for every unowned step: the watch never
+/// read one full row, and the unowned arm never fired in production
+/// (review b2d2cc3a F1, 2026-12-12: 0 of 5500 listed steps carried
+/// metadata while 11 urgent items stood ready and unowned past 6 h).
+/// This only chooses which packets are read whole; [`pins`] judges the
+/// full row.
+fn may_hold_a_pin(row: &Json, agents: &BTreeSet<String>) -> bool {
+    row.get("steps")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            let held = text(s, "/assignee_id").trim();
+            text(s, "/status") == "ready" && (held.is_empty() || agents.contains(held))
+        })
+}
+
+/// How an alarm line names a pin's holder.
+fn holder(assignee: &str) -> &str {
+    match assignee {
+        "" => "nobody (unowned)",
+        held => held,
+    }
 }
 
 /// Is `row` a packet this watch reads: open, real, of a watched priority,
-/// and not one of its own alarms?
+/// and not one of its own alarms? The priority is read as served, word or
+/// number, and matched spelt as the declaration spells it (design 67f17da0
+/// D3; review c60157e0 F1: read as a string, an urgent packet served 800
+/// was not watched).
 fn watched(row: &Json, c: &Config) -> bool {
     text(row, "/status") == "open"
         && text(row, "/partition") == "real"
-        && c.priorities.contains(text(row, "/priority"))
+        && boss_core::priority::spelt(&row["priority"]).is_some_and(|p| c.priorities.contains(&p))
         && row.pointer(&format!("/metadata/{STATION_KEY}")).is_none()
 }
 
@@ -217,28 +293,117 @@ struct Pin {
     assignee: String,
     since: DateTime<Utc>,
     why: String,
+    /// `why` only says the step is to be started or repaired: nothing on
+    /// the record says it waits.
+    startable: bool,
+}
+
+impl Pin {
+    /// What makes this pin the same one at the next reading, `None` for
+    /// one somebody else is moving: its step, since when it has stood, and
+    /// the wait its own step declares.
+    async fn member(&self, packet: &Json, step: &Json, work: &OpenWork<'_>) -> Option<String> {
+        use boss_jobs::step_wait::{Declaration, Target};
+        if work.blocked(packet).await {
+            return None;
+        }
+        let wait = step
+            .pointer("/metadata/waiting_on")
+            .and_then(Declaration::parse);
+        if let Some(wait) = wait
+            .as_ref()
+            .filter(|w| w.on == Target::Packet && !names(&w.id, &self.packet))
+            && work.open_packet(&wait.id).await.is_some()
+        {
+            return None;
+        }
+        Some(format!(
+            "{}@{} {}",
+            self.step,
+            self.since.to_rfc3339(),
+            wait.map(|w| w.id).unwrap_or_default()
+        ))
+    }
+}
+
+/// Name on each pin the open car that carries its build, and answer the
+/// fingerprint of the pins somebody could start ([`alarm_item::HELD_SET`]).
+async fn with_open_work(pinned: &mut [Pin], packets: &[Json], work: &OpenWork<'_>) -> String {
+    let mut held = Vec::new();
+    for pin in pinned {
+        let Some((packet, step)) = packets.iter().find_map(|p| {
+            let steps = p.get("steps").and_then(Json::as_array)?;
+            let step = steps.iter().find(|s| text(s, "/id") == pin.step)?;
+            (text(p, "/id") == pin.packet).then_some((p, step))
+        }) else {
+            // Every pin was read off one of these packets; one that is not
+            // found is held, never dropped from the set.
+            held.push(pin.step.clone());
+            continue;
+        };
+        let carried = work
+            .carried(&pin.packet, &pin.slug, &changes_note(step))
+            .await;
+        let in_hand = matches!(carried, Some(Carried::InHand(_)));
+        match carried {
+            None => {}
+            Some(Carried::InHand(car)) if pin.startable => pin.why = car,
+            Some(Carried::InHand(car) | Carried::Owed(car)) => {
+                pin.why = format!("{}; {car}", pin.why);
+            }
+            Some(Carried::Unread) => {
+                pin.why = format!("{}; the open cars could not be read", pin.why);
+            }
+        }
+        if !in_hand {
+            held.extend(pin.member(packet, step, work).await);
+        }
+    }
+    alarm_item::held_set(held)
 }
 
 /// Why the record says the step is not moving, in the words the alarm
-/// prints. A step with no recorded reason is the one to start.
-fn recorded_why(packet: &Json, step: &Json) -> String {
+/// prints, and whether that leaves it somebody's to start: a step with no
+/// recorded reason, or a red nobody has repaired.
+fn recorded_why(packet: &Json, step: &Json) -> (String, bool) {
     let metadata = step.get("metadata").unwrap_or(&Json::Null);
     if let Some(on) = packet.get("metadata").and_then(boss_jobs::block::describe) {
-        return format!("waits on {on} (metadata.waiting_on)");
+        return (format!("waits on {on} (metadata.waiting_on)"), false);
     }
     if boss_jobs::human_only::declared(metadata) {
-        return "its step is human_only".into();
+        return ("its step is human_only".into(), false);
     }
     if let Some(wait) = metadata
         .get("waiting_on")
         .and_then(boss_jobs::step_wait::Declaration::parse)
     {
-        return format!("its step waits on {}", alarm_item::clip(&wait.id, 80));
+        return (
+            format!("its step waits on {}", alarm_item::clip(&wait.id, 80)),
+            false,
+        );
     }
-    match text(metadata, &format!("/{RETURNED_FOR_RED}/gate_run/id")) {
+    // A station pull claimed it and a door refused it on a fact about the
+    // step or its packet (boss_jobs::step_release::PULL_REFUSED): the
+    // refusal's first line says why, e.g. its fix is already on main as a
+    // car open for its proof (review b2d2cc3a F2: e4fdfd80, 2026-12-12).
+    // Still a pin: the item is not moving, and the alarm says why.
+    if let Some(released) = metadata
+        .get(boss_jobs::step_release::KEY)
+        .filter(|r| r.get(boss_jobs::step_release::PULL_REFUSED) == Some(&Json::Bool(true)))
+    {
+        let why = text(released, "/why").lines().next().unwrap_or("").trim();
+        if !why.is_empty() {
+            return (
+                format!("a pull refused it: {}", alarm_item::clip(why, 240)),
+                false,
+            );
+        }
+    }
+    let why = match text(metadata, &format!("/{RETURNED_FOR_RED}/gate_run/id")) {
         "" => "the record names no reason; start it, or lower it".into(),
         gate => format!("gate-run {gate} is red and nobody has repaired it"),
-    }
+    };
+    (why, true)
 }
 
 /// The pins past the bound, oldest first. PURE. `rows` is the whole
@@ -283,19 +448,23 @@ fn pins(
                     format!("{QUEUE_AGE} did not date ready step {step_id} (`{slug}`) of {id}")
                 })?;
             let assignee = text(step, "/assignee_id");
+            // An unowned step has no holder's nomination: it stands from
+            // its ready flip.
             let nominated = step
                 .pointer("/metadata/nomination_requested")
-                .filter(|n| text(n, "/assignee_id") == assignee)
+                .filter(|n| !assignee.is_empty() && text(n, "/assignee_id") == assignee)
                 .and_then(|n| parse_time(text(n, "/at")));
             let since = nominated.map_or(flipped, |at| at.max(flipped));
             if now - since > c.bound {
+                let (why, startable) = recorded_why(packet, step);
                 out.push(Pin {
                     packet: id.to_string(),
                     step: step_id.to_string(),
                     slug: slug.to_string(),
                     assignee: assignee.to_string(),
                     since,
-                    why: recorded_why(packet, step),
+                    why,
+                    startable,
                 });
             }
         }
@@ -368,13 +537,16 @@ impl Handler for JobsUrgentPinWatch {
             read += rows.len();
             for row in rows
                 .iter()
-                .filter(|r| watched(r, &c) && agent_ready(r, &agents).next().is_some())
+                .filter(|r| watched(r, &c) && may_hold_a_pin(r, &agents))
             {
                 let id = text(row, "/id");
-                packets.push(get_json(&self.client, &format!("{base}/api/jobs/{id}"), rule).await?);
+                packets.push(
+                    super::common::get_row(&self.client, &format!("{base}/api/jobs/{id}"), rule)
+                        .await?,
+                );
             }
         }
-        let pinned = match packets.is_empty() {
+        let mut pinned = match packets.is_empty() {
             true => Vec::new(),
             false => {
                 let runs = open_jobs_of_kind(&self.client, base, "agent-run", rule).await?;
@@ -399,6 +571,8 @@ impl Handler for JobsUrgentPinWatch {
         )
         .await?;
         let open = alarm_item::open_item(&alarms, STATION_KEY, &c.station);
+        let work = OpenWork::new(&self.client, base, rule);
+        let held = with_open_work(&mut pinned, &packets, &work).await;
         let Some(newest) = pinned.last() else {
             // An open board that read empty is no reading of clear: a
             // denied read answers zero rows too (rule 21 class 2).
@@ -406,8 +580,8 @@ impl Handler for JobsUrgentPinWatch {
                 return Ok(());
             };
             let evidence = format!(
-                "At {}, no watched step stood ready on an agent past the {} second bound with no \
-                 run: {read} open packet(s) read.",
+                "At {}, no watched step stood ready on an agent, or on nobody, past the {} second \
+                 bound with no run: {read} open packet(s) read.",
                 now.to_rfc3339(),
                 c.bound.num_seconds(),
             );
@@ -422,6 +596,22 @@ impl Handler for JobsUrgentPinWatch {
             .await;
         };
 
+        if open.is_none()
+            && alarm_item::is_answered(
+                &self.client,
+                base,
+                STATION_KEY,
+                &c.station,
+                &held,
+                now,
+                c.refile,
+                rule,
+            )
+            .await
+        {
+            return Ok(());
+        }
+
         let lines: Vec<String> = pinned
             .iter()
             .rev()
@@ -431,15 +621,15 @@ impl Handler for JobsUrgentPinWatch {
                     "{} `{}` on {} since {}: {}",
                     &p.packet[..p.packet.len().min(8)],
                     p.slug,
-                    p.assignee,
+                    holder(&p.assignee),
                     p.since.to_rfc3339(),
                     p.why
                 )
             })
             .collect();
         let detail = format!(
-            "At {}, {} urgent step(s) had stood ready on an agent past the {} second bound with \
-             no run, newest first: {}",
+            "At {}, {} urgent step(s) had stood ready on an agent, or on nobody, past the {} \
+             second bound with no run, newest first: {}",
             now.to_rfc3339(),
             pinned.len(),
             c.bound.num_seconds(),
@@ -452,7 +642,11 @@ impl Handler for JobsUrgentPinWatch {
         ));
         // Kept current on the open alarm; a tick that read the same pins
         // writes nothing.
-        let named = json!({ "pinned": pinned.len(), "pins": lines });
+        let named = json!({
+            "pinned": pinned.len(),
+            "pins": lines,
+            alarm_item::HELD_SET: held,
+        });
         let mut refresh: Map<String, Json> = named.as_object().cloned().unwrap_or_default();
         if open.is_some_and(|item| alarm_item::is_new_occurrence(item, &occurrence)) {
             refresh.insert("detail".into(), json!(detail));
@@ -469,7 +663,7 @@ impl Handler for JobsUrgentPinWatch {
         }
         let body = json!({
             "kind": "backlog-item",
-            "title": "URGENT PINNED: urgent work stands ready on an agent past its bound with no run",
+            "title": "URGENT PINNED: urgent work stands ready, on an agent or unowned, past its bound with no run",
             "subject": {"subject_kind": "custom", "id": c.station},
             "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
             "priority": "urgent",
@@ -523,6 +717,28 @@ mod tests {
         json!({"data": rows, "total": rows.len()})
     }
 
+    /// The open listing as the jobs API serves it at `full=false`: each
+    /// step without `metadata` and `fields`, marked slim
+    /// (`boss_jobs` http/jobs.rs `SLIM_STEP_DROPS`). Review b2d2cc3a F1,
+    /// 2026-12-12: served whole here, the stub let the unowned arm read
+    /// `agent_profile` off the listing, so its test passed while in
+    /// production the watch dropped every unowned packet before its full
+    /// row was read.
+    fn slim(mut row: Json) -> Json {
+        for step in row["steps"].as_array_mut().into_iter().flatten() {
+            if let Some(step) = step.as_object_mut() {
+                step.remove("metadata");
+                step.remove("fields");
+                step.insert(boss_core::job::SLIM_STEP_MARKER.into(), Json::Bool(true));
+            }
+        }
+        row
+    }
+
+    fn open_listing(rows: Vec<Json>) -> Json {
+        listing(rows.into_iter().map(slim).collect())
+    }
+
     fn agents() -> Json {
         listing(vec![
             json!({"id": "agent-codex", "aliases": ["codex@algedonic.dev"]}),
@@ -536,6 +752,7 @@ mod tests {
             ("kinds".into(), s("backlog-item")),
             ("priorities".into(), s("urgent,emergency")),
             ("pinned_hours".into(), Value::Int(6)),
+            ("refile_hours".into(), Value::Int(24)),
             (YIELDS.into(), s("red-gate,human-only")),
         ]
     }
@@ -577,6 +794,33 @@ mod tests {
         .unwrap()
     }
 
+    /// Readers first (design 67f17da0 D3; review c60157e0 F1, 2026-12-09):
+    /// a packet served with its priority as the NUMBER is watched exactly
+    /// as when served the stored word, and judged a pin the same. Read as
+    /// a string, `800` matched no declared priority, so an urgent pin
+    /// went unwatched and the alarm could read the pin as recovered.
+    #[test]
+    fn a_served_priority_number_is_watched_as_its_word() {
+        let c = config(&args()).unwrap();
+        let served = |p: Json| {
+            let mut row = pinned_item();
+            row["priority"] = p;
+            row
+        };
+        assert!(watched(&served(json!("urgent")), &c));
+        assert!(watched(&served(json!(800)), &c));
+        assert!(watched(&served(json!(900)), &c));
+        assert!(!watched(&served(json!(200)), &c));
+        assert!(!watched(&served(json!(650)), &c));
+        assert!(!watched(&served(json!("800")), &c));
+        assert!(!watched(&served(Json::Null), &c));
+        assert_eq!(
+            judged(served(json!(800)), &[], "2026-11-29T09:00:00Z"),
+            judged(pinned_item(), &[], "2026-11-29T09:00:00Z")
+        );
+        assert!(!judged(pinned_item(), &[], "2026-11-29T09:00:00Z").is_empty());
+    }
+
     /// THE SHIPPED ROW is the one both readers take, and it opens the two
     /// exits design 43dae74a decided.
     #[test]
@@ -608,10 +852,18 @@ mod tests {
             .collect();
         let c = config(&args).expect("the handler reads the row it ships with");
         assert_eq!(c.bound, TimeDelta::hours(6));
+        assert_eq!(c.refile, Some(TimeDelta::hours(24)));
         assert_eq!(
             c.priorities,
             BTreeSet::from(["urgent".to_string(), "emergency".to_string()])
         );
+        // The shipped selection watches the measured pin when it is
+        // served as the NUMBER its word migrates to (review c60157e0 F1).
+        for served in [json!("urgent"), json!(800), json!(900)] {
+            let mut row = pinned_item();
+            row["priority"] = served.clone();
+            assert!(watched(&row, &c), "{served}");
+        }
         assert_eq!(
             exits(arg_string(&args, YIELDS).unwrap()).unwrap(),
             BTreeSet::from(Exit::ALL)
@@ -691,6 +943,105 @@ mod tests {
         assert!(judged(persons, &[], "2026-11-29T09:00:00Z").is_empty());
     }
 
+    /// AN UNOWNED URGENT STEP IS A PIN TOO (backlog 8756ed61; design
+    /// 374a5dac decision 1). Measured 2026-12-12 ~20:30Z: 25 of 31 open
+    /// urgent items stood ready with no assignee, the oldest from 11-22,
+    /// and this watch counted none of them, because the 6 h release rule
+    /// (an-urgent-item-is-released-when-unrun-and-rescoped-when-long)
+    /// hands an unrun claim back to nobody. A ready agent step nobody
+    /// holds counts from its ready flip and is named unowned; a ready step
+    /// that is no agent's work (no `agent_profile`, a person's decision)
+    /// is not.
+    #[test]
+    fn an_unowned_agent_step_past_the_bound_is_a_pin_named_unowned() {
+        let mut unowned = pinned_item();
+        unowned["steps"][0]["assignee_id"] = Json::Null;
+        unowned["steps"][0]["metadata"] = json!({"agent_profile": "builder"});
+        let got = judged(unowned.clone(), &[], "2026-11-29T09:00:00Z");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].assignee, "");
+        assert_eq!(got[0].since, at("2026-11-29T09:00:00Z"));
+        assert!(got[0].why.contains("no reason"), "{:?}", got[0]);
+        assert!(
+            judged(unowned.clone(), &[], "2026-11-29T22:00:00Z").is_empty(),
+            "inside the bound"
+        );
+        let run = json!({"metadata": {"packet": ITEM, "step": "build"}});
+        assert!(judged(unowned.clone(), &[run], "2026-11-29T09:00:00Z").is_empty());
+        let mut empty = unowned.clone();
+        empty["steps"][0]["assignee_id"] = json!("");
+        assert_eq!(judged(empty, &[], "2026-11-29T09:00:00Z").len(), 1);
+        let mut persons = unowned;
+        persons["steps"][0]["metadata"] = json!({"audience": {"role": "founder"}});
+        assert!(
+            judged(persons, &[], "2026-11-29T09:00:00Z").is_empty(),
+            "no agent's work"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unowned_pin_files_the_alarm_naming_it_unowned() {
+        let mut unowned = pinned_item();
+        unowned["steps"][0]["assignee_id"] = Json::Null;
+        unowned["steps"][0]["metadata"] = json!({"agent_profile": "builder"});
+        let (got, sent) = fired(vec![
+            (ALARMS, listing(vec![])),
+            ("/api/agents", agents()),
+            (OPEN, open_listing(vec![unowned.clone()])),
+            ("/api/jobs/8132a435-0000-4000-8000-000000000001", unowned),
+            (RUNS, listing(vec![])),
+            (
+                QUEUE_AGE,
+                listing(vec![age("build-1", "2026-11-29T09:00:00Z")]),
+            ),
+        ])
+        .await;
+        got.unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let filed = &sent[0].1;
+        assert_eq!(filed["metadata"]["pinned"], 1);
+        let detail = filed["metadata"]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("8132a435") && detail.contains("unowned"),
+            "{detail}"
+        );
+    }
+
+    /// A step a station pull claimed and a door refused carries that
+    /// refusal on its release record, and the pin names it (review
+    /// b2d2cc3a F2, 2026-12-12). Measured: e4fdfd80's `build` stood ready
+    /// and unowned with `released.pull_refused` saying its fix was already
+    /// on main as car 9e639ebf, open for its proof; the alarm told the
+    /// reader to start work dispatch refuses.
+    #[test]
+    fn a_pull_refusal_on_record_is_the_pins_reason() {
+        let mut refused = pinned_item();
+        refused["steps"][0]["assignee_id"] = Json::Null;
+        refused["steps"][0]["metadata"] = json!({
+            "agent_profile": "builder",
+            "released": {
+                "at": "2026-11-29T10:00:00Z", "from": "agent-claude-b", "pull_refused": true,
+                "why": "boss dispatch claimed `build` and refused before its run was created, so no run was filed: this packet's fix is ALREADY ON MAIN: car 9e639ebf merged at e522b3c5c1f9.\n  Dispatching it spends an agent run re-deriving landed work.",
+            },
+        });
+        let got = judged(refused.clone(), &[], "2026-11-29T09:00:00Z");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].why.starts_with("a pull refused it: ")
+                && got[0].why.contains("ALREADY ON MAIN: car 9e639ebf")
+                && !got[0].why.contains("re-deriving"),
+            "the refusal's first line: {:?}",
+            got[0].why
+        );
+        // A release that was not a pull's refused hand-back names nothing new.
+        refused["steps"][0]["metadata"]["released"]["pull_refused"] = json!(false);
+        assert!(
+            judged(refused, &[], "2026-11-29T09:00:00Z")[0]
+                .why
+                .contains("no reason")
+        );
+    }
+
     /// Every recorded reason is a pin WITH its reason, never a silence.
     #[test]
     fn a_wait_and_a_persons_move_are_pins_that_say_so() {
@@ -727,7 +1078,7 @@ mod tests {
         let board = || {
             vec![
                 ("/api/agents", agents()),
-                (OPEN, listing(vec![pinned_item()])),
+                (OPEN, open_listing(vec![pinned_item()])),
                 (ALARMS, listing(vec![])),
                 (
                     "/api/jobs/8132a435-0000-4000-8000-000000000001",
@@ -783,7 +1134,7 @@ mod tests {
             let (got, sent) = fired(vec![
                 (ALARMS, listing(vec![alarm()])),
                 ("/api/agents", agents()),
-                (OPEN, listing(rows)),
+                (OPEN, open_listing(rows)),
                 ("/api/jobs/alarm-1", alarm()),
             ])
             .await;
@@ -809,7 +1160,7 @@ mod tests {
             let (got, sent) = fired(vec![
                 (ALARMS, listing(vec![])),
                 ("/api/agents", agents),
-                (OPEN, listing(vec![pinned_item()])),
+                (OPEN, open_listing(vec![pinned_item()])),
                 (
                     "/api/jobs/8132a435-0000-4000-8000-000000000001",
                     pinned_item(),
@@ -821,5 +1172,236 @@ mod tests {
             assert!(got.is_err());
             assert!(sent.is_empty(), "{sent:?}");
         }
+    }
+
+    const ITEM_ROW: &str = "/api/jobs/8132a435-0000-4000-8000-000000000001";
+    const CARS: &str = "/api/jobs?kind=ship-a-change&status=open";
+    const CLOSED: &str =
+        "/api/jobs?kind=backlog-item&status=closed&metadata_has=urgent_pin_station";
+
+    /// The measured board around `item`, with `extra` answers read first.
+    fn board(item: &Json, extra: Vec<(&'static str, Json)>) -> Vec<(&'static str, Json)> {
+        let mut answers = extra;
+        answers.extend([
+            (ALARMS, listing(vec![])),
+            ("/api/agents", agents()),
+            (OPEN, open_listing(vec![item.clone()])),
+            (ITEM_ROW, item.clone()),
+            (RUNS, listing(vec![])),
+            (
+                QUEUE_AGE,
+                listing(vec![age("build-1", "2026-11-29T09:00:00Z")]),
+            ),
+        ]);
+        answers
+    }
+
+    /// The one alarm a firing files, or `None`.
+    async fn alarm(item: &Json, extra: Vec<(&'static str, Json)>) -> Option<Json> {
+        let (got, sent) = fired(board(item, extra)).await;
+        got.unwrap();
+        assert!(sent.len() <= 1, "{sent:?}");
+        sent.into_iter().next().map(|(path, body)| {
+            assert_eq!(path, "POST /api/jobs");
+            body
+        })
+    }
+
+    fn line(filed: Option<Json>) -> String {
+        filed.expect("the pin still alarms")["metadata"]["pins"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn car(id: &str, branch: &str, key: &str, steps: Json) -> Json {
+        json!({"id": id, "kind": "ship-a-change", "status": "open",
+               "metadata": {"branch": branch, key: ITEM}, "steps": steps})
+    }
+
+    /// THE PIN LINE NAMES THE OPEN CAR (backlog e83a95c6,
+    /// scope_note_carried_work): a build whose claim was handed back while
+    /// its car stands in review said "the record names no reason; start it,
+    /// or lower it", and dispatch refuses to start it. The pin still
+    /// alarms, and a board of cars that could not be read is said.
+    #[tokio::test]
+    async fn a_pin_an_open_car_carries_names_that_car() {
+        let mut bare = pinned_item();
+        bare["steps"][0]["metadata"] = json!({});
+        let review = json!([{"spec_slug": "gate", "status": "completed"},
+                            {"spec_slug": "review", "status": "active"}]);
+        let cars = |rows: Vec<Json>| vec![(CARS, listing(rows))];
+        let whole = car(
+            "81955a61-car",
+            "feat/its-fix",
+            "backlog_item",
+            review.clone(),
+        );
+
+        let said = line(alarm(&bare, cars(vec![whole.clone()])).await);
+        assert!(
+            said.contains("81955a61") && said.contains("feat/its-fix") && said.contains("`review`"),
+            "{said}"
+        );
+        assert!(!said.contains("no reason"), "{said}");
+
+        // A wait the record names is kept, and the car beside it.
+        let mut waits = bare.clone();
+        waits["metadata"] = json!({"waiting_on": "edb8f5e6-0000-4000-8000-000000000009"});
+        let said = line(alarm(&waits, cars(vec![whole])).await);
+        assert!(
+            said.contains("waits on edb8f5e6") && said.contains("81955a61"),
+            "{said}"
+        );
+
+        // What is still to start keeps its instruction, and names the car.
+        let part = car("e915c950-car", "feat/a-piece", "partial_item", review);
+        let young = car(
+            "a33f5af8-car",
+            "feat/young",
+            "backlog_item",
+            json!([{"spec_slug": "gate", "status": "ready"}]),
+        );
+        for (c, id) in [(part, "e915c950"), (young, "a33f5af8")] {
+            let said = line(alarm(&bare, cars(vec![c])).await);
+            assert!(said.contains("no reason") && said.contains(id), "{said}");
+        }
+        let said = line(alarm(&bare, cars(vec![])).await);
+        assert!(
+            said.contains("no reason") && !said.contains("car"),
+            "{said}"
+        );
+        let said = line(alarm(&bare, vec![]).await);
+        assert!(
+            said.contains("no reason") && said.contains("could not be read"),
+            "{said}"
+        );
+    }
+
+    fn closed(filed: &Json, at: &str) -> Json {
+        let mut row = filed.clone();
+        row["id"] = json!("465fac00-closed");
+        row["status"] = json!("closed");
+        row["metadata"]["closed_at"] = json!(at);
+        row
+    }
+
+    /// A CLOSED PIN ALARM ANSWERS FOR THE PINS IT NAMED (backlog e83a95c6,
+    /// scope_note_pin_alarm_refiles): 465fac00 closed at 06:04:38Z on
+    /// 2026-12-14, inside the 06:00Z firing, and a82e6944 was filed at
+    /// 06:05:11Z.
+    #[tokio::test]
+    async fn a_closed_pin_alarm_is_not_refiled_for_the_same_pins_inside_its_bound() {
+        let item = pinned_item();
+        let cars = (CARS, listing(vec![]));
+        let filed = alarm(&item, vec![cars.clone()]).await.expect("files");
+        let after = |row: Json| vec![cars.clone(), (CLOSED, listing(vec![row]))];
+        for at in [
+            "2026-11-30T02:50:00Z",
+            "2026-11-30T03:04:38Z",
+            "2026-11-29T03:01:00Z",
+        ] {
+            assert!(
+                alarm(&item, after(closed(&filed, at))).await.is_none(),
+                "closed {at}"
+            );
+        }
+        assert!(
+            alarm(&item, after(closed(&filed, "2026-11-29T03:00:00Z")))
+                .await
+                .is_some(),
+            "the bound passed"
+        );
+        for (key, value) in [
+            ("held_set", Json::Null),
+            ("closed_at", Json::Null),
+            ("recovered_at", json!("2026-11-30T02:00:00Z")),
+            (STATION_KEY, json!("another")),
+        ] {
+            let mut row = closed(&filed, "2026-11-30T02:50:00Z");
+            row["metadata"][key] = value;
+            assert!(alarm(&item, after(row)).await.is_some(), "{key}");
+        }
+        // An open row the server answered beside the closed ones is none.
+        let mut open = closed(&filed, "2026-11-30T02:50:00Z");
+        open["status"] = json!("open");
+        assert!(alarm(&item, after(open)).await.is_some());
+        assert!(
+            alarm(&item, vec![cars, (CLOSED, json!({"total": 1}))])
+                .await
+                .is_some(),
+            "the closed alarms were not read"
+        );
+    }
+
+    /// The set is the pins somebody could start. A block that closes and a
+    /// car that goes away each put a pin back in it, and that alarms again
+    /// at once; so does a pin that stood down and came back.
+    #[tokio::test]
+    async fn a_pin_freed_after_the_close_alarms_again_inside_the_bound() {
+        const ON: &str = "edb8f5e6-0000-4000-8000-000000000009";
+        const BLOCKER: &str = "/api/jobs/edb8f5e6-0000-4000-8000-000000000009";
+        let blocker = |status: &str| {
+            (
+                BLOCKER,
+                json!({"id": ON, "kind": "backlog-item", "status": status}),
+            )
+        };
+        let none = || (CARS, listing(vec![]));
+        let when = "2026-11-30T02:50:00Z";
+        let answer = |filed: &Json| (CLOSED, listing(vec![closed(filed, when)]));
+
+        let mut job = pinned_item();
+        job["metadata"] = json!({"waiting_on": ON});
+        let mut step = pinned_item();
+        step["steps"][0]["metadata"]["waiting_on"] = json!({
+            "on": "packet", "id": ON, "since": "2026-11-29T00:00:00Z", "why": "its car must land"});
+        for waits in [job, step] {
+            let filed = alarm(&waits, vec![none(), blocker("open")])
+                .await
+                .expect("files");
+            let again = |b: Option<(&'static str, Json)>| {
+                let mut extra = vec![none(), answer(&filed)];
+                extra.extend(b);
+                alarm(&waits, extra)
+            };
+            assert!(again(Some(blocker("open"))).await.is_none(), "still waits");
+            assert!(
+                again(Some(blocker("closed"))).await.is_some(),
+                "its block closed"
+            );
+            assert!(again(None).await.is_some(), "its block was not read");
+        }
+
+        let item = pinned_item();
+        let whole = car(
+            "81955a61-car",
+            "feat/its-fix",
+            "backlog_item",
+            json!([{"spec_slug": "gate", "status": "completed"}]),
+        );
+        let carried = || (CARS, listing(vec![whole.clone()]));
+        let filed = alarm(&item, vec![carried()]).await.expect("files");
+        assert!(
+            alarm(&item, vec![carried(), answer(&filed)])
+                .await
+                .is_none()
+        );
+        assert!(
+            alarm(&item, vec![none(), answer(&filed)]).await.is_some(),
+            "the car went away"
+        );
+        assert!(
+            alarm(&item, vec![answer(&filed)]).await.is_some(),
+            "the cars were not read"
+        );
+
+        let filed = alarm(&item, vec![none()]).await.expect("files");
+        let mut again = item;
+        again["steps"][0]["metadata"]["nomination_requested"]["at"] = json!("2026-11-29T18:00:00Z");
+        assert!(
+            alarm(&again, vec![none(), answer(&filed)]).await.is_some(),
+            "nominated anew"
+        );
     }
 }

@@ -1,6 +1,7 @@
 // A view of human-required IT work, not the viewer's assignment queue
 // (David, cef1f661). Only the server reads human_only's two spellings.
 import { fetchRemote, type Remote } from '../../data/remote';
+import { isStandard, priorityNumber, priorityRankOr, priorityText, type Priority } from '../../jobs/priority';
 import { ageDays } from '../receiving/receiving';
 import { BOARD_HREF, regionHref } from './regions';
 
@@ -32,8 +33,11 @@ type HumanStep = Readonly<{
   id: string; kind: string; title: string; status: string; human_required: boolean;
   act?: string; reserved_for?: string;
 }>;
+// `priority` is today's stored word or the number 0..1000 the next car
+// serves (design 67f17da0 D1, car 2b-2b-1): `text` alone refused a
+// number, which would have failed this whole board the day it landed.
 type HumanJob = Readonly<{
-  id: string; kind: string; title: string; status: string; priority: string;
+  id: string; kind: string; title: string; status: string; priority: Priority | string;
   opened_on: string | null; steps: ReadonlyArray<HumanStep>;
 }>;
 export type NeedsYou = Readonly<{
@@ -76,7 +80,7 @@ export function parseNeedsYou(raw: unknown): NeedsYou {
     if (!Array.isArray(job.steps)) throw new Error('human-required view: missing steps');
     return {
       id: text(job.id), kind: text(job.kind), title: text(job.title), status: text(job.status),
-      priority: text(job.priority), opened_on: job.opened_on === null ? null : text(job.opened_on),
+      priority: typeof job.priority === 'number' && priorityNumber(job.priority) !== null ? job.priority : text(job.priority), opened_on: job.opened_on === null ? null : text(job.opened_on),
       steps: job.steps.map((rawStep): HumanStep => {
         const step = object(rawStep);
         if (typeof step.human_required !== 'boolean') throw new Error('human-required view: step lacks canonical declaration');
@@ -136,7 +140,6 @@ export function needHref(job: Readonly<{ id: string }>, step: Readonly<{ id: str
   return `/ux/jobs/${encodeURIComponent(job.id)}/steps/${encodeURIComponent(step.id)}${query}`;
 }
 
-const RANK: Readonly<Record<string, number>> ={ emergency: 0, urgent: 1, standard: 2, scheduled: 3 };
 export function needsYouBoard(needs: Remote<NeedsYou>, now: number): Board<NeedLine, Readonly<{ whom: string; cut: string | null }>> {
   if (needs.kind === 'loading') return { kind: 'unread', why: 'not read yet' };
   if (needs.kind === 'failed') return { kind: 'unread', why: `the read failed — ${needs.error}` };
@@ -148,14 +151,15 @@ export function needsYouBoard(needs: Remote<NeedsYou>, now: number): Board<NeedL
   if (jobs.length === 0) return { kind: 'empty', count: counted, words: cut === null ? 'No open IT jobs require a human.' : 'None of the jobs read requires a human, but the answer was cut — more may.', whom, cut };
   const ordered = [...jobs].sort((a, b) => {
     const aa = a.opened_on ?? ''; const bb = b.opened_on ?? '';
-    return aa === bb ? (RANK[a.priority] ?? 3) - (RANK[b.priority] ?? 3) : !aa ? 1 : !bb ? -1 : aa.localeCompare(bb);
+    // Oldest first; a tie by priority, an unknown one as scheduled (jobs/priority).
+    return aa === bb ? priorityRankOr(a.priority, 'scheduled') - priorityRankOr(b.priority, 'scheduled') : !aa ? 1 : !bb ? -1 : aa.localeCompare(bb);
   });
   const today = new Date(now).toISOString().slice(0, 10);
   const links = ordered.flatMap((job) => job.steps.filter((step) => step.human_required && ['ready', 'active'].includes(step.status)).map((step): NeedLine => {
     const days = job.opened_on ? ageDays(job.opened_on, today) : null;
     return { id: step.id, href: needHref(job, step, `?${new URLSearchParams({ from: BOARD_HREF, from_label: 'Alarms' })}`),
       step: step.kind, protocol: job.kind, title: job.title, stepTitle: step.title,
-      priority: job.priority === 'standard' ? null : job.priority,
+      priority: isStandard(job.priority) ? null : priorityText(job.priority),
       age: days === null ? '?' : days === 0 ? 'today' : `${days}d` };
   }));
   return { kind: 'rows', count: counted, lines: links.slice(0, SHOWN), more: Math.max(0, links.length - SHOWN), whom, cut };

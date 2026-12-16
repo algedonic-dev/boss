@@ -1,5 +1,6 @@
-// Author-time dry-run lint. POSTs the draft's steps to the server's
-// /_validate endpoint, which runs the same `validate_all` the publish
+// Author-time dry-run lint. POSTs the draft's steps and the row's
+// metadata (its owner station, whose subtree the steps must stand in) to
+// the server's /_validate endpoint, which runs the same `validate_all` the publish
 // path enforces — WITHOUT persisting. "ok: true" here means the spec
 // publishes cleanly (the server reuses the same StepType registry, per
 // architecture-decisions.md §Jobs, Workflows, Steps). The graph editor
@@ -22,11 +23,12 @@ export type LintResult = {
 export async function validateDraft(
   kind: string,
   steps: ReadonlyArray<StepSpec>,
+  metadata: Readonly<Record<string, unknown>>,
 ): Promise<LintResult> {
   const r = await fetch('/api/workflows/_validate', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kind, steps }),
+    body: JSON.stringify({ kind, steps, metadata }),
     credentials: 'same-origin',
   });
   if (!r.ok) {

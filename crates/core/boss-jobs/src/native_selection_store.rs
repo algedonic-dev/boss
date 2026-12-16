@@ -1,76 +1,13 @@
 //! Constructor binding for native transaction composition; not authorization.
 use crate::port::JobsError;
+#[cfg(test)]
+use crate::selection_phases::SelectionPhase;
 use crate::station_claim::{
     actor_inputs, native_calendar_request, native_user, require_native_claim_constraints,
     require_native_step_authority,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
-
-/// Test evidence survives successful-output capture and future cancellation.
-#[cfg(test)]
-pub(crate) struct SelectionPhase {
-    phase: String,
-    ingress: std::time::Instant,
-    began: std::time::Instant,
-    finished: bool,
-    sink: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
-}
-
-#[cfg(test)]
-impl SelectionPhase {
-    pub(crate) fn start(phase: String, ingress: std::time::Instant) -> Self {
-        Self::start_to(
-            phase,
-            ingress,
-            Arc::new(|record| {
-                use std::io::Write;
-                // A single bounded write avoids splicing libtest stdout into JSON.
-                let line = format!("selection_trace {record}\n");
-                let _ = std::io::stderr().lock().write_all(line.as_bytes());
-            }),
-        )
-    }
-    fn start_to(
-        phase: String,
-        ingress: std::time::Instant,
-        sink: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
-    ) -> Self {
-        let trace = Self {
-            phase,
-            ingress,
-            began: std::time::Instant::now(),
-            finished: false,
-            sink,
-        };
-        trace.write("start");
-        trace
-    }
-    fn write(&self, event: &str) {
-        let record = serde_json::json!({
-            "phase": self.phase,
-            "ingress": format!("{:?}", self.ingress),
-            "operation": format!("{}@{:?}", self.phase, self.began),
-            "event": event,
-            "elapsed_us": self.began.elapsed().as_micros(),
-            "ingress_elapsed_us": self.ingress.elapsed().as_micros(),
-        });
-        (self.sink)(record);
-    }
-    pub(crate) fn finish(&mut self, outcome: &str) {
-        self.write(outcome);
-        self.finished = true;
-    }
-}
-
-#[cfg(test)]
-impl Drop for SelectionPhase {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.write("cancelled");
-        }
-    }
-}
 
 /// The shared policy adapter consumes the caller's actual connection and
 /// absolute ingress budget; it cannot acquire a second pool or reset time.
@@ -102,6 +39,15 @@ impl SelectionDeadline {
         Self {
             ingress: tokio::time::Instant::now(),
             budget: crate::station_claim::SELECTION_PRE_COMMIT_BUDGET,
+        }
+    }
+    /// A test's own budget, for one whose subject is not the deadline: the
+    /// gate's drive may stall longer than production allows (d7e5b016).
+    #[cfg(test)]
+    pub(crate) fn within(budget: std::time::Duration) -> Self {
+        Self {
+            ingress: tokio::time::Instant::now(),
+            budget,
         }
     }
     /// Read off the ingress's one deadline, so the two cannot disagree.
@@ -274,7 +220,11 @@ impl NativeSelectionStore {
                 deadline.constrain_sql(&mut tx).await?;
                 let original =
                     original_selection_in(&mut tx, request_id, ingress.actor_id(), station).await?;
-                if let Some(receipt) = &original {
+                // An Empty original names no packet: the replay identity
+                // `original_selection_in` checked is its whole bound
+                // (design ecc45bb1 Q1, item 2ae53ee2).
+                if let Some(receipt) = original.as_ref().filter(|receipt| !receipt.is_empty_pull())
+                {
                     receipt.require_read_scope(&scope)?;
                     let id = receipt
                         .pointer("/selected/job_id")
@@ -367,6 +317,7 @@ impl NativeSelectionStore {
                     observed_at,
                     scope,
                     budget_hour: None,
+                    population: None,
                 })
             })
             .await
@@ -679,6 +630,9 @@ impl NativeSelectionStore {
                 "native owner belongs to a different constructor instance".into(),
             ));
         }
+        if step.is_some_and(|s| s.spec_slug.as_deref() == Some(crate::car_release::BUILDING_SLUG)) {
+            crate::postgres::lock_builder_feed_in(&mut tx, Some(deadline.sql_budget())).await?;
+        }
         // Match plain claims and declared publishers: the station lineage
         // precedes every definition/population fence and every step row lock.
         let bay_lock = match step {
@@ -866,13 +820,13 @@ mod tests {
         let ingress = std::time::Instant::now() - std::time::Duration::from_secs(2);
         let pending_sink = sink.clone();
         let mut pending = Box::pin(async move {
-            let mut trace = SelectionPhase::start_to("pool.acquire".into(), ingress, pending_sink);
+            let mut trace = SelectionPhase::start_to("pool.acquire", ingress, pending_sink);
             std::future::pending::<()>().await;
             trace.finish("returned");
         });
         assert!(futures::poll!(pending.as_mut()).is_pending());
         drop(pending);
-        let mut returned = SelectionPhase::start_to("station.read".into(), ingress, sink);
+        let mut returned = SelectionPhase::start_to("station.read", ingress, sink);
         returned.finish("returned");
         drop(returned);
         let records = records.lock().unwrap();
@@ -991,8 +945,12 @@ mod tests {
                 .prepare(std::future::ready(()))
                 .await
                 .unwrap_err()
-                .to_string(),
-            "station selection refused: selection ingress deadline expired during preparation"
+                .to_string()
+                .split_once(" (running admission for ")
+                .map(|(sentence, _)| sentence),
+            Some(
+                "station selection refused: selection ingress deadline expired during preparation"
+            )
         );
         assert_eq!(
             SelectionDeadline::from_ingress(&ingress)
@@ -1009,6 +967,30 @@ mod tests {
                 .remaining()
                 .is_ok()
         );
+    }
+    /// The statement budget's own refusal, from its one producer in
+    /// boss-events, names the phases too and stays the storage error the
+    /// door answers 500 for (backlog 312c9917).
+    #[tokio::test]
+    async fn a_spent_statement_budget_names_its_phases_and_stays_a_storage_error() {
+        let db = boss_testing::TestDb::new().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let ingress = production_ingress()
+            .await
+            .with_time_already_spent(std::time::Duration::from_secs(6));
+        ingress.enter(crate::selection_phases::Phase::LockedOpenPacketsRead);
+        let spent = SelectionDeadline::from_ingress(&ingress)
+            .constrain_sql(&mut tx)
+            .await
+            .unwrap_err();
+        let named = ingress.name_phases(spent);
+        assert!(
+            matches!(&named, JobsError::Storage(why) if why.starts_with(
+                "pre-commit statement budget expired (running locked_open_packets_read for "
+            ) && why.contains("finished: admission 6")),
+            "{named:?}"
+        );
+        tx.rollback().await.unwrap();
     }
     /// A deadline cut at "now" with a test's own budget, for the tests of
     /// budget arithmetic: their assertions compare against what remains,
@@ -6388,6 +6370,12 @@ mod tests {
             let mut claimed = context.validated_step.clone();
             claimed.assignee_id = Some(crate::runner_credential::ACTOR.into());
             claimed.status = boss_core::job::StepStatus::Active;
+            // As the claim route builds it (design 928cb553 D1).
+            claimed.metadata = crate::agent_runs::claim_request::claimed_under(
+                &context.validated_step,
+                &claimed.metadata,
+                Some(context.request_id),
+            );
             let events = [stamp.event(
                 crate::events::STEP_UPDATED,
                 serde_json::to_value(&claimed).unwrap(),

@@ -121,6 +121,7 @@ mod tests {
             }],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         };
         Rule::from_raw(raw).expect("test rule parses")

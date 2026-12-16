@@ -29,6 +29,20 @@
 # `built_by` has it stamped from the builder run first, so the station
 # pull's own-review exclusion keeps the builder out of the queue too.
 #
+# ONE ROUND IT RETURNS TO A NAME (be65f8ef, design 077a05c6 §4 #1): a
+# claim whose run closed with CHANGES at a head the hold has since moved
+# past — the repair is in — goes back to `ready` NOMINATED to the same
+# reviewer, so the re-review stays with whoever asked for the changes;
+# unless that reviewer is now the car's latest editor (L10), when it
+# goes back nobody's and the hold twin nominates another seat.
+#
+# A RELEASE ITS CAR HAS MOVED PAST (70192032): a claim whose run closed
+# with RELEASE at one head, on a car a later green holds at another, goes
+# back to the station, nobody's. The release door refuses that verdict at
+# the new head, so only a fresh review is owed. A RELEASE at the held
+# head, an already lifted hold and a hold reserved to an operator or a
+# named releaser are left as they stand.
+#
 # EVERY FIFTEEN MINUTES: the builder half should not wait an hour, and
 # the read is one slim page of open cars; only a car holding a
 # nomination is read whole. Its event twin,
@@ -48,9 +62,12 @@ held 7.6 to 13.9 h by a nominee that never claimed them, 40 of them
 named to the agent that built the car. It adds no routing beyond the
 return, which puts a nomination back in the state its station holds
 unplaced work in — `ready`, nobody's — for any admissible reviewer to
-pull; it nominates nobody and claims nothing.
+pull, and claims nothing. One return keeps a name: a repaired CHANGES
+round goes back nominated to the reviewer who asked for the changes,
+unless that reviewer is now the car's latest editor (be65f8ef, L10).
 """
-version = 1
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-15" }
 [[rule.do]]
 handler = "jobs.return_stranded_review"

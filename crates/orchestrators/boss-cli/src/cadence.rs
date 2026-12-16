@@ -1842,8 +1842,9 @@ pub async fn run(once: bool, dry: bool) -> Result<()> {
     // and nothing it does can stall a tick or fail the loop. Not in a dry
     // run, which writes nothing, and not for `--once`, which returned
     // above. Reconcile still records every verdict the watch misses.
+    let line = Arc::new(train::GateLine::default());
     if !dry {
-        tokio::spawn(train::watch_gate_ends());
+        tokio::spawn(train::watch_gate_ends(line.clone()));
     }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
@@ -1880,11 +1881,15 @@ pub async fn run(once: bool, dry: bool) -> Result<()> {
         tokio::select! {
             () = tokio::time::sleep(std::time::Duration::from_secs(tick_secs)) => {}
             _ = term.recv() => {
-                shut_down(&mut runs, "SIGTERM", drain).await;
+                // Held to the exit: a line pass in flight ends, none starts.
+                let (_, _line) =
+                    tokio::join!(shut_down(&mut runs, "SIGTERM", drain), line.settle(drain));
                 return Ok(());
             }
             _ = int.recv() => {
-                shut_down(&mut runs, "SIGINT", drain).await;
+                // Held to the exit: a line pass in flight ends, none starts.
+                let (_, _line) =
+                    tokio::join!(shut_down(&mut runs, "SIGINT", drain), line.settle(drain));
                 return Ok(());
             }
         }

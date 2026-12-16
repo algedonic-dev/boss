@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::registry::WorkflowStatus;
 use crate::station_queue::{DisciplineKey, StationPredicate, default_discipline};
+use crate::station_routes::{PreparedRoutingPublication, StationRouteSet};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -117,14 +118,18 @@ pub const GATES_STATION: &str = "gates";
 /// a dark registry must not stop a gate, so `boss gate` and the yard
 /// fall back here. It is a fallback, not a copy: the pin
 /// `the_compiled_gate_bays_are_the_gates_rows` (boss-jobs,
-/// tests/platform_stations_bundle.rs) holds it equal to `gates.toml`'s
-/// `bays`, and it is the ONE compiled fallback — the yard's and the
+/// tests/platform_stations_bundle.rs) holds it equal to the gates row's
+/// `bays` as the seed loader derives them — the sum of `gates.toml`'s
+/// `gate_hosts` bays, which the row no longer types (design f0a10a23
+/// D1) — and it is the ONE compiled fallback — the yard's and the
 /// CLI's were two constants held equal across crates until this car
 /// (`2` from delivery policy v11, backlog 9a460e74: two bays delivered
 /// 2.62 gates/h on the saturated Kingston gate drive, three occupied
 /// throughout 2.38; `3` since gates v4, backlog a082371d, design
-/// 121f44a1 D2: the Micron 7400 that replaced it left a gate CPU-bound).
-pub const COMPILED_GATE_BAYS: i32 = 3;
+/// 121f44a1 D2: the Micron 7400 that replaced it left a gate CPU-bound;
+/// `4` since gates v11, design f0a10a23 car 5: w-4's one bay beside
+/// w-1's three).
+pub const COMPILED_GATE_BAYS: i32 = 4;
 
 /// The longest station name a claim may record, in bytes (backlog
 /// 6cd25f86).
@@ -434,6 +439,23 @@ impl StationFlowMarks {
     }
 }
 
+/// How long work may stand still at a station before its floor draws it
+/// past its bound (backlog f54fa212): a packet waiting, a claim held, and
+/// the station itself quiet while it holds work. Hours, each optional. A
+/// bound the row does not declare is the nearest station's up its parents,
+/// and the floor's stated default where none declares it. It colours a
+/// floor; nothing is refused or moved by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StillBound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<u32>,
+}
+
 /// Whether a station stands for good or is made for one claim — the two
 /// modes of the ONE station of the station tree (T2 of design 4b27a65a,
 /// backlog 3f58c823; handoff §2). A STANDING station is a row an operator
@@ -467,6 +489,25 @@ impl std::str::FromStr for StationMode {
             other => Err(format!("unknown station mode: {other}")),
         }
     }
+}
+
+/// The protected destinations named by ac03ddee D9. This classification
+/// belongs to the station version, independent of the car review's area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StationTrustBoundary {
+    Credentials,
+    Policy,
+    Money,
+}
+
+/// Memory and ephemeral storage limits a station declares to its launcher.
+/// Both quantities are positive and expressed in MiB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StationHostBudget {
+    pub memory_mib: std::num::NonZeroU32,
+    pub ephemeral_storage_mib: std::num::NonZeroU32,
 }
 
 /// A full station row. Serializes directly to the `stations` columns
@@ -557,6 +598,14 @@ pub struct StationSpec {
     /// Standing or ad hoc ([`StationMode`]). Declared by every tree row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<StationMode>,
+    /// The active workflow kind that this standing station runs on
+    /// admission (ac03ddee D2). Each admission pins a version separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admits_with: Option<String>,
+    /// A declared protected destination. Absence leaves the station
+    /// unclassified and supplies no routing or release authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_boundary: Option<StationTrustBoundary>,
     /// How many claims the station seats at once. On an `equipment` row it
     /// is the same number as `bays`, and the viability lint refuses a
     /// difference: `bays` retires in a later car and this takes its place
@@ -577,6 +626,9 @@ pub struct StationSpec {
     /// [`crate::station_tree::validate_station_tree`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocation: BTreeMap<String, crate::resources::Quantity>,
+    /// Launcher budgets keyed by the host pool in `allocation`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_budgets: BTreeMap<String, StationHostBudget>,
     /// The most this station, with everything standing in it, BORROWS of
     /// a pool from its parent at once, per pool name (backlog 30c1efe8;
     /// David 2026-11-19: "Stations may also have internal limits on the
@@ -592,7 +644,10 @@ pub struct StationSpec {
     /// The most work this station's FEED may hold at once (backlog
     /// 277df300, design 09bf454d as David amended it on 2026-12-01): the
     /// runs in progress at every station whose [`Self::feeds`] names this
-    /// one, plus this station's own depth, waiting and being worked. A
+    /// one, plus this station's own depth, waiting and being worked
+    /// (`crate::station_feed::FEED_PARTS`; a held car owed a repair, a
+    /// train's gate and main's full gate are named beside the count and
+    /// hold no place, backlog 6e5570d0, design dbe69786). A
     /// constraint declares it; a claim at a feeding station may start
     /// while the feed holds fewer. It bounds work in process through the
     /// constraint (CONWIP), not the room in front of it, so it is named
@@ -601,8 +656,8 @@ pub struct StationSpec {
     ///
     /// `None` = no limit: the station never stops anyone, whoever feeds
     /// it. `crate::station_feed` counts the feed and GET /api/stations/load
-    /// serves it (f8ae2894); as of 2026-12-01 no claim is refused by it
-    /// (22d20e93). A capacity field, so it changes
+    /// serves it (f8ae2894). The claim transaction checks the feed before
+    /// admitting a new builder or repair (22d20e93). A capacity field, so it changes
     /// by a car, as `bays` and `allocation` do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_limit: Option<i32>,
@@ -623,6 +678,21 @@ pub struct StationSpec {
     /// row's was. Skipped on the wire when absent, as `edges` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<StationFlowMarks>,
+    /// How long work may stand still here ([`StillBound`], backlog
+    /// f54fa212). Skipped on the wire when absent, as `edges` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_bound: Option<StillBound>,
+    /// How long a pull that found this station empty stands before its
+    /// puller asks again, in minutes (design ecc45bb1 Q1, item 2ae53ee2).
+    /// A station that declares it stores an Empty original under the
+    /// pull's request, `check_at` this many minutes after the pull was
+    /// judged, so the pool runner settles the pull on the record and waits
+    /// for the station's own interval rather than a constant of its own.
+    /// `None` = the station stores nothing for an empty pull and answers
+    /// 204 alone, as every station did before. Skipped on the wire when
+    /// absent, as `edges` is; the viability lint refuses 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_recheck_minutes: Option<u32>,
     /// The line the station's card rail draws, as a Design token code
     /// (`it` draws `--map-line-it`): identity, never state. Declared on the
     /// root and the stations under it; every station below inherits the
@@ -686,12 +756,17 @@ impl StationSpec {
             id: None,
             parent: None,
             mode: None,
+            admits_with: None,
+            trust_boundary: None,
             capacity: None,
             allocation: BTreeMap::new(),
+            host_budgets: BTreeMap::new(),
             borrow_limit: BTreeMap::new(),
             feed_limit: None,
             feeds: Vec::new(),
             flow: None,
+            still_bound: None,
+            empty_recheck_minutes: None,
             line: None,
             placement: None,
             lens: None,
@@ -1014,6 +1089,58 @@ pub fn validate_station_placements(
         .collect()
 }
 
+/// Every row of `rows` that would replace an ACTIVE row of its name in
+/// `active` carrying an id, and does not carry that same id — one
+/// refusal each, naming the row and both ids (backlog a215ade3).
+///
+/// A NEW VERSION OF A STATION KEEPS ITS PREDECESSOR'S ID. Live routing
+/// rules name a station by id (`from`, `to`, and the route set's
+/// parent), and so does every child row's `parent`. A version that
+/// changed or dropped the id would leave them naming a station no
+/// active row is — the dangling route the retirement guard
+/// (`refuse_retirement_with_live_routes`, car 1ba07462) refuses, reached
+/// with no retirement for it to see: a publish retires its predecessor
+/// with its own UPDATE, and the database holds one active row per name,
+/// never per id. A new id is a new station, published under a new name.
+///
+/// A first id on a row that had none is not refused: nothing could name
+/// the station by an id it did not have. A retired predecessor is not
+/// judged either: retiring it was the retirement guard's question.
+///
+/// The ONE definition of the question, asked wherever a row replaces an
+/// active one: the live door and its dry run through [`gate_publish`],
+/// each adapter's declared write against the rows it reads under its
+/// lock, and the station seed on its bundle before any write.
+pub fn validate_station_ids_kept(
+    rows: &[StationSpec],
+    active: &[StationSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    rows.iter()
+        .filter_map(|row| {
+            active
+                .iter()
+                .filter(|a| a.status == WorkflowStatus::Active && a.name == row.name)
+                .find_map(|a| a.id.as_deref())
+                .filter(|kept| row.id.as_deref() != Some(*kept))
+                .map(|kept| (row, kept))
+        })
+        .map(|(row, kept)| crate::station_lint::StationLintError {
+            station: row.name.clone(),
+            field: "id".into(),
+            reason: format!(
+                "a new version keeps its predecessor's id: the active row holds id `{kept}` \
+                 and this version {}. Live routes and child rows name the station by that \
+                 id, so they would name no active station. A new id is a new station: \
+                 publish it under a new name.",
+                match row.id.as_deref() {
+                    Some(id) => format!("declares `{id}`"),
+                    None => "declares none".to_string(),
+                }
+            ),
+        })
+        .collect()
+}
+
 /// The publish door's viability gate: `spec`'s own lint
 /// ([`crate::station_lint::gate_active`]), its edges judged against
 /// `active`, the registry's active rows, with `spec` taking its name's
@@ -1023,6 +1150,9 @@ pub fn validate_station_placements(
 /// `publish` run it on the draft their write actually promotes, and the
 /// dry run (`POST /api/stations/_validate`) runs it on the spec it is
 /// handed, so a clean dry run publishes and a refusal reads the same.
+///
+/// It also refuses a draft that changes or drops the id of the active
+/// row it replaces ([`validate_station_ids_kept`], backlog a215ade3).
 ///
 /// Only `spec`'s OWN edges are judged: another active row's broken edge
 /// (to a station retired since) is not this publish's to answer for.
@@ -1052,6 +1182,12 @@ pub fn gate_publish(
         .err()
         .unwrap_or_default()
         .into_iter()
+        // Against `active`, not `after`: the predecessor `after` drops is
+        // the row whose id this version must keep (backlog a215ade3).
+        .chain(validate_station_ids_kept(
+            std::slice::from_ref(spec),
+            active,
+        ))
         .chain(validate_station_edges(std::slice::from_ref(spec), &after))
         .chain(validate_station_feeds(std::slice::from_ref(spec), &after))
         .chain(validate_station_flow_marks(
@@ -1072,6 +1208,173 @@ pub fn gate_publish(
     } else {
         Err(problems)
     }
+}
+
+/// The owner of the named active workflow in a loaded bundle or registry
+/// snapshot. A draft cannot satisfy a station's admission declaration.
+fn declared_admission_owner<'a>(
+    kind: &str,
+    workflows: &'a [crate::registry::WorkflowSpec],
+) -> Option<&'a str> {
+    active_admission_workflow(kind, workflows).and_then(crate::station_tree::protocol_owner)
+}
+
+fn active_admission_workflow<'a>(
+    kind: &str,
+    workflows: &'a [crate::registry::WorkflowSpec],
+) -> Option<&'a crate::registry::WorkflowSpec> {
+    workflows
+        .iter()
+        .find(|w| w.kind == kind && w.status == WorkflowStatus::Active)
+}
+
+/// Check declarations before seeding a platform bundle, by the judgment
+/// the live doors ask. A staged default outside the bundle imposes no
+/// duties on existing admission protocols.
+pub fn validate_bundled_admission_protocols(
+    stations: &[StationSpec],
+    workflows: &[crate::registry::WorkflowSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    stations
+        .iter()
+        .filter_map(|station| judge_admission(station, workflows).err())
+        .collect()
+}
+
+/// Why `station`, admitting with `protocol`, loses a duty of `default`:
+/// a declared protocol extends the default and never replaces it (design
+/// 187ab077 D1/D4, backlog 631e65d8), so it carries each of the default's
+/// nonterminal steps by title and kind.
+fn dropped_default_duties(
+    station: &StationSpec,
+    default: &crate::registry::WorkflowSpec,
+    protocol: &crate::registry::WorkflowSpec,
+) -> Option<crate::station_lint::StationLintError> {
+    let dropped: Vec<_> = default
+        .steps
+        .iter()
+        .filter(|duty| duty.terminal.is_none())
+        .filter(|duty| {
+            !protocol.steps.iter().any(|step| {
+                step.title == duty.title && step.kind == duty.kind && step.terminal.is_none()
+            })
+        })
+        .map(|duty| format!("`{}` ({})", duty.title, duty.kind))
+        .collect();
+    (!dropped.is_empty()).then(|| crate::station_lint::StationLintError {
+        station: station.name.clone(),
+        field: "admits_with".into(),
+        reason: format!(
+            "station `{}` admits with `{kind}`, which drops default admission duties {}: a \
+             declared protocol extends `{}` and never replaces it. Give `{kind}` a nonterminal \
+             step of each of those titles and kinds, publish it, then retry",
+            station.name,
+            dropped.join(", "),
+            default.kind,
+            kind = protocol.kind,
+        ),
+    })
+}
+
+/// Which active `stations` would admit without a default duty once
+/// `candidate` is the live version of its kind (backlog f141e0c4): those
+/// admitting with it, or, when it is the default itself, every station
+/// that declares a protocol. Judging the default too keeps a live protocol
+/// from being in breach before anyone edits it. `active` holds the live
+/// protocols it joins.
+pub(crate) fn admission_duties_dropped_by(
+    candidate: &crate::registry::WorkflowSpec,
+    stations: &[StationSpec],
+    active: &[crate::registry::WorkflowSpec],
+) -> Vec<crate::station_lint::StationLintError> {
+    let live = |kind: &str| {
+        if kind == candidate.kind {
+            Some(candidate)
+        } else {
+            active_admission_workflow(kind, active)
+        }
+    };
+    let Some(default) = live(crate::station_frames::DEFAULT_ADMISSION_WORKFLOW) else {
+        return Vec::new();
+    };
+    stations
+        .iter()
+        .filter(|station| station.status == WorkflowStatus::Active)
+        .filter_map(|station| {
+            let kind = station.admits_with.as_deref()?;
+            (kind == candidate.kind || default.kind == candidate.kind)
+                .then(|| dropped_default_duties(station, default, live(kind)?))?
+        })
+        .collect()
+}
+
+/// THE ONE JUDGMENT of a station row's admission declaration against the
+/// `active` protocols: the bundle's lint, every live station door and its
+/// dry run ask this (backlog f141e0c4).
+///
+/// WHILE THE DEFAULT IS NOT LIVE IT IMPOSES NO DUTY. It is staged outside
+/// the bundle, and a protocol a station declares may not carry its duties
+/// yet (`test-a-change`, 2026-12-16), so judging a row against an
+/// unpublished default would refuse every ordinary edit of it and of its
+/// station. The rule starts with
+/// the default's own publication, which [`admission_duties_dropped_by`]
+/// refuses until the live protocols carry the duties.
+pub(crate) fn judge_admission(
+    station: &StationSpec,
+    active: &[crate::registry::WorkflowSpec],
+) -> Result<(), crate::station_lint::StationLintError> {
+    let Some(kind) = station.admits_with.as_deref() else {
+        return Ok(());
+    };
+    validate_admission_protocol(station, declared_admission_owner(kind, active))?;
+    let default =
+        active_admission_workflow(crate::station_frames::DEFAULT_ADMISSION_WORKFLOW, active);
+    match (default, active_admission_workflow(kind, active)) {
+        (Some(default), Some(protocol)) => {
+            dropped_default_duties(station, default, protocol).map_or(Ok(()), Err)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A refused declaration as the dry run's one problem; any other error
+/// stays an error, never a clean answer.
+fn refused_problem(
+    judged: Result<(), StationError>,
+) -> Result<Option<crate::station_lint::StationLintError>, StationError> {
+    match judged {
+        Ok(()) => Ok(None),
+        Err(StationError::Unviable(problems)) => Ok(problems.into_iter().next()),
+        Err(other) => Err(other),
+    }
+}
+
+/// Check a station's admission declaration against the active workflow.
+/// The owner is the standing station's stable id, independent of its name
+/// or position in the tree.
+pub fn validate_admission_protocol(
+    spec: &StationSpec,
+    owner: Option<&str>,
+) -> Result<(), crate::station_lint::StationLintError> {
+    let Some(kind) = spec.admits_with.as_deref() else {
+        return Ok(());
+    };
+    let reason = match (spec.mode, spec.id.as_deref(), owner) {
+        _ if kind.trim().is_empty() => "the admission workflow kind must be nonempty".into(),
+        (Some(StationMode::Standing), Some(id), Some(owner)) if id == owner => return Ok(()),
+        (Some(StationMode::Standing), Some(id), Some(owner)) => {
+            format!("active workflow `{kind}` belongs to station `{owner}`, expected `{id}`")
+        }
+        (Some(StationMode::Standing), Some(_), None) => {
+            format!("no active workflow `{kind}` declares an owner")
+        }
+        _ => "only a standing station with an id can declare an admission protocol".into(),
+    };
+    Err(crate::station_lint::StationLintError {
+        station: spec.name.clone(),
+        field: "admits_with".into(),
+        reason,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,6 +1448,18 @@ impl StationSelectionRows for LockedStationSelectionRows<'_> {
 
 #[async_trait]
 pub trait StationRegistry: Send + Sync {
+    /// What [`judge_admission`] finds wrong with `spec`'s admission
+    /// declaration against the live protocols, for the authoring dry run.
+    /// The publish path asks the same function under its own write fence.
+    async fn admission_problem(
+        &self,
+        _spec: &StationSpec,
+    ) -> Result<Option<crate::station_lint::StationLintError>, StationError> {
+        Err(StationError::Storage(
+            "workflow registry unavailable".into(),
+        ))
+    }
+
     /// The automation ids `spec` names that the automations registry
     /// holds — empty when it names none, or names one no row answers
     /// to. The registered half of [`gate_publish`], which the dry run
@@ -1196,6 +1511,107 @@ pub trait StationRegistry: Send + Sync {
     async fn lineage_names(&self) -> Result<Vec<String>, StationError> {
         Err(StationError::Storage(
             "station adapter cannot enumerate its lineages".into(),
+        ))
+    }
+
+    /// Stage an immutable routing draft for its parent and exact version.
+    /// A publisher must check its authority before calling this storage
+    /// operation. Staging does not activate the draft.
+    ///
+    /// An exact retry returns the original event ID. A different draft for
+    /// the same version conflicts and leaves the recorded draft intact.
+    async fn stage_routing_draft(
+        &self,
+        _draft: &StationRouteSet,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<uuid::Uuid, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot stage routing drafts".into(),
+        ))
+    }
+
+    /// Read the immutable routing draft for this exact parent and version.
+    /// Only a supporting adapter can determine whether it is absent.
+    async fn get_routing_draft(
+        &self,
+        _parent: &str,
+        _version: i32,
+    ) -> Result<Option<StationRouteSet>, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot read routing drafts".into(),
+        ))
+    }
+
+    /// Revalidate the exact stored draft and identify protected destinations
+    /// against one current snapshot. This read supplies no publication or
+    /// release authority.
+    async fn prepare_routing_publication(
+        &self,
+        _parent: &str,
+        _version: i32,
+    ) -> Result<PreparedRoutingPublication, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot prepare routing publication".into(),
+        ))
+    }
+
+    /// Record an inert held publication of the exact draft. No route becomes
+    /// active. An exact retry returns the original receipt.
+    async fn hold_routing_publication(
+        &self,
+        _parent: &str,
+        _version: i32,
+        _draft_event: uuid::Uuid,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<uuid::Uuid, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot hold routing publications".into(),
+        ))
+    }
+
+    /// Make the exact draft the parent's live route set. Refuses a draft
+    /// naming a protected destination (only David's release activates
+    /// those) and a version not newer than the live one. An exact retry
+    /// returns the original receipt. The caller checks publish authority.
+    async fn publish_routing(
+        &self,
+        _parent: &str,
+        _version: i32,
+        _draft_event: uuid::Uuid,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<uuid::Uuid, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot publish routing".into(),
+        ))
+    }
+
+    /// Make a HELD publication of the exact draft its parent's live route
+    /// set, on the platform owner's passkey approval `approval`, judged
+    /// against `approvers` in the write's own transaction (D9(d) of design
+    /// ac03ddee, aae79d4d). The caller's identity is no part of that
+    /// authority. An exact retry returns the original receipt.
+    async fn release_routing_publication(
+        &self,
+        _parent: &str,
+        _version: i32,
+        _draft_event: uuid::Uuid,
+        _approval: uuid::Uuid,
+        _approvers: &[String],
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::station_route_release::RoutingRelease, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot release routing publications".into(),
+        ))
+    }
+
+    /// The parent's live route set and the receipt that published it, or
+    /// `None` when no set was ever published for it.
+    async fn live_routing(
+        &self,
+        _parent: &str,
+    ) -> Result<Option<(uuid::Uuid, StationRouteSet)>, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot read live routing".into(),
         ))
     }
 
@@ -1255,13 +1671,189 @@ pub trait StationRegistry: Send + Sync {
     /// any status — an existing row is never overwritten, and a live
     /// row is never retired for a lower one; the caller's classify is a
     /// read taken before this write, so the floor lives here (backlog
-    /// df793bd7, `crate::declared_version`).
+    /// df793bd7, `crate::declared_version`). `Unviable`, writing nothing,
+    /// when `spec` changes or drops the id of the active row it would
+    /// retire ([`validate_station_ids_kept`], backlog a215ade3).
     async fn publish_declared(
         &self,
         spec: StationSpec,
         actor: &boss_core::actor::ActorId,
         now: DateTime<Utc>,
     ) -> Result<StationSpec, StationError>;
+
+    /// [`Self::publish_declared`], judged against the tree as it stands
+    /// when the row is written (backlog 713cf842, review a6433bff B1):
+    /// inside the write, under the one lock every declared station write
+    /// takes, the adapter reads the active rows and hands them to
+    /// `judge`, BEFORE this row replaces its name's. `Err(why)` refuses
+    /// the write as a `Conflict` naming the row and `why`, writing
+    /// nothing. The station seed's order is found against an earlier
+    /// read, and a publication landing between that read and this write
+    /// can make the planned write break the books; this is where that is
+    /// caught. An adapter that cannot hold the tree still across its read
+    /// and its write refuses rather than writing unjudged.
+    async fn publish_declared_judged(
+        &self,
+        _spec: StationSpec,
+        _actor: &boss_core::actor::ActorId,
+        _now: DateTime<Utc>,
+        _judge: &TreeJudge<'_>,
+    ) -> Result<StationSpec, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot judge a declared write against the tree it lands in".into(),
+        ))
+    }
+
+    /// Publish a parent and its child as a single judged change (58ee2187).
+    /// Both expected active versions must still stand, unless both requested
+    /// declarations are already active verbatim. Replays write no events.
+    /// The judge receives the full proposed active tree under the write lock.
+    /// The caller must supply its pool and workload-eligibility checks there.
+    async fn publish_linked_pair_judged(
+        &self,
+        _changes: [LinkedStationVersion; 2],
+        _actor: &boss_core::actor::ActorId,
+        _now: DateTime<Utc>,
+        _judge: &TreeJudge<'_>,
+    ) -> Result<[StationSpec; 2], StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot publish a linked pair atomically".into(),
+        ))
+    }
+}
+
+pub struct LinkedStationVersion {
+    pub expected_active_version: i32,
+    pub declaration: StationSpec,
+}
+
+fn validate_linked_pair(changes: &[LinkedStationVersion; 2]) -> Result<(), StationError> {
+    let [a, b] = changes.each_ref().map(|change| &change.declaration);
+    let linked = (a.id.is_some() && a.id == b.parent) || (b.id.is_some() && b.id == a.parent);
+    if a.name == b.name || a.id == b.id || !linked {
+        return Err(StationError::Invalid(
+            "a linked publication requires distinct stations and a parent/child link".into(),
+        ));
+    }
+    for change in changes {
+        let spec = &change.declaration;
+        if change.expected_active_version < 1 || spec.version <= change.expected_active_version {
+            return Err(StationError::Invalid(format!(
+                "{}@v{} must name an earlier active version",
+                spec.name, spec.version
+            )));
+        }
+        window_column(spec)?;
+        crate::station_lint::gate_active(spec).map_err(StationError::Unviable)?;
+    }
+    Ok(())
+}
+
+enum LinkedPublication {
+    Replay([StationSpec; 2]),
+    Write([StationSpec; 2]),
+}
+
+fn plan_linked_pair(
+    active: &[StationSpec],
+    newest: [i32; 2],
+    changes: [LinkedStationVersion; 2],
+    now: DateTime<Utc>,
+    judge: &TreeJudge<'_>,
+) -> Result<LinkedPublication, StationError> {
+    let [a, b] = changes;
+    let expected = [a.expected_active_version, b.expected_active_version];
+    let requested = [a.declaration, b.declaration].map(|row| as_declared_stored(row, now));
+    let live = |spec: &StationSpec| {
+        active
+            .iter()
+            .find(|row| row.name == spec.name)
+            .ok_or_else(|| StationError::Conflict(format!("{} has no active version", spec.name)))
+    };
+    let current = [live(&requested[0])?, live(&requested[1])?];
+    if current.iter().zip(&requested).all(|(current, requested)| {
+        crate::bundle_seed::differing_fields(*current, requested).is_empty()
+    }) {
+        return Ok(LinkedPublication::Replay(current.map(Clone::clone)));
+    }
+    for (i, spec) in requested.iter().enumerate() {
+        let row = current[i];
+        if row.version != expected[i] {
+            return Err(StationError::Conflict(format!(
+                "{} expected active v{} but reads v{}",
+                spec.name, expected[i], row.version
+            )));
+        }
+        if row.id != spec.id || row.parent != spec.parent {
+            return Err(StationError::Conflict(format!(
+                "{} cannot change its station id or parent in a linked publication",
+                spec.name
+            )));
+        }
+        if spec.version <= newest[i] {
+            return Err(StationError::Conflict(crate::declared_version::not_above(
+                &spec.name,
+                spec.version,
+                newest[i],
+            )));
+        }
+    }
+    let mut proposed: Vec<_> = active
+        .iter()
+        .filter(|row| requested.iter().all(|spec| spec.name != row.name))
+        .chain(&requested)
+        .cloned()
+        .collect();
+    proposed.sort_by(row_order);
+    judge(&proposed).map_err(|why| {
+        StationError::Conflict(format!(
+            "linked station publication refused for {} and {}: {why}",
+            requested[0].name, requested[1].name
+        ))
+    })?;
+    Ok(LinkedPublication::Write(requested))
+}
+
+/// What a judged write asks of the active rows, read under its lock:
+/// `Err(why)` refuses the write. WHICH tree it is handed is the method's
+/// (review cd013fa8 A3): [`StationRegistry::publish_declared_judged`]
+/// hands the tree BEFORE its row replaces its name's, and
+/// [`StationRegistry::publish_linked_pair_judged`] the tree PROPOSED, both
+/// rows in it. A judge that applies its own row passed to the second
+/// would compare the proposed tree with itself and refuse nothing. `'a`
+/// is what the judge may borrow — the seed's own books and row.
+pub type TreeJudge<'a> = dyn for<'t> Fn(&'t [StationSpec]) -> Result<(), String> + Send + Sync + 'a;
+
+/// The refusal a judged declared write answers with: the row, and what
+/// writing it into the tree as it stands would break.
+fn judged_refusal(spec: &StationSpec, why: &str) -> StationError {
+    StationError::Conflict(format!(
+        "{}@v{} refused at its write: against the active tree as it stands now, \
+         it would leave {why}",
+        spec.name, spec.version
+    ))
+}
+
+/// The order every adapter hands active station rows back in: by name,
+/// byte by byte — the in-memory adapter sorts by it, and Postgres reads
+/// `ORDER BY name COLLATE "C"` (`active_rows_in`, backlog be459ab9; the
+/// adapters-agree suite holds the two equal). It is not cosmetic: a
+/// reader resolving an id two active rows declare takes the FIRST in
+/// this order ([`crate::station_tree::by_id`]), so a tree judged in any
+/// other order can resolve a parent to a row no reader of the registry
+/// does (review 062313bc B1, backlog 713cf842).
+pub fn row_order(a: &StationSpec, b: &StationSpec) -> std::cmp::Ordering {
+    a.name.as_bytes().cmp(b.name.as_bytes())
+}
+
+/// The row a declared write stores for `spec`: ACTIVE whatever status the
+/// spec carries, created `now`. Both adapters store exactly this, and the
+/// station seed judges a write as this row (review 062313bc B1), so the
+/// tree it judges is the tree the write leaves.
+pub fn as_declared_stored(mut spec: StationSpec, now: DateTime<Utc>) -> StationSpec {
+    spec.status = WorkflowStatus::Active;
+    spec.created_at = now;
+    spec
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,6 +1866,7 @@ pub struct InMemoryStations {
     /// judged against at publish (backlog d0cf2cdc) — the double's
     /// stand-in for the `automation_actors` table the Pg adapter reads.
     automations: Option<Arc<dyn crate::agents::AgentsRegistry>>,
+    workflows: Option<Arc<dyn crate::registry::WorkflowRegistry>>,
     /// What the Pg adapter records into `event_outbox` inside the
     /// row transaction, this adapter collects here — same events at
     /// the same write points, so tests assert the event contract
@@ -1292,6 +1885,7 @@ impl InMemoryStations {
         Self {
             rows: Arc::new(Mutex::new(HashMap::new())),
             automations: None,
+            workflows: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1299,6 +1893,39 @@ impl InMemoryStations {
     pub fn with_automations(mut self, automations: Arc<dyn crate::agents::AgentsRegistry>) -> Self {
         self.automations = Some(automations);
         self
+    }
+
+    pub fn with_admission_workflows(
+        mut self,
+        workflows: Arc<dyn crate::registry::WorkflowRegistry>,
+    ) -> Self {
+        self.workflows = Some(workflows);
+        self
+    }
+
+    fn lock_admission_workflows(
+        &self,
+    ) -> Result<Option<Box<dyn crate::registry::WorkflowSelectionRows + '_>>, StationError> {
+        // The native claim takes these same writer guards in Workflow,
+        // then Station order. Keep that order when publishing.
+        self.workflows
+            .as_ref()
+            .map(|workflows| workflows.lock_active_selection_rows())
+            .transpose()
+            .map_err(|e| StationError::Storage(e.to_string()))
+    }
+
+    fn check_admission(
+        spec: &StationSpec,
+        workflows: Option<&dyn crate::registry::WorkflowSelectionRows>,
+    ) -> Result<(), StationError> {
+        if spec.admits_with.is_none() {
+            return Ok(());
+        }
+        let workflows = workflows
+            .ok_or_else(|| StationError::Storage("workflow registry unavailable".into()))?;
+        judge_admission(spec, workflows.rows())
+            .map_err(|problem| StationError::Unviable(vec![problem]))
     }
 
     /// Every event a write method recorded, in write order — the
@@ -1353,6 +1980,14 @@ impl InMemoryStations {
 
 #[async_trait]
 impl StationRegistry for InMemoryStations {
+    async fn admission_problem(
+        &self,
+        spec: &StationSpec,
+    ) -> Result<Option<crate::station_lint::StationLintError>, StationError> {
+        let workflows = self.lock_admission_workflows()?;
+        refused_problem(Self::check_admission(spec, workflows.as_deref()))
+    }
+
     async fn registered_automatons(&self, spec: &StationSpec) -> Result<Vec<String>, StationError> {
         let Some(automaton) = spec.automaton.as_deref() else {
             return Ok(Vec::new());
@@ -1381,7 +2016,7 @@ impl StationRegistry for InMemoryStations {
             .filter(|row| row.status == WorkflowStatus::Active)
             .cloned()
             .collect();
-        active.sort_by(|left, right| left.name.cmp(&right.name));
+        active.sort_by(row_order);
         Ok(Some(Box::new(LockedStationSelectionRows {
             _guard: guard,
             active,
@@ -1398,7 +2033,7 @@ impl StationRegistry for InMemoryStations {
             .filter(|row| row.status == WorkflowStatus::Active)
             .cloned()
             .collect();
-        active.sort_by(|left, right| left.name.cmp(&right.name));
+        active.sort_by(row_order);
         Ok(Box::new(LockedStationSelectionRows {
             _guard: guard,
             active,
@@ -1426,7 +2061,7 @@ impl StationRegistry for InMemoryStations {
             .into_iter()
             .filter(|r| r.status == WorkflowStatus::Active)
             .collect();
-        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows.sort_by(row_order);
         Ok(rows)
     }
 
@@ -1478,6 +2113,7 @@ impl StationRegistry for InMemoryStations {
         // Read the automations registry before taking the station writer
         // mutex; judge the actual promoted draft below (backlog d0cf2cdc).
         let automations = self.automation_ids().await;
+        let workflows = self.lock_admission_workflows()?;
         let mut rows = self.rows.lock().unwrap();
         let latest_draft = rows
             .values()
@@ -1504,6 +2140,7 @@ impl StationRegistry for InMemoryStations {
             Vec::new()
         };
         gate_publish(&latest_draft, &active, &registered).map_err(StationError::Unviable)?;
+        Self::check_admission(&latest_draft, workflows.as_deref())?;
 
         for ((n, _), row) in rows.iter_mut() {
             if n == name && row.status == WorkflowStatus::Active {
@@ -1557,12 +2194,25 @@ impl StationRegistry for InMemoryStations {
 
     async fn publish_declared(
         &self,
-        mut spec: StationSpec,
+        spec: StationSpec,
         actor: &boss_core::actor::ActorId,
         now: DateTime<Utc>,
     ) -> Result<StationSpec, StationError> {
+        self.publish_declared_judged(spec, actor, now, &|_| Ok(()))
+            .await
+    }
+
+    async fn publish_declared_judged(
+        &self,
+        spec: StationSpec,
+        actor: &boss_core::actor::ActorId,
+        now: DateTime<Utc>,
+        judge: &TreeJudge<'_>,
+    ) -> Result<StationSpec, StationError> {
         window_column(&spec)?;
         crate::station_lint::gate_active(&spec).map_err(StationError::Unviable)?;
+        let workflows = self.lock_admission_workflows()?;
+        Self::check_admission(&spec, workflows.as_deref())?;
         let mut rows = self.rows.lock().unwrap();
         let key = (spec.name.clone(), spec.version);
         // The floor, under the one lock every write takes — the Pg
@@ -1579,13 +2229,25 @@ impl StationRegistry for InMemoryStations {
                 newest,
             )));
         }
+        // The tree as it stands, under the same lock (review a6433bff B1).
+        let mut active: Vec<StationSpec> = rows
+            .values()
+            .filter(|r| r.status == WorkflowStatus::Active)
+            .cloned()
+            .collect();
+        active.sort_by(row_order);
+        // The predecessor's id, under the same lock (backlog a215ade3).
+        let renamed = validate_station_ids_kept(std::slice::from_ref(&spec), &active);
+        if !renamed.is_empty() {
+            return Err(StationError::Unviable(renamed));
+        }
+        judge(&active).map_err(|why| judged_refusal(&spec, &why))?;
         for ((n, _), row) in rows.iter_mut() {
             if *n == spec.name && row.status == WorkflowStatus::Active {
                 row.status = WorkflowStatus::Retired;
             }
         }
-        spec.status = WorkflowStatus::Active;
-        spec.created_at = now;
+        let spec = as_declared_stored(spec, now);
         rows.insert(key, spec.clone());
         drop(rows);
         self.record(crate::events::station_registry_event(
@@ -1594,6 +2256,58 @@ impl StationRegistry for InMemoryStations {
             &spec,
         ));
         Ok(spec)
+    }
+
+    async fn publish_linked_pair_judged(
+        &self,
+        changes: [LinkedStationVersion; 2],
+        actor: &boss_core::actor::ActorId,
+        now: DateTime<Utc>,
+        judge: &TreeJudge<'_>,
+    ) -> Result<[StationSpec; 2], StationError> {
+        validate_linked_pair(&changes)?;
+        let workflows = self.lock_admission_workflows()?;
+        let mut rows = self
+            .rows
+            .lock()
+            .map_err(|_| StationError::Storage("station registry lock was poisoned".into()))?;
+        let newest = changes.each_ref().map(|change| {
+            crate::declared_version::newest(
+                rows.keys()
+                    .filter(|(name, _)| name == &change.declaration.name)
+                    .map(|(_, version)| *version),
+            )
+        });
+        let active: Vec<_> = rows
+            .values()
+            .filter(|row| row.status == WorkflowStatus::Active)
+            .cloned()
+            .collect();
+        let published = match plan_linked_pair(&active, newest, changes, now, judge)? {
+            LinkedPublication::Replay(rows) => return Ok(rows),
+            LinkedPublication::Write(rows) => rows,
+        };
+        for spec in &published {
+            Self::check_admission(spec, workflows.as_deref())?;
+        }
+        let mut recorded = self
+            .recorded
+            .lock()
+            .map_err(|_| StationError::Storage("station event lock was poisoned".into()))?;
+        for row in rows.values_mut() {
+            if row.status == WorkflowStatus::Active
+                && published.iter().any(|spec| spec.name == row.name)
+            {
+                row.status = WorkflowStatus::Retired;
+            }
+        }
+        for spec in &published {
+            rows.insert((spec.name.clone(), spec.version), spec.clone());
+        }
+        recorded.extend(published.iter().map(|spec| {
+            crate::events::station_registry_event(crate::events::STATION_PUBLISHED, actor, spec)
+        }));
+        Ok(published)
     }
 }
 
@@ -1630,6 +2344,35 @@ mod pg {
         pool: PgPool,
     }
 
+    /// [`judge_admission`] against the live protocols `conn` reads. The
+    /// active versions cannot be retired between this read and the
+    /// station publication that relies on it.
+    ///
+    /// A publication calls this holding a write lock on `stations`
+    /// (backlog f141e0c4). A workflow publication the duties bind locks
+    /// that table SHARE before it reads the roster, so the two take turns
+    /// and the second judges what the first committed. It holds
+    /// `workflows` first, the Workflow then Station order the native
+    /// claim keeps; this read takes only row locks there.
+    async fn judge_admission_in(
+        conn: &mut sqlx::PgConnection,
+        spec: &StationSpec,
+    ) -> Result<(), StationError> {
+        let Some(kind) = spec.admits_with.as_deref() else {
+            return Ok(());
+        };
+        let mut active = Vec::new();
+        let default = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+        for kind in std::collections::BTreeSet::from([kind, default]) {
+            active.extend(
+                crate::registry::active_workflow_in(&mut *conn, kind, true)
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?,
+            );
+        }
+        judge_admission(spec, &active).map_err(|problem| StationError::Unviable(vec![problem]))
+    }
+
     pub(crate) async fn active_rows_in<'e, E>(exec: E) -> Result<Vec<StationSpec>, StationError>
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
@@ -1650,9 +2393,924 @@ mod pg {
         rows.into_iter().map(row_to_spec).collect()
     }
 
+    /// Freeze the current declaration by stable id until the accepting
+    /// transaction has recorded the workflow and its steps.
+    pub(crate) async fn lock_active_by_id(
+        tx: &mut sqlx::PgConnection,
+        id: &str,
+    ) -> Result<StationSpec, StationError> {
+        let rows: Vec<Row> = sqlx::query_as(&format!(
+            "{SELECT} WHERE id = $1 AND status = 'active' LIMIT 2 FOR SHARE"
+        ))
+        .bind(id)
+        .fetch_all(tx)
+        .await
+        .map_err(|error| StationError::Storage(error.to_string()))?;
+        let [row] = <[Row; 1]>::try_from(rows).map_err(|rows: Vec<Row>| {
+            if rows.is_empty() {
+                StationError::NotFound(format!("no active station id: {id}"))
+            } else {
+                StationError::Conflict(format!("ambiguous active station id: {id}"))
+            }
+        })?;
+        row_to_spec(row)
+    }
+
     impl PgStations {
         pub fn new(pool: PgPool) -> Self {
             Self { pool }
+        }
+
+        /// Save a parent routing draft under its immutable version. The
+        /// caller supplies an authenticated author stamp. A later publish
+        /// must revalidate against current contracts and judge authority
+        /// before any declaration is eligible to route packets.
+        pub async fn stage_routing_draft(
+            &self,
+            draft: &crate::station_routes::StationRouteSet,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            use crate::events::STATION_ROUTING_DRAFT_SAVED;
+            const SERIALIZATION_RETRIES: usize = 2;
+            let id = routing_draft_id(&draft.parent, draft.version);
+            let mut retries_remaining = SERIALIZATION_RETRIES;
+            loop {
+                // Each attempt validates against one registry snapshot and
+                // serializes the absence check with the append.
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                if let Some(previous) = routing_draft_in(&mut *tx, id).await? {
+                    return routing_draft_receipt(id, &previous, draft);
+                }
+                let stations = active_rows_in(&mut *tx).await?;
+                let workflows = crate::registry::active_workflow_rows_in(&mut *tx, None)
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                draft
+                    .validate(&stations, &workflows)
+                    .map_err(StationError::Invalid)?;
+
+                let mut event = stamp.event(
+                    STATION_ROUTING_DRAFT_SAVED,
+                    serde_json::json!({"declaration": draft}),
+                );
+                if event.source != "jobs"
+                    || boss_core::partition::Partition::from_event_payload(&event.payload)
+                        .fails_closed()
+                {
+                    return Err(StationError::Invalid(
+                        "routing drafts require a real jobs service stamp".into(),
+                    ));
+                }
+                event.id = id;
+                let Some(write_error) = append_routing_event(tx, &event).await? else {
+                    return Ok(id);
+                };
+
+                // Only a fresh read can settle the requested version after
+                // the failed snapshot. SSI can abort independent drafts that
+                // share an outbox index page, so retry serialization
+                // failures without a recorded version in a new snapshot.
+                if let Some(previous) = routing_draft_in(&self.pool, id).await? {
+                    return routing_draft_receipt(id, &previous, draft);
+                }
+                if !is_serialization_failure(&write_error) || retries_remaining == 0 {
+                    return Err(StationError::Storage(write_error.to_string()));
+                }
+                retries_remaining -= 1;
+            }
+        }
+
+        /// Read an exact draft from the durable event, including after
+        /// delivery moves the sole copy from the outbox to the audit log.
+        pub async fn get_routing_draft(
+            &self,
+            parent: &str,
+            version: i32,
+        ) -> Result<Option<crate::station_routes::StationRouteSet>, StationError> {
+            routing_draft_in(&self.pool, routing_draft_id(parent, version)).await
+        }
+
+        pub async fn prepare_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+        ) -> Result<PreparedRoutingPublication, StationError> {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .map_err(|error| StationError::Storage(error.to_string()))?;
+            let prepared = prepare_routing_publication_in(&mut tx, parent, version).await?;
+            tx.commit()
+                .await
+                .map_err(|error| StationError::Storage(error.to_string()))?;
+            Ok(prepared)
+        }
+
+        pub async fn hold_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            use crate::events::STATION_ROUTING_PUBLICATION_HELD;
+
+            if draft_event != routing_draft_id(parent, version) {
+                return Err(StationError::Conflict(format!(
+                    "routing draft event does not match `{parent}` at v{version}"
+                )));
+            }
+            let mut event = stamp.event(
+                STATION_ROUTING_PUBLICATION_HELD,
+                serde_json::json!({"draft_event": draft_event}),
+            );
+            if event.source != "jobs"
+                || !boss_core::partition::Partition::from_event_payload(&event.payload).is_real()
+            {
+                return Err(StationError::Invalid(
+                    "held routing publications require a real jobs service stamp".into(),
+                ));
+            }
+            let id = held_publication_id(draft_event);
+            event.id = id;
+            let mut retries_remaining = 2;
+            loop {
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                if held_routing_publication_exists(&mut *tx, id, draft_event).await? {
+                    return Ok(id);
+                }
+                let prepared = prepare_routing_publication_in(&mut tx, parent, version).await?;
+                if prepared.protected_destinations.is_empty() {
+                    return Err(StationError::Invalid(
+                        "a held routing publication requires a protected destination".into(),
+                    ));
+                }
+                event.payload["protected_destinations"] =
+                    serde_json::json!(prepared.protected_destinations);
+                let Some(write_error) = append_routing_event(tx, &event).await? else {
+                    return Ok(id);
+                };
+                if held_routing_publication_exists(&self.pool, id, draft_event).await? {
+                    return Ok(id);
+                }
+                if !is_serialization_failure(&write_error) || retries_remaining == 0 {
+                    return Err(StationError::Storage(write_error.to_string()));
+                }
+                retries_remaining -= 1;
+            }
+        }
+
+        pub async fn publish_routing(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            use crate::events::STATION_ROUTING_PUBLISHED;
+
+            if draft_event != routing_draft_id(parent, version) {
+                return Err(StationError::Conflict(format!(
+                    "routing draft event does not match `{parent}` at v{version}"
+                )));
+            }
+            let mut event = stamp.event(
+                STATION_ROUTING_PUBLISHED,
+                serde_json::json!({
+                    "draft_event": draft_event,
+                    "parent": parent,
+                    "version": version,
+                }),
+            );
+            if event.source != "jobs"
+                || !boss_core::partition::Partition::from_event_payload(&event.payload).is_real()
+            {
+                return Err(StationError::Invalid(
+                    "routing publications require a real jobs service stamp".into(),
+                ));
+            }
+            let id = routing_publication_id(draft_event);
+            event.id = id;
+            let mut retries_remaining = 2;
+            loop {
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                routing_goes_live_fence(&mut tx).await?;
+                if published_routing_exists(&mut *tx, id, draft_event).await? {
+                    return Ok(id);
+                }
+                let live = live_routing_in(&mut tx, parent).await?;
+                if let Some(live) = live.map(|(_, live)| live.version).filter(|v| *v >= version) {
+                    return Err(StationError::Conflict(format!(
+                        "`{parent}` routing v{live} is live; v{version} cannot replace it"
+                    )));
+                }
+                let prepared = prepare_routing_publication_in(&mut tx, parent, version).await?;
+                if !prepared.protected_destinations.is_empty() {
+                    let named: Vec<String> = prepared
+                        .protected_destinations
+                        .iter()
+                        .map(|(station, mark)| format!("{station} ({mark:?})"))
+                        .collect();
+                    return Err(StationError::Invalid(format!(
+                        "`{parent}` v{version} routes into protected destination(s) {}: such a \
+                         route is held for David and only his release activates it",
+                        named.join(", ")
+                    )));
+                }
+                let Some(write_error) = append_routing_event(tx, &event).await? else {
+                    return Ok(id);
+                };
+                if published_routing_exists(&self.pool, id, draft_event).await? {
+                    return Ok(id);
+                }
+                if !is_serialization_failure(&write_error) || retries_remaining == 0 {
+                    return Err(StationError::Storage(write_error.to_string()));
+                }
+                retries_remaining -= 1;
+            }
+        }
+
+        /// Make the HELD publication of the exact draft its parent's live
+        /// route set on the platform owner's passkey approval (D9(d) of
+        /// design ac03ddee, aae79d4d). The approval is read under lock and
+        /// judged in the transaction that writes, before anything else is
+        /// answered, so every receipt this returns stands on it; the
+        /// caller's own identity is only the stamp's actor. The release
+        /// writes the same publication receipt the ordinary door would
+        /// (one per draft event), so the live reader, the frame pop and
+        /// the retirement guard read it unchanged, and its `released`
+        /// object names the held receipt, the approval, its approvers and
+        /// the protected destinations as they stood at the release.
+        pub async fn release_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            approval: uuid::Uuid,
+            approvers: &[String],
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<crate::station_route_release::RoutingRelease, StationError> {
+            use crate::events::STATION_ROUTING_PUBLISHED;
+            use crate::station_route_release::RoutingRelease;
+
+            if draft_event != routing_draft_id(parent, version) {
+                return Err(StationError::Conflict(format!(
+                    "routing draft event does not match `{parent}` at v{version}"
+                )));
+            }
+            let mut event = stamp.event(
+                STATION_ROUTING_PUBLISHED,
+                serde_json::json!({
+                    "draft_event": draft_event,
+                    "parent": parent,
+                    "version": version,
+                }),
+            );
+            if event.source != "jobs"
+                || !boss_core::partition::Partition::from_event_payload(&event.payload).is_real()
+            {
+                return Err(StationError::Invalid(
+                    "routing releases require a real jobs service stamp".into(),
+                ));
+            }
+            let id = routing_publication_id(draft_event);
+            event.id = id;
+            let held = held_publication_id(draft_event);
+            let mut retries_remaining = 2;
+            loop {
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                routing_goes_live_fence(&mut tx).await?;
+                let packet = crate::passkey_approval::read_in(&mut tx, approval)
+                    .await
+                    .map_err(|error| StationError::Storage(error.to_string()))?;
+                let Some(packet) = packet else {
+                    return Ok(RoutingRelease::NotApproved(format!(
+                        "packet {approval} is not on the record"
+                    )));
+                };
+                let released_by = match crate::station_route_release::judge(
+                    &packet,
+                    parent,
+                    version,
+                    draft_event,
+                    approvers,
+                ) {
+                    Ok(by) => by,
+                    Err(why) => return Ok(RoutingRelease::NotApproved(why)),
+                };
+                if let Some(released) = released_routing_in(&mut *tx, id, draft_event).await? {
+                    return Ok(released);
+                }
+                let Some(held_for) = held_destinations_in(&mut *tx, held, draft_event).await?
+                else {
+                    return Err(StationError::Invalid(format!(
+                        "`{parent}` v{version} has no held publication: a release makes a held \
+                         route set live, and this one was never held"
+                    )));
+                };
+                let live = live_routing_in(&mut tx, parent).await?;
+                if let Some(live) = live.map(|(_, live)| live.version).filter(|v| *v >= version) {
+                    return Err(StationError::Conflict(format!(
+                        "`{parent}` routing v{live} is live; v{version} cannot replace it"
+                    )));
+                }
+                let prepared = prepare_routing_publication_in(&mut tx, parent, version).await?;
+                // The approval names the draft, the draft has one held
+                // receipt, and that receipt names the protected scope the
+                // owner was asked to release. A destination re-marked or
+                // unmarked since is another scope: refuse it as stale
+                // rather than credit the approval with what the registry
+                // says now. The held id derives from the draft alone, so a
+                // changed scope is a new draft version, held and approved
+                // afresh (review fd47f1be F1).
+                if prepared.protected_destinations != held_for {
+                    return Err(StationError::Conflict(format!(
+                        "`{parent}` v{version} was held for protected destination(s) {} \
+                         (held receipt {held}), and the registry now marks {}: the scope \
+                         changed since the hold, so this approval does not release it; stage \
+                         a new version, hold it and ask for a fresh approval",
+                        describe_marks(&held_for),
+                        describe_marks(&prepared.protected_destinations),
+                    )));
+                }
+                event.payload["released"] = serde_json::json!({
+                    "held_event": held,
+                    "approval": approval,
+                    "by": released_by,
+                    "protected_destinations": held_for,
+                });
+                let Some(write_error) = append_routing_event(tx, &event).await? else {
+                    return Ok(RoutingRelease::Live {
+                        event_id: id,
+                        released_by,
+                    });
+                };
+                if let Some(released) = released_routing_in(&self.pool, id, draft_event).await? {
+                    return Ok(released);
+                }
+                if !is_serialization_failure(&write_error) || retries_remaining == 0 {
+                    return Err(StationError::Storage(write_error.to_string()));
+                }
+                retries_remaining -= 1;
+            }
+        }
+
+        pub async fn live_routing(
+            &self,
+            parent: &str,
+        ) -> Result<Option<(uuid::Uuid, crate::station_routes::StationRouteSet)>, StationError>
+        {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .map_err(|error| StationError::Storage(error.to_string()))?;
+            let live = live_routing_in(&mut tx, parent).await?;
+            tx.commit()
+                .await
+                .map_err(|error| StationError::Storage(error.to_string()))?;
+            Ok(live)
+        }
+    }
+
+    fn routing_publication_id(draft_event: uuid::Uuid) -> uuid::Uuid {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("urn:boss:jobs:station-routing-published:{draft_event}").as_bytes(),
+        )
+    }
+
+    fn held_publication_id(draft_event: uuid::Uuid) -> uuid::Uuid {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("urn:boss:jobs:station-routing-publication-held:{draft_event}").as_bytes(),
+        )
+    }
+
+    /// The recorded publication of this draft as a release's answer, with
+    /// the approvers its `released` object names (none when the ordinary
+    /// door wrote it), or `None` when no publication is on the record.
+    async fn released_routing_in<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+        draft_event: uuid::Uuid,
+    ) -> Result<Option<crate::station_route_release::RoutingRelease>, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(payload) =
+            routing_event_in(exec, id, crate::events::STATION_ROUTING_PUBLISHED).await?
+        else {
+            return Ok(None);
+        };
+        if payload["draft_event"] != serde_json::json!(draft_event) {
+            return Err(StationError::Storage(format!(
+                "routing publication {id} has a different draft event"
+            )));
+        }
+        let released_by = payload["released"]["by"]
+            .as_array()
+            .map(|by| {
+                by.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(crate::station_route_release::RoutingRelease::Live {
+            event_id: id,
+            released_by,
+        }))
+    }
+
+    /// The protected destinations, with their marks, that David's release
+    /// of `publication` approved: the `released` object the release door
+    /// wrote. Empty for a publication the ordinary door wrote, which
+    /// approved no protected destination. A frame pop reads it for the
+    /// publication it pinned (aae79d4d).
+    pub(crate) async fn released_destinations_in(
+        conn: &mut sqlx::PgConnection,
+        publication: uuid::Uuid,
+    ) -> Result<BTreeMap<String, StationTrustBoundary>, StationError> {
+        let payload = routing_event_in(
+            &mut *conn,
+            publication,
+            crate::events::STATION_ROUTING_PUBLISHED,
+        )
+        .await?
+        .ok_or_else(|| {
+            StationError::Storage(format!(
+                "routing publication {publication} is not on the record"
+            ))
+        })?;
+        match payload.get("released") {
+            None => Ok(BTreeMap::new()),
+            Some(released) => serde_json::from_value(released["protected_destinations"].clone())
+                .map_err(|error| {
+                    StationError::Storage(format!(
+                        "routing publication {publication}: its release does not read: {error}"
+                    ))
+                }),
+        }
+    }
+
+    async fn published_routing_exists<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+        draft_event: uuid::Uuid,
+    ) -> Result<bool, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(payload) =
+            routing_event_in(exec, id, crate::events::STATION_ROUTING_PUBLISHED).await?
+        else {
+            return Ok(false);
+        };
+        if payload["draft_event"] != serde_json::json!(draft_event) {
+            return Err(StationError::Storage(format!(
+                "routing publication {id} has a different draft event"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Read the newest published version and its draft in the caller's
+    /// snapshot. The union keeps byte-identical relay copies as one receipt.
+    pub(crate) async fn live_routing_in(
+        conn: &mut sqlx::PgConnection,
+        parent: &str,
+    ) -> Result<Option<(uuid::Uuid, crate::station_routes::StationRouteSet)>, StationError> {
+        use crate::events::STATION_ROUTING_PUBLISHED;
+
+        let newest: Vec<(uuid::Uuid, serde_json::Value, Option<i32>)> = sqlx::query_as(
+            "SELECT event_id, payload, (payload->>'version')::int AS route_version FROM (
+                 SELECT event_id, source, payload FROM event_outbox
+                  WHERE kind = $1 AND payload->>'parent' = $2
+                 UNION
+                 SELECT event_id, source, payload FROM audit_log
+                  WHERE kind = $1 AND payload->>'parent' = $2
+             ) published
+              WHERE source = 'jobs'
+              ORDER BY route_version DESC
+              LIMIT 2",
+        )
+        .bind(STATION_ROUTING_PUBLISHED)
+        .bind(parent)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| StationError::Storage(error.to_string()))?;
+        let mut newest = newest.into_iter();
+        let Some((id, selected, version)) = newest.next() else {
+            return Ok(None);
+        };
+        let version = version.ok_or_else(|| {
+            StationError::Storage(format!("routing publication {id} has no version"))
+        })?;
+        if let Some((other_id, _, other_version)) = newest.next()
+            && other_version == Some(version)
+        {
+            return Err(StationError::Storage(format!(
+                "routing parent `{parent}` v{version} has competing publication receipts {id} and {other_id}"
+            )));
+        }
+        // A candidate located by parent/version still has to be one real
+        // receipt by identity. This also checks copies outside that lookup.
+        let payload = routing_event_in(&mut *conn, id, STATION_ROUTING_PUBLISHED)
+            .await?
+            .filter(|payload| payload == &selected)
+            .ok_or_else(|| {
+                StationError::Storage(format!("routing publication {id} changed during lookup"))
+            })?;
+        let draft_event: uuid::Uuid = serde_json::from_value(payload["draft_event"].clone())
+            .map_err(|error| StationError::Storage(format!("routing publication {id}: {error}")))?;
+        if routing_publication_id(draft_event) != id {
+            return Err(StationError::Storage(format!(
+                "routing publication {id} has a different receipt identity for draft {draft_event}"
+            )));
+        }
+        let draft = routing_draft_in(&mut *conn, draft_event)
+            .await?
+            .ok_or_else(|| {
+                StationError::Storage(format!(
+                    "routing publication {id} names draft {draft_event}, which is not on the record"
+                ))
+            })?;
+        if draft.parent != parent || serde_json::json!(draft.version) != payload["version"] {
+            return Err(StationError::Storage(format!(
+                "routing publication {id} disagrees with its draft {draft_event}"
+            )));
+        }
+        Ok(Some((id, draft)))
+    }
+
+    /// A live `return` row names an outcome of the station's own return
+    /// contract, and the station cannot drop that outcome while the row
+    /// is live (design a46cd727 point 2). A raised contract is judged by
+    /// `StationRoster::gate_return_transition`; this judges the other way
+    /// to change the contract, a station row that admits with another
+    /// protocol than the active row it replaces. A route set published in
+    /// the same moment can still pass it, and the frame pop then holds the
+    /// packet naming the terminal the protocol lacks.
+    async fn refuse_protocol_without_returned_outcomes(
+        conn: &mut sqlx::PgConnection,
+        spec: &StationSpec,
+        active: &[StationSpec],
+    ) -> Result<(), StationError> {
+        let Some(id) = spec.id.as_deref() else {
+            return Ok(());
+        };
+        if !active
+            .iter()
+            .any(|row| row.id.as_deref() == Some(id) && row.admits_with != spec.admits_with)
+        {
+            return Ok(());
+        }
+        let Some((_, live)) = live_routing_in(&mut *conn, id).await? else {
+            return Ok(());
+        };
+        if !live.rules.iter().any(|rule| rule.to == "return") {
+            return Ok(());
+        }
+        let kind = spec
+            .admits_with
+            .as_deref()
+            .unwrap_or(crate::station_frames::DEFAULT_ADMISSION_WORKFLOW);
+        let contract = crate::registry::active_workflow_in(&mut *conn, kind, true)
+            .await
+            .map_err(|error| StationError::Storage(error.to_string()))?
+            .map(|workflow| crate::station_returns::ReturnContract::read(&workflow))
+            .transpose()
+            .map_err(StationError::Invalid)?
+            .flatten();
+        let kept = |named: &str| {
+            contract
+                .iter()
+                .flat_map(|contract| &contract.outcomes)
+                .any(|outcome| outcome.outcome == named)
+        };
+        match live.return_row_without(kept) {
+            None => Ok(()),
+            Some(row) => Err(StationError::Conflict(format!(
+                "station `{}` cannot admit with `{kind}`, whose return contract lacks an outcome \
+                 it returns: {row}",
+                spec.name
+            ))),
+        }
+    }
+
+    /// Judge retirement from the same publication records as the live
+    /// reader. A reference can survive a move to another parent, so the
+    /// current station tree cannot narrow which route sets to read.
+    async fn refuse_retirement_with_live_routes(
+        conn: &mut sqlx::PgConnection,
+        name: &str,
+        station: &str,
+    ) -> Result<(), StationError> {
+        // One record this cannot read refuses every retirement, so the
+        // refusal names the station it stopped and, where one is known,
+        // the parent it stopped on (backlog ed8edb17).
+        let unread = |cause: String| {
+            StationError::Storage(format!("cannot retire station `{name}`: {cause}"))
+        };
+        let parents: Vec<Option<serde_json::Value>> = sqlx::query_scalar(
+            "SELECT payload->'parent' FROM event_outbox WHERE kind = $1 AND source = 'jobs'
+             UNION
+             SELECT payload->'parent' FROM audit_log WHERE kind = $1 AND source = 'jobs'
+             ORDER BY 1",
+        )
+        .bind(crate::events::STATION_ROUTING_PUBLISHED)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| unread(format!("routing publications could not be read: {error}")))?;
+
+        for parent in &parents {
+            let parent = parent
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| unread("a routing publication has no valid parent id".into()))?;
+            let (_, live) = live_routing_in(conn, parent)
+                .await
+                .map_err(|error| match error {
+                    StationError::Storage(why) => unread(format!(
+                        "live routing for `{parent}` could not be read: {why}"
+                    )),
+                    other => other,
+                })?
+                .ok_or_else(|| {
+                    unread(format!(
+                        "live routing for `{parent}` could not be read: its publication is not \
+                         on the record"
+                    ))
+                })?;
+            if let Some(rule) = live.rules.iter().find(|rule| {
+                live.parent == station
+                    || rule.from == station
+                    || (rule.to == station && rule.to != "return")
+            }) {
+                return Err(StationError::Conflict(format!(
+                    "cannot retire station `{name}`: live routing for `{parent}` v{} names it \
+                     in rule `{}` from `{}` to `{}`",
+                    live.version, rule.outcome, rule.from, rule.to
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_routing_publication_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        parent: &str,
+        version: i32,
+    ) -> Result<PreparedRoutingPublication, StationError> {
+        let draft_event = routing_draft_id(parent, version);
+        let draft = routing_draft_in(&mut **tx, draft_event)
+            .await?
+            .ok_or_else(|| {
+                StationError::NotFound(format!("routing draft for `{parent}` at v{version}"))
+            })?;
+        let stations = active_rows_in(&mut **tx).await?;
+        let workflows = crate::registry::active_workflow_rows_in(&mut **tx, None)
+            .await
+            .map_err(|error| StationError::Storage(error.to_string()))?;
+        draft
+            .validate(&stations, &workflows)
+            .map_err(StationError::Invalid)?;
+
+        // A return pops the parent frame, so it does not admit into a child.
+        let destinations: BTreeSet<_> = draft
+            .rules
+            .iter()
+            .map(|rule| rule.to.as_str())
+            .filter(|to| *to != "return")
+            .collect();
+        let protected_destinations = stations
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.id?;
+                let boundary = row.trust_boundary?;
+                destinations.contains(id.as_str()).then_some((id, boundary))
+            })
+            .collect();
+        Ok(PreparedRoutingPublication {
+            draft_event,
+            draft,
+            protected_destinations,
+        })
+    }
+
+    /// A competing write leaves this transaction closed. The caller can
+    /// inspect a fresh snapshot to settle the receipt.
+    async fn append_routing_event(
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        event: &boss_core::event::Event,
+    ) -> Result<Option<sqlx::Error>, StationError> {
+        use boss_events::outbox::{StageEventError, record_event_with_cause_in_tx};
+
+        match record_event_with_cause_in_tx(&mut tx, event, None).await {
+            Ok(()) => match tx.commit().await {
+                Ok(()) => Ok(None),
+                Err(error) if competing_routing_event_write(&error) => Ok(Some(error)),
+                Err(error) => Err(StationError::Storage(error.to_string())),
+            },
+            Err(StageEventError::Database(error)) if competing_routing_event_write(&error) => {
+                tx.rollback().await.map_err(|rollback| {
+                    StationError::Storage(format!("{error}; rollback failed: {rollback}"))
+                })?;
+                Ok(Some(error))
+            }
+            Err(error) => Err(StationError::Storage(error.to_string())),
+        }
+    }
+
+    fn competing_routing_event_write(error: &sqlx::Error) -> bool {
+        is_serialization_failure(error)
+            || error.as_database_error().is_some_and(|error| {
+                error.is_unique_violation()
+                    && error.table() == Some("event_outbox")
+                    && error.constraint() == Some("event_outbox_event_id_key")
+            })
+    }
+
+    /// A route set goes live only while no workflow publication is between
+    /// its fence and its commit (aae79d4d). A child's changed return
+    /// contract is accepted against its parent's live routes, judged
+    /// under the workflow publication fence (SHARE ROW EXCLUSIVE on
+    /// `workflows`); this SHARE lock conflicts with it, so the two
+    /// judgements serialize instead of each reading the other's old
+    /// version. Taken as the transaction's first statement, before its
+    /// snapshot, so the route set is judged against the contract the
+    /// fence's holder committed.
+    async fn routing_goes_live_fence(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), StationError> {
+        sqlx::query("LOCK TABLE workflows IN SHARE MODE")
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| StationError::Storage(error.to_string()))?;
+        Ok(())
+    }
+
+    fn is_serialization_failure(error: &sqlx::Error) -> bool {
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref()
+            == Some("40001")
+    }
+
+    fn routing_draft_receipt(
+        id: uuid::Uuid,
+        recorded: &crate::station_routes::StationRouteSet,
+        requested: &crate::station_routes::StationRouteSet,
+    ) -> Result<uuid::Uuid, StationError> {
+        if recorded == requested {
+            Ok(id)
+        } else {
+            Err(StationError::Conflict(format!(
+                "routing draft version {} for {} already has a different declaration",
+                requested.version, requested.parent
+            )))
+        }
+    }
+
+    fn routing_draft_id(parent: &str, version: i32) -> uuid::Uuid {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("urn:boss:jobs:station-routing-draft:{version}:{parent}").as_bytes(),
+        )
+    }
+
+    async fn routing_draft_in<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+    ) -> Result<Option<crate::station_routes::StationRouteSet>, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(payload) =
+            routing_event_in(exec, id, crate::events::STATION_ROUTING_DRAFT_SAVED).await?
+        else {
+            return Ok(None);
+        };
+        let draft: crate::station_routes::StationRouteSet =
+            serde_json::from_value(payload["declaration"].clone())
+                .map_err(|error| StationError::Storage(format!("routing draft {id}: {error}")))?;
+        if routing_draft_id(&draft.parent, draft.version) != id {
+            return Err(StationError::Storage(format!(
+                "routing draft event {id} has a different parent or version"
+            )));
+        }
+        Ok(Some(draft))
+    }
+
+    async fn held_routing_publication_exists<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+        draft_event: uuid::Uuid,
+    ) -> Result<bool, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        Ok(held_destinations_in(exec, id, draft_event).await?.is_some())
+    }
+
+    /// The protected destinations, with their marks, that the held
+    /// publication `id` of `draft_event` was held for, or `None` when the
+    /// draft was never held. The hold writes this map once and never
+    /// again, so it is the scope a release of that draft may credit
+    /// (review fd47f1be F1).
+    async fn held_destinations_in<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+        draft_event: uuid::Uuid,
+    ) -> Result<Option<BTreeMap<String, StationTrustBoundary>>, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(payload) =
+            routing_event_in(exec, id, crate::events::STATION_ROUTING_PUBLICATION_HELD).await?
+        else {
+            return Ok(None);
+        };
+        if payload["draft_event"] != serde_json::json!(draft_event) {
+            return Err(StationError::Storage(format!(
+                "held routing publication {id} has a different draft event"
+            )));
+        }
+        let held: BTreeMap<String, StationTrustBoundary> =
+            serde_json::from_value(payload["protected_destinations"].clone()).map_err(|error| {
+                StationError::Storage(format!(
+                    "held routing publication {id}: its protected destinations do not \
+                         read: {error}"
+                ))
+            })?;
+        if held.is_empty() {
+            return Err(StationError::Storage(format!(
+                "held routing publication {id} names no protected destination"
+            )));
+        }
+        Ok(Some(held))
+    }
+
+    fn describe_marks(marks: &BTreeMap<String, StationTrustBoundary>) -> String {
+        if marks.is_empty() {
+            return "none".into();
+        }
+        marks
+            .iter()
+            .map(|(station, mark)| format!("{station} ({mark:?})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    async fn routing_event_in<'e, E>(
+        exec: E,
+        id: uuid::Uuid,
+        expected_kind: &str,
+    ) -> Result<Option<serde_json::Value>, StationError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let records: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT source, kind, payload FROM event_outbox WHERE event_id = $1
+             UNION
+             SELECT source, kind, payload FROM audit_log WHERE event_id = $1",
+        )
+        .bind(id)
+        .fetch_all(exec)
+        .await
+        .map_err(|error| StationError::Storage(error.to_string()))?;
+        match records.as_slice() {
+            [] => Ok(None),
+            [(source, kind, payload)]
+                if source == "jobs"
+                    && kind == expected_kind
+                    && boss_core::partition::Partition::from_event_payload(payload).is_real() =>
+            {
+                Ok(Some(payload.clone()))
+            }
+            _ => Err(StationError::Storage(format!(
+                "routing event {id} for {expected_kind} conflicts with the record"
+            ))),
         }
     }
 
@@ -1675,12 +3333,17 @@ mod pg {
         id: Option<String>,
         parent: Option<String>,
         mode: Option<String>,
+        admits_with: Option<String>,
+        trust_boundary: Option<sqlx::types::Json<StationTrustBoundary>>,
+        host_budgets: sqlx::types::Json<BTreeMap<String, StationHostBudget>>,
         capacity: Option<i32>,
         allocation: serde_json::Value,
         borrow_limit: serde_json::Value,
         feed_limit: Option<i32>,
         feeds: Vec<String>,
         flow: Option<serde_json::Value>,
+        still_bound: Option<serde_json::Value>,
+        empty_recheck_minutes: Option<i32>,
         line: Option<String>,
         placement: Option<serde_json::Value>,
         lens: Option<serde_json::Value>,
@@ -1739,6 +3402,9 @@ mod pg {
                 .map(|m| m.parse::<StationMode>())
                 .transpose()
                 .map_err(StationError::Storage)?,
+            admits_with: r.admits_with,
+            trust_boundary: r.trust_boundary.map(|mark| mark.0),
+            host_budgets: r.host_budgets.0,
             capacity: r.capacity,
             allocation: serde_json::from_value(r.allocation)
                 .map_err(|e| StationError::Storage(format!("stations.allocation: {e}")))?,
@@ -1751,6 +3417,20 @@ mod pg {
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|e| StationError::Storage(format!("stations.flow: {e}")))?,
+            still_bound: r
+                .still_bound
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| StationError::Storage(format!("stations.still_bound: {e}")))?,
+            // The column is INT with a CHECK above 0; anything else is a
+            // row this build cannot read, refused rather than read as none.
+            empty_recheck_minutes: r
+                .empty_recheck_minutes
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|e| {
+                    StationError::Storage(format!("stations.empty_recheck_minutes: {e}"))
+                })?,
             line: r.line,
             placement: r
                 .placement
@@ -1766,7 +3446,9 @@ mod pg {
                           terminal_window_days, capability, rollup_parent, \
                           lens, created_at, floor, automaton, bays, \
                           edges, id, parent, mode, capacity, allocation, line, \
-                          placement, borrow_limit, feed_limit, feeds, flow FROM stations";
+                          placement, borrow_limit, feed_limit, feeds, flow, \
+                          still_bound, admits_with, trust_boundary, host_budgets, \
+                          empty_recheck_minutes FROM stations";
 
     /// `placement` as its JSONB column holds it: `{x, y, w, h}`, or NULL
     /// for a row the view lays out on its fallback grid (backlog e3a927c3).
@@ -1784,6 +3466,14 @@ mod pg {
             .and_then(|marks| serde_json::to_value(marks).ok())
     }
 
+    /// `still_bound` as its JSONB column holds it: the bounds declared, or
+    /// NULL for a row that declares none (backlog f54fa212).
+    fn still_bound_column(spec: &StationSpec) -> Option<serde_json::Value> {
+        spec.still_bound
+            .as_ref()
+            .and_then(|bound| serde_json::to_value(bound).ok())
+    }
+
     /// `allocation` as its JSONB column holds it: an object of pool name to
     /// exact decimal string, `{}` for a row that allocates nothing (T2 of
     /// design 4b27a65a, backlog 3f58c823).
@@ -1793,6 +3483,90 @@ mod pg {
 
     #[async_trait]
     impl StationRegistry for PgStations {
+        async fn stage_routing_draft(
+            &self,
+            draft: &StationRouteSet,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            PgStations::stage_routing_draft(self, draft, stamp).await
+        }
+
+        async fn get_routing_draft(
+            &self,
+            parent: &str,
+            version: i32,
+        ) -> Result<Option<StationRouteSet>, StationError> {
+            PgStations::get_routing_draft(self, parent, version).await
+        }
+
+        async fn prepare_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+        ) -> Result<PreparedRoutingPublication, StationError> {
+            PgStations::prepare_routing_publication(self, parent, version).await
+        }
+
+        async fn hold_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            PgStations::hold_routing_publication(self, parent, version, draft_event, stamp).await
+        }
+
+        async fn publish_routing(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<uuid::Uuid, StationError> {
+            PgStations::publish_routing(self, parent, version, draft_event, stamp).await
+        }
+
+        async fn release_routing_publication(
+            &self,
+            parent: &str,
+            version: i32,
+            draft_event: uuid::Uuid,
+            approval: uuid::Uuid,
+            approvers: &[String],
+            stamp: &boss_core::publisher::EventStamp,
+        ) -> Result<crate::station_route_release::RoutingRelease, StationError> {
+            PgStations::release_routing_publication(
+                self,
+                parent,
+                version,
+                draft_event,
+                approval,
+                approvers,
+                stamp,
+            )
+            .await
+        }
+
+        async fn live_routing(
+            &self,
+            parent: &str,
+        ) -> Result<Option<(uuid::Uuid, StationRouteSet)>, StationError> {
+            PgStations::live_routing(self, parent).await
+        }
+
+        async fn admission_problem(
+            &self,
+            spec: &StationSpec,
+        ) -> Result<Option<crate::station_lint::StationLintError>, StationError> {
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            refused_problem(judge_admission_in(&mut conn, spec).await)
+        }
+
         async fn registered_automatons(
             &self,
             spec: &StationSpec,
@@ -1884,9 +3658,11 @@ mod pg {
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
-                     borrow_limit, feed_limit, feeds, flow)
+                     borrow_limit, feed_limit, feeds, flow, still_bound, admits_with, trust_boundary,
+                     host_budgets, empty_recheck_minutes)
                  VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
+                         $31)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -1926,6 +3702,11 @@ mod pg {
             .bind(spec.feed_limit)
             .bind(&spec.feeds)
             .bind(flow_column(&spec))
+            .bind(still_bound_column(&spec))
+            .bind(&spec.admits_with)
+            .bind(spec.trust_boundary.map(sqlx::types::Json))
+            .bind(sqlx::types::Json(&spec.host_budgets))
+            .bind(spec.empty_recheck_minutes.and_then(|m| i32::try_from(m).ok()))
             .execute(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -1986,6 +3767,16 @@ mod pg {
             let active = active_rows_in(&mut *tx).await?;
             let registered = registered_automatons_in(&mut tx, &promoted).await?;
             gate_publish(&promoted, &active, &registered).map_err(StationError::Unviable)?;
+            if promoted.admits_with.is_some() {
+                // The lock the flip below takes anyway, taken before the
+                // judgment: see `judge_admission_in`.
+                sqlx::query("LOCK TABLE stations IN ROW EXCLUSIVE MODE")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| StationError::Storage(e.to_string()))?;
+            }
+            judge_admission_in(&mut tx, &promoted).await?;
+            refuse_protocol_without_returned_outcomes(&mut tx, &promoted, &active).await?;
 
             sqlx::query(
                 "UPDATE stations SET status = 'retired'
@@ -2029,9 +3820,13 @@ mod pg {
             actor: &boss_core::actor::ActorId,
             _now: DateTime<Utc>,
         ) -> Result<(), StationError> {
+            // Routing publication reads active stations before appending
+            // its event. Retirement reads those events before writing
+            // the station. SERIALIZABLE on both sides makes the two
+            // transactions conflict if either missed the other's write.
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
                 .await
                 .map_err(|e| StationError::Storage(e.to_string()))?;
 
@@ -2051,6 +3846,9 @@ mod pg {
                 return Ok(());
             };
             let mut spec = row_to_spec(row)?;
+            if let Some(station) = spec.id.as_deref() {
+                refuse_retirement_with_live_routes(&mut tx, name, station).await?;
+            }
 
             sqlx::query(
                 "UPDATE stations SET status = 'retired'
@@ -2076,9 +3874,20 @@ mod pg {
 
         async fn publish_declared(
             &self,
-            mut spec: StationSpec,
+            spec: StationSpec,
             actor: &boss_core::actor::ActorId,
             now: DateTime<Utc>,
+        ) -> Result<StationSpec, StationError> {
+            self.publish_declared_judged(spec, actor, now, &|_| Ok(()))
+                .await
+        }
+
+        async fn publish_declared_judged(
+            &self,
+            spec: StationSpec,
+            actor: &boss_core::actor::ActorId,
+            now: DateTime<Utc>,
+            judge: &TreeJudge<'_>,
         ) -> Result<StationSpec, StationError> {
             // The viability gate before the transaction opens: an
             // unviable bundle row never occupies the ACTIVE slot, not
@@ -2086,16 +3895,24 @@ mod pg {
             let window = window_column(&spec)?;
             crate::station_lint::gate_active(&spec).map_err(StationError::Unviable)?;
 
+            // READ COMMITTED by name: the tree `judge` reads must be
+            // read AFTER the lock below is granted, from a snapshot that
+            // sees every write the lock waited for.
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .await
                 .map_err(|e| StationError::Storage(e.to_string()))?;
 
             // THE FLOOR, inside the write (backlog df793bd7): the
             // newest version of the name, any status, read after every
             // other declared write of it has committed or waits behind
-            // this one (`crate::declared_version`).
+            // this one (`crate::declared_version`). The lineage lock it
+            // takes comes BEFORE the table lock below: every claimant and
+            // declared station publisher takes the lineage before any
+            // table lock (`crate::step_executor::lock_bay_in_tx`,
+            // f4479975), and one order is what keeps two of them from
+            // each holding what the other waits for.
             let newest = crate::declared_version::lock_and_read_newest(
                 &mut tx, "stations", "name", &spec.name,
             )
@@ -2109,30 +3926,126 @@ mod pg {
                 )));
             }
 
-            // RETIRE FIRST, THEN INSERT: `stations_one_active_per_name`
-            // is a plain partial unique index, enforced per statement,
-            // so the order is load-bearing (130 and 133 each reddened
-            // a train by getting it the other way round).
-            sqlx::query(
-                "UPDATE stations SET status = 'retired'
-                 WHERE name = $1 AND status = 'active'",
-            )
-            .bind(&spec.name)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| StationError::Storage(e.to_string()))?;
+            // THE ONE LOCK EVERY DECLARED STATION WRITE TAKES (backlog
+            // 713cf842, review a6433bff B1), so the tree `judge` reads
+            // below is the tree this row lands in. SHARE ROW EXCLUSIVE
+            // waits for every transaction that has written a station row
+            // to commit, and holds off every other station write — each
+            // needs ROW EXCLUSIVE, which it conflicts with — until this
+            // one commits; it is self-conflicting, so two declared writes
+            // take turns. Plain reads, and a claim's FOR SHARE on its
+            // station row, do not conflict with it.
+            sqlx::query("LOCK TABLE stations IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
 
-            spec.status = WorkflowStatus::Active;
-            spec.created_at = now;
-            sqlx::query(
+            judge_admission_in(&mut tx, &spec).await?;
+
+            // The tree as it stands, read under the lock above, so no
+            // station write can land between this judgement and the
+            // commit.
+            let active = active_rows_in(&mut *tx).await?;
+            // The predecessor's id, read under the same lock, so the row
+            // this write retires is the row it was judged against
+            // (backlog a215ade3).
+            let renamed = validate_station_ids_kept(std::slice::from_ref(&spec), &active);
+            if !renamed.is_empty() {
+                return Err(StationError::Unviable(renamed));
+            }
+            judge(&active).map_err(|why| judged_refusal(&spec, &why))?;
+            refuse_protocol_without_returned_outcomes(&mut tx, &spec, &active).await?;
+
+            let spec = as_declared_stored(spec, now);
+            replace_declared_in(&mut tx, &spec, window, actor).await?;
+            tx.commit()
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            Ok(spec)
+        }
+
+        async fn publish_linked_pair_judged(
+            &self,
+            changes: [LinkedStationVersion; 2],
+            actor: &boss_core::actor::ActorId,
+            now: DateTime<Utc>,
+            judge: &TreeJudge<'_>,
+        ) -> Result<[StationSpec; 2], StationError> {
+            validate_linked_pair(&changes)?;
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+
+            // Use the single-row writer's lineage-before-table order,
+            // even when the caller supplies the pair in reverse order.
+            let mut order = [0, 1];
+            order.sort_by(|&a, &b| row_order(&changes[a].declaration, &changes[b].declaration));
+            let mut newest = [0, 0];
+            for i in order {
+                newest[i] = crate::declared_version::lock_and_read_newest(
+                    &mut tx,
+                    "stations",
+                    "name",
+                    &changes[i].declaration.name,
+                )
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            }
+            sqlx::query("LOCK TABLE stations IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            let active = active_rows_in(&mut *tx).await?;
+            let published = match plan_linked_pair(&active, newest, changes, now, judge)? {
+                LinkedPublication::Replay(rows) => return Ok(rows),
+                LinkedPublication::Write(rows) => rows,
+            };
+            for spec in &published {
+                judge_admission_in(&mut tx, spec).await?;
+                refuse_protocol_without_returned_outcomes(&mut tx, spec, &active).await?;
+            }
+            for spec in &published {
+                replace_declared_in(&mut tx, spec, window_column(spec)?, actor).await?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            Ok(published)
+        }
+    }
+
+    async fn replace_declared_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        spec: &StationSpec,
+        window: Option<i32>,
+        actor: &boss_core::actor::ActorId,
+    ) -> Result<(), StationError> {
+        // RETIRE FIRST, THEN INSERT: `stations_one_active_per_name`
+        // is a plain partial unique index, enforced per statement,
+        // so the order is load-bearing (130 and 133 each reddened
+        // a train by getting it the other way round).
+        sqlx::query(
+            "UPDATE stations SET status = 'retired'
+                 WHERE name = $1 AND status = 'active'",
+        )
+        .bind(&spec.name)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| StationError::Storage(e.to_string()))?;
+
+        sqlx::query(
                 "INSERT INTO stations
                     (name, version, status, title, kind, predicate, discipline,
                      terminal_window_days, capability, rollup_parent,
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
-                     borrow_limit, feed_limit, feeds, flow)
+                     borrow_limit, feed_limit, feeds, flow, still_bound, admits_with, trust_boundary,
+                     host_budgets, empty_recheck_minutes)
                  VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)",
+                         $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
+                         $31)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -2165,31 +4078,27 @@ mod pg {
             .bind(&spec.parent)
             .bind(spec.mode.map(|m| m.as_str()))
             .bind(spec.capacity)
-            .bind(allocation_column(&spec))
+            .bind(allocation_column(spec))
             .bind(&spec.line)
-            .bind(placement_column(&spec))
+            .bind(placement_column(spec))
             .bind(serde_json::to_value(&spec.borrow_limit).unwrap_or_default())
             .bind(spec.feed_limit)
             .bind(&spec.feeds)
-            .bind(flow_column(&spec))
-            .execute(&mut *tx)
+            .bind(flow_column(spec))
+            .bind(still_bound_column(spec))
+            .bind(&spec.admits_with)
+            .bind(spec.trust_boundary.map(sqlx::types::Json))
+            .bind(sqlx::types::Json(&spec.host_budgets))
+            .bind(spec.empty_recheck_minutes.and_then(|m| i32::try_from(m).ok()))
+            .execute(&mut **tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
 
-            let event = crate::events::station_registry_event(
-                crate::events::STATION_PUBLISHED,
-                actor,
-                &spec,
-            );
-            boss_events::outbox::record_event_in_tx(&mut tx, &event)
-                .await
-                .map_err(StationError::Storage)?;
-
-            tx.commit()
-                .await
-                .map_err(|e| StationError::Storage(e.to_string()))?;
-            Ok(spec)
-        }
+        let event =
+            crate::events::station_registry_event(crate::events::STATION_PUBLISHED, actor, spec);
+        boss_events::outbox::record_event_in_tx(tx, &event)
+            .await
+            .map_err(StationError::Storage)
     }
 }
 
@@ -2197,6 +4106,8 @@ mod pg {
 pub use pg::PgStations;
 #[cfg(feature = "postgres")]
 pub(crate) use pg::active_rows_in as active_station_rows_in;
+#[cfg(feature = "postgres")]
+pub(crate) use pg::{live_routing_in, lock_active_by_id, released_destinations_in};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -2205,6 +4116,32 @@ pub(crate) use pg::active_rows_in as active_station_rows_in;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn routing_draft_port_refuses_an_adapter_without_durable_drafts() {
+        let adapter = InMemoryStations::new();
+        let registry: &dyn StationRegistry = &adapter;
+        let draft = crate::station_routes::StationRouteSet {
+            parent: "engineering".into(),
+            version: 1,
+            rules: Vec::new(),
+        };
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::Automation("test".into()),
+        );
+
+        assert!(matches!(
+            registry.stage_routing_draft(&draft, &stamp).await,
+            Err(StationError::Storage(_))
+        ));
+        assert!(matches!(
+            registry
+                .get_routing_draft(&draft.parent, draft.version)
+                .await,
+            Err(StationError::Storage(_))
+        ));
+    }
 
     fn sample(name: &str) -> StationSpec {
         StationSpec::draft(
@@ -2273,6 +4210,71 @@ mod tests {
     /// no-wallclock lint, so `Utc::now()` rides along at call sites.
     fn test_actor() -> boss_core::actor::ActorId {
         boss_core::actor::ActorId::Human("emp-test".into())
+    }
+
+    #[test]
+    fn admission_protocol_survives_station_wire_roundtrip() {
+        let legacy = serde_json::to_value(sample("dock")).unwrap();
+        assert!(legacy.get("admits_with").is_none());
+        let read: StationSpec = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), legacy);
+
+        let mut declared = legacy;
+        declared["admits_with"] = serde_json::json!("load-a-car");
+        let read: StationSpec = serde_json::from_value(declared.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(read).unwrap()["admits_with"],
+            declared["admits_with"]
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_protocol_publication_checks_the_active_owner() {
+        let workflows = Arc::new(crate::registry::InMemoryWorkflows::new());
+        let mut workflow = crate::registry::WorkflowSpec::platform_seed(
+            "station-admit",
+            "Admit at the dock",
+            "test",
+            vec![],
+            vec![],
+        );
+        workflow.metadata = serde_json::json!({"owner": "dock-id"});
+        workflows.seed(workflow.clone()).unwrap();
+        workflow.version = 2;
+        workflow.status = WorkflowStatus::Draft;
+        workflow.metadata = serde_json::json!({"owner": "elsewhere"});
+        workflows.seed(workflow).unwrap();
+        let reg = InMemoryStations::new().with_admission_workflows(workflows);
+        let actor = test_actor();
+        let now = Utc::now();
+        let row = StationSpec {
+            id: Some("dock-id".into()),
+            mode: Some(StationMode::Standing),
+            admits_with: Some("station-admit".into()),
+            ..sample("dock-renamed")
+        };
+        reg.create_draft(row.clone(), &actor, now).await.unwrap();
+        let active = reg.publish(&row.name, &actor, now).await.unwrap();
+        assert_eq!(active.admits_with, row.admits_with);
+        assert_eq!(reg.get_active(&row.name).await.unwrap(), active);
+
+        let foreign = StationSpec {
+            id: Some("elsewhere".into()),
+            version: 2,
+            ..row.clone()
+        };
+        let refused = reg.publish_declared(foreign, &actor, now).await;
+        assert!(matches!(refused, Err(StationError::Unviable(p)) if p[0].field == "admits_with"));
+        assert_eq!(reg.get_active(&row.name).await.unwrap(), active);
+
+        let missing = StationSpec {
+            admits_with: Some("missing".into()),
+            ..row.clone()
+        };
+        reg.create_draft(missing, &actor, now).await.unwrap();
+        let refused = reg.publish(&row.name, &actor, now).await;
+        assert!(matches!(refused, Err(StationError::Unviable(p)) if p[0].field == "admits_with"));
+        assert_eq!(reg.get_active(&row.name).await.unwrap(), active);
     }
 
     #[tokio::test]
@@ -2791,6 +4793,43 @@ mod tests {
         );
     }
 
+    /// Backlog f54fa212: a row's stillness bound is on the wire and in the
+    /// record as declared, an absent one stays absent, and a row with none
+    /// carries no key, so every row before it serializes as it did.
+    #[test]
+    fn a_still_bound_survives_the_record_and_a_row_without_one_reads_as_before() {
+        let legacy = serde_json::to_value(sample("legacy-still")).unwrap();
+        assert!(legacy.get("still_bound").is_none(), "{legacy}");
+        let bound = serde_json::json!({"waiting_hours": 72, "quiet_hours": 12});
+        let mut declared = legacy;
+        declared["still_bound"] = bound.clone();
+        let station: StationSpec = serde_json::from_value(declared.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&station).unwrap()["still_bound"],
+            bound
+        );
+        declared["still_bound"] = serde_json::json!({"waiting_days": 3});
+        assert!(serde_json::from_value::<StationSpec>(declared).is_err());
+    }
+
+    /// Design ecc45bb1 Q1, item 2ae53ee2: a station serves the interval an
+    /// empty pull waits before its puller asks again. A declared interval
+    /// survives the record as declared; a row with none carries no key, so
+    /// every row before it serializes and hashes as it did.
+    #[test]
+    fn an_empty_recheck_survives_the_record_and_a_row_without_one_reads_as_before() {
+        let legacy = serde_json::to_value(sample("legacy-recheck")).unwrap();
+        assert!(legacy.get("empty_recheck_minutes").is_none(), "{legacy}");
+        let mut declared = legacy;
+        declared["empty_recheck_minutes"] = serde_json::json!(5);
+        let station: StationSpec = serde_json::from_value(declared).unwrap();
+        assert_eq!(station.empty_recheck_minutes, Some(5));
+        assert_eq!(
+            serde_json::to_value(&station).unwrap()["empty_recheck_minutes"],
+            serde_json::json!(5)
+        );
+    }
+
     /// Backlog 277df300: a feed names an active station that declares a
     /// limit. An unknown name, a retired one and one with no limit are each
     /// refused naming both stations, at the seed's question and at the live
@@ -2967,5 +5006,74 @@ mod tests {
         // Moving a station over its own earlier box is no overlap.
         let moved = at("build", "eng", 310, 280, 230, 300);
         assert_eq!(gate_publish(&moved, &rows, &[]), Ok(()));
+    }
+
+    /// Backlog a215ade3: a new version of a station keeps the id of the
+    /// active row it replaces. Live routing rules and child rows name a
+    /// station by its id, so a version that changes or drops it leaves
+    /// them naming a station no active row is — the dangling route the
+    /// retirement guard refuses, reached with no retirement. Refused at
+    /// the live door (and its dry run) naming both ids; a first id on a
+    /// row that had none, the same id, a retired predecessor and another
+    /// name's id are not this rule's.
+    #[test]
+    fn a_new_version_keeps_its_predecessors_id() {
+        const OLD: &str = "00000000-0000-4000-8000-0000000000a1";
+        const NEW: &str = "00000000-0000-4000-8000-0000000000b2";
+        let with_id = |name: &str, id: Option<&str>| StationSpec {
+            status: WorkflowStatus::Active,
+            id: id.map(String::from),
+            mode: id.map(|_| StationMode::Standing),
+            ..sample(name)
+        };
+        let live = vec![with_id("gates", Some(OLD)), with_id("dock", None)];
+
+        let changed = with_id("gates", Some(NEW));
+        let problems = validate_station_ids_kept(std::slice::from_ref(&changed), &live);
+        assert_eq!(
+            problems
+                .iter()
+                .map(|p| (p.station.as_str(), p.field.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("gates", "id")]
+        );
+        assert!(
+            problems[0].reason.contains(OLD) && problems[0].reason.contains(NEW),
+            "names both ids: {problems:?}"
+        );
+        assert_eq!(gate_publish(&changed, &live, &[]), Err(problems));
+
+        let dropped = with_id("gates", None);
+        let refused = gate_publish(&dropped, &live, &[]).unwrap_err();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].field, "id");
+        assert!(
+            refused[0].reason.contains(OLD) && refused[0].reason.contains("declares none"),
+            "{refused:?}"
+        );
+
+        // Kept, first given, and a retired predecessor: each publishes.
+        assert_eq!(
+            gate_publish(&with_id("gates", Some(OLD)), &live, &[]),
+            Ok(())
+        );
+        assert_eq!(
+            gate_publish(&with_id("dock", Some(NEW)), &live, &[]),
+            Ok(())
+        );
+        let retired: Vec<StationSpec> = live
+            .iter()
+            .cloned()
+            .map(|s| StationSpec {
+                status: WorkflowStatus::Retired,
+                ..s
+            })
+            .collect();
+        assert_eq!(gate_publish(&changed, &retired, &[]), Ok(()));
+        // A new name is a new lineage: no predecessor to keep.
+        assert_eq!(
+            gate_publish(&with_id("lane", Some(NEW)), &live, &[]),
+            Ok(())
+        );
     }
 }

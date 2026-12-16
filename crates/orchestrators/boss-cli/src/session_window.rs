@@ -279,6 +279,30 @@ pub(crate) fn heard_key(r: &Value) -> String {
         .to_string()
 }
 
+/// A factory seat whose last turn FAILED, read from the supervisor's end
+/// beat (`factory_turn` with phase end and outcome failed; factory-loop.sh
+/// `heartbeat`). Its `last_active_at` is the START beat of that failed
+/// retry, so reading it as a prompt showed a seat out of its weekly limit
+/// as freshly active (backlog 2d79f0f3). None for a clean end beat, a turn
+/// in progress, or a session no supervisor beats.
+fn resting(md: &Value, now: DateTime<Utc>) -> Option<String> {
+    let turn = md.get("factory_turn")?;
+    if text(turn, "phase") != Some("end") || text(turn, "outcome") != Some("failed") {
+        return None;
+    }
+    let ago = text(turn, "at")
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| format!(" {} ago", span((now - t.with_timezone(&Utc)).num_seconds())))
+        .unwrap_or_default();
+    let reset = text(turn, "resets_at")
+        .map(|r| format!("resets {r}"))
+        .unwrap_or_else(|| "no reset reported".to_string());
+    Some(format!(
+        "RESTING — last turn failed{ago}: {}, {reset}",
+        text(turn, "reason").unwrap_or("no reason recorded")
+    ))
+}
+
 /// SESSIONS — every open work-session and its window, for `boss
 /// orient`. A failed read says so; a vanished section would read
 /// exactly like no session at all.
@@ -298,15 +322,17 @@ pub(crate) fn sessions_lines(rows: &Result<Vec<Value>, String>, now: DateTime<Ut
         let who = text(md, "actor")
             .or_else(|| text(md, "opened_by"))
             .unwrap_or("?");
-        let heard = text(md, "last_active_at")
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| {
-                format!(
-                    "last prompt {} ago",
-                    span((now - t.with_timezone(&Utc)).num_seconds())
-                )
-            })
-            .unwrap_or_else(|| "no prompt yet".to_string());
+        let heard = resting(md, now).unwrap_or_else(|| {
+            text(md, "last_active_at")
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| {
+                    format!(
+                        "last prompt {} ago",
+                        span((now - t.with_timezone(&Utc)).num_seconds())
+                    )
+                })
+                .unwrap_or_else(|| "no prompt yet".to_string())
+        });
         out.push(format!("    {who}  {heard}"));
         out.push(format!("      {}", window_line(id, md, now)));
     }
@@ -617,5 +643,51 @@ mod tests {
         );
         let unread = sessions_lines(&Err("HTTP 503".into()), at("2026-10-19T15:20:00Z"));
         assert_eq!(unread, vec!["  SESSIONS — unread: HTTP 503".to_string()]);
+    }
+
+    /// Backlog 2d79f0f3 (2026-12-04): Claude B's seat failed every turn
+    /// on its weekly limit from 08:35Z, and orient read it as "last
+    /// prompt 24m ago" — the START beat of each retry stamps
+    /// `last_active_at`, and the failed END beat (factory-loop.sh
+    /// heartbeat) writes `factory_turn` with outcome failed, its reason
+    /// and the reset instead. That end beat is what the line says now.
+    #[test]
+    fn orient_reads_a_seat_whose_last_turn_failed_as_resting_not_as_a_fresh_prompt() {
+        let limited = Ok(vec![json!({"id": ID, "kind": KIND, "metadata": {
+            "actor": "claude-b@algedonic.dev", "last_active_at": "2026-12-04T14:44:10Z",
+            "factory_turn": {"turn": 1207, "phase": "end", "seat": "claude-b-factory",
+                "at": "2026-12-04T14:44:16Z", "outcome": "failed",
+                "reason": "model rate or capacity limit", "resets_at": "2026-12-07T06:00:00Z"}}})]);
+        let lines = sessions_lines(&limited, at("2026-12-04T15:08:16Z"));
+        assert_eq!(
+            lines[1],
+            "    claude-b@algedonic.dev  RESTING — last turn failed 24m ago: model rate or \
+             capacity limit, resets 2026-12-07T06:00:00Z"
+        );
+        assert!(!lines[1].contains("last prompt"), "{lines:?}");
+
+        // No reset reported: the line says so rather than inventing one.
+        let unknown = Ok(vec![json!({"id": ID, "kind": KIND, "metadata": {
+            "actor": "claude-b@algedonic.dev", "last_active_at": "2026-12-04T14:44:10Z",
+            "factory_turn": {"phase": "end", "at": "2026-12-04T14:44:16Z",
+                "outcome": "failed", "reason": "exit 1"}}})]);
+        let lines = sessions_lines(&unknown, at("2026-12-04T15:08:16Z"));
+        assert_eq!(
+            lines[1],
+            "    claude-b@algedonic.dev  RESTING — last turn failed 24m ago: exit 1, no reset reported"
+        );
+
+        // A clean end beat, or a turn in progress (START beat, no outcome),
+        // still reads as the prompt it is.
+        for turn in [
+            json!({"phase": "end", "at": "2026-12-04T15:00:00Z", "outcome": "clean"}),
+            json!({"phase": "start", "at": "2026-12-04T15:00:00Z"}),
+        ] {
+            let rows = Ok(vec![json!({"id": ID, "kind": KIND, "metadata": {
+                "actor": "claude-b@algedonic.dev", "last_active_at": "2026-12-04T15:00:00Z",
+                "factory_turn": turn}})]);
+            let lines = sessions_lines(&rows, at("2026-12-04T15:08:16Z"));
+            assert_eq!(lines[1], "    claude-b@algedonic.dev  last prompt 8m ago");
+        }
     }
 }

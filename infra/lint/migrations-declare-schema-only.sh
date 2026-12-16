@@ -103,8 +103,10 @@ CUTOVER="20260918112134"
 # 20260918102236 is newer but only DROPs a column, which is schema).
 # automation_actors: born a bundle (infra/platform/automations/,
 # backlog ddf0773e, 2026-10-01) — no migration ever inserted a row, so
-# the cutover needs no exemption for it.
-REGISTRY_TABLES="stations step_plugins cadence_rules delivery_policy automation_actors"
+# the cutover needs no exemption for it. priority_bands: born a bundle
+# too (infra/platform/priority-bands/, backlog 9ca42fe5, design 67f17da0
+# D2, 2026-12-06) — its table arrived empty, so no exemption either.
+REGISTRY_TABLES="stations step_plugins cadence_rules delivery_policy automation_actors priority_bands"
 
 # The registries whose rows change through an evented door, so a
 # migration may not UPDATE or DELETE FROM them at all (backlog

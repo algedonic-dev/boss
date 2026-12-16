@@ -30,6 +30,7 @@ use boss_testing::{repo_root, scratch_dir, write_exec, write_file};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 const SCRIPT: &str = "infra/forge/node-converge.sh";
 
@@ -63,7 +64,16 @@ fn saved_install_disk_observation_refuses_an_unproved_match() {
 /// now). Switches: STUB_NEEDS_REBOOT=1 (Talos refuses the change in
 /// no-reboot mode), STUB_APPLY_NOOP=1 (the apply answers and changes
 /// nothing), STUB_APPLY_FAIL=<words> (the apply, not a dry run, fails
-/// saying them).
+/// saying them). STAGED (backlog 61934727): `get machineconfig
+/// persistent` answers `persist-<ip>.yaml`; else, with `persist-same-<ip>`,
+/// the running config under that id (a node something was applied to
+/// since it booted); else Talos's NotFound, as w-4 answered it with
+/// nothing stored since its boot (ops-request 200c89b8, backlog
+/// e956d303). STUB_PERSIST_ERROR=<words> makes that read fail saying
+/// them instead; a `--mode=staged` dry run of a `for-` patch prints its
+/// `.staged<n>`; a staged apply writes `after-<ip>.yaml` as the stored
+/// config only (touching `staged-<ip>`), and STUB_STAGED_LIVE=1 makes it
+/// move the running config too.
 const STUB: &str = r#"#!/bin/sh
 case "$*" in
 '-n docker image inspect '*|'-n docker create '*|'-n docker rm '*) exit 0 ;;
@@ -114,9 +124,28 @@ if [ "$tool" = talosctl ]; then
     ip="$2"; shift 2
     case "$1 $2" in
     "get machineconfig")
-        [ "$3 $4" = "-o yaml" ] || { echo "stub: get machineconfig without -o yaml" >&2; exit 2; }
-        cat "$S/mc-$ip.yaml"
+        shift 2
+        id=""
+        case "$1" in -o) ;; *) id="$1"; shift ;; esac
+        [ "$1 $2" = "-o yaml" ] || { echo "stub: get machineconfig without -o yaml" >&2; exit 2; }
+        case "$id" in
+        "" | v1alpha1) cat "$S/mc-$ip.yaml" ;;
+        # The config stored for the next boot: what a staged apply wrote;
+        # the running config's, under its own id, when something was
+        # applied since boot; else none at all — Talos creates the
+        # resource only when it stores a config (backlog e956d303).
+        persistent)
+            if [ -n "${STUB_PERSIST_ERROR:-}" ]; then echo "$STUB_PERSIST_ERROR" >&2; exit 1
+            elif [ -f "$S/persist-$ip.yaml" ]; then cat "$S/persist-$ip.yaml"
+            elif [ -f "$S/persist-same-$ip" ]; then sed 's/^    id: v1alpha1$/    id: persistent/' "$S/mc-$ip.yaml"
+            else echo "error getting resource: rpc error: code = NotFound desc = resource MachineConfigs.config.talos.dev(config/persistent@undefined) doesn't exist" >&2; exit 1; fi ;;
+        *) echo "stub: get machineconfig $id" >&2; exit 2 ;;
+        esac
         exit 0 ;;
+    "get systemdisk"|"get disks")
+        [ "$#:$3:$4" = "4:-o:json" ] || { echo "stub: expected full JSON observation" >&2; exit 2; }
+        cat "$S/$2-$ip.json"
+        exit $? ;;
     "patch machineconfig")
         shift 2
         mode=""; dry=""; n=0; patch=""
@@ -128,8 +157,11 @@ if [ "$tool" = talosctl ]; then
             *) echo "stub: unexpected patch argument: $a" >&2; exit 2 ;;
             esac
         done
-        [ "$mode" = no-reboot ] || { echo "stub: a patch without --mode=no-reboot" >&2; exit 2; }
-        if [ -n "${STUB_NEEDS_REBOOT:-}" ]; then
+        case "$mode" in
+        no-reboot | staged) ;;
+        *) echo "stub: a patch in neither --mode=no-reboot nor --mode=staged" >&2; exit 2 ;;
+        esac
+        if [ -n "${STUB_NEEDS_REBOOT:-}" ] && [ "$mode" = no-reboot ]; then
             echo "error applying new configuration: rpc error: code = InvalidArgument desc = apply configuration without a reboot is not possible: this change requires a reboot" >&2
             exit 1
         fi
@@ -143,6 +175,13 @@ if [ "$tool" = talosctl ]; then
             for p in "$S"/for-"$ip"-*.patch; do
                 [ -f "$p" ] || continue
                 printf '%s' "$patch" | cmp -s - "$p" || continue
+                # In staged mode Talos does not ask whether the change
+                # applies live: for-<ip>-<name>.staged<n> is its answer.
+                if [ "$mode" = staged ]; then
+                    f="${p%.patch}.staged$n"
+                    [ -f "$f" ] || f="${p%.patch}.staged1"
+                    continue
+                fi
                 if [ -f "${p%.patch}.refuse" ]; then
                     cat "${p%.patch}.refuse" >&2
                     exit 1
@@ -158,6 +197,19 @@ if [ "$tool" = talosctl ]; then
             exit 1
         fi
         touch "$S/applied-$ip"
+        if [ "$mode" = staged ]; then
+            # A staged apply writes the config stored for the next boot
+            # and leaves the running one alone — unless STUB_STAGED_LIVE
+            # says the running config moved too.
+            touch "$S/staged-$ip"
+            if [ -z "${STUB_APPLY_NOOP:-}" ]; then
+                sed 's/^    id: v1alpha1$/    id: persistent/' "$S/after-$ip.yaml" > "$S/persist-$ip.yaml"
+                [ -n "${STUB_STAGED_LIVE:-}" ] && cp "$S/after-$ip.yaml" "$S/mc-$ip.yaml"
+            fi
+            printf 'patched MachineConfigs.config.talos.dev/v1alpha1 at the node %s\n' "$ip"
+            echo "Staged configuration to be applied after the next reboot" >&2
+            exit 0
+        fi
         if [ -z "${STUB_APPLY_NOOP:-}" ]; then
             cp "$S/after-$ip.yaml" "$S/mc-$ip.yaml"
             [ -f "$S/dry-after-$ip" ] && cp "$S/dry-after-$ip" "$S/dry1-$ip" && rm -f "$S/dry2-$ip"
@@ -263,7 +315,28 @@ impl Node {
         n.state("after-10.20.0.14.yaml", &live_config("w-1", GC_LIVE));
         n.state("dry1-10.20.0.14", &dry_run(NO_REBOOT, GC_DIFF));
         n.state("dry-after-10.20.0.14", &dry_run(NO_REBOOT, ""));
+        n.install_disk("nvme0n1", "Samsung SSD 980 PRO 1TB");
         n
+    }
+
+    fn install_disk(&self, id: &str, model: &str) {
+        self.state(
+            "systemdisk-10.20.0.14.json",
+            &json!({
+                "node": "10.20.0.14",
+                "metadata": {"id": "system-disk", "type": "SystemDisks.block.talos.dev"},
+                "spec": {"diskID": id}
+            })
+            .to_string(),
+        );
+        self.state(
+            "disks-10.20.0.14.json",
+            &format!(
+                "{}\n{}\n",
+                disk_observation(id, model),
+                disk_observation("nvme2n1", "Kingston Test Disk"),
+            ),
+        );
     }
 
     /// Commit `body` as <node>'s declaration; returns the commit sha.
@@ -355,6 +428,14 @@ impl Node {
             .to_string();
         (String::from_utf8_lossy(&o.stdout).to_string(), hash)
     }
+}
+
+fn disk_observation(id: &str, model: &str) -> Value {
+    json!({
+        "node": "10.20.0.14",
+        "metadata": {"id": id, "type": "Disks.block.talos.dev"},
+        "spec": {"model": model}
+    })
 }
 
 fn node(id: &str, address: &str, role: &str) -> Value {
@@ -914,6 +995,9 @@ fn talos_own_immediate_mode_refusal_is_refused_as_a_reboot_naming_the_entry() {
         "a context line of Talos's diff is not the entry: {out}"
     );
     assert!(!n.has("applied-10.20.0.14"));
+    // Only a NARROWED patch may be staged (backlog 61934727): a whole
+    // declaration Talos refuses live stays refused.
+    assert!(!n.argv().contains("--mode=staged"), "{}", n.argv());
     no_credential(&out);
 }
 
@@ -1361,6 +1445,324 @@ fn review_d97c162a_an_extra_live_install_selector_field_refuses_the_plan() {
             n.read_state("dry-patches")
         );
         assert!(!n.has("applied-10.20.0.14"), "{case}: nothing applied");
+    }
+}
+
+// --------------------- the installed disk (backlog 665d807b)
+
+/// w-1's install model beside DECL's image-GC pair.
+fn install_declaration() -> String {
+    DECL.replace(
+        "machine:\n",
+        "machine:\n  install:\n    diskSelector:\n      model: Samsung SSD 980 PRO 1TB\n",
+    )
+}
+
+/// `cfg` with w-1's install selector live.
+fn with_live_selector(cfg: &str) -> String {
+    cfg.replace(
+        "        network:\n",
+        "        install:\n            diskSelector:\n                model: Samsung SSD 980 PRO 1TB\n        network:\n",
+    )
+}
+
+/// The plan is refused (78) saying `why`, before any dry run or apply.
+fn refused_before_any_dry_run(n: &Node, sha: &str, case: &str, why: &str) {
+    let dry_runs = n.read_state("dry-patches");
+    let o = n.run(&["--plan", "w-1", sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{case}: {out}");
+    assert!(out.contains(why), "{case}: {out}");
+    assert!(!out.contains("plan-sha256:"), "{case}: {out}");
+    assert_eq!(n.read_state("dry-patches"), dry_runs, "{case}: a dry run");
+    assert!(!n.has("applied-10.20.0.14"), "{case}: applied");
+}
+
+/// The disk the selector was proven against is in the signed bytes, so
+/// an apply that finds Talos on another disk is not the approved plan.
+#[test]
+fn an_install_selector_goes_in_the_signed_plan_only_after_a_unique_match() {
+    let n = Node::new("install-observed");
+    let sha = n.declare("w-1", &install_declaration());
+    n.state("mc-10.20.0.14.yaml", &live_config("w-1", GC_LIVE));
+    let (plan, hash) = n.plan("w-1", &sha);
+    assert!(
+        plan.contains(
+            r#"install disk observation: {"disk_id": "nvme0n1", "model": "Samsung SSD 980 PRO 1TB"}"#
+        ) && plan.contains("narrowed patch documents: the machine fragment"),
+        "{plan}"
+    );
+    assert!(!n.has("applied-10.20.0.14"));
+
+    n.install_disk("nvme1n1", "Samsung SSD 980 PRO 1TB");
+    let o = n.run(&["w-1", &sha, &hash], &[]);
+    assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+    assert!(text(&o).contains("not the approved plan"), "{}", text(&o));
+    assert!(!n.has("applied-10.20.0.14"));
+
+    n.install_disk("nvme0n1", "Samsung SSD 980 PRO 1TB");
+    n.state(
+        "after-10.20.0.14.yaml",
+        &with_live_selector(&live_config("w-1", GC_LIVE)),
+    );
+    let o = n.run(&["w-1", &sha, &hash], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(n.has("applied-10.20.0.14"));
+}
+
+/// The finding's own case — the declaration names the node's OTHER drive
+/// — and every observation that proves nothing: each is refused before a
+/// dry run, and an approved plan refuses the same way at its apply.
+#[test]
+fn an_install_selector_with_unproved_observations_refuses_before_apply() {
+    const DECLARED: &str = "Samsung SSD 980 PRO 1TB";
+    const DISKS: &str = "disks-10.20.0.14.json";
+    const SYSTEM: &str = "systemdisk-10.20.0.14.json";
+    let n = Node::new("install-unproved");
+    let sha = n.declare("w-1", &install_declaration());
+    let (_, hash) = n.plan("w-1", &sha);
+    let inventory = |rows: &[(&str, &str)]| -> String {
+        rows.iter()
+            .map(|(id, model)| format!("{}\n", disk_observation(id, model)))
+            .collect()
+    };
+
+    n.install_disk("nvme0n1", "Other Installed Disk");
+    n.state(
+        DISKS,
+        &inventory(&[("nvme0n1", "Other Installed Disk"), ("nvme2n1", DECLARED)]),
+    );
+    // Both disks are named: the one Talos is on, and the one the
+    // declaration would have wiped (review 27b038e4, F2).
+    let other = "declared model differs from the installed disk: Talos is installed on \
+                 nvme0n1 ('Other Installed Disk'), and the declared model is on nvme2n1";
+    refused_before_any_dry_run(&n, &sha, "the other drive", other);
+    let o = n.run(&["w-1", &sha, &hash], &[]);
+    assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+    assert!(text(&o).contains(other), "{}", text(&o));
+    assert!(!n.has("applied-10.20.0.14"));
+
+    let unproved = "cannot establish a complete disk observation";
+    for (case, rows, why) in [
+        (
+            "a model two drives share",
+            inventory(&[("nvme0n1", DECLARED), ("nvme2n1", DECLARED)]),
+            "declared model does not identify exactly one disk: Talos is installed on \
+             nvme0n1, and the declared model is also on nvme2n1",
+        ),
+        ("a truncated inventory", "{truncated".to_string(), unproved),
+        ("an empty inventory", String::new(), unproved),
+        (
+            "an inventory without the system disk",
+            inventory(&[("nvme2n1", DECLARED)]),
+            unproved,
+        ),
+    ] {
+        n.install_disk("nvme0n1", DECLARED);
+        n.state(DISKS, &rows);
+        refused_before_any_dry_run(&n, &sha, case, why);
+    }
+
+    n.install_disk("nvme0n1", DECLARED);
+    n.state(SYSTEM, "");
+    refused_before_any_dry_run(&n, &sha, "no system disk", unproved);
+    for (file, what) in [
+        (SYSTEM, "could not read systemdisk on w-1"),
+        (DISKS, "could not read disks on w-1"),
+    ] {
+        n.install_disk("nvme0n1", DECLARED);
+        std::fs::remove_file(n.dir.join("state").join(file)).expect("drop the observation");
+        refused_before_any_dry_run(&n, &sha, file, what);
+    }
+}
+
+/// A WRONG SELECTOR THAT IS ALREADY LIVE is the one the next install or
+/// upgrade obeys, and it reads MATCH, so narrowing leaves it out of the
+/// patch. The declaration is judged, not the patch: the same node whose
+/// installed disk is the declared one narrows to the GC pair and plans.
+#[test]
+fn a_live_install_selector_naming_another_drive_refuses_the_plan() {
+    let n = Node::new("install-live-wrong");
+    let sha = n.declare("w-1", &install_declaration());
+    n.state(
+        "mc-10.20.0.14.yaml",
+        &with_live_selector(&live_config("w-1", "")),
+    );
+    dry_for(&n, "gc", GC_ONLY, &dry_run(NO_REBOOT, GC_DIFF), None);
+    let (plan, _) = n.plan("w-1", &sha);
+    assert!(
+        plan.contains("MATCH      machine.install.diskSelector.model") && plan.contains("narrowed"),
+        "control: {plan}"
+    );
+
+    n.install_disk("nvme0n1", "Other Installed Disk");
+    refused_before_any_dry_run(
+        &n,
+        &sha,
+        "live and wrong",
+        "declared model differs from the installed disk",
+    );
+}
+
+/// A declaration naming no install disk has nothing to compare: no disk
+/// is read, and a node whose disks cannot be read still converges.
+#[test]
+fn a_declaration_without_an_install_selector_reads_no_disk() {
+    let n = Node::new("install-undeclared");
+    let sha = n.declare("w-1", DECL);
+    std::fs::remove_file(n.dir.join("state/disks-10.20.0.14.json")).expect("drop the inventory");
+    let (plan, _) = n.plan("w-1", &sha);
+    assert!(!plan.contains("install disk observation"), "{plan}");
+    let argv = n.argv();
+    assert!(
+        !argv.contains("get systemdisk") && !argv.contains("get disks"),
+        "{argv}"
+    );
+}
+
+// --------------------- what the lint lets this script hand talosctl
+
+/// The bounded-verbs lint over a tree that is this one in every file but
+/// node-converge.sh, which is `script`: its exit code and its words. The
+/// script is read, never run. The verbs are the tree's own, assembled
+/// once and handed to every run: assembling them takes 8 s and no case
+/// changes them.
+fn bounded_verbs_lint(script: &str) -> (i32, String) {
+    const LINT: &str = "infra/lint/the-controls-are-bounded-verbs.sh";
+    const ASSEMBLE: &str = "infra/ops/verbs-allowlist.sh";
+    const KEPT: [&str; 7] = [
+        "infra",
+        "infra/forge",
+        "infra/lint",
+        "infra/ops",
+        SCRIPT,
+        LINT,
+        ASSEMBLE,
+    ];
+    static ALLOWLIST: OnceLock<String> = OnceLock::new();
+    let allowlist = ALLOWLIST.get_or_init(|| {
+        let o = Command::new("sh")
+            .arg(repo_root().join(ASSEMBLE))
+            .output()
+            .expect("the allowlist assembles");
+        assert!(o.status.success(), "{}", text(&o));
+        String::from_utf8(o.stdout).expect("UTF-8 verbs")
+    });
+    let real = repo_root();
+    let tree = scratch_dir("node-converge-lint");
+    // Each directory on the way to a replaced file is real, and every
+    // other entry is a link to this tree's.
+    for dir in ["", "infra", "infra/forge", "infra/lint", "infra/ops"] {
+        std::fs::create_dir_all(tree.join(dir)).expect("a fixture directory");
+        for entry in std::fs::read_dir(real.join(dir)).expect("read the tree") {
+            let name = entry.expect("a tree entry").file_name();
+            let rel = Path::new(dir).join(&name);
+            if KEPT.iter().all(|kept| Path::new(kept) != rel) {
+                std::os::unix::fs::symlink(real.join(&rel), tree.join(&rel)).expect("link");
+            }
+        }
+    }
+    write_exec(
+        &tree.join(LINT),
+        &std::fs::read_to_string(real.join(LINT)).expect("the lint"),
+    );
+    write_exec(&tree.join(SCRIPT), script);
+    write_file(&tree.join("infra/ops/assembled.json"), allowlist);
+    write_exec(
+        &tree.join(ASSEMBLE),
+        "#!/bin/sh\ncat \"$(dirname \"$0\")/assembled.json\"\n",
+    );
+    let o = Command::new("bash")
+        .arg(tree.join(LINT))
+        .output()
+        .expect("the lint runs");
+    let _ = std::fs::remove_dir_all(&tree);
+    (o.status.code().unwrap_or(-1), text(&o))
+}
+
+/// node-converge.sh with `from`, which it holds exactly once, as `to`.
+fn script_with(from: &str, to: &str) -> String {
+    let script = std::fs::read_to_string(repo_root().join(SCRIPT)).expect("the script");
+    assert_eq!(script.matches(from).count(), 1, "{from}");
+    script.replacen(from, to, 1)
+}
+
+const DISKS_READ: &str =
+    r#"$T -n "$NODE_ADDRESS" get disks -o json < /dev/null > "$WORK/disks.json""#;
+const CONFIG_READ: &str =
+    r#"$T -n "$NODE_ADDRESS" get machineconfig -o yaml < /dev/null 2> "$WORK/narrow.get""#;
+
+/// A CALL IS BOUNDED WHEREVER IT IS WRITTEN (review 27b038e4, F1): the
+/// scan that admitted the two disk reads took the rest of their line with
+/// it, so a reset after a `;` on that line passed. Each separator is
+/// tried after an admitted disk read and after an admitted config read.
+#[test]
+fn review_27b038e4_the_lint_reads_every_talosctl_call_on_a_line() {
+    let reset = r#"$TA -n "$NODE_ADDRESS" reset --graceful=false"#;
+    for admitted in [DISKS_READ, CONFIG_READ] {
+        for (case, line) in [
+            ("a semicolon", format!("{admitted}; {reset}")),
+            ("an unspaced semicolon", format!("{admitted};{reset}")),
+            ("an and-list", format!("{admitted} && {reset}")),
+            ("an or-list", format!("{admitted} || {reset}")),
+            ("a pipe", format!("{admitted} | {reset}")),
+            ("a background", format!("{admitted} & {reset}")),
+            ("a group", format!("{admitted}; {{ {reset}; }}")),
+            ("a subshell", format!("{admitted}; ({reset} )")),
+            ("a substitution", format!("{admitted} $({reset} )")),
+            (
+                "a quoted substitution",
+                format!("{admitted} \"$({reset} )\""),
+            ),
+            ("backticks", format!("{admitted} `{reset} `")),
+            ("a continued line", format!("{admitted} && \\\n    {reset}")),
+            (
+                "a call continued inside itself",
+                format!("{admitted}; $TA \\\n    -n \"$NODE_ADDRESS\" reset --graceful=false"),
+            ),
+        ] {
+            let (code, out) = bounded_verbs_lint(&script_with(admitted, &line));
+            assert!(
+                code == 1 && out.contains("unbounded call: reset"),
+                "{case} after {admitted}: exit {code}: {out}"
+            );
+        }
+    }
+    let upgrade = format!(r#"{DISKS_READ} && $TA -n "$NODE_ADDRESS" upgrade --image x"#);
+    let (code, out) = bounded_verbs_lint(&script_with(DISKS_READ, &upgrade));
+    assert!(
+        code == 1 && out.contains("unbounded call: upgrade"),
+        "an upgrade: exit {code}: {out}"
+    );
+}
+
+/// The other half: the admitted calls pass wherever they are written,
+/// a disk read continued over two lines and two config reads on one, and
+/// a disk read of any other shape, or a second one, does not. (The gate
+/// runs the lint on the script as shipped.)
+#[test]
+fn the_lint_admits_the_two_json_disk_reads_and_no_other() {
+    let continued = DISKS_READ.replace("get disks", "get \\\n        disks");
+    let twice = format!("{CONFIG_READ}; {CONFIG_READ}");
+    let script = script_with(DISKS_READ, &continued).replacen(CONFIG_READ, &twice, 1);
+    assert!(script.contains(&continued) && script.contains(&twice));
+    let (code, out) = bounded_verbs_lint(&script);
+    assert_eq!(code, 0, "{out}");
+    for (case, line, why) in [
+        (
+            "a read that is not JSON",
+            DISKS_READ.replace("-o json", "-o yaml"),
+            "unbounded call: get disks -o yaml",
+        ),
+        (
+            "a second read",
+            format!("{DISKS_READ}; {DISKS_READ}"),
+            "once each as JSON",
+        ),
+    ] {
+        let (code, out) = bounded_verbs_lint(&script_with(DISKS_READ, &line));
+        assert_eq!(code, 1, "{case}: {out}");
+        assert!(out.contains(why), "{case}: {out}");
     }
 }
 
@@ -1904,6 +2306,257 @@ fn review_9_an_annotated_tag_is_not_a_commit() {
     assert_ne!(tag, n.head());
     let o = n.run(&["--plan", "w-1", &tag], &[]);
     assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+}
+
+// ------------------------- the staged apply (backlog 61934727)
+
+const STAGED: &str =
+    "Staged configuration to be applied after the next reboot (skipped in dry-run).";
+
+/// The files entry added once, as a staged dry run of FILES_ONLY shows it.
+const FILES_ONCE: &str = "--- a\n+++ b\n@@ -9,3 +9,8 @@\n         hostname: w-1\n+    files:\n+        - content: |\n+            x\n+          permissions: 0o644\n+          path: /var/local/gate-seed/.declared-by-talos\n";
+
+/// w-4 as on 2026-12-10 (ops-request 52d0e9f9), in w-1's fixture: every
+/// declared entry live but one new machine.files entry, so the plan
+/// narrows to that entry alone — and Talos v1.13.8 will not create a
+/// files entry in immediate mode, so it refuses the narrowed patch's
+/// no-reboot dry run. Its staged dry run answers. Returns the commit.
+fn files_need_a_reboot(n: &Node) -> String {
+    let sha = appending_declaration(n);
+    n.state("mc-10.20.0.14.yaml", &live_config("w-1", GC_LIVE));
+    n.state("after-10.20.0.14.yaml", &live_with_seed(GC_LIVE, 1));
+    n.state("for-10.20.0.14-files.patch", FILES_ONLY);
+    n.state("for-10.20.0.14-files.refuse", IMMEDIATE_MODE_REFUSAL);
+    n.state("for-10.20.0.14-files.staged1", &dry_run(STAGED, FILES_ONCE));
+    sha
+}
+
+#[test]
+fn a_narrowed_patch_talos_will_not_apply_live_is_staged_for_the_next_reboot() {
+    // ops-request 52d0e9f9: w-4's narrowed patch (its gate marker file
+    // and bind) was refused in --mode=no-reboot, and the verb could only
+    // refuse. David chose option A on approval 26da759c: the plan renders
+    // the same narrowed patch STAGED, saying in the signed bytes that it
+    // takes effect at the next reboot and that the live read-back waits
+    // for it; the write stages it and never reboots.
+    let n = Node::new("staged");
+    let sha = files_need_a_reboot(&n);
+    let (plan, hash) = n.plan("w-1", &sha);
+    for want in [
+        "narrowed",
+        "the 1 entry ABSENT live",
+        FILES_ONLY,
+        "patch machineconfig --mode=staged",
+        "takes effect at w-1's NEXT REBOOT",
+        "This verb never reboots",
+        "DEFERRED",
+        "reboot-node w-1",
+        "can't be applied in immediate mode",
+        IMMEDIATE_MODE_ENTRY,
+        "== Talos's dry run (--mode=staged) ==",
+        STAGED,
+        "+          path: /var/local/gate-seed/.declared-by-talos",
+    ] {
+        assert!(plan.contains(want), "the plan says {want:?}:\n{plan}");
+    }
+    no_credential(&plan);
+    assert_eq!(
+        n.read_state("dry-patches"),
+        format!("{p}\n=====\n{p}\n=====\n{p}\n=====\n", p = FILES_ONLY),
+        "the narrowed patch alone: refused once in no-reboot mode, then dry-run staged once and twice"
+    );
+    assert!(!n.has("applied-10.20.0.14"), "the plan applies nothing");
+    assert_eq!(
+        n.plan("w-1", &sha),
+        (plan.clone(), hash.clone()),
+        "deterministic"
+    );
+
+    let o = n.run(&["w-1", &sha, &hash], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(n.has("staged-10.20.0.14"), "{out}");
+    assert_eq!(n.read_state("patch-arg"), FILES_ONLY, "{out}");
+    let applies: Vec<String> = n
+        .argv()
+        .lines()
+        .filter(|l| l.contains("patch machineconfig") && !l.contains("--dry-run"))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        applies.len() == 1 && applies[0].contains("--mode=staged"),
+        "one apply, staged: {applies:?}"
+    );
+    assert!(
+        !n.argv().lines().any(|l| l.contains(" reboot")),
+        "never a reboot: {}",
+        n.argv()
+    );
+    assert_eq!(
+        n.read_state("mc-10.20.0.14.yaml"),
+        live_config("w-1", GC_LIVE),
+        "the running config did not change"
+    );
+    let hits = effect_lines(&out);
+    assert_eq!(hits.len(), 1, "one effect line: {out}");
+    assert!(
+        hits[0].contains("has staged the 1 entry it applied")
+            && hits[0].contains(&sha)
+            && hits[0].contains("next reboot")
+            && hits[0].contains("deferred to after reboot-node w-1"),
+        "{hits:?}"
+    );
+    no_credential(&out);
+
+    // At most once: the staged plan re-renders to a refusal naming the
+    // reboot it waits for, and the signed hash applies nothing again.
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(
+        out.contains("already staged") && out.contains("reboot-node w-1"),
+        "{out}"
+    );
+    let o = n.run(&["w-1", &sha, &hash], &[]);
+    assert_eq!(o.status.code(), Some(78), "{}", text(&o));
+}
+
+#[test]
+fn a_stored_config_talos_never_created_is_nothing_staged_and_an_unreadable_one_is_not() {
+    // ops-request 200c89b8: w-4, booted from its STATE partition with
+    // nothing applied since, has no MachineConfig `persistent` — Talos
+    // v1.13.8 creates it only when it stores a config for the next boot
+    // (backlog e956d303) — and the plan failed reading it. Its NotFound
+    // is nothing staged: the plan stages (the default stub shape, which
+    // the staged test above also plans on). A stored config equal to the
+    // running one plans the same. Any other failure to read it is not
+    // "nothing staged": the plan fails before any staged dry run.
+    let n = Node::new("staged-same");
+    let sha = files_need_a_reboot(&n);
+    let (absent, _) = n.plan("w-1", &sha);
+    n.state("persist-same-10.20.0.14", "");
+    let (same, _) = n.plan("w-1", &sha);
+    assert_eq!(same, absent, "a stored config equal to the running one");
+    assert!(same.contains("patch machineconfig --mode=staged"), "{same}");
+
+    let n = Node::new("staged-unreadable");
+    let sha = files_need_a_reboot(&n);
+    for words in [
+        "error getting resource: rpc error: code = Unavailable desc = connection error",
+        "error getting resource: rpc error: code = NotFound desc = resource MachineConfigs.config.talos.dev(config/v1alpha1@undefined) doesn't exist",
+    ] {
+        let o = n.run(&["--plan", "w-1", &sha], &[("STUB_PERSIST_ERROR", words)]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{out}");
+        assert!(
+            out.contains("could not read w-1's machine config persistent")
+                && out.contains("nothing was applied"),
+            "{out}"
+        );
+        assert!(!out.contains("reboot-node"), "{out}");
+        assert!(
+            !n.argv().contains("--mode=staged"),
+            "no staged dry run: {}",
+            n.argv()
+        );
+        assert!(!n.has("applied-10.20.0.14"), "{out}");
+        no_credential(&out);
+    }
+}
+
+#[test]
+fn a_staged_plan_never_overwrites_an_unreadable_stored_config() {
+    // The stored config repeats the seccomp key. Staging over a config
+    // the checker cannot read could silently drop a pending change.
+    let n = Node::new("staged-other");
+    let sha = files_need_a_reboot(&n);
+    n.state(
+        "persist-10.20.0.14.yaml",
+        &live_config(
+            "w-1",
+            "            defaultRuntimeSeccompProfileEnabled: false\n",
+        ),
+    );
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("could not verify the stored config"), "{out}");
+    assert!(!out.contains("reboot-node"), "{out}");
+    assert!(
+        !n.argv().contains("--mode=staged"),
+        "no staged dry run: {}",
+        n.argv()
+    );
+    no_credential(&out);
+}
+
+#[test]
+fn a_staged_plan_refuses_to_confirm_a_patch_with_other_stored_changes() {
+    let n = Node::new("staged-drift");
+    let sha = files_need_a_reboot(&n);
+    let stored = live_with_seed(&GC_LIVE.replace("Percent: 50", "Percent: 90"), 1)
+        .replace("id: v1alpha1", "id: persistent");
+    n.state("persist-10.20.0.14.yaml", &stored);
+
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("stored differently"), "{out}");
+    assert!(out.contains("imageGCHighThresholdPercent"), "{out}");
+    assert!(!out.contains("already staged"), "{out}");
+    assert!(!out.contains("reboot-node"), "{out}");
+    assert!(!n.argv().contains("--mode=staged"), "{}", n.argv());
+    no_credential(&out);
+}
+
+#[test]
+fn a_staged_dry_run_must_only_add() {
+    let n = Node::new("staged-minus");
+    let sha = files_need_a_reboot(&n);
+    n.state(
+        "for-10.20.0.14-files.staged1",
+        &dry_run(
+            STAGED,
+            &FILES_ONCE.replace("         hostname: w-1\n", "-        hostname: w-1\n"),
+        ),
+    );
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("additions only"), "{out}");
+    // And a staged dry run must say it stages.
+    n.state(
+        "for-10.20.0.14-files.staged1",
+        &dry_run(NO_REBOOT, FILES_ONCE),
+    );
+    let o = n.run(&["--plan", "w-1", &sha], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("not 'Staged configuration"), "{out}");
+}
+
+#[test]
+fn a_staged_apply_is_an_effect_only_when_stored_and_not_live() {
+    // Stored nothing: not an effect.
+    let n = Node::new("staged-noop");
+    let sha = files_need_a_reboot(&n);
+    let (_, hash) = n.plan("w-1", &sha);
+    let o = n.run(&["w-1", &sha, &hash], &[("STUB_APPLY_NOOP", "1")]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(effect_lines(&out).is_empty(), "{out}");
+    assert!(out.contains("NOT proven staged"), "{out}");
+    // The running config moved too: a staged apply changes nothing live,
+    // so this is not the act the passkey signed.
+    let n = Node::new("staged-live");
+    let sha = files_need_a_reboot(&n);
+    let (_, hash) = n.plan("w-1", &sha);
+    let o = n.run(&["w-1", &sha, &hash], &[("STUB_STAGED_LIVE", "1")]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(effect_lines(&out).is_empty(), "{out}");
+    assert!(out.contains("the running config"), "{out}");
+    no_credential(&out);
 }
 
 // ----------------------------------------------------------------- verbs

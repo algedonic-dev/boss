@@ -202,6 +202,7 @@ spec:
           hostIPC: false
           nodeSelector:
             boss.dev/purpose: build
+            kubernetes.io/hostname: w-1
           securityContext:
             runAsNonRoot: false
             runAsUser: 0
@@ -927,6 +928,68 @@ fn the_host_directories_are_ones_the_tree_declares() {
         "w-1's Talos patch no longer creates /var/local/gate-seed and binds it into the \
          kubelet — the trim pod reaches EPHEMERAL through that directory, and with \
          `type: Directory` it would stop starting ({MANIFEST}). Retire them together."
+    );
+}
+
+/// The pod is pinned BY NAME to the one node that has its two
+/// directories. Until 2026-12-04 it selected only `boss.dev/purpose:
+/// build`, which named one node; w-4 joined that day carrying the same
+/// label and neither directory, the scheduler placed the next trim there,
+/// and its pod never started (Job boss-node-trim-29939800, DeadlineExceeded;
+/// backlog 6abc79e0). The node the selector names is read from the
+/// manifest, never typed here, and held to the two files that make the
+/// directories exist on it — so a selector naming a node without them,
+/// or a second node given them (which would need a trim of its own), is
+/// red by name.
+#[test]
+fn the_pod_is_pinned_to_the_node_that_has_its_directories() {
+    let manifest = read(MANIFEST);
+    let named: Vec<&str> = manifest
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.trim().strip_prefix("kubernetes.io/hostname: "))
+        .collect();
+    assert_eq!(
+        named.len(),
+        1,
+        "{MANIFEST} must pin the trim pod to ONE node by kubernetes.io/hostname, read \
+         {named:?}: the build label alone selects every build node, and only one has the \
+         two directories"
+    );
+    let node = named[0];
+    let patch = format!("infra/cluster/talos/patches/{node}.yaml");
+    assert!(
+        repo_root().join(&patch).is_file()
+            && read(&patch).contains("- destination: /var/local/gate-seed"),
+        "the trim pod is pinned to {node}, whose Talos patch ({patch}) does not bind \
+         /var/local/gate-seed into the kubelet — on {node} the pod would never start"
+    );
+    let pv = read("infra/cluster/manifests/gate-seed-local.yaml");
+    assert!(
+        pv.contains(&format!(
+            "{{key: kubernetes.io/hostname, operator: In, values: [\"{node}\"]}}"
+        )),
+        "the gate volume's PV (gate-seed-local.yaml) is not on {node}, the node the trim \
+         pod is pinned to — /var/mnt/gate/seed is that volume's"
+    );
+    let patches = repo_root().join("infra/cluster/talos/patches");
+    let mut others: Vec<String> = std::fs::read_dir(&patches)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()) != Some(node))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .contains("- destination: /var/local/gate-seed")
+        })
+        .map(|p| p.display().to_string())
+        .collect();
+    others.sort();
+    assert!(
+        others.is_empty(),
+        "another node's Talos patch binds /var/local/gate-seed ({others:?}), but the one trim \
+         pod is pinned to {node}: a second node with the gate's directories needs its own \
+         trim, decided in the car that gives it them"
     );
 }
 

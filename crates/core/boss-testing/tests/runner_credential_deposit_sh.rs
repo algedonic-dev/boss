@@ -38,10 +38,6 @@ const SECRET_UID: &str = "00000000-0000-4000-8000-000000000105";
 const OLD: &str = "oldOLDoldOLDoldOLDoldOLDoldOLDoldOLDold0001";
 const NEW: &str = "newNEWnewNEWnewNEWnewNEWnewNEWnewNEWnew0002";
 
-fn last8(s: &str) -> &str {
-    &s[s.len() - 8..]
-}
-
 /// An RFC 3339 instant `secs` ago, in the jobs API's spelling.
 fn ago(secs: i64) -> String {
     let out = Command::new("date")
@@ -328,9 +324,14 @@ impl Case {
 
     /// The broker's stage: `next` = NEW for `job`, `current` = OLD.
     fn staged_for(&self, job: &str) {
+        self.staged_values_for(job, OLD, NEW);
+    }
+
+    /// The broker's stage with the values named: `next` for `job`.
+    fn staged_values_for(&self, job: &str, current: &str, next: &str) {
         self.secret(&[
-            ("forge.current", OLD),
-            ("forge.next", NEW),
+            ("forge.current", current),
+            ("forge.next", next),
             ("forge.next.minted-for", job),
         ]);
         self.api.state.lock().unwrap().delivery_context = Some(serde_json::json!({
@@ -737,7 +738,10 @@ fn a_staged_value_the_door_resolves_is_installed_root_only_and_its_delivery_reco
     assert_eq!(c.file().as_deref(), Some(NEW));
     assert_eq!(c.mode(), 0o600, "root-only: 0600");
     assert!(
-        out.contains(&format!("installed forge.next (…{})", last8(NEW))),
+        out.contains(&format!(
+            "installed forge.next ({})",
+            boss_jobs::credentials::credential_fingerprint(NEW)
+        )),
         "{out}"
     );
     let writes = c.api.writes();
@@ -760,7 +764,13 @@ fn a_staged_value_the_door_resolves_is_installed_root_only_and_its_delivery_reco
     assert_eq!(writes[1].method, "POST");
     assert!(writes[1].path.ends_with("/complete-if"));
     let body: serde_json::Value = serde_json::from_str(&writes[1].body).unwrap();
-    assert_eq!(body["evidence"]["delivered_last_eight"], last8(NEW));
+    // By fingerprint alone (backlog 0d9a9b86 car 2): the published
+    // rotate-a-credential row requires it and not the last eight.
+    boss_testing::assert_absent!(body["evidence"], "delivered_last_eight");
+    assert_eq!(
+        body["evidence"]["delivered_fingerprint"],
+        boss_jobs::credentials::credential_fingerprint(NEW)
+    );
     assert_eq!(
         body["evidence"]["delivered_to"],
         format!("forge:{}", c.dest.display())
@@ -781,7 +791,66 @@ fn a_staged_value_the_door_resolves_is_installed_root_only_and_its_delivery_reco
         "{}",
         c.summary("runner_credential_delivery")
     );
-    assert_eq!(c.summary("runner_credential_last_eight"), last8(NEW));
+    assert_eq!(
+        c.summary("runner_credential_fingerprint"),
+        boss_jobs::credentials::credential_fingerprint(NEW)
+    );
+}
+
+/// Backlog 0d9a9b86 car 2 (design c55a1862): the converge summary and the
+/// pass's output name the held and staged values by their sha256
+/// fingerprints, and no run of four or more of a value's characters
+/// reaches either (design D5 — the last eight was only the shape that
+/// leaked). The fixtures are mixed case with no digit runs, so nothing
+/// the script honestly prints shares four characters with them, and the
+/// check catches a printed fragment and nothing else. The delivered
+/// step's evidence is judged with them: what is written there is kept
+/// for good.
+#[test]
+fn the_deposit_names_values_by_fingerprint_and_carries_no_four_of_their_characters() {
+    use boss_jobs::credentials::credential_fingerprint as fingerprint;
+    const RUN_OLD: &str = "QzVwKxPmJtRyBnHfLdGsAeUoQiKqWvZrTxMbNcLpHgF";
+    const RUN_NEW: &str = "ZrHtQmXbNkCwVyGjPdSfLaEuRoNhIxZyWkTbVcMqJdP";
+    // The control: a fingerprint is no fragment of its value.
+    for v in [RUN_OLD, RUN_NEW] {
+        assert!(
+            boss_testing::credential_runs(v, &fingerprint(v)).is_empty(),
+            "the fixture's own fingerprint carries a run of it: {}",
+            fingerprint(v)
+        );
+    }
+    let c = Case::new("fingerprint-summary");
+    c.staged_values_for(JOB, RUN_OLD, RUN_NEW);
+    c.held(RUN_OLD);
+    c.api.resolves(RUN_OLD, "forge", "current");
+    c.api.resolves(RUN_NEW, "forge", "next");
+    c.api.awaiting(JOB, 3600);
+
+    let (rc, out) = c.run();
+    assert_eq!(rc, 0, "{out}");
+    let summary = std::fs::read_to_string(&c.summary).unwrap_or_default();
+    let written: String = c.api.writes().into_iter().map(|w| w.body).collect();
+    assert!(written.contains(&fingerprint(RUN_NEW)), "{written}");
+    assert!(!written.contains("last_eight"), "{written}");
+    for v in [RUN_OLD, RUN_NEW] {
+        for (what, text) in [
+            ("output", out.as_str()),
+            ("summary", summary.as_str()),
+            ("delivered step", written.as_str()),
+        ] {
+            let runs = boss_testing::credential_runs(v, text);
+            assert!(
+                runs.is_empty(),
+                "{runs:?} of a value reached the {what}:\n{text}"
+            );
+        }
+    }
+    assert!(!summary.contains("last_eight"), "{summary}");
+    assert!(out.contains(&fingerprint(RUN_NEW)), "{out}");
+    assert_eq!(
+        c.summary("runner_credential_fingerprint"),
+        fingerprint(RUN_NEW)
+    );
 }
 
 /// N1. A mount that is only BEHIND is not a failure: the file the runner

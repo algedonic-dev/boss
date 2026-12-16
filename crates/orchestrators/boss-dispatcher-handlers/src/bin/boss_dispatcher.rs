@@ -24,13 +24,17 @@ use boss_dispatcher_handlers::handlers::{
     bill_payment_batch::BillPaymentBatch,
     cadence_silence::CadenceSilenceSweep,
     chore_file_reds::ChoreFileReds,
+    claims_retention_watch::ClaimsRetentionWatch,
     commerce_invoice_issue::CommerceInvoiceIssue,
     credential_issuer,
     credential_rotate_cloudflare_tunnel::CredentialRotateCloudflareTunnel,
     credential_rotate_forgejo::CredentialRotateForgejo,
     credential_rotate_github_app::CredentialRotateGitHubApp,
+    credential_rotate_launcher::CredentialRotateLauncher,
+    credential_rotate_lifecycle_observer::CredentialRotateLifecycleObserver,
     credential_rotate_ops_runner::CredentialRotateOpsRunner,
     credential_rotate_self_issued::{self, CredentialRotateSelfIssued},
+    dispatch_refusal_rate::DispatchRefusalRate,
     dns_observe::DnsObserve,
     estate_alarm::EstateAlarm,
     estate_compare::EstateCompare,
@@ -57,6 +61,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_end_unlaunched_car::JobsEndUnlaunchedCar,
     jobs_factory_idle_watch::JobsFactoryIdleWatch,
     jobs_flight_overdue::JobsFlightOverdue,
+    jobs_hand_off_to_station::JobsHandOffToStation,
     jobs_held_review_age_watch::JobsHeldReviewAgeWatch,
     jobs_idle_actor_watch::JobsIdleActorWatch,
     jobs_nominate_car_reviewer::JobsNominateCarReviewer,
@@ -66,9 +71,11 @@ use boss_dispatcher_handlers::handlers::{
     jobs_receipt_overdue::JobsReceiptOverdue,
     jobs_reclaim_abandoned_step::JobsReclaimAbandonedStep,
     jobs_reconcile_readiness::JobsReconcileReadiness,
+    jobs_refresh_source_gate::JobsRefreshSourceGate,
     jobs_release_executor_refused::JobsReleaseExecutorRefused,
     jobs_release_on_review::JobsReleaseOnReview,
     jobs_reoffer_waiting::JobsReofferWaiting,
+    jobs_retire_folded_cars::JobsRetireFoldedCars,
     jobs_retract_matching::JobsRetractMatching,
     jobs_return_stranded_review::JobsReturnStrandedReview,
     jobs_run_car_probes::JobsRunCarProbes,
@@ -97,6 +104,7 @@ use boss_dispatcher_handlers::handlers::{
     ops_judge::OpsJudge,
     ops_queue_alarm::OpsQueueAlarm,
     packaging_allocate::PackagingAllocate,
+    packet_budget_cohort::PacketBudgetPoll,
     people_hire::PeopleHire,
     people_terminate::PeopleTerminate,
     policy_check_refusals_alarm::PolicyCheckRefusalsAlarm,
@@ -110,6 +118,7 @@ use boss_dispatcher_handlers::handlers::{
     rule_drift_alarm,
     sensor_poll::{CredentialValues, SensorPoll, SensorSource},
     shipping_create::ShippingCreate,
+    station_queue_growth::StationQueueGrowth,
     stripe_balance::StripeBalance,
     stripe_charges::StripeCharges,
     stripe_payouts::StripePayouts,
@@ -121,6 +130,49 @@ use boss_dispatcher_handlers::handlers::{
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// `registry` with each rule attributed to its station's dispatcher row
+/// (design 3d91184f D2, backlog 096a4354), read off the active station
+/// tree and the automation rows in the dispatcher's own database.
+///
+/// FAIL CLOSED, AND NEVER FATAL. A read that fails attributes nothing,
+/// and a rule whose walk is refused carries nothing: its firing record
+/// keeps the shape it had before this design rather than naming the root
+/// row for a station nobody resolved. Each is logged by name. Neither
+/// stops a runner, because attribution is a record and the rules are the
+/// work — and nothing here reaches what a write signs as (D3).
+async fn attributed(pool: &sqlx::PgPool, registry: RuleRegistry) -> RuleRegistry {
+    use boss_jobs::agents::port::AgentsRegistry;
+    use boss_jobs::stations::StationRegistry;
+    let stations = boss_jobs::stations::PgStations::new(pool.clone())
+        .list_active()
+        .await;
+    let automations = boss_jobs::agents::postgres::PgAgents::new(pool.clone())
+        .list_automations()
+        .await;
+    match (stations, automations) {
+        (Ok(stations), Ok(automations)) => {
+            let (registry, refused) = registry.attributed(&stations, &automations);
+            for why in &refused {
+                warn!(rule = %why, "dispatcher rule not attributed to a station's dispatcher row; its firings name none");
+            }
+            info!(
+                rules = registry.rules().len(),
+                unattributed = refused.len(),
+                "dispatcher rules attributed to their stations' dispatcher rows"
+            );
+            registry
+        }
+        (Err(e), _) => {
+            warn!(error = %e, "station tree unread: no dispatcher firing is attributed until the next rebind");
+            registry
+        }
+        (_, Err(e)) => {
+            warn!(error = %e, "automation rows unread: no dispatcher firing is attributed until the next rebind");
+            registry
+        }
+    }
+}
 
 /// Publish the authored rule registry into `dispatcher_rules`, waiting
 /// out a boot race rather than accepting one as final.
@@ -433,6 +485,18 @@ async fn main() -> Result<()> {
                     platform_owner.clone(),
                 ),
             );
+            handlers.register(
+                boss_dispatcher_handlers::handlers::station_dead_end_alarm::StationDeadEndAlarm::new(
+                    cfg.jobs_api_url.clone(),
+                    platform_owner.clone(),
+                ),
+            );
+            handlers.register(
+                boss_dispatcher_handlers::handlers::station_feed_alarm::StationFeedAlarm::new(
+                    cfg.jobs_api_url.clone(),
+                    platform_owner.clone(),
+                ),
+            );
             handlers.register(JobsAutoPark::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
@@ -441,6 +505,9 @@ async fn main() -> Result<()> {
             // or item that ends before any gate ends the car built for
             // it, through `abandoned`.
             handlers.register(JobsEndUnlaunchedCar::new(cfg.jobs_api_url.clone()));
+            // A folded car's end (design 2f75d67d D2, backlog 6e6ab9ac): its
+            // carrier's train arrived, so it retires `landed-twin`.
+            handlers.register(JobsRetireFoldedCars::new(cfg.jobs_api_url.clone()));
             // The week's retros (design 3613f0af, backlog 1dffde5d):
             // one department-retro per department the departments
             // registry holds, read at fire time through
@@ -471,6 +538,20 @@ async fn main() -> Result<()> {
             // line (backlog 587f395a): an exhausted pool means wait, and
             // this is the release that ends one.
             handlers.register(JobsReofferWaiting::new(cfg.jobs_api_url.clone()));
+            handlers.register(DispatchRefusalRate::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
+            // A claims-history retention pass refused or stalled past its
+            // bound files one alarm (backlog 604eae6d).
+            handlers.register(ClaimsRetentionWatch::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
+            handlers.register(StationQueueGrowth::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
             // Lapsed resource leases expire through the jobs API's sweep
             // door: FLOW released, STOCK an obligation (backlog 3aeaf08c).
             handlers.register(JobsSweepResourceLeases::new(cfg.jobs_api_url.clone()));
@@ -689,6 +770,11 @@ async fn main() -> Result<()> {
             // 44caee88: d91c2b7b sat seven days frozen on d88cf723).
             // Which kind, steps and reading ride the rule row.
             handlers.register(JobsSupersedeStaleUnsigned::new(cfg.jobs_api_url.clone()));
+            // The full main gate a publish approval shows is read again
+            // while nobody has decided it (backlog 44db84f6: b27e9627
+            // said `pending` eleven hours after its gate closed). Which
+            // step and which known gate ride the rule rows.
+            handlers.register(JobsRefreshSourceGate::new(cfg.jobs_api_url.clone()));
             // An open packet of a recurring kind is superseded once a
             // newer one stands on its Subject (design 47c74967 Q4,
             // backlog 21679131). Which kind rides the rule row.
@@ -740,6 +826,11 @@ async fn main() -> Result<()> {
             // agent the registry seats at the station that owns it. The
             // station and the alarm lanes ride the rule row.
             handlers.register(JobsNominateStationSeat::new(cfg.jobs_api_url.clone()));
+            // The hand-off (074cb7c8 car 2, design ac03ddee): a ready
+            // at-station step is handed to the station it names through
+            // the admit door, which judges the station and records a
+            // refusal on the step.
+            handlers.register(JobsHandOffToStation::new(cfg.jobs_api_url.clone()));
             // A held or landed car's reviewer (95f660c1, design 3f6b579f
             // slice 2): a ready review is nominated to the first row the
             // review doors admit that did not build the car, judged by
@@ -996,6 +1087,26 @@ async fn main() -> Result<()> {
                     cfg.jobs_api_url.clone(),
                     secrets.clone(),
                 ));
+                // A lifecycle observer's FIRST credential (design 38d4db5b
+                // Q1, backlog 7bfa8db1): the same shape with no host — 32
+                // random bytes into `<adapter>.current` of the Secret the
+                // observer credential door reads, verified through that
+                // door. It mints only where no slot ever held a value and
+                // refuses every rotation for a person, so it revokes
+                // nothing. Its rules are one per adapter
+                // (broker-mints-the-<adapter>-lifecycle-observer-credential).
+                handlers.register(CredentialRotateLifecycleObserver::new(
+                    cfg.jobs_api_url.clone(),
+                    secrets.clone(),
+                ));
+                // A factory seat launcher's FIRST credential (design
+                // b1a57de0 option A, backlog 7bfa8db1): the same walk
+                // behind the launcher credential door, into its own Secret
+                // (broker-mints-the-<adapter>-launcher-credential).
+                handlers.register(CredentialRotateLauncher::new(
+                    cfg.jobs_api_url.clone(),
+                    secrets.clone(),
+                ));
                 // Public preparation only; native human scope is checked
                 // before storage access. Receiver enrollment is separate.
                 handlers.register(
@@ -1080,6 +1191,7 @@ async fn main() -> Result<()> {
                     platform_owner.clone(),
                 ));
             }
+            handlers.register(PacketBudgetPoll::new(cfg.jobs_api_url.clone()));
             // Packaging allocation — splits a produced batch across formats by
             // demand and writes the packaged quantities, so the whole batch
             // always packages (WIP → FG, never dumped).
@@ -1286,9 +1398,14 @@ async fn main() -> Result<()> {
                         tracing::error!(%lane, %error, "delivery lane binding refused; other consumers and schedules continue; reconciliation retries on registry reload");
                     }
                     let cutovers = cutovers.ready;
+                    // Each rule's firings name its station's dispatcher
+                    // row (design 3d91184f D2), read afresh at every
+                    // rebind. Attribution only: the writes still sign
+                    // rule:<name> (D3).
+                    let running = attributed(&pool_rules, registry.clone()).await;
                     let runner = Arc::new(RulesRunner {
                         delivery_routes: Some(delivery::pg_routes(pool_rules.clone())),
-                        registry: registry.clone(),
+                        registry: running.clone(),
                         handlers: handlers.clone(),
                         helpers: helpers.clone(),
                         // A dead-letter lands on its packet (`a9c498eb`):
@@ -1346,7 +1463,7 @@ async fn main() -> Result<()> {
                     // No-op (returns immediately) when the registry has no
                     // schedule rules.
                     let schedule_runner = Arc::new(ScheduleRunner {
-                        registry: registry.clone(),
+                        registry: running,
                         handlers: handlers.clone(),
                         helpers: helpers.clone(),
                         clock_url: clock_url.clone(),

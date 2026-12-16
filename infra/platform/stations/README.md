@@ -166,12 +166,11 @@ a constraint (backlog 277df300, design 09bf454d as David amended it on
 2026-12-01). The constraint declares `feed_limit`, the most work its feed
 may hold at once, and each station whose work enters that feed declares
 `feeds = ["<the constraint>"]`. The count is the runs in progress at every
-station that feeds it plus its own queue depth, waiting and being worked.
-It is judged at a claim of the feeding station's work step, which may
-start while the feed holds fewer. The two names hold no number and no
-station: moving the limit is the constraint's row and a version, and a
-second feeding station is its own row. A station with no `feed_limit`
-stops no one, so dropping the line turns the limit off. The viability
+station that feeds it plus the applicable part of its queue depth. For
+`gates`, this includes waiting and running car gates and excludes train
+and main gates. An owed repair enters the count when its builder run
+starts. Change the limit on the constraint's row with a version bump.
+Add a feeding station on its own row. The viability
 lint refuses a limit below one or on an `actor` row, a feed named twice,
 and either field on a row with no `id`; the seed and the live publish
 door refuse a feed naming a station that is not active or declares no
@@ -180,8 +179,13 @@ limit, and a station whose feeds lead back to itself
 car, and a tenant's row may carry neither. `GET /api/stations/load` serves
 each limited row's `feed` (the count, the limit, the room, and the runs and
 the depth it counted, or what could not be read) and `boss orient` prints
-it in one line (f8ae2894). As of 2026-12-01 no claim is refused by one
-(22d20e93).
+it in one line (f8ae2894). An ordinary start has room only below the limit.
+An unread part leaves the count and verdict unavailable. Operators apply
+this verdict before starting builds or repairs. The claim door enforces
+it in the claim transaction (car a73a9817 on 22d20e93). It refuses a new
+builder claim at a full or unread feed. Only one urgent new build at a
+time passes a full feed, recorded as `feed_pass` on its `building` step
+(09bf454d Q3).
 
 **`flow`** names the steps that record what crosses a station, for one
 whose own predicate cannot see its crossings afterwards (backlog
@@ -199,3 +203,28 @@ a blank mark and marks on a per-actor row; the seed and the live publish
 door refuse them on a station with stations in it
 (`validate_station_flow_marks`), and the seed refuses a kind, step or
 outcome no bundled workflow declares (`validate_flow_mark_steps`).
+
+**`still_bound`** is how long work may stand still at a station before its
+floor draws it past its bound (backlog f54fa212):
+`still_bound = { waiting_hours = 72, held_hours = 8, quiet_hours = 24 }`,
+for a packet waiting, a claim held, and the station itself quiet while it
+holds work. Each key is optional. One a row does not declare is the
+nearest station's up its parents, and where none declares it the floor
+uses its own default and its legend says so. It colours a floor and moves
+nothing, so it is not a capacity field and no row need declare it. The
+viability lint refuses a bound under an hour or over a year (8760 hours),
+a declaration that names none, and one on a row with no `id`.
+
+**`empty_recheck_minutes`** is how long a pull that finds the station
+empty waits before its puller asks again (design ecc45bb1 Q1, item
+2ae53ee2): `empty_recheck_minutes = 5`. A station that declares it stores
+the pull's Empty receipt under its request, with `check_at` that many
+minutes after the pull was judged, beside one `jobs.station.pull_empty`
+fact, and still answers 204; the pool runner settles the pull on that
+receipt and holds until `check_at`. A station that declares none stores
+nothing for an empty pull and answers 204 alone, so no recheck time is
+ever one the store made up. The viability lint refuses 0, which would
+re-pull at once. `build` declares it (build.toml v9). The same number also
+sets when the pool runner asks again after the station refused its pull a
+resource: that many minutes after the refusal was judged (design cccd9440
+D1, item 6175feff), so tuning it for empty pulls moves both.

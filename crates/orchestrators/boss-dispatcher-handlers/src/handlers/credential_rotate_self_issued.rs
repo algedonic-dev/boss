@@ -30,22 +30,23 @@
 //!   back equal. Nothing sends `next`; every gate starts accepting it.
 //! - **verify** — ask every service port's `GET /api/machine-gate/accepts`,
 //!   presenting the new value, until each answers `matched: next`. Then
-//!   PROMOTE, one write per Secret: `current` → `previous`, `next` →
-//!   `current`, `promoted-at` = now. Callers now send the new value and
-//!   every gate still accepts the old one as `previous`. The step
+//!   PROMOTE the primary first, then each mirror: `current` → `previous`,
+//!   `next` → `current`, `promoted-at` = now. The primary continues to
+//!   accept the old value while any mirror still sends it. The step
 //!   completes when every port answers `matched: current` AND every
 //!   declared Secret, read again, still holds the value as `current`
 //!   under this packet's name — a mirror is read by its namespace's
 //!   callers and by no gate, so the gates cannot vouch for it (backlog
 //!   50c0d155).
-//! - **revoke** — blank `previous`, but only once the gates have shown
+//! - **revoke or the drain before a new issue** — blank `previous` once
+//!   all copies agree on current and the gates have shown
 //!   for a whole drain window that nothing presents it: every served
 //!   port's durable recording history plus healthy live tally in
 //!   `report` or `enforce`, no overflow that could hide a `previous` (one noisy
 //!   source past its own share is named, not held on — backlog
 //!   93bcf490; a `previous` is always keyed, so it ages out like any
-//!   row — review ebc7b1cc), covering the entire exact-minute interval,
-//!   with no `previous` match inside it. A retired epoch's unknown final
+//!   row — review ebc7b1cc), covering a full drain interval after the
+//!   last promotion with no `previous` match. A retired epoch's unknown final
 //!   usage remains unresolved until its explicit retirement ages out. A caller still sending the old value —
 //!   an off-cluster host whose pull has not run — holds the step open and
 //!   is named on it. The window is the rule's `drain_minutes`, never
@@ -101,9 +102,9 @@
 //! ONE ROTATION AT A TIME: a packet issues only when no other is between
 //! install and revoke and none opened earlier is waiting to start —
 //! judged before anything else, so a packet that fires mid-way through
-//! another's promotion waits for it. A promotion a packet half-applied
-//! (mirrors promoted, the primary not) is finished from the data when the
-//! slots are exactly what that stop leaves, the packet named in `next`
+//! another's promotion waits for it. A half-applied promotion is finished
+//! from the data when the slots are exactly what that stop leaves, the
+//! packet named by the primary's candidate
 //! closed on its `abandoned` terminal, and every gate accepts the value —
 //! with `credential.verified` (`rolled_forward`) recorded before any
 //! write (review fd151a97, D3; review 363facd0, F1, F3). A cancelled or
@@ -167,6 +168,7 @@ use super::credential_rotate_cloudflare_tunnel::{
     ROTATION_KIND, StepView, get_json, open_rotations, steps_of,
 };
 use super::credential_subject::{is_about_credential, judge_event, judge_packet};
+use super::credential_verification::{VerifyMethod, verification_event, verify_fields};
 
 /// The handler's registered name — the `handler = "…"` of both rules.
 pub const HANDLER: &str = "credential.rotate.self-issued";
@@ -335,6 +337,17 @@ impl Held {
     fn is_for(&self, job_id: &str) -> bool {
         self.value.is_some() && self.minted_for.as_deref() == Some(job_id)
     }
+}
+
+/// A copy may finish only from the two identities the promoted primary
+/// still holds. An unrelated current or staged value is left to a person.
+fn follows_primary_promotion(primary: &SecretSlots, copy: &SecretSlots) -> bool {
+    primary.current.value.is_some()
+        && primary.current.minted_for.is_some()
+        && primary.next == Held::default()
+        && copy.current == primary.previous
+        && copy.next == primary.current
+        && copy.previous == Held::default()
 }
 
 /// One Secret's three slots, its promotion time, the ports excused from
@@ -737,29 +750,20 @@ pub fn judge_drain_of(
                  evidence"
             ));
         }
-        // Overflow is judged by WHAT overflowed (backlog 93bcf490, from
-        // review 1829e95f finding 2). `overflow` is what the gate could
-        // charge to no one source — the whole tally full of sources under
-        // their own share — so a previous may be among it, unseen: hold,
-        // as before. `source_overflow` is one source past its own share,
-        // counted by what it presented; the gate classifies a request
-        // before it decides whether to key it, so a source whose count
-        // holds no `previous` sent none, and its noise cannot hide a
-        // caller on the old value. It is named on the revoke rather than
-        // holding it — else one LAN caller varying `x-boss-user` holds
-        // every revoke for as long as it sends. A gate keys every
-        // `previous` by name (review ebc7b1cc, B1), so a `previous` here
-        // is only ever read defensively: it holds while it was seen
-        // inside the window, as a row does, or when its time is unknown.
+        // The durable join decides whether the drain is proven. This
+        // diagnostic names what the live tally could account for.
         if m.overflow > 0 {
-            // Neutral on where the overflow came from: a gate built before
-            // per-source shares counted everything here (review ebc7b1cc,
-            // N3).
-            held.push(format!(
-                "{service}'s tally overflowed ({} request(s) not keyed: the whole tally was full, \
-                 and nothing names who sent them), so a {slot} match may be among them",
-                m.overflow
-            ));
+            match m.overflow_for(drained) {
+                None => held.push(format!(
+                    "{service}'s tally overflowed ({} request(s) not keyed, without complete \
+                     presentation counts), so a {slot} match may be among them",
+                    m.overflow
+                )),
+                Some(0) => {}
+                Some(count) => held.push(format!(
+                    "{service}'s tally overflowed with {count} unkeyed {slot} presentation(s)"
+                )),
+            }
         }
         for o in &m.source_overflow {
             if o.presented == drained {
@@ -814,13 +818,14 @@ pub fn judge_drain_of(
     }
     if held.is_empty() {
         Ok(format!(
-            "no port recorded a {slot} match since {}: {} tall{} read clean ({}){}{}",
+            "no port recorded a {slot} match since {}: {} tall{} read clean ({}){}{}{}",
             cutoff.to_rfc3339(),
             clean.len(),
             if clean.len() == 1 { "y" } else { "ies" },
             clean.join(", "),
             not_served_text(&not_served),
-            noisy_text(&noisy, slot)
+            noisy_text(&noisy, slot),
+            other_tally_overflow(reads, drained)
         ))
     } else {
         Err(held)
@@ -845,6 +850,35 @@ pub fn still_excused<T>(excused: &[String], reads: &[(String, GateRead<T>)]) -> 
         })
         .cloned()
         .collect()
+}
+
+/// Name complete overflow attribution for unrelated presentations in
+/// the drain's evidence. The served tally bounds the buckets by slot.
+fn other_tally_overflow(reads: &[(String, GateRead<Misses>)], drained: Presented) -> String {
+    let mut notes = String::new();
+    for (service, read) in reads {
+        let GateRead::Answered(misses) = read else {
+            continue;
+        };
+        if misses.service != *service
+            || misses.overflow == 0
+            || misses.overflow_for(drained) != Some(0)
+        {
+            continue;
+        }
+        let Some(buckets) = &misses.overflow_by_presented else {
+            continue;
+        };
+        let counts = buckets
+            .iter()
+            .map(|bucket| format!("{} {}", bucket.count, bucket.presented.name()))
+            .collect::<Vec<_>>();
+        notes.push_str(&format!(
+            "; {service} tally overflow ({})",
+            counts.join(", ")
+        ));
+    }
+    notes
 }
 
 /// The sources that sent past their own share of a tally without
@@ -999,9 +1033,16 @@ enum Copies {
     /// `by` is the packet whose value it is.
     RollForward {
         by: String,
+        order: PromotionOrder,
     },
     /// Refused, naming what disagrees.
     Disagree(String),
+}
+
+#[derive(Clone, Copy)]
+enum PromotionOrder {
+    PrimaryFirst,
+    LegacyMirrorsFirst,
 }
 
 /// Where the value this pass stages came from.
@@ -1143,6 +1184,39 @@ impl CredentialRotateSelfIssued {
         }
     }
 
+    async fn promote_copy(
+        &self,
+        ns: &str,
+        name: &str,
+        slots: &SecretSlots,
+        by: &str,
+        not_served: &str,
+    ) -> Result<super::credential_issuer::WriteAt, String> {
+        self.secrets
+            .write_keys_at(
+                ns,
+                name,
+                &[
+                    (SLOTS[2], slots.current.value.as_deref().unwrap_or("")),
+                    (
+                        minted_for_key(SLOTS[2]).as_str(),
+                        slots.current.minted_for.as_deref().unwrap_or(""),
+                    ),
+                    (SLOTS[0], slots.next.value.as_deref().unwrap_or("")),
+                    (minted_for_key(SLOTS[0]).as_str(), by),
+                    (SLOTS[1], ""),
+                    (minted_for_key(SLOTS[1]).as_str(), ""),
+                    (
+                        PROMOTED_AT,
+                        boss_clock_client::wall_now().to_rfc3339().as_str(),
+                    ),
+                    (NOT_SERVED_AT_VERIFY, not_served),
+                ],
+                &slots.version,
+            )
+            .await
+    }
+
     // ----- the gates -----
 
     async fn read_accepts(&self, presented: &str) -> Vec<(String, GateRead<Accepts>)> {
@@ -1243,6 +1317,10 @@ impl CredentialRotateSelfIssued {
     ) -> Result<HashMap<String, StepView>, HandlerError> {
         let url = format!("{}/api/jobs/{job_id}", self.jobs());
         let packet = get_json(&self.client, &url).await?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let packet = super::common::row_or_refuse(packet, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         judge_packet(&packet, credential_id)?;
         Ok(steps_of(&packet))
     }
@@ -1484,12 +1562,22 @@ impl CredentialRotateSelfIssued {
         primary: &SecretSlots,
     ) -> Result<Result<Option<String>, Vec<String>>, HandlerError> {
         let targets = d.targets();
-        let mut holding = Vec::new();
+        let mut copies = Vec::new();
         for (ns, name) in &targets {
-            if self.read_slots(ns, name).await?.previous.value.is_some() {
-                holding.push(format!("{ns}/{name}"));
+            let copy = self.read_slots(ns, name).await?;
+            if copy.current != primary.current {
+                return Ok(Err(vec![format!(
+                    "{ns}/{name}'s current does not agree with the primary by value and origin; \
+                     previous stays accepted until all copies finish promoting"
+                )]));
             }
+            copies.push((ns, name, copy));
         }
+        let holding = copies
+            .iter()
+            .filter(|(_, _, copy)| copy.previous.value.is_some())
+            .map(|(ns, name, _)| format!("{ns}/{name}"))
+            .collect::<Vec<_>>();
         if holding.is_empty() {
             return Ok(Ok(None));
         }
@@ -1500,20 +1588,27 @@ impl CredentialRotateSelfIssued {
                 holding.join(", ")
             )]));
         };
-        let Some(promoted) = primary
-            .promoted_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-        else {
-            return Ok(Err(vec![format!(
-                "previous holds a value in {} but {}/{} records no readable {PROMOTED_AT}, so the \
-                 drain window has no start",
-                holding.join(", "),
-                d.secret_namespace,
-                d.secret_name
-            )]));
+        let mut promotion_times = Vec::with_capacity(copies.len());
+        for (ns, name, copy) in &copies {
+            let Some(at) = copy
+                .promoted_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Utc))
+            else {
+                return Ok(Err(vec![format!(
+                    "{ns}/{name} records no readable {PROMOTED_AT}; the drain window has no start"
+                )]));
+            };
+            promotion_times.push(at);
+        }
+        let Some((&primary_promoted, mirror_promotions)) = promotion_times.split_first() else {
+            return Ok(Err(vec!["the drain found no declared copies".into()]));
         };
+        let promoted = mirror_promotions
+            .iter()
+            .copied()
+            .fold(primary_promoted, std::cmp::max);
         // Read the tallies on EVERY pass, the window's too: a port excused
         // for being down at verify that answers now has a tally from here
         // on, and loses the excuse before it can crash and take that tally
@@ -1590,8 +1685,9 @@ impl CredentialRotateSelfIssued {
                     .into(),
             ]));
         }
-        // An epoch observed after promotion permanently removes a down-at-
-        // verify excuse, even if that port is down again at this read.
+        // The excuse started at the primary's promotion. A later epoch
+        // removes it even if the port went down before the last mirror
+        // switched and the drain window started.
         let facts = observation
             .facts
             .as_ref()
@@ -1604,7 +1700,7 @@ impl CredentialRotateSelfIssued {
                         && event.kind
                             == boss_core::gate_evidence::Gate::MachineGate
                                 .kind(boss_core::gate_evidence::Fact::RecordingBegan)
-                        && event.timestamp >= promoted
+                        && event.timestamp >= primary_promoted
                 })
             })
             .cloned()
@@ -1669,17 +1765,19 @@ impl CredentialRotateSelfIssued {
             return Ok(Err(held));
         }
         let clean = format!(
-            "complete durable {}-specific drain of {} minutes through {}; permanently not served at verify: {}",
+            "complete durable {}-specific drain of {} minutes through {}; permanently not served at verify: {}{}",
             d.slots.answers(Slot::Previous),
             d.drain.num_minutes(),
             observation.now.to_rfc3339(),
-            excused.join(", ")
+            excused.join(", "),
+            other_tally_overflow(&reads, d.slots.drained().presented())
         );
         // The primary first: its gates stop accepting the old value, and
         // a mirror's copy is read by callers only, never by a gate. Each
         // copy is blanked only while its current is still the one this
         // drain judged, at the version just read (review 363facd0, F7).
-        for (ns, name) in &targets {
+        let mut judged = Vec::new();
+        for (ns, name, before) in &copies {
             let s = self.read_slots(ns, name).await?;
             if s.current != primary.current {
                 return Ok(Err(vec![format!(
@@ -1687,11 +1785,20 @@ impl CredentialRotateSelfIssued {
                      judges it again"
                 )]));
             }
+            if s.previous != before.previous || s.promoted_at != before.promoted_at {
+                return Ok(Err(vec![format!(
+                    "{ns}/{name} changed the previous slot or promotion time during the drain; \
+                     the next pass judges it again"
+                )]));
+            }
+            judged.push((ns, name, s.version));
+        }
+        for (ns, name, version) in &judged {
             self.write_at(
                 ns,
                 name,
                 &[(SLOTS[2], ""), (minted_for_key(SLOTS[2]).as_str(), "")],
-                &s.version,
+                version,
                 "blanking previous",
             )
             .await?;
@@ -1713,9 +1820,12 @@ impl CredentialRotateSelfIssued {
     /// sending a value no gate accepts once the gates enforce (review
     /// 70d449f9, N1).
     ///
-    /// One disagreement is not ambiguous (review fd151a97, D3): mirrors
-    /// are promoted before the primary, so a verify that stopped part way
-    /// leaves exactly this, and it is [`Copies::RollForward`]:
+    /// Only the two orderings a verify has used can be finished from the
+    /// slots. With the primary first, lagging mirrors still hold its
+    /// previous as current and its current as next. Mirrors that already
+    /// switched hold the primary's previous with next cleared.
+    ///
+    /// The older mirrors-first order (review fd151a97, D3) leaves:
     ///
     /// - the primary's `next` holds a value AND names the packet that
     ///   made it, and its `previous` is blank;
@@ -1734,18 +1844,21 @@ impl CredentialRotateSelfIssued {
         primary: &SecretSlots,
     ) -> Result<Copies, HandlerError> {
         let mut differ = Vec::new();
-        let mut finishable = primary.next.value.is_some()
+        let mut legacy = primary.next.value.is_some()
             && primary.next.minted_for.is_some()
             && primary.previous.value.is_none();
+        let mut primary_first = true;
         for ns in &d.mirrors {
             let copy = self.read_slots(ns, d.secret_name).await?;
             if copy.current == primary.current {
-                finishable &= copy.next == primary.next && copy.previous.value.is_none();
+                legacy &= copy.next == primary.next && copy.previous.value.is_none();
+                primary_first &= copy.next == Held::default() && copy.previous == primary.previous;
                 continue;
             }
-            finishable &= copy.current == primary.next
+            legacy &= copy.current == primary.next
                 && copy.previous == primary.current
                 && copy.next.value.is_none();
+            primary_first &= follows_primary_promotion(primary, &copy);
             differ.push(format!(
                 "{ns}/{} holds current minted for {} ({} bytes)",
                 d.secret_name,
@@ -1759,17 +1872,23 @@ impl CredentialRotateSelfIssued {
         if differ.is_empty() {
             return Ok(Copies::Agree);
         }
-        if finishable {
+        if primary_first && let Some(by) = primary.current.minted_for.clone() {
+            return Ok(Copies::RollForward {
+                by,
+                order: PromotionOrder::PrimaryFirst,
+            });
+        }
+        if legacy {
             return Ok(Copies::RollForward {
                 by: primary.next.minted_for.clone().unwrap_or_default(),
+                order: PromotionOrder::LegacyMirrorsFirst,
             });
         }
         Ok(Copies::Disagree(format!(
             "the copies disagree on current, so nothing is staged: {}/{} holds current minted for \
-             {} ({} bytes), but {}. The slots are not exactly what a verify that stopped part way \
-             leaves (the primary's next, naming its packet, as every promoted copy's current; the \
-             primary's current as their previous; the primary's own previous blank), so the \
-             broker cannot finish it from the data; staging over it would leave the disagreeing \
+             {} ({} bytes), but {}. The slots match neither the primary-first promotion shape \
+             nor the earlier mirrors-first shape. The broker cannot finish it from the data; \
+             staging over it would leave the disagreeing \
              namespace's callers sending a value no gate holds. Make the copies agree first",
             d.secret_namespace,
             d.secret_name,
@@ -1823,6 +1942,10 @@ impl CredentialRotateSelfIssued {
             .json()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
+        // A body that is not a job is a bad answer, refused before it
+        // is judged (backlog 602640e1).
+        let job = super::common::row_or_refuse(job, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
         // The id is whatever the Secret's `next.minted-for` says; the packet
         // it names vouches for the value only if it IS a rotation of this
         // credential (review 1718e070, G4).
@@ -1853,39 +1976,47 @@ impl CredentialRotateSelfIssued {
 
     /// Finish a half-applied promotion ([`Copies::RollForward`]) as verify
     /// promotes: read the gates first, and go on only when every served
-    /// port accepts the value as `next` (else `Ok(Err(why))`, deferred);
+    /// port accepts the value in the primary's candidate slot;
     /// record `credential.verified` with `rolled_forward` BEFORE any
-    /// Secret is written, so a firing that stops part way leaves the
-    /// value's going-live on the record (review 363facd0, F3); then every
-    /// copy still holding the primary's `next` beside the old `current`
-    /// is promoted, mirrors first and the primary last, each written only
-    /// at the version it was read at so two firings cannot promote twice.
-    /// `promoted-at` is NOW: the primary's callers switch only from this
-    /// write, so the old value's drain window starts here. The ports that
-    /// refused the connection at that read are written as
-    /// `not-served-at-verify`, exactly as verify records them, so the
-    /// leftover drain neither holds on a port that never ran nor claims
-    /// it answered (review 363facd0, F1).
+    /// Secret is written (review 363facd0, F3). Each copy is written on
+    /// its judged version, with its own promotion time. The drain later
+    /// starts from the latest of those times.
     async fn roll_forward(
         &self,
         rule: &str,
         d: &Declaration<'_>,
         job_id: &str,
         primary: &SecretSlots,
-        by: &str,
+        order: PromotionOrder,
         closed_as: &str,
     ) -> Result<Result<String, String>, HandlerError> {
-        let value = primary.next.value.clone().unwrap_or_default();
-        let reads = self.read_accepts(&value).await;
+        let (candidate, old, slot, slot_name) = match order {
+            PromotionOrder::PrimaryFirst => (
+                &primary.current,
+                &primary.previous,
+                Slot::Current,
+                "current",
+            ),
+            PromotionOrder::LegacyMirrorsFirst => {
+                (&primary.next, &primary.current, Slot::Next, "next")
+            }
+        };
+        let (Some(value), Some(by)) = (candidate.value.as_deref(), candidate.minted_for.as_deref())
+        else {
+            return Ok(Err(
+                "the primary no longer names a promotion candidate".into()
+            ));
+        };
+        let reads = self.read_accepts(value).await;
         // No deferral: the clock would ask again and hear the same.
-        if let Some(why) = Self::estate_collision(d, &reads, "next") {
+        if let Some(why) = Self::estate_collision(d, &reads, slot_name) {
             return Err(HandlerError::Permanent(why));
         }
-        let staged = judge_accepts(&reads, d.slots.answers(Slot::Next));
+        let staged = judge_accepts(&reads, d.slots.answers(slot));
         if !staged.ready {
             return Ok(Err(format!(
                 "a half-applied promotion of {by}'s value waits to be finished until every gate \
-                 accepts it as next: {}",
+                 accepts it as {slot_name}: {}",
                 staged.lagging.join("; ")
             )));
         }
@@ -1893,59 +2024,50 @@ impl CredentialRotateSelfIssued {
             rule,
             d,
             RotationPhase::Verified,
-            json!({
-                "job_id": job_id,
-                "method": "api",
-                "rolled_forward": true,
-                "for_packet": by,
-                "closed_as": closed_as,
-                "agreeing": staged.agreeing,
-                "not_served": staged.not_served,
-                "value_length": value.len(),
-            }),
+            verification_event(
+                VerifyMethod::Api,
+                json!({
+                    "job_id": job_id,
+                    "rolled_forward": true,
+                    "for_packet": by,
+                    "closed_as": closed_as,
+                    "agreeing": staged.agreeing,
+                    "not_served": staged.not_served,
+                    "value_length": value.len(),
+                }),
+            ),
         )
         .await?;
-        let now = boss_clock_client::wall_now().to_rfc3339();
         let excused = staged.not_served.join(",");
-        let (cur_for, next_for, prev_for) = (
-            minted_for_key(SLOTS[0]),
-            minted_for_key(SLOTS[1]),
-            minted_for_key(SLOTS[2]),
-        );
-        let mut order = d.targets();
-        order.rotate_left(1);
+        let mut targets = d.targets();
+        if matches!(order, PromotionOrder::LegacyMirrorsFirst) {
+            targets.rotate_left(1);
+        }
         let mut promoted = Vec::new();
-        for (ns, name) in order {
+        for (ns, name) in targets {
             let s = self.read_slots(ns, name).await?;
-            if s.current == primary.next {
+            if matches!(order, PromotionOrder::PrimaryFirst)
+                && ns == d.secret_namespace
+                && (s.current != primary.current
+                    || s.previous != primary.previous
+                    || s.next != primary.next)
+            {
+                return Ok(Err(format!(
+                    "Secret {ns}/{name} changed while the gates were read; the next firing judges \
+                     the primary again before finishing any mirrors"
+                )));
+            }
+            if &s.current == candidate {
                 continue;
             }
-            if s.next != primary.next || s.previous.value.is_some() {
+            if &s.current != old || &s.next != candidate || s.previous.value.is_some() {
                 return Err(HandlerError::Downstream(format!(
                     "Secret {ns}/{name} changed while a half-applied promotion was being finished; \
                      the next firing reads it again"
                 )));
             }
             let wrote = self
-                .secrets
-                .write_keys_at(
-                    ns,
-                    name,
-                    &[
-                        (SLOTS[2], s.current.value.as_deref().unwrap_or("")),
-                        (
-                            prev_for.as_str(),
-                            s.current.minted_for.as_deref().unwrap_or(""),
-                        ),
-                        (SLOTS[0], s.next.value.as_deref().unwrap_or("")),
-                        (cur_for.as_str(), by),
-                        (SLOTS[1], ""),
-                        (next_for.as_str(), ""),
-                        (PROMOTED_AT, now.as_str()),
-                        (NOT_SERVED_AT_VERIFY, excused.as_str()),
-                    ],
-                    &s.version,
-                )
+                .promote_copy(ns, name, &s, by, &excused)
                 .await
                 .map_err(HandlerError::Downstream)?;
             if wrote == super::credential_issuer::WriteAt::Moved {
@@ -1957,11 +2079,9 @@ impl CredentialRotateSelfIssued {
             promoted.push(format!("{ns}/{name}"));
         }
         let text = format!(
-            "rolled forward: packet {by} promoted its value in some copies and stopped before \
-             the primary ({closed_as}), so no verify of its own will finish it. The slots were \
-             exactly what that stop leaves and every served port accepted the value as next ({} \
-             port(s)), so the promotion was finished from the data in {} at {now}; the old value \
-             is now previous everywhere and drains from this moment{}",
+            "rolled forward: packet {by} stopped after promoting some copies ({closed_as}). \
+             Every served port accepted the value as {slot_name} ({} port(s)). Finished the \
+             promotion in {}; the drain starts at the latest copy's promotion time{}",
             staged.agreeing.len(),
             promoted.join(", "),
             not_served_text(&staged.not_served)
@@ -2092,8 +2212,8 @@ impl CredentialRotateSelfIssued {
     ) -> Result<Pass, HandlerError> {
         let mut primary = self.read_slots(d.secret_namespace, d.secret_name).await?;
         // Another rotation in flight goes first — BEFORE the copies are
-        // judged: an older packet between its mirrors' promotion and its
-        // primary's is a disagreement that packet's own verify finishes,
+        // judged: an older packet in the middle of a promotion owns the
+        // disagreement, and its own verify finishes it,
         // and a younger packet waits for it rather than refusing
         // (review fd151a97, D3).
         if !primary.next.is_for(job_id)
@@ -2106,11 +2226,12 @@ impl CredentialRotateSelfIssued {
         let refusal = match self.copies(d, &primary).await? {
             Copies::Agree => None,
             Copies::Disagree(why) => Some(why),
-            Copies::RollForward { by } => match self.how_closed(&by, d.credential_id).await? {
+            Copies::RollForward { by, order } => match self.how_closed(&by, d.credential_id).await?
+            {
                 Err(why) => Some(why),
                 Ok(closed_as) => {
                     match self
-                        .roll_forward(rule, d, job_id, &primary, &by, &closed_as)
+                        .roll_forward(rule, d, job_id, &primary, order, &closed_as)
                         .await?
                     {
                         Err(why) => {
@@ -2329,6 +2450,29 @@ impl CredentialRotateSelfIssued {
         Ok(Pass::Done)
     }
 
+    async fn defer_mirror_promotion(
+        &self,
+        rule: &str,
+        d: &Declaration<'_>,
+        job_id: &str,
+        steps: &HashMap<String, StepView>,
+        namespace: &str,
+    ) -> Result<Pass, HandlerError> {
+        self.defer(
+            rule,
+            d,
+            job_id,
+            steps,
+            "verify",
+            DeferReason::Waiting(format!(
+                "promotion began on {}/{}; {namespace}/{} did not confirm its promotion. \
+                 Previous stays accepted, and the next firing judges every copy again",
+                d.secret_namespace, d.secret_name, d.secret_name
+            )),
+        )
+        .await
+    }
+
     /// VERIFY: every gate accepts the staged value as `next`, then
     /// promote, then every gate accepts it as `current`.
     async fn verify(
@@ -2390,15 +2534,11 @@ impl CredentialRotateSelfIssued {
                     )
                     .await;
             }
-            // Mirrors first, the primary last: the primary is the ledger a
-            // later firing reads to know whether promotion happened. The
-            // excuse is recorded HERE, from the read this promotion rests
-            // on: the ports down at the moment callers begin to switch
-            // (review 363facd0, F2). Every later read narrows it.
-            let now = boss_clock_client::wall_now().to_rfc3339();
+            // The primary keeps the old and new values accepted before
+            // any mirror switches (94c74af8). The ports down at that
+            // moment are recorded at promotion and later reads narrow them.
             let excused = staged.not_served.join(",");
-            let mut order = d.targets();
-            order.rotate_left(1);
+            let is_primary = |ns: &str| ns == d.secret_namespace;
             // Every copy is read and judged BEFORE any is written, and the
             // write is conditional on the version judged. The gates' answer
             // above took time, and another packet may have replaced `next`
@@ -2409,11 +2549,42 @@ impl CredentialRotateSelfIssued {
             // packet's candidate, by value AND by origin, stops the
             // promotion of every copy with nothing written.
             let mut unpromoted = Vec::new();
-            for (ns, name) in order {
+            for (ns, name) in d.targets() {
                 let s = self.read_slots(ns, name).await?;
-                if !s.current.is_for(job_id) {
-                    unpromoted.push((ns, name, s));
+                if is_primary(ns) && s.current != primary.current {
+                    return self
+                        .defer(
+                            rule,
+                            d,
+                            job_id,
+                            steps,
+                            "verify",
+                            DeferReason::Waiting(
+                                "the primary's current changed during the gate read; the next \
+                                 firing judges it again before promoting a copy"
+                                    .into(),
+                            ),
+                        )
+                        .await;
                 }
+                if s.current == primary.next {
+                    continue;
+                }
+                if s.current != primary.current {
+                    return Err(self
+                        .refuse(
+                            rule,
+                            job_id,
+                            steps,
+                            "verify",
+                            format!(
+                                "Secret {ns}/{name} holds a current outside this promotion, \
+                                 so this firing promotes nothing. {STUCK_NEEDS_A_HAND}"
+                            ),
+                        )
+                        .await);
+                }
+                unpromoted.push((ns, name, s));
             }
             // What the stop is depends on what a LATER firing will find
             // (review 34313729, F1), so it is decided over all the copies:
@@ -2424,7 +2595,6 @@ impl CredentialRotateSelfIssued {
             // - the primary alone naming this packet over another value is
             //   what the next firing reads as its candidate and asks the
             //   gates about: deferred, and the clock does resume it.
-            let is_primary = |ns: &str| ns == d.secret_namespace;
             let lost: Vec<String> = unpromoted
                 .iter()
                 .filter_map(|(ns, name, s)| {
@@ -2507,28 +2677,45 @@ impl CredentialRotateSelfIssued {
                     .await);
             }
             for (ns, name, s) in unpromoted {
-                let (cur_for, prev_for) = (minted_for_key(SLOTS[0]), minted_for_key(SLOTS[2]));
-                let next_for = minted_for_key(SLOTS[1]);
-                self.write_at(
-                    ns,
-                    name,
-                    &[
-                        (SLOTS[2], s.current.value.as_deref().unwrap_or("")),
-                        (
-                            prev_for.as_str(),
-                            s.current.minted_for.as_deref().unwrap_or(""),
-                        ),
-                        (SLOTS[0], value.as_str()),
-                        (cur_for.as_str(), job_id),
-                        (SLOTS[1], ""),
-                        (next_for.as_str(), ""),
-                        (PROMOTED_AT, now.as_str()),
-                        (NOT_SERVED_AT_VERIFY, excused.as_str()),
-                    ],
-                    &s.version,
-                    "promoting next to current",
-                )
-                .await?;
+                use super::credential_issuer::WriteAt;
+                match self.promote_copy(ns, name, &s, job_id, &excused).await {
+                    Ok(WriteAt::Written) => {}
+                    Ok(WriteAt::Moved) if is_primary(ns) => {
+                        return Err(HandlerError::Downstream(format!(
+                            "Secret {ns}/{name} moved before its promotion write; this firing \
+                             promoted no copy"
+                        )));
+                    }
+                    Err(error) if is_primary(ns) => return Err(HandlerError::Downstream(error)),
+                    _ => {
+                        return self
+                            .defer_mirror_promotion(rule, d, job_id, steps, ns)
+                            .await;
+                    }
+                }
+            }
+        } else if matches!(
+            self.copies(d, &primary).await,
+            Ok(Copies::RollForward { by, order: PromotionOrder::PrimaryFirst }) if by == job_id
+        ) {
+            use super::credential_issuer::WriteAt;
+            let excused = primary.not_served_at_verify.join(",");
+            for ns in &d.mirrors {
+                let s = self.read_slots(ns, d.secret_name).await?;
+                if s.current == primary.current {
+                    continue;
+                }
+                if !follows_primary_promotion(&primary, &s)
+                    || !matches!(
+                        self.promote_copy(ns, d.secret_name, &s, job_id, &excused)
+                            .await,
+                        Ok(WriteAt::Written)
+                    )
+                {
+                    return self
+                        .defer_mirror_promotion(rule, d, job_id, steps, ns)
+                        .await;
+                }
             }
         }
         // Every pass after the promotion narrows the excuse: a port that
@@ -2683,15 +2870,17 @@ impl CredentialRotateSelfIssued {
             rule,
             d,
             RotationPhase::Verified,
-            json!({
-                "job_id": job_id,
-                "method": "api",
-                "agreeing": live.agreeing,
-                "not_served": live.not_served,
-                "excused": excused,
-                // Paths only: the copies this fact rests on.
-                "current_held_in": held_in,
-            }),
+            verification_event(
+                VerifyMethod::Api,
+                json!({
+                    "job_id": job_id,
+                    "agreeing": live.agreeing,
+                    "not_served": live.not_served,
+                    "excused": excused,
+                    // Paths only: the copies this fact rests on.
+                    "current_held_in": held_in,
+                }),
+            ),
         )
         .await?;
         self.put_step(
@@ -2699,10 +2888,9 @@ impl CredentialRotateSelfIssued {
             job_id,
             steps,
             "verify",
-            vec![
-                ("verified".into(), verified),
-                ("method".into(), "api".into()),
-            ],
+            verify_fields(verified, VerifyMethod::Api)
+                .map(|(key, value)| (key.into(), value))
+                .into(),
             true,
         )
         .await?;

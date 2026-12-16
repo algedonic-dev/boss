@@ -140,6 +140,7 @@ boss_testing::adapters_agree! {
         a_declared_version_lands_as_declared_and_is_never_overwritten,
         a_declared_version_at_or_below_the_newest_is_refused,
         a_window_the_column_cannot_hold_is_refused_whole,
+        a_new_version_that_changes_or_drops_its_id_is_refused,
     }
 }
 
@@ -206,6 +207,12 @@ fn whole(name: &str) -> StationSpec {
     s.feed_limit = Some(6);
     s.feeds = vec!["suite-gates".into(), "suite-deploy".into()];
     s.flow = Some(crossing_marks());
+    s.still_bound = Some(boss_jobs::stations::StillBound {
+        waiting_hours: Some(72),
+        held_hours: None,
+        quiet_hours: Some(12),
+    });
+    s.empty_recheck_minutes = Some(7);
     s.lens = Some(StationLens {
         eyebrow: Some("Suite · Stations".into()),
         title: "Every field".into(),
@@ -895,4 +902,114 @@ async fn a_window_the_column_cannot_hold_is_refused_whole<W: World>(w: &W, adapt
         row(&widest, 1, WorkflowStatus::Draft, 120),
         "{adapter}"
     );
+}
+
+/// A new version of a station keeps its predecessor's id (backlog
+/// a215ade3): a live route or a child row names the station by that id,
+/// and a version that changed or dropped it would leave them naming no
+/// active station, with no retirement for the retirement guard to refuse.
+/// Both writes that replace an active row — a draft promoted and a
+/// declared version — refuse it as `Unviable` naming the field and both
+/// ids, flip nothing and record nothing; the same id, and a first id on a
+/// row that had none, publish.
+async fn a_new_version_that_changes_or_drops_its_id_is_refused<W: World>(w: &W, adapter: &str) {
+    const OLD: &str = "00000000-0000-4000-8000-0000000000a1";
+    const NEW: &str = "00000000-0000-4000-8000-0000000000b2";
+    let with_id = |id: Option<&str>| {
+        let mut s = viable("suite-keeps");
+        s.id = id.map(String::from);
+        s.mode = id.map(|_| boss_jobs::stations::StationMode::Standing);
+        s
+    };
+    let declared = |id: Option<&str>, version: i32| StationSpec {
+        version,
+        ..with_id(id)
+    };
+    // A row with no id is given its first one: allowed.
+    w.repo()
+        .publish_declared(declared(None, 1), &author(), at(60))
+        .await
+        .expect("a row with no id lands");
+    w.repo()
+        .publish_declared(declared(Some(OLD), 2), &author(), at(90))
+        .await
+        .expect("a first id on a row that had none lands");
+    let before = fact_rows(w).await;
+
+    let refused = |got: Result<StationSpec, StationError>, says: &str| match got {
+        Err(StationError::Unviable(problems)) => {
+            assert_eq!(problems.len(), 1, "{adapter}: {problems:?}");
+            let message = problems[0].to_string();
+            assert!(
+                message.contains("[suite-keeps]")
+                    && message.contains(OLD)
+                    && message.contains(says),
+                "{adapter}: the refusal names the row and both ids: {message}"
+            );
+        }
+        other => panic!("{adapter}: a version changing its id must be refused: {other:?}"),
+    };
+    // The declared path, changed and dropped.
+    refused(
+        w.repo()
+            .publish_declared(declared(Some(NEW), 3), &author(), at(120))
+            .await,
+        NEW,
+    );
+    refused(
+        w.repo()
+            .publish_declared(declared(None, 3), &author(), at(150))
+            .await,
+        "declares none",
+    );
+    // The draft path, changed and dropped.
+    draft(w, with_id(Some(NEW)), 180).await;
+    refused(
+        w.repo().publish("suite-keeps", &author(), at(210)).await,
+        NEW,
+    );
+    draft(w, with_id(None), 240).await;
+    refused(
+        w.repo().publish("suite-keeps", &author(), at(270)).await,
+        "declares none",
+    );
+    assert_eq!(
+        w.repo()
+            .get_active("suite-keeps")
+            .await
+            .expect("get_active")
+            .id
+            .as_deref(),
+        Some(OLD),
+        "{adapter}: the live row keeps its id"
+    );
+    assert_eq!(
+        history(w, "suite-keeps").await,
+        vec![
+            (1, WorkflowStatus::Retired),
+            (2, WorkflowStatus::Active),
+            (3, WorkflowStatus::Draft),
+            (4, WorkflowStatus::Draft),
+        ],
+        "{adapter}"
+    );
+    assert_eq!(
+        fact_rows(w).await,
+        facts(&[
+            (STATION_PUBLISHED, "suite-keeps", 1),
+            (STATION_PUBLISHED, "suite-keeps", 2),
+            (STATION_DRAFT_SAVED, "suite-keeps", 3),
+            (STATION_DRAFT_SAVED, "suite-keeps", 4),
+        ]),
+        "{adapter}: a refusal records no fact"
+    );
+    assert_eq!(before.len(), 2, "{adapter}");
+
+    // Keeping the id publishes on both paths.
+    draft(w, with_id(Some(OLD)), 300).await;
+    assert_eq!(publish(w, "suite-keeps").await.version, 5, "{adapter}");
+    w.repo()
+        .publish_declared(declared(Some(OLD), 6), &author(), at(330))
+        .await
+        .expect("a declared version keeping its id lands");
 }

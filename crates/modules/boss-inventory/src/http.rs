@@ -19,6 +19,8 @@ mod vendors;
 mod warehouse;
 
 use items::*;
+#[cfg(feature = "postgres")]
+pub(crate) use orders::require_purchase_order_read;
 use orders::*;
 use vendor_invoices::*;
 use vendors::*;
@@ -72,8 +74,8 @@ pub struct InventoryApiState<R: InventoryRepository> {
     /// Authoritative clock. See `boss-clock-client` for the
     /// shape; every handler reads `now` via `state.clock.now()`.
     pub clock: Arc<dyn boss_clock_client::ClockClient>,
-    /// What every write here but `PUT orders/{id}/status` asks before
-    /// anything else (`crate::procurement::signer`, backlog 134b88e6).
+    /// The policy door for inventory item detail, purchase-order reads,
+    /// and signed procurement writes (`crate::procurement::signer`, backlog 134b88e6).
     pub policy: Arc<dyn boss_policy_client::PolicyClient>,
 }
 
@@ -228,19 +230,37 @@ mod tests {
         router.layer(axum::middleware::map_request(sign))
     }
 
-    fn test_app() -> Router {
+    fn test_router(policy: Arc<dyn boss_policy_client::PolicyClient>) -> Router {
         let inventory = Arc::new(InMemoryInventory::new(
             vec![test_item("PART-001"), test_item("PART-002")],
             vec![test_po("PO-001"), test_po("PO-002")],
         ));
-        signed(router(InventoryApiState {
+        router(InventoryApiState {
             inventory,
             publisher: None,
             clients: None,
             classes_client: None,
             clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-            policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
-        }))
+            policy,
+        })
+    }
+
+    fn test_app() -> Router {
+        signed(test_router(Arc::new(
+            boss_policy_client::PermissivePolicyClient,
+        )))
+    }
+
+    const STOCK_READ_PATHS: [&str; 3] = [
+        "/api/inventory/items",
+        "/api/inventory/items/PART-001",
+        "/api/inventory/items/PART-999",
+    ];
+
+    async fn read_stock(app: Router, path: &str) -> axum::response::Response {
+        app.oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -305,6 +325,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stock_reads_ask_read_part_for_the_current_user() {
+        use boss_policy_client::{
+            Action, Decision, PolicyClient, PolicyClientError, Resource, Scope, User,
+        };
+
+        #[derive(Default)]
+        struct PartRead(std::sync::Mutex<Vec<(String, Action, Resource)>>);
+
+        #[async_trait::async_trait]
+        impl PolicyClient for PartRead {
+            async fn check(
+                &self,
+                user: &User,
+                action: Action,
+                resource: Resource,
+            ) -> Result<Decision, PolicyClientError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((user.id.clone(), action, resource));
+                Ok(Decision::Allow { scope: Scope::All })
+            }
+
+            async fn scope_predicate(
+                &self,
+                _user: &User,
+                _resource: Resource,
+            ) -> Result<boss_policy_client::Predicate, PolicyClientError> {
+                panic!("stock reads ask for a decision")
+            }
+        }
+
+        let policy = Arc::new(PartRead::default());
+        let user = User {
+            id: "inventory-reader".into(),
+            role: "inventory-clerk".into(),
+            ..User::anonymous()
+        };
+        let app = test_router(policy.clone());
+        let identity = serde_json::to_string(&user).unwrap();
+        let expected = [StatusCode::OK, StatusCode::OK, StatusCode::NOT_FOUND];
+        for (path, status) in STOCK_READ_PATHS.into_iter().zip(expected) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("x-boss-user", identity.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+        }
+        assert_eq!(
+            *policy.0.lock().unwrap(),
+            vec![(user.id, Action::Read, Resource::part()); STOCK_READ_PATHS.len()]
+        );
+    }
+
+    #[tokio::test]
+    async fn stock_reads_require_an_all_scope_grant() {
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, User};
+
+        let scoped_user = User {
+            id: "scoped-reader".into(),
+            role: "scoped-reader".into(),
+            ..User::anonymous()
+        };
+        let policy = FakePolicyClient::builder()
+            .allow(
+                "scoped-reader",
+                Action::Read,
+                Resource::part(),
+                Scope::Self_,
+            )
+            .build();
+        let app = test_router(Arc::new(policy));
+        let identity = serde_json::to_string(&scoped_user).unwrap();
+        for path in STOCK_READ_PATHS {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("x-boss-user", identity.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("scope all is required")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stock_reads_refuse_a_denied_part_read() {
+        let app = signed(test_router(Arc::new(
+            boss_policy_client::FakePolicyClient::deny_all(),
+        )));
+        for path in STOCK_READ_PATHS {
+            let response = read_stock(app.clone(), path).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stock_reads_preserve_the_policy_outage_response() {
+        use boss_policy_client::{
+            Action, Decision, PolicyClient, PolicyClientError, Resource, User,
+        };
+
+        struct PolicyUnavailable;
+
+        #[async_trait::async_trait]
+        impl PolicyClient for PolicyUnavailable {
+            async fn check(
+                &self,
+                _user: &User,
+                _action: Action,
+                _resource: Resource,
+            ) -> Result<Decision, PolicyClientError> {
+                Err(PolicyClientError::Unreachable("test policy outage".into()))
+            }
+
+            async fn scope_predicate(
+                &self,
+                _user: &User,
+                _resource: Resource,
+            ) -> Result<boss_policy_client::Predicate, PolicyClientError> {
+                panic!("stock reads ask for a decision")
+            }
+        }
+
+        let app = signed(test_router(Arc::new(PolicyUnavailable)));
+        for path in STOCK_READ_PATHS {
+            let response = read_stock(app.clone(), path).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(
+                response.headers()[axum::http::header::RETRY_AFTER],
+                boss_policy_client::POLICY_OUTAGE_RETRY_AFTER_SECS.to_string()
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"policy-unreachable");
+        }
+    }
+
+    #[tokio::test]
     async fn list_orders_ok() {
         let resp = test_app()
             .oneshot(
@@ -349,6 +528,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn purchase_order_reads_require_an_all_scope_grant() {
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope, User};
+
+        let app = test_router(Arc::new(
+            FakePolicyClient::builder()
+                .with_default_rules()
+                .allow(
+                    "order-reader",
+                    Action::Read,
+                    Resource::purchase_order(),
+                    Scope::All,
+                )
+                .allow(
+                    "scoped-reader",
+                    Action::Read,
+                    Resource::purchase_order(),
+                    Scope::Self_,
+                )
+                .build(),
+        ));
+        let test_user = |role: &str| User {
+            id: role.to_owned(),
+            role: role.to_owned(),
+            ..User::anonymous()
+        };
+        for (caller, has_grant) in [
+            (None, false),
+            (Some(test_user("visitor")), false),
+            (Some(test_user("scoped-reader")), false),
+            (Some(test_user("order-reader")), true),
+            (Some(User::service("inventory-test")), true),
+        ] {
+            for (path, granted_status) in [
+                ("/api/inventory/orders", StatusCode::OK),
+                ("/api/inventory/orders/PO-001", StatusCode::OK),
+                ("/api/inventory/orders/PO-999", StatusCode::NOT_FOUND),
+            ] {
+                let mut request = Request::builder().uri(path);
+                if let Some(user) = &caller {
+                    request = request.header("x-boss-user", serde_json::to_string(user).unwrap());
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let expected = if has_grant {
+                    granted_status
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(response.status(), expected, "{path} for {caller:?}");
+            }
+        }
     }
 
     // -----------------------------------------------------------------
@@ -756,6 +992,135 @@ mod tests {
     }
 
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn warehouse_status_requires_both_inventory_grants_before_reading() {
+        use boss_policy_client::{
+            Action, Decision, PolicyClient, PolicyClientError, Predicate, Resource, Scope, User,
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum Grant {
+            All,
+            Scoped,
+            Denied,
+            Unavailable,
+        }
+
+        struct WarehousePolicy {
+            part: Grant,
+            purchase_order: Grant,
+        }
+
+        #[async_trait::async_trait]
+        impl PolicyClient for WarehousePolicy {
+            async fn check(
+                &self,
+                user: &User,
+                action: Action,
+                resource: Resource,
+            ) -> Result<Decision, PolicyClientError> {
+                assert_eq!(user.id, "warehouse-reader");
+                assert_eq!(action, Action::Read);
+                let grant = if resource == Resource::part() {
+                    self.part
+                } else {
+                    assert_eq!(resource, Resource::purchase_order());
+                    self.purchase_order
+                };
+                match grant {
+                    Grant::All => Ok(Decision::Allow { scope: Scope::All }),
+                    Grant::Scoped => Ok(Decision::Allow {
+                        scope: Scope::Self_,
+                    }),
+                    Grant::Denied => Ok(Decision::Deny {
+                        reason: "test read denied".into(),
+                    }),
+                    Grant::Unavailable => {
+                        Err(PolicyClientError::Unreachable("test policy outage".into()))
+                    }
+                }
+            }
+
+            async fn scope_predicate(
+                &self,
+                _user: &User,
+                _resource: Resource,
+            ) -> Result<Predicate, PolicyClientError> {
+                panic!("warehouse status asks for read decisions")
+            }
+        }
+
+        let identity = serde_json::to_string(&User {
+            id: "warehouse-reader".into(),
+            role: "warehouse-test".into(),
+            ..User::anonymous()
+        })
+        .unwrap();
+        use Grant::{All, Denied, Scoped, Unavailable};
+        let forbidden = StatusCode::FORBIDDEN;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        for (part, purchase_order, expected) in [
+            (Denied, All, forbidden),
+            (All, Denied, forbidden),
+            (Scoped, All, forbidden),
+            (All, Scoped, forbidden),
+            (Unavailable, All, unavailable),
+            (All, Unavailable, unavailable),
+            (All, All, StatusCode::OK),
+        ] {
+            let inventory = Arc::new(InMemoryInventory::new(
+                vec![test_item("PART-001")],
+                vec![test_po("PO-001")],
+            ));
+            let response = router(InventoryApiState {
+                inventory: inventory.clone(),
+                publisher: None,
+                clients: None,
+                classes_client: None,
+                clock: Arc::new(boss_clock_client::WallClockClient),
+                policy: Arc::new(WarehousePolicy {
+                    part,
+                    purchase_order,
+                }),
+            })
+            .oneshot(
+                Request::builder()
+                    .uri("/api/inventory/warehouse-status")
+                    .header("x-boss-user", identity.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected, "{part:?}, {purchase_order:?}");
+            if expected == unavailable {
+                assert_eq!(
+                    response.headers()[axum::http::header::RETRY_AFTER],
+                    boss_policy_client::POLICY_OUTAGE_RETRY_AFTER_SECS.to_string()
+                );
+            }
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            if expected == StatusCode::OK {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["parts_stock"]["total_skus"], 1);
+                assert_eq!(body["inbound_pos"]["total_open"], 1);
+                assert_eq!(inventory.list_read_counts(), (1, 1));
+            } else {
+                assert_eq!(
+                    inventory.list_read_counts(),
+                    (0, 0),
+                    "{part:?}, {purchase_order:?}"
+                );
+                assert!(serde_json::from_slice::<Value>(&body).is_err());
+                if expected == unavailable {
+                    assert_eq!(body.as_ref(), b"policy-unreachable");
+                }
+            }
+        }
+    }
 
     // Backlog 89cf07d8: a shipping outage — distribution's service,
     // off on the live instance — answered 502 for the whole read, so

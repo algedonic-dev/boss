@@ -1,0 +1,179 @@
+# The factory-loop lifecycle observer's own pod (backlog 7bfa8db1,
+# next_action step 3; designs 89530c55, 38d4db5b Q1, a9365399, b1a57de0
+# and 3c174524).
+#
+# WHAT IT IS FOR. A factory seat runs as its own pod in boss-dev (design
+# b1a57de0 decision 3), launched by a launcher that records the launch.
+# The observer reads each recorded launch's pod from the cluster API and
+# files what it proves — Running, or a stop — to the jobs API's
+# attestation intake, so the record can tell a root that stopped from one
+# nobody has heard from (design 89530c55). The program that does this is
+# boss_jobs' FactoryObserver; this is the process that runs it,
+# `boss-factory-observer` (crates/core/boss-jobs/src/bin/), and the
+# identity and access it runs with.
+#
+# WHAT IT HOLDS, and nothing else:
+#   * its OWN ServiceAccount, boss/factory-observer, whose token it
+#     presents to the cluster API. The Role below lets it `get` pods in
+#     boss-dev: no list, no watch, no other resource, no other namespace,
+#     no write. The program reads one named pod per request
+#     (ApiServerPods), and lists launches from the jobs API, never pods.
+#     resourceNames cannot narrow it further: a seat's pod is named per
+#     invocation, after it is launched.
+#   * the lifecycle observer Secret, boss/lifecycle-observer-credential,
+#     mounted whole, read-only, `optional`, at the directory the jobs
+#     API's own door reads it from (design 38d4db5b Q1: "minted and
+#     rotated into one Secret mounted only by the observer pod" — and by
+#     the jobs API, which compares). It presents `factory-loop.current`.
+#   * NOT the estate machine token (design 89530c55): every agent door
+#     holds that token, the executor's own among them, so an observer
+#     presenting it would not be isolated from the roots it attests. The
+#     jobs machine gate admits the observer credential, presented alone,
+#     on exactly the observer's three operations
+#     (boss_jobs::observer_credential::opens). Pinned by
+#     crates/core/boss-testing/tests/
+#     every_in_cluster_sender_holds_the_machine_token_or_is_named.rs.
+#
+# WHY THE `boss` NAMESPACE AND NOT boss-dev. The Secret is in `boss`, and
+# a pod mounts only Secrets of its own namespace. And in boss-dev the dev
+# session's Role may exec into pods (boss-dev-access.yaml); in `boss` it
+# may only read them. An executor that could exec here could read the
+# observer's credential and its token, and attest its own lifecycle.
+#
+# WHEN THE CREDENTIAL CHANGES. The program reads its credential once, when
+# it is built. The process reads the slot again every ten seconds and,
+# when it changes, stops the program between its cycles and builds it
+# again on the new value (boss_jobs ...::cycle::pod::serve), so a rotation
+# needs no restart of the pod. Until the broker's first mint the slot is
+# empty: the process says so once and builds nothing. As of 2026-12-16
+# nothing is minted and no grant is recorded (next_action step 5, each
+# David's passkey), so this pod waits.
+#
+# ITS IMAGE is the boss image, which carries every workspace binary
+# (infra/oss-quickstart/Dockerfile). The converge pins the tag below to
+# the build already converged when it applies, then sets this
+# Deployment to the build it just made (cluster-deploy-runner.sh, beside
+# the conductor's), so the observer runs the build its source came from.
+#
+# Pins: crates/core/boss-testing/tests/
+# the_factory_observer_reads_only_seat_pods.rs holds the access above.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: factory-observer
+  namespace: boss
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: factory-observer}
+# The pod mounts its token through the projected volume below, and only
+# into the one container that presents it.
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: factory-observer-reads-seat-pods
+  namespace: boss-dev
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: factory-observer}
+rules:
+  # One named pod per read (ApiServerPods). Not list or watch: the
+  # program never lists pods, because a pod never created or already gone
+  # would be missing from a list and look like nothing to watch.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: factory-observer-reads-seat-pods
+  namespace: boss-dev
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: factory-observer}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: factory-observer-reads-seat-pods
+subjects:
+  - kind: ServiceAccount
+    name: factory-observer
+    namespace: boss
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-observer
+  namespace: boss
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: factory-observer}
+spec:
+  # One observer: its program starts one watch per unfinished launch, and
+  # two pods would each file every heartbeat for every root (design
+  # 3c174524 D3 holds one watch per launch within ONE program).
+  replicas: 1
+  selector:
+    matchLabels: {app: factory-observer}
+  # Recreate, not RollingUpdate, for the same reason: a surge pod would
+  # be a second observer for the length of the roll.
+  strategy: {type: Recreate}
+  template:
+    metadata:
+      labels: {app: factory-observer}
+    spec:
+      serviceAccountName: factory-observer
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # SIGTERM stops the program between its cycles once a filing under
+      # way is answered; one request is bounded at five seconds
+      # (OBSERVER_REQUEST_DEADLINE_SECONDS), a round makes at most three.
+      terminationGracePeriodSeconds: 30
+      imagePullSecrets:
+        - {name: forgejo-registry}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1500
+        runAsGroup: 1500
+        # The Secret's files are 0400; fsGroup gives the boss group read.
+        fsGroup: 1500
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: observer
+          # The converge rewrites this tag (see the header).
+          image: 10.20.0.15:3000/david/boss:latest
+          command: ["/usr/local/bin/boss-factory-observer"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: BOSS_JOBS_URL, value: "http://boss-jobs-internal.boss.svc.cluster.local:7900"}
+            - {name: BOSS_OBSERVER_API_SERVER, value: "https://kubernetes.default.svc"}
+            # Where the seats' pods are (design b1a57de0 decision 3).
+            - {name: BOSS_OBSERVER_NAMESPACE, value: boss-dev}
+            - {name: BOSS_OBSERVER_CREDENTIAL_DIR, value: /etc/boss/observer-credential}
+            - {name: RUST_LOG, value: info}
+          volumeMounts:
+            - {name: observer-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+            - {name: observer-credential, mountPath: /etc/boss/observer-credential, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+      volumes:
+        # The pod's own token, CA and namespace at the in-cluster paths
+        # ApiServerPods reads, the token re-read on every request because
+        # the kubelet rotates it in place.
+        - name: observer-api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - downwardAPI:
+                  items: [{path: namespace, fieldRef: {apiVersion: v1, fieldPath: metadata.namespace}}]
+        # WHOLE, never items: or a subPath, which the kubelet never
+        # refreshes, so a rotation reaches the running process. `optional`:
+        # until the converge creates it (empty) the pod still starts, and
+        # waits.
+        - name: observer-credential
+          secret:
+            secretName: lifecycle-observer-credential
+            optional: true
+            defaultMode: 0400

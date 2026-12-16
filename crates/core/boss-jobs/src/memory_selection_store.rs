@@ -160,6 +160,7 @@ impl NativeMemorySelectionStore {
             observed_at,
             scope,
             budget_hour: None,
+            population: None,
         }))
     }
 }

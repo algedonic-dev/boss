@@ -91,6 +91,9 @@ case "$1 $2" in
     cat "$f"; exit 0 ;;
 "get replicas.longhorn.io")
     printf '{"apiVersion":"v1","kind":"List","items":%s}\n' "$(cat "$S/replicas.json")"; exit 0 ;;
+"get cronjobs.batch")
+    [ -f "$S/cronjobs.json" ] || { echo "Error from server (Forbidden): cronjobs.batch is forbidden" >&2; exit 1; }
+    cat "$S/cronjobs.json"; exit 0 ;;
 "get nodes.longhorn.io")
     printf '{"apiVersion":"v1","kind":"List","items":%s}\n' "$(cat "$S/lhnodes.json")"; exit 0 ;;
 "patch volumes.longhorn.io")
@@ -661,6 +664,167 @@ fn the_plan_refuses_a_disk_it_cannot_single_out_and_writes_nothing() {
     v["status"]["robustness"] = json!("degraded");
     l.volume(v);
     l.refused("u-postgres");
+}
+
+// ------------------------------------------- every reason, not the first
+// Backlog c9cd261b: on 2026-12-12 the plan for boss/boss-backups refused at
+// 00:16Z because the volume was detached (ops-request 69d42cb3), and nine
+// hours later, attached by its backup CronJob, the same plan refused the
+// target (26fd4421). The second reason held all along, unsaid.
+
+/// The fixture's volume as boss/boss-backups stands between its backups.
+fn detached() -> Value {
+    let mut v = volume();
+    v["status"]["state"] = json!("detached");
+    v["status"]["robustness"] = json!("unknown");
+    v["status"]["currentNodeID"] = json!("");
+    v["spec"]["nodeID"] = json!("");
+    v["status"]["kubernetesStatus"]["pvcName"] = json!("boss-backups");
+    v
+}
+
+/// boss-pg-backup as infra/cluster/manifests/boss-backup.yaml schedules it,
+/// and a CronJob that mounts another claim.
+fn cronjobs() -> String {
+    let one = |name: &str, schedule: &str, claim: &str| {
+        json!({"apiVersion": "batch/v1", "kind": "CronJob",
+               "metadata": {"name": name, "namespace": "boss"},
+               "spec": {"schedule": schedule, "timeZone": "Etc/UTC",
+                        "jobTemplate": {"spec": {"template": {"spec": {"volumes": [
+                            {"name": "v", "persistentVolumeClaim": {"claimName": claim}}]}}}}}})
+    };
+    json!({"apiVersion": "v1", "kind": "List", "items": [
+        one("boss-pg-backup", "10 9 * * *", "boss-backups"),
+        one("boss-other", "5 1 * * *", "boss-files")]})
+    .to_string()
+}
+
+/// A refusal signs nothing: no byte on stdout, and no hash to approve.
+fn assert_nothing_to_sign(o: &Output) {
+    let out = text(o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(o.stdout.is_empty(), "no plan on stdout: {out}");
+    assert!(!out.contains("plan-sha256"), "no hash to approve: {out}");
+}
+
+#[test]
+fn a_detached_volume_is_told_every_reason_its_move_cannot_run() {
+    let l = Longhorn::new("mvrd-detached-all");
+    l.volume(detached());
+    l.state("cronjobs.json", &cronjobs());
+    // boss-backups' own second reason, and the third that stood behind it
+    // on 2026-12-12: w-4's default disk carries u-scratch's tag too.
+    l.setting("allow-empty-disk-selector-volume", "false");
+    l.state("lhnodes.json", &nodes(&["durable", "postgres"]).to_string());
+    let o = l.run(&["--plan-to-disk", VOL, REP, "u-postgres"], &[]);
+    let out = text(&o);
+    assert_nothing_to_sign(&o);
+    assert!(l.writes().is_empty(), "{:?}", l.writes());
+    let reason = |n: usize| {
+        out.lines()
+            .find(|l| l.contains(&format!("reason {n} of 3 — ")))
+            .unwrap_or_else(|| panic!("reason {n} of 3: {out}"))
+    };
+    assert!(
+        reason(1).contains("is detached, not attached")
+            && reason(1).contains("cronjob boss/boss-pg-backup, schedule '10 9 * * *' Etc/UTC")
+            && !reason(1).contains("boss-other"),
+        "the attachment, and who attaches it when: {out}"
+    );
+    assert!(
+        reason(1).contains(&format!("{} bytes", 20 * GIB)) && reason(1).contains("waits 3s"),
+        "what the rebuild copies beside the wait it is given: {out}"
+    );
+    assert!(
+        reason(2).contains("would be stranded") && reason(2).contains("plan-a-volume-placement"),
+        "the door that signs a DISK selector: {out}"
+    );
+    assert!(
+        reason(3).contains("admits other disks") && reason(3).contains(W1_DISK),
+        "{out}"
+    );
+    // Longhorn reports no robustness for a detached volume: that is the
+    // first reason again, not a fourth.
+    assert!(
+        !out.contains("reads robustness") && out.contains("not judged: robustness"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_plan_refused_only_for_detachment_says_so_and_is_not_approvable() {
+    let l = Longhorn::new("mvrd-detached-only");
+    let (_, hash) = l.plan();
+    l.volume(detached());
+    l.state("cronjobs.json", &cronjobs());
+    let o = l.run(&["--plan-to-disk", VOL, REP, "u-postgres"], &[]);
+    let out = text(&o);
+    assert_nothing_to_sign(&o);
+    assert!(
+        out.contains("is detached, not attached")
+            && !out.contains("reason 1 of")
+            && out.contains("not judged: robustness")
+            && out.contains("every bound not named above was judged in the same read and holds"),
+        "{out}"
+    );
+    // The write, handed a hash signed while the volume was attached.
+    let before = std::fs::read_to_string(l.dir.join("argv")).expect("argv");
+    let o = l.run(&["--to-disk", VOL, REP, "u-postgres", &hash], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(78), "{out}");
+    assert!(out.contains("is detached, not attached"), "{out}");
+    assert!(l.writes().is_empty(), "{:?}", l.writes());
+    let after = std::fs::read_to_string(l.dir.join("argv")).expect("argv");
+    assert!(
+        !after[before.len()..].contains("cronjobs"),
+        "the write stops at its first refusal and gathers nothing: {after}"
+    );
+}
+
+#[test]
+fn an_unread_schedule_is_said_and_never_a_plan() {
+    // Refused at the door, then read with nothing mounting the claim.
+    for (name, jobs, want) in [
+        ("mvrd-cron-unread", None, "was not read"),
+        (
+            "mvrd-cron-none",
+            Some(json!({"kind": "List", "items": []}).to_string()),
+            "no CronJob in boss mounts boss-backups",
+        ),
+    ] {
+        let l = Longhorn::new(name);
+        l.volume(detached());
+        if let Some(j) = jobs {
+            l.state("cronjobs.json", &j);
+        }
+        let o = l.run(&["--plan-to-disk", VOL, REP, "u-postgres"], &[]);
+        assert_nothing_to_sign(&o);
+        assert!(text(&o).contains(want), "{name}: {}", text(&o));
+    }
+}
+
+#[test]
+fn a_bound_that_could_not_be_read_rides_the_refusal_it_follows() {
+    let l = Longhorn::new("mvrd-detached-unread");
+    l.volume(detached());
+    let mut n = nodes(&[]);
+    n[3]["status"]["diskStatus"]["u-postgres"]["diskUUID"] = Value::Null;
+    l.state("lhnodes.json", &n.to_string());
+    let o = l.run(&["--plan-to-disk", VOL, REP, "u-postgres"], &[]);
+    let out = text(&o);
+    assert_nothing_to_sign(&o);
+    assert!(
+        out.contains("is detached, not attached")
+            && out.contains("not judged: ")
+            && out.contains("no diskUUID for u-postgres")
+            && out.contains("and every bound after it"),
+        "{out}"
+    );
+    // The control: attached, the same read is CANNOT ANSWER as before.
+    l.volume(volume());
+    let o = l.run(&["--plan-to-disk", VOL, REP, "u-postgres"], &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("CANNOT ANSWER"), "{}", text(&o));
 }
 
 #[test]

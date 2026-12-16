@@ -9,8 +9,10 @@
 # Why a class at all: Longhorn places a volume whose class names no disk
 # selector on ANY schedulable disk, so once a scratch disk exists a
 # durable volume's next replica could land there. A selector is how a
-# volume says where it may live, and this class is that selector for
-# every durable claim made from here on.
+# volume says where it may live, and this class is that selector for a
+# durable claim whose three copies stand on three nodes. A claim that
+# keeps two copies on the data node (plan A) is cut from
+# longhorn-durable-pair instead.
 #
 # WHAT IT DOES NOT DO YET. No claim names it in this car: the durable
 # claims alive today were made from `longhorn`, a claim's class is

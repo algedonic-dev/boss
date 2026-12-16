@@ -9,25 +9,47 @@
 # asked for on 88b35891 and ordered on 2026-11-07 ~02:00Z). run.sh's
 # gate-disk guard refuses every gate whose runs directory has no
 # /gate-runs/.gate-volume — the marker a proof Job writes once it has
-# SHOWN the claim `gate` is one filesystem that is not the install disk's
-# EPHEMERAL. The only proof ever run (52ea56ac, 2026-09-30) was a Job made
+# SHOWN the node's gate claim is one filesystem that is not the install
+# disk's EPHEMERAL (or, for a shared-scratch host, that it is — below).
+# The only proof ever run (52ea56ac, 2026-09-30) was a Job made
 # by hand from a run, so moving w-1's gate volume onto a new disk would
 # have stopped every gate with no door to start them again. The Job is
 # now infra/gate-runner/gate-volume-proof.yaml; this script applies it
 # through the forge's ops_kubectl door, waits, prints the pod's WHOLE log,
 # and judges it.
 #
+# THE NODE'S CLAIM AND DISK KIND ARE ITS GATE HOST ROW (design f0a10a23
+# D1, backlog 739d417d). infra/platform/stations/gates.toml declares one
+# `[[station.gate_hosts]]` row per node that runs gates — node, claim,
+# bays, disk — and this verb reads the named node's row there and fills
+# its claim and kind into the Job. Never a parameter: the kind's one home
+# is that row (CLAUDE.md §9a), and a packet that could pick it could pick
+# which judgement its volume gets through a door with no passkey. A
+# `dedicated` host (w-1's gate drive) is proven OFF the node's EPHEMERAL;
+# a `shared-scratch` host (w-4's directory on its build scratch, David's
+# option A of 2026-12-09) is proven ON it, which is what run.sh's
+# shared-scratch guard compares (car 4); the marker names the kind
+# (review 04c0bcca F2). A node with no row runs no gate, so it has
+# nothing to prove and is refused before any door opens.
+#
 # THE BOUNDS, each a read, all before the one write (exit 78, nothing
 # created):
 #   - the node is one DNS label, a talos-worker the estate registry
 #     declares once, and the cluster agrees (cluster-node-lib.sh) — a
 #     control plane is refused before any door opens;
+#   - gates.toml declares exactly one gate host row for the node, whose
+#     claim is one claim name and whose disk is dedicated or
+#     shared-scratch — refused before any door opens;
 #   - the node is not cordoned (the proof's pod could not be scheduled);
-#   - claim boss-dev/gate exists and is Bound, and its PersistentVolume's
-#     node affinity names this node;
-#   - no gate is in flight: no pod in boss-dev that is not Succeeded or
-#     Failed mounts the claim (a gate, its seed refresh), and no Job
-#     labelled app=gate-runner is unfinished (admitted, no pod yet). A
+#   - the row's claim exists in boss-dev and is Bound, and its
+#     PersistentVolume's node affinity names this node;
+#   - no gate is in flight on that claim: no pod in boss-dev that is not
+#     Succeeded or Failed mounts it (a gate, its seed refresh), and there
+#     is no unfinished Job labelled app=gate-runner whose pod template
+#     (spec.template.spec.volumes) mounts the row's claim, with or without
+#     a pod yet. A gate bound to a host names that host's claim
+#     there and an unbound one names `gate` (gate/node_binding.rs), so
+#     another host's gates do not hold this proof (backlog d722f34f). A
 #     proof beside a running gate would race a workspace on the volume it
 #     is judging; the volume move holds gate launches first;
 #   - no UNFINISHED Job named gate-volume-proof stands in boss-dev: one
@@ -51,10 +73,11 @@
 # THE EFFECT IS READ BACK THROUGH THE PROOF'S OWN LOG, and judged here
 # again rather than trusted: the Job must be Complete, its pod must have
 # exited 0 ON THIS NODE, the log must carry one devices line whose seed
-# and runs devices are equal and not EPHEMERAL's, one PROOF-OK line, and
-# one marker line naming this node and that device. Only then is the line
-# the verb file declares as `effect` printed. Anything else is FAILED,
-# with the log already printed above it.
+# and runs devices are equal and not EPHEMERAL's (dedicated) or
+# EPHEMERAL's (shared-scratch), one PROOF-OK line, and one marker line
+# naming this node, the row's disk kind and that device. Only then is the
+# line the verb file declares as `effect` printed. Anything else is
+# FAILED, with the log already printed above it.
 #
 # Exit 78 is a refusal (nothing was created); exit 1 a proof that failed,
 # a Job that never ran, or a cluster that could not be read.
@@ -68,10 +91,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/../lib/jq.sh"
 
 NS=boss-dev
-CLAIM=gate
 JOB=gate-volume-proof
 MANIFEST="$HERE/../gate-runner/gate-volume-proof.yaml"
 RUNNER="$HERE/../gate-runner/gate-runner.yaml"
+GATES="$HERE/../platform/stations/gates.toml"
 POLL_S=5
 MARGIN_S=60
 # Consecutive polls that could not read the cluster before the wait
@@ -99,6 +122,10 @@ TTL="$(sed -n 's/^  ttlSecondsAfterFinished: *//p' "$MANIFEST")"
     || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_NODE — the node it would be pinned to cannot be filled in"
 [ "$(grep -v '^ *#' "$MANIFEST" | grep -c '[$]GATE_PROOF_IMAGE')" = 1 ] \
     || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_IMAGE — the gate's image cannot be filled in"
+[ "$(grep -v '^ *#' "$MANIFEST" | grep -c '[$]GATE_PROOF_CLAIM')" = 1 ] \
+    || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_CLAIM — the node's gate claim cannot be filled in"
+[ "$(grep -v '^ *#' "$MANIFEST" | grep -c '[$]GATE_PROOF_DISK')" = 1 ] \
+    || node_refuse "the proof manifest does not carry exactly one code line naming GATE_PROOF_DISK — the node's disk kind cannot be filled in"
 # THE GATE'S IMAGE, READ WHERE THE GATE NAMES IT (backlog dafb35b4). The
 # proof must run in the image the gate runs in — resident on the build
 # node, the gate's coreutils — and gate-runner.yaml spells it once, on the
@@ -116,9 +143,58 @@ GATE_IMAGE="$(awk '
 [ "$(printf '%s\n' "$GATE_IMAGE" | wc -l)" = 1 ] \
     && [[ "$GATE_IMAGE" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$ ]] \
     || node_refuse "infra/gate-runner/gate-runner.yaml does not name the gate's image as one reference on the line after its one '- name: gate' (read: '$(printf '%s' "$GATE_IMAGE" | tr '\n' ' ')') — the proof would not run in the gate's image"
-# The node is one DNS label (node_check_id) and the image matched the
-# pattern above (no '|', '&' or '\'), so both are safe inside sed.
-sed -e "s/[$]GATE_PROOF_NODE/$NODE/g" -e "s|[$]GATE_PROOF_IMAGE|$GATE_IMAGE|g" "$MANIFEST" > "$WORK/job.yaml"
+# THE NODE'S GATE HOST ROW, read as the seed loader reads it: TOML, every
+# [[station]]'s gate_hosts (crates/core/boss-jobs/src/seed_loader.rs,
+# GateHostToml), never a pattern over the text, whose keys may come in
+# any order. Exactly one row naming the node, a claim that is one claim
+# name and a kind this proof knows how to judge — or refused, nothing
+# opened.
+G=infra/platform/stations/gates.toml
+[ -r "$GATES" ] \
+    || node_refuse "this checkout carries no $G — $NODE's gate host row, which names its claim and disk kind, cannot be read"
+python3 -c 'import tomllib' 2>/dev/null \
+    || node_fail "python3 with tomllib (3.11+) is not on this box — $G cannot be read, and nothing was created"
+ROW="$(python3 -I -B -c '
+import sys, tomllib
+path, node = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "rb") as f:
+        doc = tomllib.load(f)
+except (OSError, tomllib.TOMLDecodeError) as e:
+    print(f"does not parse: {e}")
+    sys.exit(2)
+stations = doc.get("station", [])
+rows = [h for s in (stations if isinstance(stations, list) else []) if isinstance(s, dict)
+        for h in (s.get("gate_hosts") if isinstance(s.get("gate_hosts"), list) else [])
+        if isinstance(h, dict) and h.get("node") == node]
+if len(rows) != 1:
+    print(len(rows))
+    sys.exit(3)
+claim, disk = rows[0].get("claim"), rows[0].get("disk")
+claim = claim if isinstance(claim, str) else ""
+disk = disk if isinstance(disk, str) else ""
+print(f"{claim}|{disk}")
+' "$GATES" "$NODE" 2>&1)"
+rc=$?
+case "$rc" in
+    0) ;;
+    3) node_refuse "$G declares $ROW gate host rows for $NODE, not one — a node runs gates only where one [[station.gate_hosts]] row names it (design f0a10a23 D1), so there is no claim or disk kind to prove" ;;
+    *) node_refuse "$G could not be read for $NODE's gate host row: $(printf '%s' "$ROW" | tr '\n' ' ' | cut -c1-300)" ;;
+esac
+[ "$(printf '%s\n' "$ROW" | wc -l)" = 1 ] \
+    || node_refuse "$G: $NODE's gate host row does not read as one claim and one disk kind"
+IFS='|' read -r CLAIM DISK <<< "$ROW"
+[[ "$CLAIM" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+    || node_refuse "$G: $NODE's gate host row names the claim '$CLAIM', which is not one claim name"
+case "$DISK" in
+    dedicated | shared-scratch) ;;
+    *) node_refuse "$G: $NODE's gate host row names the disk kind '$DISK', not dedicated or shared-scratch — the two kinds this proof knows how to judge" ;;
+esac
+# The node and the claim are each one DNS label, the kind one of two
+# words, and the image matched the pattern above (no '|', '&' or '\'), so
+# all four are safe inside sed.
+sed -e "s/[$]GATE_PROOF_NODE/$NODE/g" -e "s|[$]GATE_PROOF_IMAGE|$GATE_IMAGE|g" \
+    -e "s/[$]GATE_PROOF_CLAIM/$CLAIM/g" -e "s/[$]GATE_PROOF_DISK/$DISK/g" "$MANIFEST" > "$WORK/job.yaml"
 WAIT_S=$((DEADLINE + MARGIN_S))
 
 # --- the node -----------------------------------------------------------
@@ -164,12 +240,18 @@ kget "$WORK/pods.json" pods -n "$NS" -o json \
     || node_fail "could not list the pods in $NS: $(words "$WORK/k.err")— nothing was created"
 kget "$WORK/gatejobs.json" jobs -n "$NS" -l app=gate-runner -o json \
     || node_fail "could not list the gate Jobs in $NS: $(words "$WORK/k.err")— nothing was created"
+# A gate Job counts on the claim its pod template mounts, as a pod does on
+# its own: one admitted with no pod yet names its claim there. Counting
+# every unfinished gate Job refused the proof of a NEW host while another
+# host's bays worked, which with the gate queue at its floor is always
+# (ops-request 7a3109ce: w-4 refused on three w-1 gates; backlog d722f34f).
 if ! jq_doc_file "$WORK/pods.json" || ! jq_doc_file "$WORK/gatejobs.json" \
         || ! busy="$(jq -r -n --arg c "$CLAIM" --slurpfile p "$WORK/pods.json" --slurpfile j "$WORK/gatejobs.json" '
             [ ($p[0].items[] | select((.status.phase // "") != "Succeeded" and (.status.phase // "") != "Failed")
                 | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName? == $c))
                 | "pod \(.metadata.name) (\(.status.phase // "no phase")\(if .spec.nodeName then " on " + .spec.nodeName else "" end))"),
               ($j[0].items[] | select(([.status.conditions[]? | select((.type == "Complete" or .type == "Failed") and .status == "True")] | length) == 0)
+                | select(any(.spec.template.spec.volumes[]?; .persistentVolumeClaim.claimName? == $c))
                 | "gate Job \(.metadata.name) (unfinished, active \(.status.active // 0))") ] | join("; ")' 2> "$WORK/busy.err")"; then
     node_fail "the pod and Job lists of $NS would not parse ($(words "$WORK/busy.err")) — nothing was created"
 fi
@@ -241,7 +323,7 @@ if jq_doc_file "$WORK/old.json"; then
 fi
 
 # --- the one write ------------------------------------------------------
-echo "$ME: every bound holds — $NODE is a talos-worker at $NODE_ADDRESS, not cordoned; claim $NS/$CLAIM is Bound to $PV ($PV_PATH) on $NODE; no gate in flight on it; no proof running ($STOOD). Creating Job $NS/$JOB from infra/gate-runner/gate-volume-proof.yaml, pinned to $NODE."
+echo "$ME: every bound holds — $NODE is a talos-worker at $NODE_ADDRESS, not cordoned; gate host row $NODE (claim $CLAIM, disk $DISK) in $G; claim $NS/$CLAIM is Bound to $PV ($PV_PATH) on $NODE; no gate in flight on it; no proof running ($STOOD). Creating Job $NS/$JOB from infra/gate-runner/gate-volume-proof.yaml, pinned to $NODE."
 echo "$ME: the proof runs in the gate's image $GATE_IMAGE, read from infra/gate-runner/gate-runner.yaml"
 read -r -a KI <<< "$(ops_kubectl --stdin)"
 if ! "${KI[@]}" create -f - -n "$NS" -o json --request-timeout=30s \
@@ -313,6 +395,7 @@ devices="$(sed -n 's/^gate-volume-proof: devices gate-seed=\([0-9][0-9]*\) gate-
 read -r d_seed d_runs d_eph extra <<< "$devices"
 marker="$(sed -n 's|^gate-volume-proof: marker /gate-runs/\.gate-volume reads: \(proven .*\)$|\1|p' "$LOG")"
 m_node="$(printf '%s\n' "$marker" | sed -n 's/^proven [^ ]* node=\([^ ]*\) .*/\1/p')"
+m_disk="$(printf '%s\n' "$marker" | sed -n 's/^proven [^ ]* node=[^ ]* disk=\([^ ]*\) .*/\1/p')"
 m_dev="$(printf '%s\n' "$marker" | sed -n 's/.* device=\([0-9][0-9]*\) .*/\1/p')"
 if [ "${EXIT_CODE:-unread}" != 0 ]; then
     reason="the Job says Complete but its pod's exit code reads '${EXIT_CODE:-unread}'"
@@ -322,14 +405,18 @@ elif [ "$(printf '%s\n' "$devices" | grep -c .)" != 1 ] || [ -n "${extra:-}" ]; 
     reason="its log does not carry exactly one devices line"
 elif [ "$d_seed" != "$d_runs" ]; then
     reason="its log reads the seed on device $d_seed and the runs directory on device $d_runs"
-elif [ "$d_runs" = "$d_eph" ]; then
+elif [ "$DISK" = dedicated ] && [ "$d_runs" = "$d_eph" ]; then
     reason="its log reads the runs directory on EPHEMERAL's device ($d_eph)"
+elif [ "$DISK" = shared-scratch ] && [ "$d_runs" != "$d_eph" ]; then
+    reason="its log reads the runs directory on device $d_runs, not the node's scratch filesystem, EPHEMERAL's ($d_eph), where a shared-scratch gate directory lives"
 elif [ "$(grep -c '^gate-volume-proof: PROOF-OK: ' "$LOG")" != 1 ]; then
     reason="its log does not carry exactly one PROOF-OK line"
 elif [ "$(printf '%s\n' "$marker" | grep -c .)" != 1 ]; then
     reason="its log does not read the marker /gate-runs/.gate-volume back exactly once"
 elif [ "$m_node" != "$NODE" ]; then
     reason="the marker it read back names node '${m_node:-none}', not $NODE"
+elif [ "$m_disk" != "$DISK" ]; then
+    reason="the marker it read back names disk '${m_disk:-none}', not $NODE's gate host row's $DISK"
 elif [ "$m_dev" != "$d_runs" ]; then
     reason="the marker it read back names device '${m_dev:-none}', not the runs directory's $d_runs"
 fi

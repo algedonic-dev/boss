@@ -8,11 +8,17 @@
 //! names exactly the original it replaced. One that does not (a deleted
 //! value dressed as a reference, a second key moved unlisted) is applied,
 //! because the log cannot change, but counted and warned by name, never
-//! passed in silence.
+//! passed in silence. And a reference whose hash is right still names
+//! nothing if its file was never stored, so the replay reads each moved
+//! file back from the store it is given, and counts what it could not
+//! read as unknown (backlog 065b9d3c).
 
 use boss_core::{
     actor::ActorId,
-    evidence::{Encoding, EvidenceRef, JSON_MIME, sha256_hex},
+    evidence::{
+        Encoding, EvidenceRef, EvidenceStore, GetRefusal, JSON_MIME, PutRefusal, Stored,
+        externalise_json, sha256_hex,
+    },
     job::{Job, JobStatus, Priority, Subject},
     publisher::EventStamp,
 };
@@ -123,6 +129,14 @@ async fn an_externalisation_replays_to_its_row_and_each_reference_names_its_orig
         report.to_string().contains("externalisations_unverified=0"),
         "{report}"
     );
+    // Given no file store, the replay read no file, and says so: the
+    // references judged true against the log, which is not the same as
+    // their files existing (backlog 065b9d3c).
+    assert_eq!(report.externalisations_unread, 1, "{report}");
+    assert!(
+        report.to_string().contains("externalisations_unread=1"),
+        "{report}"
+    );
 
     // The original is still in the log, byte for byte, and it is the
     // bytes the reference names.
@@ -214,4 +228,102 @@ async fn an_externalisation_that_changes_the_job_owner_is_unverified() {
         changed,
         "the immutable event is still replayed and its disagreement is counted"
     );
+}
+
+/// The file store in memory: what it holds, and whether it answers.
+#[derive(Default)]
+struct Files {
+    held: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<u8>>>,
+    dark: bool,
+}
+
+#[async_trait::async_trait]
+impl EvidenceStore for Files {
+    async fn put(&self, bytes: &[u8], _: &str) -> Result<Stored, PutRefusal> {
+        let file_id = uuid::Uuid::new_v4();
+        self.held.lock().unwrap().insert(file_id, bytes.to_vec());
+        Ok(Stored {
+            file_id,
+            sha256: sha256_hex(bytes),
+            size_bytes: bytes.len() as u64,
+        })
+    }
+    async fn get(&self, file_id: uuid::Uuid) -> Result<Vec<u8>, GetRefusal> {
+        if self.dark {
+            return Err(GetRefusal::Unreadable("GET /api/files -> 503".into()));
+        }
+        self.held
+            .lock()
+            .unwrap()
+            .get(&file_id)
+            .cloned()
+            .ok_or_else(|| GetRefusal::Absent("GET /api/files -> 404".into()))
+    }
+}
+
+/// Backlog 065b9d3c: each reference below names its original's bytes
+/// exactly, so the log alone judges all three kept. Only a read of the
+/// store tells the stored one from a file never stored and a file that
+/// holds other bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_given_the_store_reads_each_moved_file_back() {
+    let db = boss_testing::TestDb::new().await;
+    let jobs = PgJobs::new(db.pool.clone());
+    let files = Files::default();
+    let mut rows = Vec::new();
+    for fault in ["stored", "never stored", "other bytes"] {
+        let job = open(
+            &jobs,
+            json!({"receipt": format!("{fault} {}", "r".repeat(80_000))}),
+        )
+        .await;
+        drain(&db.pool).await;
+        let live = stored(&jobs, &job).await;
+        let mut shrunk = live.clone();
+        shrunk.metadata["receipt"] = match fault {
+            "never stored" => reference_to(&live.metadata["receipt"]),
+            _ => {
+                let kept = externalise_json(&files, &live.metadata["receipt"])
+                    .await
+                    .unwrap();
+                if fault == "other bytes" {
+                    files
+                        .held
+                        .lock()
+                        .unwrap()
+                        .insert(kept.file_id, b"\"not the original\"".to_vec());
+                }
+                kept.to_value()
+            }
+        };
+        record_externalisation(&db.pool, &shrunk, &["receipt"]).await;
+        rows.push((job, shrunk));
+    }
+
+    let report = boss_jobs::rebuild_jobs_and_steps_reading(&db.pool, Some(&files))
+        .await
+        .expect("rebuild");
+    assert_eq!(
+        report.externalisations_unverified, 2,
+        "the file never stored and the file holding other bytes: {report}"
+    );
+    assert_eq!(report.externalisations_unread, 0, "{report}");
+    for (job, shrunk) in &rows {
+        assert_eq!(
+            stored(&jobs, job).await.metadata,
+            shrunk.metadata,
+            "applied, because the log cannot change, and counted"
+        );
+    }
+
+    // A store that does not answer proves nothing either way.
+    let dark = Files {
+        dark: true,
+        ..Files::default()
+    };
+    let report = boss_jobs::rebuild_jobs_and_steps_reading(&db.pool, Some(&dark))
+        .await
+        .expect("rebuild");
+    assert_eq!(report.externalisations_unverified, 0, "{report}");
+    assert_eq!(report.externalisations_unread, 3, "{report}");
 }

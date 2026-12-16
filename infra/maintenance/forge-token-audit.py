@@ -4,10 +4,18 @@
 Reads `infra/platform/forge-tokens.toml`, the Forgejo SQLite database, and —
 when configured — the credentials registry (`GET /api/credentials` on the jobs
 API), and prints what disagrees. NEVER deletes a token and never reads one:
-the hash and salt columns are excluded by name, and the only credential-shaped
-value printed is `token_last_eight`, which is what Forgejo's own UI shows. The
-registry side is values-free by construction — its rows carry storage
+the hash and salt columns are excluded by name, and so is `token_last_eight`,
+because the last eight characters of a token are part of it. A token is named
+by its forge name and its forge id, which identify it and are no part of it.
+The registry side is values-free by construction — its rows carry storage
 locations, never contents.
+
+NO SUFFIX (backlog 0d9a9b86, design c55a1862 D4, held finding B6). Until
+2026-12-08 the two findings for an unclaimed token printed "ends <its last
+eight>", read off the column the forge shows only to its admin; this run's
+output reaches the journal and its maintenance record, which every reader of
+the log can read for the token's whole life. The column is not selected at
+all, so no branch below can print it.
 
 Exit codes follow the maintenance-check convention (see
 infra/boss-audit-integrity-check.service): 0 clean, 2 drift found, 1 could not
@@ -52,9 +60,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised on older interpreters
     tomllib = None
 
-SAFE_COLUMNS = ("id", "name", "scope", "created_unix", "updated_unix",
-                "token_last_eight")
-FORBIDDEN = {"token_hash", "token_salt"}
+SAFE_COLUMNS = ("id", "name", "scope", "created_unix", "updated_unix")
+FORBIDDEN = {"token_hash", "token_salt", "token_last_eight"}
 
 
 def when(v):
@@ -156,10 +163,10 @@ def audit(declared, live, stale_days, now):
         if d is None:
             findings.append((
                 "UNDECLARED",
-                "token %r (%s, ends %s) exists on the forge and is in no declaration. "
-                "Either declare its consumer or delete it — an unattributable "
-                "credential is one nobody dares revoke."
-                % (name, t.get("scope") or "no scope", t.get("token_last_eight")),
+                "token %r (forge id %s, %s) exists on the forge and is in no "
+                "declaration. Either declare its consumer or delete it — an "
+                "unattributable credential is one nobody dares revoke."
+                % (name, t.get("id"), t.get("scope") or "no scope"),
             ))
             continue
         if (d.get("scope") or "") != (t.get("scope") or ""):
@@ -363,11 +370,11 @@ def audit_registry(registry, live, user):
         if not owners:
             findings.append((
                 "REG-UNDECLARED",
-                "token %r (%s, ends %s) exists on the forge and matches no "
+                "token %r (forge id %s, %s) exists on the forge and matches no "
                 "credentials-registry row. Scope questions about it are "
                 "experiments, not lookups — register it (GET /api/credentials "
                 "is the reader) or delete it."
-                % (name, t.get("scope") or "no scope", t.get("token_last_eight")),
+                % (name, t.get("id"), t.get("scope") or "no scope"),
             ))
             continue
         # Longest id wins: `boss-dev-forge-token-x` must credit the row

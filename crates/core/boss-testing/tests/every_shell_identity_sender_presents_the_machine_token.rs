@@ -199,7 +199,9 @@ fn every_shell_identity_sender_presents_the_machine_token() {
             *signs
                 && !*presents
                 && !listed(rel)
-                && !TOKENLESS_PROBES.iter().any(|site| site.file == rel)
+                && !PROBES_WITHOUT_ESTATE_TOKEN
+                    .iter()
+                    .any(|site| site.file == rel)
         })
         .map(|(rel, _, _)| rel.as_str())
         .collect();
@@ -740,15 +742,24 @@ const fn site(file: &'static str, needle: &'static str, sends: usize, why: &'sta
     }
 }
 
-/// A negative probe must reach the estate without its credential; otherwise
-/// it measures an accepted request and cannot prove the refusal it claims.
-/// One declaration feeds the file scan and the bounded per-command roster.
-const TOKENLESS_PROBES: &[Site] = &[site(
-    "infra/ops/machine-gate-refuses-tokenless.sh",
-    "\"${BOSS_JOBS_URL%/}/api/jobs?limit=1\"",
-    1,
-    "2710c8fc: the enforcing car's negative probe must present no machine token and receive401; its own fixture pins the empty header, disabled curl config, valid synthetic identity and exact status",
-)];
+/// Probes whose result requires the estate token to be absent. A
+/// negative probe measures refusal. The reader deposit measures
+/// the supplied reader credential's slot. The file scan and the
+/// bounded per-command check use the same entries.
+const PROBES_WITHOUT_ESTATE_TOKEN: &[Site] = &[
+    site(
+        "infra/ops/machine-gate-refuses-tokenless.sh",
+        "\"${BOSS_JOBS_URL%/}/api/jobs?limit=1\"",
+        1,
+        "2710c8fc: the enforcing car's negative probe must present no machine token and receive 401; its own fixture pins the empty header, disabled curl config, valid synthetic identity and exact status",
+    ),
+    site(
+        "infra/forge/probe-reader-deposit.sh",
+        "-H \"$READER_HDR\"",
+        1,
+        "39bae465 Q7: the accepts check carries the reader value as its sole credential alongside the depositor's asserted audit identity",
+    ),
+];
 
 /// Sends that do not go to a gated service port: another party's API, a
 /// download, a registry, a local stack, or a path the gate exempts.
@@ -832,10 +843,10 @@ const NOT_THE_ESTATE: &[Site] = &[
         "the jobs health path, which every gate exempts for GET by exact path; the watchdog must owe nothing to a token",
     ),
     site(
-        "infra/forge/probe-reader-deposit.sh",
-        "-H \"$READER_HDR\"",
+        "infra/forge/cluster-deploy-lib.sh",
+        "\"$url/api/jobs/health\"",
         1,
-        "asks each gate about the PROBE READER's value through the value door (its one rostered caller), never the estate token",
+        "the existing exempt jobs health GET on the rolled instance's own LAN Service; recovery observation needs no token",
     ),
     site(
         "infra/forge/probe-bin/boss-gateway-read",
@@ -1568,7 +1579,7 @@ fn stamps(reader: &Reader, command: &str) -> usize {
 fn roster() -> impl Iterator<Item = &'static Site> {
     NOT_THE_ESTATE
         .iter()
-        .chain(TOKENLESS_PROBES)
+        .chain(PROBES_WITHOUT_ESTATE_TOKEN)
         .chain(NOT_A_SEND)
         .chain(OWED)
 }
@@ -1602,7 +1613,7 @@ fn unstamped_sends(root: &Path) -> (Vec<String>, Vec<String>) {
             if stamped > 0
                 && let Some(out) = NOT_THE_ESTATE
                     .iter()
-                    .chain(TOKENLESS_PROBES)
+                    .chain(PROBES_WITHOUT_ESTATE_TOKEN)
                     .find(|s| s.file == rel && command.contains(s.needle))
             {
                 refused.push(format!(
@@ -1916,11 +1927,11 @@ fn an_unstamped_send_is_refused_however_it_is_spelled() {
     );
 }
 
-/// A request the roster requires to be tokenless stays tokenless: an
-/// external request must not leak it and a negative probe must not carry it.
+/// An external request or a probe that measures without the estate
+/// token must stay free of the estate credential.
 #[test]
 fn a_rostered_tokenless_request_may_not_carry_the_header() {
-    for entry in [&NOT_THE_ESTATE[0], &TOKENLESS_PROBES[0]] {
+    for entry in std::iter::once(&NOT_THE_ESTATE[0]).chain(PROBES_WITHOUT_ESTATE_TOKEN) {
         let root = boss_testing::scratch_dir("per-site-token-leaves");
         std::fs::create_dir_all(root.join(entry.file).parent().unwrap()).unwrap();
         let head = "#!/usr/bin/env bash\nmachine_token_header MT_HDR \"$BASE\" || MT_HDR=\"\"\n";

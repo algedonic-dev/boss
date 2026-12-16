@@ -7,17 +7,32 @@ owning_team = "platform"
 description = "Meta-kind: every Workflow in the registry is authored by a Job of this kind. The terminal `workflow-publish` step writes the spec into the registry and emits `jobs.kind.published` into audit_log. See docs/architecture-decisions.md (Jobs, Workflows, Steps)."
 metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", department = "it", owner_role = "platform-admin" }
 
+# WHERE IT STANDS (backlog baac0b65, T6 of the station tree; the third of
+# the four rows sweep 1 of design c0ae096f moved into engineering).
+# author, validate, approve and publish declare `at` the id of
+# engineering's `design` station, the stage of "drafting design docs,
+# workflow design and protocol experiments", titled "drafting and
+# deciding designs and protocols" (design.toml). Placement only: who
+# claims a step is still its `authority_role`. The old `department` key
+# stays beside `owner` because the department join still reads it
+# (boss_jobs::department::kinds_declaring, behind
+# GET /api/jobs?department=). This row is held
+# (infra/platform/workflow-holds/workflow-design.toml), so the placement
+# goes live at the platform owner's signed publish, never a drift publish.
+
 [[workflow.step]]
 title = "author"
 kind = "task"
 ready_when = "true"
 title_template = "Author WorkflowSpec"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 
 [[workflow.step]]
 title = "validate"
 kind = "task"
 ready_when = "steps.author.done"
 title_template = "Validate spec"
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 # The next step is a sign-off, and required metadata is checked at
 # COMPLETION — so the constraint that guarantees the approver has
 # something to read lives HERE, not there. Phase 4 of the viability
@@ -38,7 +53,7 @@ sign_offs_required = ["workflow-approver"]
 # the step declares otherwise, so that promise was unreachable through
 # the surface the approver decides on (backlog da322e8f, 2026-09-23,
 # found on page-audit's review).
-metadata_defaults = { authority_role = "workflow-approver", changes_requested_completes = true }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", authority_role = "workflow-approver", changes_requested_completes = true }
 
 [[workflow.step]]
 title = "publish"
@@ -58,6 +73,7 @@ kind = "workflow-publish"
 ready_when = "steps.approve.done AND steps.approve.metadata.decision = \"approved\""
 title_template = "Publish to registry"
 terminal = { outcome = "published" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
 # The kind requires the spec at done ("Full WorkflowSpec blob to
 # publish"); declared so the step's contract is whole wherever it is
 # read, since this kind has no surface of its own and the step page

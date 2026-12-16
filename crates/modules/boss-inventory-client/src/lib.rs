@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use boss_core::http_client::{self, HttpClientError, ServiceLabel};
+use boss_policy_client::User;
 use serde::{Deserialize, Serialize};
 
 /// Service-name marker for the shared [`HttpClientError`]. Keeps the
@@ -38,8 +39,10 @@ pub trait InventoryClient: Send + Sync {
     /// Stock levels for the requested SKUs. SKUs absent from inventory
     /// are omitted — callers detect "part not stocked" by diffing the
     /// requested list against the returned list.
+    /// Inventory judges the existing request caller's part-read grant.
     async fn parts_stock_by_skus(
         &self,
+        caller: &User,
         skus: &[String],
     ) -> Result<Vec<PartStockLevel>, InventoryClientError>;
 }
@@ -60,6 +63,7 @@ impl ReqwestInventoryClient {
 impl InventoryClient for ReqwestInventoryClient {
     async fn parts_stock_by_skus(
         &self,
+        caller: &User,
         skus: &[String],
     ) -> Result<Vec<PartStockLevel>, InventoryClientError> {
         if skus.is_empty() {
@@ -69,7 +73,24 @@ impl InventoryClient for ReqwestInventoryClient {
         // filter client-side. If the list grows past ~10k, add a
         // `/api/inventory/items?sku_in=...` endpoint and switch.
         let url = format!("{}/api/inventory/items", self.base_url);
-        let items: Vec<serde_json::Value> = http_client::get_json(&self.http, &url).await?;
+        let caller = serde_json::to_string(caller)
+            .map_err(|e| InventoryClientError::MalformedBody(e.to_string()))?;
+        let response = self
+            .http
+            .get(url)
+            .header("x-boss-user", caller)
+            .send()
+            .await
+            .map_err(|e| InventoryClientError::Unreachable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(InventoryClientError::UnexpectedStatus(
+                response.status().as_u16(),
+            ));
+        }
+        let items: Vec<serde_json::Value> = response
+            .json()
+            .await
+            .map_err(|e| InventoryClientError::MalformedBody(e.to_string()))?;
 
         let wanted: std::collections::HashSet<&str> = skus.iter().map(|s| s.as_str()).collect();
         Ok(filter_and_project(&items, &wanted))

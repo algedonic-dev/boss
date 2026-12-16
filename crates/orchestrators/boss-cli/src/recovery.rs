@@ -2244,15 +2244,12 @@ mod tests {
             fact(backups, "Offsite dumps kept"),
             &Value::Text("21".into())
         );
-        // 06fea058 retains the verified anchor independently of this
-        // count of OTHER candidates. The sheet must not call it days
-        // or count the protected copy twice.
+        // Design 4432148f Q1 (2026-12-07): the volume keeps two dumps,
+        // the verified .latest and tonight's. The sheet must not call
+        // it days (06fea058), and it reads the count the prune uses.
         assert_eq!(
-            fact(
-                backups,
-                "Other existing dump candidates retained beside verified .latest"
-            ),
-            &Value::Text("1".into())
+            fact(backups, "Dumps kept on the volume after each nightly run"),
+            &Value::Text("2".into())
         );
         let text = r.facts_text();
         assert!(text.contains("protected until the new dump verifies and is published"));
@@ -2307,6 +2304,44 @@ mod tests {
         }
     }
 
+    /// Backlog c8dd1293, design c950d7ca: "a copy nobody can restore from
+    /// is not a backup". The nightly ships the boss-auth volume's archive,
+    /// encrypted with age, beside the dump; the backups road prints how
+    /// many the bucket keeps, how to fetch one (read from the kit README's
+    /// step 6), and the recipient file it is encrypted to — never which
+    /// device holds the identity that opens it (Q3).
+    #[test]
+    fn the_backups_road_restores_the_encrypted_break_glass_archive() {
+        let r = tree_sheet();
+        let backups = road(&r, "restore-the-record");
+        assert_eq!(
+            fact(
+                backups,
+                "Encrypted break-glass credential archives kept in the bucket"
+            ),
+            &Value::Text("3".into())
+        );
+        assert_eq!(
+            fact(
+                backups,
+                "Fetch the encrypted break-glass credential archive"
+            ),
+            &Value::Text(
+                "gcloud storage cp \"gs://$(cat gcs/bucket)/boss-auth-<stamp>.tar.gz.age\" ."
+                    .into()
+            )
+        );
+        assert_eq!(
+            fact(backups, "The public age recipient"),
+            &Value::Text("infra/cluster/backup-recipient.txt".into())
+        );
+        let text = r.facts_text();
+        assert!(
+            text.contains("untar it into the boss-auth volume"),
+            "the road says where the decrypted archive goes"
+        );
+    }
+
     #[test]
     fn the_backup_retention_read_follows_the_count_and_refuses_a_moved_line() {
         let root = boss_testing::repo_root();
@@ -2320,19 +2355,19 @@ mod tests {
             .iter()
             .find(|line| {
                 line.label.as_deref()
-                    == Some("Other existing dump candidates retained beside verified .latest before next dump (maximum count)")
+                    == Some("Dumps kept on the volume after each nightly run (the verified .latest and tonight's among them)")
             })
             .expect("the recovery fact names the count's protected-anchor semantics");
         let pattern = line.pattern.as_deref().unwrap();
         let manifest = std::fs::read_to_string(root.join(line.file.as_ref().unwrap())).unwrap();
-        assert_eq!(capture(&manifest, pattern).unwrap(), "1");
+        assert_eq!(capture(&manifest, pattern).unwrap(), "2");
         let counting_line = manifest
             .lines()
-            .find(|line| line.contains("if [ \"$kept\" -lt 1 ]; then"))
+            .find(|line| line.trim() == "KEEP_DUMPS=2")
             .unwrap();
         assert_eq!(
             capture(
-                &manifest.replace(counting_line, &counting_line.replace("-lt 1", "-lt 3")),
+                &manifest.replace(counting_line, &counting_line.replace("=2", "=3")),
                 pattern
             )
             .unwrap(),
@@ -3896,5 +3931,184 @@ prose = "p"
             "{html}"
         );
         assert!(html.contains(NOT_EXERCISED));
+    }
+
+    /// Backlog c8dd1293, design c950d7ca Q2 (decided 2026-12-08): plan A
+    /// is amended for Kanidm alone. Its cover for losing w-3 is the hourly
+    /// copy its sidecar ships to boss-gcp, not the nightly bucket, and its
+    /// watch is check-kanidm-exposure's staleness bound. "A copy nobody
+    /// can restore from is not a backup", so the sheet says where that
+    /// copy is, read from the very file the watch reads, and says out loud
+    /// that the restore drill is not the tree's yet.
+    #[test]
+    fn the_logins_road_restores_kanidm_from_its_hourly_bastion_copy() {
+        let r = tree_sheet();
+        let logins = road(&r, "restore-the-logins");
+        assert_eq!(
+            fact(logins, "Kanidm's off-cluster copy"),
+            &Value::Text("boss-gcp".into())
+        );
+        // The host is the one the watch runs on, not the estate's own name
+        // for itself: a node row says nothing about where a copy goes
+        // (review 1e5dd791, F5).
+        assert!(
+            logins.lines.iter().any(|l| matches!(
+                l,
+                LineOut::Fact { label, source, .. }
+                    if label.starts_with("Kanidm's off-cluster copy")
+                        && source.starts_with("infra/ops/verbs/check-kanidm-exposure.json#")
+            )),
+            "the host is read from the watch's own declaration"
+        );
+        assert_eq!(
+            fact(logins, "In the directory"),
+            &Value::Text("/var/backups/kanidm".into())
+        );
+        assert_eq!(
+            fact(logins, "Its watch"),
+            &Value::Text("26".into()),
+            "the bound check-kanidm-exposure judges the newest copy by"
+        );
+        assert_eq!(
+            fact(logins, "The watch's ops verb"),
+            &Value::Text("infra/ops/verbs/check-kanidm-exposure.json".into())
+        );
+        // Read, not retyped: the directory and the bound are the ones the
+        // watch itself reads (infra/gcp/check-kanidm-exposure.sh reads
+        // backup_dir and backup_stale_hours out of this one file).
+        let root = boss_testing::repo_root();
+        let exposure: Json = serde_json::from_str(
+            &std::fs::read_to_string(root.join("infra/gcp/kanidm-exposure.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exposure["backup_dir"].as_str(), Some("/var/backups/kanidm"));
+        assert_eq!(exposure["backup_stale_hours"].as_u64(), Some(26));
+        let text = r.facts_text();
+        assert!(
+            text.contains("never copied into the bucket"),
+            "the road says the bucket is not Kanidm's cover"
+        );
+        assert!(
+            text.contains("0851289d"),
+            "the road names where the undeclared restore drill is owed"
+        );
+    }
+
+    /// Review 1e5dd791 of car 6651cb76, F2: "copy the newest file" picks a
+    /// shipment the lost node never finished. The road prints a command
+    /// that lists only what the watch counts, so this runs that command on
+    /// the review's own case: a whole copy from an hour ago beside two
+    /// newer ones still arriving.
+    #[test]
+    fn the_logins_road_lists_no_copy_that_was_still_arriving() {
+        let r = tree_sheet();
+        let logins = road(&r, "restore-the-logins");
+        let Value::Text(command) = fact(logins, "On that host, list the copies") else {
+            panic!("a command is one text");
+        };
+        // The filter is the watch's own, so the copy the paper takes and
+        // the copy the watch judged are picked by one rule.
+        let filter = "-xdev -maxdepth 2 -type f ! -name '.*' -size +0c";
+        let watch = std::fs::read_to_string(
+            boss_testing::repo_root().join("infra/gcp/check-kanidm-exposure.sh"),
+        )
+        .unwrap();
+        assert!(watch.contains(filter), "the watch changed what it skips");
+        assert!(command.contains(filter), "{command}");
+
+        let dir = boss_testing::scratch_dir("kanidm-copies");
+        std::fs::create_dir_all(dir.join("older")).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, bytes, hours) in [
+            ("older/yesterday", "whole", 20),
+            ("an-hour-ago", "whole", 1),
+            (".arriving", "cut sh", 0),
+            ("no-bytes-yet", "", 0),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(hours * 3600))
+                .unwrap();
+        }
+        let here = command.replace("/var/backups/kanidm", dir.to_str().unwrap());
+        assert_ne!(&here, command, "the command reads the declared directory");
+        let out = std::process::Command::new("bash")
+            .args(["-c", &here])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let listed = String::from_utf8(out.stdout).unwrap();
+        let names: Vec<&str> = listed
+            .lines()
+            .filter_map(|l| l.rsplit('/').next())
+            .collect();
+        assert_eq!(names, ["an-hour-ago", "yesterday"], "{listed}");
+
+        // What a reader does with the list: its age against the bound,
+        // and the next copy when one does not load.
+        let prose: Vec<&str> = logins
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                LineOut::Prose(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        for step in ["older than the bound", "If it does not load"] {
+            assert!(
+                prose.iter().any(|p| p.contains(step)),
+                "the road says {step:?}"
+            );
+        }
+    }
+
+    /// Review 1e5dd791 of car 6651cb76, F1: the decision record said every
+    /// durable volume but Kanidm's is covered by the bucket, while the
+    /// backup mounts three claims. So the record's list of what the bucket
+    /// covers is held to the claims the backup Job mounts, and the two
+    /// plan A volumes with no offsite copy are named as having none.
+    #[test]
+    fn the_plan_a_record_claims_the_bucket_only_for_what_the_backup_mounts() {
+        let root = boss_testing::repo_root();
+        let manifest =
+            std::fs::read_to_string(root.join("infra/cluster/manifests/boss-backup.yaml")).unwrap();
+        let mounted: BTreeSet<&str> = manifest
+            .split("claimName: ")
+            .skip(1)
+            .filter_map(|rest| rest.split([',', '}', '\n']).next())
+            .collect();
+        assert!(mounted.contains("boss-backups-2"), "{mounted:?}");
+
+        let record = std::fs::read_to_string(root.join("docs/architecture-decisions.md")).unwrap();
+        let section = record
+            .split("**Plan A, amended for Kanidm")
+            .nth(1)
+            .and_then(|s| s.split("\n### ").next())
+            .expect("the record carries plan A's amendment");
+        // The volumes a bullet of the list names, in backticks.
+        let volumes = |starts: &str| -> BTreeSet<&str> {
+            section
+                .split("\n- ")
+                .skip(1)
+                .find(|b| b.starts_with(starts))
+                .unwrap_or_else(|| panic!("the record's list has a {starts:?} line"))
+                .split("\n\n")
+                .next()
+                .unwrap_or_default()
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|n| n.starts_with("boss-") || n.starts_with("jsdata-"))
+                .collect()
+        };
+        assert_eq!(volumes("The bucket:"), mounted);
+        assert_eq!(
+            volumes("No offsite copy:"),
+            BTreeSet::from(["boss-conductor-home", "jsdata-nats"])
+        );
     }
 }

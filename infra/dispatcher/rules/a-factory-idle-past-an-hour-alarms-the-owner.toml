@@ -60,7 +60,8 @@ open work-session with its last activity, owned by the platform owner,
 and sends that owner one direct inbox message — a reader that does not
 depend on the sessions that stopped.
 """
-version = 1
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-15-minutes", anchor_date = "2026-11-17" }
 [[rule.do]]
 handler = "jobs.factory_idle_watch"

@@ -158,6 +158,12 @@ const READERS: &[Reader] = &[
         proof: ".header(\"x-boss-user\", boss_user());",
     },
     Reader {
+        file: "crates/orchestrators/boss-cli/src/gate/reservation/disk_floor.rs",
+        door: "the gate reservation API, signed as the current caller",
+        proof_file: "crates/orchestrators/boss-cli/src/gate/reservation.rs",
+        proof: "let signature = identity::signature_for(&method, path, http.caller.clone());",
+    },
+    Reader {
         file: "infra/dev/preflight-control.py",
         door: "the published generation's own infra/dev/boss-api, run as `/bin/bash \
                <generation>/infra/dev/boss-api GET …` with the operator's BOSS_ACTOR handed \

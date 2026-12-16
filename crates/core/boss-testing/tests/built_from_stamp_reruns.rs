@@ -1,7 +1,7 @@
 //! Execute the real build script. An indirect forcing key must still name
 //! an absent path, and each invocation must stamp its actual branch head.
 
-use boss_testing::{repo_root, scratch_dir, write_file};
+use boss_testing::{pinned_toolchain, repo_root, scratch_dir, write_file};
 use std::path::Path;
 use std::process::Command;
 
@@ -24,27 +24,6 @@ fn git(repo: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
-/// The toolchain the fixture's cargo must run: the one this test runs
-/// under when rustup named it, else the repo's own pin. The fixture
-/// builds in a scratch dir OUTSIDE the repo, so rust-toolchain.toml does
-/// not reach it, and the wide runner hands it CARGO = the rustup proxy
-/// with no RUSTUP_TOOLCHAIN — so it got rustup's DEFAULT toolchain. On
-/// the forge image that is the pin; on GitHub's runner it is the image's
-/// preinstalled stable, and both tests here failed only on the mirror
-/// Gate (backlog f6948792, 2026-11-20). Read from the file, never typed,
-/// so the pin keeps one copy.
-fn pinned_toolchain() -> std::ffi::OsString {
-    if let Some(inherited) = std::env::var_os("RUSTUP_TOOLCHAIN") {
-        return inherited;
-    }
-    let pin = std::fs::read_to_string(repo_root().join("rust-toolchain.toml")).unwrap();
-    let parsed: toml::Table = pin.parse().unwrap();
-    parsed["toolchain"]["channel"]
-        .as_str()
-        .expect("rust-toolchain.toml names [toolchain] channel")
-        .into()
 }
 
 fn build_output(existing_trigger: bool) -> (String, String, bool) {

@@ -18,7 +18,7 @@
 // StationPage.svelte owns the strokes.
 
 import type { Remote } from '../../data/remote';
-import type { StationLoadRow } from '../marshalling/marshalling';
+import type { StationFeed, StationLoadRow } from '../marshalling/marshalling';
 import {
   parseClaims, quantity, stationCard, subtree, treeHref,
   type CardReads, type ClaimsRead, type StationCardModel, type StationTree, type TreeNode,
@@ -145,6 +145,31 @@ export const cardReads = (r: Pick<PageReads, 'load' | 'claims'>): CardReads => (
   claims: r.claims.kind === 'ready' ? { kind: 'ready', data: r.claims.data.card } : r.claims,
 });
 
+type PageFeed = Readonly<{
+  station: string;
+  reading: Remote<StationFeed>;
+}>;
+
+export function stationFeeds(node: TreeNode, load: PageReads['load']): readonly PageFeed[] {
+  const stations = new Set(node.feeds);
+  if (node.feedLimit !== null) stations.add(node.name);
+  if (load.kind === 'ready') {
+    for (const row of load.data.values()) {
+      if (row.feed && (row.station === node.name || row.feed.fedBy.includes(node.name))) stations.add(row.station);
+    }
+  }
+  return [...stations].map((station): PageFeed => {
+    if (load.kind !== 'ready') return { station, reading: load };
+    const feed = load.data.get(station)?.feed;
+    return {
+      station,
+      reading: feed
+        ? { kind: 'ready', data: feed }
+        : { kind: 'failed', error: 'The station load did not report this feed' },
+    };
+  });
+}
+
 // ---------------------------------------------------------------------
 // The breadcrumb.
 // ---------------------------------------------------------------------
@@ -206,6 +231,7 @@ export type StationPageModel = Readonly<{
   card: StationCardModel;
   crumbs: ReadonlyArray<Crumb>;
   upstream: Upstream | null;
+  feeds: readonly PageFeed[];
 }>;
 
 /** What opening `name` shows above its floor, from the reads; null for a
@@ -222,5 +248,6 @@ export function stationPage(tree: StationTree, name: string, reads: PageReads): 
     card: model,
     crumbs: breadcrumb(tree, name, card),
     upstream: upstreamOf(tree, name),
+    feeds: stationFeeds(node, reads.load),
   };
 }

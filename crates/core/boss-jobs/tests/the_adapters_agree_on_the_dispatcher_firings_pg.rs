@@ -65,8 +65,8 @@
 //! start empty.
 
 use boss_jobs::dispatcher_firings::{
-    DispatcherFiringsRepository, InMemoryDispatcherFirings, LastFiring, OUTCOME_DEAD_LETTER,
-    OUTCOME_FIRED, PgDispatcherFirings, RuleLastFiring, UnroutedDeadLetters,
+    DispatcherFiringsRepository, EXECUTED_BY_KEY, InMemoryDispatcherFirings, LastFiring,
+    OUTCOME_DEAD_LETTER, OUTCOME_FIRED, PgDispatcherFirings, RuleLastFiring, UnroutedDeadLetters,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::BTreeSet;
@@ -80,6 +80,10 @@ struct Row {
     fired_on: String,
     fired_at: DateTime<Utc>,
     outcome: &'static str,
+    /// The dispatcher row the runner attributed the firing to, stamped
+    /// into `detail` (design 3d91184f D2); `None` for a firing recorded
+    /// without one.
+    executed_by: Option<&'static str>,
 }
 
 /// The port, and the one way into it a read-only port has: record a row
@@ -112,6 +116,7 @@ impl World for InMemory {
                         firing_id: r.firing_id.clone(),
                         fired_on: r.fired_on.clone(),
                         fired_at: r.fired_at,
+                        executed_by: r.executed_by.map(str::to_string),
                     },
                 )
             })
@@ -133,13 +138,22 @@ impl World for Postgres {
         sqlx::query(
             "INSERT INTO dispatcher_firings \
              (firing_id, rule_name, fired_on, fired_at, detail, outcome) \
-             VALUES ($1, $2, $3, $4, '{}'::jsonb, $5)",
+             VALUES ($1, $2, $3, $4, $6::jsonb, $5)",
         )
         .bind(&row.firing_id)
         .bind(&row.rule)
         .bind(&row.fired_on)
         .bind(row.fired_at)
         .bind(row.outcome)
+        .bind(
+            match row.executed_by {
+                // The writer's shape: the machine beside the handlers
+                // that ran (`boss_dispatcher::rules::attribution::stamped`).
+                Some(m) => serde_json::json!({ "handlers": ["h"], EXECUTED_BY_KEY: m }),
+                None => serde_json::json!({}),
+            }
+            .to_string(),
+        )
         .execute(&self.0)
         .await
         .expect("record a row");
@@ -166,6 +180,7 @@ boss_testing::adapters_agree! {
         a_dead_letter_is_never_read_as_a_firing,
         unrouted_dead_letters_count_inside_the_window_inclusive,
         unrouted_dead_letters_are_name_ordered_in_byte_order,
+        a_firing_names_the_machine_it_was_attributed_to,
     }
 }
 
@@ -182,6 +197,7 @@ fn fired(id: &str, rule: &str, fired_on: &str, fired_at: DateTime<Utc>) -> Row {
         fired_on: fired_on.into(),
         fired_at,
         outcome: OUTCOME_FIRED,
+        executed_by: None,
     }
 }
 
@@ -192,6 +208,7 @@ fn dead_letter(id: &str, rule: &str, fired_at: DateTime<Utc>) -> Row {
         fired_on: "commerce.invoice.issued".into(),
         fired_at,
         outcome: OUTCOME_DEAD_LETTER,
+        executed_by: None,
     }
 }
 
@@ -218,6 +235,7 @@ fn newest(rule: &str, fired_on: &str, fired_at: DateTime<Utc>) -> RuleLastFiring
         rule: rule.into(),
         fired_on: fired_on.into(),
         fired_at,
+        executed_by: None,
     }
 }
 
@@ -249,6 +267,7 @@ async fn last_firing_is_the_newest_firing_of_its_own_rule<W: World>(w: &W, adapt
             firing_id: "suite-a-12".into(),
             fired_on: "step.done.review".into(),
             fired_at: at(12, 0),
+            executed_by: None,
         }),
         "{adapter}"
     );
@@ -333,6 +352,7 @@ async fn a_tie_at_one_instant_is_broken_by_the_firing_id<W: World>(w: &W, adapte
                 firing_id: format!("dispatcher:{rule}:a"),
                 fired_on: "jobs.gate.green".into(),
                 fired_at: at(12, 0),
+                executed_by: None,
             }),
             "{adapter}: {rule}"
         );
@@ -456,5 +476,51 @@ async fn the_outcome_constants_are_the_tables_check() {
             .collect::<BTreeSet<_>>(),
         "the table's outcomes are the constants every read filters on: {}",
         defs[0]
+    );
+}
+
+/// WHICH MACHINE FIRED IT (design 3d91184f D2, backlog 096a4354). Both
+/// reads answer the newest firing's `_executed_by` off the record's
+/// `detail` — the dispatcher row the runner attributed it to — and a
+/// firing recorded without one answers `None`, never a row it did not
+/// name.
+async fn a_firing_names_the_machine_it_was_attributed_to<W: World>(w: &W, adapter: &str) {
+    let by = |row: Row, m: &'static str| Row {
+        executed_by: Some(m),
+        ..row
+    };
+    for row in [
+        by(
+            fired("suite-red-1", "suite-red", "jobs.gate.red", at(9, 0)),
+            "automation:dispatcher",
+        ),
+        by(
+            fired("suite-red-2", "suite-red", "jobs.gate.red", at(10, 0)),
+            "automation:dispatcher-engineering",
+        ),
+        fired("suite-old-1", "suite-old", "step.ready", at(10, 0)),
+    ] {
+        w.record(row).await;
+    }
+    assert_eq!(
+        last(w, "suite-red").await.and_then(|l| l.executed_by),
+        Some("automation:dispatcher-engineering".into()),
+        "{adapter}: the newest firing's machine"
+    );
+    assert_eq!(
+        last(w, "suite-old").await.map(|l| l.executed_by),
+        Some(None),
+        "{adapter}: a firing recorded without a machine names none"
+    );
+    assert_eq!(
+        every(w).await,
+        vec![
+            newest("suite-old", "step.ready", at(10, 0)),
+            RuleLastFiring {
+                executed_by: Some("automation:dispatcher-engineering".into()),
+                ..newest("suite-red", "jobs.gate.red", at(10, 0))
+            },
+        ],
+        "{adapter}"
     );
 }

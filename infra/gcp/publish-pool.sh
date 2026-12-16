@@ -69,13 +69,11 @@ if [ -z "$POOL" ] || [ $# -gt 1 ]; then
     echo "$NAME: usage: $(basename "$0") <pool-name>" >&2
     exit 2
 fi
-# The allowlist's pattern, applied again here: the runner is one reader
-# of it and this script is another.
-if ! grep -Eqx -- '^[a-z][a-z0-9_-]{0,40}(:[a-z0-9][a-z0-9_.-]{0,40})?$' <<<"$POOL"; then
-    echo "$NAME: usage: '$POOL' is not a pool name (^[a-z][a-z0-9_-]{0,40}(:[a-z0-9][a-z0-9_.-]{0,40})?$)" >&2
-    exit 2
-fi
-POOL_PATH="infra/platform/pools/$POOL.toml"
+# The row's file spells the name's `:` as `+` (host:w-1 lives in
+# host+w-1.toml): Windows refuses a colon in a file name (backlog
+# c3f7f0e4). boss_jobs::pools::pool_file_stem is the one definition, the
+# filer signs that path, and publish_pool_sh.rs holds this line to it.
+POOL_PATH="infra/platform/pools/${POOL//:/+}.toml"
 
 # --- configuration --------------------------------------------------------
 if [ -z "${BOSS_JOBS_URL:-}" ]; then
@@ -85,6 +83,23 @@ fi
 for tool in jq curl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "$NAME: no $tool on PATH — nothing judged, nothing published" >&2; exit 78; }
 done
+
+# --- the name ---------------------------------------------------------------
+# The allowlist's pattern, applied again here: the runner is one reader of
+# it and this script is another. READ from the verb file, never retyped:
+# both held a one-colon copy, so three signed `account:<provider>:<name>`
+# rows were refused (backlog d33ced60). Judged by jq, the runner's engine,
+# with the runner's control-character refusal, since `$` there also
+# matches before a final newline.
+VERB_FILE_REL="infra/ops/verbs/publish-pool.json"
+POOL_RE=$(jq -r '[.params[]? | select(.name == "pool") | .pattern // empty | strings] | .[0] // empty' \
+    "$SELF_DIR/../../$VERB_FILE_REL" 2>/dev/null) || POOL_RE=""
+[ -n "$POOL_RE" ] || refuse 78 "$VERB_FILE_REL gives its pool arg no pattern, so no name can be judged"
+if ! jq -ne --arg pool "$POOL" --arg re "$POOL_RE" \
+    '($pool | test("[[:cntrl:]]") | not) and ($pool | test($re))' >/dev/null; then
+    echo "$NAME: usage: '$POOL' is not a pool name ($POOL_RE)" >&2
+    exit 2
+fi
 BOSS_BIN="${BOSS_BIN:-}"
 if [ -z "$BOSS_BIN" ]; then
     if command -v boss >/dev/null 2>&1; then BOSS_BIN="$(command -v boss)"; else BOSS_BIN=/usr/local/bin/boss; fi
@@ -155,7 +170,6 @@ approve=$(jq -c '((.steps // []) | map(select(.spec_slug == "approve")) | .[0]) 
 . "$SELF_DIR/../lib/step-shape.sh" || refuse 78 "infra/lib/step-shape.sh is missing, so no stamp can be checked against its shape"
 shape=$(shape_hash_of "$approve") || refuse 9 "the shape of ${PACKET:0:8}'s approve step could not be computed"
 # WHO MAY SIGN IS A NAMED LIST, NEVER A ROLE: this verb's own file.
-VERB_FILE_REL="infra/ops/verbs/publish-pool.json"
 approvers=$(jq -c '.approvers // empty
     | select(type == "array" and length > 0 and all(.[]; type == "string" and . != ""))' \
     "$SELF_DIR/../../$VERB_FILE_REL" 2>/dev/null) || approvers=""

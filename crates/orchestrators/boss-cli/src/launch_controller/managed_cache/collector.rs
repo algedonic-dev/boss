@@ -2,6 +2,8 @@
 //! The trusted private handler and native installation remain separate obligations.
 use serde_json::{Value, json};
 use uuid::Uuid;
+pub(super) mod lifecycle;
+pub(super) mod stop;
 
 /// Only broker/controller-owned originals may construct this plan. This
 /// renders intent; it does not attest a stop or authorize native creation.

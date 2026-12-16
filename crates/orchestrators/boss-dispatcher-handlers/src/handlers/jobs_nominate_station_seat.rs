@@ -201,6 +201,77 @@ pub fn nomination_record(
     record
 }
 
+/// Who sits at `station`, read off the agents registry. An EMPTY read is
+/// refused, never read as "nobody seated": every instance runs at least
+/// one registered agent, so empty is a dark or narrowed registry, and
+/// read as nobody it would leave every reader unnamed in silence. Shared
+/// with `maintenance.sweep.judge`, which names a finding's reader the
+/// same way (backlog 0f93c8d9).
+pub(crate) async fn read_seat(
+    client: &boss_core::machine_token::Client,
+    base: &str,
+    station: &str,
+    handler: &str,
+    rule: &str,
+) -> Result<Seat, HandlerError> {
+    let listing = get_json(client, &format!("{base}/api/agents"), rule).await?;
+    let agents: Vec<Value> =
+        rows_or_refuse(&listing, "GET /api/agents").map_err(HandlerError::Downstream)?;
+    if agents.is_empty() {
+        return Err(empty_roster_refusal(
+            handler,
+            "agents",
+            "every instance runs at least one registered agent, so an empty read is a dark \
+             or narrowed registry, and read as 'nobody seated' it would leave every alarm \
+             unread in silence",
+        ));
+    }
+    Ok(seat_at(&agents, station))
+}
+
+/// The conditional nomination door: `record` names the seat, and the
+/// jobs API writes it with the holder in one update only while the step
+/// is unassigned. `Ok(true)` when it landed, `Ok(false)` when the door
+/// answered that a holder got there first (superseded), which is an
+/// answer and not an error.
+pub(crate) async fn nominate_if_unassigned(
+    client: &boss_core::machine_token::Client,
+    base: &str,
+    job_id: &str,
+    step_id: &str,
+    record: &Value,
+    rule: &str,
+) -> Result<bool, HandlerError> {
+    let url = format!("{base}/api/jobs/{job_id}/steps/{step_id}/nominate-if-unassigned");
+    let response = client
+        .post(&url)
+        .header("x-boss-user", dispatcher_actor_header(rule))
+        .header("x-sim-origin", sim_origin_value())
+        .json(record)
+        .send()
+        .await
+        .map_err(|error| HandlerError::Downstream(format!("POST {url}: {error}")))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    let text = response.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::CONFLICT
+        && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
+            body["code"] == boss_jobs::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED
+        })
+    {
+        tracing::debug!(rule, packet = %job_id, step = %step_id, "automatic nomination superseded: {text}");
+        return Ok(false);
+    }
+    let message = format!("POST {url} returned {status}: {text}");
+    Err(if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        HandlerError::Permanent(message)
+    } else {
+        HandlerError::Downstream(message)
+    })
+}
+
 pub struct JobsNominateStationSeat {
     client: boss_core::machine_token::Client,
     jobs_base: String,
@@ -244,7 +315,7 @@ impl Handler for JobsNominateStationSeat {
         if ev.assignee_id.is_some_and(|a| !a.trim().is_empty()) {
             return Ok(());
         }
-        let job = get_json(
+        let job = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), ev.job_id),
             rule,
@@ -254,19 +325,7 @@ impl Handler for JobsNominateStationSeat {
             tracing::debug!(rule, packet = %ev.job_id, step = %ev.step_id, "left: {why}");
             return Ok(());
         }
-        let listing = get_json(&self.client, &format!("{}/api/agents", self.base()), rule).await?;
-        let agents: Vec<Value> =
-            rows_or_refuse(&listing, "GET /api/agents").map_err(HandlerError::Downstream)?;
-        if agents.is_empty() {
-            return Err(empty_roster_refusal(
-                HANDLER,
-                "agents",
-                "every instance runs at least one registered agent, so an empty read is a dark \
-                 or narrowed registry, and read as 'nobody seated' it would leave every alarm \
-                 unread in silence",
-            ));
-        }
-        let seat = match seat_at(&agents, &decl.station) {
+        let seat = match read_seat(&self.client, self.base(), &decl.station, HANDLER, rule).await? {
             Seat::One(id) => id,
             Seat::Empty => {
                 tracing::warn!(
@@ -289,42 +348,18 @@ impl Handler for JobsNominateStationSeat {
                 return Ok(());
             }
         };
-        let url = format!(
-            "{}/api/jobs/{}/steps/{}/nominate-if-unassigned",
+        let record = nomination_record(&seat, &decl.station, rule, ctx.event_timestamp);
+        if !nominate_if_unassigned(
+            &self.client,
             self.base(),
             ev.job_id,
-            ev.step_id
-        );
-        let record = nomination_record(&seat, &decl.station, rule, ctx.event_timestamp);
-        let response = self
-            .client
-            .post(&url)
-            .header("x-boss-user", dispatcher_actor_header(rule))
-            .header("x-sim-origin", sim_origin_value())
-            .json(&record)
-            .send()
-            .await
-            .map_err(|error| HandlerError::Downstream(format!("POST {url}: {error}")))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            if status == reqwest::StatusCode::CONFLICT
-                && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
-                    body["code"] == boss_jobs::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED
-                })
-            {
-                tracing::debug!(
-                    rule, packet = %ev.job_id, step = %ev.step_id,
-                    "automatic nomination superseded: {text}"
-                );
-                return Ok(());
-            }
-            let message = format!("POST {url} returned {status}: {text}");
-            return Err(if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-                HandlerError::Permanent(message)
-            } else {
-                HandlerError::Downstream(message)
-            });
+            ev.step_id,
+            &record,
+            rule,
+        )
+        .await?
+        {
+            return Ok(());
         }
         tracing::info!(
             rule, packet = %ev.job_id, step = %ev.step_id, seat = %seat,

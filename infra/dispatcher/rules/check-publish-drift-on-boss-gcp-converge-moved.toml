@@ -50,6 +50,8 @@ here rather than faked with a rule that cannot read the answer.
 """
 on_event = "step.done.task"
 when = 'workflow_kind = "maintenance-boss-gcp-converge" AND spec_slug = "run" AND metadata.result = "ok" AND metadata.converge_from != metadata.converge_sha'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"boss-gcp\"", title = "\"publish-drift --check on boss-gcp — its checkout moved\"", "metadata.host" = "\"boss-gcp\"", "metadata.verb" = "\"publish-drift\"", "metadata.for_converge" = "job_id" }

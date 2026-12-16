@@ -130,6 +130,14 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          roster, spawning no packet is.",
     ),
     (
+        "a-station-with-ready-work-and-no-worker-is-alarmed",
+        "runs `jobs.station_dead_end_alarm` for an enrolled unstaffed station. A healthy read makes no packet; an alarm is a backlog-item keyed by station and a refused read is recorded on the dispatcher firing.",
+    ),
+    (
+        "a-stalled-gate-feed-is-alarmed",
+        "runs `jobs.station_feed_alarm` and files a backlog item only when the gate feed is at or above its published limit with no car departure in the measured window. Other successful firings make no packet.",
+    ),
+    (
         "board-lock-starvation-is-alarmed",
         "runs `cadence.board_lock_alarm`, which reads the queue-depth boarding cadences' \
          newest firing records and files an urgent backlog-item ONLY when N consecutive \
@@ -192,6 +200,18 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          the rule, so a sweep keyed by kind could not name it. A sensor it cannot read is \
          its own loud packet (`sensor_unreadable:<id>`), which is the failure this sweep \
          would otherwise be for.",
+    ),
+    (
+        "a-high-dispatch-refusal-rate-is-alarmed",
+        "reads the claims projection and files only above the declared refusal rate. The normal below-bound firing creates no packet. An unread projection fails the firing.",
+    ),
+    (
+        "a-claims-history-retention-that-does-not-drain-is-alarmed",
+        "runs `jobs.claims_retention_watch`, which reads the claims projection's retention reading and files one backlog item only when a refusal, or the last drain, is older than the rule's bound (backlog 604eae6d). A pass that drains within the bound creates no packet. An unread reading fails the firing.",
+    ),
+    (
+        "a-growing-queue-with-slowing-merges-is-alarmed",
+        "reads complete station flow and train merges. Healthy readings make no packet; an unread source fails the firing.",
     ),
     (
         "ops-runner-queue-watched-every-5-minutes",
@@ -278,6 +298,13 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          NOTHING, and that zero is the healthy reading.",
     ),
     (
+        "a-closed-runs-leftover-claims-are-released-every-fifteen-minutes",
+        "runs `jobs.reclaim_abandoned_step` in its closed mode (design 834c9d5e D1/D4): it \
+         puts a step a closed run still claims back at its station and files nothing, so on a \
+         tick where every closed run's claims are already released it produces NOTHING, and \
+         that zero is the healthy reading.",
+    ),
+    (
         "an-urgent-item-is-released-when-unrun-and-rescoped-when-long",
         "runs `jobs.urgent_item_watch`, which releases an urgent item's build claimed with no \
          open agent-run and no car in flight past its bound (backlog 9788e22d), and records a \
@@ -360,8 +387,8 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
     (
         "an-urgent-item-nobody-starts-is-alarmed",
         "runs `jobs.urgent_pin_watch`, which files one urgent backlog-item alarm for its station \
-         when urgent steps have stood ready on an agent past its bound with no run (backlog \
-         3eb1d84d). An hour with no such pin produces NOTHING, and that zero is the healthy \
+         when urgent steps have stood ready on an agent, or on nobody, past its bound with no \
+         run (backlog 3eb1d84d; unowned since backlog 8756ed61). An hour with no such pin produces NOTHING, and that zero is the healthy \
          reading; what it files is an alarm keyed by station, not a packet of a kind a sweep \
          could count. It leaves the pinned steps alone.",
     ),

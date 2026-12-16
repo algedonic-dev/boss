@@ -219,6 +219,15 @@ ALLOWED_FILES=(
   # for deciding whether soft-deleted bytes are past their
   # retention window. Operator-time semantics.
   "crates/core/boss-content/src/bin/boss_files_gc.rs"
+  # The factory observer pod's binary (backlog 7bfa8db1): the edge that
+  # hands the observer program its injected clock and dates the list
+  # alarm. What it judges is real-world liveness — is a seat pod's
+  # launch still alive, has a whole list been read within a heartbeat —
+  # never a date in a tenant's business timeline, so wall is the only
+  # reading that means anything. The library takes the clock as an
+  # argument and stays clean; the records it posts are stamped by the
+  # jobs API, not here.
+  "crates/core/boss-jobs/src/bin/boss_factory_observer.rs"
 )
 
 allowlist_paths_exist "$LINT" "${ALLOWED_PREFIXES[@]}" "${ALLOWED_FILES[@]}"

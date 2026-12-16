@@ -25,8 +25,8 @@
 //! refuses an answer that does not echo it (backlog fa402f71): the role
 //! half holds nothing the door counts, and past 1000 rows written
 //! between pages it made every dispatch refuse.
-//! Ranked by `top_board::priority_rank`, the drain order every
-//! other surface keeps. A candidate is then CONFIRMED with the reads a
+//! Ranked by the actual priority number, as in the station queue.
+//! A candidate is then CONFIRMED with the reads a
 //! dispatch of it would itself make — its packet, the cars that name it,
 //! the open runs that name it, and its kind's row when its step carries
 //! no projected block — because the queue row does not hold the facts
@@ -72,6 +72,25 @@
 //! yields: the item holds as before, and the refusal names the read
 //! ([`exit`]).
 //!
+//! THE BUILDER FEED (backlog 2aa092a6). On 2026-12-14 22:23Z the reviewer
+//! seat was refused two standard reviews over an urgent build on its
+//! actor that no seat could start: the claim door starts no build while
+//! a builder feed is unread, or full with its one urgent pass held. So an
+//! urgent step whose run would be a builder's is asked the claim's own
+//! question of the feed as [`FEED_PATH`] serves it
+//! (`boss_jobs::urgent_first::stopped_by_the_feed`), and one it stops is
+//! read and not counted, said like the others. Below the limit, or with
+//! the pass free, nothing changes; an urgent review is never stopped. A
+//! feed this door cannot read stops nothing, and the build holds, naming
+//! the read. Review 0895a394 drew the edges to the claim door's own: a
+//! packet declaring a tenant repo is filed as the tenant builder, whose
+//! claim no feed judges, so it is never stopped (F1); the count judged is
+//! the runs plus the depth, which is all the claim reads, so a held-cars
+//! list that failed stops nothing (F2); and a pass the server did not
+//! serve holds the build and is named, rather than passing it over (F3).
+//! The station selector reads no feed (as of 2026-12-15), so a pull can
+//! still withhold standard work that a named dispatch is admitted to.
+//!
 //! WHAT REMAINS UNREAD: a queue it cannot read whole, or a walk with no
 //! confirmed candidate and a failed candidate read. Dispatch refuses
 //! that result rather than treating missing evidence as a clear queue.
@@ -85,8 +104,8 @@
 
 use boss_core::job::Priority;
 use boss_dispatcher_handlers::handlers::jobs_urgent_pin_watch::{self as urgent_pin, Exit};
+use boss_jobs::station_feed::FeedReading;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// The key on the STANDARD packet's metadata that records an override:
@@ -104,6 +123,10 @@ pub(crate) const PASSED_KEY: &str = "urgent_first_passed";
 /// count beside them is whole.
 const PASSED_LISTED: usize = 10;
 const PASSED_CHARS: usize = 300;
+
+/// Where the builder feeds are served: the read `boss orient`'s FEED line
+/// makes (backlog 2aa092a6).
+const FEED_PATH: &str = crate::orient::feed::PATH;
 
 /// The `kind` an override's note carries, so a reader of `dispatch_note`
 /// knows which door wrote it.
@@ -157,38 +180,43 @@ fn id8(id: &str) -> &str {
 }
 
 /// The rows of a `for=me` answer that may be the caller's urgent work
-/// waiting to be started: READY, ranked above standard — or a car's
+/// waiting to be started: READY, in a band that guards dispatch — or a car's
 /// review, whose rank is its item's and is read in [`confirm`] (review
 /// e22dd1c6 F1: every car is filed standard) — assigned or nominated to
 /// one of the ids the answer was read for, and not on the packet being
 /// dispatched. One row per step, in the drain order MY WORK and `--next`
 /// keep: rank, then admission, then id; so the reviews come last.
-pub(crate) fn queued<'a>(for_me: &'a Value, target: &str) -> Vec<&'a Value> {
+fn queued<'a>(for_me: &'a Value, target: &str) -> Result<Vec<&'a Value>, String> {
     let me = crate::top_board::for_ids(for_me);
     let mut seen = std::collections::BTreeSet::new();
     let car_review = |r: &Value| {
         text(r, "/workflow") == boss_jobs::regions::CAR_KIND
             && text(r, "/step/spec_slug") == boss_jobs::car::REVIEW_SLUG
     };
-    let mut rows: Vec<&Value> = for_me
+    let candidates = for_me
         .get("data")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|r| crate::top_board::priority_rank(r) < 2 || car_review(r))
         .filter(|r| text(r, "/step/status") == "ready")
         .filter(|r| me.iter().any(|m| m == text(r, "/step/assignee_id")))
-        .filter(|r| text(r, "/job_id") != target)
-        .filter(|r| seen.insert(text(r, "/step/id").to_string()))
-        .collect();
+        .filter(|r| text(r, "/job_id") != target);
+    let mut rows = Vec::new();
+    for candidate in candidates {
+        if (car_review(candidate) || guarded(packet_priority(candidate))?)
+            && seen.insert(text(candidate, "/step/id").to_string())
+        {
+            rows.push(candidate);
+        }
+    }
     rows.sort_by_key(|r| {
         (
-            crate::top_board::priority_rank(r),
+            std::cmp::Reverse(packet_priority(r).number()),
             text(r, "/opened_on").to_string(),
             text(r, "/job_id").to_string(),
         )
     });
-    rows
+    Ok(rows)
 }
 
 /// Why a queued urgent row is not the caller's to start now, judged on
@@ -233,7 +261,10 @@ pub(crate) fn excluded(
     if crate::dispatch::unheld_review_refusal(text(job, "/kind"), slug, step).is_some() {
         return Some("its car carries no hold — its review is owed after it lands".to_string());
     }
-    if let Some(state) = crate::orient::carried_items(cars, gates).whole.get(packet) {
+    if let Some(state) = crate::orient::carried_items(cars, gates, me)
+        .whole
+        .get(packet)
+    {
         return Some(state.clone());
     }
     if !crate::dispatch::is_delivery_read_back(job, step)
@@ -418,14 +449,14 @@ pub(crate) fn service_of(path: &str) -> Option<&'static str> {
     .find_map(|(prefix, service)| path.starts_with(prefix).then_some(service))
 }
 
-/// The word for a dispatch priority rank.
-pub(crate) fn word(rank: u8) -> &'static str {
-    match rank {
-        0 => "emergency",
-        1 => "urgent",
-        3 => "scheduled",
-        _ => "standard",
-    }
+fn packet_priority(packet: &Value) -> Priority {
+    boss_core::priority::on_wire(&packet["priority"]).unwrap_or(Priority::Standard)
+}
+
+/// The station selector's question too (design 9115467d Q1): one
+/// definition in boss-jobs, so the door and the pull cannot disagree.
+pub(crate) fn guarded(priority: Priority) -> Result<bool, String> {
+    boss_jobs::urgent_first::guarded(priority)
 }
 
 /// The item a car carries — the packet it closes, or one piece of.
@@ -445,24 +476,25 @@ fn car_item(job: &Value) -> Option<&str> {
 /// and its item's: every car is filed `standard` (boss-jobs car.rs), so
 /// the review a trust-boundary hold on an URGENT item waits for read as
 /// standard work and was refused. One read, for cars only; an item that
-/// cannot be read is an error. The station scale retains the scheduled
-/// level so that a CHANGES repair gets the same lift as a station pull.
-pub(crate) async fn rank<F, Fut>(get: &F, job: &Value) -> Result<u8, String>
+/// cannot be read is an error. This keeps the exact priority number
+/// for the shared CHANGES lift and the band's first-dispatch guard.
+pub(crate) async fn effective_priority<F, Fut>(get: &F, job: &Value) -> Result<Priority, String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
 {
-    let priority_rank = |packet: &Value| {
-        let priority = Priority::deserialize(&packet["priority"]).unwrap_or(Priority::Standard);
-        boss_jobs::station_queue::priority_rank(priority)
-    };
-    let own = priority_rank(job);
+    let own = packet_priority(job);
     let Some(item) = car_item(job) else {
         return Ok(own);
     };
     let path = format!("/api/jobs/{item}");
     match get(path.clone()).await {
-        Ok(Some(item)) => Ok(own.min(priority_rank(&item))),
+        // The station selector ranks a car by the same function
+        // (design 9115467d Q1).
+        Ok(Some(item)) => Ok(boss_jobs::urgent_first::rank(
+            own,
+            Some(packet_priority(&item)),
+        )),
         Ok(None) => Err(format!("{path} answered nothing")),
         Err(e) => Err(format!("{path}: {e:#}")),
     }
@@ -537,12 +569,44 @@ struct Exits {
     row: String,
 }
 
-/// What one walk reads at most once: each kind's active row, and the
-/// exits' row.
+/// What one walk reads at most once: each kind's active row, the exits'
+/// row, and the builder feeds.
 #[derive(Default)]
 struct Once {
     kind_rows: std::collections::BTreeMap<String, Option<Value>>,
     exits: Option<Result<Exits, String>>,
+    feeds: Option<Result<Vec<(String, FeedReading)>, String>>,
+}
+
+/// The builder feeds as [`FEED_PATH`] serves them, station by station, or
+/// why that answer could not be read (backlog 2aa092a6). A row serving no
+/// feed is a station declaring no limit, and no feed at all stops nothing.
+async fn read_feeds<F, Fut>(get: &F) -> Result<Vec<(String, FeedReading)>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let body = match get(FEED_PATH.to_string()).await {
+        Ok(Some(body)) => body,
+        Ok(None) => return Err(format!("{FEED_PATH} answered nothing")),
+        Err(e) => return Err(format!("{FEED_PATH}: {e:#}")),
+    };
+    body.get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{FEED_PATH} answered no list"))?
+        .iter()
+        .filter_map(|row| {
+            let feed = row.get("feed").filter(|feed| !feed.is_null())?;
+            Some((text(row, "/station"), feed))
+        })
+        .map(|(name, feed)| {
+            serde_json::from_value(feed.clone())
+                .map(|reading| (name.to_string(), reading))
+                .map_err(|e| {
+                    format!("the feed {FEED_PATH} serves for `{name}` cannot be read: {e}")
+                })
+        })
+        .collect()
 }
 
 /// PURE: the exits of the rule's one active row, out of its versions as
@@ -845,11 +909,15 @@ where
         Ok(job) => job,
         Err(why) => return Read::Unread(why),
     };
-    let level = match rank(get, &job).await {
-        Ok(r) if r < 2 => r,
-        Ok(_) => return Read::NotUrgent,
+    let priority = match effective_priority(get, &job).await {
+        Ok(priority) => priority,
         Err(why) => return Read::Unread(why),
     };
+    match guarded(priority) {
+        Ok(true) => {}
+        Ok(false) => return Read::NotUrgent,
+        Err(why) => return Read::Unread(why),
+    }
     // B1 (fc24ec5f): an actor's own held car is somebody else's review
     // work, even when that review was nominated to one of its aliases.
     if text(&job, "/kind") == boss_jobs::regions::CAR_KIND
@@ -904,11 +972,22 @@ where
     if let Some(why) = excluded(row, &job, kind_row, &cars, &runs, me, &gates) {
         return Read::NotCounted(why);
     }
+    // `excluded` has refused a step with no block, so this is the block's
+    // profile. The run is filed under the profile the venue door gives it,
+    // applied after this door (review 0895a394 F1): a builder block on a
+    // packet declaring a tenant repo is filed as the tenant builder, whose
+    // claim no feed judges, or refused there, filing nothing. Neither is a
+    // builder's claim, so neither is judged at the feed, and it counts as
+    // before 2aa092a6. The declaration is the one fact the venue reads for
+    // that choice ([`crate::dispatch::declared_tenant_repo`]).
+    let profile = crate::dispatch::settings_for(&step, kind_row)
+        .map(|s| s.profile)
+        .filter(|_| crate::dispatch::declared_tenant_repo(&job).is_none());
     // 402288c2: a car's item, then its reviewer of record, read as a
     // dispatch of it would read them ([`item_waits`], [`review_decided`]),
     // and only for a car `excluded` left counted — what its own packet
     // says needs neither read (review 8e653d5c, B1b). The item is read a
-    // second time here, beside `rank`'s read, so that function stays the
+    // second time here, beside `effective_priority`'s read, so it stays the
     // one dispatch shares; a failed read is this candidate's. The item's
     // wait is judged BEFORE the reviewer is read (review 94c4bb83, B1),
     // and the reviewer is read only for the review step, the one its
@@ -938,17 +1017,49 @@ where
             }
         }
     }
+    // 2aa092a6: an urgent build the builder feed stops is not work anyone
+    // can start, so it holds no standard step back; the claim door's own
+    // judgement, read once a walk and only for a builder's step. A feed
+    // that cannot be read here stops nothing: the claim reads it again,
+    // so the build holds as before and the refusal names the read.
+    let mut feed_holds = None;
+    if let Some(profile) = profile.filter(|p| p == boss_jobs::station_feed::FEEDING_PROFILE) {
+        if once.feeds.is_none() {
+            once.feeds = Some(read_feeds(get).await);
+        }
+        match &once.feeds {
+            Some(Ok(feeds)) => {
+                use boss_jobs::urgent_first::AtTheFeed;
+                let served = feeds.iter().map(|(name, feed)| (name.as_str(), feed));
+                match boss_jobs::urgent_first::stopped_by_the_feed(&profile, served) {
+                    AtTheFeed::Starts => {}
+                    AtTheFeed::Stopped(why) => return Read::NotCounted(why),
+                    // A part the claim's answer turns on was not served
+                    // (review 0895a394 F3): it holds, and says which.
+                    AtTheFeed::Unjudged(why) => feed_holds = Some(why),
+                }
+            }
+            Some(Err(why)) => {
+                feed_holds = Some(format!("the builder feed could not be read: {why}"));
+            }
+            None => {}
+        }
+    }
     let holds = match exit(get, packet, &step, me, once).await {
         Stands::Unmarked => None,
         Stands::Yields(why) => return Read::NotCounted(why),
         Stands::Holds(why) => Some(why),
+    };
+    let holds = match (feed_holds, holds) {
+        (Some(feed), Some(exit)) => Some(format!("{feed}; {exit}")),
+        (feed, exit) => feed.or(exit),
     };
     Read::Counts(Urgent {
         packet: packet.to_string(),
         title: text(row, "/job_title").to_string(),
         workflow: text(row, "/workflow").to_string(),
         slug: text(row, "/step/spec_slug").to_string(),
-        priority: word(level).to_string(),
+        priority: priority.to_string(),
         opened_on: text(row, "/opened_on").parse().ok(),
         ready_since: ready_since(&job, &step),
         holds,
@@ -979,7 +1090,10 @@ where
         return Verdict::Unread(format!("the queue answer is cut: {why}"));
     }
     let me = crate::top_board::for_ids(&for_me);
-    let candidates = queued(&for_me, target);
+    let candidates = match queued(&for_me, target) {
+        Ok(candidates) => candidates,
+        Err(why) => return Verdict::Unread(why),
+    };
     let mut once = Once::default();
     let mut skipped = Vec::new();
     let mut unread = Vec::new();
@@ -1113,6 +1227,7 @@ mod tests {
             row(URGENT, "urgent", "ready", Some("claude-b@algedonic.dev")),
         ]);
         let got: Vec<&str> = queued(&answer, TARGET)
+            .unwrap()
             .iter()
             .filter_map(|r| r.get("job_id").and_then(Value::as_str))
             .collect();
@@ -1340,6 +1455,7 @@ mod tests {
                     p if p.starts_with("/api/jobs/assignments?for=me") => answer,
                     p if p == format!("/api/jobs/{URGENT}") => urgent,
                     p if p.starts_with("/api/jobs?") => json!({ "data": [], "total": 0 }),
+                    p if p == FEED_PATH => no_feed(),
                     other => panic!("unexpected read {other}"),
                 }))
             }
@@ -1355,6 +1471,41 @@ mod tests {
 
         let old = |_path: String| async { Ok(Some(json!({ "data": [], "total": 0 }))) };
         assert!(matches!(judge(old, TARGET).await, Verdict::Unread(_)));
+    }
+
+    #[tokio::test]
+    async fn the_door_counts_a_numeric_critical_and_orders_candidates_by_number() {
+        let numbered_row = |id, priority| {
+            let mut candidate = row(id, "urgent", "ready", Some(ME[1]));
+            candidate["priority"] = json!(priority);
+            candidate
+        };
+        let answer = for_me(vec![
+            numbered_row(URGENT, 750),
+            numbered_row(OTHER, 751),
+            numbered_row("high-0123456789", 699),
+        ]);
+        let mut higher = packet(OTHER, json!({}));
+        higher["priority"] = json!(751);
+        let get = |path: String| {
+            let (answer, higher) = (answer.clone(), higher.clone());
+            async move {
+                Ok(Some(match path.as_str() {
+                    p if p.starts_with("/api/jobs/assignments?for=me") => answer,
+                    p if p == format!("/api/jobs/{OTHER}") => higher,
+                    p if p.starts_with("/api/jobs?") => json!({ "data": [], "total": 0 }),
+                    p if p == FEED_PATH => no_feed(),
+                    other => panic!("unexpected read {other}"),
+                }))
+            }
+        };
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                assert_eq!(urgent[0].packet, OTHER);
+                assert_eq!(urgent[0].priority, "751");
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
     }
 
     /// A CARRYING CAR'S GATE IS SAID AS ITS VERDICT (801aa00a). The cars
@@ -1394,6 +1545,7 @@ mod tests {
                             gates.map_err(anyhow::Error::msg)?
                         }
                         p if p.starts_with("/api/jobs?") => json!({ "data": [], "total": 0 }),
+                        p if p == FEED_PATH => no_feed(),
                         other => panic!("unexpected read {other}"),
                     }))
                 }
@@ -1559,6 +1711,7 @@ mod tests {
                 "/api/people/emp-david/exists".into(),
                 Ok(json!({ "exists": true })),
             ),
+            (FEED_PATH.into(), Ok(no_feed())),
         ]);
         routes
     }
@@ -1834,22 +1987,45 @@ mod tests {
     async fn a_car_ranks_as_the_better_of_itself_and_its_item() {
         for key in ["backlog_item", "partial_item"] {
             let (get, reads) = served(vec![(at(ITEM), Ok(item("urgent")))]);
-            assert_eq!(rank(&get, &car(key, ITEM, true)).await, Ok(1), "{key}");
+            assert_eq!(
+                effective_priority(&get, &car(key, ITEM, true)).await,
+                Ok(Priority::Urgent),
+                "{key}"
+            );
             assert_eq!(*reads.lock().unwrap(), vec![at(ITEM)], "one read: {key}");
         }
         let (get, _) = served(vec![(at(ITEM), Ok(item("standard")))]);
-        assert_eq!(rank(&get, &car("backlog_item", ITEM, true)).await, Ok(2));
+        assert_eq!(
+            effective_priority(&get, &car("backlog_item", ITEM, true)).await,
+            Ok(Priority::Standard)
+        );
 
         let (get, reads) = served(vec![]);
-        assert_eq!(rank(&get, &packet(URGENT, json!({}))).await, Ok(1));
+        assert_eq!(
+            effective_priority(&get, &packet(URGENT, json!({}))).await,
+            Ok(Priority::Urgent)
+        );
         assert!(reads.lock().unwrap().is_empty(), "a non-car costs no read");
 
         // An item that cannot be read is no rank at all — never standard.
         let (get, _) = served(vec![(at(ITEM), Err("502 the proxy"))]);
-        let why = rank(&get, &car("backlog_item", ITEM, true))
+        let why = effective_priority(&get, &car("backlog_item", ITEM, true))
             .await
             .expect_err("unread");
         assert!(why.contains("502 the proxy"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_car_inherits_a_numeric_critical_priority_from_its_item() {
+        let mut numeric_item = item("standard");
+        numeric_item["priority"] = json!(750);
+        let (get, _) = served(vec![(at(ITEM), Ok(numeric_item))]);
+        let priority = effective_priority(&get, &car("partial_item", ITEM, true))
+            .await
+            .unwrap();
+        assert_eq!(priority.number(), 750);
+        assert!(guarded(priority).unwrap());
+        assert!(!guarded(Priority::try_from(699).unwrap()).unwrap());
     }
 
     /// F1, the other half: a held review on an urgent item's car is
@@ -2594,5 +2770,191 @@ mod tests {
                 .is_some_and(|s| s.contains("before the claim")),
             "the note says where it stands: {n}"
         );
+    }
+
+    // ---- the builder feed (backlog 2aa092a6) --------------------------
+
+    /// The run that holds the gates' one urgent pass, in the feeds below.
+    const HOLDER: &str = "5d25ccd7-0000-4000-8000-0000000000aa";
+
+    /// `GET /api/stations/load` serving no feed at all: no station declares
+    /// a limit, or a server older than f8ae2894.
+    fn no_feed() -> Value {
+        json!({ "data": [{ "station": "build", "feed": null }] })
+    }
+
+    /// `GET /api/stations/load` serving the gates' feed, fed by the build
+    /// station, in the shape `boss_jobs::station_feed::read` serves it:
+    /// `count` None is unread; `pass` is `urgent_pass` as served.
+    fn gates_feed(count: Option<usize>, pass: Value) -> Value {
+        let unread: Vec<&str> = match count {
+            Some(_) => vec![],
+            None => vec!["the depth could not be read: 502 the proxy"],
+        };
+        json!({ "data": [
+            { "station": "build", "feed": null },
+            { "station": "gates", "feed": {
+                "limit": 6, "count": count, "room": count.map(|n| 6usize.saturating_sub(n)),
+                "may_start": count.map(|n| n < 6), "fed_by": ["build"],
+                "runs": count.map(|_| json!([])), "depth": count,
+                "depth_read": "GET /api/stations/gates/queue", "owed_repairs": [],
+                "trains_and_main": 0, "urgent_pass": pass, "unread": unread,
+                "read_at": "2026-12-14T22:23:00Z",
+            }},
+        ]})
+    }
+
+    /// One urgent build ready for the caller and nothing else to read but
+    /// the feed, which `feed` answers.
+    fn urgent_build_at(feed: Result<Value, &'static str>, profile: &str) -> Routes {
+        let mut urgent = packet(URGENT, json!({}));
+        urgent["steps"][1]["metadata"]["agent_profile"] = json!(profile);
+        vec![
+            (
+                "/api/jobs/assignments?".into(),
+                Ok(for_me(vec![row(URGENT, "urgent", "ready", Some(ME[1]))])),
+            ),
+            (at(URGENT), Ok(urgent)),
+            ("/api/jobs?".into(), empty()),
+            (FEED_PATH.into(), feed),
+        ]
+    }
+
+    /// THE DEFECT (backlog 2aa092a6). Measured 2026-12-14 22:23Z: dispatch
+    /// refused the reviewer seat two standard reviews over urgent build
+    /// a053a052 on its actor. When the gates' feed is full and its one
+    /// urgent pass is held, or the feed is unread, the claim door starts
+    /// no build — so that build is read and not counted, and the
+    /// admission says why.
+    #[tokio::test]
+    async fn an_urgent_build_the_feed_cannot_start_does_not_hold_standard_work() {
+        for (feed, said) in [
+            (
+                gates_feed(Some(6), json!({ "held_by": HOLDER })),
+                "`gates` is full, 6 of 6",
+            ),
+            (gates_feed(None, json!(null)), "`gates` is unread"),
+        ] {
+            let (get, _) = served(urgent_build_at(Ok(feed), "builder"));
+            match judge(get, TARGET).await {
+                Verdict::Clear { skipped } => {
+                    let skipped = skipped.join("\n");
+                    assert!(skipped.contains(&id8(URGENT).to_string()), "{skipped}");
+                    assert!(skipped.contains(said), "{said}: {skipped}");
+                }
+                other => panic!("{said}: expected clear, got {other:?}"),
+            }
+        }
+    }
+
+    /// Below the limit nothing changes; and a full feed whose one urgent
+    /// pass is free admits the urgent build (09bf454d Q3), so it still
+    /// holds standard work, as does a load that serves no feed.
+    #[tokio::test]
+    async fn an_urgent_build_the_feed_admits_still_holds_standard_work() {
+        for (case, feed) in [
+            ("below", gates_feed(Some(5), json!({ "held_by": HOLDER }))),
+            ("pass free", gates_feed(Some(6), json!({ "held_by": null }))),
+            ("no feed", no_feed()),
+        ] {
+            let (get, _) = served(urgent_build_at(Ok(feed), "builder"));
+            match judge(get, TARGET).await {
+                Verdict::Holding { urgent, .. } => {
+                    assert_eq!(urgent[0].packet, URGENT, "{case}");
+                    assert_eq!(urgent[0].holds, None, "{case}");
+                }
+                other => panic!("{case}: expected holding, got {other:?}"),
+            }
+        }
+    }
+
+    /// An urgent review feeds no gate: it still counts at a full feed, and
+    /// the door does not read the feed for it at all.
+    #[tokio::test]
+    async fn an_urgent_review_still_holds_standard_work_at_a_full_feed() {
+        let full = gates_feed(Some(6), json!({ "held_by": HOLDER }));
+        let (get, log) = served(urgent_build_at(Ok(full), "reviewer"));
+        assert!(matches!(judge(get, TARGET).await, Verdict::Holding { .. }));
+        assert!(
+            !log.lock().unwrap().iter().any(|p| p == FEED_PATH),
+            "a review reads no feed"
+        );
+    }
+
+    /// A feed the door cannot read is not a feed that stops the build: the
+    /// claim door reads it again at the claim. The build holds as before,
+    /// and the refusal names the read.
+    #[tokio::test]
+    async fn a_feed_the_door_cannot_read_holds_and_says_so() {
+        for (feed, said) in [
+            (Err("502 the proxy"), "502 the proxy"),
+            (Ok(json!({ "total": 0 })), "answered no list"),
+            (
+                Ok(json!({ "data": [{ "station": "gates", "feed": { "limit": "six" } }] })),
+                "cannot be read",
+            ),
+        ] {
+            let (get, _) = served(urgent_build_at(feed, "builder"));
+            match judge(get, TARGET).await {
+                Verdict::Holding { urgent, .. } => {
+                    let holds = urgent[0].holds.clone().unwrap_or_default();
+                    assert!(
+                        holds.contains("the builder feed could not be read"),
+                        "{holds}"
+                    );
+                    assert!(holds.contains(said), "{said}: {holds}");
+                }
+                other => panic!("{said}: expected holding, got {other:?}"),
+            }
+        }
+    }
+
+    /// REVIEW 0895a394 F1. A builder block on a packet declaring a tenant
+    /// repo is filed by the venue door (`dispatch::venue`) as the tenant
+    /// builder, whose claim no feed judges, so a full gates feed with the
+    /// pass held does not stop it: it holds standard work as it did before
+    /// 2aa092a6, and the door reads no feed for it. A null declaration is
+    /// the metadata PATCH's deletion, so that build is a builder's and the
+    /// feed is judged.
+    #[tokio::test]
+    async fn an_urgent_tenant_build_is_not_judged_at_the_builder_feed() {
+        let full = gates_feed(Some(6), json!({ "held_by": HOLDER }));
+        let declaring = |repo: Value| {
+            let mut routes = urgent_build_at(Ok(full.clone()), "builder");
+            routes[1].1 = Ok(packet(URGENT, json!({ "tenant_repo": repo })));
+            served(routes)
+        };
+        let (get, log) = declaring(json!("david/algedonic-llc"));
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                assert_eq!(urgent[0].packet, URGENT);
+                assert_eq!(urgent[0].holds, None);
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
+        assert!(
+            !log.lock().unwrap().iter().any(|p| p == FEED_PATH),
+            "a tenant build reads no feed"
+        );
+        let (get, _) = declaring(Value::Null);
+        assert!(matches!(judge(get, TARGET).await, Verdict::Clear { .. }));
+    }
+
+    /// REVIEW 0895a394 F3. A server older than `urgent_pass` serves none,
+    /// and at a full feed whether the claim door would pass the build then
+    /// turns on that pass. Unknown is not a stop: the build holds standard
+    /// work and the refusal names the unserved pass.
+    #[tokio::test]
+    async fn an_unserved_urgent_pass_holds_and_says_so() {
+        let full = gates_feed(Some(6), Value::Null);
+        let (get, _) = served(urgent_build_at(Ok(full), "builder"));
+        match judge(get, TARGET).await {
+            Verdict::Holding { urgent, .. } => {
+                let holds = urgent[0].holds.clone().unwrap_or_default();
+                assert!(holds.contains("`gates` is full, 6 of 6"), "{holds}");
+                assert!(holds.contains("not served"), "{holds}");
+            }
+            other => panic!("expected holding, got {other:?}"),
+        }
     }
 }

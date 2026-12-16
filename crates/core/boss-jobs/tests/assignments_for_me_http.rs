@@ -51,6 +51,114 @@ const ALIAS: &str = "claude@algedonic.dev";
 struct UnreadClock;
 
 #[tokio::test]
+async fn viewer_can_ask_why_their_review_is_not_independent() {
+    let (app, jobs) = app(registry());
+    let mut repair = Job::new(
+        "agent-run",
+        Subject::new("custom", "eligibility"),
+        "Last repair",
+        AGENT,
+        Priority::Standard,
+        NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+    );
+    repair.metadata = json!({"agent": AGENT});
+    jobs.create_job(&repair).await.unwrap();
+    let earlier_repair_id = JobId::new();
+    let earlier_repair = Job {
+        id: earlier_repair_id,
+        metadata: json!({"agent": "agent-other"}),
+        ..repair.clone()
+    };
+    jobs.create_job(&earlier_repair).await.unwrap();
+    for (title, metadata) in [
+        (
+            "Repaired by viewer",
+            json!({"built_by": "agent-other", "agent_run": repair.id.to_string()}),
+        ),
+        (
+            "Earlier editor",
+            json!({"built_by": ALIAS, "agent_run": earlier_repair_id.to_string()}),
+        ),
+        ("No recorded editor", json!({})),
+    ] {
+        let mut car = Job::new(
+            "ship-a-change",
+            Subject::new("custom", "eligibility"),
+            title,
+            ALIAS,
+            Priority::Standard,
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+        );
+        car.metadata = metadata;
+        car.status = JobStatus::Open;
+        jobs.create_job(&car).await.unwrap();
+        let mut step = Step::new(car.id, "task", "Review", 0).with_assignee(AGENT);
+        step.status = StepStatus::Ready;
+        step.spec_slug = Some("review".into());
+        step.metadata = json!({
+            "authority_role": "platform-admin",
+            "agent_profile": "reviewer",
+        });
+        jobs.add_step(&step).await.unwrap();
+    }
+
+    let viewer = || Some(user_header(ALIAS, "platform-admin"));
+    let (status, legacy) = get(&app, "/api/jobs/assignments?for=me", viewer()).await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    let (status, body) = get(
+        &app,
+        "/api/jobs/assignments?for=me&review_independence=true&offset=0",
+        viewer(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["review_independence"], 1);
+    assert_eq!(body["total"], legacy["total"]);
+    assert_eq!(body["total"], 3);
+    assert!(legacy.get("review_independence").is_none());
+    assert!(
+        legacy["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("review_independence").is_none())
+    );
+    let rows = body["data"].as_array().unwrap();
+    let reading = |title: &str| &rows.iter().find(|row| row["job_title"] == title).unwrap()["review_independence"];
+    assert_eq!(
+        reading("Repaired by viewer"),
+        &json!({"state":"refused", "reason":"latest-editor"})
+    );
+    assert_eq!(reading("Earlier editor"), &json!({"state":"independent"}));
+    assert_eq!(
+        reading("No recorded editor"),
+        &json!({"state":"refused", "reason":"no-editor-recorded"})
+    );
+    let (status, scoped) = get(
+        &app,
+        "/api/jobs/assignments?for=me&review_independence=true",
+        Some(user_header(ALIAS, "sales")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(scoped["total"], 3);
+    assert!(
+        scoped["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["review_independence"] == json!({"state": "unread"}))
+    );
+    let (status, _) = get(
+        &app,
+        "/api/jobs/assignments?assignee_id=agent-claude&review_independence=true",
+        viewer(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn assignments_expose_only_the_current_blocker_label() {
     let (app, jobs) = app(registry());
     for (title, metadata) in [

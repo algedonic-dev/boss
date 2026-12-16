@@ -35,9 +35,11 @@
 //!
 //! THE BUILDER IS AN ACTOR, AND ITS RUN IS THE NARROWER CASE (backlog
 //! 8e97a4ec, superseding D5's "a run, not an actor"). The builder is
-//! the car's `built_by`, else its builder run's `metadata.agent`
-//! (`car_release::builder_actor`). A review recorded by a run of that
-//! actor, in any spelling the agents registry ties to it, is no review:
+//! the car's LATEST EDITOR, the claim door's own reading: the agent of
+//! the run its `agent_run` names, else its `built_by`
+//! (`car_release::builder_actor`; backlog 72756166, decision 197882a9,
+//! so an earlier editor may record a verdict). A review recorded by a
+//! run of that actor, in any spelling the agents registry ties to it, is no review:
 //! `boss review` refuses it before it records anything, and the release
 //! door and the conductor refuse it in `vouches_with_executor`. Measured
 //! 2026-11-13 (review 5775e4cd): every check compared runs, so a
@@ -63,8 +65,11 @@
 //! shell SAYS. The real fix is per-actor credentials (design 7cedfa29
 //! D7).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::steps::Wire;
 
@@ -93,14 +98,33 @@ fn short(id: &str) -> &str {
 
 #[async_trait::async_trait]
 impl ExecutorRecordReader for Wire {
+    async fn review_runs(&self, car: &str) -> Result<Vec<Value>> {
+        let path = boss_jobs::car_release::review_history_path(car);
+        let body = self.call(reqwest::Method::GET, &path, None).await?;
+        boss_jobs::car_release::review_history_snapshot(car, body)
+    }
     async fn release_actor_rows(&self) -> Result<Vec<Value>> {
         boss_jobs::car_release::agents_snapshot(
             self.call(reqwest::Method::GET, "/api/agents", None).await?,
         )
     }
+    /// Since backlog 72756166 every car's run is read to name its latest
+    /// editor, so a run the record does not serve (an HTTP 404) is
+    /// `None`, and `built_by` names the latest editor as the claim door
+    /// reads it. Any other refusal is an error and fails the read closed.
     async fn job_packet(&self, id: &str) -> Result<Option<Value>> {
-        self.call(reqwest::Method::GET, &format!("/api/jobs/{id}"), None)
-            .await
+        let (status, body) = self
+            .call_answering(reqwest::Method::GET, &format!("/api/jobs/{id}"), None)
+            .await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!("GET /api/jobs/{} answered {status}", short(id));
+        }
+        serde_json::from_slice(&body)
+            .map(Some)
+            .with_context(|| format!("GET /api/jobs/{} answered no JSON packet", short(id)))
     }
     async fn protocol_version(&self, kind: &str, version: i64) -> Result<Option<Value>> {
         self.call(
@@ -275,14 +299,11 @@ pub(crate) fn review_record(
     })
 }
 
-/// The release a car's review step records, as `(sha, review)` — or
-/// `None` when it records none.
+/// The release a car records, as `(sha, review)` — or `None` when it
+/// records none. It is read off the one step that owns it: the review, or
+/// the Release step of a protocol that declares one (backlog 74515a2c).
 pub(crate) fn release_on(car: &Value) -> Option<Release<'_>> {
-    let review =
-        boss_jobs::car::find_step(car, boss_jobs::car::REVIEW_SLUG, boss_jobs::car::REVIEW)?;
-    let release = review
-        .pointer(&format!("/metadata/{}", boss_jobs::car::RELEASE))
-        .filter(|r| r.is_object())?;
+    let release = boss_jobs::car_release::recorded_release(car)?;
     let sha = str_at(release, "/sha");
     Some(Release {
         sha,
@@ -312,19 +333,19 @@ pub(crate) struct Release<'a> {
 /// b7b02024, review F3). The dock's re-gate replays a released car onto
 /// main, which gives it a new head; the review read the old one. When
 /// the conductor has proved the replay changed nothing of the car's own
-/// — its re-gate stamp records the replay from `release.sha`, and the
-/// car's diff from its merge-base has the same patch-id on both heads —
+/// — its re-gate stamp names the replay from `release.sha`, and an
+/// independent replay produces the tree at the candidate head —
 /// the release moves to `head`, keeping the head the review READ as
 /// `reviewed_sha` and naming the head it moved from and why. Everything
 /// else in the record stands, so the review is still checked against
 /// the head it read.
-pub(crate) fn carried_forward(release: &Release<'_>, head: &str, patch_id: &str) -> Value {
+pub(crate) fn carried_forward(release: &Release<'_>, head: &str, tree: &str) -> Value {
     let mut rec = release.record.clone();
     rec["sha"] = json!(head);
     rec["reviewed_sha"] = json!(release.reviewed);
     rec["carried_from"] = json!(release.sha);
     rec["carried_by"] = json!(format!(
-        "the dock's replay onto main: the car's own diff is unchanged (patch-id {patch_id})"
+        "the dock's independent replay onto main produced the candidate tree {tree}"
     ));
     rec
 }
@@ -463,23 +484,194 @@ async fn capture_review_source(
     read_review_source_in(repo, car, head, main).await
 }
 
+/// The declared members of a multi-item car, in the car's recorded order.
+/// The review brief and recorder must judge the same bounded declaration.
+pub(crate) fn bundle_review_members(car: &Value) -> Result<Vec<(Uuid, &'static str)>, String> {
+    use boss_jobs::car::{ALSO_ANSWERS, BACKLOG_ITEM, BUNDLE_MAX_ITEMS, PARTIAL_ITEM};
+
+    let metadata = &car["metadata"];
+    let extras = &metadata[ALSO_ANSWERS];
+    if extras.is_null() || extras.as_array().is_some_and(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let extras = extras.as_array().ok_or("also_answers is not a list")?;
+    if extras.len() >= BUNDLE_MAX_ITEMS {
+        return Err(format!(
+            "declaration exceeds the {BUNDLE_MAX_ITEMS}-item bound"
+        ));
+    }
+    let (own, role) = match (&metadata[BACKLOG_ITEM], &metadata[PARTIAL_ITEM]) {
+        (Value::Null, Value::Null) => return Err("primary or partial item is missing".into()),
+        (primary, Value::Null) => (primary, "primary answer"),
+        (Value::Null, partial) => (partial, "partial scope"),
+        _ => return Err("both primary and partial items were declared".into()),
+    };
+    let mut seen = BTreeSet::new();
+    std::iter::once((own, role))
+        .chain(extras.iter().map(|extra| (extra, "additional answer")))
+        .map(|(value, role)| {
+            let id = value
+                .as_str()
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .ok_or("member IDs must be full UUIDs")?;
+            if !seen.insert(id) {
+                return Err("member IDs repeat".into());
+            }
+            Ok((id, role))
+        })
+        .collect()
+}
+
+fn member_verdict_record(
+    car: &Value,
+    verdict: &str,
+    declarations: &[String],
+) -> Result<Option<Value>> {
+    if declarations.is_empty() {
+        return Ok(None);
+    }
+    let members = bundle_review_members(car)
+        .map_err(|why| anyhow!("member verdict cannot be recorded: {why}"))?;
+    if members.is_empty() {
+        bail!("member verdicts apply to multi-item cars");
+    }
+    if declarations.len() != members.len() {
+        bail!(
+            "supply exactly one member verdict for each of the {} declared items",
+            members.len()
+        );
+    }
+
+    let mut declared = BTreeMap::new();
+    for entry in declarations {
+        let (item, verdict) = entry
+            .split_once('=')
+            .filter(|(_, verdict)| VERDICTS.contains(verdict))
+            .context("member verdict must be ITEM=release or ITEM=changes")?;
+        let item = Uuid::parse_str(item).context("member verdict item must be a full UUID")?;
+        if declared.insert(item, verdict).is_some() {
+            bail!("duplicate member verdict for item {item}");
+        }
+    }
+    let mut records = Vec::with_capacity(members.len());
+    for (item, _) in members {
+        let declared_verdict = declared
+            .get(&item)
+            .with_context(|| format!("missing member verdict for declared item {item}"))?;
+        records.push(json!({"item": item, "verdict": declared_verdict}));
+    }
+    let all_release = declared.values().all(|member| *member == RELEASE);
+    if (verdict == RELEASE) != all_release {
+        bail!("overall verdict must be release only when every member verdict is release");
+    }
+    Ok(Some(json!(records)))
+}
+
+pub(crate) struct ReviewJudgment<'a> {
+    pub verdict: &'a str,
+    pub findings: &'a str,
+    pub findings_items: Option<&'a str>,
+    pub member_verdicts: &'a [String],
+}
+
+#[cfg(test)]
+#[test]
+fn structured_review_findings_judgment_honors_legacy_and_explicit_input() {
+    let advisory = "
+[[finding]]
+id = 'F1'
+severity = 'advisory'
+claim = 'A field can be renamed'
+reproduce = 'Read the field'
+";
+    assert!(structured_findings("changes", "", None).is_err());
+    assert!(structured_findings("changes", "Legacy diagnostic", Some(advisory)).is_err());
+    assert!(structured_findings(RELEASE, "SAFE narrative", Some(advisory)).is_err());
+    assert!(
+        structured_findings(RELEASE, "SAFE narrative", None)
+            .unwrap()
+            .findings
+            .is_none()
+    );
+
+    let explicit = advisory.replace("'advisory'", "'blocking'");
+    let item = structured_findings("changes", "", Some(&explicit))
+        .unwrap()
+        .findings
+        .unwrap();
+    assert_eq!(item[0].claim, "A field can be renamed");
+
+    let prose = "a".repeat(2049);
+    let item = structured_findings("changes", &prose, None)
+        .unwrap()
+        .findings
+        .unwrap();
+    assert_eq!(item[0].claim, "See the review's prose findings.");
+    assert!(item[0].file.is_none());
+}
+
+struct StructuredFindings {
+    findings: Option<Vec<boss_jobs::review_findings::Finding>>,
+    prior: Vec<boss_jobs::review_findings::PriorFinding>,
+}
+
+fn structured_findings(
+    verdict: &str,
+    prose: &str,
+    source: Option<&str>,
+) -> Result<StructuredFindings> {
+    use boss_jobs::review_findings::{self, Finding, MAX_TEXT_BYTES, Severity};
+    let (items, prior) = source
+        .map(review_findings::parse_review)
+        .transpose()
+        .context("invalid --findings-items-file")?
+        .unwrap_or_default();
+    let findings = match verdict {
+        "changes" if source.is_some() && (!items.is_empty() || prior.is_empty()) => {
+            review_findings::validate(&items).context("invalid --findings-items-file")?;
+            Some(items)
+        }
+        "changes" if prose.is_empty() => {
+            bail!("CHANGES requires a blocking finding or nonblank prose findings")
+        }
+        "changes" => {
+            // Q5 keeps prose-only CHANGES as one car-wide blocker.
+            let claim = if prose.len() > MAX_TEXT_BYTES {
+                "See the review's prose findings."
+            } else {
+                prose
+            };
+            Some(vec![Finding {
+                id: "F1".into(),
+                severity: Severity::Blocking,
+                file: None,
+                line: None,
+                claim: claim.into(),
+                reproduce: "Read the prose findings on this review run.".into(),
+                fix: None,
+            }])
+        }
+        _ if !items.is_empty() => bail!("[[finding]] tables are only for a CHANGES verdict"),
+        _ => None,
+    };
+    Ok(StructuredFindings { findings, prior })
+}
+
 /// `boss review <car> --verdict <v>`: record the verdict of the run this
 /// shell is (`BOSS_AGENT_RUN`) on that run's own packet, at the car's
 /// forge head. `forge` reads a ref's sha (the live one is [`forge_sha`]).
 pub(crate) async fn record(
     wire: &Wire,
     car: &str,
-    verdict: &str,
-    findings: &str,
+    judgment: ReviewJudgment<'_>,
     run: Option<&str>,
     forge: impl Fn(&str) -> Result<String>,
 ) -> Result<()> {
     let repo = std::env::current_dir().context("reading review repository directory")?;
-    record_in(&repo, wire, car, verdict, findings, run, forge).await
+    record_judgment_in(&repo, wire, car, judgment, run, forge).await
 }
 
-/// The repository is explicit so concurrent workflow fixtures exercise the
-/// same fetch and original-record path without changing process-wide cwd.
+#[cfg(test)]
 pub(crate) async fn record_in(
     repo: &std::path::Path,
     wire: &Wire,
@@ -489,9 +681,44 @@ pub(crate) async fn record_in(
     run: Option<&str>,
     forge: impl Fn(&str) -> Result<String>,
 ) -> Result<()> {
+    record_judgment_in(
+        repo,
+        wire,
+        car,
+        ReviewJudgment {
+            verdict,
+            findings,
+            findings_items: None,
+            member_verdicts: &[],
+        },
+        run,
+        forge,
+    )
+    .await
+}
+
+/// The repository is explicit so concurrent workflow fixtures exercise the
+/// same fetch and original-record path without changing process-wide cwd.
+pub(crate) async fn record_judgment_in(
+    repo: &std::path::Path,
+    wire: &Wire,
+    car: &str,
+    ReviewJudgment {
+        verdict,
+        findings,
+        findings_items,
+        member_verdicts,
+    }: ReviewJudgment<'_>,
+    run: Option<&str>,
+    forge: impl Fn(&str) -> Result<String>,
+) -> Result<()> {
     if !VERDICTS.contains(&verdict) {
         bail!("--verdict {verdict:?}: one of {}", VERDICTS.join(" | "));
     }
+    let StructuredFindings {
+        findings: items,
+        prior,
+    } = structured_findings(verdict, findings.trim(), findings_items)?;
     let run_id = run
         .map(str::trim)
         .filter(|r| !r.is_empty())
@@ -523,6 +750,41 @@ pub(crate) async fn record_in(
             str_at(&run_packet, "/kind")
         );
     }
+    // A VERDICT IS RECORDED ONLY WHERE THE CAR'S HISTORY READS IT (review
+    // eb532274 F2). The history counts a run opened on this car's review
+    // step, or a hand-filed run whose review names this car. A CHANGES on
+    // any other run printed success, and no later judgment read its
+    // blocker. Asked of the run as this write would leave it, before any
+    // write; the RELEASE side refuses the same runs (`vouches`).
+    let car_id = str_at(&packet, "/id");
+    let opened = &run_packet["metadata"];
+    let earlier = str_at(opened, "/review/car");
+    if !earlier.is_empty() && earlier != car_id {
+        bail!(
+            "boss review: REFUSED — run {} already records a review of car {}. A verdict on car \
+             {} would overwrite it and take that run out of car {}'s review history, and any \
+             blocker it carries with it. Record this verdict on a run of its own",
+            short(run_id),
+            short(earlier),
+            short(car_id),
+            short(earlier)
+        );
+    }
+    let mut after = opened.clone();
+    after["review"] = json!({ "car": car_id });
+    if !boss_jobs::car_release::review_history_member(&after, car_id) {
+        bail!(
+            "boss review: REFUSED — run {} was opened on step `{}` of {}, not on car {}'s `{}` \
+             step, so the car's review history would never read this verdict and its findings \
+             would bind nothing. Record it from the run dispatched to the car's review, or from \
+             a run filed by hand for it",
+            short(run_id),
+            str_at(opened, "/step"),
+            short(str_at(opened, "/packet")),
+            short(car_id),
+            boss_jobs::car::REVIEW_SLUG
+        );
+    }
     // The builder ACTOR, from any run of its own (backlog 8e97a4ec):
     // told here, before anything is recorded, by the predicate the
     // release door and the conductor ask of the same run.
@@ -535,13 +797,41 @@ pub(crate) async fn record_in(
             .as_ref()
             .map_err(|_| read_error.as_deref().unwrap_or("identity read unavailable")),
     );
+    let builder = builder
+        .with_context(|| format!("boss review: REFUSED — the car's builder actor could not be read; identity evidence: {identity}"))?;
     builder
-        .with_context(|| format!("boss review: REFUSED — the car's builder actor could not be read; identity evidence: {identity}"))?
         .independent(&run_packet)
         .map_err(|why| anyhow!("boss review: REFUSED — {why}; identity evidence: {identity}"))?;
+    let members = member_verdict_record(&packet, verdict, member_verdicts)?;
     let branch = branch_of(&packet)?;
     let head = forge(&format!("refs/heads/{branch}"))?;
     let executor = read_executor_eligibility(wire, &run_packet, &packet, &head).await.context("boss review: FORMAL executor eligibility refused; advisory findings remain reportable on the run")?;
+    // Unlike the dock's interval stamps, separate review judgments can
+    // legitimately follow one another within the same second.
+    let at = boss_clock_client::wall_now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut rec = review_record(&packet, &head, verdict, findings.trim(), &at);
+    let original = executor.original_verdict();
+    let protocol = boss_jobs::review_findings::PROTOCOL_KEY;
+    if original.is_none_or(|record| record.value.get(protocol).is_some()) {
+        rec[protocol] = json!(boss_jobs::review_findings::PROTOCOL);
+    }
+    if !prior.is_empty() {
+        rec[boss_jobs::review_findings::PRIOR_KEY] = serde_json::to_value(prior)?;
+    }
+    if verdict == RELEASE || rec.get(boss_jobs::review_findings::PRIOR_KEY).is_some() {
+        // An exact retry keeps the original judgment frontier. A newly
+        // recorded CHANGES still cannot be discharged by replaying it.
+        boss_jobs::car_release::judge_prior_findings(
+            wire,
+            &packet,
+            run_id,
+            &rec,
+            &builder,
+            original.map(|record| record.recorded_at),
+        )
+        .await
+        .context("boss review: REFUSED — prior review findings")?;
+    }
     let main = forge("refs/heads/main")?;
     let source = capture_review_source(repo, str_at(&packet, "/id"), &head, &main).await?;
     let building = run_packet["steps"]
@@ -564,8 +854,19 @@ pub(crate) async fn record_in(
         &source,
     )
     .await?;
-    let at = crate::sor_client::stamp(boss_clock_client::wall_now());
-    let mut rec = review_record(&packet, &head, verdict, findings.trim(), &at);
+    let items_key = boss_jobs::review_findings::KEY;
+    // A retry of an immutable prose-only verdict recorded by an older CLI
+    // must replay its original shape. Explicit findings still change the judgment.
+    let legacy_retry = findings_items.is_none()
+        && executor
+            .original_verdict()
+            .is_some_and(|record| record.value.get(items_key).is_none());
+    if let Some(items) = items.filter(|_| !legacy_retry) {
+        rec[items_key] = serde_json::to_value(items)?;
+    }
+    if let Some(members) = members {
+        rec["member_verdicts"] = members;
+    }
     rec["source_binding"] =
         json!({"digest":source_record.digest,"event_id":source_record.event_id});
     if let Some(binding) = executor.record_binding() {
@@ -859,6 +1160,68 @@ mod tests {
             read_review_source_in(dir.path(), CAR, &linked, &base)
                 .await
                 .is_err()
+        );
+    }
+
+    /// Backlog a00e812b: car 7e0a5c09 could not be reviewed at all, because
+    /// its source attestation's first-record event encoded to 984,968 bytes.
+    /// This reads the tree's own stack manifest, so a manifest that grows
+    /// toward the bound fails here, a quarter of the bound early, rather than
+    /// in front of a reviewer.
+    #[tokio::test]
+    async fn a_review_of_the_live_stack_manifest_stages_with_room_to_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = boss_jobs::release_window::MANIFEST_PATH;
+        let live = std::fs::read_to_string(boss_testing::repo_root().join(path)).unwrap();
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let commit = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .current_dir(dir.path())
+                    .args(["-c", "core.hooksPath=/dev/null"])
+                    .args(["-c", "user.name=Fixture"])
+                    .args(["-c", "user.email=fixture@example.invalid"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap().trim().to_string()
+            };
+            git(&["init", "-q"]);
+            git(&["add", "."]);
+            git(&["commit", "-qm", "The stack manifest"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let base = commit(&live);
+        // A 5 KB change, the size of car 7e0a5c09's own diff.
+        let head = commit(&format!("{live}{}", "# another line\n".repeat(340)));
+        let source = read_review_source_in(dir.path(), CAR, &head, &base)
+            .await
+            .unwrap();
+        let key = boss_jobs::release_window::SOURCE_KEY;
+        let mut step =
+            boss_core::job::Step::new(boss_core::job::JobId::new(), "task", "Building", 0);
+        step.metadata = json!({ key: source });
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            "claude-b@algedonic.dev".parse().unwrap(),
+        );
+        let record = boss_jobs::first_record::FirstRecord::new(
+            step.job_id,
+            step.id,
+            key,
+            &source,
+            &stamp,
+            uuid::Uuid::new_v4(),
+        );
+        let size = boss_events::outbox::encoded_len(&record.event(&step, &stamp)).unwrap();
+        let bound = boss_events::outbox::MAX_STAGED_EVENT_BYTES;
+        assert!(
+            size <= bound / 4 * 3,
+            "a review of {path} ({} bytes) encodes to {size} of a permitted {bound}",
+            live.len()
         );
     }
 
@@ -1156,9 +1519,18 @@ mod tests {
         )
         .unwrap();
         assert!(
-            record(&wire, CAR, RELEASE, "review", Some(REVIEWER), |_| Ok(
-                H1.into()
-            ))
+            record(
+                &wire,
+                CAR,
+                ReviewJudgment {
+                    verdict: RELEASE,
+                    findings: "review",
+                    findings_items: None,
+                    member_verdicts: &[],
+                },
+                Some(REVIEWER),
+                |_| Ok(H1.into()),
+            )
             .await
             .is_err()
         );

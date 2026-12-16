@@ -412,8 +412,8 @@ pub const KINDS: [&str; 20] = [
 /// `facts_lost` once it takes writes, never waited on: the request path
 /// never blocks on the log.
 ///
-/// The machine gate's tally is the largest: two rooms of keys, since
-/// asks were given their own (backlog d653e090), plus its spills and
+/// The machine gate's tally is the largest: three rooms of keys (miss,
+/// ask and estate previous), plus its spills and
 /// overflows — `machine_gate::FACTS_ONE_TALLY_CAN_STATE`. At 2048 this
 /// held exactly the two rooms' keys and nothing past them, so a full
 /// tally lost its spill and overflow facts (review of car 1dff2293).
@@ -436,26 +436,36 @@ const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 /// unstated, the line repeats on this interval until the log takes it.
 pub const RESAY_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// When an outage was last said, and how many times.
-#[derive(Default)]
-struct Said {
+/// Say an outage once and then again on the interval, counting the
+/// occurrences between statements.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
     last: Option<std::time::Instant>,
     times: u64,
+    unsaid: u64,
 }
 
 impl Said {
-    /// Whether to say it now: at the outage's first refusal, and again
-    /// once [`RESAY_EVERY`] has passed since it was last said.
-    fn due(&mut self, first: bool, now: std::time::Instant) -> bool {
+    /// Return the number of suppressed occurrences if a statement is due.
+    /// Say it at the start of a spell and again after [`RESAY_EVERY`].
+    pub(crate) fn due(&mut self, first: bool, now: std::time::Instant) -> Option<u64> {
         let due = first
             || self
                 .last
                 .is_none_or(|last| now.saturating_duration_since(last) >= RESAY_EVERY);
         if due {
             self.last = Some(now);
-            self.times += 1;
+            self.times = self.times.saturating_add(1);
+            Some(std::mem::take(&mut self.unsaid))
+        } else {
+            self.unsaid = self.unsaid.saturating_add(1);
+            None
         }
-        due
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.times, self.unsaid)
     }
 }
 
@@ -802,6 +812,7 @@ impl Evidence {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .due(first, now)
+            .is_some()
     }
 
     /// How many times this process has said, at ERROR, that its recorder
@@ -1472,13 +1483,16 @@ impl DrainedSlot {
                     .is_none_or(|p| p == self.presented())
             }
             Some(Fact::TallyOverflowed) => {
-                // A named source's known unrelated presentation cannot hide
-                // previous; malformed and global overflow remain unknown.
-                e.payload.get("scope").and_then(Value::as_str) != Some("source")
-                    || e.payload
+                let known_scope = match e.payload.get("scope").and_then(Value::as_str) {
+                    Some("tally") => true,
+                    Some("source") => e
+                        .payload
                         .get("source")
                         .and_then(Value::as_str)
-                        .is_none_or(str::is_empty)
+                        .is_some_and(|source| !source.is_empty()),
+                    _ => false,
+                };
+                !known_scope
                     || stated(e.payload.get("presented")).is_none_or(|p| p == self.presented())
             }
             _ => false,
@@ -1573,6 +1587,23 @@ fn window_selected(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn a_throttled_line_is_due_first_then_once_per_interval_with_its_count() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut said = Said::default();
+        assert_eq!(said.due(false, t0), Some(0));
+        assert_eq!(said.due(false, t0 + Duration::from_secs(1)), None);
+        assert_eq!(said.due(false, t0 + Duration::from_secs(2)), None);
+        assert_eq!(said.due(false, t0 + RESAY_EVERY), Some(2));
+        assert_eq!(
+            said.due(false, t0 + RESAY_EVERY + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(said.counts(), (2, 1));
+    }
 
     fn at(h: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 10, 1, h, 0, 0).unwrap()

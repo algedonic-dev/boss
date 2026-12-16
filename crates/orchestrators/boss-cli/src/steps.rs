@@ -252,9 +252,10 @@ pub enum Cmd {
     /// Record this run's review verdict on a car: RELEASE or CHANGES.
     ///
     /// Runs inside the reviewer's own run (`BOSS_AGENT_RUN`) and writes
-    /// `review = {car, branch, reviewed_sha, verdict, findings, at}` on
-    /// that agent-run packet, the sha read from the forge. The run that
-    /// built the car is refused. A RELEASE is what `boss release <car>
+    /// `review = {car, branch, reviewed_sha, verdict, findings, at, source_binding}`
+    /// on that agent-run packet, with the sha read from the forge. It also
+    /// records `findings_items`, `member_verdicts`, and `executor_binding` when present.
+    /// The run that built the car is refused. A RELEASE is what `boss release <car>
     /// --review <run>` releases on (backlog b7b02024, design 7cedfa29).
     Review {
         /// The car: its branch, or 8+ characters of its id.
@@ -266,6 +267,13 @@ pub enum Cmd {
         /// between the prose and the record (backlog 2376b89e).
         #[arg(long)]
         findings_file: Option<std::path::PathBuf>,
+        /// TOML file with [[finding]] tables for CHANGES and [[prior]] answers to earlier blockers.
+        #[arg(long)]
+        findings_items_file: Option<std::path::PathBuf>,
+        /// ITEM=release or ITEM=changes, using the item's full UUID.
+        /// Repeat once per declared member when recording a multi-item review.
+        #[arg(long, value_name = "ITEM=VERDICT")]
+        member_verdict: Vec<String>,
     },
     /// Retire an item standing past triage onto its stale, duplicate or declined terminal.
     ///
@@ -559,6 +567,8 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
             car,
             verdict,
             findings_file,
+            findings_items_file,
+            member_verdict,
         } => {
             let findings = match findings_file {
                 Some(p) => crate::prose::text_or_file(
@@ -569,12 +579,24 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
                 )?,
                 None => String::new(),
             };
+            let findings_items = findings_items_file
+                .as_deref()
+                .map(|path| {
+                    std::fs::read_to_string(path).with_context(|| {
+                        format!("reading --findings-items-file {}", path.display())
+                    })
+                })
+                .transpose()?;
             let run = std::env::var(crate::gate::AGENT_RUN_ENV).ok();
             crate::review_verdict::record(
                 &wire,
                 &car,
-                &verdict,
-                &findings,
+                crate::review_verdict::ReviewJudgment {
+                    verdict: &verdict,
+                    findings: &findings,
+                    findings_items: findings_items.as_deref(),
+                    member_verdicts: &member_verdict,
+                },
                 run.as_deref(),
                 crate::review_verdict::forge_sha,
             )
@@ -1169,10 +1191,14 @@ impl Wire {
                     .get("id")
                     .and_then(Value::as_str)
                     .context("the collecting train has no id")?;
-                bail!(
+                // The one verdict here, typed so a station pull passes the
+                // review over; every census refusal above judged nothing
+                // (review 487bd417 B1, backlog 68d70af5).
+                return Err(crate::dispatch::StepRefusal(format!(
                     "{action} refused: car {car_id} is already collected by open train {train_id}; \
                     its assembled consist cannot be held or claimed for pre-boarding review here"
-                );
+                ))
+                .into());
             }
         }
         Ok(())
@@ -1983,52 +2009,55 @@ pub(crate) async fn lift_struck_hold(
     };
     let jid = crate::envelope::job_id(car).context("the car has no id")?;
     let sid = step_id(review)?;
-    // THE HOLD AS JUDGED, READ AGAIN AFTER THE AUTHORITY AWAIT (review
-    // 5d605949 R1). The decider judged `car`; `may_lift_bare` then went
-    // to the network, and a hold, a head or a reservation written in
-    // that await is not the hold judged. Measured in review: a head-bound
-    // review hold installed there was erased and its `hold_sha` left
-    // beside no hold. The wire merge door takes no precondition (the
-    // adapter's compare-under-lock is internal to the review release
-    // door), so the lift is sent only while the raw keys every
-    // hold-clearing write is fenced on still read as judged, and the
-    // decider still answers the lift on the fresh read. This NARROWS the
-    // window to one round trip before the server's own read of the row;
-    // a wire precondition is what would close it.
+    // THE CAR READ AGAIN AFTER THE AUTHORITY AWAIT (review 5d605949 R1).
+    // This read is NOT what keeps a hold written meanwhile: the write
+    // below is, judged under the row's lock on the raw keys every
+    // hold-clearing write is fenced on (backlog df57ede3; until then
+    // this re-read only narrowed the window to one round trip). It stays
+    // for the one thing the decider reads that the fence cannot compare:
+    // a strike is the CAR's metadata, not the review step's. Asking the
+    // whole decider again also answers a step that already moved with a
+    // line, before a write the door would refuse.
     let fresh = wire.packet(jid).await?;
     let standing = step_after(&fresh, sid)?
         .get("metadata")
         .unwrap_or(&Value::Null);
-    if boss_jobs::car_release::release_write_expectation(&fresh)
-        != boss_jobs::car_release::release_write_expectation(car)
-        || boss_jobs::car::hold_lifted_by_strike_release(
-            standing,
-            cleared_trains,
-            crate::strike_release::red_trains(&fresh),
-        )
-        .is_none()
-    {
-        let now = boss_jobs::stranded::marked(standing, "hold");
-        let at = standing
-            .get(boss_jobs::car::HOLD_SHA)
-            .and_then(Value::as_str)
-            .map(|sha| format!(" at {sha}"))
-            .unwrap_or_default();
+    let strikes = crate::strike_release::red_trains(&fresh);
+    if boss_jobs::car::hold_lifted_by_strike_release(standing, cleared_trains, strikes).is_none() {
         return Ok(format!(
-            "its review step's hold changed while this look judged it, so the lift is refused and \
-             the step keeps what it reads now: {}{at} (the hold judged was: {held})",
-            now.as_deref().unwrap_or("no hold")
+            "the car changed while this look judged it ({strikes} red-train strike(s) now), so \
+             the lift is not sent and {}",
+            hold_that_stands(standing, &held)
         ));
     }
     let at = crate::sor_client::stamp(boss_clock_client::wall_now());
     let mut record = crate::review_verdict::bare_release_record(&held, by, &at, releaser);
     record["strike_release"] = json!(true);
     body[crate::review_verdict::BARE_RELEASE] = record;
-    wire.patch_step_metadata(jid, sid, body).await?;
+    let lifted = crate::car_retire::patch_step_metadata_expecting(
+        wire,
+        jid,
+        sid,
+        body,
+        &boss_jobs::car_release::release_write_expectation(car),
+    )
+    .await
+    .context(
+        "the strikes are cleared, but the lift of the review step's red-train hold was not \
+         answered as written",
+    )?;
     let after = wire.packet(jid).await?;
     let now = step_after(&after, sid)?
         .get("metadata")
         .unwrap_or(&Value::Null);
+    if lifted == crate::car_retire::Judged::Moved {
+        return Ok(format!(
+            "its review step's hold moved before the lift landed, so the lift was refused (409 {}) \
+             and {}",
+            boss_jobs::step_metadata_write::STEP_CHANGED_CODE,
+            hold_that_stands(now, &held)
+        ));
+    }
     if let Some(still) = boss_jobs::stranded::marked(now, "hold") {
         bail!(
             "the strikes are cleared, and the API answered the hold's lift, but the review step \
@@ -2038,6 +2067,21 @@ pub(crate) async fn lift_struck_hold(
     Ok(format!(
         "the red-train hold its strike placed is lifted with it (was: {held}); {boards}"
     ))
+}
+
+/// What a lift that did not land left on the review step, beside the hold
+/// it had judged.
+fn hold_that_stands(review_md: &Value, judged: &str) -> String {
+    let now = boss_jobs::stranded::marked(review_md, "hold");
+    let at = review_md
+        .get(boss_jobs::car::HOLD_SHA)
+        .and_then(Value::as_str)
+        .map(|sha| format!(" at {sha}"))
+        .unwrap_or_default();
+    format!(
+        "the review step keeps what it reads now: {}{at} (the hold judged was: {judged})",
+        now.as_deref().unwrap_or("no hold")
+    )
 }
 
 async fn hold_inner<F>(
@@ -2921,10 +2965,11 @@ pub(crate) fn releasable<'a>(packet: &'a Value, slug: &str) -> Result<&'a Value,
 /// follows that edge, so a step completed later would deliver onto a
 /// run that is closed and dead.
 pub(crate) fn release_patch(step: &Value, why: &str, by: Option<&str>, at: &str) -> Value {
+    // The run it names, else the one the last release kept: this record
+    // replaces that one whole (backlog 6d28de49).
     let from_run = step
-        .pointer(&format!("/metadata/{}", boss_jobs::agent_runs::EDGE_KEY))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .get("metadata")
+        .and_then(boss_jobs::step_release::last_run);
     // The holder it is taken FROM, which the dispatcher's capability
     // pick leaves out while another agent serves the step's pair — else
     // its hash of the step id re-nominates the step straight back to
@@ -3166,6 +3211,15 @@ async fn agents_registry(wire: &Wire) -> Result<Value> {
         .await
         .context("reading the agents registry, which says who is an agent")?
         .context("the agents registry read back empty")
+}
+
+/// Is `who` a person? No row and no machine spelling, by the roster the
+/// registry answers whole; one that cannot say is an error, never a yes.
+pub(crate) async fn is_a_person(wire: &Wire, who: &str) -> Result<bool> {
+    let agents = agents_registry(wire).await?;
+    ask_human::why_an_agent(&agents, who)
+        .map(|agent| agent.is_none())
+        .map_err(|e| anyhow!("{e}"))
 }
 
 async fn holder_spellings(wire: &Wire, holder: &str) -> Result<Vec<String>> {
@@ -3423,8 +3477,105 @@ fn print_unnamed(args: &UnnameArgs, done: &Unnamed) {
     println!("  why: {}", args.why.trim());
 }
 
-/// Assignment uses the existing server ownership boundary. The annotation is
-/// requested intent, not successful nomination: a concurrent claim may refuse the PUT.
+const STEP_NOMINATIONS: &str = "step_nominations";
+
+fn packet_nomination<'a>(packet: &'a Value, slug: &str) -> Option<&'a Value> {
+    packet["metadata"].get(STEP_NOMINATIONS)?.get(slug)
+}
+
+async fn record_human_nomination(
+    wire: &Wire,
+    jid: &str,
+    packet: &Value,
+    slug: &str,
+    requested: &Value,
+) -> Result<()> {
+    use boss_jobs::conditional_metadata::{Command, Expected};
+
+    let observed = packet["metadata"].get(STEP_NOMINATIONS);
+    let mut entries = match observed {
+        None | Some(Value::Null) => Map::new(),
+        Some(entries) => entries
+            .as_object()
+            .cloned()
+            .context("packet metadata step_nominations must be an object")?,
+    };
+    entries.insert(slug.to_string(), requested.clone());
+
+    // The packet merge works on top-level keys. Guard the whole map so
+    // the write preserves another step's intent even if its writer races us.
+    let command = Command {
+        contract_version: 2,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected: [(
+            STEP_NOMINATIONS.to_string(),
+            Expected {
+                present: observed.is_some(),
+                value: observed.cloned().unwrap_or(Value::Null),
+            },
+        )]
+        .into(),
+        patch: Map::from_iter([(STEP_NOMINATIONS.to_string(), Value::Object(entries))]),
+        immutable_keys: vec![],
+        expected_step: None,
+        guarded_keys: vec![],
+    };
+    let receipt = wire
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/jobs/{jid}/metadata/conditional"),
+            Some(serde_json::to_value(command)?),
+        )
+        .await
+        .with_context(|| format!("packet nomination intent for {jid} `{slug}` is unconfirmed"))?;
+    if receipt
+        .as_ref()
+        .and_then(|receipt| receipt.get("job"))
+        .and_then(|job| packet_nomination(job, slug))
+        != Some(requested)
+    {
+        bail!("the packet merge receipt did not confirm nomination intent for {jid} `{slug}`");
+    }
+    Ok(())
+}
+
+/// A car's review already decided at the head it stands at is nominated
+/// to nobody (backlog 6d28de49): `boss dispatch` refuses it to whoever it
+/// is handed to, and what is owed is the repair or the release its
+/// refusal names. The nominating rules judge the same verdict
+/// (`car_release::decided_at`); this is the hand's door, which put car
+/// 360f2842's decided review in a reviewer's queue twice. Best-effort on
+/// the READ only, as the dispatch door is, since that door judges the
+/// verdict again before anything is claimed.
+async fn refuse_decided_review(wire: &Wire, packet: &Value, slug: &str) -> Result<()> {
+    if packet.get("kind").and_then(Value::as_str) != Some(boss_jobs::regions::CAR_KIND)
+        || slug != boss_jobs::car::REVIEW_SLUG
+    {
+        return Ok(());
+    }
+    let Some(prior) = boss_jobs::car_release::reviewer_of_record(packet) else {
+        return Ok(());
+    };
+    match wire.packet(prior).await {
+        Ok(run) => match crate::dispatch::review_already_decided(packet, &run) {
+            Some(decided) => bail!(
+                "boss step nominate: REFUSED — {} Nothing was nominated.",
+                crate::dispatch::decided_review_refusal(packet, &decided)
+            ),
+            None => Ok(()),
+        },
+        Err(e) => {
+            eprintln!(
+                "boss step nominate: could not read the review step's last run {prior} ({e:#}) \
+                 — whether its verdict already decides this head is not judged here"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The annotation records intent even when the existing assignment door
+/// refuses the PUT. Human-only intent belongs to the packet (design 1255223d).
 pub(crate) async fn nominate_step(
     wire: &Wire,
     packet_ref: &str,
@@ -3440,20 +3591,40 @@ pub(crate) async fn nominate_step(
     if status_of(step) != WAITING_STATUS {
         bail!("only a READY step can be nominated; {}", standing(&packet));
     }
+    refuse_decided_review(wire, &packet, slug).await?;
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
     let requested = json!({
         "assignee_id": assignee.trim(), "why": why.trim(),
         "by": wire.caller_id(), "at": boss_clock_client::wall_now().to_rfc3339(),
     });
-    wire.patch_step_metadata(jid, sid, json!({"nomination_requested": requested}))
-        .await?;
-    wire.put_step(jid, sid, json!({"assignee_id": assignee.trim()}))
-        .await?;
-    let after = wire.packet(jid).await?;
-    let observed = step_after(&after, sid)?;
+    let human_only = boss_jobs::human_only::declared(&step["metadata"]);
+    if human_only {
+        record_human_nomination(wire, jid, &packet, slug, &requested).await?;
+    } else {
+        wire.patch_step_metadata(jid, sid, json!({"nomination_requested": requested}))
+            .await?;
+    }
+    let assignment = wire
+        .put_step(jid, sid, json!({"assignee_id": assignee.trim()}))
+        .await;
+    if human_only {
+        assignment.with_context(|| {
+            format!("nomination intent was recorded on packet {jid} for `{slug}`. Assignment is unconfirmed")
+        })?;
+    } else {
+        assignment?;
+    }
+    let readback = "nomination writes were acknowledged, but readback failed";
+    let after = wire.packet(jid).await.context(readback)?;
+    let observed = step_after(&after, sid).context(readback)?;
+    let intent = if human_only {
+        packet_nomination(&after, slug)
+    } else {
+        observed.pointer("/metadata/nomination_requested")
+    };
     if observed.get("assignee_id").and_then(Value::as_str) != Some(assignee.trim())
-        || observed.pointer("/metadata/nomination_requested") != Some(&requested)
+        || intent != Some(&requested)
     {
         bail!(
             "nomination readback does not match the requested holder and reason; {}",
@@ -4119,6 +4290,24 @@ mod tests {
         }
     }
 
+    fn stub_review_history(car: &str, packets: &[Value]) -> Vec<Value> {
+        packets
+            .iter()
+            .filter(|packet| {
+                packet["kind"] == "agent-run"
+                    && (packet
+                        .pointer("/metadata/review/car")
+                        .and_then(Value::as_str)
+                        == Some(car)
+                        || (packet.pointer("/metadata/packet").and_then(Value::as_str)
+                            == Some(car)
+                            && packet.pointer("/metadata/step").and_then(Value::as_str)
+                                == Some("review")))
+            })
+            .cloned()
+            .collect()
+    }
+
     fn route(
         store: &Mutex<Vec<Value>>,
         puts: &Mutex<Vec<(String, Value)>>,
@@ -4134,6 +4323,17 @@ mod tests {
                 Some(rows) => ("200 OK",json!({"data":rows,"total":protocol.definition.get("release_actor_total").cloned().unwrap_or_else(||json!(rows.len()))}).to_string()),
                 None => ("503 Service Unavailable","agents registry unavailable".into()),
             };
+        }
+        if method == "GET"
+            && let Some(car) = path
+                .strip_prefix("/api/jobs/")
+                .and_then(|p| p.strip_suffix("/review-history"))
+        {
+            let rows = stub_review_history(car, &store.lock().unwrap());
+            return (
+                "200 OK",
+                json!({"car": car, "data": rows, "total": rows.len()}).to_string(),
+            );
         }
         if method == "GET" && path == "/api/workflows/ship-a-change/versions/7" {
             // A WRITER BETWEEN THE JUDGEMENT AND THE WRITE (review
@@ -4255,6 +4455,9 @@ mod tests {
             struct Reader(Value, Vec<boss_jobs::first_record::FirstRecord>, Vec<Value>);
             #[async_trait::async_trait]
             impl boss_jobs::car_release::ExecutorRecordReader for Reader {
+                async fn review_runs(&self, car: &str) -> Result<Vec<Value>> {
+                    Ok(stub_review_history(car, &self.2))
+                }
                 // The registry this stub serves at `GET /api/agents`,
                 // and the packets it holds (backlog 8e97a4ec).
                 async fn release_actor_rows(&self) -> Result<Vec<Value>> {
@@ -4553,6 +4756,31 @@ mod tests {
                     None => ("404 Not Found", "no such job".into()),
                 }
             }
+            ("POST", rest) if rest.ends_with("/metadata/conditional") => {
+                let jid = rest
+                    .trim_end_matches("/metadata/conditional")
+                    .trim_start_matches('/');
+                let sent: boss_jobs::conditional_metadata::Command =
+                    serde_json::from_str(body).unwrap();
+                puts.lock().unwrap().push((rest.to_string(), json!(sent)));
+                let Some(p) = packets.iter_mut().find(|p| p["id"] == jid) else {
+                    return ("404 Not Found", "no such job".into());
+                };
+                if protocol.definition["concurrent_nomination"] == true {
+                    p["metadata"]["step_nominations"]["other"] =
+                        json!({"why": "landed concurrently"});
+                }
+                for (key, expected) in &sent.expected {
+                    let observed = p["metadata"].get(key);
+                    if observed != expected.present.then_some(&expected.value) {
+                        return ("409 Conflict", "packet metadata changed".into());
+                    }
+                }
+                for (key, value) in sent.patch {
+                    p["metadata"][key] = value;
+                }
+                ("200 OK", json!({"job": p}).to_string())
+            }
             ("PUT", rest) => {
                 let mut parts = rest.trim_start_matches('/').split('/');
                 let (jid, _, sid) = (
@@ -4574,6 +4802,19 @@ mod tests {
                 else {
                     return ("404 Not Found", "step not found".into());
                 };
+                if boss_jobs::human_only::declared(&step["metadata"])
+                    && sent["assignee_id"] == "agent-codex"
+                {
+                    use boss_jobs::human_only::{NotAPerson, refusal_body};
+                    let body = refusal_body(
+                        sid,
+                        "Build",
+                        Some("platform-admin"),
+                        "agent-codex",
+                        &NotAPerson::MachineShaped,
+                    );
+                    return ("422 Unprocessable Entity", body.to_string());
+                }
                 // THE STEP PUT CARRIES NO METADATA — design 93d2bddb's
                 // decided end state, live since Stage 2's last car
                 // (e39a9d2a; pinned by
@@ -7510,6 +7751,181 @@ mod tests {
         assert!(s.puts.lock().unwrap().is_empty(), "nothing is written");
     }
 
+    /// When a concurrent writer lands, against the lift's own calls.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Lands {
+        /// While the bare-release authority reads the pinned protocol:
+        /// after the hold was judged, before the lift's own re-read.
+        AtTheAuthorityRead,
+        /// As the lift's PATCH arrives, before the router reads the row:
+        /// after every read the lift makes.
+        AtTheLift,
+    }
+
+    /// [`lift_struck_hold`] on car 775feba5's review step, its strike
+    /// already cleared, through the REAL jobs router over an in-memory
+    /// store, so the merge door itself judges the lift (backlog
+    /// df57ede3). A front on the same socket answers the pinned protocol,
+    /// which the minimal router has no registry for, and lands `race`
+    /// once, through that router, at the moment it names: `(when, on the
+    /// review step rather than the car, the merge body)`. The answer, the
+    /// review step's metadata after, and how many lifts were sent.
+    async fn lifted_through_the_router(
+        race: Option<(Lands, bool, Value)>,
+    ) -> (Result<String>, Value, usize) {
+        use axum::response::IntoResponse as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use tower::ServiceExt as _;
+        let (app, car_id, step_id) =
+            crate::rerail::tests::routed_car(json!({}), review_md_775feba5(json!({}))).await;
+        let step_path = format!("/api/jobs/{car_id}/steps/{step_id}/metadata");
+        let car_path = format!("/api/jobs/{car_id}/metadata");
+        let raced = Arc::new(AtomicBool::new(false));
+        let lifts = Arc::new(AtomicUsize::new(0));
+        let sent = lifts.clone();
+        let front = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let (app, race, raced, lifts) =
+                (app.clone(), race.clone(), raced.clone(), lifts.clone());
+            let (step_path, car_path) = (step_path.clone(), car_path.clone());
+            async move {
+                let path = req.uri().path().to_string();
+                let version = path
+                    .strip_prefix("/api/workflows/ship-a-change/versions/")
+                    .and_then(|v| v.parse::<i64>().ok());
+                let is_lift = req.method() == axum::http::Method::PATCH && path == step_path;
+                let now = if is_lift {
+                    lifts.fetch_add(1, SeqCst);
+                    Some(Lands::AtTheLift)
+                } else {
+                    version.map(|_| Lands::AtTheAuthorityRead)
+                };
+                if let Some((when, on_review, body)) = race
+                    && now == Some(when)
+                    && !raced.swap(true, SeqCst)
+                {
+                    let write = axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(if on_review { step_path } else { car_path })
+                        .header("content-type", "application/json")
+                        .header("x-boss-user", req.headers()["x-boss-user"].clone())
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap();
+                    let landed = app.clone().oneshot(write).await.unwrap().status();
+                    assert!(landed.is_success(), "the concurrent write lands: {landed}");
+                }
+                if let Some(version) = version {
+                    return axum::Json(json!({"kind": "ship-a-change", "version": version,
+                        "status": "active", "steps": [{"title": "review"}]}))
+                    .into_response();
+                }
+                app.oneshot(req).await.unwrap().into_response()
+            }
+        });
+        let wire = crate::rerail::tests::signed_wire(crate::rerail::tests::served(front).await);
+        let car = wire.packet(&car_id).await.unwrap();
+        let answer = lift_struck_hold(&wire, &car, &[T9B5C1889.into()], &Releaser::default()).await;
+        let after = wire.packet(&car_id).await.unwrap();
+        let review = step_after(&after, &step_id).unwrap()["metadata"].clone();
+        (answer, review, sent.load(SeqCst))
+    }
+
+    /// The other direction, through the real router: a hold that still
+    /// reads as judged IS lifted, with its record, and so is one beside
+    /// which somebody wrote a key the lift never read.
+    #[tokio::test]
+    async fn the_real_door_lifts_the_red_train_hold_that_still_reads_as_judged() {
+        for race in [
+            None,
+            Some((Lands::AtTheLift, true, json!({ "note": "beside it" }))),
+        ] {
+            let noted = race.is_some();
+            let (answer, review, lifts) = lifted_through_the_router(race).await;
+            let line = answer.expect("nothing the lift judged moved");
+            assert!(line.contains("is lifted with it"), "{line}");
+            assert_eq!(boss_jobs::stranded::marked(&review, "hold"), None);
+            let record = &review[crate::review_verdict::BARE_RELEASE];
+            assert_eq!(record["hold"], json!(HOLD_775FEBA5), "{review}");
+            assert_eq!(record["strike_release"], json!(true), "{review}");
+            assert_eq!(review.get("note").is_some(), noted, "{review}");
+            assert_eq!(lifts, 1);
+        }
+    }
+
+    /// THE LAST ROUND TRIP (backlog df57ede3). A hold written after the
+    /// lift's own re-read, as its PATCH arrives, is not the hold it
+    /// judged: the door answers 409 under the row lock, the step reads
+    /// exactly as that writer left it, and the line names the 409 and the
+    /// hold that stands. Sent as a plain merge, the lift erased each of
+    /// these and recorded a release of a hold it never read.
+    #[tokio::test]
+    async fn a_hold_written_as_the_lift_arrives_is_kept_and_the_line_says_409() {
+        let other_train = HOLD_775FEBA5.replace("9b5c1889", "0badc0de");
+        for (over, stands) in [
+            (
+                json!({ "hold": "held for the restart" }),
+                "held for the restart",
+            ),
+            (
+                json!({ "hold": "conductor re-judge at new-head", "hold_sha": "new-head" }),
+                "conductor re-judge at new-head at new-head",
+            ),
+            (json!({ "hold_sha": "new-head" }), "at new-head"),
+            (json!({ "hold": other_train.clone() }), other_train.as_str()),
+            (
+                json!({ boss_jobs::car::OPERATOR_STOP: true }),
+                HOLD_775FEBA5,
+            ),
+        ] {
+            let (answer, review, lifts) =
+                lifted_through_the_router(Some((Lands::AtTheLift, true, over.clone()))).await;
+            assert_eq!(
+                review,
+                review_md_775feba5(over.clone()),
+                "{over}: kept whole"
+            );
+            let line = answer.unwrap_or_else(|e| panic!("{over}: a moved hold is a line: {e:#}"));
+            assert!(
+                line.contains("409") && line.contains(stands),
+                "{over}: {line}"
+            );
+            assert!(!line.contains("is lifted"), "{over}: {line}");
+            assert_eq!(lifts, 1, "{over}: refused once, never retried");
+        }
+    }
+
+    /// A reservation that lands as the lift arrives is the door's
+    /// AUTHORITY refusal, asked before the fence: the hold and the
+    /// reservation stand, and the error says the strikes are cleared
+    /// already, because that write landed first.
+    #[tokio::test]
+    async fn a_reservation_written_as_the_lift_arrives_refuses_it_and_says_what_landed() {
+        let over = json!({ boss_jobs::car::RELEASER: "emp-david" });
+        let (answer, review, _) =
+            lifted_through_the_router(Some((Lands::AtTheLift, true, over.clone()))).await;
+        assert_eq!(review, review_md_775feba5(over), "kept whole");
+        let why = format!("{:#}", answer.expect_err("the door refuses the actor"));
+        assert!(
+            why.contains("strikes are cleared") && why.contains("reserved for emp-david"),
+            "{why}"
+        );
+    }
+
+    /// WHY THE RE-READ STAYS. The fence compares the review step alone,
+    /// and a strike is the CAR's own metadata: a red that strikes the car
+    /// again while the authority is asked leaves the step as judged, so
+    /// only the re-read sees it, and no lift is sent.
+    #[tokio::test]
+    async fn a_strike_landed_while_the_look_judged_it_keeps_the_hold() {
+        let strike = json!({ crate::strike_release::KEY_REDS: 1 });
+        let (answer, review, lifts) =
+            lifted_through_the_router(Some((Lands::AtTheAuthorityRead, false, strike))).await;
+        let line = answer.expect("a line, not an error");
+        assert!(line.contains("1 red-train strike"), "{line}");
+        assert_eq!(review, review_md_775feba5(json!({})));
+        assert_eq!(lifts, 0, "no lift is sent");
+    }
+
     /// BOTH RELEASE PATHS AGREE about who may lift the hold
     /// (`may_lift_bare`): the car's own builder run, which a bare release
     /// refuses (backlog b7b02024 car 3), clears the strikes on a look but
@@ -8129,6 +8545,9 @@ mod tests {
     /// same stub and fixtures for the same reason.
     mod ask_human;
 
+    /// A decided review handed back keeps its verdict (backlog 6d28de49).
+    mod returned_review;
+
     /// ONLY A CLAIMED STEP IS RELEASABLE. A `ready` step is already
     /// where a release puts one; writing the evidence anyway would
     /// record a takeover of work nobody held.
@@ -8427,6 +8846,101 @@ mod tests {
         server.abort();
     }
 
+    fn human_nomination_packet() -> Value {
+        let mut step = claimed("ready", None);
+        step["assignee_id"] = json!("emp-previous");
+        step["metadata"]["human_only"] = json!("true");
+        step["metadata"]["context_md"] = json!("Existing context");
+        let mut packet = held_packet(step);
+        packet["metadata"]["step_nominations"] = json!({
+            "build": {"why": "previous intent"},
+            "other": {"why": "other step's intent"}
+        });
+        packet
+    }
+
+    #[tokio::test]
+    async fn nomination_routes_a_human_only_step_without_writing_its_record() {
+        let packet = human_nomination_packet();
+        let s = stub(vec![packet.clone()]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        nominate_step(&wire, "bd93d2be", "build", "emp-person", "human decision")
+            .await
+            .unwrap();
+        let writes = s.puts.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, format!("/{HELD_JOB}/metadata/conditional"));
+        let requested = &writes[0].1["patch"]["step_nominations"]["build"];
+        assert_eq!(requested["assignee_id"], "emp-person");
+        assert_eq!(requested["why"], "human decision");
+        assert_eq!(requested["by"], wire.caller_id().unwrap());
+        assert!(chrono::DateTime::parse_from_rfc3339(requested["at"].as_str().unwrap()).is_ok());
+        assert_eq!(
+            writes[1],
+            (
+                format!("/{HELD_JOB}/steps/{HELD_STEP}"),
+                json!({"assignee_id": "emp-person"})
+            )
+        );
+        let current = &s.packets.lock().unwrap()[0];
+        assert_eq!(
+            current["steps"][1]["metadata"],
+            packet["steps"][1]["metadata"]
+        );
+        assert_eq!(current["steps"][1]["status"], "ready");
+        assert_eq!(current["metadata"]["step_nominations"]["build"], *requested);
+        assert_eq!(
+            current["metadata"]["step_nominations"]["other"],
+            packet["metadata"]["step_nominations"]["other"]
+        );
+    }
+
+    #[tokio::test]
+    async fn nomination_preserves_the_human_assignee_refusal_and_reports_recorded_intent() {
+        let s = stub(vec![human_nomination_packet()]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let error = nominate_step(&wire, "bd93d2be", "build", "agent-codex", "ineligible")
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("422"), "{message}");
+        assert!(
+            message.contains("only an active employee may be assigned"),
+            "{message}"
+        );
+        assert!(
+            message.contains("nomination intent was recorded"),
+            "{message}"
+        );
+        let current = &s.packets.lock().unwrap()[0];
+        assert_eq!(current["steps"][1]["assignee_id"], "emp-previous");
+        assert_eq!(
+            current["metadata"]["step_nominations"]["build"]["why"],
+            "ineligible"
+        );
+    }
+
+    #[tokio::test]
+    async fn nomination_refuses_to_overwrite_a_concurrent_intent_for_another_step() {
+        let s = stub_with_protocol(
+            vec![human_nomination_packet()],
+            json!({"concurrent_nomination": true}),
+        )
+        .await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let error = nominate_step(&wire, "bd93d2be", "build", "emp-person", "human decision")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("409"));
+        assert_eq!(s.puts.lock().unwrap().len(), 1);
+        let current = &s.packets.lock().unwrap()[0];
+        assert_eq!(
+            current["metadata"]["step_nominations"]["other"]["why"],
+            "landed concurrently"
+        );
+        assert_eq!(current["steps"][1]["assignee_id"], "emp-previous");
+    }
+
     #[tokio::test]
     async fn nomination_preserves_status_run_and_records_the_requested_reason() {
         let s = stub(vec![held_packet(claimed("ready", Some(HELD_RUN)))]).await;
@@ -8481,13 +8995,18 @@ mod tests {
 
     #[tokio::test]
     async fn nomination_refuses_a_silent_assignment_noop() {
-        let s = stub(vec![held_packet(claimed("ready", Some(HELD_RUN)))]).await;
-        s.drop_puts.store(true, std::sync::atomic::Ordering::SeqCst);
-        let wire = Wire::at(s.base.clone(), named()).unwrap();
-        let err = nominate_step(&wire, "bd93d2be", "build", "agent-codex", "why")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("readback"), "{err}");
+        for packet in [
+            held_packet(claimed("ready", Some(HELD_RUN))),
+            human_nomination_packet(),
+        ] {
+            let s = stub(vec![packet]).await;
+            s.drop_puts.store(true, std::sync::atomic::Ordering::SeqCst);
+            let wire = Wire::at(s.base.clone(), named()).unwrap();
+            let err = nominate_step(&wire, "bd93d2be", "build", "emp-person", "why")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("readback"), "{err}");
+        }
     }
 
     /// THE WHOLE VERB against the stub: one PATCH, one PUT, and the

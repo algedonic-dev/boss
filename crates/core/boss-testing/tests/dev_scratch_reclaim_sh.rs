@@ -200,7 +200,6 @@ esac
 /// rule's judgement, which knows about a gate still in flight.
 #[test]
 fn a_worker_whose_run_was_dispatched_from_a_gone_dev_pod_is_retired_while_the_run_stays_open() {
-    use std::os::unix::fs::symlink;
     // The judgement leans on one dev pod at a time; hold the manifest
     // to it (CLAUDE.md 9a — the fact lives in the manifest and here).
     let manifest =
@@ -218,15 +217,6 @@ fn a_worker_whose_run_was_dispatched_from_a_gone_dev_pod_is_retired_while_the_ru
 
     let root = boss_testing::scratch_dir("boss-dsr-gone-host-worker");
     let _guard = Scratch(root.clone());
-    let _yard = Yard::new(&root);
-    let store = root.join("work/tools/dev-control");
-    boss_testing::create_dir(&store);
-    symlink(
-        store.join("generations").join("a".repeat(40)),
-        store.join("enabled"),
-    )
-    .unwrap();
-    let calls = root.join("worker-calls");
     // 3333 was dispatched from the pod that rolled away, 4444 from this
     // one, 5555 from a workstation, 6666 from another Deployment whose
     // name only begins like this one's.
@@ -236,60 +226,16 @@ fn a_worker_whose_run_was_dispatched_from_a_gone_dev_pod_is_retired_while_the_ru
         "55555555-5555-4555-8555-555555555555",
         "66666666-6666-4666-8666-666666666666",
     ];
-    boss_testing::write_exec(
-        &store.join("dev-build"),
-        &format!(
-            r#"#!/bin/bash
-printf '%s\n' "$*" >> '{calls}'
-case "$1" in
-owned-runs) jq -nc --args '{{runs:[$ARGS.positional[] | {{run:.}}],next:""}}' {runs} ;;
-stop-run) jq -nc --arg run "$2" '{{run:$run,session:"dev-build-1234567890abcdef",retirement:{{native:"receipt-of-\($run)",job_delete_acknowledged:true}}}}' ;;
-*) exit 75 ;;
-esac
-"#,
-            calls = calls.display(),
-            runs = runs.join(" ")
-        ),
+    let calls = root.join("worker-calls");
+    let pass = open_runs_yard(
+        &root,
+        &[
+            (runs[0], "boss-dev-858b849c4c-c59ln"),
+            (runs[1], "boss-dev-84df94fb6d-szdc5"),
+            (runs[2], "davids-workstation"),
+            (runs[3], "boss-dev-codex-84df94fb6d-szdc5"),
+        ],
     );
-    let bin = stub_curl(&root);
-    std::fs::rename(bin.join("curl"), bin.join("fallback-curl")).unwrap();
-    boss_testing::write_exec(
-        &bin.join("curl"),
-        &format!(
-            r#"#!/bin/bash
-url=; method=GET; body=
-for ((i=1;i<=$#;i++)); do
-  a=${{!i}}
-  case "$a" in -X) j=$((i+1)); method=${{!j}} ;; --data-binary) j=$((i+1)); body=${{!j}} ;; http*) url=$a ;; esac
-done
-id=${{url##*/api/jobs/}}; id=${{id%%/*}}
-case "$id" in
-33333333-*) host=boss-dev-858b849c4c-c59ln ;;
-44444444-*) host=boss-dev-84df94fb6d-szdc5 ;;
-55555555-*) host=davids-workstation ;;
-66666666-*) host=boss-dev-codex-84df94fb6d-szdc5 ;;
-*) exec '{fallback}' "$@" ;;
-esac
-saved='{root}'/saved-$id.json
-case "$url" in
-*/metadata)
-  printf '%s\n' "PATCH $id" >> '{root}/patches'
-  case "$body" in @*) cat "${{body#@}}" ;; *) printf '%s' "$body" ;; esac > "$saved"; echo '{{}}' ;;
-*)
-  [ -f "$saved" ] || echo '{{}}' > "$saved"
-  jq -nc --arg id "$id" --arg host "$host" --slurpfile m "$saved" '{{id:$id,kind:"agent-run",status:"open",metadata:({{host:$host}} + $m[0])}}' ;;
-esac
-"#,
-            root = root.display(),
-            fallback = bin.join("fallback-curl").display()
-        ),
-    );
-    let wrapper = std::fs::read(bin.join("curl")).unwrap();
-    let pass = |hostname: &str| {
-        let mut command = command_with(&root, &[], &[("HOSTNAME", hostname)]);
-        std::fs::write(bin.join("curl"), &wrapper).unwrap();
-        command.output().unwrap()
-    };
 
     // A pass whose own name is no Deployment pod's judges no host gone.
     let out = pass("a-host-that-is-no-pod");
@@ -342,6 +288,237 @@ esac
             .count(),
         1,
         "a published host-gone receipt is not written twice"
+    );
+}
+
+/// A yard whose controller owns the workers of `runs`, every one an OPEN
+/// agent-run with the host beside it, and a pass over it as the pod named.
+/// `dev-build receipt --run <run>` prints `receipts-<run>.json` when a
+/// test wrote one, whatever it holds, and otherwise answers that the run
+/// has no exec receipt. Every controller call lands in `worker-calls`,
+/// every metadata PATCH in `patches` and `saved-<run>.json`.
+fn open_runs_yard(root: &Path, runs: &[(&str, &str)]) -> Box<dyn Fn(&str) -> std::process::Output> {
+    use std::os::unix::fs::symlink;
+    let _yard = Yard::new(root);
+    let store = root.join("work/tools/dev-control");
+    boss_testing::create_dir(&store);
+    symlink(
+        store.join("generations").join("a".repeat(40)),
+        store.join("enabled"),
+    )
+    .unwrap();
+    boss_testing::write_exec(
+        &store.join("dev-build"),
+        &format!(
+            r#"#!/bin/bash
+printf '%s\n' "$*" >> '{root}/worker-calls'
+case "$1" in
+owned-runs) jq -nc --args '{{runs:[$ARGS.positional[] | {{run:.}}],next:""}}' {runs} ;;
+receipt)
+  [ ! -f '{root}'/receipts-$3.json ] || {{ cat '{root}'/receipts-$3.json; exit 0; }}
+  [ ! -f '{root}'/receipts-$3.refused ] || {{ echo 'dev-build: REFUSED'; exit 75; }}
+  jq -nc --arg run "$3" '{{run:$run,head:null,argv_prefix:[],receipts:[]}}' ;;
+stop-run) jq -nc --arg run "$2" '{{run:$run,session:"dev-build-1234567890abcdef",retirement:{{native:"receipt-of-\($run)",job_delete_acknowledged:true}}}}' ;;
+*) exit 75 ;;
+esac
+"#,
+            root = root.display(),
+            runs = runs
+                .iter()
+                .map(|(run, _)| *run)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    );
+    let bin = stub_curl(root);
+    std::fs::rename(bin.join("curl"), bin.join("fallback-curl")).unwrap();
+    boss_testing::write_exec(
+        &bin.join("curl"),
+        &format!(
+            r#"#!/bin/bash
+url=; method=GET; body=
+for ((i=1;i<=$#;i++)); do
+  a=${{!i}}
+  case "$a" in -X) j=$((i+1)); method=${{!j}} ;; --data-binary) j=$((i+1)); body=${{!j}} ;; http*) url=$a ;; esac
+done
+id=${{url##*/api/jobs/}}; id=${{id%%/*}}
+case "$id" in
+{hosts}
+*) exec '{fallback}' "$@" ;;
+esac
+saved='{root}'/saved-$id.json
+case "$url" in
+*/metadata)
+  printf '%s\n' "PATCH $id" >> '{root}/patches'
+  case "$body" in @*) cat "${{body#@}}" ;; *) printf '%s' "$body" ;; esac > "$saved"; echo '{{}}' ;;
+*)
+  [ -f "$saved" ] || echo '{{}}' > "$saved"
+  jq -nc --arg id "$id" --arg host "$host" --slurpfile m "$saved" '{{id:$id,kind:"agent-run",status:"open",metadata:({{host:$host}} + $m[0])}}' ;;
+esac
+"#,
+            root = root.display(),
+            hosts = runs
+                .iter()
+                .map(|(run, host)| format!("{run}) host={host} ;;"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            fallback = bin.join("fallback-curl").display()
+        ),
+    );
+    let wrapper = std::fs::read(bin.join("curl")).unwrap();
+    let root = root.to_path_buf();
+    Box::new(move |hostname: &str| {
+        let mut command = command_with(&root, &[], &[("HOSTNAME", hostname)]);
+        std::fs::write(bin.join("curl"), &wrapper).unwrap();
+        command.output().unwrap()
+    })
+}
+
+/// A run RESUMED on the pod that replaced its own keeps its worker
+/// (backlog bdc1ae74). Run 7be3b3be was dispatched from
+/// boss-dev-76bc7d6cc8-8sr9c on 2026-12-13; that pod rolled, its session
+/// resumed on boss-dev-76bc7d6cc8-mfqgk and started its pre-flight there
+/// at 16:50:59Z, and the new pod's first pass read the dispatch host,
+/// called it gone and retired the worker at 16:55:09Z with the pre-flight
+/// still running. It never ran `--started` again, so its own record said
+/// nothing of the move. The controller's did: each exec receipt names the
+/// pod whose process asked for it (`controller.host`). An exec asked for
+/// from this pod keeps the worker, execs from gone pods alone do not, and
+/// evidence that cannot be read keeps it, loudly.
+#[test]
+fn a_run_resumed_on_this_pod_keeps_its_worker_and_an_abandoned_one_still_loses_it() {
+    let root = boss_testing::scratch_dir("boss-dsr-resumed-worker");
+    let _guard = Scratch(root.clone());
+    const GONE: &str = "boss-dev-76bc7d6cc8-8sr9c";
+    const HERE: &str = "boss-dev-76bc7d6cc8-mfqgk";
+    let resumed = "77777777-7777-4777-8777-777777777777";
+    let abandoned = "88888888-8888-4888-8888-888888888888";
+    let unread = "99999999-9999-4999-8999-999999999999";
+    let pass = open_runs_yard(&root, &[(resumed, GONE), (abandoned, GONE), (unread, GONE)]);
+
+    // One receipt as the controller prints it, and the record it names.
+    let exec = |id: &str, phase: &str, record: serde_json::Value| {
+        let path = root.join(format!("exec-{id}.{phase}.json"));
+        boss_testing::write_file(&path, &record.to_string());
+        let mut row =
+            serde_json::json!({"id": id, "started_record": null, "terminal_record": null});
+        row[format!("{phase}_record")] = serde_json::json!(path);
+        row
+    };
+    let from =
+        |host: &str| serde_json::json!({"completion": "started", "controller": {"host": host}});
+    let answers = |run: &str, rows: Vec<serde_json::Value>| {
+        boss_testing::write_file(
+            &root.join(format!("receipts-{run}.json")),
+            &serde_json::json!({"run": run, "receipts": rows}).to_string(),
+        );
+    };
+    // Newest first, as the controller answers: a running pre-flight from
+    // this pod over the execs the gone pod asked for.
+    answers(
+        resumed,
+        vec![
+            exec("r2", "started", from(HERE)),
+            exec("r1", "started", from(GONE)),
+        ],
+    );
+    answers(
+        abandoned,
+        vec![
+            exec("a2", "started", from(GONE)),
+            // An exec refused before it started has a terminal record alone.
+            exec("a1", "terminal", from(GONE)),
+        ],
+    );
+    let stops = || {
+        std::fs::read_to_string(root.join("worker-calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|call| call.strip_prefix("stop-run ").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+
+    // Evidence this pass cannot read keeps the worker and says so.
+    let receipts = root.join(format!("receipts-{unread}.json"));
+    let hostless = exec(
+        "u1",
+        "started",
+        serde_json::json!({"completion": "started"}),
+    );
+    let absent = serde_json::json!({"id": "u2", "started_record": root.join("no-such-record.json"), "terminal_record": null});
+    let unnamed = serde_json::json!({"id": "u3", "started_record": null, "terminal_record": null});
+    let rows =
+        |rows: serde_json::Value| serde_json::json!({"run": unread, "receipts": rows}).to_string();
+    for (shape, answer) in [
+        ("the controller refused", None),
+        ("an empty answer", Some(String::new())),
+        ("a broken answer", Some("{broken".to_string())),
+        (
+            "another run's answer",
+            Some(serde_json::json!({"run": resumed, "receipts": []}).to_string()),
+        ),
+        (
+            "one record, with no host",
+            Some(rows(serde_json::json!([hostless.clone()]))),
+        ),
+        (
+            "a record with no host",
+            Some(rows(serde_json::json!([
+                exec("u0", "started", from(GONE)),
+                hostless
+            ]))),
+        ),
+        (
+            "a record that is not there",
+            Some(rows(serde_json::json!([absent]))),
+        ),
+        (
+            "a receipt naming no record",
+            Some(rows(serde_json::json!([unnamed]))),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&receipts);
+        match &answer {
+            None => boss_testing::write_file(&root.join(format!("receipts-{unread}.refused")), ""),
+            Some(answer) => boss_testing::write_file(&receipts, answer),
+        }
+        let out = pass(HERE);
+        let text = say(&out);
+        assert!(
+            !stops().iter().any(|run| run == unread),
+            "{shape}: unread evidence retired a worker\n{text}"
+        );
+        assert!(
+            !out.status.success() && text.contains(&format!("run {unread} kept")),
+            "{shape}: unread evidence must be said\n{text}"
+        );
+    }
+    // The other two were judged on every one of those passes.
+    assert!(
+        !stops().iter().any(|run| run == resumed),
+        "a worker with an exec running from this pod was retired: {:?}",
+        stops()
+    );
+    assert!(
+        stops().iter().any(|run| run == abandoned),
+        "an abandoned run's worker still holds its volume: {:?}",
+        stops()
+    );
+    assert!(
+        !root.join(format!("saved-{resumed}.json")).exists()
+            || !std::fs::read_to_string(root.join(format!("saved-{resumed}.json")))
+                .unwrap()
+                .contains("worker_retirement"),
+        "a kept worker publishes no retirement"
+    );
+
+    // The next roll strands it like any other: its execs name a pod that
+    // is gone in its turn.
+    let out = pass("boss-dev-76bc7d6cc8-zzzzz");
+    assert!(
+        stops().iter().any(|run| run == resumed),
+        "a resumed run abandoned by a second roll keeps its worker\n{}",
+        say(&out)
     );
 }
 

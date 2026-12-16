@@ -67,6 +67,12 @@ fn every_excused_depositor_is_a_registered_automation_a_script_signs_as() {
             "automation:machine-token-effect",
             "infra/estate/machine-token-effect.sh",
         ),
+        // Backlog 41606024 (39bae465 Q7): the reader deposit asks as its
+        // own registered id, so the rule excuses it beside the other two.
+        (
+            "automation:probe-reader-deposit",
+            "infra/forge/probe-reader-deposit.sh",
+        ),
     ];
     for id in &ids {
         let name = id

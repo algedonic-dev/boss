@@ -62,6 +62,30 @@ const EFFECT_UNREAD: &[&str] = &["publish-github-pr"];
 /// is also checked against its own `FAILED — ` and `REFUSED — ` lines
 /// (see the test).
 const NOT_EFFECTS: &[(&str, &str)] = &[
+    // gate-seed-trial (backlog 4d3550a8), at the head as the entries below
+    // are: the bounds-hold line, the create's answer and the removal of a
+    // previous Job (a Job made, or removed, is not a freeze), the helper's
+    // refusal, and a RESULT line this run could not vouch for.
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: every bound holds — action freeze, head 26b7e3081a52923879dd07cda85c2f3f74e7abdf, trial 12345678-9abc-4def-8123-456789abcdef; no trial Job running (none). Creating Job boss-dev/gate-seed-trial from infra/gate-runner/gate-seed-trial.yaml.",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: created Job boss-dev/gate-seed-trial (uid 6f1e9b99-0000-4000-8000-0000000000ae); waiting up to 360s (its own deadline of 300s and 60s for the controller)",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: removed the previous trial Job boss-dev/gate-seed-trial (uid 6f1e9b99-0000-4000-8000-0000000000aa; read back gone)",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: FAILED — the helper refused frozen of the seed at 26b7e3081a52923879dd07cda85c2f3f74e7abdf for trial 12345678-9abc-4def-8123-456789abcdef: exit 1, its own words in the log above",
+    ),
+    (
+        "gate-seed-trial",
+        "gate-seed-trial: CANNOT ANSWER — its RESULT line reads exit=0, and its log does not carry the helper's own line 'seed-refresh: frozen 26b7e3081a52923879dd07cda85c2f3f74e7abdf for trial 12345678-9abc-4def-8123-456789abcdef' exactly once",
+    ),
     // registry-probe (backlog 01927489), at the head as the entries below
     // are: the bounds-hold line, the create's answer and the removal of
     // its own Job (a Job made, or removed, is not a pull), and a completed
@@ -92,7 +116,7 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     ),
     (
         "prove-gate-volume",
-        "prove-gate-volume: every bound holds — w-1 is a talos-worker at 10.20.0.14, not cordoned; claim boss-dev/gate is Bound to gate-w-1 (/var/mnt/gate) on w-1; no gate in flight on it; no proof running (none). Creating Job boss-dev/gate-volume-proof from infra/gate-runner/gate-volume-proof.yaml, pinned to w-1.",
+        "prove-gate-volume: every bound holds — w-1 is a talos-worker at 10.20.0.14, not cordoned; gate host row w-1 (claim gate, disk dedicated) in infra/platform/stations/gates.toml; claim boss-dev/gate is Bound to gate-w-1 (/var/mnt/gate) on w-1; no gate in flight on it; no proof running (none). Creating Job boss-dev/gate-volume-proof from infra/gate-runner/gate-volume-proof.yaml, pinned to w-1.",
     ),
     (
         "prove-gate-volume",
@@ -580,6 +604,33 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
         "shutdown-node",
         "shutdown-node: FAILED — talosctl accepted the shutdown of w-1, and after 721s it is NOT proven down: Kubernetes Ready=unread: connection refused, Talos API silent: error: rpc error: code = Unavailable",
     ),
+    // grant-lifecycle-observer (backlog 7bfa8db1): the plan-still-holds
+    // line before the grant, the door's answer to the grant itself (a 201
+    // is the write's own word, not a read of the row it wrote), and a
+    // read-back that did not find the grant standing.
+    (
+        "grant-lifecycle-observer",
+        "grant-lifecycle-observer: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — filing the grant",
+    ),
+    (
+        "grant-lifecycle-observer",
+        "the grant door answered HTTP 201 granted, approved by emp-david",
+    ),
+    (
+        "grant-lifecycle-observer",
+        "grant-lifecycle-observer: FAILED — the grant is NOT proven: reading it back answered HTTP 403 refused (approval 5eed0000 was already spent granting an earlier grant), where a standing grant of automation:observer:factory-loop for factory-loop answers HTTP 200 already-granted naming them. This run's POST answered HTTP 201 granted, approved by emp-david",
+    ),
+    // Review c11b4f56 F1: the read-back that itself granted (the first POST
+    // never reached the door) is a creation, not a standing read, and a
+    // creation the third POST could not read back fails naming it.
+    (
+        "grant-lifecycle-observer",
+        "the grant door answered the read-back HTTP 201 granted, approved by emp-david — the first POST never reached it and this one granted; reading the grant back again",
+    ),
+    (
+        "grant-lifecycle-observer",
+        "grant-lifecycle-observer: FAILED — the grant door acknowledged CREATING the grant on this run's second POST (HTTP 201 granted, approved by emp-david), so it is recorded as created, but it is NOT proven: reading it back answered nothing, transport exit 7, where a standing grant of automation:observer:factory-loop for factory-loop answers HTTP 200 already-granted naming them. This run's first POST answered nothing, transport exit 7",
+    ),
     // reboot-node (backlog 1695feb6): the plan-still-holds line before the
     // reboot, talosctl's acceptance (what a verb reading its exit code
     // alone would call success), and the read-back's refusals — a reboot
@@ -638,6 +689,22 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     (
         "node-converge",
         "node-converge: FAILED — Talos accepted the patch on w-1, and after 121s it is NOT proven to carry its declaration: every entry the patch applied reads MATCH, and declared entries it did not carry read differently than before the apply: machine.files[/var/local/gate-seed/.declared-by-talos]. The patch stands — read it again with plan-a-node-converge w-1 0123456789abcdef0123456789abcdef01234567",
+    ),
+    // The staged patch (backlog 61934727): its plan-still-holds line,
+    // Talos's acceptance, and the read-back's refusal when the staged
+    // apply moved the running config — a stored config reading MATCH,
+    // which a read of the stored config alone would call done.
+    (
+        "node-converge",
+        "node-converge: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — STAGING infra/cluster/talos/patches/w-4.yaml at 0123456789abcdef0123456789abcdef01234567, narrowed to its 2 entries ABSENT live, on w-4 (10.20.0.18) for its next reboot (--mode=staged: the running node does not change, and nothing reboots it)",
+    ),
+    (
+        "node-converge",
+        "node-converge: Talos accepted the staged patch on w-4 — reading back the config stored for its next boot and the running config (up to 120s)",
+    ),
+    (
+        "node-converge",
+        "node-converge: FAILED — Talos accepted the staged patch on w-4, and after 121s it is NOT proven staged: the running config moved: it reads MATCH machine.files[/var/local/gate/.declared-by-talos]; where it read ABSENT machine.files[/var/local/gate/.declared-by-talos]; before the apply — a staged apply changes nothing running. Nothing rebooted w-4 — read it again with plan-a-node-converge w-4 0123456789abcdef0123456789abcdef01234567",
     ),
     // move-volume-replica (backlog ab39a34e), above set-volume-replicas'
     // so neither shares the other's line: the plan-still-holds line, the
@@ -785,6 +852,27 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     (
         "reregister-longhorn-disk",
         "reregister-longhorn-disk: FAILED — Longhorn accepted record default-disk-080400000000 back on w-2, and after 301s it is NOT proven: Longhorn reads default-disk-080400000000 Ready=False (DiskFilesystemChanged record diskUUID does not match the one on the disk) and Schedulable=False (DiskNotReady). The record stands — read it with node-disk-usage w-2",
+    ),
+    // remove-longhorn-orphan (backlog 7aeae95b), beside the longhorn-disk
+    // family rather than at the contested tail: the plan-still-holds line,
+    // the API's acceptance of the delete (what a verb reading kubectl's
+    // exit code alone would call success), the nodefs figure printed
+    // beside the effect, and a directory Longhorn recorded again.
+    (
+        "remove-longhorn-orphan",
+        "remove-longhorn-orphan: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — deleting orphan orphan-192bf82253bc0ae54b02cd5c643e921183b2dc38286a9ee6e088a0240712f368 on w-2 (data pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56-483565cd, volume pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56)",
+    ),
+    (
+        "remove-longhorn-orphan",
+        "remove-longhorn-orphan: the API accepted the delete of orphan-192bf82253bc0ae54b02cd5c643e921183b2dc38286a9ee6e088a0240712f368 — reading it back (up to 300s until it is NotFound, then 60s for Longhorn to record the directory again if its controller did not delete it)",
+    ),
+    (
+        "remove-longhorn-orphan",
+        "remove-longhorn-orphan: nodefs used on w-2: 177271799808 bytes before the delete, 170000000000 bytes after — the kubelet's cached summary, evidence beside the removal and never its proof; the orphan's bytes were never measured",
+    ),
+    (
+        "remove-longhorn-orphan",
+        "remove-longhorn-orphan: FAILED — the API accepted the delete of orphan-192bf82253bc0ae54b02cd5c643e921183b2dc38286a9ee6e088a0240712f368, and Longhorn has recorded it again under a new uid (a-new-uid) — the controller did not delete pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56-483565cd, so the data is NOT proven removed. Read it with node-disk-usage w-2",
     ),
     // rebuild-a-failed-replica (backlog 776bcb59), at the tail: the
     // plan-still-holds line, the delete's announcement (what a verb
@@ -946,6 +1034,29 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     (
         "finish-volume-replica-move",
         "finish-volume-replica-move: not judged by this door, read for the next one: disk 9430cd68-91a7-41e9-9bfb-7bcb98bc8cb1 (default-disk-1030700000000 on cp-3), 1 replica(s) growing 107374182400 each: Scheduling space condition failed",
+    ),
+    // set-longhorn-node-tags and set-volume-node-selector (backlog
+    // e4fdfd80), at the tail: each one's plan-still-holds line, the
+    // patch Longhorn accepted, and a read-back that did not prove it.
+    (
+        "set-longhorn-node-tags",
+        "set-longhorn-node-tags: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — setting the tags of Longhorn node w-3 to [durable]",
+    ),
+    (
+        "set-longhorn-node-tags",
+        "set-longhorn-node-tags: Longhorn accepted tags [durable] for node w-3 — reading it back (up to 300s: the node's tags, every other field of its spec unchanged, and Longhorn's Ready and Schedulable for w-3)",
+    ),
+    (
+        "set-longhorn-node-tags",
+        "set-longhorn-node-tags: FAILED — Longhorn accepted tags [durable] for node w-3, and after 301s they are NOT proven: spec.tags reads [scratch]. The patch stands — read it with read-longhorn-node-tags w-3, and if they must go, the tags before are set-longhorn-node-tags w-3 none",
+    ),
+    (
+        "set-volume-node-selector",
+        "set-volume-node-selector: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — setting nodeSelector of pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56 to [\"durable\"]",
+    ),
+    (
+        "set-volume-node-selector",
+        "set-volume-node-selector: FAILED — the patch was ACKNOWLEDGED but its read-back is NOT proven — for 60s after the server accepted it, pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56 read nodeSelector [\"dev-build\"], not the approved [\"durable\"] (another writer, or a read that lags); inspect the live selector by rendering plan-a-volume-node-selector before any fresh approval",
     ),
 ];
 

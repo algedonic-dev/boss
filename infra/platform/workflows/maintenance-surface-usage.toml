@@ -72,6 +72,7 @@ title_template = "Roll up the day's surface opens and file the row"
 # role queue lists it. The sim workforce is kept off it by the
 # partition rule (88798c96), which the old platform-admin role guarded.
 audience = { individual = "automation:boss-step" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
 fields = [{ name = "result", field_type = "string", required = true }]
 
 [[workflow.step]]

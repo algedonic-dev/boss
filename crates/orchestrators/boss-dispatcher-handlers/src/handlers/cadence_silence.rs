@@ -56,6 +56,24 @@
 //!    step it says RECOVERED on the packet instead (backlog a2d8bad3,
 //!    `common::retraction`).
 //!
+//! AN OPENED PACKET IS NOT A FINISHED RUN (backlog 6aa68b63). The
+//! audit-log integrity run of 2026-12-14 opened its packet (e0f2fcbc) at
+//! 03:30:01Z and was killed, exit 137 on w-4, at 03:40:09Z, before it
+//! recorded a verdict. Aged from its `opened_at`, the packet read as a
+//! healthy night at the next midnight; the next night's run adopted it
+//! (boss-maintenance-wrap.sh reuses an open packet whose run is
+//! unfinished) and closed it with its own verdict, so the kill never
+//! reached anyone. The 50 newest packets of each of the 27 timer kinds,
+//! read 2026-12-15, held four more of the shape (a two-night backup, two
+//! codebase-metrics nights, one surface-usage night). So a timer
+//! cadence whose newest packet is open with its `run` step unfinished
+//! past [`unfinished_window_min`] is a finding in its own right,
+//! `Unfinished`, on the same one alarm per cadence, naming the packet;
+//! the run that adopts it and records a verdict clears it. Only a timer
+//! cadence is judged this way ([`Watched::judges_its_run`]): a clock
+//! rule's packet is a workflow that stands open by design, and its guard
+//! speaks for it.
+//!
 //! WHERE THE DECLARATION LIVES, and why it is not the workflow row.
 //! CLAUDE.md §9 prefers registry data on the Workflow, and that was
 //! the first choice. It does not work today: `boss-platform-workflow-
@@ -197,6 +215,25 @@ const MIN_SILENCE_WINDOW_MIN: i64 = 360;
 /// rule arg, like [`SILENCE_MULTIPLIER`] beside it: it is a calibration
 /// of this sweep's own judgement, not a per-cadence fact.
 const SUPPRESSION_INTERVALS: i64 = 3;
+
+/// What fraction of its own interval a timer chore's run may stay open,
+/// unfinished, before it is a finding: half (see [`unfinished_window_min`]).
+///
+/// Derived from the interval and not declared per chore (backlog
+/// 6aa68b63's triage), and shorter than a whole interval on purpose:
+/// this sweep reads once a day at midnight, and a daily chore killed at
+/// its 03:30 slot is 20.5 hours open at the next midnight and adopted by
+/// the following night's run before the midnight after. A whole-interval
+/// bound would never see it. Half an interval is still nine times the
+/// longest run any timer kind recorded for itself (the forge backup's 82
+/// minutes, read 2026-12-15), and the floor keeps a fast chore's slow run
+/// out of it.
+const UNFINISHED_DIVISOR: i64 = 2;
+
+/// The slug of the step a chore's run completes — the one
+/// boss-step.sh writes the verdict on, and the one the wrap reads to
+/// tell a finished packet from an unfinished one.
+const RUN_SLUG: &str = "run";
 
 /// How long a finding a HUMAN settled stays settled — the estate
 /// alarm's constant and its reasoning: an alarm the operator has just
@@ -441,6 +478,17 @@ impl Watched {
         kind_declared.map(|k| self.anchor.map_or(k, |a| k.max(a)))
     }
 
+    /// Is this cadence judged by whether its newest RUN finished, as
+    /// well as by when its newest packet opened? Only a timer chore's
+    /// (backlog 6aa68b63): a machine opens that packet and a machine
+    /// closes it, so one left open is a run that never reached its
+    /// verdict. A clock rule's packet is work people and agents finish
+    /// in their own time, and its own guard and the SUPPRESSED reading
+    /// already speak for it when it holds the cadence.
+    pub fn judges_its_run(&self) -> bool {
+        self.source == Source::Args
+    }
+
     /// The listing that answers "when did a packet of this identity last
     /// arrive?" — `limit=1`, because only the newest matters.
     fn newest_packet_path(&self) -> String {
@@ -518,8 +566,115 @@ pub fn watched_cadences(
 ///
 /// Returns the maximum over the rows, so the caller may pass a page
 /// rather than trusting the listing's order.
+///
+/// A packet whose `run` step COMPLETED later than it opened is as new as
+/// that completion (backlog 6aa68b63). A run that dies leaves its packet
+/// open, and the next run adopts it rather than filing its own
+/// (boss-maintenance-wrap.sh), so the adopting night's evidence is the
+/// run's completion and not the packet's `opened_at`. Measured on
+/// maintenance-backup 7f1ec8c1, opened 2026-10-25T09:10Z and recorded by
+/// the run of 2026-10-27T09:41Z: aged from `opened_at` alone the cadence
+/// read 62 hours SILENT the midnight after it ran.
 pub fn newest_packet_at(rows: &[Value]) -> Option<DateTime<Utc>> {
-    rows.iter().filter_map(packet_at).max()
+    rows.iter()
+        .filter_map(|row| packet_at(row).max(run_completed_at(row)))
+        .max()
+}
+
+/// When the row's `run` step completed, if it has one that did.
+fn run_completed_at(row: &Value) -> Option<DateTime<Utc>> {
+    run_step(row)
+        .filter(|s| s.get("status").and_then(Value::as_str) == Some("completed"))?
+        .get("completed_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn run_step(row: &Value) -> Option<&Value> {
+    row.get("steps")?
+        .as_array()?
+        .iter()
+        .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some(RUN_SLUG))
+}
+
+/// A chore's newest packet, open with its run unfinished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRun {
+    pub job_id: String,
+    pub title: String,
+    pub opened: DateTime<Utc>,
+}
+
+/// The NEWEST packet in a listing, when it is open and its `run` step
+/// has neither completed nor been skipped — the run never recorded a
+/// verdict (backlog 6aa68b63). `None` for a finished newest packet, so
+/// an older open one behind it never speaks for the cadence.
+///
+/// The run step, not the packet's status, decides: files-gc 29e20aee
+/// recorded `ok` at 2026-10-30T04:19Z and its packet closed seven hours
+/// later, and a run that recorded its verdict finished. A packet with no
+/// readable `run` step at all is open with nothing finished on it, and
+/// is read as unfinished — loud rather than quiet.
+pub fn unfinished_run(rows: &[Value]) -> Option<OpenRun> {
+    let newest = rows.iter().max_by_key(|row| packet_at(row))?;
+    if newest.get("status").and_then(Value::as_str) != Some("open") {
+        return None;
+    }
+    let finished = run_step(newest)
+        .and_then(|s| s.get("status").and_then(Value::as_str))
+        .is_some_and(|s| s == "completed" || s == "skipped");
+    if finished {
+        return None;
+    }
+    Some(OpenRun {
+        job_id: newest.get("id").and_then(Value::as_str)?.to_string(),
+        title: newest
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)")
+            .to_string(),
+        opened: packet_at(newest)?,
+    })
+}
+
+/// How long a timer chore's run may stay open, unfinished, before it is
+/// a finding: its interval over [`UNFINISHED_DIVISOR`], never less than
+/// [`MIN_SILENCE_WINDOW_MIN`].
+pub fn unfinished_window_min(interval_min: i64) -> i64 {
+    (interval_min / UNFINISHED_DIVISOR).max(MIN_SILENCE_WINDOW_MIN)
+}
+
+/// Fold an unfinished newest run into the verdict.
+///
+/// A `Fresh` or `Silent` reading of a cadence whose newest run has been
+/// open past [`unfinished_window_min`] becomes [`Verdict::Unfinished`].
+/// It replaces `Silent` too: a chore killed every night is adopted every
+/// night, so its packet ages into silence while the chore does run, and
+/// the truer finding names the packet that never finishes. Every other
+/// verdict passes through.
+pub fn left_unfinished(
+    base: Verdict,
+    interval_min: i64,
+    run: &OpenRun,
+    now: DateTime<Utc>,
+) -> Verdict {
+    if !matches!(base, Verdict::Fresh | Verdict::Silent { .. }) {
+        return base;
+    }
+    let open_min = (now - run.opened).num_minutes();
+    let bound_min = unfinished_window_min(interval_min);
+    if open_min <= bound_min {
+        return base;
+    }
+    Verdict::Unfinished {
+        interval_min,
+        open_min,
+        bound_min,
+        since: run.opened.to_rfc3339(),
+        job: run.job_id.clone(),
+        title: run.title.clone(),
+    }
 }
 
 fn packet_at(row: &Value) -> Option<DateTime<Utc>> {
@@ -611,6 +766,20 @@ pub enum Verdict {
         /// go and read.
         guard: String,
         alarming: bool,
+    },
+    /// A timer chore's newest packet is open and its run has not recorded
+    /// a verdict past [`unfinished_window_min`]: the run was killed, or is
+    /// stuck, before its last line (backlog 6aa68b63). `job` is the
+    /// packet, named because it is the record of the run that died.
+    Unfinished {
+        interval_min: i64,
+        /// How long the packet has been open, unfinished.
+        open_min: i64,
+        /// The bound it passed.
+        bound_min: i64,
+        since: String,
+        job: String,
+        title: String,
     },
     /// The declaration could not be read. Fail-closed: reported, not
     /// skipped.
@@ -946,6 +1115,18 @@ fn headline(label: &str, v: &Verdict) -> String {
             human_minutes(*interval_min),
             human_minutes(*blocked_min)
         ),
+        Verdict::Unfinished {
+            interval_min,
+            open_min,
+            since,
+            job,
+            ..
+        } => format!(
+            "{label}'s newest run never finished: packet {job}, opened {since}, has been open \
+             at `{RUN_SLUG}` for {} with no verdict recorded — it is declared every {}",
+            human_minutes(*open_min),
+            human_minutes(*interval_min)
+        ),
         Verdict::Undetermined { .. } => {
             format!("{label} is declared as cadenced but its interval cannot be read")
         }
@@ -978,6 +1159,21 @@ fn remedy(label: &str, v: &Verdict) -> String {
              {MIN_SILENCE_WINDOW_MIN} minutes.",
             human_minutes(*blocked_min),
             human_minutes(*interval_min)
+        ),
+        Verdict::Unfinished { job, bound_min, .. } => format!(
+            "This cadence is not silent, its newest run is UNFINISHED: packet {job} opened and \
+             its `{RUN_SLUG}` step never recorded a verdict, the shape of a run killed before its \
+             last line. The packet holds no exit status, because a killed run records nothing; \
+             its executor does, for a while: a CronJob's retained failed Job \
+             (failedJobsHistoryLimit) and the pod's termination record, or the timer unit's \
+             journal. Read it there before it ages out. The next run of `{label}` adopts this \
+             packet (boss-maintenance-wrap.sh) and its verdict closes the packet and this alarm; \
+             a run killed again leaves both open. Measured: the audit-log integrity run of \
+             2026-12-14 exited 137 on w-4 and its packet e0f2fcbc stood open for a day, read as \
+             a healthy night (6aa68b63). The bound is half the declared interval, never under \
+             {MIN_SILENCE_WINDOW_MIN} minutes ({} here), so one slow run of a fast chore is not \
+             a finding.",
+            human_minutes(*bound_min)
         ),
         _ => format!(
             "The interval is declared on this sweep's own dispatcher rule row \
@@ -1069,6 +1265,25 @@ pub fn measurement(w: &Watched, v: &Verdict, now: DateTime<Utc>) -> Map<String, 
             );
             m.insert("past_suppression_threshold".into(), json!(alarming));
         }
+        Verdict::Unfinished {
+            interval_min,
+            open_min,
+            bound_min,
+            since,
+            job,
+            title,
+        } => {
+            m.insert("expected_interval_minutes".into(), json!(interval_min));
+            m.insert("last_packet_at".into(), json!(since));
+            // A packet arrived; the run did not finish. Not a silence.
+            m.insert("silent_for_minutes".into(), Value::Null);
+            m.insert("unfinished".into(), json!(true));
+            m.insert("unfinished_job".into(), json!(job));
+            m.insert("unfinished_title".into(), json!(title));
+            m.insert("unfinished_since".into(), json!(since));
+            m.insert("unfinished_for_minutes".into(), json!(open_min));
+            m.insert("unfinished_threshold_minutes".into(), json!(bound_min));
+        }
         Verdict::Undetermined { reason } => {
             m.insert("expected_interval_minutes".into(), json!("undetermined"));
             m.insert("undetermined_reason".into(), json!(reason));
@@ -1143,6 +1358,12 @@ fn alarm_title(label: &str, v: &Verdict) -> String {
             "CADENCE SUPPRESSED: {label} — its own guard held {} by an open packet",
             human_minutes(*blocked_min)
         ),
+        // The packet is in the title: it is the record of the run that
+        // died, and the operator's first read.
+        Verdict::Unfinished { open_min, job, .. } => format!(
+            "CADENCE UNFINISHED: {label} — packet {job} open {} with no verdict",
+            human_minutes(*open_min)
+        ),
         Verdict::Undetermined { .. } => {
             format!("CADENCE UNDECLARED: {label} — expected interval cannot be read")
         }
@@ -1171,6 +1392,21 @@ fn refresh_patch(w: &Watched, v: &Verdict, now: DateTime<Utc>, block_absent: boo
             "suppressed_since",
             "suppressed_for_minutes",
             "past_suppression_threshold",
+        ] {
+            fields.insert(key.into(), Value::Null);
+        }
+    }
+    // The same for a standing UNFINISHED reading (6aa68b63): a finding
+    // that is now something else must not keep naming a packet whose run
+    // it no longer measured as unfinished.
+    if !matches!(v, Verdict::Unfinished { .. }) {
+        fields.insert("unfinished".into(), json!(false));
+        for key in [
+            "unfinished_job",
+            "unfinished_title",
+            "unfinished_since",
+            "unfinished_for_minutes",
+            "unfinished_threshold_minutes",
         ] {
             fields.insert(key.into(), Value::Null);
         }
@@ -1350,6 +1586,15 @@ impl Handler for CadenceSilenceSweep {
                 None
             };
             let mut v = verdict(&w.declared, newest, declared_at, now);
+            // A timer chore's newest packet is also asked whether its RUN
+            // finished: opened is not done (backlog 6aa68b63). Read off the
+            // same row, so it costs no request.
+            if w.judges_its_run()
+                && let Declared::Minutes(interval_min) = w.declared
+                && let Some(run) = unfinished_run(&rows)
+            {
+                v = left_unfinished(v, interval_min, &run, now);
+            }
             let mut block_absent = w.guard.is_none();
             // A silence with a guard gets ONE more question: is the
             // cadence blocked rather than dead? Asked only when there is
@@ -1654,6 +1899,7 @@ mod tests {
             }],
             delay: None,
             version: 2,
+            station: None,
             why: None,
         }
     }
@@ -1684,6 +1930,7 @@ mod tests {
             }],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         }
     }
@@ -2112,7 +2359,8 @@ mod tests {
             "status": "open",
             "kind": "backlog-item",
             "metadata": raised["metadata"].clone(),
-            "steps": [{"id": "s-1", "spec_slug": "triage", "metadata": {"authority_role": "platform-admin"}}],
+            "steps": [{"id": "s-1", "spec_slug": "triage", "status": "ready",
+                "metadata": {"authority_role": "platform-admin"}}],
         });
         let index = open_alarms(&[open]);
         assert!(
@@ -2143,7 +2391,8 @@ mod tests {
             "status": "open",
             "steps": [
                 {"id": "s-0", "spec_slug": "filed", "metadata": {}},
-                {"id": "s-1", "spec_slug": "triage", "metadata": {"authority_role": "platform-admin"}}
+                {"id": "s-1", "spec_slug": "triage", "status": "ready",
+                    "metadata": {"authority_role": "platform-admin"}}
             ],
         });
         let Some(Retraction::Complete { step_id, .. }) = retraction(&open) else {
@@ -3102,6 +3351,290 @@ mod tests {
             posts[0]["metadata"]["declared_at"],
             json!("2026-09-16T23:54:56+00:00"),
             "no anchor: still measured from the kind's first version"
+        );
+    }
+
+    // -- the unfinished run (backlog 6aa68b63) ----------------------------
+
+    const KILLED_AUDIT_RUN: &str = "e0f2fcbc-84e7-4984-8fe1-ddca8078bc71";
+
+    /// The audit-log integrity packet as the record held it at the
+    /// midnight after its run was killed: opened 2026-12-14T03:30:01Z by
+    /// the wrap, the run killed (exit 137 on w-4, 03:40:09Z) before it
+    /// recorded anything, so `run` still waits and the packet is open.
+    fn killed_audit_packet() -> Value {
+        json!({
+            "id": KILLED_AUDIT_RUN,
+            "status": "open",
+            "title": "Audit-log integrity check — 2026-12-14",
+            "opened_on": "2026-12-14",
+            "metadata": {"chore": "maintenance-audit-integrity",
+                         "opened_at": "2026-12-14T03:30:01.873338234+00:00"},
+            "steps": [
+                {"spec_slug": "scheduled", "status": "completed",
+                 "completed_at": "2026-12-14T03:30:01.873338Z"},
+                {"spec_slug": "run", "status": "ready", "completed_at": null},
+                {"spec_slug": "completed", "status": "pending"},
+                {"spec_slug": "failed", "status": "pending"},
+            ],
+        })
+    }
+
+    /// The same packet the next night: the 2026-12-15 run adopted it
+    /// (boss-maintenance-wrap.sh reuses an open packet whose run is
+    /// unfinished) and its verdict closed it at 03:41:38Z.
+    fn adopted_audit_packet() -> Value {
+        let mut p = killed_audit_packet();
+        p["status"] = json!("closed");
+        p["steps"][1] = json!({"spec_slug": "run", "status": "completed",
+                               "completed_at": "2026-12-15T03:41:38.447229Z",
+                               "metadata": {"result": "ok", "exit_status": "0"}});
+        p
+    }
+
+    #[test]
+    fn the_unfinished_bound_is_half_the_interval_with_the_silence_floor() {
+        assert_eq!(unfinished_window_min(1440), 720);
+        assert_eq!(unfinished_window_min(60), MIN_SILENCE_WINDOW_MIN);
+        assert_eq!(unfinished_window_min(5), MIN_SILENCE_WINDOW_MIN);
+        assert_eq!(unfinished_window_min(1), MIN_SILENCE_WINDOW_MIN);
+        // Longer than every normal run: measured 2026-12-15 over the last
+        // 50 packets of each of the 27 timer kinds, the longest run that
+        // recorded its own verdict was the forge backup's 82 minutes.
+        assert!(unfinished_window_min(1) > 82);
+    }
+
+    /// THE DEFECT, as the record held it: opened 20.5 hours before the
+    /// sweep's midnight and never finished, the packet read as a healthy
+    /// night because only its `opened_at` was aged.
+    #[test]
+    fn the_killed_audit_run_of_2026_12_14_is_unfinished_at_the_next_midnight() {
+        let rows = [killed_audit_packet()];
+        let now = at("2026-12-15T00:00:00Z");
+        let base = verdict(&Declared::Minutes(1440), newest_packet_at(&rows), None, now);
+        assert_eq!(
+            base,
+            Verdict::Fresh,
+            "opened_at alone reads a healthy night"
+        );
+
+        let run = unfinished_run(&rows).expect("its run never recorded a verdict");
+        assert_eq!(run.job_id, KILLED_AUDIT_RUN);
+        let v = left_unfinished(base, 1440, &run, now);
+        let Verdict::Unfinished {
+            open_min,
+            bound_min,
+            job,
+            ..
+        } = &v
+        else {
+            panic!("an open run past its bound is unfinished: {v:?}");
+        };
+        assert_eq!(*open_min, 1229, "03:30:01Z to midnight");
+        assert_eq!(*bound_min, 720);
+        assert_eq!(job, KILLED_AUDIT_RUN);
+        assert!(v.is_finding());
+
+        let w = watched("maintenance-audit-integrity");
+        let body = alarm_body(&w, &v, "test", now, "emp-owner");
+        assert_eq!(
+            body["metadata"]["cadence_silence"],
+            json!(silence_key("maintenance-audit-integrity")),
+            "one alarm per cadence: the same key a silence raises on"
+        );
+        assert_eq!(body["metadata"]["unfinished_job"], json!(KILLED_AUDIT_RUN));
+        assert_eq!(body["metadata"]["unfinished_for_minutes"], json!(1229));
+        assert_eq!(body["metadata"]["unfinished_threshold_minutes"], json!(720));
+        let title = body["title"].as_str().expect("a title");
+        assert!(
+            title.starts_with("CADENCE UNFINISHED: maintenance-audit-integrity"),
+            "{title}"
+        );
+        assert!(
+            title.contains(KILLED_AUDIT_RUN),
+            "the title names the packet: {title}"
+        );
+        let detail = body["metadata"]["detail"].as_str().expect("a detail");
+        assert!(
+            detail.contains("no exit status"),
+            "it says where the exit status is NOT, and where it is: {detail}"
+        );
+    }
+
+    /// files-gc 29e20aee, 2026-10-30: the run recorded `ok` at 04:19:13Z
+    /// and the packet closed at 11:45:37Z. A run that recorded its verdict
+    /// finished, however late its packet closed — so the finding reads
+    /// the `run` step, never the packet's status alone.
+    #[test]
+    fn a_run_that_recorded_its_verdict_is_not_unfinished_however_late_its_packet_closes() {
+        let late_close = json!({
+            "id": "29e20aee", "status": "open",
+            "metadata": {"opened_at": "2026-10-30T04:19:12+00:00"},
+            "steps": [{"spec_slug": "run", "status": "completed",
+                       "completed_at": "2026-10-30T04:19:13Z"}],
+        });
+        assert_eq!(unfinished_run(&[late_close]), None);
+        let mut skipped = killed_audit_packet();
+        skipped["steps"][1]["status"] = json!("skipped");
+        assert_eq!(unfinished_run(&[skipped]), None);
+        assert_eq!(unfinished_run(&[adopted_audit_packet()]), None);
+        assert_eq!(unfinished_run(&[]), None);
+        // Only the NEWEST packet speaks for the cadence: an older open
+        // one behind a finished newer one is not this sweep's finding.
+        let mut newer = adopted_audit_packet();
+        newer["id"] = json!("newer");
+        newer["metadata"]["opened_at"] = json!("2026-12-15T03:30:00+00:00");
+        assert_eq!(unfinished_run(&[killed_audit_packet(), newer]), None);
+    }
+
+    /// The trap the triage named: a five-minute cadence must not alarm
+    /// on one slow run. Forty minutes open is weather; past the six-hour
+    /// floor the run is unfinished.
+    #[test]
+    fn one_slow_run_of_a_fast_cadence_is_not_unfinished() {
+        let opened = "2026-12-15T00:00:00+00:00";
+        let mut row = killed_audit_packet();
+        row["metadata"]["opened_at"] = json!(opened);
+        let rows = [row];
+        let run = unfinished_run(&rows).expect("open at run");
+
+        let soon = at("2026-12-15T00:40:00Z");
+        let base = verdict(&Declared::Minutes(5), newest_packet_at(&rows), None, soon);
+        assert_eq!(left_unfinished(base, 5, &run, soon), Verdict::Fresh);
+
+        let late = at("2026-12-15T07:00:00Z");
+        let base = verdict(&Declared::Minutes(5), newest_packet_at(&rows), None, late);
+        assert!(
+            matches!(base, Verdict::Silent { .. }),
+            "past the floor opened_at alone says SILENT: {base:?}"
+        );
+        assert!(
+            matches!(
+                left_unfinished(base, 5, &run, late),
+                Verdict::Unfinished { open_min: 420, .. }
+            ),
+            "and the truer reading names the packet that never finished"
+        );
+    }
+
+    /// maintenance-backup 7f1ec8c1: opened 2026-10-25T09:10:11Z, its run
+    /// killed twice and recorded by the run of 2026-10-27, which adopted
+    /// it. The cadence ran that morning, so the next midnight must read it
+    /// as arriving — aged from `opened_at` alone it was 62 hours SILENT,
+    /// and an unfinished alarm would have turned into a silence one
+    /// instead of clearing.
+    #[test]
+    fn a_packet_adopted_by_a_later_run_is_as_new_as_that_runs_verdict() {
+        let row = json!({
+            "id": "7f1ec8c1", "status": "closed",
+            "metadata": {"opened_at": "2026-10-25T09:10:11+00:00"},
+            "steps": [{"spec_slug": "run", "status": "completed",
+                       "completed_at": "2026-10-27T09:41:12.000000Z"}],
+        });
+        let rows = [row];
+        assert_eq!(newest_packet_at(&rows), Some(at("2026-10-27T09:41:12Z")));
+        assert_eq!(
+            verdict(
+                &Declared::Minutes(1440),
+                newest_packet_at(&rows),
+                None,
+                at("2026-10-28T00:00:00Z")
+            ),
+            Verdict::Fresh
+        );
+    }
+
+    /// A clock rule's packet is a workflow people and agents work, open
+    /// by design until they finish it; its own guard and the SUPPRESSED
+    /// reading already speak for it. Only a timer-executed chore, whose
+    /// packet a machine opens and a machine closes, is judged by its run.
+    #[test]
+    fn only_a_timer_cadence_is_judged_by_its_run() {
+        assert!(watched("maintenance-audit-integrity").judges_its_run());
+        let (cadences, _) = clock_cadences(&[image_freshness_rule()]);
+        let clock = Watched::from_clock_rule(&cadences[0]);
+        assert!(!clock.judges_its_run());
+    }
+
+    /// End to end against a stub jobs API: the midnight after the kill
+    /// raises ONE alarm naming the packet; the midnight after the
+    /// adopting run recorded its verdict closes that alarm at triage.
+    #[tokio::test]
+    async fn the_killed_audit_run_raises_one_alarm_and_its_adopting_run_clears_it() {
+        use crate::handlers::listing_stub::{empty_listing, serve};
+        let audit = || {
+            vec![(
+                format!("{ARG_PREFIX}maintenance-audit-integrity"),
+                ExprValue::Int(1440),
+            )]
+        };
+        let day = |d: &str| InvocationContext {
+            triggering_event_id: format!("clock-day:{d}"),
+            triggering_topic: "clock.day".into(),
+            event_payload: json!({ "_day": d }),
+            ..sweep_ctx()
+        };
+
+        let killed = serve(vec![
+            (
+                "/api/jobs?kind=backlog-item&metadata_has=cadence_silence",
+                empty_listing(),
+            ),
+            (
+                "/api/jobs?kind=maintenance-audit-integrity",
+                json!({ "data": [killed_audit_packet()], "total": 89 }),
+            ),
+        ])
+        .await;
+        sweep(&killed.base)
+            .invoke(&audit(), &day("2026-12-15"))
+            .await
+            .expect("the unfinished run raises");
+        let posts: Vec<Value> = killed
+            .sent()
+            .into_iter()
+            .filter(|(w, _)| w == "POST /api/jobs")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(
+            posts[0]["metadata"]["unfinished_job"],
+            json!(KILLED_AUDIT_RUN)
+        );
+        assert_eq!(posts[0]["priority"], json!("urgent"));
+
+        let standing = json!({
+            "id": "alarm-6aa6",
+            "status": "open",
+            "metadata": {"cadence_silence": silence_key("maintenance-audit-integrity"),
+                         "unfinished_job": KILLED_AUDIT_RUN},
+            "steps": [
+                {"id": "alarm-6aa6-triage", "spec_slug": "triage", "status": "ready",
+                 "metadata": {"authority_role": "platform-admin"}},
+            ],
+        });
+        let adopted = serve(vec![
+            (
+                "/api/jobs?kind=backlog-item&metadata_has=cadence_silence",
+                json!({ "data": [standing], "total": 1 }),
+            ),
+            (
+                "/api/jobs?kind=maintenance-audit-integrity",
+                json!({ "data": [adopted_audit_packet()], "total": 89 }),
+            ),
+        ])
+        .await;
+        sweep(&adopted.base)
+            .invoke(&audit(), &day("2026-12-16"))
+            .await
+            .expect("the recovered cadence clears");
+        assert_eq!(
+            adopted.writes(),
+            vec![
+                "PATCH /api/jobs/alarm-6aa6/steps/alarm-6aa6-triage/metadata".to_string(),
+                "PUT /api/jobs/alarm-6aa6/steps/alarm-6aa6-triage".to_string(),
+            ],
+            "the adopting run's verdict closes the alarm, nothing else is written"
         );
     }
 }

@@ -83,9 +83,13 @@ impl LedgerKegDepositSettle {
                 "GET {url} returned {status}: {body}"
             )));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))?;
+        // A body that is not a job is a bad answer, not a job to
+        // judge (backlog 602640e1).
+        super::common::row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
     }
 }
 

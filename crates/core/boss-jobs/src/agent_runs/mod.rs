@@ -140,12 +140,15 @@ pub fn assignment_marker_due(
     !kind.is_empty() && claim_changes_holder(old_holder, claimant, aliases)
 }
 
-/// `metadata` without the run edge — every other key untouched.
+/// `metadata` without the run edge, or the station request that lives
+/// and dies with it ([`claim_request`]) — every other key untouched.
 pub fn without_edge(metadata: &serde_json::Value) -> serde_json::Value {
     match metadata.as_object() {
         Some(obj) => serde_json::Value::Object(
             obj.iter()
-                .filter(|(k, _)| k.as_str() != EDGE_KEY)
+                .filter(|(k, _)| {
+                    ![EDGE_KEY, claim_request::CLAIM_REQUEST_KEY].contains(&k.as_str())
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ),
@@ -154,7 +157,10 @@ pub fn without_edge(metadata: &serde_json::Value) -> serde_json::Value {
 }
 
 pub mod by_protocol;
+pub mod claim_request;
+pub mod closure;
 pub mod events;
+pub mod evidence_only;
 pub mod http;
 pub mod in_memory;
 pub mod port;
@@ -278,7 +284,7 @@ mod tests {
 
     #[test]
     fn without_edge_drops_the_edge_and_nothing_else() {
-        let md = serde_json::json!({ EDGE_KEY: "run-1", "notes": "kept" });
+        let md = serde_json::json!({ EDGE_KEY: "run-1", "claim_request": "r-1", "notes": "kept" });
         assert_eq!(without_edge(&md), serde_json::json!({ "notes": "kept" }));
         assert_eq!(
             without_edge(&serde_json::Value::Null),

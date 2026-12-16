@@ -11,6 +11,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[allow(dead_code)]
+#[path = "support/reopening.rs"]
+mod reopening;
+#[allow(dead_code)]
+#[path = "support/year_close.rs"]
+mod year_close;
+
 async fn seed_entry(
     db: &TestDb,
     kind: &str,
@@ -2007,16 +2014,9 @@ async fn close_yearly_period_posts_closing_entries_and_locks() {
     let period_id = body["id"].as_str().unwrap().to_string();
     assert_eq!(body["kind"], "year");
 
-    // Close the period.
-    let r = router(LedgerApiState {
-        pool: db.pool.clone(),
-        publisher: None,
-        clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-        // The read gate is not this test's subject (tests/the_ledger_read_gate.rs).
-        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
-    });
+    // Close the period, on the founder's sign-off of its preview.
     let path = format!("/api/ledger/periods/{period_id}/close");
-    let (status, body) = post_as_operator(r, &path, json!({})).await;
+    let (status, body) = close_year_reviewed(&db, &period_id).await;
     assert_eq!(status, StatusCode::OK, "close body={body:?}");
     assert_eq!(body["status"], "locked");
     assert_eq!(body["revenue_closed_cents"], 5_000);
@@ -2154,15 +2154,7 @@ async fn close_yearly_period_writes_off_wip_variance() {
     assert_eq!(status, StatusCode::OK, "create period body={body:?}");
     let period_id = body["id"].as_str().unwrap().to_string();
 
-    let r = router(LedgerApiState {
-        pool: db.pool.clone(),
-        publisher: None,
-        clock: std::sync::Arc::new(boss_clock_client::WallClockClient),
-        // The read gate is not this test's subject (tests/the_ledger_read_gate.rs).
-        policy: std::sync::Arc::new(boss_policy_client::PermissivePolicyClient),
-    });
-    let path = format!("/api/ledger/periods/{period_id}/close");
-    let (status, body) = post_as_operator(r, &path, json!({})).await;
+    let (status, body) = close_year_reviewed(&db, &period_id).await;
     assert_eq!(status, StatusCode::OK, "close body={body:?}");
     assert_eq!(body["status"], "locked");
     assert_eq!(body["net_income_cents"], 3_000);
@@ -2864,6 +2856,31 @@ async fn post_as_operator(router: axum::Router, path: &str, body: Value) -> (Sta
             .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, parsed)
+}
+
+/// Close a fiscal year the way its protocol does (design c2820008 D5,
+/// backlog d1ba720a): read the preview, the founder signs it, and the
+/// close names that sign-off, which the router reads through its
+/// approval port.
+async fn close_year_reviewed(db: &TestDb, period_id: &str) -> (StatusCode, Value) {
+    let (status, shown) = get(
+        router(chart_state(db)),
+        &format!("/api/ledger/periods/{period_id}/close-preview"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preview: {shown}");
+    let step = year_close::decision(&shown);
+    let app = boss_ledger::http::router_with(
+        chart_state(db),
+        std::sync::Arc::new(boss_ledger::financial_accounts::InMemoryFinancialAccounts::default()),
+        std::sync::Arc::new(reopening::Memory(step.clone())),
+    );
+    post_as_operator(
+        app,
+        &format!("/api/ledger/periods/{period_id}/close"),
+        year_close::naming(&step, json!({})),
+    )
+    .await
 }
 
 fn chart_state(db: &TestDb) -> LedgerApiState {
@@ -4205,8 +4222,7 @@ async fn closing_a_year_moves_no_income_figure() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{year}");
-    let path = format!("/api/ledger/periods/{}/close", year["id"].as_str().unwrap());
-    let (status, body) = post_as_operator(router(chart_state(&db)), &path, json!({})).await;
+    let (status, body) = close_year_reviewed(&db, year["id"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["net_income_cents"], 1_230_000);
 

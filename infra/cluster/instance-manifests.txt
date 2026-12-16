@@ -168,6 +168,15 @@ boss-site-intake.yaml pipeline
 # collide on.
 boss-estate-observe.yaml pipeline
 #
+# boss-factory-observer (backlog 7bfa8db1): observes the factory seats'
+# pods, which run once, in the pipeline's namespace boss-dev (design
+# b1a57de0 decision 3), and files to prod's jobs API under the
+# credential the broker mints into prod's Secret. Rendered per instance
+# it would put a second observer in every namespace, mounting a Secret
+# only prod holds, and its Role and RoleBinding in boss-dev would be the
+# same names written again from each render.
+boss-factory-observer.yaml pipeline
+#
 # boss-playground-crawl: crawls ONE instance — the playground, by its
 # Service name — and files its packet on prod's jobs door, so it is
 # instance-shaped; but it runs in boss-dev because the forge is not
@@ -209,6 +218,12 @@ boss-node-maintenance.yaml pipeline
 # rendered per instance, every instance directory would apply the same
 # name again.
 longhorn-durable.yaml pipeline
+
+# Its two-copy sibling, both copies on the data node's two drives (plan A,
+# backlog e24e0dfb), and the one claim cut from it, boss-backups-2.
+# PIPELINE for the class's reason above, and because the claim belongs to
+# boss-backup.yaml's job, which is pipeline too.
+longhorn-durable-pair.yaml pipeline
 
 # The restore drill's Longhorn class (backlog 156eb6e5): one replica,
 # placed only on a disk tagged `postgres`. PIPELINE for the durable

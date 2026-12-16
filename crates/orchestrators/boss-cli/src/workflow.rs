@@ -634,6 +634,48 @@ pub(crate) fn drift_hold_lines(kind: &str, hold: Option<&DriftHold>) -> Vec<Stri
     }
 }
 
+fn input_classification_prefix_diff(
+    spec: &Value,
+    active: Option<&Value>,
+) -> Result<Option<String>> {
+    const POINTER: &str = "/metadata/execution_inputs/operator_classifiable_job_prefixes";
+    let declaration =
+        boss_jobs::execution_inputs::Declaration::of_row(spec).map_err(anyhow::Error::msg)?;
+    let before = active
+        .and_then(|row| row.pointer(POINTER))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let after = serde_json::json!(
+        declaration
+            .map(|declared| declared.operator_classifiable_job_prefixes)
+            .unwrap_or_default()
+    );
+    Ok((before != after).then(|| format!("boss workflow: {POINTER} {before} → {after}")))
+}
+
+#[cfg(test)]
+#[test]
+fn the_publish_preview_names_the_operator_classification_prefixes() {
+    let before = serde_json::json!({"metadata":{"execution_inputs":{
+        "contract":"execution-inputs/v1",
+        "operator_classifiable_job_prefixes":["old_"]
+    }}});
+    let mut after = before.clone();
+    after["metadata"]["execution_inputs"]["operator_classifiable_job_prefixes"] =
+        serde_json::json!(["new_", "observation_"]);
+    let line = input_classification_prefix_diff(&after, Some(&before))
+        .unwrap()
+        .unwrap();
+    assert!(line.contains(r#"["old_"] → ["new_","observation_"]"#));
+    assert_eq!(
+        input_classification_prefix_diff(&after, Some(&after)).unwrap(),
+        None
+    );
+    after["metadata"]["execution_inputs"]["operator_classifiable_job_prefixes"] =
+        serde_json::json!([""]);
+    assert!(input_classification_prefix_diff(&after, Some(&before)).is_err());
+}
+
 /// `signed` is `(packet, signed_path)`: the publish-a-protocol packet
 /// whose passkey signed this publish and the tree path it signed. The
 /// server judges it and refuses a passkey-protected live row without it
@@ -680,6 +722,9 @@ pub async fn publish(
     )?;
     carry_forward(&mut spec, active.as_ref());
     if let Some(line) = owner_move_line(kind, &spec, active.as_ref()) {
+        println!("{line}");
+    }
+    if let Some(line) = input_classification_prefix_diff(&spec, active.as_ref())? {
         println!("{line}");
     }
     let want_titles = titles(&spec);

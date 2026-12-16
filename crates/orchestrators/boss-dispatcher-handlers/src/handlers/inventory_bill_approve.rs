@@ -28,12 +28,9 @@ impl InventoryBillApprove {
     /// Fetch the PO's lines — the purchasing contract priced at
     /// placement. The vendor bill is the money side of that same
     /// contract, so a bill line that omits qty/cost takes them from
-    /// the PO rather than re-deriving from live inventory state
-    /// (which drifts between steps and is circular on cost). Returns
-    /// (part_sku → (qty, unit_cost_cents)); empty map on a refused
-    /// read so unmatched lines stay loudly zero. A read that never
-    /// answered is no answer about the lines, so the firing is retried
-    /// (2fee79e8).
+    /// the PO. A missing order leaves the existing unmatched-line
+    /// behavior. Transport and policy failures stop the firing before
+    /// it prices a bill using an incomplete contract (2fee79e8, cda177ef).
     async fn po_lines(
         &self,
         po_id: &str,
@@ -52,8 +49,14 @@ impl InventoryBillApprove {
             .send()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(Default::default());
+        }
+        if !status.is_success() {
+            return Err(HandlerError::Downstream(format!(
+                "GET {url} returned {status}"
+            )));
         }
         let v: serde_json::Value = resp
             .json()

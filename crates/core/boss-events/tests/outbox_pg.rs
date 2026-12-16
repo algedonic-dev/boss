@@ -426,6 +426,94 @@ async fn stage(db: &TestDb, e: &Event) {
     tx.commit().await.unwrap();
 }
 
+async fn stage_jsonb(db: &TestDb, e: &Event, payload: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO event_outbox (event_id, timestamp, source, kind, payload)
+         VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING id",
+    )
+    .bind(e.id)
+    .bind(e.timestamp)
+    .bind(&e.source)
+    .bind(&e.kind)
+    .bind(payload)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+// Beyond u64 and indistinguishable after f64 rounding.
+const PRECISE_JSONB: &str = r#"{"n":184467440737095516160000000000000000001}"#;
+const ADJACENT_JSONB: &str = r#"{"n":184467440737095516160000000000000000002}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_audit_copy_and_retry_keep_postgres_numeric_precision() {
+    let db = TestDb::new().await;
+    let e = event("outbox.test.precise-numeric");
+    let outbox_id = stage_jsonb(&db, &e, PRECISE_JSONB).await;
+
+    let down: Arc<dyn EventBus> = Arc::new(FailingBus {
+        attempts: AtomicUsize::new(0),
+    });
+    let first = drain_outbox_once(&db.pool, &down, 100).await.unwrap();
+    assert_eq!((first.audit_inserted, first.delivered), (1, 0));
+    let exact: bool = sqlx::query_scalar(
+        "SELECT a.payload::text = o.payload::text
+         FROM audit_log a JOIN event_outbox o USING (event_id) WHERE o.id = $1",
+    )
+    .bind(outbox_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(exact, "audit bytes changed during the relay copy");
+
+    let healthy = RecordingEventBus::new();
+    let bus: Arc<dyn EventBus> = healthy.clone();
+    let retry = drain_outbox_once(&db.pool, &bus, 100).await.unwrap();
+    assert_eq!((retry.audit_inserted, retry.delivered), (0, 1));
+    assert_eq!(healthy.event_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_audit_comparison_refuses_adjacent_postgres_numbers() {
+    let db = TestDb::new().await;
+    let e = event("outbox.test.precise-numeric");
+    sqlx::query(
+        "INSERT INTO audit_log (event_id, timestamp, source, kind, payload)
+         VALUES ($1, $2, $3, $4, $5::jsonb)",
+    )
+    .bind(e.id)
+    .bind(e.timestamp)
+    .bind(&e.source)
+    .bind(&e.kind)
+    .bind(PRECISE_JSONB)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let conflicting_id = stage_jsonb(&db, &e, ADJACENT_JSONB).await;
+    let healthy = RecordingEventBus::new();
+    let bus: Arc<dyn EventBus> = healthy.clone();
+    let error = drain_outbox_once(&db.pool, &bus, 100)
+        .await
+        .expect_err("the adjacent number names a different fact");
+    assert!(error.contains("immutable identity conflict in payload"));
+    assert_eq!(
+        healthy.event_count(),
+        0,
+        "the conflicting row did not publish"
+    );
+    let retained: bool = sqlx::query_scalar(
+        "SELECT a.payload = $2::jsonb AND o.payload = $3::jsonb AND o.delivered_at IS NULL
+         FROM audit_log a JOIN event_outbox o USING (event_id) WHERE o.id = $1",
+    )
+    .bind(conflicting_id)
+    .bind(PRECISE_JSONB)
+    .bind(ADJACENT_JSONB)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(retained, "both immutable facts remain available");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_identity_refusal_releases_its_row_before_returning() {
     use boss_core::audit::AuditWriter;

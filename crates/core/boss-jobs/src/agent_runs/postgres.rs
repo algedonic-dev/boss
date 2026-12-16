@@ -428,7 +428,7 @@ impl AgentRunLog for PgAgentRuns {
                AND ($2::text IS NULL OR branch = $2) \
                AND ($3::text IS NULL OR actor_id = $3) \
                AND ($4::timestamptz IS NULL OR finished_at >= $4) \
-             ORDER BY finished_at DESC, run_id ASC LIMIT $5"
+             ORDER BY finished_at DESC, run_id COLLATE \"C\" ASC LIMIT $5"
         ))
         .bind(filter.job_id)
         .bind(filter.branch.as_deref())
@@ -492,7 +492,7 @@ impl AgentRunLog for PgAgentRuns {
 
     async fn rate_card(&self) -> Result<Vec<RateCardRow>, AgentRunError> {
         let rows = sqlx::query(&format!(
-            "SELECT {CARD_COLUMNS} FROM agent_rate_card ORDER BY model"
+            "SELECT {CARD_COLUMNS} FROM agent_rate_card ORDER BY model COLLATE \"C\""
         ))
         .fetch_all(&self.pool)
         .await
@@ -539,7 +539,7 @@ impl AgentRunLog for PgAgentRuns {
         let rows = sqlx::query(
             "SELECT run_id, profile, recorded_at FROM agent_run_profiles \
              WHERE recorded_at >= $1 AND recorded_at < $2 \
-             ORDER BY recorded_at, run_id",
+             ORDER BY recorded_at, run_id COLLATE \"C\"",
         )
         .bind(since)
         .bind(until)

@@ -431,16 +431,12 @@ pub(crate) const HOOK_STDOUT_ENV: &str = "BOSS_HOOK_ANSWER_IS_HOOK_STDOUT";
 /// [`HOOK_STDOUT_ENV`]), may leave the Agent call going ahead, so it
 /// releases NOTHING: the run is left to the died and unreported clocks,
 /// and a possibly-live agent never meets a second builder on its step.
-async fn deny_then_release<F, Fut>(
-    api_at: &F,
+async fn deny_then_release(
+    door: crate::dispatch::HandBackDoor<'_>,
     out: &mut (dyn std::io::Write + Send),
     direct: bool,
     refused: crate::dispatch::HandedRefusal,
-) -> Result<Outcome>
-where
-    F: Fn(reqwest::Method, String, Option<Value>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
-{
+) -> Result<Outcome> {
     let packet = refused.packet().to_string();
     let run = refused.run_id().map(str::to_string);
     let deny = refused_after_claim(&refused, direct);
@@ -467,7 +463,7 @@ where
     // What READ BACK, not what was tried (review 6cc2ab86 of car
     // 97fac683): the journal line names each failure, and the outcome
     // must not contradict it.
-    let (said, cleaned) = refused.end_and_release(api_at).await;
+    let (said, cleaned) = refused.end_and_release(door).await;
     eprintln!("boss dispatch --from-hook: the Agent call was DENIED — {said:#}");
     Ok(Outcome::Denied {
         packet,
@@ -681,7 +677,10 @@ pub(crate) async fn from_hook_at(
                 // session depend on the API.
                 Err(e) => {
                     return match e.downcast::<crate::dispatch::HandedRefusal>() {
-                        Ok(refused) => deny_then_release(&api_at, out, direct, refused).await,
+                        Ok(refused) => {
+                            let door = crate::dispatch::HandBackDoor { http, base };
+                            deny_then_release(door, out, direct, refused).await
+                        }
                         Err(e) => Err(e),
                     };
                 }
@@ -1048,6 +1047,22 @@ mod wire_tests {
     /// run `boss dispatch` filed before the Agent call carried it — and
     /// handing back the run it keeps.
     async fn stub_seeded(seed: Option<Value>) -> (String, Calls, Arc<Mutex<Option<Value>>>) {
+        stub_with_cars(
+            seed,
+            ("200 OK", json!({ "total": 0, "data": [] }).to_string()),
+        )
+        .await
+    }
+
+    /// The stub, answering the closing-car listing (`GET /api/jobs`,
+    /// [`crate::dispatch::cars_for_item_query`]) with `cars`. A backlog
+    /// build is admitted only once that listing answers (70192032), so
+    /// every other test reads it as an empty answer; until 6caa1b59 the
+    /// listing fell to the unstubbed 404 and the hook refused there.
+    async fn stub_with_cars(
+        seed: Option<Value>,
+        cars: (&'static str, String),
+    ) -> (String, Calls, Arc<Mutex<Option<Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1150,6 +1165,7 @@ mod wire_tests {
                     }
                     // The run's Building, placed with the session's
                     // registered agent and read back (review fb32661d).
+                    ("GET", "/api/jobs") => (cars.0, cars.1.clone()),
                     ("GET", "/api/agents") => (
                         "200 OK",
                         json!({ "total": 1, "data": [
@@ -1296,6 +1312,51 @@ mod wire_tests {
                                "via": VIA_AGENT_TOOL, "launched_by": "emp-david",
                                "subagent_type": "effort-high" } })
         );
+    }
+
+    /// AN UNREAD CLOSING-CAR LISTING ADMITS NO BUILD (70192032,
+    /// 6caa1b59). A closed run's build claim is released while its
+    /// closing car rides the dock, so the car, read through this
+    /// listing, is what keeps a second build off the item; a listing
+    /// that does not answer is not "no car". The hook's dispatch refuses
+    /// before the claim, and nothing is written.
+    #[tokio::test]
+    async fn an_unread_closing_car_listing_refuses_the_build_before_the_claim() {
+        let (base, calls, run) = stub_with_cars(
+            None,
+            ("503 Service Unavailable", "upstream unavailable".into()),
+        )
+        .await;
+        let out = from_hook_at(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            &repo(),
+            &call(&format!("Packet: {PACKET}")),
+            Some(SESSION),
+            "emp-david",
+            "emp-david",
+            "boss-dev-0",
+            None,
+            &mut Vec::new(),
+            true,
+        )
+        .await;
+        assert!(
+            !matches!(out, Ok(Outcome::Dispatched(_))),
+            "an unread listing admits no build: {out:?}"
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(m, t, _)| m == "GET" && t.starts_with("/api/jobs?")),
+            "the closing-car listing was asked: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|(m, _, _)| m == "GET"),
+            "nothing is claimed, filed or written: {calls:?}"
+        );
+        assert!(run.lock().unwrap().is_none(), "no run filed");
     }
 
     /// A session that never loaded the definition is refused HERE,

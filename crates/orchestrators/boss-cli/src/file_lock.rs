@@ -10,6 +10,11 @@ impl FileLock {
         Self(file)
     }
 
+    /// The held descriptor's own identity, whatever its path names now.
+    pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.0.metadata()
+    }
+
     #[cfg(test)]
     pub(crate) fn try_clone(&self) -> std::io::Result<File> {
         self.0.try_clone()

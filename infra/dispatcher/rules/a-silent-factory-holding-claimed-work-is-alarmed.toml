@@ -91,7 +91,8 @@ for the recorded window. A new silence inside it is appended as a relapse.
 When the window expires without a relapse, the watch withdraws the alarm
 and can file again. Work an executor has taken stays with that executor.
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-29" }
 [[rule.do]]
 handler = "jobs.silent_session_watch"

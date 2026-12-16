@@ -46,7 +46,8 @@ b747a2b2): a withdrawn gate landed nothing on its run, which waited on a
 verdict that could never come until the four-hour silence clock wrote
 `died`, refusing its re-gate and holding its item's build meanwhile.
 """
-version = 2
+version = 3
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"gate-run\" AND outcome = \"withdrawn\""
 [[rule.do]]

@@ -55,10 +55,18 @@ from urllib.parse import urlsplit
 # boss-dev.yaml) beside a pre-flight's own target and its 12 GB start
 # floor (GATE_MIN_FREE_GB). A worker that outgrows it is not silent: a
 # failed command is followed by a read of the volume, and a full one is
-# named DISK FULL IN THE WORKER (full_volume_note). Six now reserve 240Gi.
+# named DISK FULL IN THE WORKER (full_volume_note).
+#
+# Backlog a4f981e4 step 6 (David approved 2026-12-05T21:38Z): 6 -> 8, so
+# each of the eight worker claims engineering floats (four on w-1, four on
+# w-4) has a volume, and a claimed builder never meets this ceiling first
+# (review 974824e5 finding 3; pinned by station_tree.rs
+# the_worker_volume_limit_admits_every_worker_claim_engineering_floats).
+# Eight reserve 320Gi. This is a ceiling, not the budget: the measured
+# placeable space below still refuses a worker that does not fit.
 WORKER_VOLUME_GIB = 40
 WORKER_VOLUME = "%dGi" % WORKER_VOLUME_GIB
-WORKER_VOLUME_LIMIT = 6
+WORKER_VOLUME_LIMIT = 8
 # Where the worker mounts that volume, and how little free space names a
 # failed command's cause as the volume being full (full_volume_note):
 # under 2 GiB a link of one test binary no longer fits, and ENOSPC is
@@ -1571,11 +1579,19 @@ def full_volume_note(read):
                 "unknown" % (error, WORKER_VOLUME_PATH))
     if free >= WORKER_FULL_BYTES:
         return None
+    # Design 831a2f20 D1 (backlog e9e9c2b6): this note used to say "The
+    # run's next worker starts on an empty volume", true only of a NEW
+    # run; run 784ddafc read it, ran stop-run for a fresh volume, and so
+    # retired its own worker with none to follow (5af9126c). It now names
+    # stop-run as final and the ways to keep working in this worker.
     gib = lambda n: "%.1f" % (n / 2 ** 30)
     return ("dev-build: DISK FULL IN THE WORKER: %s has %s GiB free of %s GiB (each worker volume is %s, WORKER_VOLUME_GIB "
-            "in infra/dev/dev-build.py), so the failure above is the worker's volume, not the branch. The run's next worker "
-            "starts on an empty volume; a builder that needs more than one holds is the measurement that raises it "
-            "(backlog b3ad4219)" % (WORKER_VOLUME_PATH, gib(free), gib(size), WORKER_VOLUME))
+            "in infra/dev/dev-build.py), so the failure above is the worker's volume, not the branch. `dev-build stop-run` "
+            "does not buy a fresh volume: it RETIRES this run's worker, and no replacement is allocated to the run. To keep "
+            "working here, build less at once: a targeted `wt-cargo test -p <crate> --test <name>`, or `wt-cargo suite "
+            "<crate>`, which links one chunk at a time and deletes its test executables after it runs. A whole suite's "
+            "verdict belongs to the gate (builder rule 4, be724701); a targeted build that still fills the volume is the "
+            "measurement that raises it (backlog b3ad4219)" % (WORKER_VOLUME_PATH, gib(free), gib(size), WORKER_VOLUME))
 
 
 def hand_put_mode(root, session, path):
@@ -1931,7 +1947,8 @@ def exec_recorder(root, session, **context):
         if not isinstance(exec_id, str) or not re.fullmatch(r"[0-9a-f]{32}", exec_id):
             exec_id = uuid.uuid4().hex
         suffix = ".started.json" if receipt.get("completion") == "started" else ".json"
-        save_record(root / ("%s.exec-%s%s" % (session, exec_id, suffix)), {**context, **receipt})
+        with receipt_publication_lock(root, session):
+            save_record(root / ("%s.exec-%s%s" % (session, exec_id, suffix)), {**context, **receipt})
     return record
 
 
@@ -2223,17 +2240,372 @@ def exec_state(started, terminal, here, ticks_of=process_start_ticks):
     return "active" if ticks_of(controller.get("pid")) == controller["start_ticks"] else "lost"
 
 
+def run_worker_claims(root, run, *, limit=None):
+    """The run's intent, re-admissions and admitted binding, when present."""
+    claims = run_worker_chain(root, run, limit=limit)
+    with contextlib.suppress(FileNotFoundError):
+        claims.append(load_record(run_worker_path(root, run), limit=limit))
+    return claims
+
+
 def run_sessions(root, run):
     """Every worker a run has held: its intent, re-admissions and admission."""
-    sessions = [claim.get("session") for claim in run_worker_chain(root, run)]
-    with contextlib.suppress(FileNotFoundError):
-        sessions.append(load_record(run_worker_path(root, run)).get("session"))
+    sessions = [claim.get("session") for claim in run_worker_claims(root, run)]
     return sorted({s for s in sessions if isinstance(s, str) and re.fullmatch(r"dev-build-[0-9a-f]{16}", s)})
 
 
 def output_digest(record, stream):
     raw = base64.b64decode(record.get(stream + "_base64") or "")
     return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def receipt_archive_module():
+    path = Path(__file__).resolve().with_name("receipt-archive.py")
+    spec = importlib.util.spec_from_file_location("receipt_archive", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def plan_exec_roll_up(root, run, read, now):
+    """Read the one-run exec archive plan for design bb3b00c6 Q1.
+
+    `read` is the authoritative jobs GET port (status and decoded body).
+    Closure, independent of outcome, is the age basis. A plan is evidence
+    for a future copy; it grants no authority to change a source path.
+    """
+    closure, owners = closed_run_owners(root, run, read, now)
+    root = Path(root)
+    sessions = sorted(owners)
+    archive = receipt_archive_module()
+    if archive.lookup_records(root, run, sessions):
+        raise ValueError("a verified archive already exists for this run; reconcile before planning another copy")
+    members = archive.plan_flat_records(root, run, sessions)
+    month = closure["closed_at"][:7]
+    return {"run": run, **closure,
+            "archive": str(root / "archive" / month / (run + ".tar.gz")),
+            "source_bytes": sum(member["identity"][0] for member in members), "members": members}
+
+
+def closure_receipt(read, run):
+    """(closure, instant) off the jobs service's receipt for `run`, or ValueError.
+
+    Design c70e1f02 Q1 (David, 2026-12-14): the seven days run from the
+    server-recorded instant of the transition into the run's current closed
+    interval. Only the service judges that, from the row, the log and the
+    outbox as of one instant (GET /api/agent-runs/{id}/closure, boss-jobs
+    agent_runs/closure.rs, backlog 76754cd7). Nothing here derives it again:
+    not from the per-job history page, whose rows name no version of the run
+    (review e94afb61 F2), and not from metadata.closed_at or closed_on,
+    which any writer of the run can set (review ec13c939 F1).
+
+    Every other answer is a refusal, and a refusal keeps the flat receipts:
+    an HTTP error, as from a service without the door; a body that is not
+    this run's receipt; one whose fields are not what the service serves;
+    and `ineligible`, with the service's own reason. Of those,
+    version_unmatched can be a change still in the outbox, so it says that
+    a later pass may find the closure established.
+    """
+    status, answer = read("/api/agent-runs/%s/closure" % run)
+    if status != 200:
+        raise ValueError("the owning run's closure read answered HTTP %s" % status)
+    if not isinstance(answer, dict) or answer.get("run") != run:
+        raise ValueError("the owning run's closure read returned no closure receipt for this run")
+    reason = answer.get("reason")
+    if answer.get("evidence") == "ineligible":
+        raise ValueError("the jobs service finds the owning run ineligible (%s: %s)%s" % (
+            reason, answer.get("detail"),
+            "; a later pass may find it established" if reason == "version_unmatched" else ""))
+    version, closure = answer.get("run_version"), answer.get("closure")
+    if (answer.get("evidence") != "established" or reason is not None
+            or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version)
+            or not isinstance(closure, dict) or not isinstance(closure.get("closing_event"), str)
+            or not canonical_run(closure["closing_event"])):
+        raise ValueError("the owning run's closure receipt is malformed")
+    instant = audited_instant(closure.get("closed_at"))
+    return {"closed_at": closure["closed_at"], "closing_event": closure["closing_event"],
+            "run_version": version}, instant
+
+
+def audited_instant(text):
+    """The receipt's UTC instant, rounded up to the microsecond, or ValueError."""
+    stamp = re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|\+00:00)", text) \
+        if isinstance(text, str) else None
+    if not stamp:
+        raise ValueError("the owning run's audited transition has no precise UTC instant")
+    instant = datetime.datetime.fromisoformat(text)
+    # The server can record nanoseconds. Round toward later closure so the
+    # microsecond clock cannot cross the boundary before the recorded time.
+    if (stamp[1] or "")[6:].strip("0"):
+        instant += datetime.timedelta(microseconds=1)
+    return instant
+
+
+def closed_run_owners(root, run, read, now):
+    """(closure, {session: owner record}) of a run closed seven days, or ValueError.
+
+    `closure` is what the service's receipt established: the instant the age
+    was measured from, `closed_at`, its event, `closing_event`, and the
+    version of the run it describes, `run_version` (closure_receipt). The
+    packet is read between two receipts that must be equal, so the version
+    they name is the one it was read at. The service serves the digest for
+    that comparison; computing it here would spell its encoding twice.
+    """
+    if not isinstance(run, str) or not canonical_run(run):
+        raise ValueError("exec roll-up requires a canonical run id")
+    receipt = closure_receipt(read, run)
+    status, packet = read("/api/jobs/" + run)
+    if status != 200:
+        raise ValueError("the owning run read answered HTTP %s" % status)
+    if (not isinstance(packet, dict) or packet.get("id") != run
+            or packet.get("kind") != "agent-run" or packet.get("partition") != "real"):
+        raise ValueError("the owning run read did not return the real agent-run packet")
+    if packet.get("status") != "closed":
+        raise ValueError("the owning run is not closed")
+    if closure_receipt(read, run) != receipt:
+        raise ValueError("the owning run changed while it was read; a later pass judges it again")
+    closure, closed = receipt
+    if now.tzinfo is None or now.utcoffset() is None or now - closed < datetime.timedelta(days=7):
+        raise ValueError("the owning run has not been closed for seven days on the supplied clock")
+
+    root = Path(root)
+    record_limit = 65536
+    try:
+        claims = run_worker_claims(root, run, limit=record_limit)
+    except OSError as error:
+        raise ValueError("cannot read the controller worker claims for %s: %s" % (run, error)) from error
+    if not claims:
+        raise ValueError("the owning run has no recorded controller sessions")
+
+    owners = {}
+    for claim in claims:
+        if not isinstance(claim, dict):
+            raise ValueError("the controller worker claim is not a record")
+        session, local_root = claim.get("session"), claim.get("local_root")
+        if (claim.get("run") != run or not isinstance(session, str)
+                or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session)
+                or not isinstance(local_root, str) or not Path(local_root).is_absolute()):
+            raise ValueError("the controller worker claim does not bind a session and workspace to this run")
+        expected = {"run": run, "session": session, "local_root": local_root}
+        if owners.setdefault(session, expected) != expected:
+            raise ValueError("the controller worker claims disagree on the workspace for %s" % session)
+
+    for session, expected in owners.items():
+        path = root / (session + ".run-owner.json")
+        try:
+            owner = load_record(path, limit=record_limit)
+        except OSError as error:
+            raise ValueError("cannot read controller owner record %s: %s" % (path, error)) from error
+        if owner != expected:
+            raise ValueError("the controller owner record does not bind %s to this run" % session)
+    return closure, owners
+
+
+# One exec roll-up at a time over a store. The kernel drops a dead pass's
+# lock, so a pass that holds it knows no other copy or release is live.
+EXEC_ROLL_UP_LOCK = "exec-roll-up.lock"
+
+
+def store_space(root):
+    """What df would say of the store's volume: free bytes and free inodes."""
+    info = os.statvfs(root)
+    return {"bytes_free": info.f_bavail * info.f_frsize, "inodes_free": info.f_favail}
+
+
+def roll_up_exec_receipts(root, run, read, now):
+    """One closed run's flat exec receipts: archived, verified, then released.
+
+    Design bb3b00c6 car 3, the exec half (Q1 answered yes by David,
+    2026-12-09): seven days after its run closed, whatever the outcome, a
+    run's exec receipts leave the flat store once one verified archive per
+    run holds them, and `dev-build receipt --run` reads them there
+    (c1da9891). The plan (plan_flat_records) witnesses every pair; the copy
+    is the existing archive(), whose result must be complete, confirmed at
+    its path and durable; the archive is then synced with its whole path,
+    read back through the reader's own lookup_records() (durable_archive)
+    and must hold exactly the planned bytes; the run is judged again
+    (the same version of it, closed by the same event, with the same
+    owners); and only then is anything released. A pass whose archive already stands (one killed after
+    its copy) resumes at that sync, and is judged against the archive.
+
+    Nothing a live worker or binding needs is released (ca0349c1). Per
+    session, under that session's publication lock, never waited on:
+    the worker must have retirement requested, which disables execution;
+    its run-owner record must still bind it to this run (an adopted
+    session belongs to its new run); and its flat exec records must be
+    exactly the archived ones, so an exec published after the copy keeps
+    the whole session. Each original goes only while its bytes equal the
+    archived bytes and its path still names the file read. Run-owner,
+    worker intent, claim, binding and retirement records are never touched:
+    run_sessions() and lookup_records() read them.
+
+    Returns what was released, retained (with why) and absent, and df
+    before and after. A refusal before any unlink releases nothing and
+    says which archive stands; a failed directory sync after an unlink
+    names the released originals.
+    """
+    root = Path(root)
+    try:
+        with controller_lock(root / EXEC_ROLL_UP_LOCK, wait=False):
+            return roll_up_exec_held(root, run, read, now)
+    except BlockingIOError as error:
+        raise ValueError("another exec roll-up holds %s; nothing copied or released"
+                         % (root / EXEC_ROLL_UP_LOCK)) from error
+
+
+def roll_up_exec_held(root, run, read, now):
+    archive = receipt_archive_module()
+    disk = store_space(root)
+    closure, owners = closed_run_owners(root, run, read, now)
+    sessions = sorted(owners)
+    dest = root / "archive" / closure["closed_at"][:7] / (run + ".tar.gz")
+    receipt = {"action": "none", "run": run, **closure, "archive": None, "sha256": None,
+               "resumed": False, "released": [], "retained": [], "absent": [],
+               "disk_before": disk, "disk_after": disk}
+    if archive.lookup_records(root, run, sessions):
+        archived = durable_archive(archive, root, run, sessions, dest)
+        receipt.update(resumed=True, archive=str(dest))
+    else:
+        members = archive.plan_flat_records(root, run, sessions)
+        for directory in (root / "archive", dest.parent):
+            with contextlib.suppress(FileExistsError):
+                directory.mkdir(mode=0o700)
+        answer = archive.archive(root, run, dest, lambda: exec_receipts(root, run))
+        receipt.update(archive=answer["artifact"], sha256=answer["sha256"])
+        if (not answer["complete"] or answer["identity"] != "confirmed" or answer["durable"] is not True
+                or answer["post_publication_errors"]):
+            raise ValueError("the archive at %s is not complete, confirmed and durable (%s); it stands and "
+                             "no original was released" % (dest, json.dumps(answer, sort_keys=True)))
+        archived = durable_archive(archive, root, run, sessions, dest)
+        planned = {member["path"]: member["sha256"] for member in members}
+        if {str(path): archive.sha256(raw) for path, raw in archived.items()} != planned:
+            raise ValueError("the archive at %s, read back by the receipt reader, does not hold exactly "
+                             "the planned originals; it stands and no original was released" % dest)
+        receipt["action"] = "archived"
+    try:
+        if closed_run_owners(root, run, read, now) != (closure, owners):
+            raise ValueError("the run, its closure or its sessions changed while it was archived")
+    except (OSError, ValueError) as error:
+        raise ValueError("%s; the archive stands and no original was released" % error) from error
+
+    names = {}
+    for path in archived:
+        names.setdefault(path.name.partition(".exec-")[0], []).append(path.name)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for session in sessions:
+            held = sorted(names.get(session, ()))
+            if held:
+                release_session_execs(root, directory, session, owners[session], held, archived, receipt)
+        try:
+            os.fsync(directory)
+        except OSError as error:
+            raise ValueError("the store's directory sync failed after release: %s; the archive %s holds every "
+                             "released original; receipt %s" % (error, receipt["archive"],
+                                                                json.dumps(receipt, sort_keys=True))) from error
+    finally:
+        os.close(directory)
+    if receipt["released"]:
+        receipt["action"] = "released"
+    try:
+        receipt["disk_after"] = store_space(root)
+    except OSError as error:
+        # The originals are already unlinked: the receipt outlives this read.
+        receipt["disk_after"] = {"unread": str(error)}
+    return receipt
+
+
+def durable_archive(archive, root, run, sessions, dest):
+    """The run's archived records, read once `dest` and its path are synced.
+
+    Review cd932f4c F1 (2026-12-14): a readable archive is not a durable one.
+    A pass killed at its link, or whose directory sync failed, leaves a whole
+    archive under a name a crash can still lose, while the originals' removals
+    survive it. So a copy and a resume both come through here: sync the file
+    and every directory that names it, up to the store (a killed pass may have
+    made those too), then read it, and refuse unless the file synced is the
+    one still at its path. It stays open, so its inode cannot be reused.
+    """
+    try:
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.fsync(fd)
+            for directory in (dest.parent, root / "archive", root):
+                fsync_directory(directory)
+            records = archive.lookup_records(root, run, sessions)
+            if not os.path.samestat(os.fstat(fd), os.lstat(dest)):
+                raise ValueError("another file took its path while it was synced")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as error:
+        raise ValueError("the archive at %s cannot be confirmed durable: %s; no original was released"
+                         % (dest, error)) from error
+    return records
+
+
+def fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def release_session_execs(root, directory, session, owner, held, archived, receipt):
+    """Release one session's archived exec originals, or keep them all with why."""
+    def keep(reason, names=held):
+        receipt["retained"].extend({"name": name, "reason": reason} for name in names)
+    if not retirement_requested(root, session):
+        return keep("worker %s has no retirement requested, so it may still execute" % session)
+    try:
+        with receipt_publication_lock(root, session, wait=False):
+            try:
+                if load_record(root / (session + ".run-owner.json"), limit=65536) != owner:
+                    return keep("the run-owner record of %s no longer binds it to this run" % session)
+                prefix = session + ".exec-"
+                flat = {entry.name for entry in store_entries(root, prefix + "*.json")}
+            except (OSError, ValueError) as error:
+                return keep("the session could not be judged under its lock: %s" % error)
+            fresh = sorted(flat - set(held))
+            if fresh:
+                return keep("%s was published and is not in the archive" % fresh[0])
+            for name in held:
+                if name not in flat:
+                    receipt["absent"].append(name)
+                    continue
+                why = release_original(directory, name, archived[root / name])
+                if why is None:
+                    receipt["released"].append(name)
+                else:
+                    keep(why, [name])
+    except BlockingIOError:
+        keep("a writer holds the session's publication lock")
+
+
+def release_original(directory, name, expected):
+    """Unlink `name` when it is still exactly the archived bytes; else why not."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        return "the original cannot be opened: %s" % error
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return "the original's ownership or mode is unsafe"
+            raw = stream.read(len(expected) + 1)
+            after = os.fstat(stream.fileno())
+        last = os.lstat(name, dir_fd=directory)
+        if raw != expected:
+            return "the original differs from its archived bytes"
+        if (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != \
+                (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) \
+                or (last.st_dev, last.st_ino) != (info.st_dev, info.st_ino):
+            return "the original's path changed while it was read"
+        os.unlink(name, dir_fd=directory)
+    except OSError as error:
+        return "the original was not released: %s" % error
+    return None
 
 
 def exec_receipts(root, run, head=None, argv_prefix=(), here=None, ticks_of=process_start_ticks):
@@ -2246,11 +2618,32 @@ def exec_receipts(root, run, head=None, argv_prefix=(), here=None, ticks_of=proc
     """
     here = controller_identity() if here is None else here
     prefix = list(argv_prefix)
+    sessions = run_sessions(root, run)
+    flat = {session: list(store_entries(root, session + ".exec-*.json")) for session in sessions}
+    archive = receipt_archive_module()
+    # Publication precedes removal. Check archives after the flat census so
+    # a name removed before the census is still found. A flat name can also
+    # disappear between the census and its open; look once more in that case.
+    archived = archive.lookup_records(root, run, sessions)
+    rechecked_archive = bool(archived)
+
+    def read(path):
+        nonlocal archived, rechecked_archive
+        try:
+            return load_record(path)
+        except FileNotFoundError:
+            if not rechecked_archive:
+                rechecked_archive = True
+                archived = archive.lookup_records(root, run, sessions)
+            if path not in archived:
+                raise
+            return json.loads(archived[path])
+
     rows = []
-    for session in run_sessions(root, run):
+    for session in sessions:
         named = session + ".exec-"
         paths = {}
-        for path in store_entries(root, named + "*.json"):
+        for path in (*flat[session], *(path for path in archived if path.name.startswith(named))):
             stem = path.name[len(named):].removesuffix(".json")
             phase = "started" if stem.endswith(".started") else "terminal"
             paths.setdefault(stem.removesuffix(".started"), {})[phase] = path
@@ -2259,8 +2652,8 @@ def exec_receipts(root, run, head=None, argv_prefix=(), here=None, ticks_of=proc
                    "started_record": str(pair["started"]) if "started" in pair else None,
                    "terminal_record": str(pair["terminal"]) if "terminal" in pair else None}
             try:
-                started = load_record(pair["started"]) if "started" in pair else None
-                terminal = load_record(pair["terminal"]) if "terminal" in pair else None
+                started = read(pair["started"]) if "started" in pair else None
+                terminal = read(pair["terminal"]) if "terminal" in pair else None
                 facts = terminal or started
                 if any(r is not None and r.get("id", exec_id) != exec_id for r in (started, terminal)):
                     raise ValueError("a record's id differs from its name")
@@ -2276,6 +2669,8 @@ def exec_receipts(root, run, head=None, argv_prefix=(), here=None, ticks_of=proc
                         row["exit"] = terminal.get("exit")
                     for stream in ("stdout", "stderr"):
                         row[stream + "_sha256"], row[stream + "_bytes"] = output_digest(terminal, stream)
+            except archive.Refused:
+                raise
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 row.update(state="unproven", error="record unreadable: %s" % error)
             rows.append(row)
@@ -2391,13 +2786,18 @@ def save_record(path, record):
         temporary.unlink(missing_ok=True)
 
 
-def load_record(path):
+def load_record(path, *, limit=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("controller record ownership or mode is unsafe")
-        return json.load(stream)
+        if limit is None:
+            return json.load(stream)
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("controller record exceeds read bound")
+        return json.loads(raw)
 
 
 def store_entries(root, pattern):
@@ -2448,13 +2848,50 @@ def observation_publication_order(session):
         return None
 
 
+OBSERVATION_SHARDS = "observations"
+
+
+def observation_shard(root, session):
+    """The private directory holding one session's observation receipts.
+
+    Backlog ca0349c1: observe() wrote three receipts per call into the flat
+    store and nothing retires them. Measured 2026-12-04 00:12Z: 333,401
+    entries, 202,617 of them observations, which were 15,882 of the ~28,000
+    entries written that day, and every controller scan of the store pays
+    for each one. A session is the unit a run owns (its binding), so its
+    shard is also the unit a reviewed retirement can later release whole.
+    Receipts already in the flat store stay exactly where they are; the
+    artifact inventory reads both places (dev-artifact-inventory.py).
+
+    Held to run_verb's rule for the store itself: a directory, this uid's,
+    open to nobody else. A symlink is never followed.
+    """
+    if not isinstance(session, str) or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session):
+        raise ValueError("observation shard needs a controller session name, not %r" % (session,))
+    path = root
+    for part in (OBSERVATION_SHARDS, session):
+        path = path / part
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("observation shard %s is not a private controller directory" % path)
+    return path
+
+
 def observe(session, root=Path("/work/home/.config/boss/workers"), transport=kube, sleep=None):
+    # Judged before the first read, so an unsafe shard refuses with no
+    # cluster read left unrecorded.
+    shard = observation_shard(root, session.job)
+
     def record(receipt):
         # Serialize clock sampling and publication. The position is the
         # controller's publish order, never filename or mtime order. Still
         # keep the whole native read when the ordering clock is unavailable.
-        with controller_lock(root / (session.job + ".observation.lock")):
-            path = root / (session.job + ".observation-" + uuid.uuid4().hex + ".json")
+        with receipt_publication_lock(root, session.job):
+            path = shard / (session.job + ".observation-" + uuid.uuid4().hex + ".json")
             save_record(path, {**receipt, "publication_order": observation_publication_order(session)})
 
     def read(argv):
@@ -2469,7 +2906,11 @@ def observe(session, root=Path("/work/home/.config/boss/workers"), transport=kub
             (sleep or time.sleep)(OBSERVE_PAUSE)
     job = read(["get", "job", session.job])
     if worker_error(job) or job["metadata"]["uid"] != session.job_uid:
-        raise RuntimeError("worker Job changed")
+        # Backlog bdc1ae74: a worker retired under a running command read as
+        # a lost Job. The intent names no requester; the run's record does.
+        raise RuntimeError("worker Job changed" if not retirement_requested(root, session.job) else
+                           "worker Job changed: its retirement was requested (%s); worker_host_gone or worker_terminal_cleanup "
+                           "on the run names the reclaim when it asked" % (root / (session.job + ".retire-intent.json")))
     intent = load_record(root / (session.job + ".intent.json"))
     if intent["head"] != session.source_head or intent["name"] != session.job:
         raise RuntimeError("worker source binding changed")
@@ -2552,6 +2993,96 @@ def failure_cause_class(failure):
     """
     recorded = failure.get("cause_class")
     return launch_cause_class(failure.get("cause")) if recorded is None else recorded
+
+
+def capacity_witness(failure, session):
+    """A failed placement attributed to this exact unassigned Pod."""
+    pod = failure.get("pod_observation") or {}
+    job_uid, pod_uid = failure.get("job_uid"), pod.get("uid")
+    name, node = pod.get("name"), pod.get("required_node")
+    if (not isinstance(job_uid, str) or not canonical_run(job_uid)
+            or not isinstance(pod_uid, str) or not canonical_run(pod_uid) or pod_uid == job_uid
+            or pod.get("namespace") != "boss-dev"
+            or not isinstance(name, str) or not re.fullmatch(session + r"-[a-z0-9]{1,63}", name)
+            or not isinstance(node, str) or not NODE_NAME.fullmatch(node)
+            or "assigned_node" not in pod or pod["assigned_node"] is not None):
+        raise ValueError("capacity failure lacks an attributable unassigned Pod read")
+    raw_times = [pod[key] for key in ("read_started_at", "read_finished_at")]
+    if any(not isinstance(value, str) or len(value) > 35 for value in raw_times):
+        raise ValueError("capacity failure has an invalid Pod read window")
+    try:
+        started, finished = map(datetime.datetime.fromisoformat, raw_times)
+    except ValueError:
+        raise ValueError("capacity failure has an invalid Pod read window") from None
+    if started.utcoffset() is None or finished.utcoffset() is None or started > finished:
+        raise ValueError("capacity failure has an invalid Pod read window")
+
+    # Launch also accepts a scheduler Event when the Pod condition is
+    # absent. Events can outlive their Pod, so require the exact target
+    # before passing that historical observation to another reader.
+    conditions = (failure.get("pod_status") or {}).get("conditions", [])
+    scheduled = [c for c in conditions if c.get("type") == "PodScheduled"]
+    cause = failure["cause"]
+    if launch_cause_class(cause) != "capacity":
+        raise ValueError("capacity failure lacks a recorded scheduler cause")
+    if len(scheduled) == 1:
+        condition, = scheduled
+        qualified = (condition.get("status") == "False" and condition.get("reason") == "Unschedulable"
+                     and "PodScheduled Unschedulable: " + condition["message"] == cause)
+    elif not scheduled:
+        target = {"kind": "Pod", "namespace": "boss-dev", "name": name, "uid": pod_uid}
+        qualified = any(event.get("type") == "Warning" and event.get("reason") == "FailedScheduling"
+                        and declared_matches(event.get("involvedObject"), target)
+                        and "FailedScheduling: " + event["message"] == cause
+                        for event in failure.get("events", []))
+    else:
+        qualified = False
+    if not qualified:
+        raise ValueError("capacity failure lacks a matching scheduler witness")
+    return {key: pod[key] for key in (
+        "namespace", "name", "uid", "read_started_at", "read_finished_at", "assigned_node", "required_node")}
+
+
+def placement_failures(root, run):
+    """Read retained launch outcomes, including attempts superseded by readmission.
+
+    This bounded history can omit a concurrent readmission. It supplies
+    evidence about past attempts and cannot clear a placement alarm.
+    """
+    record_limit = 1024 * 1024
+    chain = run_worker_chain(root, run, limit=record_limit)
+    if not chain:
+        raise ValueError("no retained worker chain for run " + run)
+    attempts, seen = [], set()
+    for index, claim in enumerate(chain):
+        session, head = claim.get("session"), claim.get("source_head")
+        if (claim.get("run") != run or not isinstance(session, str)
+                or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session) or session in seen
+                or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+            raise ValueError("invalid retained run worker attempt")
+        seen.add(session)
+        row = {"session": session, "state": "unknown"}
+        attempts.append(row)
+        try:
+            failure = load_record(root / (session + ".failure.json"), limit=record_limit)
+            if failure.get("name") != session or failure.get("head") != head:
+                raise ValueError("retained launch failure names another worker or head")
+            if failure_cause_class(failure) != "capacity":
+                if "cause_class" not in failure or failure["cause_class"] is not None:
+                    raise ValueError("retained launch failure has no recorded classification")
+                # The chain already verifies which session each link replaces.
+                if index + 1 < len(chain) and chain[index + 1].get("cause_class") == "capacity":
+                    row["why"] = "retained launch failure conflicts with capacity readmission"
+                    continue
+                row["state"] = "other"
+                continue
+            pod = capacity_witness(failure, session)
+            row.update(state="capacity", head=head, job_uid=failure["job_uid"], pod=pod)
+        except FileNotFoundError:
+            row["why"] = "no retained launch failure"
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            row["why"] = "retained launch failure is unreadable"
+    return {"schema": 1, "run": run, "attempts": attempts}
 
 
 def retained_pod_observation(pod, job_metadata, requested_spec, node, read_window):
@@ -2884,6 +3415,30 @@ def longhorn_overprovision(setting):
     return int(value)
 
 
+def required_longhorn_node_refusal(nodes, name):
+    """Why the pinned workload node cannot yet be trusted to attach."""
+    matches = [node for node in nodes if node.get("metadata", {}).get("name") == name]
+    if len(matches) != 1:
+        return "node record ambiguous" if matches else "node record missing"
+    conditions = (matches[0].get("status") or {}).get("conditions") or []
+    if not isinstance(conditions, list) or any(not isinstance(condition, dict) for condition in conditions):
+        return "Ready conditions unreadable"
+    ready = [condition for condition in conditions if condition.get("type") == "Ready"]
+    if len(ready) != 1:
+        return "Ready condition ambiguous" if ready else "Ready condition missing"
+    condition = ready[0]
+    if condition.get("status") == "True":
+        return None
+    state = "False" if condition.get("status") == "False" else "Unknown"
+    # The launch receipt holds all transport bytes. Copy only bounded
+    # printable evidence into the operator-facing refusal.
+    reason, since = (
+        ascii(value[:96]) if isinstance(value, str) and value else "unknown"
+        for value in (condition.get("reason"), condition.get("lastTransitionTime"))
+    )
+    return "Ready=%s (reason %s, since %s)" % (state, reason, since)
+
+
 def all_tagged_nodes_not_ready(nodes):
     """Only explicit Ready=False on every tagged node permits one reread.
 
@@ -3000,6 +3555,25 @@ def controller_lock(path, wait=True):
         os.close(fd)
 
 
+def receipt_publication_lock(root, session, *, wait=True):
+    """Exclude receipt publications for one session (design bb3b00c6).
+
+    Keep the existing observation lock path, including across the shard
+    rollout. The roll-up takes this lock for its final verification and
+    release. Acquire any run lock first, as admission does when it publishes
+    the owner, and this one last.
+
+    Each taking opens its own descriptor, so it cannot be taken twice in one
+    process: a second waits for the first forever. Hold it briefly and call
+    no writer (save_record through exec_recorder or observe) inside it. A
+    live exec publishes its terminal record waiting here with SIGTERM and
+    SIGHUP blocked (backlog f0604f60).
+    """
+    if not isinstance(session, str) or not re.fullmatch(r"dev-build-[0-9a-f]{16}", session):
+        raise ValueError("receipt publication lock needs a controller session name")
+    return controller_lock(root / (session + ".observation.lock"), wait=wait)
+
+
 def launch(head, config, root, local_root=None, transport=None, retire=None, name=None, print_session=True, node=None):
     name = name or "dev-build-" + uuid.uuid4().hex[:16]
     job = worker_job(name, head, config["worker_image"], config["forge_url"], config["postgres_image"], node=node)
@@ -3090,6 +3664,14 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
             raise RuntimeError("worker storage budget cannot be measured: Longhorn's disks or settings were not read (%s); full transport evidence retained; nothing created" % error) from None
         if len(held) >= WORKER_VOLUME_LIMIT:
             raise ceiling("the live reading: " + longhorn_reading(disks, floor_percent))
+        # Replica room elsewhere can satisfy the budget while the workload
+        # node still cannot attach a volume (70a237f4). Judge the required
+        # node from the final Longhorn read before writing launch intent.
+        if node is not None:
+            why = required_longhorn_node_refusal(nodes, node)
+            if why:
+                raise RuntimeError("worker storage attachment refused on required Longhorn node %s: %s; "
+                                   "full transport evidence retained; nothing created" % (node, why))
         refusal = storage_refusal(held, disks, floor_percent, retiring)
         if refusal:
             remaining = all_tagged_nodes_not_ready(nodes)
@@ -3410,7 +3992,7 @@ def is_run_claim(path):
     return RUN_CLAIM.fullmatch(path.name) is not None
 
 
-def run_worker_chain(root, run):
+def run_worker_chain(root, run, *, limit=None):
     """The run's pending claims, oldest first: its intent, then each re-admission.
 
     Each re-admission names the session it replaces, so the chain is read,
@@ -3419,12 +4001,12 @@ def run_worker_chain(root, run):
     intent_path = run_worker_path(root, run, "intent.json")
     if not intent_path.exists():
         return []
-    chain = [load_record(intent_path)]
+    chain = [load_record(intent_path, limit=limit)]
     for n in range(1, RUN_WORKER_READMISSIONS + 1):
         path = run_worker_path(root, run, "readmit-%d.json" % n)
         if not path.exists():
             break
-        record = load_record(path)
+        record = load_record(path, limit=limit)
         if (record.get("run") != run or record.get("replaces") != chain[-1].get("session")
                 or record.get("local_root") != chain[0].get("local_root")):
             raise ValueError("run worker re-admission %d does not follow its chain" % n)
@@ -3569,11 +4151,12 @@ def ensure_run(run, head, local_root, root, launch_worker, inspect=None, head_at
         placed = judge_placement(run, name, node, inspect(session))
         owner_path = root / (name + ".run-owner.json")
         owner = {"run":run,"session":name,"local_root":str(local_root)}
-        if owner_path.exists():
-            if load_record(owner_path) != owner:
-                raise ValueError("the worker belongs to another run")
-        else:
-            save_record(owner_path, owner)
+        with receipt_publication_lock(root, name):
+            if owner_path.exists():
+                if load_record(owner_path) != owner:
+                    raise ValueError("the worker belongs to another run")
+            else:
+                save_record(owner_path, owner)
         observed = {**(remembered or pending), "native":asdict(session)}
         if remembered:
             if observed != remembered:
@@ -3837,12 +4420,19 @@ def arguments():
                                     help="write an empty file when stdin gives zero bytes (refused otherwise)")
     receipt = sub.add_parser("receipt", help="a run's exec receipts, each observed, interrupted, unproven, active, "
                                              "lost or unjudged, newest first, as JSON (design 141be047 D4)")
-    receipt.add_argument("--run", required=True)
+    receipt.add_argument("--run", required=True,
+                         help="the run's full lowercase id; exit 75 and no list when the id is not canonical, or "
+                              "when the run's archive stands but does not verify. An empty list is no receipt "
+                              "found under that id, which a wrong id answers too")
     receipt.add_argument("--head", help="only receipts for commands run on this head")
-    receipt.add_argument("--archive", type=Path,
+    output_kind = receipt.add_mutually_exclusive_group()
+    output_kind.add_argument("--archive", type=Path,
                          help="write the whole run's exact started and terminal records and decoded streams to "
                               "this new file (receipt-archive.py); exit 3 when it names anything UNKNOWN, "
                               "4 when a step after the link failed or the path's identity could not be read")
+    output_kind.add_argument("--placement-failures", action="store_true",
+                             help="read bounded historical launch failures as JSON; refuses a missing worker chain "
+                                  "and cannot clear a placement alarm")
     receipt.add_argument("argv", nargs=argparse.REMAINDER, help="-- then a prefix of the command as typed")
     return parser
 
@@ -3879,10 +4469,7 @@ def archive_receipts(args, root):
     """
     if args.head is not None or [a for a in args.argv if a != "--"]:
         raise ValueError("--archive takes the whole run; --head and a command prefix filter the summary only")
-    path = Path(__file__).resolve().with_name("receipt-archive.py")
-    spec = importlib.util.spec_from_file_location("receipt_archive", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = receipt_archive_module()
     try:
         answer = module.archive(root, args.run, args.archive, lambda: exec_receipts(root, args.run))
     except Interrupted as error:
@@ -3942,6 +4529,11 @@ def run_verb(args, root):
         return 0
     if args.verb == "receipt" and args.archive is not None:
         return archive_receipts(args, root)
+    if args.verb == "receipt" and args.placement_failures:
+        if args.head is not None or [a for a in args.argv if a != "--"]:
+            raise ValueError("--placement-failures reads all placement attempts for the run")
+        print(json.dumps(placement_failures(root, args.run)))
+        return 0
     if args.verb == "receipt":
         prefix = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
         print(json.dumps({"run": args.run, "head": args.head, "argv_prefix": prefix,

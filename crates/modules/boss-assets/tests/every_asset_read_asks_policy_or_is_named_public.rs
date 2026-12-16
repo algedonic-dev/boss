@@ -245,6 +245,7 @@ struct InventoryWitness(Arc<AtomicUsize>);
 impl InventoryClient for InventoryWitness {
     async fn parts_stock_by_skus(
         &self,
+        _: &User,
         _: &[String],
     ) -> Result<Vec<PartStockLevel>, InventoryClientError> {
         self.0.fetch_add(1, Ordering::SeqCst);

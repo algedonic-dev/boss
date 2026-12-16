@@ -18,6 +18,7 @@
   import Link from '@boss/web-kit/ui/Link.svelte';
   import { rowLink } from '@boss/web-kit/ui/RowLink';
   import { shortId } from '../data/ids';
+  import { priorityText } from '../jobs/priority';
   import type { Remote } from '../data/remote';
   import { subjectLabel, subjectPath, type Job } from '../jobs/types';
   import {
@@ -168,7 +169,7 @@
           <td>{j.status}</td>
           <td class="waiting-at">{waitingAt(j)}</td>
           <td class="waiting-for mono">{waitedFor(j, waits, Date.now())}</td>
-          <td>{j.priority}</td>
+          <td>{priorityText(j.priority) ?? ''}</td>
           <td>{j.opened_on}</td>
           <td>{j.closed_on ?? ''}</td>
           <td class="outcome">{outcomeOf(j)}</td>

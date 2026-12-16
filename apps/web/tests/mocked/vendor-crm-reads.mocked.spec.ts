@@ -33,15 +33,15 @@ const READS = [
   { path: 'interactions', section: /^Interactions/, what: 'interactions', empty: 'No interactions logged yet.' },
 ] as const;
 
-/// Every read answered and empty, except `refused`, which answers 500.
-async function install(page: Page, refused: string | null): Promise<void> {
+/// Every read answered and empty, except the selected failed read.
+async function install(page: Page, failed: string | null, status = 500): Promise<void> {
   await installSmokeMocks(page);
   await page.route(/\/api\/inventory\/vendors$/, (r) => json(r, [VENDOR]));
   await page.route(/\/api\/inventory\/orders$/, (r) => json(r, []));
   await page.route(/\/api\/inventory\/vendor-invoices$/, (r) => json(r, []));
   for (const read of READS) {
     await page.route(new RegExp(`/api/inventory/vendors/${VID}/${read.path}$`), (r) =>
-      read.path === refused ? json(r, { error: 'inventory down' }, 500) : json(r, []),
+      read.path === failed ? json(r, { error: status === 403 ? 'Missing purchase-order read grant' : 'inventory down' }, status) : json(r, []),
     );
   }
 }
@@ -61,6 +61,17 @@ test.describe('/finance/vendors/{id} — the vendor CRM reads', () => {
   });
 
   for (const read of READS) {
+    test(`a 403 on ${read.path} names the access denial`, async ({ page }) => {
+      await install(page, read.path, 403);
+      await mountPage(page, PATH);
+
+      const url = `/api/inventory/vendors/${VID}/${read.path}`;
+      const message = `Access denied for ${read.what} — ${url}: HTTP 403`;
+      await expect(section(page, read.section).locator(FAILURE_MARKER)).toContainText(message);
+      await expect(section(page, read.section)).not.toContainText(read.empty);
+      await expect(page.locator(`${FAILURE_MARKER}[role=alert]`)).toContainText(message);
+    });
+
     test(`a 500 on ${read.path} names the failure, not "${read.empty}"`, async ({ page }) => {
       await install(page, read.path);
       await mountPage(page, PATH);

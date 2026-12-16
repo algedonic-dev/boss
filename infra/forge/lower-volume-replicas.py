@@ -196,7 +196,8 @@ class Door:
                 "nodes.longhorn.io": "Node", "engines.longhorn.io": "Engine",
                 "engineimages.longhorn.io": "EngineImage", "volumeattachments.longhorn.io": "VolumeAttachment",
                 "volumeattachments.storage.k8s.io": "VolumeAttachment", "pvc": "PersistentVolumeClaim",
-                "pods": "Pod", "jobs": "Job", "cronjobs": "CronJob"}[resource]
+                "pods": "Pod", "jobs": "Job", "cronjobs": "CronJob",
+                "settings.longhorn.io": "Setting"}[resource]
         if name:
             require(obj.get("kind") == kind and obj.get("metadata", {}).get("name") == name and
                     obj.get("metadata", {}).get("namespace") == namespace and
@@ -227,6 +228,21 @@ def identity(replica):
     m, s = replica["metadata"], replica["spec"]
     require(m.get("uid") and s.get("nodeID") and s.get("diskID"), "replica identity UNKNOWN")
     return {"name": m["name"], "uid": m["uid"], "node": s["nodeID"], "disk": s["diskID"]}
+
+
+def copies_counted_by(door, v):
+    """Where this volume's copies count as distinct: "node", or "disk" when
+    the volume allows two copies on one node (replicaSoftAntiAffinity
+    enabled, or ignored with the replica-soft-anti-affinity setting true).
+    The rule lh_rule in infra/lib/longhorn-ledger.sh states for the shell
+    engine and set-volume-placement signs (backlog f50996f0)."""
+    own = v["spec"].get("replicaSoftAntiAffinity") or "ignored"
+    if own == "ignored":
+        s = door.get("settings.longhorn.io", "replica-soft-anti-affinity")
+        require(s.get("value") in ("true", "false"), "replica-soft-anti-affinity setting UNKNOWN")
+        own = "enabled" if s["value"] == "true" else "disabled"
+    require(own in ("enabled", "disabled"), "replicaSoftAntiAffinity UNKNOWN")
+    return "disk" if own == "enabled" else "node"
 
 
 def live_replica(r):
@@ -393,7 +409,10 @@ def runtime(door, context, phase):
     if phase == "effect":
         expected = [x for x in expected if x["name"] != context["replica"]]
     require([identity(x) for x in reps] == expected, "signed replica set/UID/placement changed")
-    require(len({x["spec"]["nodeID"] for x in reps}) == len(reps) and all(live_replica(x) for x in reps),
+    place = context.get("place", "node")
+    require(copies_counted_by(door, v) == place, "the placement rule changed since the plan")
+    field = {"node": "nodeID", "disk": "diskID"}[place]
+    require(len({x["spec"][field] for x in reps}) == len(reps) and all(live_replica(x) for x in reps),
             "fresh running healthy distinct replicas not proven")
     nodes = door.get("nodes.longhorn.io")["items"]
     for r in reps:
@@ -447,8 +466,9 @@ def make_plan(door, volume, replica):
     n = v["spec"].get("numberOfReplicas")
     require(isinstance(n, int) and n >= 3 and len(reps) == n, "lowering must retain floor 2 and exact declared set")
     roster = [identity(x) for x in reps]
-    require(any(x["name"] == replica for x in roster) and len({x["node"] for x in roster}) == n,
-            "named replica/distinct nodes not proven")
+    place = copies_counted_by(door, v)
+    require(any(x["name"] == replica for x in roster) and len({x[place] for x in roster}) == n,
+            f"named replica/distinct {place}s not proven")
     require(not v["metadata"].get("deletionTimestamp"), "volume deleting")
     maintenance = v["status"].get("state") == "detached"
     require(maintenance or v["status"].get("state") == "attached", "volume state not admitted")
@@ -456,7 +476,7 @@ def make_plan(door, volume, replica):
             else v["status"].get("currentNodeID"))
     require(node, "attachment node UNKNOWN")
     c = {"version": 1, "volume": volume, "volume_uid": v["metadata"]["uid"], "replica": replica,
-         "replicas": roster, "count": n, "target": n - 1, "floor": 2,
+         "replicas": roster, "place": place, "count": n, "target": n - 1, "floor": 2,
          "maintenance": maintenance, "attach_node": node, "image": v["spec"].get("image"),
          "bounded_seconds": OPERATION_SECONDS}
     c["source_sha256"] = {name: hashlib.sha256((HERE.parent.parent / name).read_bytes()).hexdigest()

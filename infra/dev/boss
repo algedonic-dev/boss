@@ -334,6 +334,13 @@ read_verb=""
 case "${1:-}" in
   ""|--version|-V|--help|-h|help|orient|brief|receipt|merged|running|doctor|channels|inspect|queue) read_verb=1 ;;
 esac
+# `rule show`, `rule drift` and `rule classify-seat-limit` only GET the rule lineage;
+# factory-loop.sh runs classify every turn, so on the write leg each turn
+# behind main paid the install wait or an exit-78 fallback (269ef05b,
+# run 15102628). `rule publish` and `rule revert` stay writes.
+case "${1:-}:${2:-}" in
+  rule:show|rule:drift|rule:classify-seat-limit) read_verb=1 ;;
+esac
 for a in "$@"; do case "$a" in --help|-h) read_verb=1 ;; esac; done
 
 case "$run_sha" in

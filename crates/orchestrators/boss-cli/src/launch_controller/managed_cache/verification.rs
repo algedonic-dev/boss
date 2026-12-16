@@ -21,9 +21,35 @@ pub(crate) struct Expected {
     pub workspace: String,
 }
 
+/// What one enrollment operation asked for: terms, not an authority. The
+/// broker-owned ledger compares ALL of them with its own original record of
+/// the person's consent. It names no subject or workspace on purpose: those
+/// are learned from the signed identity, never from whoever asks.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EnrollmentExpected {
+    pub enrollment_operation: uuid::Uuid,
+    pub nonce: uuid::Uuid,
+    pub credential: String,
+    pub approved_email: String,
+}
+impl EnrollmentExpected {
+    fn validate(&self) -> Result<(), CacheError> {
+        if self.enrollment_operation.is_nil()
+            || self.nonce.is_nil()
+            || !nonempty(&self.credential)
+            || !nonempty(&self.approved_email)
+        {
+            return Err(CacheError::InvalidBinding);
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
-    async fn keys(&self) -> Result<Vec<TrustedKey>, CacheError>;
+    /// The whole key-set answer, so its original is retained before it is
+    /// read for keys.
+    async fn keys(&self) -> Result<PrivateResponse, CacheError>;
     async fn userinfo(&self, access: &str) -> Result<PrivateResponse, CacheError>;
     /// Full private response; missing/uncertain replacements never qualify.
     async fn refresh(&self, refresh: &str) -> Result<PrivateResponse, CacheError>;
@@ -50,14 +76,38 @@ impl PrivateResponse {
     }
 }
 
-/// A native adapter must attest exact held lease/incarnation/stop/mount BEFORE
-/// input is read. Every record is durable, exact-read-back, private-only.
+/// Private input and originals, shared by renewal and enrollment. It supplies
+/// no authority. Every record is durable, exact-read-back, private-only.
 #[async_trait]
-pub(crate) trait PrivateRenewal: Send {
-    async fn attest(&mut self, expected: &Expected) -> Result<(), CacheError>;
+pub(crate) trait PrivateOriginals: Send {
     async fn input(&mut self) -> Result<Vec<u8>, CacheError>;
     async fn retain(&mut self, phase: &'static str, bytes: &[u8]) -> Result<(), CacheError>;
+}
+/// A native adapter must attest exact held lease/incarnation/stop/mount BEFORE
+/// input is read.
+#[async_trait]
+pub(crate) trait PrivateRenewal: PrivateOriginals {
+    async fn attest(&mut self, expected: &Expected) -> Result<(), CacheError>;
     async fn quarantine(&mut self) -> Result<(), CacheError>;
+}
+/// A broker-owned enrollment flow must attest the person's consent and its OWN
+/// newly produced input BEFORE input is read. No implementation exists outside
+/// the tests: the enrollment itself is David's signed act.
+#[async_trait]
+pub(crate) trait PrivateEnrollment: PrivateOriginals {
+    async fn attest_enrollment(&mut self, expected: &EnrollmentExpected) -> Result<(), CacheError>;
+}
+
+/// What verified initial consent established. Only `verify_initial_enrollment`
+/// constructs it, and it carries no token bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InitialProvenance {
+    pub(super) enrollment_operation: uuid::Uuid,
+    pub(super) nonce: uuid::Uuid,
+    pub(super) approved_email: String,
+    pub(super) credential: String,
+    pub(super) subject: String,
+    pub(super) workspace: String,
 }
 
 /// No Debug/Serialize or public bytes accessor: only the private FileStore
@@ -68,11 +118,22 @@ pub(crate) struct Verified {
     original: String,
     replacement: Vec<u8>,
     subject: String,
+    /// When the signed id_token these bytes carry expires.
+    expires: i64,
+    /// Present only on a proof of initial consent, which no lease matches.
+    initial: Option<InitialProvenance>,
 }
 impl super::files::PrivateVerifier for Verified {
     fn verify(&mut self, bytes: &[u8], principal: &str) -> Result<Vec<u8>, CacheError> {
+        self.verify_at(bytes, principal, boss_clock_client::wall_now().timestamp())
+    }
+}
+impl Verified {
+    /// A proof outlives neither its bytes nor its signed identity.
+    fn verify_at(&self, bytes: &[u8], principal: &str, now: i64) -> Result<Vec<u8>, CacheError> {
         let digest = crate::launch_controller::hash(bytes);
-        if principal != self.subject
+        if self.expires <= now
+            || principal != self.subject
             || (digest != self.original
                 && digest != crate::launch_controller::hash(&self.replacement))
         {
@@ -83,9 +144,14 @@ impl super::files::PrivateVerifier for Verified {
 }
 impl Verified {
     pub(super) fn matches(&self, lease: &super::Lease) -> bool {
-        self.run == lease.run
+        self.initial.is_none()
+            && self.run == lease.run
             && self.nonce == lease.nonce
             && self.subject == lease.installed.principal
+    }
+    /// Refuses a renewal's proof: a rotated token is not a person's consent.
+    pub(super) fn initial_provenance(&self) -> Result<&InitialProvenance, CacheError> {
+        self.initial.as_ref().ok_or(CacheError::InvalidBinding)
     }
     pub(super) fn original_hash(&self) -> &str {
         &self.original
@@ -192,15 +258,8 @@ impl OpenAiProvider {
 }
 #[async_trait]
 impl Provider for OpenAiProvider {
-    async fn keys(&self) -> Result<Vec<TrustedKey>, CacheError> {
-        let response = self.exchange(Operation::Keys, "").await?;
-        if response.status != 200 || !response.complete || response.body.len() > RESPONSE_LIMIT {
-            return Err(CacheError::Unavailable);
-        }
-        let text = std::str::from_utf8(&response.body).map_err(|_| CacheError::Unavailable)?;
-        boss_jobs::credentials::broker_stage::parse_key_set(text)
-            .filter(|keys| !keys.is_empty())
-            .ok_or(CacheError::Unavailable)
+    async fn keys(&self) -> Result<PrivateResponse, CacheError> {
+        self.exchange(Operation::Keys, "").await
     }
     async fn userinfo(&self, access: &str) -> Result<PrivateResponse, CacheError> {
         self.exchange(Operation::Userinfo, access).await
@@ -234,17 +293,25 @@ fn nonempty(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 fn cache(bytes: &[u8], expected: &Expected) -> Result<Cache, CacheError> {
+    let cache = cache_shape(bytes)?;
+    if cache.tokens.account_id != expected.workspace {
+        return Err(CacheError::InvalidBinding);
+    }
+    Ok(cache)
+}
+/// The format alone. Whose cache it is stays unjudged here.
+fn cache_shape(bytes: &[u8]) -> Result<Cache, CacheError> {
     if bytes.len() > LIMIT {
         return Err(CacheError::InvalidBinding);
     }
     let cache: Cache = serde_json::from_slice(bytes).map_err(|_| CacheError::InvalidBinding)?;
     if cache.auth_mode != "chatgpt"
         || cache.api_key.is_some()
-        || cache.tokens.account_id != expected.workspace
         || [
             &cache.tokens.id_token,
             &cache.tokens.access_token,
             &cache.tokens.refresh_token,
+            &cache.tokens.account_id,
         ]
         .iter()
         .any(|s| !nonempty(s))
@@ -255,12 +322,67 @@ fn cache(bytes: &[u8], expected: &Expected) -> Result<Cache, CacheError> {
     Ok(cache)
 }
 
+/// What one verified id_token says. Private: no Debug, and the claims never
+/// leave this module.
+struct SignedIdentity {
+    issued: i64,
+    expires: i64,
+    subject: String,
+    workspace: String,
+    claims: Value,
+}
+impl SignedIdentity {
+    fn belongs_to(&self, expected: &Expected) -> Result<(), CacheError> {
+        if self.subject != expected.subject || self.workspace != expected.workspace {
+            return Err(CacheError::InvalidBinding);
+        }
+        Ok(())
+    }
+    /// The pinned provider parser's order: the top-level email, otherwise the
+    /// signed profile's. A claim of another type is refused, not skipped.
+    fn email(&self) -> Result<Option<&str>, CacheError> {
+        fn read(value: &Value) -> Result<Option<&str>, CacheError> {
+            match value {
+                Value::Null => Ok(None),
+                Value::String(email) if nonempty(email) => Ok(Some(email)),
+                _ => Err(CacheError::InvalidBinding),
+            }
+        }
+        let profile = &self.claims["https://api.openai.com/profile"];
+        if !profile.is_null() && !profile.is_object() {
+            return Err(CacheError::InvalidBinding);
+        }
+        let root = read(&self.claims["email"])?;
+        let profile = read(&profile["email"])?;
+        Ok(root.or(profile))
+    }
+}
 fn identity(
     token: &str,
     keys: &[TrustedKey],
     expected: &Expected,
     now: i64,
-) -> Result<i64, CacheError> {
+) -> Result<SignedIdentity, CacheError> {
+    let signed = signed_identity(token, keys, now)?;
+    signed.belongs_to(expected)?;
+    Ok(signed)
+}
+/// A signed identity that is current at `now`.
+fn signed_identity(
+    token: &str,
+    keys: &[TrustedKey],
+    now: i64,
+) -> Result<SignedIdentity, CacheError> {
+    let signed = signed_claims(token, keys, now)?;
+    if signed.expires <= now {
+        return Err(CacheError::InvalidBinding);
+    }
+    Ok(signed)
+}
+/// Everything but whether it has expired: who a token named when it was
+/// signed. It proves no current sign-in, so only the original of a renewal,
+/// whose access token is then presented, may stop here.
+fn signed_claims(token: &str, keys: &[TrustedKey], now: i64) -> Result<SignedIdentity, CacheError> {
     let parts = token.split('.').collect::<Vec<_>>();
     let [header, payload, signature] = parts.as_slice() else {
         return Err(CacheError::InvalidBinding);
@@ -296,14 +418,20 @@ fn identity(
     let audience = claims["aud"] == CLIENT || claims["aud"] == json!([CLIENT]);
     let issued = claims["iat"].as_i64().ok_or(CacheError::InvalidBinding)?;
     let expires = claims["exp"].as_i64().ok_or(CacheError::InvalidBinding)?;
+    let named = |value: &Value| {
+        value
+            .as_str()
+            .filter(|s| nonempty(s))
+            .map(str::to_owned)
+            .ok_or(CacheError::InvalidBinding)
+    };
+    let subject = named(&claims["sub"])?;
+    let workspace = named(&claims["https://api.openai.com/auth"]["chatgpt_account_id"])?;
     if claims["iss"] != ISSUER
         || !audience
-        || claims["sub"] != expected.subject
-        || claims["https://api.openai.com/auth"]["chatgpt_account_id"] != expected.workspace
         || claims.get("azp").is_some_and(|value| value != CLIENT)
         || issued < 0
         || issued > now.saturating_add(5)
-        || expires <= now
         || expires <= issued
         || claims
             .get("nbf")
@@ -311,10 +439,31 @@ fn identity(
     {
         return Err(CacheError::InvalidBinding);
     }
-    Ok(issued)
+    Ok(SignedIdentity {
+        issued,
+        expires,
+        subject,
+        workspace,
+        claims,
+    })
 }
 
-async fn userinfo<P: Provider, L: PrivateRenewal>(
+/// The key set's whole answer is retained before any of it is trusted.
+async fn trusted_keys<P: Provider, L: PrivateOriginals>(
+    provider: &P,
+    ledger: &mut L,
+    phase: &'static str,
+) -> Result<Vec<TrustedKey>, CacheError> {
+    let response = provider.keys().await?;
+    ledger.retain(phase, &response.original()?).await?;
+    response.object()?;
+    let text = std::str::from_utf8(&response.body).map_err(|_| CacheError::Unavailable)?;
+    boss_jobs::credentials::broker_stage::parse_key_set(text)
+        .filter(|keys| !keys.is_empty())
+        .ok_or(CacheError::Unavailable)
+}
+
+async fn userinfo<P: Provider, L: PrivateOriginals>(
     provider: &P,
     ledger: &mut L,
     access: &str,
@@ -365,13 +514,15 @@ async fn attempt<P: Provider, L: PrivateRenewal>(
     let input = ledger.input().await?;
     ledger.retain("original", &input).await?;
     let original = cache(&input, expected)?;
-    let keys = provider.keys().await?;
-    identity(
+    let keys = trusted_keys(provider, ledger, "keys").await?;
+    // The Job has stopped, and may have run longer than this token was signed
+    // for. Its age proves nothing about the login; the userinfo below does.
+    signed_claims(
         &original.tokens.id_token,
         &keys,
-        expected,
         boss_clock_client::wall_now().timestamp(),
-    )?;
+    )?
+    .belongs_to(expected)?;
     userinfo(
         provider,
         ledger,
@@ -410,14 +561,14 @@ async fn attempt<P: Provider, L: PrivateRenewal>(
         refresh_token: field("refresh_token")?,
         account_id: expected.workspace.clone(),
     };
-    let keys = provider.keys().await?;
-    let issued = identity(
+    let keys = trusted_keys(provider, ledger, "replacement-keys").await?;
+    let signed = identity(
         &tokens.id_token,
         &keys,
         expected,
         boss_clock_client::wall_now().timestamp(),
     )?;
-    replacement_freshness(&original.tokens, &tokens, issued, began)?;
+    replacement_freshness(&original.tokens, &tokens, signed.issued, began)?;
     userinfo(
         provider,
         ledger,
@@ -443,6 +594,8 @@ async fn attempt<P: Provider, L: PrivateRenewal>(
         original: crate::launch_controller::hash(&input),
         replacement,
         subject: expected.subject.clone(),
+        expires: signed.expires,
+        initial: None,
     })
 }
 
@@ -472,6 +625,64 @@ pub(crate) async fn renew<P: Provider, L: PrivateRenewal>(
     }
 }
 
+/// Verify one newly enrolled cache without spending its refresh token. The
+/// ledger attests the consent first; the stable subject and workspace are then
+/// learned from the signed identity and checked against the access token's own
+/// userinfo. The proof installs nothing, grants no lease and makes no stream
+/// Ready.
+pub(crate) async fn verify_initial_enrollment<P: Provider, L: PrivateEnrollment>(
+    enrollment: &EnrollmentExpected,
+    provider: &P,
+    ledger: &mut L,
+) -> Result<Verified, CacheError> {
+    enrollment.validate()?;
+    ledger.attest_enrollment(enrollment).await?;
+    let input = ledger.input().await?;
+    ledger.retain("original", &input).await?;
+    let enrolled = cache_shape(&input)?;
+    let keys = trusted_keys(provider, ledger, "keys").await?;
+    let signed = signed_identity(
+        &enrolled.tokens.id_token,
+        &keys,
+        boss_clock_client::wall_now().timestamp(),
+    )?;
+    if signed.workspace != enrolled.tokens.account_id
+        || signed.email()? != Some(enrollment.approved_email.as_str())
+    {
+        return Err(CacheError::InvalidBinding);
+    }
+    let expected = Expected {
+        run: enrollment.enrollment_operation.to_string(),
+        nonce: enrollment.nonce,
+        subject: signed.subject,
+        workspace: signed.workspace,
+    };
+    userinfo(
+        provider,
+        ledger,
+        &enrolled.tokens.access_token,
+        &expected,
+        "access-before",
+    )
+    .await?;
+    Ok(Verified {
+        run: expected.run,
+        nonce: expected.nonce,
+        original: crate::launch_controller::hash(&input),
+        replacement: input,
+        subject: expected.subject.clone(),
+        expires: signed.expires,
+        initial: Some(InitialProvenance {
+            enrollment_operation: enrollment.enrollment_operation,
+            nonce: enrollment.nonce,
+            approved_email: enrollment.approved_email.clone(),
+            credential: enrollment.credential.clone(),
+            subject: expected.subject,
+            workspace: expected.workspace,
+        }),
+    })
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -480,8 +691,11 @@ pub(super) mod tests {
     use serde_json::{Value, json};
     use std::sync::Mutex;
 
+    const EMAIL: &str = "approved@example.invalid";
+
     pub(crate) struct FakeProvider {
         key: rsa::RsaPrivateKey,
+        keys_status: u16,
         old: String,
         before: String,
         after: String,
@@ -497,11 +711,19 @@ pub(super) mod tests {
     }
     #[async_trait]
     impl Provider for FakeProvider {
-        async fn keys(&self) -> Result<Vec<TrustedKey>, CacheError> {
-            Ok(vec![TrustedKey {
-                kid: "synthetic".into(),
-                key: self.key.to_public_key(),
-            }])
+        async fn keys(&self) -> Result<PrivateResponse, CacheError> {
+            use rsa::traits::PublicKeyParts;
+            let key = self.key.to_public_key();
+            let enc = |n: &rsa::BigUint| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n.to_bytes_be())
+            };
+            Ok(PrivateResponse {
+                status: self.keys_status,
+                complete: true,
+                body: serde_json::to_vec(&json!({"keys":[{"kid":"synthetic","kty":"RSA",
+                    "alg":"RS256","use":"sig","n":enc(key.n()),"e":enc(key.e())}]}))
+                .unwrap(),
+            })
         }
         async fn userinfo(&self, access: &str) -> Result<PrivateResponse, CacheError> {
             self.calls.lock().unwrap().push("userinfo".into());
@@ -542,6 +764,7 @@ pub(super) mod tests {
     }
     struct Ledger {
         scope: bool,
+        enrollment: EnrollmentExpected,
         bytes: Vec<u8>,
         reads: usize,
         records: Vec<(&'static str, Vec<u8>)>,
@@ -557,6 +780,26 @@ pub(super) mod tests {
                 Err(CacheError::InvalidBinding)
             }
         }
+        async fn quarantine(&mut self) -> Result<(), CacheError> {
+            self.quarantined = true;
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl PrivateEnrollment for Ledger {
+        async fn attest_enrollment(
+            &mut self,
+            expected: &EnrollmentExpected,
+        ) -> Result<(), CacheError> {
+            if self.scope && *expected == self.enrollment {
+                Ok(())
+            } else {
+                Err(CacheError::InvalidBinding)
+            }
+        }
+    }
+    #[async_trait]
+    impl PrivateOriginals for Ledger {
         async fn input(&mut self) -> Result<Vec<u8>, CacheError> {
             self.reads += 1;
             Ok(self.bytes.clone())
@@ -569,10 +812,6 @@ pub(super) mod tests {
             } else {
                 Ok(())
             }
-        }
-        async fn quarantine(&mut self) -> Result<(), CacheError> {
-            self.quarantined = true;
-            Ok(())
         }
     }
     fn signed(key: &rsa::RsaPrivateKey, claims: &Value) -> String {
@@ -587,7 +826,7 @@ pub(super) mod tests {
         format!("{input}.{}", enc(&sig.to_vec()))
     }
     fn claims(now: i64, serial: &str) -> Value {
-        json!({"iss":ISSUER,"aud":CLIENT,"sub":"synthetic-subject", "iat":now,"exp":now+3600,"jti":serial,
+        json!({"iss":ISSUER,"aud":CLIENT,"sub":"synthetic-subject","email":EMAIL, "iat":now,"exp":now+3600,"jti":serial,
             "https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-workspace"}})
     }
     fn input(id: &str) -> Vec<u8> {
@@ -608,6 +847,7 @@ pub(super) mod tests {
             },
             FakeProvider {
                 key,
+                keys_status: 200,
                 old: old.clone(),
                 before: "synthetic-subject".into(),
                 after: "synthetic-subject".into(),
@@ -618,6 +858,12 @@ pub(super) mod tests {
             },
             Ledger {
                 scope: true,
+                enrollment: EnrollmentExpected {
+                    enrollment_operation: uuid::Uuid::new_v4(),
+                    nonce: uuid::Uuid::new_v4(),
+                    credential: "dedicated-managed-login".into(),
+                    approved_email: EMAIL.into(),
+                },
                 bytes: input(&old),
                 reads: 0,
                 records: vec![],
@@ -629,6 +875,20 @@ pub(super) mod tests {
     pub(crate) fn provider_fixture() -> (Expected, FakeProvider, Vec<u8>) {
         let (expected, provider, ledger) = fixture();
         (expected, provider, ledger.bytes)
+    }
+    /// The cache a Job leaves when it ran past the `exp` of the id_token in it:
+    /// signed two hours ago, expired for one.
+    pub(crate) fn outlived_fixture() -> (Expected, FakeProvider, Vec<u8>) {
+        let (expected, provider, _) = fixture();
+        let bytes = input(&signed(&provider.key, &outlived()));
+        (expected, provider, bytes)
+    }
+    fn outlived() -> Value {
+        claims(boss_clock_client::wall_now().timestamp() - 7200, "outlived")
+    }
+    /// The same proof, held until its signed identity has expired.
+    pub(crate) fn expire(proof: &mut Verified) {
+        proof.expires = boss_clock_client::wall_now().timestamp();
     }
 
     fn token_markers(id: &str, access: &str, refresh: &str) -> Tokens {
@@ -720,6 +980,226 @@ pub(super) mod tests {
             assert_eq!(serde_json::from_value::<CacheError>(wire).unwrap(), error);
         }
     }
+    fn no_refresh(provider: &FakeProvider) -> bool {
+        !provider.calls.lock().unwrap().contains(&"refresh".into())
+    }
+
+    #[tokio::test]
+    async fn initial_enrollment_learns_the_account_from_the_signed_identity_without_a_refresh() {
+        let (_, provider, mut ledger) = fixture();
+        let enrollment = ledger.enrollment.clone();
+        let proof = verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+            .await
+            .unwrap();
+        assert_eq!(
+            proof.initial_provenance().unwrap(),
+            &InitialProvenance {
+                enrollment_operation: enrollment.enrollment_operation,
+                nonce: enrollment.nonce,
+                approved_email: EMAIL.into(),
+                credential: enrollment.credential,
+                subject: "synthetic-subject".into(),
+                workspace: "synthetic-workspace".into(),
+            }
+        );
+        assert_eq!(proof.replacement(), ledger.bytes);
+        assert_eq!(*provider.calls.lock().unwrap(), ["userinfo"]);
+        assert_eq!(
+            ledger.records.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ["original", "keys", "access-before"]
+        );
+        assert!(!ledger.quarantined);
+    }
+
+    #[tokio::test]
+    async fn initial_verification_refuses_unattested_foreign_and_unretained_inputs() {
+        let (_, mut provider, mut ledger) = fixture();
+        let attested = ledger.enrollment.clone();
+        // Unattested: no consent on record, or any one term it did not name.
+        for change in 0..7 {
+            let mut asked = attested.clone();
+            ledger.scope = change != 0;
+            match change {
+                0 => (),
+                1 => asked.enrollment_operation = uuid::Uuid::new_v4(),
+                2 => asked.nonce = uuid::Uuid::new_v4(),
+                3 => asked.credential = "another-login".into(),
+                4 => asked.approved_email = "other@example.invalid".into(),
+                5 => asked.enrollment_operation = uuid::Uuid::nil(),
+                _ => asked.approved_email.clear(),
+            }
+            assert_eq!(
+                verify_initial_enrollment(&asked, &provider, &mut ledger)
+                    .await
+                    .err(),
+                Some(CacheError::InvalidBinding),
+                "change={change}"
+            );
+        }
+        assert_eq!(ledger.reads, 0, "refused before any private input is read");
+        assert!(ledger.records.is_empty());
+        assert!(provider.calls.lock().unwrap().is_empty());
+
+        // Unretained: an original whose write is not acknowledged stops there.
+        for (phase, calls) in [("original", 0), ("keys", 0), ("access-before", 1)] {
+            ledger.fail = Some(phase);
+            provider.calls.lock().unwrap().clear();
+            assert_eq!(
+                verify_initial_enrollment(&attested, &provider, &mut ledger)
+                    .await
+                    .err(),
+                Some(CacheError::Unavailable),
+                "phase={phase}"
+            );
+            assert_eq!(provider.calls.lock().unwrap().len(), calls, "phase={phase}");
+        }
+        ledger.fail = None;
+
+        // Foreign: the access token answers for another principal.
+        provider.before = "foreign-principal".into();
+        assert_eq!(
+            verify_initial_enrollment(&attested, &provider, &mut ledger)
+                .await
+                .err(),
+            Some(CacheError::InvalidBinding)
+        );
+        assert!(no_refresh(&provider));
+    }
+
+    #[tokio::test]
+    async fn initial_enrollment_refuses_a_forged_identity_or_another_workspaces_cache() {
+        let (_, provider, mut ledger) = fixture();
+        let enrollment = ledger.enrollment.clone();
+        let original: Value = serde_json::from_slice(&ledger.bytes).unwrap();
+        let foreign_key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let now = boss_clock_client::wall_now().timestamp();
+        for (field, value) in [
+            ("id_token", json!(signed(&foreign_key, &claims(now, "f")))),
+            ("account_id", json!("another-workspace")),
+        ] {
+            let mut changed = original.clone();
+            changed["tokens"][field] = value;
+            ledger.bytes = serde_json::to_vec(&changed).unwrap();
+            assert_eq!(
+                verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+                    .await
+                    .err(),
+                Some(CacheError::InvalidBinding),
+                "{field}"
+            );
+            assert_eq!(
+                ledger.records.last().unwrap().0,
+                "keys",
+                "{field}: refused before the access token is presented"
+            );
+        }
+        assert!(provider.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_approved_email_comes_only_from_the_signed_claims_in_the_pinned_order() {
+        let (_, provider, mut ledger) = fixture();
+        let enrollment = ledger.enrollment.clone();
+        let base = claims(boss_clock_client::wall_now().timestamp(), "email");
+        let approved = json!({"email":EMAIL});
+        for (root, profile, allowed) in [
+            (json!(EMAIL), Value::Null, true),
+            (Value::Null, approved.clone(), true),
+            (json!("other@example.invalid"), approved.clone(), false),
+            (json!(7), approved.clone(), false),
+            (json!(""), approved, false),
+            (json!(EMAIL), json!({"email":7}), false),
+            (Value::Null, json!([EMAIL]), false),
+            (Value::Null, Value::Null, false),
+        ] {
+            let mut changed = base.clone();
+            changed["email"] = root.clone();
+            changed["https://api.openai.com/profile"] = profile.clone();
+            ledger.bytes = input(&signed(&provider.key, &changed));
+            assert_eq!(
+                verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+                    .await
+                    .is_ok(),
+                allowed,
+                "root={root} profile={profile}"
+            );
+        }
+        assert!(no_refresh(&provider));
+    }
+
+    /// Only enrollment reads the email claim, so a renewal is not refused, and
+    /// its stream not quarantined, over a claim it does not use.
+    #[tokio::test]
+    async fn a_renewal_does_not_judge_the_email_claim() {
+        let (expected, provider, mut ledger) = fixture();
+        let mut odd = claims(boss_clock_client::wall_now().timestamp() - 30, "odd");
+        odd["email"] = json!(7);
+        ledger.bytes = input(&signed(&provider.key, &odd));
+        assert_eq!(renew(&expected, &provider, &mut ledger).await.err(), None);
+        assert!(!ledger.quarantined);
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_set_is_retained_whole_before_it_is_refused() {
+        let (expected, mut provider, mut ledger) = fixture();
+        provider.keys_status = 503;
+        assert_eq!(
+            renew(&expected, &provider, &mut ledger).await.err(),
+            Some(CacheError::Unavailable)
+        );
+        assert!(ledger.quarantined);
+        let (phase, bytes) = ledger.records.last().unwrap();
+        assert_eq!(*phase, "keys");
+        assert_eq!(
+            serde_json::from_slice::<Value>(bytes).unwrap()["status"],
+            503
+        );
+        assert!(provider.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proof_stops_qualifying_its_bytes_when_the_signed_identity_expires() {
+        let (_, provider, mut ledger) = fixture();
+        let enrollment = ledger.enrollment.clone();
+        let proof = verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+            .await
+            .unwrap();
+        let verify = |now| proof.verify_at(&ledger.bytes, "synthetic-subject", now);
+        assert_eq!(verify(proof.expires - 1).unwrap(), ledger.bytes);
+        assert_eq!(verify(proof.expires), Err(CacheError::InvalidBinding));
+    }
+
+    /// Consent and renewal prove different things, and neither stands in for
+    /// the other even when every other field agrees.
+    #[tokio::test]
+    async fn an_enrollment_proof_matches_no_lease_and_a_renewal_is_not_consent() {
+        let (expected, provider, mut ledger) = fixture();
+        let lease = |run: &str, nonce| super::super::Lease {
+            installed: super::super::Installed {
+                credential: "dedicated-managed-login".into(),
+                issuer: ISSUER.into(),
+                principal: "synthetic-subject".into(),
+                generation: "installed-one".into(),
+                renewal_owner: "trusted-broker".into(),
+            },
+            run: run.into(),
+            nonce,
+            binding: None,
+        };
+        let renewed = renew(&expected, &provider, &mut ledger).await.unwrap();
+        assert!(renewed.matches(&lease(&expected.run, expected.nonce)));
+        assert_eq!(
+            renewed.initial_provenance(),
+            Err(CacheError::InvalidBinding)
+        );
+        let enrollment = ledger.enrollment.clone();
+        let consent = verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+            .await
+            .unwrap();
+        let run = enrollment.enrollment_operation.to_string();
+        assert!(!consent.matches(&lease(&run, enrollment.nonce)));
+    }
+
     #[tokio::test]
     async fn a_full_authenticated_replacement_is_retained_before_qualification() {
         let (expected, provider, mut ledger) = fixture();
@@ -739,9 +1219,11 @@ pub(super) mod tests {
             ledger.records.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 "original",
+                "keys",
                 "access-before",
                 "refresh-intent",
                 "refresh-response",
+                "replacement-keys",
                 "access-after",
                 "replacement"
             ]
@@ -823,8 +1305,10 @@ pub(super) mod tests {
         let now = boss_clock_client::wall_now().timestamp();
         let stale = signed(&provider.key, &claims(now - 60, "replacement"));
         assert_ne!(stale, provider.old);
+        let keys = trusted_keys(&provider, &mut ledger, "keys").await.unwrap();
+        ledger.records.clear();
         assert_eq!(
-            identity(&stale, &provider.keys().await.unwrap(), &expected, now),
+            identity(&stale, &keys, &expected, now).map(|signed| signed.issued),
             Ok(now - 60),
             "the stale replacement must pass every identity check, or this test pins the wrong refusal"
         );
@@ -845,9 +1329,11 @@ pub(super) mod tests {
             ledger.records.iter().map(|r| r.0).collect::<Vec<_>>(),
             [
                 "original",
+                "keys",
                 "access-before",
                 "refresh-intent",
-                "refresh-response"
+                "refresh-response",
+                "replacement-keys"
             ],
             "refused on the replacement's age: retained, never presented"
         );
@@ -890,6 +1376,102 @@ pub(super) mod tests {
         ledger.bytes = input(&signed(&foreign, &base));
         assert!(renew(&expected, &provider, &mut ledger).await.is_err());
         assert!(!provider.calls.lock().unwrap().contains(&"refresh".into()));
+    }
+    /// Review 96ca2231 F1 (68e53553): the cache is read only after its Job
+    /// stopped, so a Job that ran past the id_token it was given leaves an
+    /// expired one unless it renewed the login itself. That token names the
+    /// account; the access token's own userinfo, and a replacement that must
+    /// be current, prove the login still holds.
+    #[tokio::test]
+    async fn a_login_whose_signed_identity_expired_during_the_job_is_still_renewed() {
+        let (expected, provider, bytes) = outlived_fixture();
+        let (_, _, mut ledger) = fixture();
+        ledger.bytes = bytes;
+        let proof = renew(&expected, &provider, &mut ledger).await;
+        assert_eq!(proof.as_ref().err(), None);
+        assert!(proof.unwrap().expires > boss_clock_client::wall_now().timestamp());
+        assert!(!ledger.quarantined);
+        assert_eq!(
+            *provider.calls.lock().unwrap(),
+            ["userinfo", "refresh", "userinfo"]
+        );
+    }
+    /// Only the age is forgiven. Everything else an original had to prove, it
+    /// still proves before its refresh token is spent.
+    #[tokio::test]
+    async fn an_expired_original_still_proves_whose_it_is_before_any_refresh() {
+        let (expected, mut provider, bytes) = outlived_fixture();
+        let (_, _, mut ledger) = fixture();
+        let old = outlived();
+        let issued = old["iat"].clone();
+        for (field, value) in [
+            ("iss", json!("https://foreign.invalid")),
+            ("aud", json!("foreign-client")),
+            ("azp", json!("foreign-client")),
+            ("sub", json!("foreign-sub")),
+            (
+                "https://api.openai.com/auth",
+                json!({"chatgpt_account_id":"foreign-workspace"}),
+            ),
+            ("exp", issued),
+            ("exp", Value::Null),
+            ("nbf", json!(4102444800_i64)),
+        ] {
+            let mut bad = old.clone();
+            bad[field] = value;
+            ledger.bytes = input(&signed(&provider.key, &bad));
+            ledger.quarantined = false;
+            assert_eq!(
+                renew(&expected, &provider, &mut ledger).await.err(),
+                Some(CacheError::InvalidBinding),
+                "{bad}"
+            );
+            assert!(ledger.quarantined, "{bad}");
+        }
+        let foreign = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        ledger.bytes = input(&signed(&foreign, &old));
+        assert!(renew(&expected, &provider, &mut ledger).await.is_err());
+        assert!(
+            provider.calls.lock().unwrap().is_empty(),
+            "refused before the access token is presented"
+        );
+        // The access token answers for someone else.
+        ledger.bytes = bytes;
+        provider.before = "foreign-access-subject".into();
+        assert!(renew(&expected, &provider, &mut ledger).await.is_err());
+        assert!(no_refresh(&provider));
+    }
+    /// What comes back must be current: no job ran between its issue and this
+    /// read. It is as new as the refresh, so only its `exp` can refuse it.
+    #[tokio::test]
+    async fn an_expired_replacement_never_qualifies() {
+        let (expected, mut provider, mut ledger) = fixture();
+        let now = boss_clock_client::wall_now().timestamp();
+        let mut spent = claims(now, "replacement");
+        spent["iat"] = json!(now - 2);
+        spent["exp"] = json!(now - 1);
+        provider.response = Some(serde_json::to_vec(&json!({"id_token":signed(&provider.key, &spent),"access_token":"SYNTHETIC_NEW_ACCESS", "refresh_token":"SYNTHETIC_NEW_REFRESH"})).unwrap());
+        assert_eq!(
+            renew(&expected, &provider, &mut ledger).await.err(),
+            Some(CacheError::InvalidBinding)
+        );
+        assert!(ledger.quarantined);
+        assert_eq!(ledger.records.last().unwrap().0, "replacement-keys");
+    }
+    /// Consent is given now, so an enrollment has no Job to have outlived.
+    #[tokio::test]
+    async fn an_enrollment_with_an_expired_identity_is_refused() {
+        let (_, provider, bytes) = outlived_fixture();
+        let (_, _, mut ledger) = fixture();
+        ledger.bytes = bytes;
+        let enrollment = ledger.enrollment.clone();
+        assert_eq!(
+            verify_initial_enrollment(&enrollment, &provider, &mut ledger)
+                .await
+                .err(),
+            Some(CacheError::InvalidBinding)
+        );
+        assert!(provider.calls.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn changed_access_after_refresh_and_unbounded_or_ambiguous_bodies_quarantine() {

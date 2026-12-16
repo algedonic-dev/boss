@@ -69,7 +69,7 @@ fn open_building(run: &Value) -> Option<&Value> {
 /// Has the run given up the worker it was bound to? A run that bound
 /// none has. One that did must carry a retirement naming that same Job
 /// by UID: a receipt of another worker says nothing of this one.
-fn worker_given_up(run: &Value) -> bool {
+pub(crate) fn worker_given_up(run: &Value) -> bool {
     let text = |p: String| run.pointer(&p).and_then(Value::as_str);
     let Some(session) = run
         .pointer(&format!("/metadata/{WORKER_KEY}"))

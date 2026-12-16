@@ -18,7 +18,8 @@ which is the signal that a comment is not a mechanism (CLAUDE.md
 §9a). Fails in the worst direction: CI goes green or red against an
 image nobody is looking at. (Ratchet history: 42 -> 45, 2026-08-14.)
 """
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "daily", anchor_date = "2026-08-14" }
 # One outstanding packet per target (0517387b): yesterday's sweep
 # still open means today has nothing new to say - spawning a twin

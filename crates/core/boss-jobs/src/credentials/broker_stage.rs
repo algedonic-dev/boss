@@ -85,7 +85,9 @@ pub const ROTATION_KIND: &str = "rotate-a-credential";
 pub const MAX_LIFETIME_SECS: i64 = 600;
 
 /// Clock difference tolerated on `iat` / `nbf` only. Expiry has none.
-const NOT_BEFORE_LEEWAY_SECS: i64 = 30;
+pub const NOT_BEFORE_LEEWAY_SECS: i64 = 30;
+/// The private collection authority bound depends on strict expiry.
+pub const EXPIRY_GRACE_SECS: i64 = 0;
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const MAX_KEY_SET_BYTES: u64 = 64 * 1024;
 const MIN_MODULUS_BITS: usize = 2048;
@@ -503,7 +505,7 @@ pub fn verify(
     let (Some(expires_at), Some(issued_at)) = (instant("exp"), instant("iat")) else {
         return Err(Refusal::Malformed);
     };
-    if expires_at <= now {
+    if expires_at <= now.saturating_sub(EXPIRY_GRACE_SECS) {
         return Err(Refusal::Expired);
     }
     let not_before = match claims.get("nbf") {

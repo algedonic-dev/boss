@@ -115,11 +115,11 @@
   </aside>
 
   {#if at !== undefined}
-    <section class="map-panel" bind:this={panel} data-map-panel data-selection={at} tabindex="-1" aria-label="the {at} selection">
+    <section class="map-panel" bind:this={panel} data-map-panel data-selection={at} tabindex="-1" aria-label="the {alarmLabel(at)} selection">
       <header class="panel-head">
         <span class="panel-kind">Station</span>
         <h2 class="panel-title">{titleOf(at)}</h2>
-        <a class="panel-close" data-close href={safeLinkHref(BOARD_HREF)} aria-label="close the {at} selection" onclick={(e) => go(e, BOARD_HREF)}>close</a>
+        <a class="panel-close" data-close href={safeLinkHref(BOARD_HREF)} aria-label="close the {alarmLabel(at)} selection" onclick={(e) => go(e, BOARD_HREF)}>close</a>
       </header>
       {#if station === null}
         <p class="panel-none">No station here is named “{at}”.</p>

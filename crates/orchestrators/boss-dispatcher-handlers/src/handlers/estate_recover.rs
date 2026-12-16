@@ -69,12 +69,20 @@
 //! — decided by David 2026-11-17; `common::hold`). The first pass that
 //! reads the finding absent N times writes the RECOVERED note and leaves
 //! the alarm open for the rule's `hold_days` window (seven by default).
-//! A comparison that carries the finding again inside the window is a
-//! relapse, appended to this alarm through `alarm_item` with the note
-//! withdrawn — the branch below that has always withdrawn a note. Only
-//! the first pass at or past the window, still reading N clean
-//! comparisons, closes it as described next, with `recovered_at` the
-//! instant the note was written. Measured by run 3f4ed839: closing on
+//! A HARD finding carried again inside the window is a relapse on its
+//! first reading, appended to this alarm through `alarm_item` with the
+//! note withdrawn. A BLIND reading is a relapse only when the raiser
+//! would raise it — [`PERSIST_N`] in a row, by the raiser's own
+//! `persistent_keys` — because one is weather (backlog 657ef05a): every
+//! rollout that met the observer left `boss-playground/boss-files`
+//! unmeasured for ONE reading, 14 of 1950 and never two together, and
+//! each ended the hold and restored `urgent`, so the alarm could not
+//! close. A blink still delays a close, never restarts the window; and a
+//! series that cannot be read withdraws no blind alarm's note, since the
+//! same read is the only thing that could close it. Only the first pass
+//! at or past the window, still reading N clean comparisons, closes it
+//! as described next, with `recovered_at` the instant the note was
+//! written. Measured by run 3f4ed839: closing on
 //! the clear had filed 55 estate items the hold would have appended.
 //!
 //! THE CLOSE IS THE STEP THE PACKET IS WAITING ON — `triage`, or, once
@@ -116,7 +124,9 @@ use super::common::{
     hold_end_note, hold_note, hold_priority, hold_window, recovery_note, retraction,
     rows_or_refuse, told_recovered, with_note, write_json,
 };
-use super::estate_alarm::{DEDUP_PAGE, PERSIST_N, evaluated, query_safe, unrecovered_keys};
+use super::estate_alarm::{
+    DEDUP_PAGE, PERSIST_N, evaluated, is_blind_key, persistent_keys, query_safe, unrecovered_keys,
+};
 
 /// Stamped on the triage completion this handler writes, so
 /// `estate_alarm::settled_recently` can tell a machine clear from a
@@ -139,6 +149,62 @@ impl EstateRecover {
 
     fn base(&self) -> &str {
         self.jobs_base.trim_end_matches('/')
+    }
+
+    /// The condition on a told alarm is back: withdraw its RECOVERED
+    /// note (a2d8bad3), record the relapse beside it, and restore what
+    /// the hold lowered. `carries` says what that was judged on. A write
+    /// that fails is pushed onto `errors`.
+    async fn relapse(
+        &self,
+        alarm: &Value,
+        carries: &str,
+        ctx: &InvocationContext,
+        errors: &mut Vec<String>,
+    ) {
+        let (Some(id), Some(key)) = (alarm.get("id").and_then(Value::as_str), finding_key(alarm))
+        else {
+            return;
+        };
+        // The relapse is an occurrence on the alarm, recorded beside
+        // the withdrawal (backlog f4b0ad41) — this handler is its one
+        // writer for estate alarms; `estate.alarm` holds while open.
+        let occ = Occurrence {
+            at: ctx
+                .event_payload
+                .get("observed_at")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| ctx.firing_instant().ok().map(|t| t.to_rfc3339())),
+            ..Occurrence::unstamped(format!("estate.recover: {carries} {key} again"))
+        };
+        let relapse = Value::Object(alarm_item::occurrence_patch(alarm, &occ));
+        if let Err(e) = write_json(
+            &self.client,
+            reqwest::Method::PATCH,
+            &format!("{}/api/jobs/{id}/metadata", self.base()),
+            &relapse,
+            &ctx.rule_name,
+        )
+        .await
+        {
+            errors.push(format!(
+                "withdrawing the recovery note on the alarm for {key} failed: {e}"
+            ));
+            return;
+        }
+        // The hold stopped: what it lowered comes back (595e32f6).
+        if let Err(e) = hold_priority(
+            &self.client,
+            self.base(),
+            &with_note(alarm, &relapse),
+            &ctx.rule_name,
+        )
+        .await
+        {
+            errors.push(format!("restoring the relapsed alarm for {key}: {e}"));
+        }
+        tracing::info!(finding = %key, packet = %id, "estate.recover: the finding is back; withdrew the recovery note");
     }
 }
 
@@ -441,56 +507,26 @@ impl Handler for EstateRecover {
         let mut errors: Vec<String> = Vec::new();
 
         // A routed alarm told RECOVERED whose finding is back must stop
-        // saying so (a2d8bad3): the note is withdrawn on the first
-        // reading that carries the finding again.
-        for a in alarms.iter().filter(|a| told_recovered(a) && is_present(a)) {
-            let (Some(id), Some(key)) = (a.get("id").and_then(Value::as_str), finding_key(a))
-            else {
-                continue;
-            };
-            // The relapse is an occurrence on the alarm, recorded beside
-            // the withdrawal (backlog f4b0ad41) — this handler is its one
-            // writer for estate alarms; `estate.alarm` holds while open.
-            let occ = Occurrence {
-                at: comparison
-                    .get("observed_at")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| ctx.firing_instant().ok().map(|t| t.to_rfc3339())),
-                ..Occurrence::unstamped(format!(
-                    "estate.recover: a {scope} comparison carries {key} again"
-                ))
-            };
-            let relapse = Value::Object(alarm_item::occurrence_patch(a, &occ));
-            if let Err(e) = write_json(
-                &self.client,
-                reqwest::Method::PATCH,
-                &format!("{}/api/jobs/{id}/metadata", self.base()),
-                &relapse,
-                &ctx.rule_name,
+        // saying so (a2d8bad3). A hard finding is a reading, so the first
+        // one to carry it withdraws the note, before the series is read
+        // and whatever that read does. A blind one is the absence of a
+        // reading: the recorded series judges it, below (657ef05a).
+        let (blind, hard): (Vec<&Value>, Vec<&Value>) = alarms
+            .iter()
+            .copied()
+            .filter(|a| told_recovered(a) && is_present(a))
+            .partition(|a| finding_key(a).is_some_and(is_blind_key));
+        for a in hard {
+            self.relapse(
+                a,
+                &format!("a {scope} comparison carries"),
+                ctx,
+                &mut errors,
             )
-            .await
-            {
-                errors.push(format!(
-                    "withdrawing the recovery note on the alarm for {key} failed: {e}"
-                ));
-                continue;
-            }
-            // The hold stopped: what it lowered comes back (595e32f6).
-            if let Err(e) = hold_priority(
-                &self.client,
-                self.base(),
-                &with_note(a, &relapse),
-                &ctx.rule_name,
-            )
-            .await
-            {
-                errors.push(format!("restoring the relapsed alarm for {key}: {e}"));
-            }
-            tracing::info!(finding = %key, packet = %id, "estate.recover: the finding is back; withdrew the recovery note");
+            .await;
         }
 
-        if alarms.iter().all(|a| is_present(a)) {
+        if blind.is_empty() && alarms.iter().all(|a| is_present(a)) {
             return finish(errors);
         }
 
@@ -522,6 +558,23 @@ impl Handler for EstateRecover {
             &format!("the comparisons read (GET /api/estate/comparisons?scope={scope})"),
         )
         .map_err(HandlerError::Downstream)?;
+
+        // A blind alarm's condition is back when the raiser would raise it,
+        // by the raiser's own test over the same rows (657ef05a).
+        if !blind.is_empty() {
+            let payloads: Vec<Value> = rows.iter().map(|r| payload(r).clone()).collect();
+            let persisting = persistent_keys(&payloads, scope, host, PERSIST_N);
+            let back = |a: &&Value| finding_key(a).is_some_and(|k| persisting.contains(k));
+            for a in blind.into_iter().filter(back) {
+                self.relapse(
+                    a,
+                    &format!("{PERSIST_N} consecutive {scope} comparisons carry"),
+                    ctx,
+                    &mut errors,
+                )
+                .await;
+            }
+        }
 
         // When this pass reads the record: the comparison's own stamp,
         // else the firing's. With neither, a held alarm's window is never
@@ -1636,6 +1689,214 @@ mod tests {
         assert_eq!(patches[0].1["recovery"], Value::Null);
         assert_eq!(patches[0].1[alarm_item::OCCURRENCES], 2);
         assert_eq!(patches[0].1[alarm_item::OCCURRENCE_LOG][0]["relapse"], true);
+    }
+
+    // ----- a blind reading relapses when the raiser would raise it -----
+    // (backlog 657ef05a)
+
+    const BLIND_KEY: &str = "blind:ops_credentials_absent/forge";
+
+    /// The blind alarm on the forge's host series, held RECOVERED from
+    /// `told` and lowered out of the pull by that hold, as the jobs API
+    /// serves it.
+    fn held_blind(id: &str, told: DateTime<Utc>) -> Value {
+        use super::super::common::{HELD_DAYS, HOLD_LOWERING};
+        let mut a = alarm(id, BLIND_KEY, "host", Some("forge"), "open");
+        a["priority"] = json!("scheduled");
+        a["metadata"][RECOVERED_AT] = json!(told.to_rfc3339());
+        a["metadata"]["recovered_by"] = json!(CLEARED_BY);
+        a["metadata"]["recovery"] = json!("RECOVERED — ... HELD OPEN for 7 day(s) ...");
+        a["metadata"][HELD_DAYS] = json!(7);
+        a["metadata"][boss_jobs::priority::PRIORITY_CHANGES_KEY] = json!([{
+            "from": "urgent", "to": "scheduled",
+            "why": format!("{HOLD_LOWERING}: held RECOVERED from {}: ...", told.to_rfc3339()),
+        }]);
+        a
+    }
+
+    /// One pass over the forge's host series: `rows` newest first, the
+    /// newest of them the comparison that fires it.
+    async fn forge_pass(
+        open: Vec<Value>,
+        rows: &[Value],
+    ) -> (
+        crate::handlers::listing_stub::Stub,
+        Result<(), HandlerError>,
+    ) {
+        let total = open.len();
+        let stub = crate::handlers::listing_stub::serve(vec![
+            ("/api/jobs", json!({ "data": open, "total": total })),
+            (
+                "/api/estate/comparisons?scope=host&host=forge",
+                json!({ "data": rows, "total": rows.len() }),
+            ),
+        ])
+        .await;
+        let res = EstateRecover::new(&stub.base)
+            .invoke(&[], &firing(payload(&rows[0]).clone()))
+            .await;
+        (stub, res)
+    }
+
+    /// ONE BLIND READING IS WEATHER HERE TOO. `boss-playground/boss-files`
+    /// was unmeasured in 14 of 1950 comparisons, never two in a row, each
+    /// as a rollout replaced the pod that mounts it; `estate.alarm` raises
+    /// on three, and every one of them ended this hold and restored
+    /// `urgent`, so the alarm could not close.
+    #[tokio::test]
+    async fn one_or_two_blind_readings_do_not_end_the_hold() {
+        let d = 2 * 1440;
+        for states in [
+            [UNSEARCHABLE, "present", "present"],
+            [UNSEARCHABLE, UNSEARCHABLE, "present"],
+            [UNSEARCHABLE, "present", UNSEARCHABLE],
+        ] {
+            let rows = [
+                forge_row(states[0], at(d + 45)),
+                forge_row(states[1], at(d + 30)),
+                forge_row(states[2], at(d + 15)),
+            ];
+            let (stub, res) = forge_pass(vec![held_blind("657ef05a", at(45))], &rows).await;
+            res.expect("weather is not an error");
+            assert_eq!(stub.writes(), Vec::<String>::new(), "{states:?}");
+        }
+    }
+
+    /// Three in a row is the condition back, by the raiser's own test:
+    /// the note is withdrawn, the relapse counted, the priority restored.
+    #[tokio::test]
+    async fn three_blind_readings_end_the_hold_as_a_relapse() {
+        let d = 2 * 1440;
+        let rows = [45, 30, 15].map(|m| forge_row(UNSEARCHABLE, at(d + m)));
+        let (stub, res) = forge_pass(vec![held_blind("657ef05a", at(45))], &rows).await;
+        res.expect("both writes answered");
+        let sent = stub.sent();
+        assert_eq!(
+            stub.writes(),
+            [
+                "PATCH /api/jobs/657ef05a/metadata",
+                "PUT /api/jobs/657ef05a/priority"
+            ]
+        );
+        assert_eq!(sent[0].1.get(RECOVERED_AT), Some(&Value::Null));
+        assert_eq!(sent[0].1.get("recovery"), Some(&Value::Null));
+        let relapse = &sent[0].1[alarm_item::OCCURRENCE_LOG][0];
+        assert_eq!(relapse["relapse"], true);
+        assert_eq!(relapse["at"], at(d + 45).to_rfc3339());
+        assert!(
+            relapse["evidence"]
+                .as_str()
+                .is_some_and(|e| e.contains("3 consecutive") && e.contains(BLIND_KEY)),
+            "says what the withdrawal was judged on: {relapse}"
+        );
+        assert_eq!(sent[1].1["priority"], "urgent");
+    }
+
+    /// Past the window a blink still closes nothing — the close waits for
+    /// three readings that looked — and it no longer restarts the window.
+    #[tokio::test]
+    async fn a_blink_past_the_window_delays_the_close_and_does_not_restart_it() {
+        let d = 7 * 1440;
+        let mut rows = vec![
+            forge_row(UNSEARCHABLE, at(d + 60)),
+            forge_row("present", at(d + 45)),
+            forge_row("present", at(d + 30)),
+        ];
+        let (stub, res) = forge_pass(vec![held_blind("657ef05a", at(45))], &rows).await;
+        res.expect("weather is not an error");
+        assert_eq!(stub.writes(), Vec::<String>::new());
+
+        for (m, closes) in [(75, false), (90, false), (105, true)] {
+            rows.insert(0, forge_row("present", at(d + m)));
+            let (stub, res) = forge_pass(vec![held_blind("657ef05a", at(45))], &rows).await;
+            res.expect("the pass answered");
+            let expected: &[&str] = if closes {
+                &[
+                    "PATCH /api/jobs/657ef05a/steps/657ef05a-triage/metadata",
+                    "PUT /api/jobs/657ef05a/steps/657ef05a-triage",
+                ]
+            } else {
+                &[]
+            };
+            assert_eq!(stub.writes(), expected, "at +{m}");
+        }
+    }
+
+    /// A SERIES THAT CANNOT BE READ ENDS NO HOLD ON BLINDNESS, and says
+    /// so: the pass is an error, redelivered. Leaving the note is the safe
+    /// side — the hold can close only on three clean rows of the same read
+    /// — where withdrawing it would record a relapse nobody read. A HARD
+    /// finding on the same comparison is a reading: withdrawn regardless.
+    #[tokio::test]
+    async fn an_unreadable_series_withdraws_the_hard_note_and_not_the_blind_one() {
+        let d = 2 * 1440;
+        let mut row = forge_row(UNSEARCHABLE, at(d + 45));
+        row["payload"]["findings"]["disk_tight"] = json!([{"id": "forge", "free_gb": 3}]);
+        let mut hard = held_blind("e1fea3b2", at(45));
+        hard["metadata"]["estate_finding"] = json!("disk_tight:forge");
+        let open = vec![held_blind("657ef05a", at(45)), hard];
+        let stub = crate::handlers::listing_stub::serve(vec![(
+            "/api/jobs",
+            json!({ "data": open, "total": 2 }),
+        )])
+        .await;
+        stub.refuse("GET /api/estate/comparisons");
+        let res = EstateRecover::new(&stub.base)
+            .invoke(&[], &firing(payload(&row).clone()))
+            .await;
+        assert!(matches!(res, Err(HandlerError::Downstream(_))), "{res:?}");
+        assert_eq!(
+            stub.writes(),
+            [
+                "PATCH /api/jobs/e1fea3b2/metadata",
+                "PUT /api/jobs/e1fea3b2/priority"
+            ]
+        );
+    }
+
+    /// The live shape, a claim no pod mounts for one `instance-volumes`
+    /// pass, on that host-less series.
+    #[tokio::test]
+    async fn a_claim_unmounted_for_one_rollout_keeps_its_hold() {
+        let d = 2 * 1440;
+        let key = "blind:disk_tight/boss-playground/boss-files";
+        let row = |mounted: bool, m: i64| {
+            let id = "boss-playground/boss-files";
+            let (unmeasured, evaluated) = if mounted {
+                (json!([]), json!([id]))
+            } else {
+                (
+                    json!([{"id": id, "state": "no kubelet reports it"}]),
+                    json!([]),
+                )
+            };
+            recorded(
+                json!({"findings": {"disk_tight": [], "disk_unmeasured": unmeasured},
+                       "evaluated": {"disk_tight": evaluated}}),
+                "instance-volumes",
+                at(d + m),
+            )
+        };
+        let mut held = held_blind("657ef05a", at(45));
+        held["metadata"]["estate_finding"] = json!(key);
+        held["metadata"]["scope"] = json!("instance-volumes");
+        held["metadata"].as_object_mut().unwrap().remove("host");
+        for (blind, writes) in [(1, 0), (3, 2)] {
+            let rows: Vec<Value> = (0..4).map(|i| row(i >= blind, 60 - 15 * i)).collect();
+            let stub = crate::handlers::listing_stub::serve(vec![
+                ("/api/jobs", json!({ "data": [held], "total": 1 })),
+                (
+                    "/api/estate/comparisons?scope=instance-volumes",
+                    json!({ "data": rows, "total": 4 }),
+                ),
+            ])
+            .await;
+            EstateRecover::new(&stub.base)
+                .invoke(&[], &firing(payload(&rows[0]).clone()))
+                .await
+                .expect("the pass answered");
+            assert_eq!(stub.writes().len(), writes, "{blind} blind in a row");
+        }
     }
 
     /// The shipped row declares the seven-day hold of David's decision

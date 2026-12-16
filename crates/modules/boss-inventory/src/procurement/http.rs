@@ -25,6 +25,7 @@ use super::signer::{Claimed, Claims, signed_write};
 use super::types::{
     NewVendorAccountTeamMember, NewVendorContact, NewVendorContract, NewVendorInteraction,
 };
+use crate::http::require_purchase_order_read;
 use crate::port::InventoryError;
 
 /// What every write here asks: each record is part of the vendor's.
@@ -41,8 +42,8 @@ pub struct ProcurementApiState {
     /// dyn-safe; brewery wires `ReqwestClockClient` against
     /// clock-api.
     pub clock: Arc<dyn ClockClient>,
-    /// What every write here asks before anything else
-    /// (`super::signer`, backlog bfc23f84).
+    /// Purchase-order policy for vendor CRM reads and writes
+    /// (backlogs cda177ef and bfc23f84).
     pub policy: Arc<dyn PolicyClient>,
 }
 
@@ -99,8 +100,12 @@ async fn event_stamp(
 
 async fn list_contacts(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match PgProcurement::new(state.pool.clone())
         .list_contacts(&vendor_id)
         .await
@@ -173,9 +178,13 @@ fn default_limit() -> i64 {
 
 async fn list_interactions(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match PgProcurement::new(state.pool.clone())
         .list_interactions(&vendor_id, q.limit)
         .await
@@ -238,8 +247,12 @@ async fn soft_delete_interaction(
 
 async fn list_account_team(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match PgProcurement::new(state.pool.clone())
         .list_account_team(&vendor_id)
         .await
@@ -311,9 +324,13 @@ struct ContractsQuery {
 
 async fn list_contracts(
     State(state): State<Arc<ProcurementApiState>>,
+    CurrentUser(user): CurrentUser,
     Path(vendor_id): Path<String>,
     Query(q): Query<ContractsQuery>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match PgProcurement::new(state.pool.clone())
         .list_contracts(&vendor_id, q.status.as_deref())
         .await

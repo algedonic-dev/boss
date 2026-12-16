@@ -1,0 +1,23 @@
+{
+  "about": "READ-ONLY: renders what `grant-lifecycle-observer` WOULD record, and does nothing (infra/ops/grant-lifecycle-observer.sh --plan <adapter> <observer>; design 38d4db5b Q2, answered as proposed by David 2026-12-08 14:47Z; backlog 7bfa8db1). It refuses, rendering nothing (exit 78), a request whose adapter no observer credential could present or whose observer is not that adapter's own credential actor, automation:observer:<adapter>, and one run without OPS_REQUEST_ID — so no passkey is asked for a request the grant door would refuse. Then it prints the plan: the observer, the adapter and the ops-request id; the one POST to /api/jobs/observer-grants and its body; what the jobs API judges in the grant's own transaction (this request and its approve step under lock, this verb and these args, decision approved and an approver's presence stamp, each approver as the grantor, the observer's isolation, the request spent once); that the grantor is whoever's passkey signs it; and that a grant moves no live executor or seat. Nothing is read to render it: the door reads the executors, the standing grants and the approval at the write, under lock. No clock in the bytes; its sha256 is printed on stderr as `plan-sha256:`, and that hash is what David's passkey signs (design 17835005 q1). Timeout 60.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/ops/grant-lifecycle-observer.sh",
+    "--plan",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "adapter",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    {
+      "name": "observer",
+      "pattern": "^automation:observer:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    }
+  ],
+  "timeout": 60
+}

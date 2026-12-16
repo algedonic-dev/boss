@@ -42,7 +42,8 @@
 //!   holds the station roster ([`gate_active_at`]), a `station` audience
 //!   naming no active station, and an `owner` that is no active standing
 //!   station, are refused too — the same orphan by another spelling
-//!   (backlog e9bb77b3).
+//!   (backlog e9bb77b3) — and so is a step whose `at` names no active
+//!   station or one outside that owner's subtree (backlog baac0b65).
 //! - **Phase 8 — an agent block is runnable, and an agent-workable
 //!   step has one.** `agent = { … }` names a model the rate card
 //!   prices (else a run of it could not be costed) and a positive
@@ -79,6 +80,31 @@ use crate::step_registry::{StepRegistry, field_type_problem, validate_field_type
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+/// Is `step`'s declared eligibility one the doors judge? Two shapes, each
+/// on a car (design efb0e44d D1): a review held by the reviewer profile
+/// declaring `not-latest-editor` alone; and the release step declaring
+/// `not-latest-editor` and `not-the-reviewer` together (D4), so a
+/// release never admits a seat a review would refuse.
+fn eligibility_has_a_judge(spec: &WorkflowSpec, step: &StepSpec) -> bool {
+    use crate::eligibility::Predicate::{NotLatestEditor, NotTheReviewer};
+    if spec.kind != crate::regions::CAR_KIND {
+        return false;
+    }
+    match step.eligibility.as_slice() {
+        [NotLatestEditor] => {
+            matches!(step.title.as_str(), "review" | "landed-review")
+                && step
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.profile == crate::eligibility::REVIEWER)
+        }
+        [NotLatestEditor, NotTheReviewer] | [NotTheReviewer, NotLatestEditor] => {
+            step.title == crate::eligibility::RELEASE_STEP
+        }
+        _ => false,
+    }
+}
+
 /// One viability failure. `step` is the offending step slug (empty
 /// for whole-Workflow structural failures).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,13 +136,20 @@ impl std::fmt::Display for WorkflowLintError {
 /// spec before any station row is seeded. Every publish door judges it,
 /// through [`gate_active_at`].
 pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<WorkflowLintError> {
-    validate_workflow_against(spec, registry, None)
+    validate_workflow_against(spec, registry, None, ReturnContractCheck::Prospective)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnContractCheck {
+    Historical,
+    Prospective,
 }
 
 fn validate_workflow_against(
     spec: &WorkflowSpec,
     registry: &StepRegistry,
     stations: Option<&[StationSpec]>,
+    return_check: ReturnContractCheck,
 ) -> Vec<WorkflowLintError> {
     let mut errs = Vec::new();
     // The same inert reader serves authoring and every publication door.
@@ -124,9 +157,34 @@ fn validate_workflow_against(
     if let Err(why) = crate::packet_translation::declaration::read(spec, registry) {
         errs.push(err(spec, "", why));
     }
+    check_station_return_contract(spec, return_check, &mut errs);
     // Phase 0 — metadata default value shapes.
     for step in &spec.steps {
         check_field_types_are_known(spec, step, &mut errs);
+        let parent_route_wait = crate::station_returns::HELD_FOR_PARENT_ROUTE;
+        if step.metadata_defaults.get(parent_route_wait).is_some() {
+            errs.push(err(
+                spec,
+                &step.title,
+                format!(
+                    "{parent_route_wait} is written by the station return transaction and cannot be a metadata default"
+                ),
+            ));
+        }
+        if step
+            .metadata_defaults
+            .get(crate::eligibility::WORKFLOW_KEY)
+            .is_some()
+        {
+            errs.push(err(
+                spec,
+                &step.title,
+                "eligibility must be authored on the step, not in metadata_defaults",
+            ));
+        }
+        if !step.eligibility.is_empty() && !eligibility_has_a_judge(spec, step) {
+            errs.push(err(spec, &step.title, "eligibility currently supports one not-latest-editor predicate on a car review with the reviewer profile, or not-latest-editor with not-the-reviewer on a car's release step"));
+        }
         if let Some(bill) = &step.resources
             && let Err(why) = bill.validate()
         {
@@ -161,6 +219,7 @@ fn validate_workflow_against(
     }
     if let Some(stations) = stations {
         check_owner_is_a_standing_station(spec, stations, &mut errs);
+        check_steps_stand_in_the_owners_subtree(spec, stations, &mut errs);
     }
     // Phase 8 — an agent block is runnable.
     for step in &spec.steps {
@@ -377,13 +436,31 @@ fn check_owner_is_a_standing_station(
     }
 }
 
+/// Phase 7, where a step stands: its `at` is an active station inside
+/// the subtree of the row's owner (docs/design/station-tree.md §8 rule 3:
+/// moving a protocol re-validates its steps against the new subtree). The
+/// judgement is [`crate::station_tree::placement_failures`]', which until
+/// backlog baac0b65 only a test over the platform bundle asked, so a row
+/// edited and published live could place a step where the claim door
+/// resolves no station.
+fn check_steps_stand_in_the_owners_subtree(
+    spec: &WorkflowSpec,
+    stations: &[StationSpec],
+    errs: &mut Vec<WorkflowLintError>,
+) {
+    for (step, why) in crate::station_tree::placement_failures(spec, stations, None) {
+        errs.push(err(spec, &step, why));
+    }
+}
+
 /// Whether `spec` names a station anywhere this lint judges — a
-/// `station` audience on a step, or an `owner`. A door with no station
-/// roster refuses exactly these (no evidence is not a pass) and judges
-/// every other spec as it always has: one that names no station makes
-/// no claim a roster could refute.
+/// `station` audience on a step, the `at` one stands at, or an `owner`.
+/// A door with no station roster refuses exactly these (no evidence is
+/// not a pass) and judges every other spec as it always has: one that
+/// names no station makes no claim a roster could refute.
 pub fn names_a_station(spec: &WorkflowSpec) -> bool {
     crate::station_tree::protocol_owner(spec).is_some()
+        || crate::station_tree::places_a_step(spec)
         || spec
             .steps
             .iter()
@@ -594,8 +671,9 @@ pub fn gate_active(spec: &WorkflowSpec) -> Result<(), Vec<WorkflowLintError>> {
 }
 
 /// [`gate_active`] judged against the ACTIVE station rows as well: a
-/// `station` audience must name one, and an `owner` must be an active
-/// standing one (backlog e9bb77b3). What every publish door and the
+/// `station` audience must name one, an `owner` must be an active
+/// standing one (backlog e9bb77b3), and a step's `at` must stand in that
+/// owner's subtree (backlog baac0b65). What every publish door and the
 /// editor's dry run call when they hold the station registry, and what
 /// `boss tenant check` calls over the platform station bundle. `stations`
 /// may carry retired rows; only active ones answer.
@@ -621,7 +699,8 @@ fn gate_active_against(
     registry: &StepRegistry,
     stations: Option<&[StationSpec]>,
 ) -> Result<(), Vec<WorkflowLintError>> {
-    let mut errs = validate_workflow_against(spec, registry, stations);
+    let mut errs =
+        validate_workflow_against(spec, registry, stations, ReturnContractCheck::Prospective);
     errs.extend(scratch_binding_problems(spec));
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -631,13 +710,24 @@ pub(crate) fn gate_viability_at(
     spec: &WorkflowSpec,
     stations: Option<&[StationSpec]>,
 ) -> Result<(), Vec<WorkflowLintError>> {
-    let errs = validate_workflow_against(spec, &StepRegistry::v1(), stations);
+    let errs = validate_workflow_against(
+        spec,
+        &StepRegistry::v1(),
+        stations,
+        ReturnContractCheck::Historical,
+    );
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 /// Apply only to prospective publication. Historically pinned specs
 /// and exact replays keep the declaration recorded with their version.
-pub(crate) fn scratch_binding_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
+pub(crate) fn new_durable_declaration_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
+    let mut problems = scratch_binding_problems(spec);
+    check_station_return_contract(spec, ReturnContractCheck::Prospective, &mut problems);
+    problems
+}
+
+fn scratch_binding_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
     let mut problems = Vec::new();
     for declaration in ["immutable_fields", "guarded_fields"] {
         let Some(fields) = spec.metadata_schema[declaration].as_array() else {
@@ -680,6 +770,118 @@ fn err(spec: &WorkflowSpec, step: &str, reason: impl Into<String>) -> WorkflowLi
         step: step.to_string(),
         reason: reason.into(),
     }
+}
+
+fn check_station_return_contract(
+    spec: &WorkflowSpec,
+    return_check: ReturnContractCheck,
+    errs: &mut Vec<WorkflowLintError>,
+) {
+    use crate::station_frames::{AT_STATION, hand_off_guarantees_return_field};
+
+    let contract = match crate::station_returns::ReturnContract::read(spec) {
+        Ok(Some(contract)) => contract,
+        Ok(None) => return,
+        Err(why) => {
+            errs.push(err(spec, "", why));
+            return;
+        }
+    };
+    // The writer honours only what this reads; a declaration it would
+    // refuse is refused here, and credits nothing.
+    let outputs = match crate::station_returns::packet_outputs(spec, &contract) {
+        Ok(outputs) => outputs.unwrap_or_default(),
+        Err(why) => {
+            errs.push(err(spec, "", why));
+            Vec::new()
+        }
+    };
+    for step in &spec.steps {
+        let Some(terminal) = &step.terminal else {
+            continue;
+        };
+        let Some(outcome) = contract
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.outcome == terminal.outcome)
+        else {
+            errs.push(err(
+                spec,
+                &step.title,
+                format!(
+                    "metadata.returns does not declare terminal outcome `{}`",
+                    terminal.outcome
+                ),
+            ));
+            continue;
+        };
+        // A required field on a completed step belongs to that step, not
+        // to the packet: it reaches the packet only through a declared
+        // packet output, which the frame's pop writes from its producer.
+        // That is a guarantee only when this terminal cannot be reached
+        // without the producer COMPLETING (dbcc0fed, D9(b)) and that
+        // completion supplies the field at its declared type.
+        let completed = completed_before(spec, step);
+        for field in &outcome.required_fields {
+            let guaranteed = outputs.iter().any(|output| {
+                &output.packet_field == field
+                    && completed.contains(output.producer.title.as_str())
+                    && (return_check == ReturnContractCheck::Historical
+                        || output.producer.kind != AT_STATION
+                        || hand_off_guarantees_return_field(output.field))
+            });
+            if !guaranteed {
+                errs.push(err(
+                    spec,
+                    &step.title,
+                    format!(
+                        "metadata.returns requires packet field `{field}` without a guaranteed \
+                         packet output: no metadata.packet_outputs entry copies it from a required \
+                         field a step must supply before this terminal completes; at-station \
+                         completion supplies only compatible returned, frame_id and returned_at fields"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// `step` and every step that must have COMPLETED before it can be
+/// ready: the `steps.<slug>.done` conjuncts of its `ready_when` (`done`
+/// reads completed, never skipped), closed over those steps' own.
+/// Deliberately syntactic and conservative: a disjunction, a negation,
+/// or any other test guarantees nothing, so a shape this cannot prove
+/// leaves the field named rather than credited.
+fn completed_before<'a>(spec: &'a WorkflowSpec, step: &'a StepSpec) -> HashSet<&'a str> {
+    fn required_done(expr: &boss_expr::Expr, out: &mut Vec<String>) {
+        match expr {
+            boss_expr::Expr::BinaryOp(boss_expr::BinaryOp::And, left, right) => {
+                required_done(left, out);
+                required_done(right, out);
+            }
+            boss_expr::Expr::Identifier(path)
+                if path.len() == 3 && path[0] == "steps" && path[2] == "done" =>
+            {
+                out.push(path[1].clone());
+            }
+            _ => {}
+        }
+    }
+    let by_title: HashMap<&str, &StepSpec> =
+        spec.steps.iter().map(|s| (s.title.as_str(), s)).collect();
+    let mut seen = HashSet::new();
+    let mut stack = vec![step];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current.title.as_str()) {
+            continue;
+        }
+        let mut slugs = Vec::new();
+        if let Ok(expr) = boss_expr::parse(&current.ready_when) {
+            required_done(&expr, &mut slugs);
+        }
+        stack.extend(slugs.iter().filter_map(|slug| by_title.get(slug.as_str())));
+    }
+    seen
 }
 
 // ---------------------------------------------------------------------------
@@ -1853,6 +2055,20 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_default_cannot_supply_parent_route_wait_evidence() {
+        let mut spec = viable_spec("returning-frame");
+        spec.steps[1].metadata_defaults = json!({"held_for_parent_route": null});
+
+        let problems = validate_workflow(&spec, &StepRegistry::v1());
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.reason.contains("held_for_parent_route")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn publishing_reserves_scratch_against_durable_bindings() {
         for field in ["immutable_fields", "guarded_fields"] {
             let mut spec = viable_spec("scratch-binding");
@@ -2101,6 +2317,161 @@ mod tests {
             model: "opus-5[1m]".into(),
             budget_usd: 5.0,
             effort: crate::agent_spec::Effort::High,
+        }
+    }
+
+    #[test]
+    fn workflow_review_eligibility_is_projected_only_from_the_authored_field() {
+        let mut authored = serde_json::to_value(viable_spec(crate::regions::CAR_KIND)).unwrap();
+        authored["steps"][1]["title"] = json!("review");
+        authored["steps"][1]["agent"] = serde_json::to_value(crate::agent_spec::AgentSpec {
+            profile: "reviewer".into(),
+            ..builder()
+        })
+        .unwrap();
+        authored["steps"][1]["eligibility"] = json!(["not-latest-editor"]);
+        let spec: WorkflowSpec = serde_json::from_value(authored.clone()).unwrap();
+        let projected =
+            crate::registry::merge_metadata(&json!({"eligibility": ["invented"]}), &spec.steps[1]);
+        assert_eq!(
+            projected.get("eligibility"),
+            Some(&json!(["not-latest-editor"]))
+        );
+        let mut undeclared = projected.clone();
+        undeclared.as_object_mut().unwrap().remove("eligibility");
+        assert_eq!(
+            crate::step_metadata_write::protocol_keys_changed(&projected, &undeclared),
+            ["eligibility"]
+        );
+        let mut review = boss_core::job::Step::new(Default::default(), "task", "review", 1);
+        review.metadata = json!({"eligibility": projected["eligibility"]});
+        assert!(crate::eligibility::is_review(&review));
+        authored["steps"][1]["eligibility"] = json!(["not-implemented"]);
+        assert!(serde_json::from_value::<WorkflowSpec>(authored).is_err());
+    }
+
+    #[test]
+    fn workflow_review_eligibility_requires_an_existing_review_judge() {
+        let mut authored = serde_json::to_value(viable_spec("example")).unwrap();
+        authored["steps"][1]["eligibility"] = json!(["not-latest-editor"]);
+        let spec: WorkflowSpec = serde_json::from_value(authored).unwrap();
+        assert!(
+            validate_workflow(&spec, &StepRegistry::v1())
+                .iter()
+                .any(|problem| problem.reason.contains("eligibility"))
+        );
+    }
+
+    /// A car's `release` step may declare `not-the-reviewer` beside
+    /// `not-latest-editor` (design efb0e44d D1/D4, the declaration car 4's
+    /// release step carries). Nowhere else, and never alone: a review
+    /// cannot exclude its own reviewer, and a release that admitted the
+    /// latest editor would widen who may release.
+    #[test]
+    fn not_the_reviewer_is_declared_only_on_a_cars_release_beside_the_editor_rule() {
+        let eligibility_problems = |kind: &str, title: &str, predicates: Value| {
+            let mut authored = serde_json::to_value(viable_spec(kind)).unwrap();
+            authored["steps"][1]["title"] = json!(title);
+            authored["steps"][1]["eligibility"] = predicates;
+            let spec: WorkflowSpec = serde_json::from_value(authored).unwrap();
+            validate_workflow(&spec, &StepRegistry::v1())
+                .into_iter()
+                .filter(|problem| problem.reason.contains("eligibility"))
+                .count()
+        };
+        let car = crate::regions::CAR_KIND;
+        let both = json!(["not-latest-editor", "not-the-reviewer"]);
+        assert_eq!(eligibility_problems(car, "release", both.clone()), 0);
+        assert_eq!(
+            eligibility_problems(
+                car,
+                "release",
+                json!(["not-the-reviewer", "not-latest-editor"])
+            ),
+            0
+        );
+        for (kind, title, predicates) in [
+            (car, "release", json!(["not-the-reviewer"])),
+            (car, "release", json!(["not-latest-editor"])),
+            (
+                car,
+                "release",
+                json!(["not-the-reviewer", "not-the-reviewer"]),
+            ),
+            (car, "review", both.clone()),
+            (car, "finish", both.clone()),
+            ("example", "release", both.clone()),
+        ] {
+            assert_eq!(
+                eligibility_problems(kind, title, predicates.clone()),
+                1,
+                "{kind} {title} {predicates}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_review_eligibility_round_trips_through_the_row_loader() {
+        let source = include_str!("../../../../infra/platform/workflows/ship-a-change.toml");
+        let configured = source.replacen(
+            "title = \"review\"",
+            "title = \"review\"\neligibility = [\"not-latest-editor\"]",
+            1,
+        );
+        let specs = crate::seed_loader::parse_workflows(&configured, "platform", "<test>").unwrap();
+        let spec = serde_json::to_value(&specs[0]).unwrap();
+        let review = spec["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["title"] == "review")
+            .unwrap();
+        assert_eq!(review["eligibility"], json!(["not-latest-editor"]));
+        let unsupported = configured.replace("not-latest-editor", "not-the-reviewer");
+        assert!(crate::seed_loader::parse_workflows(&unsupported, "platform", "<test>").is_err());
+    }
+
+    #[test]
+    fn workflow_review_eligibility_cannot_be_removed_by_an_unsigned_publish() {
+        let original = viable_spec(crate::regions::CAR_KIND);
+        let mut authored = serde_json::to_value(&original).unwrap();
+        authored["steps"][1]["eligibility"] = json!(["not-latest-editor"]);
+        let baseline: WorkflowSpec = serde_json::from_value(authored).unwrap();
+        let kind = &baseline.kind;
+        assert!(crate::publish_passkey::judge(kind, &[], &baseline, Ok(&[]), None).is_ok());
+        assert!(
+            crate::publish_passkey::judge(
+                kind,
+                std::slice::from_ref(&baseline),
+                &baseline,
+                Ok(&[]),
+                None
+            )
+            .is_ok()
+        );
+        let mut renamed = baseline.clone();
+        renamed.steps[1].title = "another-review".into();
+        for reduced in [original, renamed] {
+            let active = std::slice::from_ref(&baseline);
+            let err =
+                crate::publish_passkey::judge(kind, active, &reduced, Ok(&[]), None).unwrap_err();
+            assert!(err.to_string().contains("eligibility"), "{err}");
+            let mut signed = crate::publish_passkey::Signed {
+                packet: "test-approval".into(),
+                by: "test-approver".into(),
+                at: "test-time".into(),
+                live_version: baseline.version.to_string(),
+                spec: baseline.clone(),
+            };
+            assert!(
+                crate::publish_passkey::judge(kind, active, &reduced, Ok(&[]), Some(&signed))
+                    .is_err()
+            );
+            signed.spec = reduced.clone();
+            assert!(
+                crate::publish_passkey::judge(kind, active, &reduced, Ok(&[]), Some(&signed))
+                    .is_ok()
+            );
         }
     }
 
@@ -3203,6 +3574,197 @@ mod tests {
         boss_core::job::StepField {
             required: true,
             ..boss_core::job::StepField::new(name, "string")
+        }
+    }
+
+    #[test]
+    fn station_return_contract_allows_legacy_rows_and_declared_outcomes() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        let baseline = validate_workflow(&spec, &reg);
+        assert!(baseline.is_empty(), "{baseline:?}");
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "done", "required_fields": []}]
+        });
+        assert_eq!(validate_workflow(&spec, &reg), baseline);
+    }
+
+    #[test]
+    fn station_return_contract_names_the_terminal_with_an_undeclared_outcome() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "refused", "required_fields": []}]
+        });
+        assert!(
+            validate_workflow(&spec, &reg)
+                .iter()
+                .any(|e| e.step == "finish"
+                    && e.reason.contains("done")
+                    && e.reason.contains("returns"))
+        );
+    }
+
+    #[test]
+    fn station_return_contract_does_not_credit_step_metadata_as_packet_output() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        spec.steps[1].fields.push(required("result"));
+        spec.metadata["returns"] = json!({
+            "version": 1, "outcomes": [{"outcome": "done", "required_fields": ["result"]}]
+        });
+        assert!(
+            validate_workflow(&spec, &reg)
+                .iter()
+                .any(|e| e.step == "finish"
+                    && e.reason.contains("result")
+                    && e.reason.contains("packet"))
+        );
+    }
+
+    /// start → measure → finish, `done` requiring `return_output.verdict`,
+    /// which `metadata.packet_outputs` copies from `producer`'s required
+    /// `verdict`. `finish` becomes ready on `finish_ready_when`.
+    fn station_returning(producer: &str, finish_ready_when: &str) -> WorkflowSpec {
+        let mut spec = viable_spec("station-return");
+        spec.steps.insert(
+            1,
+            StepSpec {
+                title: "measure".into(),
+                kind: "task".into(),
+                ready_when: "steps.start.done".into(),
+                ..Default::default()
+            },
+        );
+        for step in &mut spec.steps[1..] {
+            step.fields.push(required("verdict"));
+        }
+        spec.steps[2].ready_when = finish_ready_when.into();
+        spec.metadata["returns"] = json!({
+            "version": 1,
+            "outcomes": [{"outcome": "done", "required_fields": ["return_output.verdict"]}]
+        });
+        spec.metadata["packet_outputs"] = json!([
+            {"step": producer, "field": "verdict", "packet_field": "return_output.verdict"}
+        ]);
+        spec
+    }
+
+    fn uncredited(spec: &WorkflowSpec) -> bool {
+        validate_workflow(spec, &StepRegistry::v1())
+            .iter()
+            .any(|e| {
+                e.step == "finish"
+                    && e.reason.contains("return_output.verdict")
+                    && e.reason.contains("without a guaranteed packet output")
+            })
+    }
+
+    /// THE GUARANTEE (dbcc0fed, design ac03ddee D9(b)): a contract field
+    /// is credited at publish when a declared packet output copies it
+    /// from a required field of a step the terminal cannot be reached
+    /// without COMPLETING — the terminal itself, or a step its
+    /// `ready_when` requires `done` (which reads completed, never
+    /// skipped), closed over those steps' own requirements.
+    #[test]
+    fn station_return_contract_credits_an_output_its_terminal_cannot_skip() {
+        let terminal = station_returning("finish", "steps.measure.done");
+        let errors = validate_workflow(&terminal, &StepRegistry::v1());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!uncredited(&station_returning(
+            "measure",
+            "steps.measure.done"
+        )));
+        assert!(!uncredited(&station_returning(
+            "measure",
+            "(steps.start.done AND steps.measure.done)"
+        )));
+        // `finish` needs measure done, and measure needed start done.
+        let mut upstream = station_returning("start", "steps.measure.done");
+        upstream.steps[0].fields.push(required("verdict"));
+        assert!(!uncredited(&upstream));
+    }
+
+    #[test]
+    fn station_return_contract_credits_only_evidence_written_by_a_handoff() {
+        let registry = StepRegistry::v1();
+        let mut spec = station_returning("measure", "steps.measure.done");
+        spec.steps[1].kind = crate::station_frames::AT_STATION.into();
+        spec.steps[1].metadata_defaults = json!({"station": "child"});
+        assert!(
+            uncredited(&spec),
+            "a hand-off's completion must not credit an authored field"
+        );
+
+        for (field, field_type) in [
+            ("returned", "string"),
+            ("frame_id", "non-empty-string"),
+            ("returned_at", "date-time"),
+        ] {
+            spec.steps[1].fields[0] = boss_core::job::StepField {
+                required: true,
+                ..boss_core::job::StepField::new(field, field_type)
+            };
+            spec.metadata["packet_outputs"][0]["field"] = json!(field);
+            let errors = validate_workflow(&spec, &registry);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        spec.steps[1].fields[0].field_type = "boolean".into();
+        assert!(uncredited(&spec));
+    }
+
+    /// A producer the terminal can be reached without is not a
+    /// guarantee: an alternative branch, an optional field, or a
+    /// declaration the writer would refuse each leave the field named.
+    #[test]
+    fn station_return_contract_names_a_field_a_reachable_path_leaves_empty() {
+        assert!(uncredited(&station_returning(
+            "measure",
+            "steps.start.done OR steps.measure.done"
+        )));
+        assert!(uncredited(&station_returning(
+            "measure",
+            "steps.start.done"
+        )));
+        assert!(uncredited(&station_returning(
+            "measure",
+            "steps.measure.metadata.verdict != \"\""
+        )));
+        let mut optional = station_returning("measure", "steps.measure.done");
+        optional.steps[1].fields[0].required = false;
+        assert!(uncredited(&optional));
+        let mut missing = station_returning("nowhere", "steps.measure.done");
+        assert!(uncredited(&missing));
+        missing.metadata["packet_outputs"] = json!([{"step": "measure"}]);
+        assert!(
+            validate_workflow(&missing, &StepRegistry::v1())
+                .iter()
+                .any(|e| e.step.is_empty() && e.reason.contains("metadata.packet_outputs"))
+        );
+    }
+
+    #[test]
+    fn station_return_contract_refuses_malformed_metadata() {
+        let reg = StepRegistry::v1();
+        let mut spec = viable_spec("station-return");
+        for invalid in [
+            Value::Null,
+            json!({"version": 0, "outcomes": [{"outcome": "completed"}]}),
+            json!({"version": 1, "outcomes": []}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed"}, {"outcome": "completed"}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "required_fields": ["result", "result"]}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "required_fields": ["scratch.result"]}]}),
+            json!({"version": 1, "outcomes": [{"outcome": "completed", "fields": ["result"]}]}),
+        ] {
+            spec.metadata["returns"] = invalid;
+            assert!(
+                validate_workflow(&spec, &reg)
+                    .iter()
+                    .any(|e| e.step.is_empty() && e.reason.contains("metadata.returns")),
+                "accepted {}",
+                spec.metadata["returns"],
+            );
         }
     }
 

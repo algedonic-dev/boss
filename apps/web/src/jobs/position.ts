@@ -5,6 +5,7 @@
 // fleet aggregate groups server-side — spec_slug with the title as
 // the pre-migration-100 fallback — or the client's item lists and
 // the server's depth badges disagree about which node a Job is on.
+import { priorityRankOr } from './priority';
 import type { ListedJob, ListedStep } from './types';
 
 // Typed on the LISTED shape (backlog ea80b5fd): a position reads a
@@ -55,15 +56,9 @@ export function standingOf(j: Stepped<ListedStep>): string | null {
   return current && pos ? standingAt(pos, current.status) : null;
 }
 
-const PRIORITY_ORDER: Record<string, number> = {
-  emergency: 0,
-  urgent: 1,
-  standard: 2,
-  scheduled: 3,
-};
-
 /// Group Jobs by their position, each list priority-first then
-/// oldest-first — the queue order a triager works in.
+/// oldest-first — the queue order a triager works in. A missing or
+/// unknown priority sorts as standard (the web's reader, `./priority`).
 export function groupByPosition<J extends ListedJob>(jobs: ReadonlyArray<J>): Map<string, J[]> {
   const out = new Map<string, J[]>();
   for (const j of jobs) {
@@ -74,8 +69,7 @@ export function groupByPosition<J extends ListedJob>(jobs: ReadonlyArray<J>): Ma
   for (const list of out.values()) {
     list.sort(
       (a, b) =>
-        (PRIORITY_ORDER[a.priority ?? 'standard'] ?? 2) -
-          (PRIORITY_ORDER[b.priority ?? 'standard'] ?? 2) ||
+        priorityRankOr(a.priority, 'standard') - priorityRankOr(b.priority, 'standard') ||
         String(a.opened_on ?? '').localeCompare(String(b.opened_on ?? '')),
     );
   }

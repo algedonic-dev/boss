@@ -121,9 +121,13 @@ impl ProductsProduce {
                 "GET {url} returned {status}: {body}"
             )));
         }
-        resp.json()
+        let body = resp
+            .json()
             .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))
+            .map_err(|e| HandlerError::Downstream(format!("GET {url} not JSON: {e}")))?;
+        // A body that is not a job is a bad answer, not a job to
+        // judge (backlog 602640e1).
+        super::common::row_or_refuse(body, &format!("GET {url}")).map_err(HandlerError::Downstream)
     }
 
     /// `drain-actual-wip` (default). The WIP this produce step should
@@ -301,6 +305,7 @@ impl ProductsProduce {
 
     /// The inventory item's weighted-average unit cost (the price the
     /// restock POs actually paid). 0 when the SKU/field is absent.
+    /// Propagate a failed read so production retries before posting costs.
     async fn avg_cost_cents(&self, sku: &str) -> Result<i64, HandlerError> {
         let url = format!(
             "{}/api/inventory/items/{}",
@@ -315,9 +320,14 @@ impl ProductsProduce {
             .send()
             .await
             .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
-        if !resp.status().is_success() {
-            // Unknown SKU → no cost contribution (don't fail the brew).
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(0);
+        }
+        if !status.is_success() {
+            return Err(HandlerError::Downstream(format!(
+                "GET {url} returned {status}"
+            )));
         }
         let item: Value = resp
             .json()
@@ -701,6 +711,73 @@ fn line_total_allocation(items: &[ProducedProduct], cost: i64) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::listing_stub;
+
+    const ITEM_DETAIL: &str = "/api/inventory/items/MATERIAL-1";
+
+    async fn produce_fixture(
+        unit_cost_cents: Option<i64>,
+    ) -> (listing_stub::Stub, InvocationContext) {
+        let metadata = json!({
+            "parts_consumed": [{ "part_sku": "MATERIAL-1", "qty": 2 }],
+            "produces_products": [{ "sku": "PRODUCT-1", "qty": 2, "location_id": "fg" }],
+        });
+        let mut answers = vec![(
+            "/api/jobs/production-1",
+            json!({
+                "id": "production-1",
+                "steps": [{ "id": "package", "kind": "production-produce", "metadata": metadata }],
+            }),
+        )];
+        if let Some(cost) = unit_cost_cents {
+            answers.push((ITEM_DETAIL, json!({ "avg_cost_cents": cost })));
+        }
+        let stub = listing_stub::serve(answers).await;
+        let ctx = InvocationContext {
+            rule_name: "produce".into(),
+            triggering_event_id: "event-1".into(),
+            triggering_topic: "step.done.production-produce".into(),
+            event_payload: json!({
+                "job_id": "production-1", "step_id": "package", "kind": "production-produce",
+                "metadata": metadata,
+            }),
+            event_timestamp: None,
+        };
+        (stub, ctx)
+    }
+
+    #[tokio::test]
+    async fn unavailable_inventory_cost_prevents_production_write() {
+        let (stub, ctx) = produce_fixture(None).await;
+        stub.refuse("GET /api/inventory/items/MATERIAL-1");
+        let handler = ProductsProduce::new(&stub.base, &stub.base, &stub.base, &stub.base);
+        let result = handler.invoke(&[], &ctx).await;
+
+        assert_eq!(stub.read_count(ITEM_DETAIL), 1);
+        assert!(stub.writes().is_empty(), "writes: {:?}", stub.writes());
+        assert!(
+            matches!(&result, Err(HandlerError::Downstream(message)) if message.contains("503")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_cost_is_posted_and_a_missing_item_contributes_zero() {
+        for (unit_cost, expected_total) in [(Some(500), 1000), (None, 0)] {
+            let (stub, ctx) = produce_fixture(unit_cost).await;
+            let handler = ProductsProduce::new(&stub.base, &stub.base, &stub.base, &stub.base);
+            handler.invoke(&[], &ctx).await.unwrap();
+
+            assert_eq!(stub.read_count(ITEM_DETAIL), 1);
+            let writes = stub.sent();
+            assert_eq!(writes.len(), 1, "{writes:?}");
+            assert_eq!(
+                writes[0].0,
+                "POST /api/products/PRODUCT-1/inventory/produce"
+            );
+            assert_eq!(writes[0].1["total_cost_cents"], json!(expected_total));
+        }
+    }
 
     #[test]
     fn keg_volume_parses_bbl_fractions() {

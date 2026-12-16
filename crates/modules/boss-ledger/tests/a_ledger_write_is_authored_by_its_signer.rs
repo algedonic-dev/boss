@@ -32,6 +32,13 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[allow(dead_code)]
+#[path = "support/reopening.rs"]
+mod reopening;
+#[allow(dead_code)]
+#[path = "support/year_close.rs"]
+mod year_close;
+
 fn build_router(db: &TestDb) -> Router {
     router(LedgerApiState {
         pool: db.pool.clone(),
@@ -50,8 +57,18 @@ async fn post_as(
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
+    send_as(build_router(db), "POST", signer, path, body).await
+}
+
+async fn send_as(
+    app: Router,
+    method: &str,
+    signer: Option<&str>,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let mut req = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header("content-type", "application/json");
     if let Some(id) = signer {
@@ -65,7 +82,7 @@ async fn post_as(
         });
         req = req.header("x-boss-user", user.to_string());
     }
-    let resp = build_router(db)
+    let resp = app
         .oneshot(req.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
@@ -142,6 +159,22 @@ async fn create_year(db: &TestDb, year: i32) -> String {
     .await;
     assert_eq!(status, StatusCode::OK, "create period: {body}");
     body["id"].as_str().expect("period id").to_string()
+}
+
+/// A March in `year`: `/lock` closes months only, and a year closes
+/// through its reviewed packet (review B1 of car 84767b8b).
+async fn create_month(db: &TestDb, year: i32) -> String {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gl_periods (id, kind, starts_on, ends_on, status) \
+         VALUES ($1, 'month', make_date($2, 3, 1), make_date($2, 3, 31), 'open')",
+    )
+    .bind(id)
+    .bind(year)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id.to_string()
 }
 
 /// Revenue inside `year`, so the yearly close has something to close.
@@ -314,7 +347,7 @@ async fn a_cogs_post_naming_another_author_is_refused_and_writes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_period_lock_is_recorded_as_its_signer() {
     let db = TestDb::new().await;
-    let id = create_year(&db, 2097).await;
+    let id = create_month(&db, 2097).await;
     let (status, body) = post_as(
         &db,
         Some("emp-cfo"),
@@ -342,7 +375,7 @@ async fn a_period_lock_is_recorded_as_its_signer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_period_lock_naming_another_locker_is_refused_and_leaves_it_open() {
     let db = TestDb::new().await;
-    let id = create_year(&db, 2096).await;
+    let id = create_month(&db, 2096).await;
     let (status, body) = post_as(
         &db,
         Some("emp-cfo"),
@@ -379,11 +412,34 @@ async fn a_yearly_close_is_recorded_as_its_signer() {
     let db = TestDb::new().await;
     let id = create_year(&db, 2094).await;
     book_revenue(&db, 2094).await;
-    let (status, body) = post_as(
-        &db,
+    // The close posts only on the founder's sign-off of its preview
+    // (backlog d1ba720a); the closer is still the signer.
+    let (status, shown) = send_as(
+        build_router(&db),
+        "GET",
+        Some("emp-cfo"),
+        &format!("/api/ledger/periods/{id}/close-preview"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preview: {shown}");
+    let step = year_close::decision(&shown);
+    let reviewed = boss_ledger::http::router_with(
+        LedgerApiState {
+            pool: db.pool.clone(),
+            publisher: None,
+            clock: Arc::new(boss_clock_client::WallClockClient),
+            policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+        },
+        Arc::new(boss_ledger::financial_accounts::InMemoryFinancialAccounts::default()),
+        Arc::new(reopening::Memory(step.clone())),
+    );
+    let (status, body) = send_as(
+        reviewed,
+        "POST",
         Some("emp-cfo"),
         &format!("/api/ledger/periods/{id}/close"),
-        json!({}),
+        year_close::naming(&step, json!({})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "close: {body}");

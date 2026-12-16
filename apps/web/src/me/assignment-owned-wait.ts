@@ -2,6 +2,9 @@
 // preserving the proof's assignee (owned_wait_queue::route, 09001f5a).
 // The HTTP projection also carries the words on sibling steps of that
 // car: metadata alone must not turn those into routed proof work.
+// It also routes a held car's open review to the person its release is
+// reserved for, with the release's facts under `release` (ee9a627a): the
+// review stays its reviewer's, so the page offers no step action on it.
 import { isWorldOwner, nonBlankProofString, proofString } from '../it/yard/proof-strings';
 
 export type AssignmentOwnedWait = Readonly<{ owner: string; on: string; car: string }>;
@@ -28,6 +31,11 @@ export function assignmentWait(row: WaitRow): AssignmentOwnedWait | null {
 }
 
 export function routedOwnedWait(row: WaitRow): AssignmentOwnedWait | null {
-  return row.step.status === 'ready' && row.step.spec_slug === 'proven'
-    ? assignmentWait(row) : null;
+  const proof = row.step.status === 'ready' && row.step.spec_slug === 'proven';
+  return proof || isReservedRelease(row) ? assignmentWait(row) : null;
+}
+
+function isReservedRelease(row: WaitRow): boolean {
+  const release = (row.owned_wait as Readonly<{ release?: unknown }> | null | undefined)?.release;
+  return row.step.spec_slug === 'review' && typeof release === 'object' && release !== null;
 }

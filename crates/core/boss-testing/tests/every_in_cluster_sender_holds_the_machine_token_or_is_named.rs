@@ -36,6 +36,13 @@
 //! into a pod that does not run the image. The dev pod's two holders run
 //! the checkout's own copy and are named for it.
 //!
+//! A SENDER WITH ITS OWN CREDENTIAL (backlog 7bfa8db1, 2026-12-16). The
+//! factory observer must hold nothing the executors it attests hold, the
+//! estate token included (design 89530c55); the jobs machine gate admits
+//! the observer's own credential on its three operations instead. Such a
+//! sender is named in OWN_CREDENTIAL_SENDERS with the Secret it presents
+//! from: it must mount that Secret read-only and must NOT mount the token.
+//!
 //! WHAT IT ALSO HOLDS, because the grants of 2026-10-07 were conditional:
 //!   * the dev pod: the sidecar's mount is the sidecar's — the `dev`
 //!     container, where agents run, mounts exactly what it mounted
@@ -112,6 +119,23 @@ const READER_FROM_THE_CHECKOUT: &[(&str, &str, &str)] = &[
 /// Senders that hold NO token, and why: (file, container, reason). A
 /// row here is a caller the enforce flip refuses, by decision.
 const NOT_HOLDERS: &[(&str, &str, &str)] = &[];
+
+/// Senders that present a credential of their OWN, which the machine gate
+/// admits through a `CredentialDoor` on that credential's operations
+/// alone, and which must NOT hold the estate token: (file, container, the
+/// Secret they present from, why). Unlike a NOT_HOLDERS row, the enforce
+/// flip does not refuse them — and like one, mounting the token is a
+/// finding, because the point of their credential is that they hold
+/// nothing every agent door holds.
+const OWN_CREDENTIAL_SENDERS: &[(&str, &str, &str, &str)] = &[(
+    "boss-factory-observer.yaml",
+    "observer",
+    "lifecycle-observer-credential",
+    "the factory-loop lifecycle observer must be isolated from every root it attests, and \
+     every agent door, the executor's own among them, holds the estate token (design \
+     89530c55); the jobs machine gate admits its observer credential, presented alone, on \
+     the observer's three operations (boss_jobs::observer_credential::opens, backlog 7bfa8db1)",
+)];
 
 struct Container<'a> {
     file: &'a str,
@@ -293,6 +317,33 @@ fn findings(files: &BTreeMap<String, String>, not_holders: &[(&str, &str, &str)]
             continue;
         }
         senders += 1;
+        let own = OWN_CREDENTIAL_SENDERS
+            .iter()
+            .find(|(f, n, _, _)| *f == c.file && *n == c.name);
+        if let Some((_, _, secret, _)) = own {
+            if !held.is_empty() {
+                out.push(format!(
+                    "{}: OWN_CREDENTIAL_SENDERS says it presents its own credential and must not \
+                     hold the token, and it mounts {SECRET}",
+                    c.at()
+                ));
+            }
+            let presents = c.mounts().iter().any(|m| {
+                c.volume(text(m, "name"))
+                    .and_then(|v| v.path(&["secret", "secretName"]))
+                    .and_then(Node::str)
+                    == Some(*secret)
+                    && m.get("readOnly").and_then(yaml_bool) == Some(true)
+            });
+            if !presents {
+                out.push(format!(
+                    "{}: OWN_CREDENTIAL_SENDERS says it presents Secret {secret}, and it mounts \
+                     no read-only volume of it — every request it sends goes bare",
+                    c.at()
+                ));
+            }
+            continue;
+        }
         if held.is_empty() {
             if !c.listed(not_holders) {
                 out.push(format!(
@@ -383,6 +434,14 @@ fn findings(files: &BTreeMap<String, String>, not_holders: &[(&str, &str, &str)]
                 println!("stale: NOT_HOLDERS names {file} `{container}`, which sends to no gated host now ({why})");
             }
             Some(_) => {}
+        }
+    }
+    for (file, container, _, why) in OWN_CREDENTIAL_SENDERS {
+        if !all.iter().any(|c| c.file == *file && c.name == *container) {
+            out.push(format!(
+                "OWN_CREDENTIAL_SENDERS names {file} container `{container}`, which is gone \
+                 ({why}) — drop the row"
+            ));
         }
     }
     assert!(
@@ -496,6 +555,45 @@ fn a_holder_that_holds_it_wrongly_is_refused() {
         "            - name: tools\n              image: 10.20.0.15:3000/david/boss-ci:rust1.96\n",
     );
     refused(&files, "has no reader from the boss image");
+}
+
+#[test]
+fn an_own_credential_sender_holds_its_own_credential_and_not_the_token() {
+    const OBSERVER: &str = "boss-factory-observer.yaml";
+    const MOUNT: &str = "            - {name: observer-credential, mountPath: /etc/boss/observer-credential, readOnly: true}\n";
+    // Given the estate token beside its own: refused.
+    let mut files = edited(
+        OBSERVER,
+        MOUNT,
+        &format!(
+            "{MOUNT}            - {{name: machine-token, mountPath: /etc/boss/machine-token, readOnly: true}}\n"
+        ),
+    );
+    let text = files.get_mut(OBSERVER).unwrap();
+    assert!(
+        text.contains("      volumes:\n"),
+        "{OBSERVER} declares its volumes"
+    );
+    *text = text.replacen(
+        "      volumes:\n",
+        "      volumes:\n        - name: machine-token\n          secret: {secretName: boss-machine-token, optional: true}\n",
+        1,
+    );
+    refused(
+        &files,
+        "boss-factory-observer.yaml (Deployment factory-observer) container `observer`: \
+         OWN_CREDENTIAL_SENDERS says it presents its own credential and must not hold the token",
+    );
+    // Without its own credential's mount: refused, not passed as a sender
+    // that holds nothing.
+    let files = edited(OBSERVER, MOUNT, "");
+    refused(&files, "mounts no read-only volume of it");
+    let files = edited(
+        OBSERVER,
+        MOUNT,
+        "            - {name: observer-credential, mountPath: /etc/boss/observer-credential}\n",
+    );
+    refused(&files, "mounts no read-only volume of it");
 }
 
 #[test]

@@ -112,6 +112,23 @@ fn no_commit_is_rewritten_after_the_receipt() {
     }
 }
 
+/// The checkout names no seat, so rule 5 must send the builder to the
+/// identity its own receipt printed, and must itself name no seat.
+#[test]
+fn a_commit_takes_the_identity_the_receipt_printed() {
+    let five = rule(&rules(), 5);
+    for want in ["`GIT_AUTHOR_*`", "`GIT_COMMITTER_*`", "`--started` printed"] {
+        assert!(
+            five.contains(want),
+            "rule 5 of {RULES} must say `{want}` (backlog a053a052): {five}"
+        );
+    }
+    assert!(
+        !five.contains("@algedonic.dev"),
+        "rule 5 of {RULES} must name no seat's address (backlog a053a052): {five}"
+    );
+}
+
 /// Rule 5's recovery, run against git exactly as written, must put the
 /// worker-bound head back into HEAD's ancestry — the condition
 /// `infra/dev/dev-build.py` admits on (`merge-base --is-ancestor synced

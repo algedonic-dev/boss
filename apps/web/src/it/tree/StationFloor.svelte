@@ -5,9 +5,9 @@
   // station-floor.ts's; this file owns the strokes, the reads it adds to
   // the page's, the live events stream and the clock.
   //
-  // THE READS IT ADDS: each drawn part's queue (GET
-  // /api/stations/{name}/queue — only parts the load says hold a packet,
-  // and parts with stations of their own), the flow (GET
+  // THE READS IT ADDS: each drawn part's queue in summary (GET
+  // /api/stations/{name}/queue/summary — only parts the load says hold a
+  // packet, and parts with stations of their own), the flow (GET
   // /api/stations/flow), and the live events stream (GET
   // /api/events/stream). The tree, the load and the claims are the page's,
   // handed in, and `refresh` asks the page to take its claims and load
@@ -20,6 +20,7 @@
   // puts it, gliding there because a token is keyed by its packet. Nothing
   // replays: a page opened after a move never shows it, and a stream the
   // browser gave up says so and moves nothing.
+  import { untrack } from 'svelte';
   import { navigate } from '../../router';
   import { fetchRemote, type Remote } from '../../data/remote';
   import { safeLinkHref } from '@boss/web-kit/links';
@@ -27,7 +28,7 @@
   import type { PageClaims } from './station-page';
   import { subtree, type StationTree } from './station-tree';
   import {
-    AGE_BANDS, STILL_BOUND, admitOutbound, floorModel, parseFloorEvent, parseQueue, queuesToRead,
+    STILL_DEFAULT, admitOutbound, boundWords, floorModel, keepAsked, parseFloorEvent, parseQueue, partsOf, queuePath, queuesToRead,
     type Feed, type OutboundRow, type QueueRead,
   } from './station-floor';
   import LocalUtc from './LocalUtc.svelte';
@@ -62,14 +63,17 @@
 
   // Each part's queue, once the load says which hold a packet. A re-read
   // keeps the last answer drawn until the new one lands, so a token
-  // glides rather than blinking out.
+  // glides rather than blinking out; a part no longer read drops its
+  // last answer, so nothing that left stays drawn.
   const toRead = $derived(queuesToRead(tree, station, load).join('\n'));
   $effect(() => {
     void generation;
     const names = toRead === '' ? [] : toRead.split('\n');
+    const parts = untrack(() => partsOf(tree, station).length);
     let gone = false;
+    untrack(() => { queues = keepAsked(queues, names); });
     for (const n of names) {
-      void fetchRemote(`/api/stations/${encodeURIComponent(n)}/queue`, parseQueue).then((r) => {
+      void fetchRemote(queuePath(n, parts), parseQueue).then((r) => {
         if (gone) return;
         const next = new Map(queues);
         next.set(n, r);
@@ -144,7 +148,6 @@
   }
 
   const bandClass = ['a1', 'a2', 'a3', 'a4'] as const;
-  const fmtDay = (h: number) => (h >= 48 ? `${Math.floor(h / 24)} d` : `${h} h`);
 </script>
 
 <section class="floor-wrap" id="floor" data-band="floor" data-floor={station} aria-label={`${station}'s floor`}>
@@ -207,12 +210,11 @@
           {#if p.pile !== null}
             {@const pile = p.pile}
             <div class="pile" role="img" data-pile={pile.total}
-              aria-label={`${pile.words}: ${pile.bands.map((n, i) => `${n} ${AGE_BANDS[i]}`).join(', ')}`}
+              aria-label={`${pile.words}: ${pile.bands.map((b) => `${b.count} ${b.label}`).join(', ')}`}
               style="top:{p.pileTop - p.box.y}px; height:{pile.thickness}px">
-              {#each pile.bands as n, i (i)}
-                {#if n > 0}<span class={bandClass[i]} style="flex:{n} 1 0px" title={`${n} ${AGE_BANDS[i]}`} data-age-band={i}></span>{/if}
+              {#each pile.bands as b, i (b.label)}
+                {#if b.count > 0}<span class={bandClass[i]} style="flex:{b.count} 1 0px" title={`${b.count} ${b.label}`} data-age-band={i}></span>{/if}
               {/each}
-              {#if pile.unaged > 0}<span class="aun" style="flex:{pile.unaged} 1 0px" title={`${pile.unaged} of unread age`}></span>{/if}
             </div>
             <p class="pile-words" style="top:{p.pileTop - p.box.y + pile.thickness + 4}px">{pile.words}</p>
           {/if}
@@ -253,9 +255,9 @@
     <span><i class="k waiting"></i>in an admission queue</span>
     <span><i class="k working"></i>in a working slot</span>
     <span><i class="k moving"></i>moving now</span>
-    <span><i class="k past"></i>still past its bound: waiting over {fmtDay(STILL_BOUND.waiting / 3_600_000)}, held or quiet over {fmtDay(STILL_BOUND.working / 3_600_000)}</span>
+    <span><i class="k past"></i>still past its bound{#if model.bounds.length > 0}: <span data-bounds>{model.bounds.join(', ')}</span>{/if}. Where no row declares one, this page's default: waiting over {boundWords(STILL_DEFAULT.waiting)}, held or quiet over {boundWords(STILL_DEFAULT.held)}</span>
     <span>behind the head, by age:
-      {#each AGE_BANDS as b, i (b)}<i class="k {bandClass[i]}"></i>{b} {/each}· thicker with depth</span>
+      {#each model.ageBands as b, i (b)}<i class="k {bandClass[i]}"></i>{b} {/each}· thicker with depth</span>
     <span>A dashed route: its source recorded nothing leaving in the flow read's window. No read counts a crossing per route, so none is drawn.</span>
   </p>
 </section>
@@ -306,7 +308,6 @@
   .a2 { background: var(--floor-age-2); }
   .a3 { background: var(--floor-age-3); }
   .a4 { background: var(--floor-age-4); }
-  .aun { background: var(--floor-age-unread); }
   .pile-words { position: absolute; left: 8px; right: 8px; margin: 0; font-size: 10px; line-height: 1.3; color: var(--static); }
   .more { position: absolute; right: 10px; bottom: 2px; margin: 0; font-size: 10px; color: var(--static); }
 

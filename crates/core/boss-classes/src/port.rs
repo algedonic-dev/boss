@@ -999,7 +999,7 @@ pub enum ClassError {
 #[async_trait]
 pub trait ClassRepository: Send + Sync {
     /// All non-retired Classes for a given `subject_kind`, ordered by
-    /// `sort_order` ascending then `code` ascending.
+    /// `sort_order` ascending then `code` in byte order.
     async fn list_for_subject_kind(&self, subject_kind: &str) -> Result<Vec<Class>, ClassError>;
 
     /// Fetch a single Class by its composite (`subject_kind`, `code`)
@@ -1133,7 +1133,8 @@ pub trait ClassRepository: Send + Sync {
 
     /// What the edit and retire doors would do to each Class of
     /// `subject_kind` (every kind when `None`), retired ones included,
-    /// read without writing ([`birth_plan`]), ordered by kind then code.
+    /// read without writing ([`birth_plan`]), ordered by kind then code,
+    /// each in byte order.
     async fn birth_plans(&self, subject_kind: Option<&str>) -> Result<Vec<BirthPlan>, ClassError>;
 }
 

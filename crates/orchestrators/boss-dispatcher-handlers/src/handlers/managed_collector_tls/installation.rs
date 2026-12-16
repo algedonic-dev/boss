@@ -1,6 +1,7 @@
 //! Protected originals outside the replaceable TLS Secret. Nothing here is
 //! installed or wired to a dispatcher rule by constructing this source.
 use super::*;
+use boss_jobs::credentials::generation::files::FileAuthority;
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat, openat2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +16,24 @@ use std::{
 const ORIGINAL: &str = "tls-installation.json";
 const LIMIT: u64 = 256 * 1024;
 
+#[path = "installation/incarnation.rs"]
+mod incarnation;
+pub(crate) use incarnation::Incarnation;
+#[path = "installation/custody.rs"]
+mod custody;
+
+/// A request's durable record, written before anything is minted for it. It
+/// names the custody that made it, so a later owner can tell whose it was.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerationOwner {
+    installation: uuid::Uuid,
+    original_sha256: String,
+    original_uid: String,
+    request: uuid::Uuid,
+    producer_custody_sha256: String,
+}
+
 /// Supplied by the protected installer from its original create/read receipts,
 /// never by an enrollment, collection or lifecycle HTTP request.
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,6 +45,13 @@ pub struct Original {
     pub container: String,
 }
 impl Original {
+    fn sha256(&self) -> Result<String, Refused> {
+        use rsa::sha2::{Digest, Sha256};
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).map_err(|_| Refused)?)
+        ))
+    }
     pub(super) fn uid(&self) -> Result<String, Refused> {
         if self.installation.is_nil()
             || self.secret_creation.get("kind").and_then(Value::as_str) != Some("Secret")
@@ -306,12 +332,91 @@ impl TrustPlan {
 }
 
 pub struct FileBoundStore {
-    root: Arc<File>,
+    root: Arc<custody::ProtectedRoot>,
     owner: u32,
     store: Arc<dyn SecretStore>,
     reader: Arc<dyn PodReader>,
 }
+
+/// The one broker serving this installation. It is the held OS lock itself,
+/// not a claim about it: a second broker is refused until the last clone is
+/// dropped, whatever became of the request or task that started it. An
+/// operation that can outlive its waiter has to carry a clone; in this tree
+/// only `metadata_directory` takes one. `bind`, `reserve` and the Secret
+/// writes ask for none, and rest on the operation lock, create-exclusive
+/// records and compare-and-swap instead (review 0907ac48 F2, 68e53553).
+#[derive(Clone)]
+pub struct ServingOwner {
+    lock: Arc<custody::Held>,
+    original: Box<Original>,
+    custody: String,
+}
+impl ServingOwner {
+    pub fn original(&self) -> &Original {
+        &self.original
+    }
+}
 impl FileBoundStore {
+    /// Take the installation, or refuse at once when someone serves it. The
+    /// lock is held before anything is read, so what was read stays true of
+    /// this owner.
+    pub async fn serving_owner(&self) -> Result<ServingOwner, Refused> {
+        let lock = Arc::new(self.filesystem(custody::serving_lock).await?);
+        let original = self.validated_original().await?;
+        let (custody, _) = self.selected_custody().await?;
+        self.read_secret(NAMESPACE, SECRET)
+            .await
+            .map_err(|_| Refused)?
+            .ok_or(Refused)?;
+        Ok(ServingOwner {
+            lock,
+            original: Box::new(original),
+            custody,
+        })
+    }
+    /// The private directory the owner keeps its launch records in, handed
+    /// back with the owner so a reader of it holds the installation. A
+    /// matching UUID or a copied installation is not enough: the owner's held
+    /// lock must be this installation's own file.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "68e53553 S4: the launch records open this directory once launch_controller moves into this crate"
+        )
+    )]
+    pub(crate) async fn metadata_directory(
+        &self,
+        custody: ServingOwner,
+    ) -> Result<(Arc<File>, u32, ServingOwner), Refused> {
+        self.filesystem(move |root, owner| {
+            custody::owner_at(root, owner, &custody)?;
+            custody::resolve(root, owner, &custody.custody)?;
+            let name = "managed-metadata";
+            // mode-bits-ok: broker-private metadata directory, no executable.
+            match rustix::fs::mkdirat(&**root, name, Mode::from_bits_truncate(0o700)) {
+                Ok(()) => root.sync_all().map_err(|_| Refused)?,
+                Err(error) if error == rustix::io::Errno::EXIST => (),
+                Err(_) => return Err(Refused),
+            }
+            let directory = File::from(
+                openat2(
+                    &**root,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                )
+                .map_err(|_| Refused)?,
+            );
+            let metadata = directory.metadata().map_err(|_| Refused)?;
+            if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o700 {
+                return Err(Refused);
+            }
+            Ok((Arc::new(directory), owner, custody))
+        })
+        .await
+    }
     pub fn open(
         path: &Path,
         owner: u32,
@@ -333,7 +438,7 @@ impl FileBoundStore {
             return Err(Refused);
         }
         Ok(Self {
-            root: Arc::new(root),
+            root: Arc::new(custody::ProtectedRoot::open(root, owner)?),
             owner,
             store,
             reader,
@@ -341,19 +446,22 @@ impl FileBoundStore {
     }
     pub(super) async fn filesystem<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&File, u32) -> Result<T, Refused> + Send + 'static,
+        f: impl FnOnce(&custody::ProtectedRoot, u32) -> Result<T, Refused> + Send + 'static,
     ) -> Result<T, Refused> {
         let root = self.root.clone();
         let owner = self.owner;
         tokio::task::spawn_blocking(move || {
-            let meta = root.metadata().map_err(|_| Refused)?;
-            if meta.uid() != owner || meta.mode() & 0o777 != 0o700 {
-                return Err(Refused);
-            }
-            f(&root, owner)
+            root.check(owner)?;
+            let result = f(&root, owner);
+            root.check(owner)?;
+            result
         })
         .await
         .map_err(|_| Refused)?
+    }
+    async fn selected_custody(&self) -> Result<(String, Incarnation), Refused> {
+        self.filesystem(|root, owner| custody::selected(root, owner))
+            .await
     }
     pub(super) async fn original(&self) -> Result<Original, Refused> {
         self.filesystem(|root, owner| {
@@ -364,21 +472,41 @@ impl FileBoundStore {
     async fn validated_original(&self) -> Result<Original, Refused> {
         let original = self.original().await?;
         original.uid()?;
+        let (_, selected) = self.selected_custody().await?;
         let observed = self
             .reader
-            .read(field(&original.pod, "/metadata/name")?)
+            .read(field(selected.pod(), "/metadata/name")?)
             .await?;
-        if pod_identity(&observed, &original.container)?
-            != pod_identity(&original.pod, &original.container)?
-        {
+        if selected.observed_identity(&observed)? != selected.identity()? {
             return Err(Refused);
         }
         Ok(original)
     }
     /// Called only by the protected installer with original native receipts.
     /// Rebinding, implicit bootstrap on read and replacement recovery refuse.
+    /// The exact original may be sent again: an installer whose reply was lost
+    /// learns that its first call landed, and nothing is written twice.
     pub async fn bind(&self, original: Original) -> Result<(), Refused> {
         let uid = original.uid()?;
+        let bytes = serde_json::to_vec(&original).map_err(|_| Refused)?;
+        let expected = bytes.clone();
+        let replay = self
+            .filesystem(
+                move |root, owner| match open(root, ORIGINAL, OFlags::RDONLY) {
+                    Ok(_) => {
+                        if read(root, ORIGINAL, owner, LIMIT)? != expected {
+                            return Err(Refused);
+                        }
+                        Ok(true)
+                    }
+                    Err(error) if error == rustix::io::Errno::NOENT => {
+                        custody::before_genesis(root)?;
+                        Ok(false)
+                    }
+                    Err(_) => Err(Refused),
+                },
+            )
+            .await?;
         let current = self
             .reader
             .read(field(&original.pod, "/metadata/name")?)
@@ -387,6 +515,16 @@ impl FileBoundStore {
             != pod_identity(&original.pod, &original.container)?
         {
             return Err(Refused);
+        }
+        if replay {
+            // The issuer may have filled the Secret since, so its birth state
+            // is no longer there to compare. Reuse the guarded lifecycle read:
+            // a replaced UID or a later emptied Secret still refuses.
+            self.read_secret(NAMESPACE, SECRET)
+                .await
+                .map_err(|_| Refused)?
+                .ok_or(Refused)?;
+            return Ok(());
         }
         let secret = self
             .store
@@ -400,10 +538,13 @@ impl FileBoundStore {
         {
             return Err(Refused);
         }
-        let bytes = serde_json::to_vec(&original).map_err(|_| Refused)?;
         self.filesystem(move |root, owner| {
-            retain(root, ORIGINAL, &bytes, owner)?;
-            Ok(())
+            let _operation = custody::operation_lock(root, owner)?;
+            custody::before_genesis(root)?;
+            if !retain(root, ORIGINAL, &bytes, owner)? {
+                return Err(Refused);
+            }
+            custody::retain_genesis(root, owner, &original)
         })
         .await
     }
@@ -447,33 +588,69 @@ impl FileBoundStore {
         }
         Ok(())
     }
-    async fn request(&self, request: uuid::Uuid, create: bool) -> Result<bool, Refused> {
+    /// Whether this request was reserved here, by a custody this installation
+    /// still knows, with its generation authority intact. Anything partial is
+    /// refused rather than answered no.
+    async fn recorded(&self, request: uuid::Uuid) -> Result<bool, Refused> {
         if request.is_nil() {
             return Err(Refused);
         }
         let original = self.original().await?;
-        let name = format!("request-{request}.json");
-        use rsa::sha2::{Digest, Sha256};
-        let original_hash = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&original).map_err(|_| Refused)?)
-        );
-        let bytes=serde_json::to_vec(&serde_json::json!({"installation":original.installation,"original_sha256":original_hash,"original_uid":original.uid()?,"request":request})).map_err(|_|Refused)?;
+        let original_sha256 = original.sha256()?;
+        let original_uid = original.uid()?;
         self.filesystem(move |root, owner| {
-            if create {
-                retain(root, &name, &bytes, owner)
-            } else {
-                match open(root, &name, OFlags::RDONLY) {
-                    Ok(_) => {
-                        if read(root, &name, owner, 4096)? != bytes {
-                            return Err(Refused);
-                        }
-                        Ok(true)
-                    }
-                    Err(e) if e == rustix::io::Errno::NOENT => Ok(false),
-                    Err(_) => Err(Refused),
-                }
+            let name = format!("request-{request}.json");
+            custody::selected(root, owner)?;
+            match open(root, &name, OFlags::RDONLY) {
+                Ok(_) => (),
+                Err(error) if error == rustix::io::Errno::NOENT => return Ok(false),
+                Err(_) => return Err(Refused),
             }
+            let record: GenerationOwner =
+                serde_json::from_slice(&read(root, &name, owner, LIMIT)?).map_err(|_| Refused)?;
+            if record.installation != original.installation
+                || record.original_sha256 != original_sha256
+                || record.original_uid != original_uid
+                || record.request != request
+            {
+                return Err(Refused);
+            }
+            custody::resolve(root, owner, &record.producer_custody_sha256)?;
+            FileAuthority::open_child(root, owner, record.installation, request)
+                .map_err(|_| Refused)?;
+            Ok(true)
+        })
+        .await
+    }
+    async fn request(&self, request: uuid::Uuid, create: bool) -> Result<bool, Refused> {
+        let known = self.recorded(request).await?;
+        if !create {
+            return Ok(known);
+        }
+        if known {
+            return Ok(false);
+        }
+        let original = self.original().await?;
+        self.filesystem(move |root, owner| {
+            let _operation = custody::operation_lock(root, owner)?;
+            let (producer_custody_sha256, _) = custody::selected(root, owner)?;
+            let record = GenerationOwner {
+                installation: original.installation,
+                original_sha256: original.sha256()?,
+                original_uid: original.uid()?,
+                request,
+                producer_custody_sha256,
+            };
+            let bytes = serde_json::to_vec(&record).map_err(|_| Refused)?;
+            if !retain(root, &format!("request-{request}.json"), &bytes, owner)? {
+                return Ok(false);
+            }
+            // The record comes first, before minting and before the authority
+            // that admits readers. An authority missing after it is UNKNOWN on
+            // every later read: no retry recreates it or calls it empty.
+            FileAuthority::initialize_child(root, owner, record.installation, request)
+                .map_err(|_| Refused)?;
+            Ok(true)
         })
         .await
     }
@@ -579,7 +756,13 @@ pub(super) fn read(root: &File, name: &str, owner: u32, limit: u64) -> Result<Ve
     }
     Ok(bytes)
 }
-pub(super) fn retain(root: &File, name: &str, bytes: &[u8], owner: u32) -> Result<bool, Refused> {
+pub(super) fn retain(
+    root: &custody::ProtectedRoot,
+    name: &str,
+    bytes: &[u8],
+    owner: u32,
+) -> Result<bool, Refused> {
+    root.check(owner)?;
     if bytes.len() as u64 > LIMIT {
         return Err(Refused);
     }

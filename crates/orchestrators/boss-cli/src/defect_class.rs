@@ -87,16 +87,7 @@ pub(crate) const LIST_OPEN_CLASSES: &str = "boss job list --kind backlog-item --
 /// two of them, because a one-word class (`bug`, `jobs`) is an area, and
 /// an area merged 124 unrelated findings when it was measured.
 fn check(class: &str) -> Result<()> {
-    let words: Vec<&str> = class.split('-').collect();
-    let shaped = (3..=80).contains(&class.len())
-        && words.len() >= 2
-        && words.iter().all(|w| {
-            !w.is_empty()
-                && w.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        })
-        && class.starts_with(|c: char| c.is_ascii_lowercase());
-    if !shaped {
+    if !boss_jobs::tag_kinds::valid_defect_class(class) {
         bail!(
             "--defect-class names a class of defect in two or more lowercase words joined by - \
              (e.g. probe-reads-unconverged-as-failed), 3-80 characters — got {class:?}"
@@ -392,6 +383,7 @@ pub(crate) fn command(item: &Value, class: &str, entry: Value) -> Command {
         expected,
         patch,
         immutable_keys: Vec::new(),
+        expected_step: None,
         guarded_keys: Vec::new(),
     }
 }
@@ -455,10 +447,7 @@ pub(crate) async fn write(
     item: &Value,
     entry: Value,
 ) -> Result<Appended> {
-    let asked_priority = entry
-        .get("priority")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let asked_priority = entry.get("priority").cloned().unwrap_or(Value::Null);
     let command = command(item, class, entry);
     let path = format!("/api/jobs/{id}/metadata/conditional");
     let (status, body) = wire
@@ -499,16 +488,30 @@ pub(crate) async fn write(
          defect class {class} (backlog f4b0ad41) — confirmed by the write's receipt",
         now.get("title").and_then(Value::as_str).unwrap_or("?"),
     );
-    let held = now.get("priority").and_then(Value::as_str).unwrap_or("?");
-    if let Some(p) = asked_priority
-        && p != held
-    {
-        out.push_str(&format!(
-            "\n  the follow-up asked {p}; the item is {held} — `boss job priority {id} {p} \
-             --why …` moves it"
-        ));
+    if let Some(note) = priority_differs(
+        id,
+        &asked_priority,
+        now.get("priority").unwrap_or(&Value::Null),
+    ) {
+        out.push_str(&note);
     }
     Ok(Appended::Joined(out))
+}
+
+/// PURE: the line a follow-up owes when the priority it asked is not the
+/// item's, or `None` when it asked none or asked what the item holds.
+/// Both are read as served, word or number, and spelt alike (design
+/// 67f17da0 D3, 2026-12-08), so an item served `800` already holds a
+/// follow-up's `urgent`.
+fn priority_differs(id: &str, asked: &Value, held: &Value) -> Option<String> {
+    let asked = boss_core::priority::spelt(asked)?;
+    let held = boss_core::priority::spelt(held).unwrap_or_else(|| "?".into());
+    (asked != held).then(|| {
+        format!(
+            "\n  the follow-up asked {asked}; the item is {held} — `boss job priority {id} \
+             {asked} --why …` moves it"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -518,6 +521,28 @@ mod tests {
 
     fn say(r: Result<impl std::fmt::Debug>) -> String {
         format!("{:#}", r.unwrap_err())
+    }
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): the follow-up's
+    /// asked priority is judged against the item's priority served as
+    /// the NUMBER as against the word. As a string read, an item served
+    /// `800` told every urgent follow-up the item was `?` and how to
+    /// move it to where it already stood.
+    #[test]
+    fn a_follow_up_judges_a_served_priority_number_as_its_word() {
+        let id = "f4b0ad41";
+        assert_eq!(
+            priority_differs(id, &json!("urgent"), &json!("urgent")),
+            None
+        );
+        assert_eq!(priority_differs(id, &json!("urgent"), &json!(800)), None);
+        assert_eq!(priority_differs(id, &Value::Null, &json!(200)), None);
+        let said = priority_differs(id, &json!("urgent"), &json!(200)).expect("they differ");
+        assert!(
+            said.contains("the follow-up asked urgent; the item is standard"),
+            "{said}"
+        );
+        assert!(said.contains("boss job priority f4b0ad41 urgent"), "{said}");
     }
 
     #[test]

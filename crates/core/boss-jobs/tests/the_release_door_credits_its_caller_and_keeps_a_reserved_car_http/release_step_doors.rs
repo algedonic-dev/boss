@@ -1,0 +1,1028 @@
+//! A car pinned to a protocol with its own `release` step, through the
+//! doors a caller has (backlog 74515a2c, reviews cb7b2fa7 F2 and 7837c8b1
+//! A1-A3). Every answer is the router's and every fact is read back from
+//! the store. The two reviews' mutants each passed the tests that stood
+//! before this file, because nothing drove `POST /release` on such a car.
+use super::*;
+use boss_core::job::Step;
+
+const H2: &str = "2222222222222222222222222222222222222222";
+const RELEASER: &str = "emp-releaser";
+const STRANGER: &str = "agent-stranger";
+const REVIEWER: &str = "agent-reviewer";
+
+/// [`held_car`] with its review completed and the hold on a `release` step
+/// held by `holder`. `mark` is merged onto that step.
+async fn phased_car(jobs: &InMemoryJobs, n: u128, mark: Value, holder: &str) -> (Uuid, Uuid) {
+    let (car, run) = held_car(jobs, n, json!({})).await;
+    let mut review = review_row(jobs, car).await;
+    let mut md = json!({"hold": HOLD, "hold_sha": H1,
+                        "eligibility": ["not-latest-editor", "not-the-reviewer"]});
+    for (key, value) in mark.as_object().unwrap() {
+        md[key] = value.clone();
+    }
+    let mut step = Step::new(JobId::from_uuid(car), "task", "release", 1);
+    step.spec_slug = Some("release".into());
+    step.status = StepStatus::Active;
+    step.assignee_id = Some(holder.into());
+    step.metadata = md;
+    jobs.add_step_at(&step, t(NOW), &[]).await.unwrap();
+
+    let lift = json!({"hold": null});
+    merge(jobs, &review.id, lift).await;
+    review = review_row(jobs, car).await;
+    review.status = StepStatus::Completed;
+    jobs.update_step_at(&review, t(NOW), &[]).await.unwrap();
+
+    let mut reviewer = jobs.get_job(&JobId::from_uuid(run)).await.unwrap().unwrap();
+    reviewer.metadata["packet"] = json!(car.to_string());
+    reviewer.metadata["step"] = json!("review");
+    jobs.update_job_at(&reviewer, reviewer.status, t(NOW), &[])
+        .await
+        .unwrap();
+    (car, run)
+}
+
+async fn merge(jobs: &InMemoryJobs, step: &StepId, patch: Value) {
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::Automation("fixture".into()),
+    );
+    jobs.merge_step_metadata_at(step, patch.as_object().unwrap(), &stamp)
+        .await
+        .unwrap();
+}
+
+async fn row(jobs: &InMemoryJobs, car: Uuid, slug: &str) -> Step {
+    jobs.list_steps(&JobId::from_uuid(car))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|step| step.spec_slug.as_deref() == Some(slug))
+        .unwrap()
+}
+
+async fn review_row(jobs: &InMemoryJobs, car: Uuid) -> Step {
+    row(jobs, car, "review").await
+}
+
+async fn release_row(jobs: &InMemoryJobs, car: Uuid) -> Step {
+    row(jobs, car, "release").await
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: String,
+    who: &str,
+    body: Value,
+) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-boss-user", caller(who))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn patch(app: &Router, step: &Step, who: &str, body: Value) -> (StatusCode, String) {
+    let uri = format!("/api/jobs/{}/steps/{}/metadata", step.job_id, step.id);
+    send(app, "PATCH", uri, who, body).await
+}
+
+async fn put_status(app: &Router, step: &Step, who: &str, to: &str) -> (StatusCode, String) {
+    let uri = format!("/api/jobs/{}/steps/{}", step.job_id, step.id);
+    send(app, "PUT", uri, who, json!({"status": to})).await
+}
+
+async fn complete_if(
+    app: &Router,
+    step: &Step,
+    who: &str,
+    evidence: Value,
+) -> (StatusCode, String) {
+    let uri = format!("/api/jobs/{}/steps/{}/complete-if", step.job_id, step.id);
+    let body = json!({"operation_id": Uuid::new_v4(), "evidence": evidence,
+                      "expected": {"status": "active", "assignee_id": step.assignee_id}});
+    send(app, "POST", uri, who, body).await
+}
+
+fn forged() -> Value {
+    json!({"sha": H1, "review": Uuid::nil().to_string(), "verdict": "release", "by": "emp-david"})
+}
+
+/// A refusal a person can act on names the car, what stands on the step
+/// and the command (review 7837c8b1 A4).
+fn assert_names_the_road(text: &str, branch: &str) {
+    for said in [branch, "release step", HOLD, "boss release", "--review"] {
+        assert!(text.contains(said), "the refusal must say {said:?}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn the_release_door_records_the_release_and_only_then_the_step_completes() {
+    for by_put in [true, false] {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, 2000, json!({"operator_stop": true}), RELEASER).await;
+        let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let step = release_row(&jobs, car).await;
+        assert!(boss_jobs::stranded::marked(&step.metadata, "hold").is_none());
+        assert!(!boss_jobs::car::has_operator_stop(&step.metadata));
+        assert_eq!(step.metadata["release"]["sha"], H1);
+        assert_eq!(step.metadata["release"]["by"], RELEASER);
+        assert!(review_md(&jobs, car).await.get("release").is_none());
+
+        // A second ask says it is released already, not that the step is
+        // not held (review cb7b2fa7 F4).
+        let events = jobs.recorded_events().len();
+        let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("already released"), "{text}");
+        assert_eq!(jobs.recorded_events().len(), events);
+
+        let (status, text) = if by_put {
+            put_status(&app, &step, RELEASER, "completed").await
+        } else {
+            complete_if(&app, &step, RELEASER, json!({})).await
+        };
+        assert!(status.is_success(), "a released step completes: {text}");
+        assert_eq!(release_row(&jobs, car).await.status, StepStatus::Completed);
+    }
+}
+
+/// Each refusal the judge makes for this phase, asked over HTTP: the hold
+/// stays, nothing is recorded and no event is written.
+#[tokio::test]
+async fn the_release_door_refuses_a_release_the_phase_does_not_allow() {
+    let rule = format!("automation:rule:{RULE}");
+    let cases = [
+        (
+            2100,
+            "another actor holds the step",
+            json!({}),
+            RELEASER,
+            "emp-other",
+        ),
+        (
+            2101,
+            "the reviewer holds the step",
+            json!({}),
+            REVIEWER,
+            REVIEWER,
+        ),
+        (
+            2102,
+            "the latest editor holds it",
+            json!({}),
+            "builder@login.example",
+            "builder@login.example",
+        ),
+        (
+            2103,
+            "reserved for someone else",
+            json!({"releaser": "emp-david"}),
+            RELEASER,
+            RELEASER,
+        ),
+        (
+            2104,
+            "reserved for nobody readable",
+            json!({"releaser": [RELEASER]}),
+            RELEASER,
+            RELEASER,
+        ),
+        (
+            2105,
+            "an automation over a STOP",
+            json!({"operator_stop": true}),
+            rule.as_str(),
+            rule.as_str(),
+        ),
+        (
+            2106,
+            "the row lost a predicate",
+            json!({"eligibility": ["not-latest-editor"]}),
+            RELEASER,
+            RELEASER,
+        ),
+        (
+            2107,
+            "the hold names another head",
+            json!({"hold_sha": H2}),
+            RELEASER,
+            RELEASER,
+        ),
+        (
+            2108,
+            "nothing holds the step",
+            json!({"hold": null}),
+            RELEASER,
+            RELEASER,
+        ),
+    ];
+    for (n, name, mark, holder, by) in cases {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, n, mark, holder).await;
+        let before = release_row(&jobs, car).await;
+        let events = jobs.recorded_events().len();
+        let (status, text) = release(&app, &caller(by), car, ask(run)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {text}");
+        let after = release_row(&jobs, car).await;
+        assert_eq!(after.metadata, before.metadata, "{name}");
+        assert_eq!(jobs.recorded_events().len(), events, "{name}");
+    }
+    for status in [StepStatus::Ready, StepStatus::Pending] {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, 2120, json!({}), RELEASER).await;
+        let mut step = release_row(&jobs, car).await;
+        step.status = status;
+        jobs.update_step_at(&step, t(NOW), &[]).await.unwrap();
+        let (answer, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{status:?}: {text}");
+        assert!(
+            release_row(&jobs, car)
+                .await
+                .metadata
+                .get("release")
+                .is_none()
+        );
+    }
+    // The run must be the completed review's own, opened on this car.
+    for (key, value) in [
+        ("packet", json!(Uuid::nil().to_string())),
+        ("step", json!("landed-review")),
+    ] {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, 2130, json!({}), RELEASER).await;
+        let mut reviewer = jobs.get_job(&JobId::from_uuid(run)).await.unwrap().unwrap();
+        reviewer.metadata[key] = value;
+        jobs.update_job_at(&reviewer, reviewer.status, t(NOW), &[])
+            .await
+            .unwrap();
+        let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{key}: {text}");
+        // Later checks refuse such a run too; this one names the reason.
+        assert!(
+            text.contains("the dispatched run of the car's completed review"),
+            "{key}: {text}"
+        );
+        assert!(
+            release_row(&jobs, car)
+                .await
+                .metadata
+                .get("release")
+                .is_none()
+        );
+    }
+}
+
+/// The verdict rule passes an agent's reservation on today's review step.
+/// The separate phase gives it no such pass.
+#[tokio::test]
+async fn the_verdict_rule_does_not_pass_an_agents_reservation_on_the_release_step() {
+    let actors =
+        Arc::new(boss_jobs::agents::InMemoryAgents::new().with_agent("agent-codex", ["c@login"]));
+    let (app, jobs) = app_with_actors(Some(actors));
+    let rule = format!("automation:rule:{RULE}");
+    let (car, run) = phased_car(&jobs, 2140, json!({"releaser": "agent-codex"}), &rule).await;
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(text.contains("reserved for agent-codex"), "{text}");
+    assert!(text.contains("on its release step"), "F4: {text}");
+}
+
+/// THE ROW VERSION ALONE. The race writes a key no expectation names, so
+/// only the version the door read can refuse the write.
+#[tokio::test]
+async fn a_release_is_refused_when_its_row_moved_in_a_key_no_expectation_names() {
+    let race = Arc::new(std::sync::Mutex::new(None));
+    let (app, jobs) = app_with_race_patch(
+        Some(no_aliases()),
+        race.clone(),
+        json!({"noted": "the row moved"}),
+        None,
+        None,
+    );
+    let (car, run) = phased_car(&jobs, 2150, json!({}), RELEASER).await;
+    *race.lock().unwrap() = Some(release_row(&jobs, car).await.id);
+    let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+    assert!(race.lock().unwrap().is_none(), "the race ran");
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    let md = release_row(&jobs, car).await.metadata;
+    assert_eq!(md["noted"], "the row moved");
+    assert_still_held(&md);
+}
+
+#[tokio::test]
+async fn no_ordinary_write_lifts_a_brake_or_records_a_release_on_the_release_step() {
+    let marks = json!({"operator_stop": true, "releaser": "emp-david"});
+    for who in [STRANGER, RELEASER, "emp-david", REVIEWER] {
+        for body in [
+            json!({"hold": null}),
+            json!({"hold": " "}),
+            json!({"operator_stop": null}),
+            json!({"release": forged()}),
+            json!({"release": null}),
+            json!({"hold": "still held", "release": forged()}),
+            json!({"hold": null, "operator_stop": null, "release": forged()}),
+        ] {
+            let (app, jobs) = app();
+            let (car, _) = phased_car(&jobs, 2200, marks.clone(), RELEASER).await;
+            let step = release_row(&jobs, car).await;
+            let events = jobs.recorded_events().len();
+            let (status, text) = patch(&app, &step, who, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{who} {body}: {text}");
+            assert_names_the_road(&text, "feat/car-2200");
+            let (status, text) = complete_if(&app, &step, who, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "complete-if {who} {body}: {text}"
+            );
+            assert_eq!(release_row(&jobs, car).await, step, "{who} {body}");
+            assert_eq!(jobs.recorded_events().len(), events, "{who} {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_authority_key_is_never_an_immutable_first_record() {
+    for key in ["release", "releaser", "hold", "hold_sha", "operator_stop"] {
+        for slug in ["release", "review"] {
+            let (app, jobs) = app();
+            let car = if slug == "release" {
+                phased_car(&jobs, 2210, json!({}), RELEASER).await.0
+            } else {
+                held_car(&jobs, 2210, json!({})).await.0
+            };
+            let step = row(&jobs, car, slug).await;
+            let uri = format!("/api/jobs/{car}/steps/{}/metadata/records", step.id);
+            let value = step.metadata.get(key).cloned().unwrap_or(json!("x"));
+            let body = json!({"key": key, "value": value, "expected_absence": true});
+            let (status, text) = send(&app, "POST", uri, STRANGER, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{slug} {key}: {text}");
+            assert!(text.contains("feat/car-2210"), "{text}");
+            assert_eq!(row(&jobs, car, slug).await.metadata, step.metadata);
+        }
+    }
+}
+
+/// The reservation is its owner's, read off the row being written, and a
+/// STOP alone protects it as a hold does.
+#[tokio::test]
+async fn the_release_steps_reservation_is_moved_only_by_its_owner() {
+    let held = json!({"releaser": "emp-david"});
+    let stop_only = json!({"hold": null, "operator_stop": true, "releaser": "emp-david"});
+    for (who, mark, to, moves) in [
+        (STRANGER, &held, json!(null), false),
+        (STRANGER, &held, json!(STRANGER), false),
+        (RELEASER, &held, json!(null), false),
+        (STRANGER, &stop_only, json!(null), false),
+        (STRANGER, &stop_only, json!(STRANGER), false),
+        ("emp-david", &held, json!(null), true),
+        ("emp-david", &stop_only, json!(null), true),
+    ] {
+        let (app, jobs) = app();
+        let (car, _) = phased_car(&jobs, 2220, mark.clone(), RELEASER).await;
+        let step = release_row(&jobs, car).await;
+        let (status, text) = patch(&app, &step, who, json!({"releaser": to})).await;
+        assert_eq!(status.is_success(), moves, "{who} {mark} -> {to}: {text}");
+        let after = release_row(&jobs, car).await.metadata;
+        assert_eq!(after == step.metadata, !moves, "{who} {mark} -> {to}");
+    }
+}
+
+/// A1 (review 7837c8b1): the step is held at H2 and the review read H1. A
+/// stranger moved `hold_sha` back to H1 and the holder's release was then
+/// granted at a head nobody reviewed for it.
+#[tokio::test]
+async fn the_head_a_release_hold_was_judged_at_does_not_move_under_it() {
+    for to in [json!(H1), json!(null), json!("")] {
+        for mark in [
+            json!({"hold_sha": H2}),
+            json!({"hold_sha": H2, "hold": null, "operator_stop": true}),
+        ] {
+            let (app, jobs) = app();
+            let (car, run) = phased_car(&jobs, 2300, mark.clone(), RELEASER).await;
+            let step = release_row(&jobs, car).await;
+            for body in [
+                json!({"hold_sha": to}),
+                json!({"hold": HOLD, "hold_sha": to}),
+            ] {
+                let (status, text) = patch(&app, &step, STRANGER, body.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{mark} {body}: {text}");
+                let (status, text) = complete_if(&app, &step, STRANGER, body.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{mark} {body}: {text}");
+                assert_eq!(release_row(&jobs, car).await, step);
+            }
+            let (status, _) = release(&app, &caller(RELEASER), car, ask(run)).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "no release at an unreviewed head"
+            );
+        }
+    }
+    // An unbound hold is bound by nobody either, and a bare head is not
+    // laid ahead of the hold it would bind.
+    for mark in [
+        json!({"hold_sha": null}),
+        json!({"hold_sha": null, "hold": null}),
+    ] {
+        let (app, jobs) = app();
+        let (car, _) = phased_car(&jobs, 2301, mark.clone(), RELEASER).await;
+        let step = release_row(&jobs, car).await;
+        let (status, text) = patch(&app, &step, STRANGER, json!({"hold_sha": H1})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{mark}: {text}");
+    }
+    // The hold's own writer places it and its head together, and a re-send
+    // of the stored head changes nothing.
+    let (app, jobs) = app();
+    let (car, run) = phased_car(
+        &jobs,
+        2302,
+        json!({"hold": null, "hold_sha": null}),
+        RELEASER,
+    )
+    .await;
+    let step = release_row(&jobs, car).await;
+    let placed = json!({"hold": HOLD, "hold_sha": H1});
+    for body in [placed.clone(), placed, json!({"hold_sha": H1})] {
+        let (status, text) = patch(&app, &step, STRANGER, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    }
+    let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// A2 (review 7837c8b1): a held, stopped, reserved Release step went to
+/// `completed` with no release, by PUT (204) and by complete-if (200).
+#[tokio::test]
+async fn a_release_step_leaves_the_open_states_only_on_its_judged_release() {
+    let released = |sha: &str| json!({"sha": sha, "review": Uuid::nil().to_string(), "verdict": "release", "by": RELEASER});
+    for mark in [
+        json!({"releaser": "emp-david", "operator_stop": true}),
+        json!({}),
+        json!({"hold": null}),
+        json!({"hold": null, "operator_stop": true, "release": released(H1)}),
+        json!({"release": released(H1)}),
+        json!({"hold": null, "release": released(H2)}),
+        json!({"hold": null, "hold_sha": null, "release": released(H1)}),
+        json!({"hold": null, "release": true}),
+        json!({"hold": null, "release": {"sha": H1}}),
+    ] {
+        for who in [STRANGER, RELEASER, "emp-david"] {
+            let (app, jobs) = app();
+            let (car, _) = phased_car(&jobs, 2400, mark.clone(), RELEASER).await;
+            let step = release_row(&jobs, car).await;
+            let events = jobs.recorded_events().len();
+            for to in ["completed", "skipped"] {
+                let (status, text) = put_status(&app, &step, who, to).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{who} {to} {mark}: {text}");
+            }
+            let (status, text) = put_status(&app, &step, who, "completed").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            for said in ["feat/car-2400", "boss release"] {
+                assert!(text.contains(said), "{said}: {text}");
+            }
+            let (status, text) = complete_if(&app, &step, who, json!({})).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "complete-if {who} {mark}: {text}"
+            );
+            assert_eq!(release_row(&jobs, car).await, step);
+            assert_eq!(jobs.recorded_events().len(), events);
+        }
+    }
+    // Evidence cannot hold the step in the act that completes it.
+    let (app, jobs) = app();
+    let mark = json!({"hold": null, "release": released(H1)});
+    let (car, _) = phased_car(&jobs, 2401, mark, RELEASER).await;
+    let step = release_row(&jobs, car).await;
+    let (status, text) = complete_if(&app, &step, RELEASER, json!({"hold": "wait"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    // Handing the step back is not completing it.
+    let (car, _) = phased_car(&jobs, 2402, json!({}), RELEASER).await;
+    let step = release_row(&jobs, car).await;
+    let uri = format!("/api/jobs/{car}/steps/{}", step.id);
+    let back = json!({"status": "ready", "assignee_id": null});
+    let (status, text) = send(&app, "PUT", uri, RELEASER, back).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+}
+
+/// The bodies that brake a step a release has freed: a hold at no head
+/// (what `car::hold_body` writes over a release), a hold over the head the
+/// release kept, a STOP alone, and a hold laid at a head of its own.
+fn brakes() -> [Value; 5] {
+    [
+        json!({"hold": "wait", "hold_sha": null}),
+        json!({"hold": "wait"}),
+        json!({"operator_stop": true}),
+        json!({"hold": "wait", "hold_sha": H2}),
+        json!({"hold": true, "operator_stop": false}),
+    ]
+}
+
+/// A RELEASED STEP TAKES NO NEW BRAKE (backlog cb0edde1, carried by
+/// 74515a2c). Anyone with step-update rights could PATCH one on after the
+/// release (204), and no door lifted it: an ordinary write never clears a
+/// Release step's brakes, the release door releases a car once, and the
+/// step does not complete under them.
+#[tokio::test]
+async fn a_released_step_takes_no_hold_or_stop_and_still_completes() {
+    for who in [
+        STRANGER,
+        RELEASER,
+        "emp-david",
+        "automation:train-conductor",
+    ] {
+        for (n, body) in brakes().into_iter().enumerate() {
+            let (app, jobs) = app();
+            let (car, run) = phased_car(&jobs, 2500, json!({}), RELEASER).await;
+            let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let step = release_row(&jobs, car).await;
+            let events = jobs.recorded_events().len();
+            for (door, (status, text)) in [
+                ("patch", patch(&app, &step, who, body.clone()).await),
+                (
+                    "complete-if",
+                    complete_if(&app, &step, who, body.clone()).await,
+                ),
+            ] {
+                assert_eq!(status, StatusCode::CONFLICT, "{door} {who} {body}: {text}");
+                for said in ["feat/car-2500", "release step", "already records a release"] {
+                    assert!(text.contains(said), "{door} {body} {said}: {text}");
+                }
+                // The release door refuses a second release, so the
+                // refusal does not send anyone there.
+                assert!(!text.contains("--review"), "{door} {body}: {text}");
+                assert!(text.contains("completing the step"), "{door}: {text}");
+            }
+            assert_eq!(release_row(&jobs, car).await, step, "{who} {body}");
+            assert_eq!(jobs.recorded_events().len(), events, "{who} {body}");
+            let (status, text) = if n % 2 == 0 {
+                put_status(&app, &step, RELEASER, "completed").await
+            } else {
+                complete_if(&app, &step, RELEASER, json!({})).await
+            };
+            assert!(status.is_success(), "{who} {body}: {text}");
+            assert_eq!(release_row(&jobs, car).await.status, StepStatus::Completed);
+        }
+    }
+}
+
+/// A release nobody can read is no leave to brake the step again.
+#[tokio::test]
+async fn an_unreadable_release_record_takes_no_new_brake_either() {
+    for record in [json!(true), json!({}), json!({"sha": H2})] {
+        for body in brakes() {
+            let (app, jobs) = app();
+            let mark = json!({"hold": null, "release": record});
+            let (car, _) = phased_car(&jobs, 2505, mark, RELEASER).await;
+            let step = release_row(&jobs, car).await;
+            let (status, text) = patch(&app, &step, STRANGER, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{record} {body}: {text}");
+            assert_eq!(release_row(&jobs, car).await, step, "{record} {body}");
+        }
+    }
+}
+
+/// Before the release the same bodies are what brakes a car: each still
+/// lands on a held step, and a note lands on a released one.
+#[tokio::test]
+async fn a_step_not_yet_released_is_still_braked_and_a_released_one_noted() {
+    let (app, jobs) = app();
+    let (car, run) = phased_car(&jobs, 2510, json!({}), RELEASER).await;
+    let step = release_row(&jobs, car).await;
+    for body in [
+        json!({"hold": "David reads this first"}),
+        json!({"operator_stop": true}),
+    ] {
+        let (status, text) = patch(&app, &step, STRANGER, body.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}: {text}");
+    }
+    let mut asked = ask(run);
+    asked["hold"]["reason"] = json!("David reads this first");
+    let (status, text) = release(&app, &caller(RELEASER), car, asked).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let step = release_row(&jobs, car).await;
+    for body in [
+        json!({"noted": "the train left"}),
+        json!({"hold_sha": H1, "agent_run": null}),
+    ] {
+        let (status, text) = patch(&app, &step, STRANGER, body.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}: {text}");
+    }
+}
+
+/// A refusal names `boss release --review` exactly where that door can
+/// act: on a held step that names its head and records no release. Each
+/// release below is the one the door records, on the completed review.
+#[tokio::test]
+async fn a_refusal_names_the_release_command_only_where_it_can_act() {
+    for (mark, released, says, acts) in [
+        (json!({}), false, "--review", true),
+        (json!({"operator_stop": true}), false, "--review", true),
+        (json!({"hold": null}), false, "laid together", false),
+        (json!({"hold_sha": null}), false, "No door releases", false),
+        (
+            json!({"hold": null, "operator_stop": true}),
+            false,
+            "No door releases",
+            false,
+        ),
+        (json!({"hold": null}), true, "completing the step", false),
+        (json!({}), true, "No door releases", false),
+        (
+            json!({"hold": null, "hold_sha": H2}),
+            true,
+            "No door releases",
+            false,
+        ),
+    ] {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, 2520, mark.clone(), RELEASER).await;
+        let step = release_row(&jobs, car).await;
+        if released {
+            let record = json!({"sha": H1, "review": run.to_string(), "verdict": "release",
+                                "by": RELEASER});
+            merge(&jobs, &step.id, json!({"release": record})).await;
+        }
+        let case = format!("{mark} released={released}");
+        let (status, text) = patch(&app, &step, STRANGER, json!({"release": forged()})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {text}");
+        assert!(text.contains(says), "{case}: {text}");
+        assert_eq!(text.contains("--review"), acts, "{case}: {text}");
+        let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(status.is_success(), acts, "{case}: {text}");
+    }
+}
+
+// -- the head of a held Release step (backlog 74515a2c, 2026-12-16) --------
+
+const PARKER: &str = "rule:auto-park-a-green-gate";
+const EARLY: &str = "2026-10-18T10:00:00Z";
+const LATE: &str = "2026-10-18T11:30:00Z";
+
+/// A gate-run of `branch` whose verdict step reads `verdict` for `head`,
+/// recorded at `at`, as the gate writes it: the receipt is a JSON string.
+async fn gated(jobs: &InMemoryJobs, branch: &str, head: &str, verdict: &str, at: Option<&str>) {
+    let id = Uuid::new_v4();
+    let run = job(
+        "gate-run",
+        id,
+        JobStatus::Closed,
+        json!({"branch": branch, "sha": head}),
+    );
+    jobs.create_job_at(&run, t(NOW), &[]).await.unwrap();
+    let mut step = Step::new(JobId::from_uuid(id), "task", "Record the gate verdict", 1);
+    step.spec_slug = Some("record-verdict".into());
+    step.status = StepStatus::Completed;
+    step.completed_at = at.map(t);
+    step.metadata = json!({"verdict": verdict,
+                           "receipt": json!({"head": head, "verdict": verdict}).to_string()});
+    jobs.add_step_at(&step, t(NOW), &[]).await.unwrap();
+}
+
+/// THE REFRESH. A re-gate moved the branch to H2, so the held Release step
+/// follows it there, as today's review hold does, and nothing else on the
+/// step moves. It frees nothing: the review read H1, and the old head does
+/// not come back.
+#[tokio::test]
+async fn a_held_release_steps_head_moves_to_its_branchs_newest_green() {
+    for (who, mark) in [
+        (PARKER, json!({})),
+        ("agent-claude", json!({"operator_stop": true})),
+        (STRANGER, json!({"releaser": "emp-david"})),
+    ] {
+        let (app, jobs) = app();
+        let (car, run) = phased_car(&jobs, 2600, mark.clone(), RELEASER).await;
+        gated(&jobs, "feat/car-2600", H1, "green", Some(EARLY)).await;
+        gated(&jobs, "feat/car-2600", H2, "green", Some(LATE)).await;
+        let before = release_row(&jobs, car).await;
+        let moved = boss_jobs::car::hold_follows_head(&before.metadata, H2).unwrap();
+        let (status, text) = patch(&app, &before, who, moved).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{who} {mark}: {text}");
+        let after = release_row(&jobs, car).await;
+        let mut want = before.metadata.clone();
+        want["hold_sha"] = json!(H2);
+        assert_eq!(after.metadata, want, "{who}: the head moves alone");
+        assert_eq!(after.status, before.status);
+
+        // The reviewed head does not come back by the same road (A1).
+        let (status, text) = patch(&app, &after, who, json!({"hold_sha": H1})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{who}: {text}");
+        assert!(text.contains("newest green"), "{text}");
+        // And no head here is released on a review of another one.
+        for head in [H1, H2] {
+            let mut body = ask(run);
+            body["hold"]["sha"] = json!(head);
+            let (status, text) = release(&app, &caller(RELEASER), car, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{head}: {text}");
+        }
+        assert_eq!(release_row(&jobs, car).await.metadata, want);
+    }
+}
+
+/// Everything that is not that refresh: nothing is written.
+#[tokio::test]
+async fn the_head_of_a_release_hold_moves_on_no_other_evidence() {
+    type Gate = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    );
+    let ours = "feat/car-2610";
+    let green: Gate = (ours, H2, "green", Some(LATE));
+    let cases: Vec<(&str, Value, Vec<Gate>, Value)> = vec![
+        ("no gate", json!({}), vec![], json!({"hold_sha": H2})),
+        (
+            "a red gate",
+            json!({}),
+            vec![(ours, H2, "failed", Some(LATE))],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "another branch's green",
+            json!({}),
+            vec![("feat/other", H2, "green", Some(LATE))],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "a green that is not the newest",
+            json!({}),
+            vec![
+                (ours, H2, "green", Some(EARLY)),
+                (ours, H1, "green", Some(LATE)),
+            ],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "two greens at one instant",
+            json!({}),
+            vec![green, (ours, H1, "green", Some(LATE))],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "a green with no instant",
+            json!({}),
+            vec![green, (ours, H1, "green", None)],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "a shortened head",
+            json!({}),
+            vec![green],
+            json!({"hold_sha": &H2[..12]}),
+        ),
+        (
+            "the head beside a new hold",
+            json!({}),
+            vec![green],
+            json!({"hold": "other words", "hold_sha": H2}),
+        ),
+        (
+            "the head beside a lift",
+            json!({}),
+            vec![green],
+            json!({"hold": null, "hold_sha": H2}),
+        ),
+        (
+            "the head beside a reservation",
+            json!({}),
+            vec![green],
+            json!({"releaser": STRANGER, "hold_sha": H2}),
+        ),
+        (
+            "a step nothing holds",
+            json!({"hold": null}),
+            vec![green],
+            json!({"hold_sha": H2}),
+        ),
+        (
+            "a step already released",
+            json!({"hold": null, "release": forged()}),
+            vec![green],
+            json!({"hold_sha": H2}),
+        ),
+    ];
+    for (name, mark, gates, body) in cases {
+        let (app, jobs) = app();
+        let (car, _) = phased_car(&jobs, 2610, mark, RELEASER).await;
+        for (branch, head, verdict, at) in gates {
+            gated(&jobs, branch, head, verdict, at).await;
+        }
+        let step = release_row(&jobs, car).await;
+        let events = jobs.recorded_events().len();
+        for who in [PARKER, RELEASER, "emp-david"] {
+            let (status, text) = patch(&app, &step, who, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name} {who}: {text}");
+            let (status, text) = complete_if(&app, &step, who, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name} {who}: {text}");
+        }
+        assert_eq!(release_row(&jobs, car).await, step, "{name}");
+        assert_eq!(jobs.recorded_events().len(), events, "{name}");
+    }
+}
+
+/// A BRAKE NO DOOR RELEASES IS NOT LAID. The release door acts on a hold
+/// that names its head; a hold at none, or a STOP alone, on a free step
+/// landed (204) and stayed for good.
+#[tokio::test]
+async fn a_free_release_step_takes_a_brake_only_with_the_head_it_binds() {
+    let free = json!({"hold": null, "hold_sha": null});
+    for body in [
+        json!({"hold": "wait"}),
+        json!({"hold": true}),
+        json!({"hold": "wait", "hold_sha": null}),
+        json!({"hold": "wait", "hold_sha": ""}),
+        json!({"hold": "wait", "hold_sha": &H1[..12]}),
+        json!({"hold": "wait", "hold_sha": 7}),
+        json!({"operator_stop": true}),
+        json!({"operator_stop": false}),
+        json!({"hold": "wait", "operator_stop": true}),
+    ] {
+        for status in [StepStatus::Active, StepStatus::Ready, StepStatus::Pending] {
+            let (app, jobs) = app();
+            let (car, _) = phased_car(&jobs, 2620, free.clone(), RELEASER).await;
+            let mut step = release_row(&jobs, car).await;
+            step.status = status;
+            jobs.update_step_at(&step, t(NOW), &[]).await.unwrap();
+            let step = release_row(&jobs, car).await;
+            for who in [STRANGER, RELEASER, "emp-david"] {
+                let (answer, text) = patch(&app, &step, who, body.clone()).await;
+                assert_eq!(
+                    answer,
+                    StatusCode::CONFLICT,
+                    "{status:?} {who} {body}: {text}"
+                );
+                assert!(text.contains("hold_sha"), "it says what is missing: {text}");
+            }
+            assert_eq!(release_row(&jobs, car).await, step, "{status:?} {body}");
+        }
+    }
+    // Laid whole it lands, and the release door lifts all of it.
+    let (app, jobs) = app();
+    let (car, run) = phased_car(&jobs, 2621, free, RELEASER).await;
+    let step = release_row(&jobs, car).await;
+    let whole = json!({"hold": HOLD, "hold_sha": H1, "operator_stop": true});
+    let (status, text) = patch(&app, &step, STRANGER, whole).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// TODAY'S CARS RIDE THROUGH THE SAME DOOR. On a car with no Release step
+/// each body refused above still lands on its review, with no gate-run in
+/// the store to ask.
+#[tokio::test]
+async fn every_brake_and_head_a_release_step_refuses_still_lands_on_todays_review() {
+    for body in [
+        json!({"hold": "wait"}),
+        json!({"hold": "wait", "hold_sha": null}),
+        json!({"hold": "wait", "hold_sha": &H1[..12]}),
+        json!({"operator_stop": true}),
+        json!({"operator_stop": false}),
+        json!({"hold_sha": H2}),
+    ] {
+        for mark in [json!({"hold": null, "hold_sha": null}), json!({})] {
+            let (app, jobs) = app();
+            let (car, _) = held_car(&jobs, 2630, mark.clone()).await;
+            let step = review_row(&jobs, car).await;
+            let (status, text) = patch(&app, &step, STRANGER, body.clone()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{mark} {body}: {text}");
+            let after = review_md(&jobs, car).await;
+            for (key, value) in body.as_object().unwrap() {
+                assert_eq!(after.get(key).unwrap_or(&json!(null)), value, "{mark}");
+            }
+        }
+    }
+}
+
+/// F2 of review 2e203f89: `boss release --review` also needs a completed
+/// review free of brakes and a step somebody holds. A refusal names what is
+/// missing, and the command only where the door would act.
+#[tokio::test]
+async fn a_refusal_names_the_step_that_is_really_missing() {
+    let cases = [
+        (
+            "held by someone",
+            "active",
+            Some(RELEASER),
+            "completed",
+            json!({}),
+            RELEASER,
+            true,
+        ),
+        (
+            "claimed by nobody",
+            "ready",
+            None,
+            "completed",
+            json!({}),
+            "claims it",
+            false,
+        ),
+        (
+            "active for nobody",
+            "active",
+            None,
+            "completed",
+            json!({}),
+            "claims it",
+            false,
+        ),
+        (
+            "review open",
+            "pending",
+            None,
+            "active",
+            json!({}),
+            "review step is active",
+            false,
+        ),
+        (
+            "review stopped",
+            "active",
+            Some(RELEASER),
+            "completed",
+            json!({"operator_stop": true}),
+            "review step still carries",
+            false,
+        ),
+        (
+            "review reserved",
+            "active",
+            Some(RELEASER),
+            "completed",
+            json!({"releaser": "emp-david"}),
+            "review step still carries",
+            false,
+        ),
+        (
+            "review names no run",
+            "active",
+            Some(RELEASER),
+            "completed",
+            json!({"agent_run": null}),
+            "names no dispatched run",
+            false,
+        ),
+    ];
+    let status_of = |word: &str| serde_json::from_value::<StepStatus>(json!(word)).unwrap();
+    for (name, release_is, holder, review_is, review_mark, says, acts) in cases {
+        let (app, jobs) = app();
+        let (car, run) = held_car(&jobs, 2640, json!({"hold": null})).await;
+        merge(&jobs, &review_row(&jobs, car).await.id, review_mark).await;
+        let mut review = review_row(&jobs, car).await;
+        review.status = status_of(review_is);
+        jobs.update_step_at(&review, t(NOW), &[]).await.unwrap();
+        let mut step = Step::new(JobId::from_uuid(car), "task", "release", 1);
+        step.spec_slug = Some("release".into());
+        step.status = status_of(release_is);
+        step.assignee_id = holder.map(str::to_owned);
+        step.metadata = json!({"hold": HOLD, "hold_sha": H1,
+                               "eligibility": ["not-latest-editor", "not-the-reviewer"]});
+        jobs.add_step_at(&step, t(NOW), &[]).await.unwrap();
+        let mut reviewer = jobs.get_job(&JobId::from_uuid(run)).await.unwrap().unwrap();
+        reviewer.metadata["packet"] = json!(car.to_string());
+        reviewer.metadata["step"] = json!("review");
+        jobs.update_job_at(&reviewer, reviewer.status, t(NOW), &[])
+            .await
+            .unwrap();
+
+        let uri = format!("/api/jobs/{car}/steps/{}/metadata/records", step.id);
+        let record = json!({"key": "release", "value": "x", "expected_absence": true});
+        for (door, (status, text)) in [
+            (
+                "merge",
+                patch(&app, &step, STRANGER, json!({"hold": null})).await,
+            ),
+            ("record", send(&app, "POST", uri, STRANGER, record).await),
+            (
+                "complete",
+                put_status(&app, &step, STRANGER, "completed").await,
+            ),
+        ] {
+            assert_eq!(status, StatusCode::CONFLICT, "{name} {door}: {text}");
+            assert!(text.contains(says), "{name} {door}: {text}");
+            assert_eq!(text.contains("--review"), acts, "{name} {door}: {text}");
+        }
+        let (status, text) = release(&app, &caller(RELEASER), car, ask(run)).await;
+        assert_eq!(status.is_success(), acts, "{name}: {text}");
+    }
+}

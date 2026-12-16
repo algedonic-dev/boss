@@ -206,6 +206,8 @@ struct StepToml {
     #[serde(default)]
     agent: Option<toml::Value>,
     #[serde(default)]
+    eligibility: Vec<crate::eligibility::Predicate>,
+    #[serde(default)]
     metadata_defaults: serde_json::Value,
 }
 
@@ -330,6 +332,22 @@ pub(crate) fn load_bundle_dir<T>(
     load_file: impl Fn(&Path) -> Result<Vec<T>, SeedLoaderError>,
     key_of: fn(&T) -> &str,
 ) -> Result<Vec<T>, SeedLoaderError> {
+    load_bundle_dir_spelled(dir, header, key, load_file, key_of, str::to_owned)
+}
+
+/// [`load_bundle_dir`] for a registry whose key may carry a character a
+/// file name cannot: `spell` turns the key into the stem its file must
+/// have, one spelling per key, so the stem still answers "which row".
+/// The pool bundle is the one caller (`:` spelled `+`, backlog
+/// c3f7f0e4); every other bundle's key is its stem as written.
+pub(crate) fn load_bundle_dir_spelled<T>(
+    dir: &Path,
+    header: &str,
+    key: &str,
+    load_file: impl Fn(&Path) -> Result<Vec<T>, SeedLoaderError>,
+    key_of: fn(&T) -> &str,
+    spell: fn(&str) -> String,
+) -> Result<Vec<T>, SeedLoaderError> {
     let mut specs = Vec::new();
     for file in bundle_files(dir)? {
         let stem = file
@@ -339,12 +357,20 @@ pub(crate) fn load_bundle_dir<T>(
             .to_string();
         let loaded = load_file(&file)?;
         let keys: Vec<&str> = loaded.iter().map(key_of).collect();
-        if keys != [stem.as_str()] {
+        let spelled: Vec<String> = keys.iter().copied().map(spell).collect();
+        if spelled != [stem.as_str()] {
+            // Name the file spelling too when it differs from the key, so
+            // a refusal says which stem would have loaded.
+            let found = if spelled.iter().eq(keys.iter()) {
+                format!("{keys:?}")
+            } else {
+                format!("{keys:?}, spelled {spelled:?} in a file name")
+            };
             return Err(SeedLoaderError::Parse(
                 file.display().to_string(),
                 format!(
                     "a {header} file holds exactly one [[{header}]] named after the file \
-                     (expected {key} `{stem}`, found {keys:?})"
+                     (expected {key} `{stem}`, found {found})"
                 ),
             ));
         }
@@ -468,10 +494,7 @@ pub fn platform_workflow_scope(
     let read = |(path, text): (&str, &str)| {
         use sha2::{Digest, Sha256};
 
-        let expected = path
-            .strip_prefix("infra/platform/workflows/")
-            .and_then(|name| name.strip_suffix(".toml"))
-            .filter(|name| !name.is_empty() && !name.contains('/'))
+        let expected = platform_workflow_kind(path)
             .ok_or_else(|| AuthoredWorkflowScopeError::InvalidPath(path.into()))?;
         let specs = parse_workflows(text, "platform", path)?;
         let spec = match specs.as_slice() {
@@ -494,6 +517,12 @@ pub fn platform_workflow_scope(
         return Err(AuthoredWorkflowScopeError::NoChange);
     }
     Ok(AuthoredWorkflowChange { before, after })
+}
+
+pub(crate) fn platform_workflow_kind(path: &str) -> Option<&str> {
+    path.strip_prefix("infra/platform/workflows/")
+        .and_then(|name| name.strip_suffix(".toml"))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
 }
 
 fn workflow_toml_to_spec(
@@ -539,6 +568,7 @@ fn workflow_toml_to_spec(
                 executor_class: s.executor_class,
                 audience,
                 agent,
+                eligibility: s.eligibility,
                 metadata_defaults: s.metadata_defaults,
             })
         })
@@ -645,9 +675,15 @@ struct StationToml {
     #[serde(default)]
     mode: Option<crate::stations::StationMode>,
     #[serde(default)]
+    admits_with: Option<String>,
+    #[serde(default)]
+    trust_boundary: Option<crate::stations::StationTrustBoundary>,
+    #[serde(default)]
     capacity: Option<i32>,
     #[serde(default)]
     allocation: std::collections::BTreeMap<String, crate::resources::Quantity>,
+    #[serde(default)]
+    host_budgets: std::collections::BTreeMap<String, crate::stations::StationHostBudget>,
     /// The most it borrows of each pool from its parent (backlog 30c1efe8),
     /// read by the same exact-amount rule as `allocation`.
     #[serde(default)]
@@ -665,6 +701,14 @@ struct StationToml {
     /// ([`crate::stations::validate_flow_mark_steps`]).
     #[serde(default)]
     flow: Option<crate::stations::StationFlowMarks>,
+    /// How long work may stand still here before its floor says so
+    /// (backlog f54fa212).
+    #[serde(default)]
+    still_bound: Option<crate::stations::StillBound>,
+    /// How long an empty pull waits before its puller asks again, in
+    /// minutes (design ecc45bb1 Q1, item 2ae53ee2).
+    #[serde(default)]
+    empty_recheck_minutes: Option<u32>,
     /// The Design token code the station's rail draws, declared on the
     /// root and its departments and inherited below (design c4854fd4).
     #[serde(default)]
@@ -683,6 +727,165 @@ struct StationToml {
     upstream: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     lens: Option<StationLens>,
+    /// The nodes that may run this equipment station's bays, one row each
+    /// (design f0a10a23 D1, backlog 739d417d). When a row declares any, its
+    /// `bays` and `capacity` are DERIVED here as the sum of the hosts'
+    /// bays and may not be typed beside them (David's rule of 2026-12-08,
+    /// backlog 33fbff95: a hard-coded value becomes data). The hosts stay
+    /// at this authoring boundary: the published row carries the derived
+    /// count, so every reader of `bays` (the yard, the bay reservation,
+    /// the cockpit) keeps reading the column it reads today, and no older
+    /// reader meets a new field mid-rollout.
+    #[serde(default)]
+    gate_hosts: Vec<GateHostToml>,
+}
+
+/// One node's gate bays (design f0a10a23 D1). `claim` is the ONE claim a
+/// gate on that node mounts: its workspaces and its warm seed (`seed/`)
+/// both live on it, as they have on w-1 since 2026-09-30 (52ea56ac; the
+/// separate `gate-seed` claim was retired 2026-10-10, backlog 1f13b894).
+/// `disk` says whether the claim is the node's own gate drive or a
+/// directory on scratch it shares with builds. What the bays hold of
+/// the node is the row's `host:<node>` allocation, its one home (CLAUDE.md
+/// §9a, review 160015ba F2): the host row does not restate it. Car 1
+/// derives the count from `bays` and judges the rest's shape; the
+/// launcher (car 2) and the runner (car 4) act on them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateHostToml {
+    node: String,
+    claim: String,
+    bays: i32,
+    disk: GateHostDisk,
+    /// A shared-scratch host's floor (design f0a10a23 D4, car 4): a gate
+    /// there starts only while the claim's filesystem has at least
+    /// `min_free_gb` GiB plus `keep_free_pct` percent of the disk free,
+    /// so it cannot push the node into disk pressure and evict the
+    /// builders it shares the disk with, nor below Longhorn's scheduling
+    /// floor. The runner reads both from the Job's env
+    /// (`GATE_HOST_MIN_FREE_GB`, `GATE_HOST_KEEP_FREE_PCT` in
+    /// infra/gate-runner/run.sh) and holds no default of its own; this
+    /// row is their one home (backlog 33fbff95). Required on a
+    /// shared-scratch host, refused on a dedicated one, which nothing
+    /// shares and gate.sh's own floor rules. The floor is read once, at
+    /// a gate's start, before it writes: `min_free_gb` holds the node out
+    /// of disk pressure only if it covers this host's bays times one
+    /// gate's own growth on the disk (review 04c0bcca F5; the sizing rule
+    /// beside `gate_scratch_floor` in run.sh).
+    #[serde(default)]
+    min_free_gb: Option<u32>,
+    #[serde(default)]
+    keep_free_pct: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum GateHostDisk {
+    /// The node's own gate drive (w-1's Micron 9300 PRO).
+    Dedicated,
+    /// A directory on the node's scratch filesystem, shared with builds
+    /// (w-4, David's option A of 2026-12-09).
+    SharedScratch,
+}
+
+/// The bays a row's gate hosts add up to, or `None` when it declares
+/// none. Refuses a typed `bays` or `capacity` beside the hosts (two homes
+/// for one number), a node declared twice, a host with no bay, a host
+/// with no claim, a shared-scratch host without its floor (or a floor on
+/// a dedicated host), and a host whose node the row allocates nothing of.
+fn derived_gate_bays(toml: &StationToml, source: &str) -> Result<Option<i32>, SeedLoaderError> {
+    if toml.gate_hosts.is_empty() {
+        return Ok(None);
+    }
+    let refuse = |why: String| {
+        Err(SeedLoaderError::Parse(
+            source.to_string(),
+            format!("station `{}`: {why}", toml.name),
+        ))
+    };
+    if toml.bays.is_some() || toml.capacity.is_some() {
+        return refuse(
+            "types `bays` or `capacity` beside its gate_hosts; both are derived as the sum \
+             of the hosts' bays, so drop the typed count (design f0a10a23 D1, backlog 33fbff95)"
+                .to_string(),
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total: i32 = 0;
+    for host in &toml.gate_hosts {
+        if !seen.insert(host.node.as_str()) {
+            return refuse(format!(
+                "declares gate host `{}` twice; a node's bays are one row",
+                host.node
+            ));
+        }
+        if host.bays < 1 {
+            return refuse(format!(
+                "gate host `{}` declares {} bays; a gate host holds at least one bay",
+                host.node, host.bays
+            ));
+        }
+        if host.claim.trim().is_empty() {
+            return refuse(format!(
+                "gate host `{}` names no claim; a bay runs on its node's gate claim",
+                host.node
+            ));
+        }
+        // The floor of a disk shared with builds (car 4): declared on the
+        // row, both halves, or the runner would have nothing to read and
+        // refuse every gate there; and only where something reads it.
+        match host.disk {
+            GateHostDisk::SharedScratch => {
+                for (field, value) in [
+                    ("min_free_gb", host.min_free_gb),
+                    ("keep_free_pct", host.keep_free_pct),
+                ] {
+                    if value.is_none() {
+                        return refuse(format!(
+                            "gate host `{}` is shared-scratch and declares no `{field}`; a gate \
+                             on a disk shared with builds starts only above min_free_gb plus \
+                             keep_free_pct of the disk, read from this row (design f0a10a23 D4)",
+                            host.node
+                        ));
+                    }
+                }
+                if let Some(pct) = host.keep_free_pct.filter(|p| *p >= 100) {
+                    return refuse(format!(
+                        "gate host `{}` declares keep_free_pct {pct}; a percent of the disk kept \
+                         free is below 100, or no gate could ever start there",
+                        host.node
+                    ));
+                }
+            }
+            GateHostDisk::Dedicated => {
+                if host.min_free_gb.is_some() || host.keep_free_pct.is_some() {
+                    return refuse(format!(
+                        "gate host `{}` is dedicated and declares min_free_gb or keep_free_pct; \
+                         those are a shared-scratch host's floor, and nothing reads them on a \
+                         gate drive no build shares (gate.sh's own floor rules it)",
+                        host.node
+                    ));
+                }
+            }
+        }
+        // A bay runs on a share of its node, and that share's one home is
+        // this row's `host:<node>` allocation (review 160015ba F2): a host
+        // the row allocates nothing of has nothing to run on.
+        let pool = format!("{}{}", crate::station_tree::HOST_POOL_PREFIX, host.node);
+        let share = toml.allocation.get(&pool).map(|q| q.amount());
+        if !matches!(share, Some(Ok(ref a)) if !a.is_zero()) {
+            return refuse(format!(
+                "gate host `{}` holds no share of its node: allocate `{pool}` on this row, \
+                 the one home of what its bays hold (design f0a10a23 D1, CLAUDE.md 9a)",
+                host.node
+            ));
+        }
+        total = match total.checked_add(host.bays) {
+            Some(t) => t,
+            None => return refuse("gate hosts' bays overflow a count".to_string()),
+        };
+    }
+    Ok(Some(total))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -810,6 +1013,7 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
             ),
         ));
     }
+    let derived = derived_gate_bays(&toml, source)?;
     Ok(StationSpec {
         name: toml.name,
         version: toml.version,
@@ -817,7 +1021,7 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         title: toml.title,
         kind: toml.kind,
         automaton: toml.automaton,
-        bays: toml.bays,
+        bays: derived.or(toml.bays),
         predicate: toml.predicate,
         discipline: toml.discipline,
         terminal_window_days: toml.terminal_window_days,
@@ -828,12 +1032,17 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         id: toml.id,
         parent: toml.parent,
         mode: toml.mode,
-        capacity: toml.capacity,
+        admits_with: toml.admits_with,
+        trust_boundary: toml.trust_boundary,
+        capacity: derived.or(toml.capacity),
         allocation: toml.allocation,
+        host_budgets: toml.host_budgets,
         borrow_limit: toml.borrow_limit,
         feed_limit: toml.feed_limit,
         feeds: toml.feeds,
         flow: toml.flow,
+        still_bound: toml.still_bound,
+        empty_recheck_minutes: toml.empty_recheck_minutes,
         line: toml.line,
         placement: toml.placement,
         lens: toml.lens,
@@ -1137,6 +1346,8 @@ struct DeliveryPolicyToml {
     car_gate_age_bound_mins: i32,
     #[serde(default = "crate::delivery::default_held_review_bound")]
     held_review_bound: i32,
+    #[serde(default = "crate::delivery::default_gate_queue_floor")]
+    gate_queue_floor: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1236,6 +1447,7 @@ fn delivery_policy_toml_to_spec(
             channels: toml.channels,
             car_gate_age_bound_mins: toml.car_gate_age_bound_mins,
             held_review_bound: toml.held_review_bound,
+            gate_queue_floor: toml.gate_queue_floor,
         },
         // Not a declaration — see `station_toml_to_spec`.
         created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,

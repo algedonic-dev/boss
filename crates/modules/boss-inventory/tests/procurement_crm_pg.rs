@@ -2,10 +2,107 @@
 //! 1). Round-trips contacts / interactions / account-team / contracts
 //! through a real Postgres DB to validate schema + adapter + HTTP.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::http::StatusCode;
 use boss_inventory::procurement::http::{ProcurementApiState, router};
+use boss_policy_client::{
+    Action, Decision, PolicyClient, PolicyClientError, Resource, Scope, User,
+};
 use boss_testing::{TestDb, TestRequest};
 use serde_json::json;
+use sqlx::postgres::PgPoolOptions;
+
+#[tokio::test]
+async fn vendor_crm_reads_check_policy_before_accessing_the_repository() {
+    struct ReadPolicy;
+
+    #[async_trait::async_trait]
+    impl PolicyClient for ReadPolicy {
+        async fn check(
+            &self,
+            user: &User,
+            action: Action,
+            resource: Resource,
+        ) -> Result<Decision, PolicyClientError> {
+            assert_eq!(action, Action::Read);
+            assert_eq!(resource, Resource::purchase_order());
+            match user.role.as_str() {
+                "scoped-reader" => Ok(Decision::Allow {
+                    scope: Scope::Self_,
+                }),
+                "policy-outage" => Err(PolicyClientError::Unreachable("fixture outage".into())),
+                "warehouse-mgr" => Ok(Decision::Allow { scope: Scope::All }),
+                _ => Ok(Decision::Deny {
+                    reason: "no purchase-order grant".into(),
+                }),
+            }
+        }
+
+        async fn scope_predicate(
+            &self,
+            _user: &User,
+            _resource: Resource,
+        ) -> Result<boss_policy_client::Predicate, PolicyClientError> {
+            panic!("vendor CRM reads have no row predicate")
+        }
+    }
+
+    // Observe store access independently of the final status. The pool belongs
+    // only to these handlers, so any acquisition during a refused request
+    // means it reached the store before policy finished.
+    let db = TestDb::new().await;
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let new_connection = Arc::clone(&acquisitions);
+    let idle_connection = Arc::clone(&acquisitions);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |_, _| {
+            new_connection.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        })
+        .before_acquire(move |_, _| {
+            idle_connection.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with((*db.pool.connect_options()).clone())
+        .await
+        .expect("connect CRM fixture pool");
+    let app = router(ProcurementApiState {
+        pool: pool.clone(),
+        publisher: None,
+        clock: Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(ReadPolicy),
+    });
+
+    for path in [
+        "/api/inventory/vendors/vnd-fixture/contacts",
+        "/api/inventory/vendors/vnd-fixture/interactions",
+        "/api/inventory/vendors/vnd-fixture/account-team",
+        "/api/inventory/vendors/vnd-fixture/contracts",
+    ] {
+        for (role, expected, expected_acquisitions) in [
+            ("visitor", StatusCode::FORBIDDEN, 0),
+            ("scoped-reader", StatusCode::FORBIDDEN, 0),
+            ("policy-outage", StatusCode::SERVICE_UNAVAILABLE, 0),
+            ("warehouse-mgr", StatusCode::OK, 1),
+        ] {
+            let before = acquisitions.load(Ordering::Relaxed);
+            let response = TestRequest::get(path)
+                .as_user("fixture-caller", role)
+                .send(&app)
+                .await;
+            assert_eq!(response.status, expected, "{path} for {role}");
+            assert_eq!(
+                acquisitions.load(Ordering::Relaxed) - before,
+                expected_acquisitions,
+                "repository acquisitions for {path} as {role}"
+            );
+        }
+    }
+    pool.close().await;
+}
 
 async fn seed_vendor_and_employee(db: &TestDb) {
     // vendors row — required FK target for every vendor_* table.

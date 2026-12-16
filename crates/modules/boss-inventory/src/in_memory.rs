@@ -67,6 +67,10 @@ impl State {
 
 pub struct InMemoryInventory {
     state: Mutex<State>,
+    #[cfg(test)]
+    all_items_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    all_purchase_orders_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The row as the table keeps it: the unit cost is the generated column
@@ -113,7 +117,20 @@ impl InMemoryInventory {
         };
         Self {
             state: Mutex::new(state),
+            #[cfg(test)]
+            all_items_reads: 0.into(),
+            #[cfg(test)]
+            all_purchase_orders_reads: 0.into(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_read_counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.all_items_reads.load(Relaxed),
+            self.all_purchase_orders_reads.load(Relaxed),
+        )
     }
 
     /// Events recorded by the write paths, in call order — the
@@ -135,6 +152,9 @@ impl InMemoryInventory {
 #[async_trait]
 impl InventoryRepository for InMemoryInventory {
     async fn all_items(&self) -> Result<Vec<InventoryItem>, InventoryError> {
+        #[cfg(test)]
+        self.all_items_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.state()?.items.values().cloned().collect())
     }
 
@@ -166,6 +186,9 @@ impl InventoryRepository for InMemoryInventory {
     }
 
     async fn all_purchase_orders(&self) -> Result<Vec<PurchaseOrder>, InventoryError> {
+        #[cfg(test)]
+        self.all_purchase_orders_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut orders: Vec<PurchaseOrder> =
             self.state()?.purchase_orders.values().cloned().collect();
         // Latest placement first, an unplaced order (Postgres's DESC puts

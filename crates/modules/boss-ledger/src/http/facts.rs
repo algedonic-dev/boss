@@ -570,6 +570,63 @@ async fn post_inventory_movement(
     .into_response()
 }
 
+// --- post a logged event the ledger refused -------------------------------
+
+/// `POST /api/ledger/financial-facts/post-logged-event` (backlog
+/// 63e667c6): post the fact a logged event owes the books and never gave
+/// them. It adds rows, so it asks Create on `ledger`, the manual entry's
+/// grant, and writes less than that door can: only what the log projects.
+/// The judgement and the write are
+/// [`crate::post_logged_event::post_logged_event`]'s. Behavior:
+///   - 200 with each fact posted.
+///   - 409 when the month is locked, the fact already stands, or an
+///     earlier event gives the same fact.
+///   - 404 when the log holds no such event; 422 when the event projects
+///     no fact; 400 on an empty or overlong reason, or when the active
+///     rules still refuse the fact.
+///   - 500 when a read or a write failed: nothing written.
+pub(super) async fn post_logged_event_handler(
+    State(state): State<Arc<LedgerApiState>>,
+    LedgerCreate(user): LedgerCreate,
+    Json(body): Json<crate::post_logged_event::PostLoggedEvent>,
+) -> Response {
+    use crate::post_logged_event::{PostOutcome, PostRefusal, post_logged_event};
+    let stamp = super::event_stamp(&state, &user).await;
+    match post_logged_event(&state.pool, &body, &stamp).await {
+        Ok(PostOutcome::Posted(posted)) => {
+            let facts: Vec<_> = posted
+                .iter()
+                .map(|(id, f)| {
+                    serde_json::json!({
+                        "fact_id": id,
+                        "kind": f.fact_kind,
+                        "happened_on": f.happened_on,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "event_id": body.event_id, "facts": facts })).into_response()
+        }
+        Ok(PostOutcome::Refused(refusal)) => {
+            let status = match refusal {
+                PostRefusal::EmptyReason | PostRefusal::ReasonTooLong(_) => StatusCode::BAD_REQUEST,
+                PostRefusal::NoSuchEvent => StatusCode::NOT_FOUND,
+                PostRefusal::NotProjected | PostRefusal::Unprojectable(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                PostRefusal::LaterEvent(_)
+                | PostRefusal::AlreadyPosted(_)
+                | PostRefusal::StandsUnposted(_)
+                | PostRefusal::Retired(..) => StatusCode::CONFLICT,
+            };
+            (status, refusal.to_string()).into_response()
+        }
+        Err(e @ crate::error::LedgerError::LockedPeriod { .. }) => {
+            (StatusCode::CONFLICT, e.to_string()).into_response()
+        }
+        Err(e) => ledger_err(e),
+    }
+}
+
 // --- supersede ------------------------------------------------------------
 
 /// Body for `POST /api/ledger/financial-facts/{id}/supersede`. The

@@ -549,6 +549,7 @@ mod tests {
             status: Some("active".to_string()),
             certifications: vec![],
             annual_salary_cents: None,
+            stations: None,
         }
     }
 
@@ -560,6 +561,35 @@ mod tests {
             policy: Some(policy),
             clock: Arc::new(boss_clock_client::WallClockClient),
         })
+    }
+
+    /// The jobs reservation guard relies on exact native existence,
+    /// never the active roster (c3e83668). Pin the actual producer.
+    #[tokio::test]
+    async fn exact_existence_includes_inactive_people_and_distinguishes_absence() {
+        let mut person = test_emp("emp-inactive", None);
+        person.status = Some("inactive".into());
+        let app = app_with(Arc::new(InMemoryPeople::new(vec![person])));
+        for (id, expected) in [("emp-inactive", true), ("emp-missing", false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/people/{id}/exists"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"exists":expected})
+            );
+        }
     }
 
     fn test_app() -> Router {

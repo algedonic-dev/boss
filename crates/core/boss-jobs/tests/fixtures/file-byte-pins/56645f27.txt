@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+ref=${1:-HEAD}
+git rev-parse --verify "$ref^{tree}" >/dev/null || { echo "unreadable source tree: $ref" >&2; exit 1; }
+check() {
+    local path="$1" expected="$2" entry mode kind blob name
+    entry=$(git ls-tree "$ref" -- "$path") || { echo "unreadable source pin: $ref $path" >&2; exit 1; }
+    read -r mode kind blob name <<<"$entry"
+    if [ "$mode" != 100644 ] || [ "$blob" != "$expected" ]; then
+        echo "not yet: reviewed source pin differs: $path"; exit 75
+    fi
+}
+check crates/core/boss-testing/tests/a_declared_broker_secret_is_created_empty.rs a436a7f257e9a27c636a35621bcad9dd1038954f
+check crates/orchestrators/boss-dispatcher-handlers/Cargo.toml c9c8b09c14dae70902ce6ba793fa03d999a402b9
+check crates/orchestrators/boss-dispatcher-handlers/src/bin/boss_dispatcher.rs e8b1533c109366e160e1506e9f531fa47fac2461
+check crates/orchestrators/boss-dispatcher-handlers/src/cascade.rs be74b47dfc59baac807b98900d5d09eb381de8a9
+check crates/orchestrators/boss-dispatcher-handlers/src/handlers/broker_transport_key.rs 236e11e8c8e871eebbc663a0bc0ff40a031d8b96
+check crates/orchestrators/boss-dispatcher-handlers/src/handlers/mod.rs b81984ed8323deacc7a28d6dae4b43ba3e352ff3
+check crates/orchestrators/boss-dispatcher-handlers/tests/broker_transport_key.rs a27ea7be8bbe14e56b6b51732d7ffd5c847311c8
+check infra/cluster/manifests/boss-credential-broker.yaml 93d87847cd9511573ca6ed4ac2d7d3b0149db27b
+check infra/forge/cluster-deploy-lib.sh 353af4fa3e22281c31012284a4b0001b02c90f3c
+check infra/dispatcher/rules/broker-prepares-the-runner-deposit-key.toml 8c6c595178408ac4a5590ee4b425620255b61787
+check infra/platform/workflows/prepare-a-deposit-key.toml 7d4e8b4d6b52890e732cbc29eaa11568f3c5e9ab
+check crates/core/boss-jobs/tests/platform_bundle_prepare_a_deposit_key.rs b01ca489f1c275f3b75ea22b5f7c8a5eb2ead11d
+check crates/core/boss-jobs/src/step_registry.rs 87ceca3e8b3f8230e5a3ab21a901a4b17846fd6b
+check crates/core/boss-jobs/src/workflow_lint.rs 614ab4c1cd73fed4c24ad7d359f322cd634a4356
+echo 'broker transport preparation source present; receiver enrollment and rotation remain unproved'

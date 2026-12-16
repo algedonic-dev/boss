@@ -248,6 +248,25 @@ globalDefault: false
 preemptionPolicy: Never
 description: "The interactive dev session outranks gate Jobs under node pressure; never preempts."
 ---
+# THE CHECK LANE RANKS BELOW THE GATES (item 0ce148fc, design 71deb9bf
+# decision 1: "the gate bays keep first claim on w-4's cores"). A
+# `boss check` Job (infra/check-lane/check-lane.yaml) runs a builder's
+# `cargo test -p` on the host the `checks` station row names. Gates run
+# at the default 0, so a NEGATIVE value lets the scheduler preempt a
+# check to place a gate when that host is full, and Never means a check
+# never preempts anything itself: it waits for room, or runs out its
+# deadline and says so. Under node pressure the kubelet's eviction
+# ranking, which reads priority after usage over request, puts it below
+# a gate for the same reason.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: boss-check
+value: -10
+globalDefault: false
+preemptionPolicy: Never
+description: "A boss check Job yields to gate Jobs: a gate may preempt it; it never preempts."
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -691,14 +710,14 @@ spec:
                     # the notice is the first task, never a resumed drain.
                     #
                     # ONE DRAIN, DECIDED ONCE (review ce8970ce N2, backlog
-                    # b513514c). Whether the drain runs in tmux `dev` or in
-                    # the conductor's supervised seat is decided HERE, once,
+                    # b513514c). Whether claude@ drains in tmux `dev` or works in
+                    # its own supervised seat is decided HERE, once,
                     # and written to /work/drain-seat, which dev-claude.sh
                     # and dev-factory.sh both read. They used to read the
                     # checkout each for itself, minutes apart, and the
                     # reclaim sidecar's first fast-forward could land
                     # between the two reads: dev draining on the old path
-                    # while --boot started the conductor's seat, two drains
+                    # while --boot started the claude@ seat, two CLIs
                     # on one agent. From the CHECKOUT, not origin/main (N1):
                     # the seat runs the checkout's dev-session.sh and
                     # factory-loop.sh, so a decision read off origin/main
@@ -707,12 +726,23 @@ spec:
                     # drains in dev (the sidecar fast-forwards 300 s after
                     # boot, then hourly), and the seats take over on the
                     # roll after one.
+                    #
+                    # EITHER NAME OF ONE SEAT (821193b9, design cd705b61 D5).
+                    # claude@'s row is being renamed from `conductor` to
+                    # `claude-factory`, and a roll boots on whichever list the
+                    # hourly fast-forward has left in the checkout. Read by one
+                    # name alone, the other list seats nobody and claude@
+                    # drains in dev, unsupervised, until another roll. So a row
+                    # under either name seats it, written here as the new one,
+                    # and --boot starts the one row the checkout holds. The
+                    # old name goes with seat_rename_peer in dev-session.sh,
+                    # once 6041bc50 has read the live switch back.
                     rm -f /work/drain-seat
                     if [ -e /work/home/.config/boss/drain-on-boot ] \
                        && grep -q -F -- '= --boot ]' /work/boss/infra/dev/dev-session.sh 2>/dev/null \
-                       && grep -q '^conductor[[:space:]]' /work/boss/infra/dev/seats.tsv 2>/dev/null; then
-                      echo conductor > /work/drain-seat
-                      echo "dev session: the drain runs in the conductor's seat this boot (/work/drain-seat)"
+                       && grep -q -E '^(claude-factory|conductor)[[:space:]]' /work/boss/infra/dev/seats.tsv 2>/dev/null; then
+                      echo claude-factory > /work/drain-seat
+                      echo "dev session: claude@ works in its supervised seat this boot, not in tmux dev (/work/drain-seat)"
                     fi
                     cat > /work/dev-claude.sh <<'DC'
                     #!/usr/bin/env bash
@@ -720,10 +750,17 @@ spec:
                     export PATH=/work/tools/bin:/work/home/.local/bin:/usr/local/cargo/bin:$PATH
                     export RUSTUP_HOME=/usr/local/rustup
                     export CARGO_TARGET_DIR=/scratch/target
+                    # Remote Control starts outside dev-session's per-seat
+                    # environment. Use its manifest signer for Git instead
+                    # of the checkout's default author (a053a052).
+                    if [[ ${BOSS_ACTOR:-} == ?*@?* ]]; then
+                      export GIT_AUTHOR_NAME="$BOSS_ACTOR" GIT_AUTHOR_EMAIL="$BOSS_ACTOR"
+                      export GIT_COMMITTER_NAME="$BOSS_ACTOR" GIT_COMMITTER_EMAIL="$BOSS_ACTOR"
+                    fi
                     cd /work/boss
                     log=/work/ssh/postStart.log
-                    if [ "$(cat /work/drain-seat 2>/dev/null)" = conductor ]; then
-                      echo "dev session: drain-on-boot is ON and the boot gave the drain to the conductor's seat (/work/drain-seat) - the drain runs supervised in tmux conductor (dev-session.sh --boot); dev starts as the Remote Control door" >> "$log"
+                    if [ "$(cat /work/drain-seat 2>/dev/null)" = claude-factory ]; then
+                      echo "dev session: drain-on-boot is ON and the boot seated claude@ (/work/drain-seat) - it works supervised in tmux claude-factory, or tmux conductor while the checkout's seat list still has the old name (dev-session.sh --boot, the seat lines below); dev starts as the Remote Control door" >> "$log"
                       exec claude --remote-control boss-dev
                     fi
                     if [ -e /work/home/.config/boss/drain-on-boot ]; then
@@ -759,9 +796,9 @@ spec:
                     else
                       echo "dev session: not started — claude binary or /work/home/.claude/.credentials.json missing; ssh in, choose Shell (4) at the menu and run claude once to log in, and the next boot starts it"
                     fi
-                    # THE FACTORY STARTS ITSELF TOO (backlog 4e2ec7d2, conductor
+                    # THE FACTORY STARTS ITSELF TOO (backlog 4e2ec7d2, coordinator
                     # decision 2026-10-29T15:57Z: David delegated the dev pod
-                    # roll to the agents as a protocol trial). The conductor
+                    # roll to the agents as a protocol trial). claude@
                     # comes back from a roll in `dev` above; the factory loop
                     # (tmux codex-factory, infra/dev/factory-loop.sh) started
                     # only from the login menu's option 6, so after every roll
@@ -770,7 +807,7 @@ spec:
                     # `dev-session.sh --detached 6` (car 0dd77a5c), which
                     # itself refuses when the loop or the interactive codex is
                     # running, since both sign as one agent. Under the same
-                    # drain switch as the conductor's first prompt, so with
+                    # drain switch as `dev`'s first prompt, so with
                     # the switch off the boot is exactly what it was. Needs
                     # the codex binary and its login, which is codex's own
                     # answer (`codex login status`): the boot never names or
@@ -780,11 +817,11 @@ spec:
                     # this log, and none fails the pod.
                     #
                     # EVERY SEAT, FROM DATA (backlog b513514c, 2026-11-17).
-                    # Only Codex was supervised, so on 2026-11-17 the
-                    # conductor and Claude B stood idle 7.5 h (5627a4e1).
+                    # Only Codex was supervised, so on 2026-11-17
+                    # claude@ and Claude B stood idle 7.5 h (5627a4e1).
                     # When the checkout's door has `--boot`, it starts every
                     # seat of infra/dev/seats.tsv (Codex's factory, Claude
-                    # B's loop, the conductor's loop) and checks each CLI and
+                    # B's loop, claude@'s loop) and checks each CLI and
                     # login itself, one `seat <name>:` line each, so a new
                     # seat is a row and never another edit here. A checkout
                     # older than `--boot` gets the codex-only start below.
@@ -798,7 +835,7 @@ spec:
                     fi
                     if grep -q -F -- '= --boot ]' "$door" 2>/dev/null; then
                       boot=(--boot)
-                      [ "$(cat /work/drain-seat 2>/dev/null)" = conductor ] || boot+=(--except conductor)
+                      [ "$(cat /work/drain-seat 2>/dev/null)" = claude-factory ] || boot+=(--except claude-factory)
                       if timeout -k 5 300 "$door" "${boot[@]}" < /dev/null >> "$log" 2>&1; then
                         echo "factory: dev-session.sh ${boot[*]} started the seats of infra/dev/seats.tsv (one seat line each above)" >> "$log"
                       else

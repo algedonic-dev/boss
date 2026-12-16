@@ -68,7 +68,8 @@
 # infra/cluster/manifests/boss-credential-broker.yaml.
 [[rule]]
 name = "broker-rotates-the-boss-gcp-root-tree-token"
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 EXTERNAL GLUE, the census class for reactions whose effect lives
 outside the system: the broker speaks to the FORGE's admin API and the

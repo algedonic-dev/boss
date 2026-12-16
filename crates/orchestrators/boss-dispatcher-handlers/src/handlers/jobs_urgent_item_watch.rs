@@ -103,8 +103,9 @@ const LINK: &str = "agent_run";
 
 /// Where a release's evidence lands on the freed step — not the death
 /// rule's `reclaimed` and not the hand verb's `released`, so a reader
-/// can tell which door freed it.
-pub const RELEASE_KEY: &str = "released_unrun";
+/// can tell which door freed it. One definition, in boss-jobs, because
+/// the reader of "is this nomination used" reads it (backlog 6b33e3d6).
+pub const RELEASE_KEY: &str = boss_jobs::step_release::RELEASED_UNRUN;
 
 /// The item named by a legacy RESCOPE packet. Such packets cannot
 /// themselves accumulate requests while awaiting migration.
@@ -178,11 +179,11 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
     })
 }
 
-/// Watch the declared priorities, excluding legacy RESCOPE packets.
+/// Watch the declared priorities, excluding legacy RESCOPE packets. The
+/// item's priority is read as served, word or number (design 67f17da0
+/// D3), and matched spelt as the declaration spells it.
 fn watched(item: &Json, b: &Bounds) -> bool {
-    item.get("priority")
-        .and_then(Json::as_str)
-        .is_some_and(|p| b.priorities.contains(p))
+    boss_core::priority::spelt(&item["priority"]).is_some_and(|p| b.priorities.contains(&p))
         && item["metadata"].get(LEGACY_ITEM_KEY).is_none()
 }
 
@@ -497,6 +498,7 @@ impl JobsUrgentItemWatch {
             expected,
             patch,
             immutable_keys: Vec::new(),
+            expected_step: None,
             guarded_keys: Vec::new(),
         };
         write_json(
@@ -668,7 +670,13 @@ impl Handler for JobsUrgentItemWatch {
             if claimed
                 && let Some(r) = release_due(item, &h, &agents, &flying, &b, now)
                 && self
-                    .release(&r, &h, text(item, "priority"), now, rule)
+                    .release(
+                        &r,
+                        &h,
+                        &boss_core::priority::spelt(&item["priority"]).unwrap_or_default(),
+                        now,
+                        rule,
+                    )
                     .await?
             {
                 released += 1;
@@ -793,6 +801,25 @@ mod tests {
     }
 
     // -- the declaration -------------------------------------------------
+
+    /// Readers first (design 67f17da0 D3, 2026-12-08): an item served
+    /// with its priority as the NUMBER is watched exactly as when served
+    /// the stored word. As a string read, `800` matched no declared
+    /// priority and the watch stopped seeing every urgent item.
+    #[test]
+    fn a_served_priority_number_is_watched_as_its_word() {
+        let served = |p: Json| {
+            let mut it = item("urgent", NOW, "active", "agent-claude-b");
+            it["priority"] = p;
+            watched(&it, &b())
+        };
+        assert!(served(json!("urgent")));
+        assert!(served(json!(800)));
+        assert!(served(json!(900)));
+        assert!(!served(json!(200)));
+        assert!(!served(json!(650)));
+        assert!(!served(Json::Null));
+    }
 
     #[test]
     fn the_declaration_is_a_priority_scope_and_three_positive_bounds() {
@@ -1071,6 +1098,17 @@ mod tests {
         assert_eq!(ev["idle_hours"], 8.0);
         assert_eq!(ev["after_hours"], 6);
         assert!(ev["why"].as_str().unwrap().contains("no open agent-run"));
+        // The record as written uses the nomination that claim ran on,
+        // with its run named or, for a claim that never had one, not.
+        for from_run in [json!("r1"), Json::Null] {
+            let mut ev = ev.clone();
+            ev["from_run"] = from_run;
+            assert_eq!(
+                boss_jobs::step_release::claim_ended_at(&ev),
+                ev["at"].as_str()
+            );
+            assert!(ev["at"].is_string(), "{ev}");
+        }
         assert_eq!(sent[1].0, "PUT /api/jobs/item-1/steps/item-1-build");
         assert_eq!(sent[1].1, json!({"status": "ready", "assignee_id": null}));
     }

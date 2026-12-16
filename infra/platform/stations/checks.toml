@@ -1,0 +1,88 @@
+# ---------------------------------------------------------------------------
+# checks — the shared check lane: where a builder's `cargo test -p
+# <crates>` runs as ONE gate-shaped Job instead of in a 40Gi dev-build
+# worker of its own (item 0ce148fc, design 71deb9bf decision 1, David
+# 2026-12-11 17:37Z: "Yes, let's use w-4").
+#
+# WHAT THE ROW DECIDES, and the only place it is decided (rule 33fbff95):
+# `boss check` (crates/orchestrators/boss-cli/src/check.rs) reads this
+# row's ACTIVE version off the record (GET /api/stations/checks/versions)
+# and takes its ONE host allocation as the lane: `host:<node>` names the
+# node the Job is required onto, and its amount is the pod's whole CPU
+# request and limit (the check container takes that amount less the
+# database sidecar's). No host or core count is typed in the verb or the
+# manifest.
+#
+# ONE CHECK AT A TIME. Each check takes the whole amount, so the amount
+# below is what the LANE holds of its host, not what each check does. The check pods'
+# required anti-affinity (infra/check-lane/check-lane.yaml) seats one of
+# them, whatever any launcher read; and the verb answers exit 75, naming
+# the check it sees, rather than add one to a lane in use (reviews
+# 0079efe1 and 5857fe89, F1).
+#
+# WHERE THE CORES CAME FROM in version 1 (version 2 below moves them to
+# w-2). Out of the builder float engineering holds of
+# host:w-4, not a new reservation: the lane is engineering's builders'
+# compile moved off their workers. Engineering holds 15 of w-4's 20 since
+# its version 11 and the gates 5 of those (gates.toml v11), so the float
+# was 10, four worker claims at agent-run's 2.5 vCPU; with these 5 it is
+# 15 - 5 - 5 = 5, TWO worker claims, until builders stop compiling in
+# workers (the next cars of 0ce148fc). w-4's reserved total stays 15 of
+# 20. Held by the_engineering_allocations_are_the_manifests_numbers, which
+# reads the float from the claim door's own books. borrow_limit 0: a check
+# never borrows past its own 5.
+#
+# A CONTAINER, NOT A QUEUE, for now: a check is a Job, not a packet, so
+# the tagged predicate holds nothing (see engineering.toml). The Job
+# runs below the gates (PriorityClass boss-check, negative, Never
+# preempts; infra/cluster/manifests/boss-dev.yaml).
+#
+# To change this station, bump `version`.
+#
+# Version 2 (backlog 9161d217, design b1559f5f Q1, David approved
+# 2026-12-13T23:27Z; bumped from the LIVE newest, v1, read 2026-12-15 on
+# GET /api/stations/checks/versions): the lane moves to host:w-2 = 3 and
+# holds nothing of w-4. On w-4 every gate there outranked it (boss-check
+# is -10, Never), and the dev pod, a gate and a worker left it Pending:
+# on 2026-12-13 three checks in a row ended NOT JUDGED (run e548c706).
+# w-2 names no gate bay, so nothing there preempts it. Its 3 is the
+# Postgres sidecar's 1 and the check container's 2 (check.rs subtracts
+# the sidecar); w-2 had 0.574 of its 3.95 allocatable requested when read
+# (design b1559f5f, 2026-12-13T21:3xZ). Engineering v12 takes the same 3
+# of w-2 from the root in the same publication, one linked write of the
+# two rows (station_seed, backlog 58ee2187), so no committed tree floats
+# them to a builder (the_checks_cutover_keeps_its_reservation.rs).
+# borrow_limit 0, as before: the lane never borrows past its own 3.
+#
+# `host_budgets` is new here: the lane's memory and ephemeral storage on
+# its host, which check.rs renders as the containers' requests AND limits
+# (request = limit, design b1559f5f decision 2: a lane that bursts past its
+# request is how w-4's daemons were OOM-killed, so it fails itself
+# instead). memory_mib 9216 is the check's 8 GiB plus the Postgres
+# sidecar's 1 GiB; ephemeral_storage_mib 61504 is a 60 GiB `work` volume
+# plus Postgres's 64 MiB, because a cold compile passed the old 40 GiB
+# literal on 2026-12-13 (check-lane-5c1fb0cf, Evicted). The values are the
+# design's starting values (section R); the first checks on w-2 measure
+# them. The sidecar's 1 GiB was measured before it shipped (2026-12-15, run
+# 8887ce5e): one crate's check takes at most 374 MiB of data and WAL, and
+# its memory volumes are sized to fill inside that 1 GiB
+# (infra/check-lane/check-lane.yaml). Nothing else changed.
+# ---------------------------------------------------------------------------
+
+[[station]]
+name = "checks"
+version = 2
+status = "active"
+title = "Checks — a builder's crates tested in the shared lane"
+kind = "group"
+discipline = ["age"]
+id = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+mode = "standing"
+placement = { x = 1080, y = 360, w = 230, h = 140 }
+allocation = { "host:w-2" = 3 }
+borrow_limit = { "host:w-2" = 0 }
+host_budgets = { "host:w-2" = { memory_mib = 9216, ephemeral_storage_mib = 61504 } }
+
+[station.predicate]
+tags_any = ["station:checks"]

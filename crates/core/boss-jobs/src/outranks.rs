@@ -8,46 +8,54 @@
 //! design. So it is a field on `GET /api/yard/regions`, computed here
 //! once, and `boss orient` prints the same payload.
 //!
-//! WHICH PRIORITIES OUTRANK is the station discipline's own rank
-//! ([`crate::station_queue::priority_rank`]): a priority that drains
-//! before `standard` outranks regular order — `emergency` and `urgent`.
-//! `scheduled` ranks AFTER standard, so it is not on the board although
-//! it is "not standard": a packet scheduled for later does not jump
-//! the queue, and a board that said it did would be the queue
-//! disagreeing with itself.
+//! WHICH PRIORITIES OUTRANK is the band's `outranks_standard` flag
+//! (backlog 9ca42fe5, design 67f17da0 D2-D3): the priority is a number
+//! and its band, a registry row under `infra/platform/priority-bands/`,
+//! says whether it is listed here. Today that is Critical, 700 and
+//! above, which absorbed `emergency` and `urgent`; `standard` and
+//! `scheduled` sit in Standard, so the legacy words answer as they did.
+//! The board used to read the station discipline's four-step rank and
+//! ask the store for the two words by exact value, so a 750 — Critical
+//! by its band — was neither fetched nor kept (review 7014e0c5 of car
+//! b1a0a277, note_rank_readers_left). High drains before Standard and
+//! is NOT on the board: David gave it no flag (2026-10-31), and the
+//! flag, not the drain order, is what the board shows.
 //!
-//! Pure: the handler reads the open packets of those priorities (real
-//! partition only — a simulated emergency is the sim's, not the
-//! operator's) with their steps, and the stations they stand at come
-//! from the same pass the marshalling region is judged on.
+//! Pure: the handler reads the open packets in those bands' ranges
+//! ([`outranking_ranges`]; real partition only — a simulated emergency
+//! is the sim's, not the operator's) with their steps, and the stations
+//! they stand at come from the same pass the marshalling region is
+//! judged on.
 
 use boss_core::job::{Job, Priority, Step, StepStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::regions::StationReading;
 
-/// Every priority, in the station discipline's order. The rank is an
-/// exhaustive match, so a new variant stops the build there; this list
-/// is held to it by a test.
-const PRIORITIES: [Priority; 4] = [
-    Priority::Emergency,
-    Priority::Urgent,
-    Priority::Standard,
-    Priority::Scheduled,
-];
-
-/// Whether a packet of this priority drains before regular order.
+/// Whether a packet of this priority is listed above regular order: its
+/// band's `outranks_standard` flag, through the one reader. A registry
+/// that cannot name the band (a build defect `the_tree_registry_parses`
+/// refuses) lists nothing rather than guess a flag, as escalation does;
+/// the handler's read refuses first, through [`outranking_ranges`], so
+/// the board is then unread rather than empty.
 pub fn outranks_regular_order(p: Priority) -> bool {
-    crate::station_queue::priority_rank(p) < crate::station_queue::priority_rank(Priority::Standard)
+    boss_core::priority::band_of(p).is_ok_and(|band| band.outranks_standard)
 }
 
-/// The priorities the board lists — the ones the handler narrows its
-/// read to, one query each.
-pub fn outranking_priorities() -> Vec<Priority> {
-    PRIORITIES
-        .into_iter()
-        .filter(|p| outranks_regular_order(*p))
-        .collect()
+/// The priority NUMBERS the board lists — each flagged band's inclusive
+/// `(floor, ceiling)`, which the handler narrows its read to, one query
+/// each (`JobFilter::priority_range`). Bands are disjoint, so no packet
+/// is read twice. `None` when the tree's registry does not validate.
+pub fn outranking_ranges() -> Option<Vec<(u16, u16)>> {
+    let bands = boss_core::priority::bands().ok()?;
+    Some(
+        bands
+            .all()
+            .iter()
+            .filter(|band| band.outranks_standard)
+            .map(|band| (band.floor, bands.ceiling(band)))
+            .collect(),
+    )
 }
 
 /// Where a packet stands: its first ready-or-active step.
@@ -117,6 +125,22 @@ pub enum StepRun {
         /// How the run's packet was chosen — `next` or `named`, off the
         /// run's [`crate::agent_runs::SELECTED_BY_KEY`] (backlog
         /// c9dd306a) — and absent for a run that records neither.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_by: Option<String>,
+    },
+    /// An open run names it and has HANDED its car to the gate: its
+    /// `building` step completed [`crate::gate_handoff::HANDED`] and its
+    /// [`crate::gate_handoff::VERDICT_SLUG`] step is still open (backlog
+    /// 8edfe21c). The gate owns the verdict and the run holds no robot
+    /// slot, so this is not a held build and not stalled: the source step
+    /// stays active only until a gate rule completes the run. It read
+    /// `building` until then, the word of a run at work, and a seat
+    /// reading MY WORK held new builds to reconcile it (codex-factory
+    /// turns 623-631, 2026-12-02). The same shape `boss dispatch` refuses
+    /// a second run on (`awaiting_verdict` in boss-cli's dispatch.rs).
+    AwaitingVerdict {
+        run: String,
+        /// As on [`StepRun::Building`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_by: Option<String>,
     },
@@ -420,7 +444,7 @@ pub fn claim_run(
     // one starting, which outranks one never started; within a reading,
     // newest first, so the run reported is the latest attempt.
     let rank = |r: &StepRun| match r {
-        StepRun::Building { .. } => 0,
+        StepRun::Building { .. } | StepRun::AwaitingVerdict { .. } => 0,
         StepRun::Starting { .. } => 1,
         _ => 2,
     };
@@ -551,6 +575,24 @@ fn reading(run: &Job, steps: &[Step], now: chrono::DateTime<chrono::Utc>) -> Ste
             .iter()
             .filter(|s| s.spec_slug.as_deref() == Some("building"))
     };
+    // Handed to the gate, verdict still open: the gate's, not a build
+    // (8edfe21c). A run with no verdict step predates the hand-off and
+    // keeps its old reading.
+    let handed = building().any(|s| {
+        s.status == StepStatus::Completed
+            && s.metadata.get("result").and_then(serde_json::Value::as_str)
+                == Some(crate::gate_handoff::HANDED)
+    });
+    let verdict_open = steps.iter().any(|s| {
+        s.spec_slug.as_deref() == Some(crate::gate_handoff::VERDICT_SLUG)
+            && s.status != StepStatus::Completed
+    });
+    if handed && verdict_open {
+        return StepRun::AwaitingVerdict {
+            run: id,
+            selected_by,
+        };
+    }
     if building().any(|s| matches!(s.status, StepStatus::Active | StepStatus::Completed)) {
         return StepRun::Building {
             run: id,
@@ -657,25 +699,77 @@ mod tests {
         s
     }
 
+    /// A priority set by its number, which may fall between the four
+    /// legacy consts.
+    fn number(n: u16) -> Priority {
+        Priority::try_from(n).unwrap()
+    }
+
+    /// The legacy words answer as they did before the band decided:
+    /// emergency and urgent outrank regular order, standard and
+    /// scheduled do not.
     #[test]
     fn emergency_and_urgent_outrank_regular_order_and_scheduled_does_not() {
-        assert_eq!(
-            outranking_priorities(),
-            vec![Priority::Emergency, Priority::Urgent]
-        );
+        assert!(outranks_regular_order(Priority::Emergency));
+        assert!(outranks_regular_order(Priority::Urgent));
         assert!(!outranks_regular_order(Priority::Standard));
         assert!(!outranks_regular_order(Priority::Scheduled));
     }
 
-    /// The variant list is held to the rank's exhaustive match: every
-    /// variant appears once, in rank order.
+    /// The BAND decides, not the four-step rank (review 7014e0c5 of car
+    /// b1a0a277, note_rank_readers_left on backlog 9ca42fe5): 750 is
+    /// Critical, whose `outranks_standard` flag is set, and 650 is High,
+    /// which carries no flag although it drains before Standard. The
+    /// rank counted 750 as standard because it stands below urgent's
+    /// 800.
     #[test]
-    fn the_priority_list_is_every_variant_in_rank_order() {
-        let ranks: Vec<u8> = PRIORITIES
-            .iter()
-            .map(|p| crate::station_queue::priority_rank(*p))
-            .collect();
-        assert_eq!(ranks, vec![0, 1, 2, 3]);
+    fn a_critical_number_outranks_regular_order_and_a_high_one_does_not() {
+        assert!(outranks_regular_order(number(750)));
+        assert!(!outranks_regular_order(number(650)));
+    }
+
+    /// The handler narrows its read by these ranges and the board then
+    /// keeps what [`outranks_regular_order`] keeps, so the two must name
+    /// the same numbers: a number the board would keep and the read
+    /// never fetched is a packet missing from the board in silence.
+    /// Every number in 0..=MAX is checked.
+    #[test]
+    fn the_read_ranges_hold_every_number_whose_band_outranks_standard() {
+        let ranges = outranking_ranges().expect("the tree's registry validates");
+        let read = |n: u16| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&n));
+        for n in 0..=boss_core::priority::MAX {
+            assert_eq!(
+                read(n),
+                outranks_regular_order(number(n)),
+                "{n}: {ranges:?}"
+            );
+        }
+        assert!(read(750), "{ranges:?}");
+        assert!(!read(650), "{ranges:?}");
+    }
+
+    #[test]
+    fn the_board_lists_a_critical_number_and_not_a_high_one() {
+        let critical = job(
+            "critical by number",
+            number(750),
+            Some("2026-09-26T09:00:00Z"),
+        );
+        let high = job("high by number", number(650), Some("2026-09-25T09:00:00Z"));
+        let packets = vec![
+            (
+                critical.clone(),
+                vec![step(&critical, "build", 1, StepStatus::Ready)],
+            ),
+            (
+                high.clone(),
+                vec![step(&high, "build", 1, StepStatus::Ready)],
+            ),
+        ];
+        let board = outranks(&packets, Some(&[]), None, None, t(NOW));
+        let titles: Vec<&str> = board.iter().map(|o| o.title.as_str()).collect();
+        assert_eq!(titles, ["critical by number"]);
+        assert_eq!(board[0].priority, number(750));
     }
 
     #[test]
@@ -1166,6 +1260,94 @@ mod tests {
             wire("unrecorded"),
             json!({ "state": "building", "run": old.0.id.to_string() })
         );
+    }
+
+    /// A RUN THAT HANDED ITS CAR TO THE GATE IS NOT A HELD BUILD
+    /// (backlog 8edfe21c). Measured 2026-12-02: codex-factory turns
+    /// 623-631 started nothing while waiting to reconcile gate 954ff98a,
+    /// with two builder slots free. The source step stays ACTIVE on the
+    /// builder while its gate owns the verdict, and this reading said
+    /// `building` of it, the same word as a run at work, so MY WORK and
+    /// OUTRANKS showed every such claim as a build in hand. The shape is
+    /// the one triage read live on run ad6b84b4 and dispatch refused on
+    /// run 6f3f4525: `building` completed `handed`, `verdict` ready. A
+    /// run still building, one whose verdict is in, and a legacy run with
+    /// no verdict step keep their old reading.
+    #[test]
+    fn a_run_handed_to_its_gate_reads_awaiting_its_verdict_not_building() {
+        let items: Vec<_> = ["handed", "at-work", "judged", "legacy"]
+            .into_iter()
+            .map(|t| held(t, "build", StepStatus::Active, "agent-claude"))
+            .collect();
+        let with = |item: &(Job, Vec<Step>), building: StepStatus, verdict: Option<StepStatus>| {
+            let mut r = run(&item.0, "build", "2026-09-27T11:00:00Z", building);
+            for s in
+                r.1.iter_mut()
+                    .filter(|s| s.spec_slug.as_deref() == Some("building"))
+            {
+                s.metadata = json!({ "result": crate::gate_handoff::HANDED });
+            }
+            if let Some(status) = verdict {
+                let v = step(&r.0, crate::gate_handoff::VERDICT_SLUG, 3, status);
+                r.1.push(v);
+            }
+            r
+        };
+        let handed = with(&items[0], StepStatus::Completed, Some(StepStatus::Ready));
+        let at_work = with(&items[1], StepStatus::Active, Some(StepStatus::Pending));
+        let judged = with(
+            &items[2],
+            StepStatus::Completed,
+            Some(StepStatus::Completed),
+        );
+        let legacy = with(&items[3], StepStatus::Completed, None);
+        let open = vec![
+            handed.clone(),
+            at_work.clone(),
+            judged.clone(),
+            legacy.clone(),
+        ];
+        let agents: std::collections::BTreeSet<String> =
+            std::iter::once("agent-claude".to_string()).collect();
+        let board = outranks(
+            &items,
+            Some(&[]),
+            Some(Runs {
+                open: &open,
+                named: &NamedRuns::default(),
+            }),
+            Some(&agents),
+            t(NOW),
+        );
+        let at = |title: &str| {
+            board
+                .iter()
+                .find(|o| o.title == title)
+                .and_then(|o| o.at.as_ref())
+                .and_then(|a| a.run.clone())
+                .expect("a run reading")
+        };
+        let wire = |title: &str| {
+            serde_json::to_value(board.iter().find(|o| o.title == title).unwrap()).unwrap()["at"]
+                ["run"]
+                .clone()
+        };
+        assert_eq!(
+            wire("handed"),
+            json!({ "state": "awaiting-verdict", "run": handed.0.id.to_string() })
+        );
+        assert!(!at("handed").stalled(), "its gate is working it");
+        for (title, r) in [
+            ("at-work", &at_work),
+            ("judged", &judged),
+            ("legacy", &legacy),
+        ] {
+            assert_eq!(
+                wire(title),
+                json!({ "state": "building", "run": r.0.id.to_string() }),
+                "{title}"
+            );
+        }
     }
 
     /// A RUN STILL INSIDE ITS OWN START BOUND IS STARTING, NOT STALLED

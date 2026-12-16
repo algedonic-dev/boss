@@ -35,6 +35,7 @@ use boss_jobs::station_tree::{
     address_of, host_of, protocol_owner, subtree, validate_automation_stations,
     validate_protocol_owners, validate_protocol_subtree, validate_station_tree,
 };
+use boss_jobs::stations::{LinkedStationVersion, StationError, TreeJudge};
 use boss_jobs::{InMemoryJobs, InMemoryStations, JobsRepository, StationRegistry, StationSpec};
 use boss_policy_client::types::{AccessTier, User};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
@@ -74,6 +75,22 @@ fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_762_000_000 + secs, 0).expect("fixed instant")
 }
 
+/// A station registry that judges `admits_with` against the Workflow
+/// bundle, published first as the platform seed publishes it (the
+/// admission station admits with marshal-a-car, 00fa31bf).
+async fn stations_with_the_workflow_bundle() -> InMemoryStations {
+    use boss_jobs::WorkflowRegistry as _;
+    let workflows = Arc::new(boss_jobs::registry::InMemoryWorkflows::for_fixture());
+    let bundle =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the Workflow bundle parses");
+    workflows
+        .bootstrap_reconcile(&bundle, &actor(), at(0))
+        .await
+        .expect("the Workflow bundle publishes");
+    InMemoryStations::new().with_admission_workflows(workflows)
+}
+
 // -- every protocol names its owner (T6, backlog baac0b65) -------------------
 
 /// Design c0ae096f §1 (David, 2026-11-10 ~19:40Z; car 2 of that design,
@@ -83,7 +100,14 @@ fn at(secs: i64) -> DateTime<Utc> {
 /// rows; the two maintenance families the table does not name follow
 /// its prose: every `maintenance-*` row but the ledger two is
 /// Operations', as is every `prepare-*-deposit-key` row.
-const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
+const DECIDED_OWNERS: [(&str, &[&str]); 6] = [
+    // Not placed by c0ae096f, which predates it: Engineering's admission
+    // protocol (00fa31bf), namespaced to the station that admits with it
+    // (design ac03ddee D1).
+    ("admission", &["marshal-a-car"]),
+    // Nor was the Testing station's (4d416279, design ac03ddee position
+    // 5): the gates row admits with it, so it is namespaced to gates.
+    ("gates", &["test-a-change"]),
     (
         "engineering",
         &[
@@ -118,6 +142,16 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             // registry Engineering's tier door writes, as
             // publish-a-protocol guards the workflow registry.
             "record-an-automation-tier",
+            // Not placed by c0ae096f, which predates it: the founder's
+            // passkey approval of correcting a held car's reservation
+            // (backlog c3e83668, design 2b3a267e Q1) guards the line the
+            // car waits on.
+            "correct-a-release-reservation",
+            // Not placed by c0ae096f, which predates it: the weekly
+            // comparison of the agent CLI pin with its published release
+            // (backlog be33c405) guards the tools Engineering's agents
+            // run on, beside enroll-a-managed-agent.
+            "agent-cli-version-review",
         ],
     ),
     (
@@ -144,6 +178,9 @@ const DECIDED_OWNERS: [(&str, &[&str]); 4] = [
             // measures the estate Operations runs and asks before any
             // hardware is bought for it.
             "capacity-review",
+            // The seat supervisor raises an operational alarm for the
+            // platform owner, including while the seat cannot run (1bbbd7c5).
+            "factory-seat-alarm",
         ],
     ),
     (
@@ -223,6 +260,21 @@ fn every_platform_protocol_names_a_standing_owner_station() {
         })
         .collect();
     assert!(misplaced.is_empty(), "{}", misplaced.join("\n"));
+}
+
+#[test]
+fn the_staged_default_admission_protocol_names_the_standing_root() {
+    let rows = stations();
+    let workflow_path = boss_testing::repo_root()
+        .join("infra/platform/station-protocols/default-station-admission.toml");
+    let workflows = boss_jobs::seed_loader::load_workflows(workflow_path)
+        .expect("the staged default admission protocol parses");
+    let [default] = workflows.as_slice() else {
+        panic!("expected one staged default admission protocol");
+    };
+    let failures = validate_protocol_owners(&workflows, &rows);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(protocol_owner(default), Some(id_of(&rows, ROOT).as_str()));
 }
 
 /// The twelve rows sweep 1 of design c0ae096f moves to their decided
@@ -529,7 +581,7 @@ fn a_step_outside_its_owners_subtree_or_a_hand_off_to_nothing_is_named() {
         &id_of(&rows, "loading-dock"),
     );
     set(
-        step_mut(&mut flows, "incident", "diagnose"),
+        step_mut(&mut flows, "maintenance-ledger-recognize", "run"),
         "fulfilled_by",
         "ops-request",
     );
@@ -642,10 +694,12 @@ enum Placed {
 /// - `probe-shed` and `landed-review` are the queues of a landed car's
 ///   two debts, `proven` and `landed-review`.
 /// - `design-review` is the queue of a design's open questions, and
-///   `design` the stage where decided designs fold into current truth.
+///   `design` the stage where decided designs fold into current truth
+///   and where protocols are experimented on and reviewed (sweep 3) and
+///   designed, approved and published (workflow-design).
 /// - A step that WAITS on another packet names it as a hand-off: a car's
 ///   gate and a run's verdict are a gate-run's, which stands at `gates`.
-const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
+const ENGINEERING_PLACED: [(&str, &str, Placed); 39] = [
     ("ship-a-change", "scope", Placed::At("build")),
     ("ship-a-change", "build", Placed::At("build")),
     ("ship-a-change", "gate", Placed::By("gate-run")),
@@ -676,13 +730,40 @@ const ENGINEERING_PLACED: [(&str, &str, Placed); 26] = [
     ("doc-flatten", "curate", Placed::At("design")),
     ("doc-flatten", "verify", Placed::At("design")),
     ("doc-flatten", "review", Placed::At("design")),
+    // Sweep 3 (backlog baac0b65): two of the four rows sweep 1 moved
+    // into engineering. `design` is the stage of "drafting design docs,
+    // workflow design and protocol experiments" (design.toml, design
+    // c0ae096f §2), so an experiment on a protocol and the weekly retro
+    // that proposes protocol changes both stand there.
+    ("protocol-experiment", "state", Placed::At("design")),
+    ("protocol-experiment", "run", Placed::At("design")),
+    ("protocol-experiment", "measure", Placed::At("design")),
+    ("protocol-experiment", "decide", Placed::At("design")),
+    ("protocol-retro", "collect", Placed::At("design")),
+    ("protocol-retro", "analyze", Placed::At("design")),
+    ("protocol-retro", "gaps", Placed::At("design")),
+    ("protocol-retro", "report", Placed::At("design")),
+    ("protocol-retro", "review", Placed::At("design")),
+    // The third (backlog baac0b65, 2026-12-13): workflow-design is the
+    // "workflow design" those same words name, and design.toml's title
+    // says the stage decides protocols too, so authoring, validating,
+    // approving and publishing a spec all stand at `design`. The row is
+    // held (infra/platform/workflow-holds/workflow-design.toml): this
+    // placement is in the tree now and goes live at the platform owner's
+    // signed publish. The fourth, enroll-a-managed-agent, keeps
+    // MOVED_IN_BY_SWEEP_1: no stage of engineering is named for enrolling
+    // an agent's account.
+    ("workflow-design", "author", Placed::At("design")),
+    ("workflow-design", "validate", Placed::At("design")),
+    ("workflow-design", "approve", Placed::At("design")),
+    ("workflow-design", "publish", Placed::At("design")),
 ];
 
 /// The engineering steps that name no station, each with why. A step
 /// leaves this list in the car that places it: the pin refuses an entry
 /// whose step has since been placed, so the list cannot outlive its
 /// reason.
-const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
+const ENGINEERING_UNPLACED: [(&str, &str, &str); 46] = [
     ("pr-train", "deployed", PR_TRAIN_PAST_THE_IMAGE),
     ("pr-train", "converged", PR_TRAIN_PAST_THE_IMAGE),
     (
@@ -750,16 +831,6 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
         "cleanup",
         A_FLIGHT_IS_WATCHED_IN_PRODUCTION,
     ),
-    (
-        "maintenance-codebase-metrics",
-        "run",
-        RUN_BY_AN_OPERATIONS_AUTOMATON,
-    ),
-    (
-        "maintenance-protocol-drift",
-        "run",
-        RUN_BY_AN_OPERATIONS_AUTOMATON,
-    ),
     ("page-audit", "measure", A_PAGE_OF_ANY_DEPARTMENT),
     ("page-audit", "file", A_PAGE_OF_ANY_DEPARTMENT),
     ("page-audit", "test", A_PAGE_OF_ANY_DEPARTMENT),
@@ -800,19 +871,6 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
         "active",
         "an operator's session; a person's seat is no station of the tree yet",
     ),
-    ("workflow-design", "author", MOVED_IN_BY_SWEEP_1),
-    ("workflow-design", "validate", MOVED_IN_BY_SWEEP_1),
-    ("workflow-design", "approve", MOVED_IN_BY_SWEEP_1),
-    ("workflow-design", "publish", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "state", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "run", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "measure", MOVED_IN_BY_SWEEP_1),
-    ("protocol-experiment", "decide", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "collect", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "analyze", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "gaps", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "report", MOVED_IN_BY_SWEEP_1),
-    ("protocol-retro", "review", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "scope", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "enroll", MOVED_IN_BY_SWEEP_1),
     ("enroll-a-managed-agent", "install", MOVED_IN_BY_SWEEP_1),
@@ -822,22 +880,33 @@ const ENGINEERING_UNPLACED: [(&str, &str, &str); 59] = [
         "approve",
         "the platform owner's own passkey on the website (design 308ccde1 Q1); a person's seat is no station of the tree yet",
     ),
+    (
+        "correct-a-release-reservation",
+        "approve",
+        "the founder's own passkey on the website (design 2b3a267e Q1); a person's seat is no station of the tree yet",
+    ),
+    (
+        "agent-cli-version-review",
+        "compare",
+        "a weekly read of the dev pod's installed CLIs against a published release (backlog be33c405); what it files enters at the backlog, and no stage of the line builds or reviews the reading itself",
+    ),
 ];
 
-/// Past the merge a train deploys and converges at operations' `deploy`
-/// and `converge`, outside engineering's subtree, and `converged`
-/// already stands at `converge` by its `equipment:` executor. Splitting
-/// pr-train at the image (a roll-a-train protocol operations owns, T6
-/// part D) makes them a hand-off; a `fulfilled_by` here before that
-/// protocol exists would take the train off the converge queue.
-const PR_TRAIN_PAST_THE_IMAGE: &str = "deploy and converge are operations' stations, outside engineering's subtree (T6 part D splits pr-train at the image)";
+/// As of 2026-12-13 a train merges first, then deploys and converges at
+/// operations' `deploy` and `converge`, outside engineering's subtree, and
+/// `converged` already stands at `converge` by its `equipment:` executor.
+/// Design d3870570 decided another order: engineering hands over a tested
+/// train that has not merged, and operations deploys, converges, probes,
+/// then merges on proof. That split makes these steps a hand-off; a
+/// `fulfilled_by` here before operations has a protocol for it would take
+/// the train off the converge queue.
+const PR_TRAIN_PAST_THE_IMAGE: &str = "deploy and converge are operations' stations, outside engineering's subtree (design d3870570 splits pr-train before the merge: operations deploys, converges, probes, then merges on proof; today the merge still comes first)";
 const CORRECTS_ANY_RECORD: &str =
     "a correction of any completed step in the record, whose station is the corrected packet's";
 const RUNS_WHEN_THE_LINE_IS_DOWN: &str =
     "the lane for when the pipeline's own stations are down, so its steps run outside them";
 const A_FLIGHT_IS_WATCHED_IN_PRODUCTION: &str =
     "a flight is watched in production for an audience, and no station of the tree holds flights";
-const RUN_BY_AN_OPERATIONS_AUTOMATON: &str = "run by automation:boss-step, whose host station is operations' estate, outside engineering's subtree";
 const A_PAGE_OF_ANY_DEPARTMENT: &str =
     "a page of any department's surface, whose station is that department's, read off the packet";
 const THE_MIRROR_IS_OFF_THE_TREE: &str =
@@ -849,8 +918,10 @@ const THE_MIRROR_IS_OFF_THE_TREE: &str =
 /// together refuses this pin, whichever lands first. An excuse needs only
 /// its step to exist, so on a tree without that move these entries are
 /// inert; the next engineering sweep places them. The rows that car moves
-/// OUT of engineering (correct-the-record, work-session and the two
-/// maintenance rows) keep their entries until then for the same reason.
+/// OUT of engineering (correct-the-record and work-session) keep their
+/// entries until then for the same reason; the two maintenance rows it
+/// moved out left this list when the first operations sweep placed their
+/// `run` steps at estate.
 const MOVED_IN_BY_SWEEP_1: &str = "moved into engineering by car db099d49 (design c0ae096f sweep 1) after this sweep was measured; the next engineering sweep places it";
 
 #[test]
@@ -924,7 +995,509 @@ fn every_engineering_work_step_names_where_it_runs_or_why_not() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+// -- operations' automata stand where they are provisioned (c0ae096f) -------
+
+/// The operations steps an automaton runs whose host station is outside
+/// operations' subtree, each with why. An `at` there would be refused by
+/// station_tree::validate_protocol_subtree, so placing them is a hand-off
+/// or a move of the automation, not a row edit. An entry whose automation
+/// has since moved inside is refused, so the list cannot outlive its
+/// reason.
+const OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE: [(&str, &str, &str); 2] = [
+    ("diagnostic-request", "execute", RUN_BY_THE_TRAIN_CONDUCTOR),
+    (
+        "diagnostic-recovery-assessment",
+        "execute",
+        RUN_BY_THE_TRAIN_CONDUCTOR,
+    ),
+];
+const RUN_BY_THE_TRAIN_CONDUCTOR: &str = "run by automation:train-conductor, whose host station is engineering's loading-dock, outside operations' subtree";
+
+/// The first operations sweep of design c0ae096f car 2 (backlog baac0b65,
+/// T6 station tree). docs/design/station-tree.md §4: "every
+/// `maintenance-*` runs at an `ops/<run>` ad hoc station or a seat at
+/// estate", and §6 item 4: an automation row names the station it is
+/// provisioned in. No ad hoc station resolves yet, so a step of an
+/// operations protocol that an automation runs (its `audience` names
+/// that automation) stands where the automation stands: its `at` is the
+/// automation row's host station. Measured 2026-12-08 on origin/main
+/// 598fd6d6: 28 operations chores' `run` steps, every one run by
+/// automation:boss-step or automation:dev-scratch-reclaim, both hosted at
+/// `estate`, and none placed, so each claim resolved to operations itself
+/// through its owner rather than to the station that runs it.
+///
+/// Read off the two rows and listed nowhere here, so a new chore is held
+/// to this the day its row names its automation, and an automation moved
+/// to another station takes its steps' `at` with it or this names them.
+#[test]
+fn every_operations_step_an_automaton_runs_stands_at_its_host_station() {
+    use boss_jobs::audience::Audience;
+    let rows = stations();
+    let operations = id_of(&rows, "operations");
+    let inside: BTreeSet<String> = subtree(&rows, &[], &operations)
+        .expect("operations is a station of the tree")
+        .into_iter()
+        .filter_map(|n| n.station.id)
+        .collect();
+    let automations = boss_jobs::agents::automations::load_automations_dir(Path::new(
+        boss_jobs::agents::automations::platform_automations_path(),
+    ))
+    .expect("the platform automation bundle parses");
+    let host_of_automation = |id: &str| {
+        automations
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.station.clone())
+    };
+    let flows = workflows();
+    let mut failures = Vec::new();
+    let mut placed = 0;
+    for w in flows
+        .iter()
+        .filter(|w| protocol_owner(w) == Some(operations.as_str()))
+    {
+        for step in &w.steps {
+            let Some(Audience::Individual(executor)) = &step.audience else {
+                continue;
+            };
+            let Some(host) = host_of_automation(executor) else {
+                continue;
+            };
+            let at = step.metadata_defaults.get("at").and_then(|v| v.as_str());
+            let excused = OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE
+                .iter()
+                .any(|(k, s, _)| *k == w.kind && *s == step.title);
+            match (inside.contains(&host), excused) {
+                (true, true) => failures.push(format!(
+                    "{} step `{}`: {executor} now stands inside operations; drop it from \
+                     OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE",
+                    w.kind, step.title
+                )),
+                (true, false) if at == Some(host.as_str()) => placed += 1,
+                (true, false) => failures.push(format!(
+                    "{} step `{}` is run by {executor}, provisioned at station {host}; its \
+                     metadata_defaults.at should name that station, names {at:?}",
+                    w.kind, step.title
+                )),
+                (false, false) => failures.push(format!(
+                    "{} step `{}` is run by {executor}, provisioned outside operations' \
+                     subtree at {host}, and is not named in \
+                     OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE",
+                    w.kind, step.title
+                )),
+                (false, true) => {}
+            }
+        }
+    }
+    for (kind, title, why) in OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE {
+        assert!(!why.trim().is_empty(), "{kind} `{title}` names its reason");
+        assert!(
+            flows
+                .iter()
+                .filter(|w| w.kind == kind)
+                .flat_map(|w| &w.steps)
+                .any(|s| s.title == title),
+            "the bundle declares `{kind}` step `{title}`"
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Not vacuous: a loader that dropped every audience would pass the
+    // loop above with nothing judged.
+    assert!(
+        placed > 0,
+        "no operations step run by an automaton was judged"
+    );
+}
+
+// -- every operations step names where it runs (c0ae096f) --------------------
+
+/// The operations protocols whose every work step stands at one station,
+/// by station NAME so the ids stay in rows. The second operations sweep
+/// of design c0ae096f car 2 (backlog baac0b65, T6 station tree): the
+/// three protocols that keep a box of the estate by hand stand at
+/// `estate`, the station whose row titles it "the hosts, observed and
+/// kept". join-a-node and replace-a-disk take a host as their subject
+/// (station-tree.md §3: "Operations maintains every box"), and
+/// node-maintenance-window takes one node down and brings it back.
+/// Measured 2026-12-08 on origin/main 67ab44e2: their 28 work steps, run
+/// by a person or an agent, placed none, so a claim on any of them
+/// resolved to operations itself through its owner rather than to the
+/// station that keeps the hosts.
+///
+/// The third operations sweep (backlog baac0b65) places the eight rows
+/// this list's excuse named "not this sweep's choice", because design
+/// 4c92860f has since chosen (2026-12-10, q1-ops-undecided and the
+/// maintenance-sweep half of q2-incident-sweep): each observes or acts on
+/// the hosts, so each stands at `estate` with the maintenance runs and
+/// the three rows above. Measured 2026-12-12 on origin/main 116cefcf:
+/// their 33 work steps placed none.
+///
+/// `incident` stands at `operations` itself (design e7da3143, backlog
+/// bced966e, 2026-12-13): an outage can be a host, software or a
+/// supplier, so no station under operations holds all of it. That
+/// replaces 4c92860f q2's `repair`, which design d3870570 moved under
+/// engineering, where an operations step may not stand.
+const OPERATIONS_STAND_AT: [(&str, &str); 12] = [
+    ("capacity-review", "estate"),
+    ("dns-zone-observation", "estate"),
+    ("factory-seat-alarm", "estate"),
+    ("incident", "operations"),
+    ("inspect-a-github-installation", "estate"),
+    ("join-a-node", "estate"),
+    ("maintenance-sweep", "estate"),
+    ("node-maintenance-window", "estate"),
+    ("regenerate-deployment", "estate"),
+    ("replace-a-disk", "estate"),
+    ("roll-the-dev-pod", "estate"),
+    ("runtime-roster-capture", "estate"),
+];
+
+/// Why an operations protocol's steps name no station yet.
+#[derive(Debug, Clone, Copy)]
+enum Unplaced {
+    /// A held kind (infra/platform/workflow-holds/): its row goes live
+    /// only at the platform owner's own publish, so a placement waits
+    /// for that publish rather than riding an agent's.
+    Held,
+    /// The server protects its row (publish_passkey: a presence step, or
+    /// an edge to one), so it goes live only at a signed publish.
+    /// station-tree.md §2 puts credentials and deposits at `vault`.
+    SignedPublish,
+}
+
+/// The operations protocols that name no station, each with why. The
+/// pin refuses an entry once any of its steps is placed, and an entry
+/// whose reason no longer holds (a hold lifted, a protection gone), so
+/// the list cannot outlive its reason. Steps an automaton runs are the
+/// pin above's, not this list's.
+const OPERATIONS_UNPLACED: [(&str, Unplaced); 8] = [
+    ("break-glass-enrolment", Unplaced::Held),
+    ("ops-request", Unplaced::Held),
+    ("rotate-a-credential", Unplaced::Held),
+    ("confirm-recovery-sheet-kept", Unplaced::SignedPublish),
+    ("prepare-a-deposit-key", Unplaced::SignedPublish),
+    (
+        "prepare-the-machine-token-deposit-key",
+        Unplaced::SignedPublish,
+    ),
+    ("prepare-the-root-tree-deposit-key", Unplaced::SignedPublish),
+    ("reprint-recovery-sheet", Unplaced::SignedPublish),
+];
+
+/// The operations sibling of the engineering pin above: every work step
+/// of an operations protocol stands at a station, or its protocol is
+/// named in OPERATIONS_UNPLACED with why. A marker never stands
+/// anywhere, and a step an automaton runs is judged by
+/// every_operations_step_an_automaton_runs_stands_at_its_host_station.
+#[test]
+fn every_operations_work_step_names_where_it_runs_or_why_not() {
+    let rows = stations();
+    let operations = id_of(&rows, "operations");
+    let registry = boss_jobs::step_registry::StepRegistry::v1();
+    let flows = workflows();
+    let rules = shipped_rules();
+    let edges = boss_jobs::publish_passkey::edges(&rules, &flows);
+    let protected = boss_jobs::publish_passkey::protected_kinds(&flows, &edges);
+    let holds = boss_testing::repo_root().join("infra/platform/workflow-holds");
+    let declared = |step: &boss_jobs::registry::StepSpec, key: &str| {
+        step.metadata_defaults
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let mut failures = Vec::new();
+    let mut placed = 0;
+    for w in flows
+        .iter()
+        .filter(|w| protocol_owner(w) == Some(operations.as_str()))
+    {
+        let stands_at = OPERATIONS_STAND_AT
+            .iter()
+            .find(|(k, _)| *k == w.kind)
+            .map(|(_, station)| (*station, id_of(&rows, station)));
+        let excused = OPERATIONS_UNPLACED.iter().any(|(k, _)| *k == w.kind);
+        for step in &w.steps {
+            if registry.get(&step.kind).is_some_and(|t| t.is_marker()) {
+                continue;
+            }
+            let run_by_an_automaton = OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE
+                .iter()
+                .any(|(k, s, _)| *k == w.kind && *s == step.title);
+            let at = declared(step, "at");
+            let is_placed = at.is_some() || declared(step, "fulfilled_by").is_some();
+            match (&stands_at, is_placed) {
+                (Some((_, id)), _) if at.as_deref() == Some(id.as_str()) => placed += 1,
+                (Some((name, id)), _) => failures.push(format!(
+                    "{} step `{}` should stand at {name} ({id}); its metadata_defaults.at \
+                     names {at:?}",
+                    w.kind, step.title
+                )),
+                (None, true) if excused => failures.push(format!(
+                    "{} step `{}` is placed; drop {} from OPERATIONS_UNPLACED",
+                    w.kind, step.title, w.kind
+                )),
+                (None, true) => {}
+                (None, false) if excused || run_by_an_automaton => {}
+                (None, false) => failures.push(format!(
+                    "{} step `{}` names no station and its protocol is not named in \
+                     OPERATIONS_UNPLACED",
+                    w.kind, step.title
+                )),
+            }
+        }
+    }
+    // Every entry names an operations protocol, and its reason still
+    // holds, so a lifted hold or a dropped presence step cannot leave a
+    // stale excuse behind.
+    let owned_by_operations = |kind: &str| {
+        flows
+            .iter()
+            .any(|w| w.kind == kind && protocol_owner(w) == Some(operations.as_str()))
+    };
+    for (kind, _) in OPERATIONS_STAND_AT {
+        assert!(
+            owned_by_operations(kind),
+            "{kind} is an operations protocol"
+        );
+    }
+    for (kind, why) in OPERATIONS_UNPLACED {
+        assert!(
+            owned_by_operations(kind),
+            "{kind} is an operations protocol"
+        );
+        let held = holds.join(format!("{kind}.toml")).is_file();
+        match why {
+            Unplaced::Held if !held => failures.push(format!(
+                "{kind} is named Held and carries no infra/platform/workflow-holds/{kind}.toml"
+            )),
+            Unplaced::SignedPublish if !protected.contains_key(kind) => failures.push(format!(
+                "{kind} is named SignedPublish and the server no longer protects its row"
+            )),
+            _ => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Not vacuous: a loader that dropped every step would pass the loop
+    // above with nothing judged.
+    assert!(placed > 0, "no operations step was judged placed");
+}
+
+// -- finance's ledger runs stand elsewhere, by decision (e7da3143) -----------
+
+/// The finance steps an automaton runs whose host station is outside
+/// finance's subtree, each with why: the finance sibling of
+/// OPERATIONS_AUTOMATA_HOSTED_ELSEWHERE. Design e7da3143 (backlog
+/// bced966e, 2026-12-13) keeps finance the owner, declares no station on
+/// them and records them here. It replaces 4c92860f q3's `fulfilled_by`
+/// naming the automaton: that key names a protocol, and
+/// station_tree::validate_protocol_subtree refuses anything else.
+const FINANCE_AUTOMATA_HOSTED_ELSEWHERE: [(&str, &str, &str); 2] = [
+    (
+        "maintenance-ledger-recognize",
+        "run",
+        RUN_BY_THE_ESTATES_STEP_RUNNER,
+    ),
+    (
+        "maintenance-ledger-replay",
+        "run",
+        RUN_BY_THE_ESTATES_STEP_RUNNER,
+    ),
+];
+const RUN_BY_THE_ESTATES_STEP_RUNNER: &str = "run by automation:boss-step, whose host station is operations' estate, outside finance's subtree; fulfilled_by names a protocol, not an automaton";
+
+/// Where finance's work steps break that record, one line each: a step
+/// that names no station and no excuse, and an excuse whose reason is
+/// gone (the step is placed, its automaton now stands in finance or no
+/// longer runs it, or finance no longer owns it).
+fn finance_placement_failures(
+    flows: &[boss_jobs::registry::WorkflowSpec],
+    rows: &[StationSpec],
+    automations: &[boss_jobs::agents::AutomationActor],
+) -> Vec<String> {
+    use boss_jobs::audience::Audience;
+    let finance = id_of(rows, "finance");
+    let inside: BTreeSet<String> = subtree(rows, &[], &finance)
+        .expect("finance is a station of the tree")
+        .into_iter()
+        .filter_map(|n| n.station.id)
+        .collect();
+    let registry = boss_jobs::step_registry::StepRegistry::v1();
+    let mut failures = Vec::new();
+    let mut excuses_met = BTreeSet::new();
+    for w in flows
+        .iter()
+        .filter(|w| protocol_owner(w) == Some(finance.as_str()))
+    {
+        for step in &w.steps {
+            if registry.get(&step.kind).is_some_and(|t| t.is_marker()) {
+                continue;
+            }
+            let here = format!("{} step `{}`", w.kind, step.title);
+            let placed = ["at", "fulfilled_by"]
+                .iter()
+                .any(|key| step.metadata_defaults.get(key).is_some());
+            let hosted_elsewhere = match &step.audience {
+                Some(Audience::Individual(executor)) => automations
+                    .iter()
+                    .find(|a| a.id == *executor)
+                    .and_then(|a| a.station.as_ref())
+                    .is_some_and(|host| !inside.contains(host)),
+                _ => false,
+            };
+            let excused = FINANCE_AUTOMATA_HOSTED_ELSEWHERE
+                .iter()
+                .any(|(k, s, _)| *k == w.kind && *s == step.title);
+            if excused {
+                excuses_met.insert((w.kind.as_str(), step.title.as_str()));
+            }
+            match (excused, placed) {
+                (true, true) => failures.push(format!(
+                    "{here} is placed; drop it from FINANCE_AUTOMATA_HOSTED_ELSEWHERE"
+                )),
+                (true, false) if !hosted_elsewhere => failures.push(format!(
+                    "{here} is run by no automaton hosted outside finance; place it and drop \
+                     it from FINANCE_AUTOMATA_HOSTED_ELSEWHERE"
+                )),
+                (false, false) => failures.push(format!(
+                    "{here} names no station and is not named in \
+                     FINANCE_AUTOMATA_HOSTED_ELSEWHERE"
+                )),
+                _ => {}
+            }
+        }
+    }
+    for (kind, title, why) in FINANCE_AUTOMATA_HOSTED_ELSEWHERE {
+        assert!(!why.trim().is_empty(), "{kind} `{title}` names its reason");
+        if !excuses_met.contains(&(kind, title)) {
+            failures.push(format!(
+                "{kind} step `{title}` is no work step finance owns; drop it from \
+                 FINANCE_AUTOMATA_HOSTED_ELSEWHERE"
+            ));
+        }
+    }
+    failures
+}
+
+#[test]
+fn every_finance_work_step_names_where_it_runs_or_why_not() {
+    let failures = finance_placement_failures(&workflows(), &stations(), &automations());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The record above fails once its reason is gone, each way it can go.
+#[test]
+fn a_finance_excuse_whose_reason_is_gone_is_named() {
+    const KIND: &str = "maintenance-ledger-replay";
+    let rows = stations();
+    let finance = id_of(&rows, "finance");
+    let named = |flows: &[_], automations: &[_], why: &str| {
+        let failures = finance_placement_failures(flows, &rows, automations);
+        assert!(
+            failures.len() == 1 && failures[0].starts_with(&format!("{KIND} step `run` {why}")),
+            "{why}: {failures:?}"
+        );
+    };
+
+    let mut placed = workflows();
+    set(step_mut(&mut placed, KIND, "run"), "at", &finance);
+    named(&placed, &automations(), "is placed");
+
+    let mut a_persons = workflows();
+    step_mut(&mut a_persons, KIND, "run").audience = None;
+    named(&a_persons, &automations(), "is run by no automaton");
+
+    let mut moved = workflows();
+    let row = moved
+        .iter_mut()
+        .find(|w| w.kind == KIND)
+        .expect("the bundle declares the ledger replay");
+    row.metadata["owner"] = serde_json::json!(id_of(&rows, "operations"));
+    named(&moved, &automations(), "is no work step finance owns");
+
+    // The automaton provisioned in finance takes both excuses with it.
+    let mut hosted = automations();
+    hosted
+        .iter_mut()
+        .find(|a| a.id == "automation:boss-step")
+        .expect("the bundle declares boss-step")
+        .station = Some(finance.clone());
+    let failures = finance_placement_failures(&workflows(), &rows, &hosted);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures
+            .iter()
+            .all(|f| f.contains("is run by no automaton hosted outside finance")),
+        "{failures:?}"
+    );
+}
+
 // -- the bundle is one tree --------------------------------------------------
+
+#[test]
+fn engineering_admission_only_selects_explicit_arrivals() {
+    let rows = stations();
+    let admission = named(&rows, "admission");
+    assert_eq!(admission.parent, named(&rows, "engineering").id);
+    assert_eq!(
+        admission.mode,
+        Some(boss_jobs::stations::StationMode::Standing)
+    );
+    assert!(admission.allocation.is_empty());
+    assert_eq!(
+        address_of(&rows, "admission"),
+        Some(format!("/{ROOT}/engineering/admission"))
+    );
+    assert_eq!(admission.predicate.tags_any, ["station:admission"]);
+
+    let mut item = open_job("backlog-item");
+    assert!(!admission.predicate.matches(&item, &[]));
+    item.tags.push("station:admission".into());
+    assert!(admission.predicate.matches(&item, &[]));
+}
+
+/// Design 4c92860f q4 (closed 2026-12-10; backlog baac0b65, T6 station
+/// tree): "marshal-a-car at admission (its own station)". A protocol the
+/// admission station owns is the frame it admits with (00fa31bf), so
+/// every work step of it stands at admission, by `at`, rather than
+/// resolving there only through its owner. Read off the owner and
+/// listed nowhere, so a second protocol admission comes to own is held
+/// to the same the day its row names it. Before this, measured
+/// 2026-12-12 on origin/main 3a92123c: marshal-a-car's five work steps
+/// placed none, and the live row (version 1) carries no `at`.
+#[test]
+fn every_work_step_of_an_admission_protocol_stands_at_admission() {
+    let rows = stations();
+    let admission = id_of(&rows, "admission");
+    let registry = boss_jobs::step_registry::StepRegistry::v1();
+    let mut failures = Vec::new();
+    let mut judged = BTreeSet::new();
+    for w in workflows()
+        .iter()
+        .filter(|w| protocol_owner(w) == Some(admission.as_str()))
+    {
+        for step in &w.steps {
+            if registry.get(&step.kind).is_some_and(|t| t.is_marker()) {
+                continue;
+            }
+            let at = step.metadata_defaults.get("at").and_then(|v| v.as_str());
+            if at != Some(admission.as_str()) {
+                failures.push(format!(
+                    "{} step `{}` should stand at admission ({admission}); its \
+                     metadata_defaults.at names {at:?}",
+                    w.kind, step.title
+                ));
+            }
+            judged.insert(w.kind.clone());
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Not vacuous: a loader that dropped the owner or the steps would
+    // pass the loop above with nothing judged.
+    assert!(
+        judged.contains("marshal-a-car"),
+        "marshal-a-car's work steps were judged: {judged:?}"
+    );
+}
 
 #[test]
 fn the_platform_stations_make_one_tree_with_every_row_in_it() {
@@ -1108,16 +1681,20 @@ fn every_top_level_station_names_a_line_the_stylesheet_declares() {
 /// queues it leaves at the root carry no placement, so the view's
 /// fallback grid draws them. Every active child of Engineering is
 /// placed, and the placements pass the seed's own overlap check.
+/// Build and review left Engineering's floor for Development's (design
+/// d3870570, backlog b6c74d34), and Development takes the free bay
+/// between gates and review's old box, which overlaps neither old box
+/// while the seed moves them
+/// (`development_publishes_over_the_live_tree_before_the_rows_that_move_into_it`).
 #[test]
 fn the_company_and_engineering_floors_place_every_child_where_the_plan_does() {
     let rows = stations();
-    let expected: [(&str, [u32; 4]); 10] = [
+    let expected: [(&str, [u32; 4]); 9] = [
         ("engineering", [120, 120, 600, 420]),
         ("operations", [780, 120, 540, 420]),
         ("finance", [780, 600, 540, 200]),
-        ("build", [300, 270, 230, 300]),
+        ("development", [590, 320, 230, 240]),
         ("gates", [590, 120, 230, 170]),
-        ("review", [590, 590, 230, 190]),
         ("loading-dock", [880, 360, 140, 140]),
         ("forge", [880, 120, 140, 140]),
         ("probe-shed", [880, 590, 230, 190]),
@@ -1289,7 +1866,9 @@ fn every_estate_node_has_its_host_pool_and_no_other() {
             "host:{node} capacity is its cpu"
         );
     }
-    for real in ["w-1", "w-2", "cp-1", "cp-2", "cp-3", "forge", "boss-gcp"] {
+    for real in [
+        "w-1", "w-2", "w-4", "cp-1", "cp-2", "cp-3", "forge", "boss-gcp",
+    ] {
         assert!(hosts.contains_key(real), "the estate's `{real}` has a pool");
     }
 }
@@ -1308,6 +1887,36 @@ fn cpu_millis(q: &str) -> u64 {
             (cores * 1000.0).round() as u64
         }
     }
+}
+
+/// What engineering FLOATS of a host pool, in millicores: what it holds
+/// less what EVERY child of it reserves, read from the books the claim
+/// door keeps (`flow_resources::books`). The pins below subtracted the
+/// gates' share by name, so when the check lane took 5 of host:w-4 they
+/// still counted four worker claims there where the door admits two
+/// (review 0079efe1 F4 of car f2fccdee).
+fn engineering_floats(rows: &[StationSpec], pool: &str) -> u64 {
+    let capacity = pools()
+        .into_iter()
+        .find(|p| p.name == pool)
+        .and_then(|p| match p.capacity {
+            boss_jobs::pools::PoolCapacity::Configured { amount } => Some(amount.amount()),
+            boss_jobs::pools::PoolCapacity::Unknown {} => None,
+        })
+        .unwrap_or_else(|| panic!("{pool} has a configured capacity"))
+        .expect("a capacity reads as an amount");
+    let books = boss_jobs::flow_resources::books(rows, pool, &capacity, &[])
+        .unwrap_or_else(|e| panic!("the books of {pool}: {e}"));
+    let level = books
+        .iter()
+        .find(|l| l.station == "engineering")
+        .expect("engineering keeps a book");
+    cpu_millis(
+        &level
+            .floating()
+            .unwrap_or_else(|e| panic!("{pool}: {e}"))
+            .to_string(),
+    )
 }
 
 /// Every `<kind>: {cpu: <q>, …}` line in `path` that `marker` picks out,
@@ -1355,11 +1964,13 @@ fn manifest_cpus(path: &str, kind: &str, marker: &str, expect: usize) -> Vec<u64
 /// and admitted 3 gates + 6 workers when w-1 places 3 gates + 3.
 ///
 /// Held here, each from the file that decides it:
-///   * gates = ceil(seats x the gate pod's effective CPU request);
-///   * Engineering's float (its allocation less what the gates reserve) is
-///     a whole number of worker claims at agent-run's billed vCPU — the
-///     number of builders the host:w-1 line admits, so a builder w-1
-///     cannot place waits in that line instead of in the scheduler;
+///   * gates, on each gate host = ceil(that host's bays x the gate pod's
+///     effective CPU request) (per host since design f0a10a23 car 5);
+///   * Engineering's float (its allocation less what every station under it
+///     reserves, `engineering_floats`) is a whole number of worker claims
+///     at agent-run's billed vCPU — the number of builders the host's line
+///     admits, so a builder the host cannot place waits in that line
+///     instead of in the scheduler;
 ///   * Engineering plus the dev pod's request fits host:w-1's capacity.
 ///     The rest of the box — Longhorn's guaranteed instance-manager CPU,
 ///     the DaemonSets, and the playground stack while it stands on w-1 —
@@ -1399,11 +2010,43 @@ fn the_engineering_allocations_are_the_manifests_numbers() {
     let dev_pod: u64 = manifest_cpus("infra/cluster/manifests/boss-dev.yaml", "requests", "", 3)
         .iter()
         .sum();
-    let seats = u64::try_from(named(&rows, "gates").capacity.expect("seats")).expect("positive");
+    // A gate bay is a node's (design f0a10a23 D1): each host's share of
+    // its node is its OWN bays' gate pods, read off gates.toml's
+    // `gate_hosts`, never the station's total — w-4's bay (car 5) draws
+    // nothing of w-1. And on every gate host, Engineering's float beside
+    // the gates is a whole number of worker claims.
+    let held_on = |name: &str, node: &str| -> u64 {
+        let n: u64 = named(&rows, name).allocation[format!("host:{node}").as_str()]
+            .to_string()
+            .parse()
+            .expect("a whole vCPU count");
+        n * 1000
+    };
+    let gates_toml: toml::Table = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../infra/platform/stations/gates.toml"),
+    )
+    .expect("gates.toml reads")
+    .parse()
+    .expect("gates.toml is TOML");
+    let hosts: Vec<(String, u64)> = gates_toml["station"][0]["gate_hosts"]
+        .as_array()
+        .expect("the gates row declares gate_hosts")
+        .iter()
+        .map(|h| {
+            (
+                h["node"].as_str().expect("a node").to_string(),
+                u64::try_from(h["bays"].as_integer().expect("bays")).expect("positive"),
+            )
+        })
+        .collect();
+    let seats: u64 = hosts.iter().map(|(_, b)| b).sum();
     assert_eq!(
-        held("gates"),
-        (seats * gate_pod).div_ceil(1000) * 1000,
-        "the gates' share of the build node: {seats} gate pods of {gate_pod}m"
+        Some(seats),
+        named(&rows, "gates")
+            .capacity
+            .and_then(|c| u64::try_from(c).ok()),
+        "the gates' seats are their hosts' bays"
     );
     let bundle =
         boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
@@ -1416,13 +2059,18 @@ fn the_engineering_allocations_are_the_manifests_numbers() {
         .and_then(|r| r.vcpu.as_ref())
         .map(|q| cpu_millis(&q.to_string()))
         .expect("agent-run's building bills a worker's vCPU");
-    let float = held("engineering")
-        .checked_sub(held("gates"))
-        .expect("engineering holds the gates' share");
-    assert!(
-        float > 0 && float % worker == 0,
-        "engineering's float {float}m is a whole number of {worker}m worker claims"
-    );
+    for (node, bays) in &hosts {
+        assert_eq!(
+            held_on("gates", node),
+            (bays * gate_pod).div_ceil(1000) * 1000,
+            "the gates' share of {node}: {bays} gate pods of {gate_pod}m"
+        );
+        let float = engineering_floats(&rows, &format!("host:{node}"));
+        assert!(
+            float > 0 && float.is_multiple_of(worker),
+            "engineering's float on {node}, {float}m, is a whole number of {worker}m worker claims"
+        );
+    }
     let box_cpu = pools()
         .into_iter()
         .find(|p| p.name == "host:w-1")
@@ -1438,6 +2086,283 @@ fn the_engineering_allocations_are_the_manifests_numbers() {
         "engineering's {}m plus the dev pod's {dev_pod}m request is more than w-1's {box_cpu}m: \
          the record admits work the scheduler cannot place",
         held("engineering")
+    );
+}
+
+/// The one purpose label an estate row's notes name, as the cluster's
+/// node label spells it (`boss.dev/purpose=<value>`): the token, never a
+/// phrase, so `build` is not read out of a longer word.
+fn purpose_in(notes: &str) -> Vec<String> {
+    notes
+        .split("boss.dev/purpose=")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                .collect()
+        })
+        .collect()
+}
+
+/// Build nodes engineering does not reserve YET, each with the sequence it
+/// waits on. A builder's claim books only a host pool a station of its
+/// line reserves, so reserving a build node sends builders there at the
+/// next converge, whatever that node's disks hold. w-4 holds a synchronous
+/// replica of the system-of-record database on the same client NVMe a
+/// builder's test database would write to (review 974824e5 of car
+/// ebb82025, 2026-12-04), and David decided at 14:52Z that durable data
+/// stays off the build node. So its reservation is the car AFTER
+/// infra/cluster/talos/README.md "w-4's default disk becomes a scratch
+/// disk" steps 1-5 read clean (the join finished, no durable replica on
+/// w-4, its default disk tagged [scratch]). That car removes the entry
+/// here; the pin below refuses a reserved node still listed, so the two
+/// cannot both stand.
+///
+/// EMPTY SINCE step 6 (David approved 2026-12-05T21:38Z, cockpit proposal
+/// "Double the build and review workers: finish w-4"): engineering
+/// reserves host:w-4. The car that does it is HELD at the dock until steps
+/// 2-5 read clean, so this list is empty only once it may be.
+const BUILD_NODES_AWAITING_SCRATCH: &[(&str, &str)] = &[];
+
+/// The nodes engineering holds a share of for its BUILDERS: every host it
+/// reserves, less one it holds only to hand whole to the check lane
+/// (design 1d289a57, backlog 58ee2187). Such a host is no build node, and
+/// it is admitted on one condition, that no worker can be placed on it:
+/// `checks` reserves engineering's whole share, so none of it floats, and
+/// neither station borrows more of it. Any other share of a node outside
+/// `build` is refused by name.
+fn builder_hosts(
+    rows: &[StationSpec],
+    build: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let (engineering, checks) = (named(rows, "engineering"), named(rows, "checks"));
+    let millis = |shares: &BTreeMap<String, boss_jobs::resources::Quantity>, pool: &str| {
+        shares.get(pool).map(|q| cpu_millis(&q.to_string()))
+    };
+    let mut out = BTreeSet::new();
+    for pool in engineering.allocation.keys() {
+        let Some(node) = host_of(pool) else { continue };
+        if build.contains(node) {
+            out.insert(node.to_string());
+            continue;
+        }
+        let held = millis(&engineering.allocation, pool);
+        if checks.parent != engineering.id || millis(&checks.allocation, pool) != held {
+            return Err(format!(
+                "engineering reserves {held:?}m of {pool}, no build node, and `checks` does not \
+                 hold all of it: a worker would be placed there"
+            ));
+        }
+        if [engineering, checks]
+            .iter()
+            .any(|s| millis(&s.borrow_limit, pool) != Some(0))
+        {
+            return Err(format!(
+                "{pool} is the check lane's alone and may be borrowed"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The approved move of the check lane to w-2 (b1559f5f: 3 vCPU) passes the
+/// pin below with the builders' hosts and floats unchanged, and any share
+/// of w-2 a worker could be placed on does not.
+#[test]
+fn a_utility_node_is_engineerings_only_when_the_check_lane_holds_all_of_it() {
+    let build = BTreeSet::from(["w-1".to_string(), "w-4".to_string()]);
+    // w-2 with `engineering` holding `held` and `lane` holding `drawn`.
+    let placed = |held: i32, lane: &str, drawn: i32, borrow: i32| -> Vec<StationSpec> {
+        let mut rows = stations();
+        for s in &mut rows {
+            // Whatever the shipped rows hold of it, before or after the move.
+            s.allocation.remove("host:w-2");
+            s.borrow_limit.remove("host:w-2");
+            let share = match s.name.as_str() {
+                "engineering" => held,
+                n if n == lane => drawn,
+                _ => continue,
+            };
+            s.allocation.insert(
+                "host:w-2".into(),
+                boss_jobs::resources::Quantity::from(share),
+            );
+            s.borrow_limit.insert(
+                "host:w-2".into(),
+                boss_jobs::resources::Quantity::from(borrow),
+            );
+        }
+        rows
+    };
+    let moved = placed(3, "checks", 3, 0);
+    assert_eq!(
+        validate_station_tree(&moved, &pools()),
+        Vec::<String>::new()
+    );
+    assert_eq!(builder_hosts(&moved, &build), Ok(build.clone()));
+    assert_eq!(engineering_floats(&moved, "host:w-2"), 0);
+    for refused in [
+        placed(3, "checks", 2, 0),
+        placed(3, "gates", 3, 0),
+        placed(3, "nobody", 0, 0),
+        placed(3, "checks", 3, 1),
+    ] {
+        let why = builder_hosts(&refused, &build).expect_err("a worker could stand on w-2");
+        assert!(why.contains("host:w-2"), "{why}");
+    }
+}
+
+/// EVERY BUILD NODE IS A HOST ENGINEERING RESERVES FOR BUILDERS, AND NO
+/// OTHER (backlog a4f981e4), save one that waits, by name, on its scratch
+/// sequence (`BUILD_NODES_AWAITING_SCRATCH`). w-4 joined on 2026-12-04 as
+/// a second build node beside w-1 (join-a-node 780e99f4; David chose its
+/// purpose, boss.dev/purpose=build), and by 14:46Z it had stood Ready for
+/// ten hours with no builder on it: a builder's claim places its vCPU only
+/// on a host pool a station of its line reserves (`host_candidates` in
+/// flow_resources.rs), and its worker is then required onto that node
+/// (infra/dev/dev-build.py `run_claimed_node`), so a box engineering does
+/// not reserve is a box no builder can book. The estate row is where a
+/// worker's purpose is declared, so the two are held equal both ways
+/// (CLAUDE.md §9a): every build node is reserved or waits by name, and
+/// nothing else is reserved — a host that is not a build node would send
+/// builders where no scratch disk was provisioned for them — save one
+/// handed whole to the check lane ([`builder_hosts`]). Each share
+/// floats a positive whole number of worker claims beyond what the gates
+/// hold of it, borrows nothing up the line, and fits its box.
+#[test]
+fn every_build_node_is_a_host_engineering_reserves_for_builders() {
+    let estate = boss_jobs::estate_seed::load_estate_toml(
+        &boss_testing::repo_root().join("infra/estate/estate.toml"),
+    )
+    .expect("the estate declaration parses");
+    let build: BTreeSet<String> = estate
+        .iter()
+        .filter(|n| n.role == "talos-worker")
+        .filter(|n| purpose_in(n.notes.as_deref().unwrap_or("")) == ["build"])
+        .map(|n| n.id.clone())
+        .collect();
+    // Control: the reader finds the first build node, and the second the
+    // join declared, so an empty read cannot pass the equality below.
+    assert!(
+        build.contains("w-1") && build.contains("w-4"),
+        "the estate declares w-1 and w-4 boss.dev/purpose=build: {build:?}"
+    );
+    let rows = stations();
+    let engineering = named(&rows, "engineering");
+    let reserved: BTreeSet<String> = engineering
+        .allocation
+        .keys()
+        .filter_map(|pool| host_of(pool).map(str::to_string))
+        .collect();
+    let waiting: BTreeSet<String> = BUILD_NODES_AWAITING_SCRATCH
+        .iter()
+        .map(|(node, _)| node.to_string())
+        .collect();
+    assert!(
+        waiting.is_subset(&build),
+        "a node waiting on its scratch sequence is a build node: {waiting:?} of {build:?}"
+    );
+    assert!(
+        reserved.is_disjoint(&waiting),
+        "a reserved build node no longer waits: remove it from BUILD_NODES_AWAITING_SCRATCH ({:?})",
+        reserved.intersection(&waiting).collect::<Vec<_>>()
+    );
+    let reserved = builder_hosts(&rows, &build).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(
+        reserved,
+        build.difference(&waiting).cloned().collect::<BTreeSet<_>>(),
+        "engineering reserves exactly the build nodes' host pools, save those waiting by name"
+    );
+    // Control: w-1 is reserved, so an empty allocation cannot pass.
+    assert!(
+        reserved.contains("w-1"),
+        "engineering reserves host:w-1: {reserved:?}"
+    );
+    let bundle =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the platform bundle parses");
+    let worker = bundle
+        .iter()
+        .find(|w| w.kind == "agent-run")
+        .and_then(|w| w.steps.iter().find(|s| s.title == "building"))
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.vcpu.as_ref())
+        .map(|q| cpu_millis(&q.to_string()))
+        .expect("agent-run's building bills a worker's vCPU");
+    for node in &reserved {
+        let pool = format!("host:{node}");
+        let held = cpu_millis(&engineering.allocation[&pool].to_string());
+        let float = engineering_floats(&rows, &pool);
+        assert!(
+            float > 0 && float.is_multiple_of(worker),
+            "engineering floats {float}m of {pool}, a positive whole number of {worker}m worker claims"
+        );
+        assert_eq!(
+            engineering
+                .borrow_limit
+                .get(&pool)
+                .map(|q| cpu_millis(&q.to_string())),
+            Some(0),
+            "engineering borrows none of the root's remainder of {pool}"
+        );
+        let box_cpu = pools()
+            .into_iter()
+            .find(|p| p.name == pool)
+            .and_then(|p| match p.capacity {
+                boss_jobs::pools::PoolCapacity::Configured { amount } => {
+                    Some(cpu_millis(&amount.to_string()))
+                }
+                boss_jobs::pools::PoolCapacity::Unknown {} => None,
+            })
+            .unwrap_or_else(|| panic!("{pool} has a configured capacity"));
+        assert!(
+            held <= box_cpu,
+            "engineering's {held}m of {pool} fits the box's {box_cpu}m"
+        );
+    }
+}
+
+/// EVERY WORKER CLAIM ENGINEERING FLOATS HAS A WORKER VOLUME (review
+/// 974824e5 of car ebb82025, finding 3). A building claim books a worker's
+/// vCPU on a build node, and only then does the worker door count worker
+/// volumes against dev-build's WORKER_VOLUME_LIMIT. With two build nodes
+/// floating four claims each, a limit of 6 would admit the seventh and
+/// eighth builders' claims and then refuse their workers at the door,
+/// instead of leaving them in the host pool's line where rank decides.
+/// So the limit is at least the claims the floats admit.
+#[test]
+fn the_worker_volume_limit_admits_every_worker_claim_engineering_floats() {
+    let rows = stations();
+    let engineering = named(&rows, "engineering");
+    let bundle =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the platform bundle parses");
+    let worker = bundle
+        .iter()
+        .find(|w| w.kind == "agent-run")
+        .and_then(|w| w.steps.iter().find(|s| s.title == "building"))
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.vcpu.as_ref())
+        .map(|q| cpu_millis(&q.to_string()))
+        .expect("agent-run's building bills a worker's vCPU");
+    let claims: u64 = engineering
+        .allocation
+        .iter()
+        .filter(|(pool, _)| host_of(pool).is_some())
+        .map(|(pool, _)| engineering_floats(&rows, pool) / worker)
+        .sum();
+    // Control: w-1's float alone is four claims, so an empty read fails.
+    assert!(claims >= 4, "engineering floats {claims} worker claims");
+    let source = std::fs::read_to_string(boss_testing::repo_root().join("infra/dev/dev-build.py"))
+        .expect("dev-build.py reads");
+    let limit: u64 = source
+        .lines()
+        .find_map(|l| l.strip_prefix("WORKER_VOLUME_LIMIT = "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("dev-build.py declares WORKER_VOLUME_LIMIT as one integer");
+    assert!(
+        limit >= claims,
+        "WORKER_VOLUME_LIMIT {limit} refuses workers for claims the floats admit ({claims})"
     );
 }
 
@@ -1468,9 +2393,10 @@ fn the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds
     use boss_jobs::resources::ROBOTS_PREFIX;
     let rows = stations();
     let build = named(&rows, "build");
+    // In Engineering's Development since design d3870570 (backlog b6c74d34).
     assert_eq!(
         address_of(&rows, "build"),
-        Some(format!("/{ROOT}/engineering/build"))
+        Some(format!("/{ROOT}/engineering/development/build"))
     );
     assert_eq!(build.mode, Some(boss_jobs::stations::StationMode::Standing));
     assert_eq!(build.status, WorkflowStatus::Active);
@@ -1539,6 +2465,178 @@ fn the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds
     );
 }
 
+/// The rows design d3870570 moves into Development, each by its `parent`
+/// alone: its name and its `id` stay, so every step addressed to it by id
+/// (`at`), every seat naming it, and every read by name
+/// (`/api/stations/<name>/queue`, the load, orient's FEED lines, the
+/// `dispatch --station` door) still finds it.
+const IN_DEVELOPMENT: [&str; 3] = ["build", "repair", "review"];
+
+/// DESIGN d3870570 E2 (David, 2026-12-03; backlog b6c74d34, finished
+/// first by his decision of 2026-12-09 18:49Z). Engineering's stations
+/// are drawn by where work happens, and Development is where code changes
+/// in a workspace: build and repair alike, its capacity the builder slots,
+/// with review a ZONE inside it ("let's start with Review as a Zone in
+/// Development"). Review's own protocol, its verdict-and-findings
+/// contract, is 9555b9cf's; this pin holds only where the rows stand.
+#[test]
+fn development_is_where_code_changes_and_holds_build_repair_and_its_review_zone() {
+    let rows = stations();
+    let development = named(&rows, "development");
+    assert_eq!(
+        address_of(&rows, "development"),
+        Some(format!("/{ROOT}/engineering/development"))
+    );
+    assert_eq!(
+        development.mode,
+        Some(boss_jobs::stations::StationMode::Standing)
+    );
+    assert_eq!(development.status, WorkflowStatus::Active);
+    for name in IN_DEVELOPMENT {
+        assert_eq!(
+            address_of(&rows, name),
+            Some(format!("/{ROOT}/engineering/development/{name}")),
+            "design d3870570 places `{name}` in Development"
+        );
+    }
+    assert_eq!(
+        address_of(&rows, "landed-review"),
+        Some(format!(
+            "/{ROOT}/engineering/development/review/landed-review"
+        )),
+        "the landed-review queue stays in the review zone"
+    );
+    // Its capacity is the builder slots: build's seats, which
+    // `the_build_station_stands_under_engineering_and_seats_the_robot_slots_it_holds`
+    // holds to the robot pools' own capacities. Read from rows, never a
+    // number of this pin's own.
+    assert_eq!(
+        development.capacity,
+        named(&rows, "build").capacity,
+        "Development's capacity is the builder slots build seats"
+    );
+    // It holds what build holds from it, the robot pools at zero, and no
+    // host: a builder's vCPU still floats in Engineering
+    // (`a_run_floats_in_its_owners_share_of_the_build_node`).
+    assert_eq!(
+        development.allocation.keys().collect::<Vec<_>>(),
+        named(&rows, "build").allocation.keys().collect::<Vec<_>>(),
+        "Development holds every pool build holds from it"
+    );
+    assert!(
+        development.borrow_limit.is_empty(),
+        "Development limits no borrowing: build's claims rise through it to Engineering"
+    );
+    // A builder's claim stands at build by the id agent-run's building
+    // step names, and its line now rises through Development.
+    let workflows =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the platform workflow bundle parses");
+    let building = workflows
+        .iter()
+        .find(|w| w.kind == "agent-run")
+        .and_then(|w| w.steps.iter().find(|s| s.title == "building"))
+        .expect("agent-run has its building step");
+    let at = building
+        .metadata_defaults
+        .get(boss_jobs::station_tree::AT_KEY)
+        .and_then(|v| v.as_str())
+        .expect("the building step names its station");
+    let line: Vec<&str> = boss_jobs::station_tree::line_of(&rows, Some(at))
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(line, ["build", "development", "engineering", ROOT]);
+    // Development's own floor places every station in it.
+    let id = id_of(&rows, "development");
+    let unplaced: Vec<&str> = rows
+        .iter()
+        .filter(|s| s.parent.as_deref() == Some(id.as_str()))
+        .filter(|s| s.placement.is_none())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(
+        unplaced.is_empty(),
+        "development's floor leaves {unplaced:?} unplaced"
+    );
+}
+
+/// THE LIVE UPGRADE THIS CAR SHIPS (backlog b6c74d34): the live tree has
+/// build and review under Engineering at their recorded placements and
+/// repair under Operations, and no Development. The seed writes
+/// Development first and then each move, and no write between leaves the
+/// tree broken or a box overlapping a sibling's, so no packet addressed
+/// to build or review is left at a row the tree does not hold.
+#[tokio::test]
+async fn development_publishes_over_the_live_tree_before_the_rows_that_move_into_it() {
+    let shipped = stations();
+    let pools = pools();
+    let engineering = id_of(&shipped, "engineering");
+    let operations = id_of(&shipped, "operations");
+    // The rows as they stand live before this car: build v7 and review v3
+    // on Engineering's floor, where David's Plan artboard drew them
+    // (backlog e3a927c3), and repair v7 under Operations, unplaced.
+    let was = |name: &str| -> (String, Option<boss_jobs::stations::StationPlacement>) {
+        match name {
+            "build" => (
+                engineering.clone(),
+                Some(boss_jobs::stations::StationPlacement {
+                    x: 300,
+                    y: 270,
+                    w: 230,
+                    h: 300,
+                }),
+            ),
+            "review" => (
+                engineering.clone(),
+                Some(boss_jobs::stations::StationPlacement {
+                    x: 590,
+                    y: 590,
+                    w: 230,
+                    h: 190,
+                }),
+            ),
+            _ => (operations.clone(), None),
+        }
+    };
+    let before: Vec<StationSpec> = shipped
+        .iter()
+        .filter(|s| s.name != "development")
+        .cloned()
+        .map(|mut s| {
+            if IN_DEVELOPMENT.contains(&s.name.as_str()) {
+                let (parent, placement) = was(&s.name);
+                s.version -= 1;
+                s.parent = Some(parent);
+                s.placement = placement;
+            }
+            s
+        })
+        .collect();
+    assert_eq!(validate_station_tree(&before, &pools), Vec::<String>::new());
+    assert_eq!(
+        boss_jobs::stations::validate_station_placements(&before, &before),
+        Vec::new()
+    );
+
+    let snapshots = snapshots_seeding(&before, &shipped).await;
+    let order: Vec<&str> = snapshots.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(
+        order.first().copied(),
+        Some("development v1"),
+        "Development is written before anything moves into it: {order:?}"
+    );
+    assert_eq!(order.len(), 1 + IN_DEVELOPMENT.len(), "{order:?}");
+    assert_every_snapshot_is_a_tree(&snapshots, &pools);
+    for (written, live) in &snapshots {
+        assert_eq!(
+            boss_jobs::stations::validate_station_placements(live, live),
+            Vec::new(),
+            "the floors just after the seed wrote {written}"
+        );
+    }
+}
+
 /// DESIGN c0ae096f, car 1 (backlog 599fec3e; David, 2026-11-10). Finance
 /// returns as a department — a direct child of the root — because the
 /// company now holds real sponsorship money and BOSS tracks its budget.
@@ -1560,10 +2658,12 @@ fn finance_is_a_department_and_the_stage_stations_stand_in_their_departments() {
     for (name, under) in [
         ("finance", ""),
         ("design", "/engineering"),
-        ("review", "/engineering"),
+        // Review became Development's zone (design d3870570, backlog
+        // b6c74d34), landed-review's queue with it.
+        ("review", "/engineering/development"),
         ("maintenance", "/operations"),
         ("design-review", "/engineering/design"),
-        ("landed-review", "/engineering/review"),
+        ("landed-review", "/engineering/development/review"),
     ] {
         assert_eq!(
             address_of(&rows, name),
@@ -1714,7 +2814,11 @@ fn documentation_row(root_id: &str) -> String {
 }
 
 const OPERATIONS_ROWS: [&str; 4] = ["operations", "estate", "vault", "edge"];
-const BACK_HALF: [&str; 3] = ["converge", "deploy", "repair"];
+/// The paper's back half of pr-train as it still stands in Operations.
+/// Its third row, repair, left Operations for Engineering's Development
+/// (design d3870570, backlog b6c74d34), so it is no longer the paper's to
+/// move and stays where the shipped tree has it on both sides.
+const BACK_HALF: [&str; 2] = ["converge", "deploy"];
 
 fn addresses(rows: &[StationSpec]) -> BTreeMap<String, String> {
     rows.iter()
@@ -1788,8 +2892,8 @@ async fn the_paper_reorganization_is_row_edits_alone() {
         Some(format!("/{ROOT}/documentation"))
     );
 
-    let registry = InMemoryStations::new();
-    seed_stations(&registry, &before, &actor(), at(0), false)
+    let registry = stations_with_the_workflow_bundle().await;
+    seed_stations(&registry, &before, &pools, &actor(), at(0), false)
         .await
         .expect("the before tree publishes");
 
@@ -1809,7 +2913,7 @@ async fn the_paper_reorganization_is_row_edits_alone() {
 
     // Published through the seed; the deleted row is retired by the live
     // verb, as a removed bundle row is. The live tree is the after tree.
-    let report = seed_stations(&registry, &after, &actor(), at(60), false)
+    let report = seed_stations(&registry, &after, &pools, &actor(), at(60), false)
         .await
         .expect("the reorganization publishes");
     assert!(!report.to_string().is_empty());
@@ -1839,8 +2943,8 @@ async fn re_parenting_a_station_is_one_field() {
     let shipped = stations();
     let pools = pools();
     let operations = id_of(&shipped, "operations");
-    let registry = InMemoryStations::new();
-    seed_stations(&registry, &shipped, &actor(), at(0), false)
+    let registry = stations_with_the_workflow_bundle().await;
+    seed_stations(&registry, &shipped, &pools, &actor(), at(0), false)
         .await
         .expect("the shipped tree publishes");
 
@@ -1867,7 +2971,7 @@ async fn re_parenting_a_station_is_one_field() {
 
     let edited = load_stations(&dir).expect("parses");
     assert_eq!(validate_station_tree(&edited, &pools), Vec::<String>::new());
-    seed_stations(&registry, &edited, &actor(), at(60), false)
+    seed_stations(&registry, &edited, &pools, &actor(), at(60), false)
         .await
         .expect("the re-parent publishes");
     let live = registry.list_active().await.expect("live");
@@ -1902,6 +3006,518 @@ async fn re_parenting_a_station_is_one_field() {
             .any(|r| r.contains("`operations`") && r.contains("`host:w-1`")),
         "{refused:?}"
     );
+}
+
+// -- every snapshot between two bundles is a tree (backlog 713cf842) ---------
+
+/// The live registry after each row the seed wrote while publishing `after`
+/// over a registry holding `before`, in write order, labelled by the row.
+/// The seed publishes one row per transaction and a claim reads whatever
+/// is active between them, so each of these is a tree some reader saw
+/// (review 6030e188 B1: Estate v3 written before Operations v4 left Estate
+/// holding 9 of host:w-1 under a parent holding none, and the books refuse
+/// every host:w-1 claim while that stands).
+async fn snapshots_seeding(
+    before: &[StationSpec],
+    after: &[StationSpec],
+) -> Vec<(String, Vec<StationSpec>)> {
+    let registry = stations_with_the_workflow_bundle().await;
+    seed_stations(&registry, before, &pools(), &actor(), at(0), false)
+        .await
+        .expect("the before bundle publishes");
+    let mut live = registry.list_active().await.expect("the live registry");
+    let written = registry.recorded_events().len();
+    seed_stations(&registry, after, &pools(), &actor(), at(60), false)
+        .await
+        .expect("the after bundle publishes");
+    registry.recorded_events()[written..]
+        .iter()
+        .filter(|e| e.kind == boss_jobs::events::STATION_PUBLISHED)
+        .map(|e| {
+            let name = e.payload["name"].as_str().expect("a published row's name");
+            let version = e.payload["version"].as_i64().expect("its version");
+            let row = after
+                .iter()
+                .find(|s| s.name == name && i64::from(s.version) == version)
+                .expect("the seed writes only declared rows")
+                .clone();
+            live.retain(|s| s.name != name);
+            live.push(row);
+            (format!("{name} v{version}"), live.clone())
+        })
+        .collect()
+}
+
+/// `rows` with `name` one version back and holding nothing — the row as
+/// it stood before it took an allocation.
+fn holding_nothing(rows: &[StationSpec], name: &str, version: i32) -> Vec<StationSpec> {
+    rows.iter()
+        .cloned()
+        .map(|mut s| {
+            if s.name == name {
+                s.version = version;
+                s.allocation.clear();
+            }
+            s
+        })
+        .collect()
+}
+
+fn assert_every_snapshot_is_a_tree(snapshots: &[(String, Vec<StationSpec>)], pools: &[PoolSpec]) {
+    assert!(!snapshots.is_empty(), "the seed wrote no row");
+    for (written, live) in snapshots {
+        assert_eq!(
+            validate_station_tree(live, pools),
+            Vec::<String>::new(),
+            "the live tree just after the seed wrote {written}"
+        );
+    }
+}
+
+/// THE LIVE UPGRADE THIS CAR SHIPS: Operations and Estate hold nothing (as
+/// served, v3 and v2) and the bundle gives both host:w-1 together. The
+/// parent takes the allocation before the child that draws on it, so no
+/// reader ever sees Estate holding from an Operations that holds none —
+/// and a seed stopped between the two leaves a tree, not a refusal.
+#[tokio::test]
+async fn a_new_reservation_publishes_the_parent_before_the_child_that_holds_from_it() {
+    let shipped = stations();
+    let pools = pools();
+    assert!(
+        !named(&shipped, "estate").allocation.is_empty(),
+        "the shipped Estate row holds what it reserves"
+    );
+    let before = holding_nothing(&shipped, "estate", version_of(&shipped, "estate") - 1);
+    let before = holding_nothing(
+        &before,
+        "operations",
+        version_of(&shipped, "operations") - 1,
+    );
+    assert_eq!(validate_station_tree(&before, &pools), Vec::<String>::new());
+
+    let snapshots = snapshots_seeding(&before, &shipped).await;
+    let order: Vec<&str> = snapshots.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(
+        order,
+        vec![
+            format!("operations v{}", version_of(&shipped, "operations")),
+            format!("estate v{}", version_of(&shipped, "estate")),
+        ],
+        "only the two rows move, the parent first"
+    );
+    assert_every_snapshot_is_a_tree(&snapshots, &pools);
+}
+
+/// And the way back: a reservation given up by both rows at once is
+/// published child first, so the parent never holds less than its child.
+#[tokio::test]
+async fn a_reservation_given_up_publishes_the_child_before_its_parent() {
+    let shipped = stations();
+    let pools = pools();
+    let after = holding_nothing(&shipped, "estate", version_of(&shipped, "estate") + 1);
+    let after = holding_nothing(&after, "operations", version_of(&shipped, "operations") + 1);
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+
+    let snapshots = snapshots_seeding(&shipped, &after).await;
+    assert_eq!(
+        snapshots.first().map(|(w, _)| w.as_str()),
+        Some(format!("estate v{}", version_of(&after, "estate")).as_str()),
+        "the child gives its allocation up first"
+    );
+    assert_every_snapshot_is_a_tree(&snapshots, &pools);
+}
+
+/// A MOVE IS A RELEASE AND A DRAW IN ONE ROW (review 315c3aba B1). Estate
+/// keeps the same 9 of host:w-1 and moves from Operations to Engineering,
+/// which has 10 it reserves to no child, while Operations gives its 9 up.
+/// Ordered by amounts alone, Operations "gives up" and went first, and the
+/// tree between the two rows had Estate holding 9 from an Operations that
+/// held none: every host:w-1 claim read that as line-unreadable. The child
+/// must leave before the parent it leaves lets go.
+#[tokio::test]
+async fn a_station_moving_with_its_allocation_leaves_before_its_old_parent_lets_go() {
+    let shipped = stations();
+    let pools = pools();
+    let engineering = id_of(&shipped, "engineering");
+    let after: Vec<StationSpec> = shipped
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if s.name == "estate" {
+                s.version += 1;
+                s.parent = Some(engineering.clone());
+            }
+            if s.name == "operations" {
+                s.version += 1;
+                s.allocation.clear();
+            }
+            s
+        })
+        .collect();
+    assert_eq!(
+        named(&after, "estate").allocation,
+        named(&shipped, "estate").allocation,
+        "Estate moves with the same allocation"
+    );
+    assert_eq!(
+        validate_station_tree(&shipped, &pools),
+        Vec::<String>::new()
+    );
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+
+    let snapshots = snapshots_seeding(&shipped, &after).await;
+    assert_eq!(
+        snapshots.first().map(|(w, _)| w.as_str()),
+        Some(format!("estate v{}", version_of(&after, "estate")).as_str()),
+        "the moving child leaves first"
+    );
+    assert_every_snapshot_is_a_tree(&snapshots, &pools);
+}
+
+/// A registry where ANOTHER writer publishes `independent` the moment the
+/// seed comes to write the row named `before`: after the seed read the
+/// tree and ordered its writes, before that write (review a6433bff B1).
+/// Every read and write is the in-memory registry's own.
+struct AnotherWriterFirst {
+    inner: InMemoryStations,
+    before: String,
+    independent: std::sync::Mutex<Option<StationSpec>>,
+}
+
+impl AnotherWriterFirst {
+    async fn interleave(&self, name: &str) {
+        if name != self.before {
+            return;
+        }
+        let row = self.independent.lock().expect("the other writer").take();
+        if let Some(row) = row {
+            self.inner
+                .publish_declared(row, &actor(), at(30))
+                .await
+                .expect("the other writer's publication is valid when it lands");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StationRegistry for AnotherWriterFirst {
+    async fn get_active(&self, name: &str) -> Result<StationSpec, StationError> {
+        self.inner.get_active(name).await
+    }
+    async fn get_version(&self, name: &str, version: i32) -> Result<StationSpec, StationError> {
+        self.inner.get_version(name, version).await
+    }
+    async fn list_active(&self) -> Result<Vec<StationSpec>, StationError> {
+        self.inner.list_active().await
+    }
+    async fn list_versions(&self, name: &str) -> Result<Vec<StationSpec>, StationError> {
+        self.inner.list_versions(name).await
+    }
+    async fn create_draft(
+        &self,
+        spec: StationSpec,
+        actor: &ActorId,
+        now: DateTime<Utc>,
+    ) -> Result<StationSpec, StationError> {
+        self.inner.create_draft(spec, actor, now).await
+    }
+    async fn publish(
+        &self,
+        name: &str,
+        actor: &ActorId,
+        now: DateTime<Utc>,
+    ) -> Result<StationSpec, StationError> {
+        self.inner.publish(name, actor, now).await
+    }
+    async fn retire(
+        &self,
+        name: &str,
+        actor: &ActorId,
+        now: DateTime<Utc>,
+    ) -> Result<(), StationError> {
+        self.inner.retire(name, actor, now).await
+    }
+    async fn publish_declared(
+        &self,
+        spec: StationSpec,
+        actor: &ActorId,
+        now: DateTime<Utc>,
+    ) -> Result<StationSpec, StationError> {
+        self.interleave(&spec.name).await;
+        self.inner.publish_declared(spec, actor, now).await
+    }
+    async fn publish_declared_judged(
+        &self,
+        spec: StationSpec,
+        actor: &ActorId,
+        now: DateTime<Utc>,
+        judge: &TreeJudge<'_>,
+    ) -> Result<StationSpec, StationError> {
+        self.interleave(&spec.name).await;
+        self.inner
+            .publish_declared_judged(spec, actor, now, judge)
+            .await
+    }
+    async fn publish_linked_pair_judged(
+        &self,
+        changes: [LinkedStationVersion; 2],
+        actor: &ActorId,
+        now: DateTime<Utc>,
+        judge: &TreeJudge<'_>,
+    ) -> Result<[StationSpec; 2], StationError> {
+        for change in &changes {
+            self.interleave(&change.declaration.name).await;
+        }
+        self.inner
+            .publish_linked_pair_judged(changes, actor, now, judge)
+            .await
+    }
+}
+
+/// A WRITE IS JUDGED AGAINST THE TREE AS IT STANDS WHEN IT IS WRITTEN
+/// (review a6433bff B1). Operations holds 9 of host:w-1 and its Estate
+/// draws 5; the bundle has Estate give its 5 up and Operations shrink to
+/// nothing, one write since the two shares move together (backlog
+/// 58ee2187). After the seed read the tree and before that write, another
+/// writer publishes a station under Operations drawing the 4 it still
+/// holds free — valid when it lands. Operations' shrink would now leave
+/// Operations' children holding 4 from a parent holding none: the write
+/// is refused, naming the books it would break, the tree every reader
+/// sees stays whole, and Estate, refused with it, keeps its 5.
+#[tokio::test]
+async fn a_publication_between_the_plan_and_a_write_is_judged_at_the_write() {
+    let shipped = stations();
+    let pools = pools();
+    let before: Vec<StationSpec> = shipped
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if s.name == "estate" {
+                s.allocation
+                    .insert("host:w-1".into(), boss_jobs::resources::Quantity::from(5));
+            }
+            s
+        })
+        .collect();
+    let after = holding_nothing(&before, "estate", version_of(&before, "estate") + 1);
+    let after = holding_nothing(&after, "operations", version_of(&before, "operations") + 1);
+    assert_eq!(validate_station_tree(&before, &pools), Vec::<String>::new());
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+
+    let mut sidecar = named(&before, "estate").clone();
+    sidecar.name = "sidecar".into();
+    sidecar.version = 1;
+    sidecar.id = Some("5ddeca45-0000-4000-8000-00000000a643".into());
+    sidecar.placement = None;
+    sidecar.allocation.clear();
+    sidecar
+        .allocation
+        .insert("host:w-1".into(), boss_jobs::resources::Quantity::from(4));
+    let with_sidecar: Vec<StationSpec> = before
+        .iter()
+        .cloned()
+        .chain(std::iter::once(sidecar.clone()))
+        .collect();
+    assert_eq!(
+        validate_station_tree(&with_sidecar, &pools),
+        Vec::<String>::new(),
+        "the other writer's publication is valid against the tree before the seed"
+    );
+
+    let registry = AnotherWriterFirst {
+        inner: stations_with_the_workflow_bundle().await,
+        before: "operations".into(),
+        independent: std::sync::Mutex::new(Some(sidecar)),
+    };
+    seed_stations(&registry.inner, &before, &pools, &actor(), at(0), false)
+        .await
+        .expect("the before tree publishes");
+    let result = seed_stations(&registry, &after, &pools, &actor(), at(60), false).await;
+    let live = registry.list_active().await.expect("the live registry");
+    assert!(
+        live.iter().any(|s| s.name == "sidecar"),
+        "the other writer published between the seed's read and its write: {result:?}"
+    );
+    assert_eq!(
+        validate_station_tree(&live, &pools),
+        Vec::<String>::new(),
+        "the tree after the seed and the other writer ({result:?})"
+    );
+    let err = result.expect_err("Operations' shrink is refused at its write");
+    let text = err.to_string();
+    assert!(
+        text.contains("operations") && text.contains("host:w-1"),
+        "the refusal names the row and the books it would break: {text}"
+    );
+    assert!(
+        text.contains(&format!("estate@v{}", version_of(&after, "estate"))),
+        "the refusal names the row refused with it: {text}"
+    );
+    assert_eq!(
+        version_of(&live, "operations"),
+        version_of(&before, "operations")
+    );
+    assert_eq!(version_of(&live, "estate"), version_of(&before, "estate"));
+}
+
+/// A new station under the root at `id`, cloned from Estate with its
+/// placement and allocation dropped — a row the tree admits alone.
+fn newcomer(shipped: &[StationSpec], name: &str, id: &str) -> StationSpec {
+    let mut s = named(shipped, "estate").clone();
+    s.name = name.into();
+    s.version = 1;
+    s.id = Some(id.into());
+    s.parent = Some(id_of(shipped, ROOT));
+    s.placement = None;
+    s.allocation.clear();
+    s
+}
+
+/// AN ID ANOTHER WRITER TOOK IS JUDGED AT THE WRITE (review 97b55cfe B1).
+/// The seed plans to add Alpha under the root at a new id. Before Alpha's
+/// write, another writer publishes Beta under the same root at that id —
+/// valid when it lands, since no row held the id then. Alpha's write
+/// would leave two active stations holding one id, a tree the validator
+/// refuses and an id `lock_active_by_id` can no longer resolve; it is
+/// refused at its write, naming the id, and every reader's tree stays
+/// whole.
+#[tokio::test]
+async fn an_id_another_writer_took_before_a_write_is_refused_at_the_write() {
+    let shipped = stations();
+    let pools = pools();
+    let id = "5ddeca45-0000-4000-8000-0000000097b5";
+    let alpha = newcomer(&shipped, "alpha", id);
+    let beta = newcomer(&shipped, "beta", id);
+    let after: Vec<StationSpec> = shipped.iter().cloned().chain([alpha]).collect();
+    let with_beta: Vec<StationSpec> = shipped.iter().cloned().chain([beta.clone()]).collect();
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+    assert_eq!(
+        validate_station_tree(&with_beta, &pools),
+        Vec::<String>::new(),
+        "the other writer's publication is valid against the tree before the seed"
+    );
+
+    let registry = AnotherWriterFirst {
+        inner: stations_with_the_workflow_bundle().await,
+        before: "alpha".into(),
+        independent: std::sync::Mutex::new(Some(beta)),
+    };
+    seed_stations(&registry.inner, &shipped, &pools, &actor(), at(0), false)
+        .await
+        .expect("the shipped tree publishes");
+    let result = seed_stations(&registry, &after, &pools, &actor(), at(60), false).await;
+    let live = registry.list_active().await.expect("the live registry");
+    assert!(
+        live.iter().any(|s| s.name == "beta"),
+        "the other writer published before the seed's write: {result:?}"
+    );
+    assert_eq!(
+        validate_station_tree(&live, &pools),
+        Vec::<String>::new(),
+        "the tree after the seed and the other writer ({result:?})"
+    );
+    let err = result.expect_err("Alpha's write is refused: Beta holds its id");
+    let text = err.to_string();
+    assert!(
+        text.contains("alpha") && text.contains(id),
+        "the refusal names the row and the id it would share: {text}"
+    );
+    assert!(!live.iter().any(|s| s.name == "alpha"), "{text}");
+}
+
+/// When NO order keeps the books — Finance trades a slot of robots:opus
+/// for one of robots:sol while Operations, beside it under the company,
+/// trades the other way, so whichever goes first holds both of one pool
+/// with the other — the seed refuses before its first write, naming the
+/// rows, and the live tree is the one it started from. (A parent and its
+/// child trading together is one write, backlog 58ee2187:
+/// `a_parent_and_child_trading_a_share_publish_in_one_write`.)
+#[tokio::test]
+async fn a_bundle_no_order_can_publish_whole_is_refused_before_any_write() {
+    let pools = pools();
+    let holding = |opus: &'static str, sol: &'static str, bump: i32| -> Vec<StationSpec> {
+        stations()
+            .into_iter()
+            .map(|mut s| {
+                let pool = match s.name.as_str() {
+                    "finance" => opus,
+                    "operations" => sol,
+                    _ => return s,
+                };
+                s.version += bump;
+                s.allocation
+                    .insert(pool.into(), boss_jobs::resources::Quantity::from(1));
+                s
+            })
+            .collect()
+    };
+    let shipped = holding("robots:opus", "robots:sol", 0);
+    let after = holding("robots:sol", "robots:opus", 1);
+    assert_eq!(
+        validate_station_tree(&shipped, &pools),
+        Vec::<String>::new()
+    );
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+
+    let registry = stations_with_the_workflow_bundle().await;
+    seed_stations(&registry, &shipped, &pools, &actor(), at(0), false)
+        .await
+        .expect("the shipped tree publishes");
+    let written = registry.recorded_events().len();
+    let err = seed_stations(&registry, &after, &pools, &actor(), at(60), false)
+        .await
+        .expect_err("no publish order keeps every snapshot whole");
+    let text = err.to_string();
+    for row in ["finance", "operations"] {
+        assert!(text.contains(row), "the refusal names {row}: {text}");
+    }
+    assert_eq!(
+        registry.recorded_events().len(),
+        written,
+        "nothing was written: {text}"
+    );
+    let live = registry.list_active().await.expect("the live registry");
+    for name in ["finance", "operations"] {
+        assert_eq!(version_of(&live, name), version_of(&shipped, name));
+    }
+}
+
+/// A parent and its child trading one pool for another: Estate cannot draw
+/// the new pool before Operations holds it, and Operations cannot give the
+/// old one up while Estate holds it, so no order of two writes exists. The
+/// two shares move together, so it is one write (backlog 58ee2187).
+#[tokio::test]
+async fn a_parent_and_child_trading_a_share_publish_in_one_write() {
+    let shipped = stations();
+    let pools = pools();
+    let after: Vec<StationSpec> = shipped
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if s.name == "operations" || s.name == "estate" {
+                s.version += 1;
+                s.allocation.clear();
+                s.allocation.insert(
+                    "robots:opus".into(),
+                    boss_jobs::resources::Quantity::from(1),
+                );
+            }
+            s
+        })
+        .collect();
+    assert_eq!(validate_station_tree(&after, &pools), Vec::<String>::new());
+    let registry = stations_with_the_workflow_bundle().await;
+    seed_stations(&registry, &shipped, &pools, &actor(), at(0), false)
+        .await
+        .expect("the shipped tree publishes");
+    seed_stations(&registry, &after, &pools, &actor(), at(60), false)
+        .await
+        .expect("the trade publishes");
+    let live = registry.list_active().await.expect("the live registry");
+    assert_eq!(validate_station_tree(&live, &pools), Vec::<String>::new());
+    for name in ["estate", "operations"] {
+        assert_eq!(version_of(&live, name), version_of(&after, name));
+    }
 }
 
 // -- acceptance 2: an old build reads the new rows ---------------------------
@@ -2039,6 +3655,15 @@ async fn tree_app_with(agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>
 async fn tree_app_and_jobs(
     agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>,
 ) -> (axum::Router, Arc<InMemoryJobs>) {
+    tree_app_jobs_and_kinds(agents, None).await
+}
+
+/// The same app, with `kinds` as its workflow registry: what a station
+/// reads to place a packet by its step's address.
+async fn tree_app_jobs_and_kinds(
+    agents: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>,
+    kinds: Option<Arc<dyn boss_jobs::WorkflowRegistry>>,
+) -> (axum::Router, Arc<InMemoryJobs>) {
     let registry = Arc::new(InMemoryStations::new());
     for row in stations() {
         registry.seed(row).expect("seed a station");
@@ -2069,6 +3694,7 @@ async fn tree_app_and_jobs(
     let state = JobsApiState {
         stations: Some(registry as Arc<dyn StationRegistry>),
         agents,
+        kind_registry: kinds,
         ..JobsApiState::minimal(
             jobs.clone(),
             bus,
@@ -2224,6 +3850,7 @@ async fn the_tree_read_serves_the_real_hosts_from_the_estate_registry() {
         ("w-1", 32),
         ("w-2", 4),
         ("w-3", 8),
+        ("w-4", 20),
     ]
     .into_iter()
     .map(|(n, c)| (n.to_string(), c))
@@ -2249,7 +3876,7 @@ async fn the_tree_read_serves_the_real_hosts_from_the_estate_registry() {
     // SET limit allocation item 5 landed (design 012822ea Q1), never one
     // derived from max_concurrent_runs. The SHAPE is asserted, never the
     // NUMBER: a slot count is a tunable that lives in its row
-    // (infra/platform/pools/robots:<model>.toml) and nowhere else
+    // (infra/platform/pools/robots+<model>.toml) and nowhere else
     // (CLAUDE.md 9a). Until backlog f399458f this loop pinned 6 and 2, so
     // raising robots:opus (item 89b17d21, 4 -> 6) rode a code car, a gate
     // and a train to keep it green, and a publish through the live pools
@@ -2317,8 +3944,20 @@ async fn the_tree_read_serves_the_real_hosts_from_the_estate_registry() {
         .collect();
     // Engineering names the robot pools for its build station (backlog
     // b5c815e4; reserving none of them since 30c1efe8, so every robot
-    // claim borrows from the root) beside its share of the build node.
-    assert_eq!(held, vec!["host:w-1", "robots:opus", "robots:sol"]);
+    // claim borrows from the root) beside its share of each build node it
+    // reserves (w-4 since step 6 of its scratch sequence, backlog a4f981e4),
+    // and the 3 of utility host w-2 it holds only to hand whole to the
+    // check lane (checks v2, engineering v12; backlog 9161d217).
+    assert_eq!(
+        held,
+        vec![
+            "host:w-1",
+            "host:w-2",
+            "host:w-4",
+            "robots:opus",
+            "robots:sol"
+        ]
+    );
 
     let (status, _) = get(&app, "/api/stations?under=no-such-station").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2407,6 +4046,11 @@ async fn the_station_reads_carry_the_feed_limit_and_the_feeds() {
 
 /// Backlog f8ae2894: on the platform's own rows the load serves the gates'
 /// feed, one under the limit OPEN and at it FULL, its depth the row's own.
+///
+/// And review's (98a38ff6), which this app cannot count: it has no
+/// workflow registry, so a gate-run its predicate refuses cannot be
+/// placed by its step's address, and the feed says so rather than serve a
+/// depth of 0 as room.
 #[tokio::test]
 async fn the_load_serves_the_gates_feed_and_no_other_rows() {
     let (app, jobs) = tree_app_and_jobs(None).await;
@@ -2420,6 +4064,12 @@ async fn the_load_serves_the_gates_feed_and_no_other_rows() {
         assert_eq!(status, StatusCode::OK, "{body}");
         for row in body["data"].as_array().unwrap() {
             let feed = &row["feed"];
+            if row["station"] == "review" {
+                assert_eq!(feed["limit"], 6, "{feed}");
+                let unread = (feed["count"].is_null(), feed["room"].is_null());
+                assert_eq!(unread, (n > 0, n > 0), "{feed}");
+                continue;
+            }
             if row["station"] != "gates" {
                 assert!(feed.is_null(), "{row}");
                 continue;
@@ -2436,6 +4086,73 @@ async fn the_load_serves_the_gates_feed_and_no_other_rows() {
     }
 }
 
+/// Backlog 98a38ff6 (David's decision of 2026-12-05 00:11Z): the review
+/// station declares its seats and a WIP target, and the load judges its
+/// depth against the target. A car stands at review by its step's ADDRESS
+/// (ship-a-change's `board` step is `at` review), and the review row's own
+/// tagged predicate holds no packet, so the load counts a row that declares
+/// a feed limit as its queue does — measured 2026-12-05 11:45Z, the queue
+/// held 20 cars and the load served a depth of 0, which a limit would have
+/// read as room for six more.
+#[tokio::test]
+async fn the_load_judges_the_review_stations_depth_against_its_wip_target() {
+    let rows = stations();
+    let review = named(&rows, "review");
+    assert_eq!(review.capacity, Some(3), "the review station's seats");
+    let limit = review.feed_limit.expect("the review station's WIP target");
+    let review_id = id_of(&rows, "review");
+    let mut car = boss_jobs::registry::WorkflowSpec::platform_seed(
+        "car-at-review",
+        "A car waiting for its review",
+        "test",
+        vec!["custom".into()],
+        vec![boss_jobs::registry::StepSpec {
+            title: "board".into(),
+            kind: "task".into(),
+            ready_when: "true".into(),
+            metadata_defaults: serde_json::json!({ "at": review_id }),
+            ..Default::default()
+        }],
+    );
+    car.metadata = serde_json::json!({ "owner": id_of(&rows, "engineering") });
+    let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
+    kinds.seed(car).expect("seed the car kind");
+    let (app, jobs) = tree_app_jobs_and_kinds(None, Some(kinds)).await;
+    let limit = u64::try_from(limit).unwrap();
+    for n in 0..=limit + 1 {
+        if n > 0 {
+            let job = open_job("car-at-review");
+            jobs.create_job(&job).await.expect("a car");
+            let mut board = boss_core::job::Step::new(job.id, "task", "board", 0);
+            board.spec_slug = Some("board".into());
+            board.status = boss_core::job::StepStatus::Ready;
+            jobs.add_step(&board).await.expect("its board step");
+        }
+        let (status, body) = get(&app, "/api/stations/load").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["station"] == "review")
+            .expect("the review row")
+            .clone();
+        let feed = &row["feed"];
+        assert_eq!(
+            (&row["depth"], &feed["depth"]),
+            (&n.into(), &n.into()),
+            "{row}"
+        );
+        assert_eq!(
+            (&feed["limit"], &feed["count"], &feed["fed_by"]),
+            (&limit.into(), &n.into(), &serde_json::json!([])),
+            "{feed}"
+        );
+        assert_eq!(feed["room"], limit.saturating_sub(n), "{feed}");
+        assert_eq!(feed["may_start"], n < limit, "{feed}");
+    }
+}
+
 /// The runs are read BEFORE the packets, so a run handed to its gate
 /// between the two reads is counted at both and never at neither. Here the
 /// run's steps answer once: were the packets read first, this would be a
@@ -2449,6 +4166,96 @@ async fn the_feeds_runs_are_read_before_the_packets() {
     let (status, _) = get(&app, "/api/stations/load").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(jobs.steps_reads(&run.id), 2);
+}
+
+/// Backlog f70c4726 (David, 2026-12-05T00:11Z): a held car whose reviewer's
+/// CHANGES read the head it is held at is named in the gates' feed, as
+/// the yard draws it owed a repair, and holds no place in its count
+/// (6e5570d0); a car whose CHANGES read another head is owed a re-review,
+/// not named. Its repair re-gated is the same car, counted once, in the
+/// depth.
+///
+/// The app holds the cars' protocol: a row that declares a feed limit is
+/// counted as its queue counts it (backlog 98a38ff6), so a car the gates'
+/// predicate refuses is placed by its pinned protocol's addresses, and an
+/// app without one serves the feed unread rather than a short depth.
+#[tokio::test]
+async fn the_gates_feed_counts_a_held_car_owed_a_repair_once() {
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+    let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
+    kinds
+        .seed(boss_jobs::registry::WorkflowSpec::platform_seed(
+            "ship-a-change",
+            "A car, addressed at no station",
+            "test",
+            vec!["custom".into()],
+            vec![boss_jobs::registry::StepSpec {
+                title: "review".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                ..Default::default()
+            }],
+        ))
+        .expect("seed the car kind");
+    let (app, jobs) = tree_app_jobs_and_kinds(None, Some(kinds)).await;
+    let mut owed = None;
+    for (branch, reviewed) in [("fix/owed", H1), ("fix/re-review", H2)] {
+        let mut car = open_job("ship-a-change");
+        car.metadata = serde_json::json!({ "branch": branch });
+        let mut run = open_job("agent-run");
+        run.status = boss_core::job::JobStatus::Closed;
+        run.metadata = serde_json::json!({ "review": {
+            "car": car.id.to_string(), "reviewed_sha": reviewed, "verdict": "changes",
+        } });
+        let mut review = boss_core::job::Step::new(car.id, "task", "Open for review", 1);
+        review.spec_slug = Some("review".into());
+        review.status = boss_core::job::StepStatus::Active;
+        review.metadata = serde_json::json!({
+            "hold": "review required", "hold_sha": H1, "agent_run": run.id.to_string(),
+        });
+        jobs.create_job(&car).await.expect("a car");
+        jobs.create_job(&run).await.expect("its reviewer's run");
+        jobs.add_step(&review).await.expect("its held review");
+        owed.get_or_insert(car.id.to_string());
+    }
+    let gates = |body: &serde_json::Value| {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["station"] == "gates")
+            .unwrap()["feed"]
+            .clone()
+    };
+    let (status, body) = get(&app, "/api/stations/load").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let feed = gates(&body);
+    // Named, not counted (6e5570d0, decision_20261207T1805Z): the owed
+    // car holds no place in the feed.
+    assert_eq!(
+        (&feed["count"], &feed["depth"]),
+        (&0.into(), &0.into()),
+        "{feed}"
+    );
+    assert_eq!(
+        feed["owed_repairs"],
+        serde_json::json!([{ "car": owed, "item": null, "branch": "fix/owed" }]),
+        "{feed}"
+    );
+
+    let mut regate = open_job("gate-run");
+    regate.metadata = serde_json::json!({ "branch": "fix/owed" });
+    jobs.create_job(&regate)
+        .await
+        .expect("the repair's re-gate");
+    let (_, body) = get(&app, "/api/stations/load").await;
+    let feed = gates(&body);
+    assert_eq!(
+        (&feed["count"], &feed["depth"], &feed["owed_repairs"]),
+        (&1.into(), &1.into(), &serde_json::json!([])),
+        "{feed}"
+    );
 }
 
 fn open_job(kind: &str) -> boss_core::job::Job {

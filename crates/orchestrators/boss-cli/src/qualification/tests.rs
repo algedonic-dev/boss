@@ -380,6 +380,31 @@ async fn a_nonauthor_opens_the_one_qualification_of_the_car() {
     assert!(format!("{:#}", answer.unwrap_err()).contains("nothing was filed"));
 }
 
+/// Readers first (design 67f17da0 D3; review c60157e0 F3, 2026-12-09):
+/// the qualification carries the car's priority as it is served, word
+/// or number, onto its own create body. Read as a string, a car served
+/// `800` filed its qualification at standard; a number between the
+/// consts rides as that number, and only a car with no readable
+/// priority files at standard, as it did.
+#[tokio::test]
+async fn a_qualification_carries_the_cars_served_priority_number() {
+    for (served, filed) in [
+        (json!("urgent"), json!("urgent")),
+        (json!(800), json!("urgent")),
+        (json!(900), json!("emergency")),
+        (json!(650), json!(650)),
+        (json!(null), json!("standard")),
+    ] {
+        let mut w = world(ELSEWHERE);
+        w["car"]["priority"] = served.clone();
+        let (answer, log) = opening(w, "other-login", |_, _| Ok(true)).await;
+        assert!(answer.expect("it opens").filed, "{served}");
+        let wrote = writes(&log);
+        assert_eq!(wrote.len(), 1, "{served}: {wrote:?}");
+        assert_eq!(wrote[0].2["priority"], filed, "{served}");
+    }
+}
+
 const STALE: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
 /// A world holding one open packet on the car, `qualify` at `status` and
@@ -989,7 +1014,7 @@ async fn the_record_names_the_run_the_commit_and_both_installed_readings() {
 #[tokio::test]
 async fn a_qualifications_start_says_nothing_written_for_a_review() {
     let packet = world(ELSEWHERE)["packet"].clone();
-    let said = crate::brief::review_evidence_sections(
+    let said = crate::brief::packet_evidence_sections(
         Some(&packet),
         "reviewer",
         true,

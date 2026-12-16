@@ -187,7 +187,7 @@
     if (!validateStep || !spec) return;
     void run('validate', async () => {
       await doPersist();
-      const res = await validateDraft(spec!.kind || slug, spec!.steps);
+      const res = await validateDraft(spec!.kind || slug, spec!.steps, spec!.metadata);
       if (!res.ok) {
         throw new Error(
           `Spec isn't viable yet: ${res.problems.length} problem(s) flagged on the graph above. Fix them, then validate.`,
@@ -211,7 +211,7 @@
     actionError = null;
     try {
       await doPersist();
-      const res = await validateDraft(spec.kind || slug, spec.steps);
+      const res = await validateDraft(spec.kind || slug, spec.steps, spec.metadata);
       if (!res.ok) {
         throw new Error(
           `Spec isn't viable: ${res.problems.length} problem(s) on the graph. Fix before publishing.`,
@@ -374,6 +374,7 @@
       <StepAuthoringSurface
         steps={spec.steps}
         kindSlug={slug}
+        metadata={spec.metadata}
         onChange={(s) => editSpec({ ...spec!, steps: s })}
       />
     </Section>

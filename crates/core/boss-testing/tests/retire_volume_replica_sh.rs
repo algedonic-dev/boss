@@ -112,9 +112,22 @@ if [ "$1 $2" = 'delete --raw' ]; then
         jq --arg r "$r" 'map(if .metadata.name==$r then .metadata.uid="replacement-uid" else . end)' "$S/replicas.json" > "$S/r.new"
         mv "$S/r.new" "$S/replicas.json"
     fi
+    # STUB_MOVE_ON_DELETE=<disk uuid>: the named replica is placed anew
+    # after the door's last read and before its delete arrives, and the
+    # server stamps a new resourceVersion, as it does on every write.
+    if [ -n "${STUB_MOVE_ON_DELETE:-}" ]; then
+        jq --arg r "$r" --arg d "$STUB_MOVE_ON_DELETE" 'map(if .metadata.name==$r then .spec.diskID=$d | .spec.nodeID="w-1" | .metadata.resourceVersion="moved" else . end)' "$S/replicas.json" > "$S/r.new"
+        mv "$S/r.new" "$S/replicas.json"
+    fi
     uid=$(jq -r '.preconditions.uid' "$body")
     actual=$(jq -r --arg r "$r" '.[]|select(.metadata.name==$r)|.metadata.uid' "$S/replicas.json")
     [ "$uid" = "$actual" ] || { echo 'UID precondition failed' >&2; exit 1; }
+    # A resourceVersion precondition, when sent, must match the object now.
+    rv=$(jq -r '.preconditions.resourceVersion // empty' "$body")
+    if [ -n "$rv" ]; then
+        actual=$(jq -r --arg r "$r" '.[]|select(.metadata.name==$r)|.metadata.resourceVersion // empty' "$S/replicas.json")
+        [ "$rv" = "$actual" ] || { echo "Error from server (Conflict): Operation cannot be fulfilled on replicas.longhorn.io \"$r\": Precondition failed: ResourceVersion in precondition: $rv, ResourceVersion in object meta: $actual" >&2; exit 1; }
+    fi
     unset STUB_RECREATE_ON_DELETE
     set -- delete replicas.longhorn.io "$r"
 fi
@@ -292,7 +305,8 @@ fn needs_tools() {
 fn volume(replicas: u64) -> Value {
     json!({
         "apiVersion": "longhorn.io/v1beta2", "kind": "Volume",
-        "metadata": {"name": VOL, "namespace": "longhorn-system"},
+        "metadata": {"name": VOL, "namespace": "longhorn-system",
+                     "uid": "volume-uid", "resourceVersion": "1"},
         "spec": {"numberOfReplicas": replicas, "size": SIZE.to_string(),
                  "dataLocality": "disabled", "replicaSoftAntiAffinity": "ignored",
                  "replicaAutoBalance": "ignored",
@@ -307,6 +321,7 @@ fn replica(vol: &str, name: &str, node: &str, disk: &str, healthy: bool, failed:
     json!({
         "apiVersion": "longhorn.io/v1beta2", "kind": "Replica",
         "metadata": {"name": name, "namespace": "longhorn-system",
+                     "uid": format!("uid-{name}"), "resourceVersion": "1",
                      "labels": {"longhornvolume": vol}},
         "spec": {"volumeName": vol, "nodeID": node, "diskID": disk, "active": true,
                  "healthyAt": if healthy { "2026-09-12T10:00:00Z" } else { "" },
@@ -430,6 +445,12 @@ impl Longhorn {
         l.setting("storage-over-provisioning-percentage", "100");
         l.setting("storage-minimal-available-percentage", "25");
         l.setting("replica-auto-balance", "disabled");
+        // Longhorn v1.11.3's placement defaults: one copy per node, one
+        // per disk, untagged volumes anywhere (backlog f50996f0).
+        l.setting("allow-empty-disk-selector-volume", "true");
+        l.setting("allow-empty-node-selector-volume", "true");
+        l.setting("replica-soft-anti-affinity", "false");
+        l.setting("replica-disk-soft-anti-affinity", "true");
         l
     }
 
@@ -486,7 +507,8 @@ impl Longhorn {
         self.state(
             &format!("setting-{name}.json"),
             &json!({"apiVersion": "longhorn.io/v1beta2", "kind": "Setting",
-                    "metadata": {"name": name, "namespace": "longhorn-system"},
+                    "metadata": {"name": name, "namespace": "longhorn-system",
+                                 "uid": format!("setting-{name}")},
                     "value": value})
             .to_string(),
         );
@@ -620,6 +642,13 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// The one delete a retirement sends: the named replica, by its API path,
+/// its DeleteOptions (uid and resourceVersion preconditions) on stdin
+/// (review 6cb8e17b).
+fn delete_of(rep: &str) -> String {
+    format!("delete --raw /apis/longhorn.io/v1beta2/namespaces/longhorn-system/replicas/{rep} -f -")
+}
+
 // The new lower door must name the copy it spends, rather than letting
 // Longhorn choose one. The legacy retirement door keeps its floor of3.
 #[test]
@@ -703,6 +732,108 @@ fn lower_estate(l: &Longhorn) {
         n["metadata"]["uid"] = json!(format!("node-{}", n["metadata"]["name"].as_str().unwrap()));
     }
     l.nodes(nodes);
+}
+
+// Backlog f50996f0 (2026-12-06): plan A pinned the system of record's
+// database volume to `durable` disks with same-node copies allowed and
+// same-disk copies refused, raised it to three, and lowers it to two by
+// retiring the copy on w-4. The two it keeps are on two disks of ONE
+// node, w-3's u-postgres and u-data: distinct disks, the place the rule
+// counts. Both engines counted only nodes and refused.
+const W3_PG: &str = "836a05b1-15cf-4283-aea5-235f4e2adb6a";
+const W3_DATA: &str = "d768ef52-fe0f-4b3a-bf1a-89e8d3b9c115";
+const W4_DEF: &str = "f6c27582-3835-4890-88c7-6f43c76e0038";
+
+fn lower_steered_estate(l: &Longhorn, data_disk: &str) {
+    lower_estate(l);
+    let mut v = l.volume_now();
+    v["spec"]["diskSelector"] = json!(["durable"]);
+    v["spec"]["replicaSoftAntiAffinity"] = json!("enabled");
+    v["spec"]["replicaDiskSoftAntiAffinity"] = json!("disabled");
+    l.volume(v);
+    let mut nodes = l.read_state("lhnodes.json");
+    let mut w3 = lh_node(
+        "w-3",
+        &[cp_disk("u-postgres", W3_PG), cp_disk("u-data", W3_DATA)],
+    );
+    w3["spec"]["disks"]["u-postgres"]["tags"] = json!(["durable", "postgres"]);
+    w3["spec"]["disks"]["u-data"]["tags"] = json!(["durable"]);
+    let w4 = lh_node("w-4", &[cp_disk("default-disk-w4", W4_DEF)]);
+    for mut n in [w3, w4] {
+        let name = n["metadata"]["name"].as_str().unwrap().to_string();
+        n["metadata"]["uid"] = json!(format!("node-{name}"));
+        nodes.as_array_mut().unwrap().push(n);
+    }
+    l.nodes(nodes);
+    let mut reps = json!([
+        replica(VOL, &format!("{VOL}-r-d1d689a5"), "w-3", W3_PG, true, false),
+        replica(
+            VOL,
+            &format!("{VOL}-r-5e2a7c10"),
+            "w-3",
+            data_disk,
+            true,
+            false
+        ),
+        replica(
+            VOL,
+            &format!("{VOL}-r-161d1420"),
+            "w-4",
+            W4_DEF,
+            true,
+            false
+        ),
+    ]);
+    for (n, r) in reps.as_array_mut().unwrap().iter_mut().enumerate() {
+        r["metadata"]["uid"] = json!(format!("replica-uid-{n}"));
+    }
+    l.replicas(reps);
+}
+
+#[test]
+fn lower_a_volume_counted_by_disk_keeps_two_copies_on_two_disks_of_one_node() {
+    let l = Longhorn::new("lower_by_disk");
+    lower_steered_estate(&l, W3_DATA);
+    let rep = format!("{VOL}-r-161d1420");
+    let p = l.run(&["--lower", "--plan", VOL, &rep], &[]);
+    let out = text(&p);
+    assert!(p.status.success(), "lower plan: {out}");
+    // The lower plan is the Python engine's context: it signs the place.
+    for want in ["3 -> 2", r#""place":"disk""#] {
+        assert!(out.contains(want), "the plan says {want:?}:\n{out}");
+    }
+    let hash = String::from_utf8_lossy(&p.stderr)
+        .lines()
+        .find_map(|s| s.strip_prefix("plan-sha256: "))
+        .unwrap()
+        .to_owned();
+    let w = l.run(&["--lower", VOL, &rep, &hash], &[]);
+    let out = text(&w);
+    assert!(w.status.success(), "lower write: {out}");
+    assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 2);
+    assert!(
+        out.contains("2 healthy replicas on 2 distinct disks (w-3/u-data, w-3/u-postgres)"),
+        "{out}"
+    );
+    let registry = verb("lower-volume-replicas");
+    assert!(
+        out.lines()
+            .any(|line| jq_test(registry["effect"].as_str().unwrap(), line)),
+        "{out}"
+    );
+}
+
+#[test]
+fn lower_by_disk_never_keeps_two_copies_on_one_disk() {
+    let l = Longhorn::new("lower_by_disk_same_disk");
+    // Both kept copies on u-postgres: one disk, so one place.
+    lower_steered_estate(&l, W3_PG);
+    let rep = format!("{VOL}-r-161d1420");
+    let p = l.run(&["--lower", "--plan", VOL, &rep], &[]);
+    let out = text(&p);
+    assert_eq!(p.status.code(), Some(78), "{out}");
+    assert!(out.contains("distinct disks"), "{out}");
+    assert!(l.writes().is_empty(), "{:?}", l.writes());
 }
 
 #[test]
@@ -1780,12 +1911,7 @@ fn the_write_lowers_then_deletes_the_named_replica_and_reads_the_effect_back() {
             && w[0].contains(r#"{"op":"replace","path":"/spec/numberOfReplicas","value":3}"#),
         "{w:?}"
     );
-    assert!(
-        w[1].starts_with(&format!(
-            "delete replicas.longhorn.io {REP} -n longhorn-system"
-        )),
-        "{w:?}"
-    );
+    assert!(w[1].starts_with(&delete_of(REP)), "{w:?}");
 
     assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 3);
     assert_eq!(l.replicas_now(), the_three(), "no replica replenished");
@@ -2057,10 +2183,7 @@ fn a_stalled_move_backs_down_by_retiring_its_unhealthy_replica() {
                 && w[0].contains(r#""replace","path":"/spec/numberOfReplicas","value":4"#),
             "{name}: {w:?}"
         );
-        assert!(
-            w[1].starts_with(&format!("delete replicas.longhorn.io {NEW} ")),
-            "{name}: {w:?}"
-        );
+        assert!(w[1].starts_with(&delete_of(NEW)), "{name}: {w:?}");
         assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 4);
         assert!(
             !l.replicas_now().iter().any(|r| r.starts_with(NEW)),
@@ -2170,7 +2293,7 @@ fn a_stopped_retirement_resumes_only_with_a_fresh_plan_and_test_only_cas() {
         writes[writes_before].contains(r#""op":"test","path":"/spec/numberOfReplicas","value":3"#)
     );
     assert!(!writes[writes_before].contains("replace"));
-    assert!(writes[writes_before + 1].starts_with(&format!("delete replicas.longhorn.io {REP} ")));
+    assert!(writes[writes_before + 1].starts_with(&delete_of(REP)));
     assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 3);
     assert_eq!(l.replicas_now().len(), 3);
     assert!(!l.replicas_now().iter().any(|r| r == REP));
@@ -2178,6 +2301,125 @@ fn a_stopped_retirement_resumes_only_with_a_fresh_plan_and_test_only_cas() {
     let spent = l.run(&[VOL, REP, &hash], &[]);
     assert_eq!(spent.status.code(), Some(78));
     assert_eq!(l.writes(), writes);
+}
+
+// Review c5c5ffd2 (2026-12-06, finding 1): an ORDINARY retirement — the
+// verb's three arguments, no lower context, so no Python guard — judged
+// its deletion check and its read-back by the placement rule it was
+// SIGNED with. Copies on w-3/u-postgres, w-3/u-data and w-4; retiring
+// w-4's. If the volume stops allowing two copies on one node while the
+// lowered count settles, the two kept copies are ONE place, yet the
+// stale rule still counted two disks and deleted the only off-node copy,
+// then called the stale count a success. The live rule is read again at
+// every check; a rule that moved or cannot be read is no rule to delete on.
+const STEERED_REP: &str = "pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56-r-161d1420";
+/// Three copies to two: under the default floor of three, so the floor is two.
+const FLOOR_TWO: [(&str, &str); 1] = [("BOSS_RETIRE_FLOOR", "2")];
+
+/// The steered estate, its rule deferring to the setting where `deferred`.
+fn steered_retirement(name: &str, deferred: bool) -> Longhorn {
+    let l = Longhorn::new(name);
+    lower_steered_estate(&l, W3_DATA);
+    if deferred {
+        let mut v = l.volume_now();
+        v["spec"]["replicaSoftAntiAffinity"] = json!("ignored");
+        l.volume(v);
+        l.setting("replica-soft-anti-affinity", "true");
+    }
+    l
+}
+
+const RULE_MOVES: [(&str, bool, &str); 3] = [
+    (
+        "volume-field",
+        false,
+        "        jq '.spec.replicaSoftAntiAffinity = \"disabled\"' \"$f\" > \"$f.new\" && mv \"$f.new\" \"$f\"",
+    ),
+    (
+        "setting",
+        true,
+        "        jq '.value = \"false\"' \"$S/setting-replica-soft-anti-affinity.json\" > \"$S/s.new\" && mv \"$S/s.new\" \"$S/setting-replica-soft-anti-affinity.json\"",
+    ),
+    (
+        "setting-unread",
+        true,
+        "        rm \"$S/setting-replica-soft-anti-affinity.json\"",
+    ),
+];
+
+#[test]
+fn an_ordinary_retirement_by_disk_deletes_when_its_rule_holds() {
+    let l = steered_retirement("rvr-rule-holds", false);
+    let (_, hash) = l.plan_of(STEERED_REP, &FLOOR_TWO);
+    let o = l.run(&[VOL, STEERED_REP, &hash], &FLOOR_TWO);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        l.writes().iter().any(|w| w.starts_with("delete ")),
+        "{:?}",
+        l.writes()
+    );
+    let hits = effect_lines(&out);
+    assert_eq!(hits.len(), 1, "{out}");
+    assert!(
+        hits[0].contains("2 distinct disks (w-3/u-data, w-3/u-postgres)"),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn an_ordinary_retirement_stops_before_the_delete_when_the_placement_rule_moves_while_it_settles() {
+    for (name, deferred, hook) in RULE_MOVES {
+        let l = steered_retirement(&format!("rvr-rule-moves-{name}"), deferred);
+        let (_, hash) = l.plan_of(STEERED_REP, &FLOOR_TWO);
+        after_lower(&l, hook);
+        let o = l.run(&[VOL, STEERED_REP, &hash], &FLOOR_TWO);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{name}: {out}");
+        assert!(
+            l.writes().iter().all(|w| !w.starts_with("delete ")),
+            "{name}: no delete on a moved rule: {:?}",
+            l.writes()
+        );
+        assert!(effect_lines(&out).is_empty(), "{name}: no effect: {out}");
+        assert_eq!(
+            l.volume_now()["spec"]["numberOfReplicas"],
+            2,
+            "{name}: the lowered count stands"
+        );
+        assert_eq!(l.replicas_now().len(), 3, "{name}: every copy stands");
+    }
+}
+
+#[test]
+fn an_ordinary_retirement_is_not_proven_when_the_placement_rule_moves_before_its_read_back() {
+    for (name, deferred, hook) in RULE_MOVES {
+        let l = steered_retirement(&format!("rvr-rule-moves-back-{name}"), deferred);
+        let (_, hash) = l.plan_of(STEERED_REP, &FLOOR_TWO);
+        after_delete(&l, hook);
+        let o = l.run(&[VOL, STEERED_REP, &hash], &FLOOR_TWO);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{name}: {out}");
+        assert!(
+            effect_lines(&out).is_empty(),
+            "{name}: a stale count is no effect: {out}"
+        );
+        assert!(out.contains("NOT proven"), "{name}: {out}");
+    }
+}
+
+/// Run `hook` in the stub right after it marks the named replica deleted,
+/// with `$f` the volume's file as in the patch branch.
+fn after_delete(l: &Longhorn, hook: &str) {
+    let marker = "    echo \"replica.longhorn.io \\\"$r\\\" deleted\"; exit 0 ;;";
+    assert!(STUB.contains(marker));
+    write_exec(
+        &l.dir.join("bin/sudo"),
+        &STUB.replace(
+            marker,
+            &format!("    f=\"$S/vol-$v.json\"\n{hook}\n{marker}"),
+        ),
+    );
 }
 
 fn after_lower(l: &Longhorn, hook: &str) {
@@ -2290,7 +2532,7 @@ fn a_single_matching_volume_snapshot_still_finishes_a_fresh_resume() {
     assert_eq!(writes.len(), 2, "{writes:?}");
     assert!(writes[0].contains(r#""op":"test""#));
     assert!(!writes[0].contains("replace"));
-    assert!(writes[1].starts_with(&format!("delete replicas.longhorn.io {REP} ")));
+    assert!(writes[1].starts_with(&delete_of(REP)));
 }
 
 #[test]
@@ -2319,7 +2561,7 @@ fn a_wrong_volume_readback_cannot_certify_a_completed_retirement() {
     assert!(effect_lines(&text(&o)).is_empty(), "{}", text(&o));
     let writes = l.writes();
     assert_eq!(writes.len(), 2, "{writes:?}");
-    assert!(writes[1].starts_with(&format!("delete replicas.longhorn.io {REP} ")));
+    assert!(writes[1].starts_with(&delete_of(REP)));
 }
 
 #[test]
@@ -2401,6 +2643,181 @@ fn the_delete_refuses_the_named_replica_moving_from_its_signed_node_or_disk() {
         );
         assert!(effect_lines(&text(&o)).is_empty(), "{name}: {}", text(&o));
     }
+}
+
+// Review 6cb8e17b (2026-12-06, finding 1): the ordinary retirement judged
+// the named replica in its last read, then deleted it BY NAME. A replica
+// replaced under the same name, or placed anew, between that read and the
+// delete was deleted all the same: the server had no condition to refuse
+// on, and the read-back could only report the loss after it. The delete
+// now carries the uid and resourceVersion that last read listed, so the
+// server deletes exactly the object judged or nothing.
+#[test]
+fn an_ordinary_delete_carries_the_identity_and_version_its_last_read_judged() {
+    let l = Longhorn::new("rvr-delete-bound");
+    let (_, hash) = l.plan();
+    let o = l.run(&[VOL, REP, &hash], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    let w = l.writes();
+    assert_eq!(w.len(), 2, "{w:?}");
+    // The lower is bound to the volume the passkey approved (review
+    // c08384ab): its patch tests the signed uid beside the count.
+    assert!(
+        w[0].contains(r#"{"op":"test","path":"/metadata/uid","value":"volume-uid"}"#),
+        "{w:?}"
+    );
+    assert!(w[1].starts_with(&delete_of(REP)), "{w:?}");
+    let opts = l.read_state("delete-options.json");
+    assert_eq!(opts["preconditions"]["uid"], format!("uid-{REP}"), "{opts}");
+    assert_eq!(opts["preconditions"]["resourceVersion"], "1", "{opts}");
+    assert_eq!(l.replicas_now(), the_three());
+    assert_eq!(effect_lines(&out).len(), 1, "{out}");
+}
+
+#[test]
+fn an_ordinary_delete_spares_a_replica_moved_or_replaced_after_its_last_read() {
+    for (name, hook, value) in [
+        ("rvr-moved-at-delete", "STUB_MOVE_ON_DELETE", W1_DISK),
+        ("rvr-replaced-at-delete", "STUB_RECREATE_ON_DELETE", "1"),
+    ] {
+        let l = Longhorn::new(name);
+        let (_, hash) = l.plan();
+        let o = l.run(&[VOL, REP, &hash], &[(hook, value)]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{name}: {out}");
+        assert!(
+            l.replicas_now().iter().any(|r| r.starts_with(REP)),
+            "{name}: what the server holds under the name is not what was judged, and it stands: {out}"
+        );
+        assert_eq!(
+            l.volume_now()["spec"]["numberOfReplicas"],
+            3,
+            "{name}: the lowered count stands"
+        );
+        assert!(effect_lines(&out).is_empty(), "{name}: {out}");
+        assert!(
+            out.contains(REP) && out.contains("NOT deleted"),
+            "{name}: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_replica_read_without_its_identity_is_not_retired() {
+    for field in ["uid", "resourceVersion"] {
+        let l = Longhorn::new(&format!("rvr-no-{field}"));
+        let mut reps = Longhorn::four();
+        for r in reps.as_array_mut().expect("an array") {
+            if r["metadata"]["name"] == REP {
+                r["metadata"]
+                    .as_object_mut()
+                    .expect("metadata")
+                    .remove(field);
+            }
+        }
+        l.replicas(reps);
+        let out = l.refused(&["--plan", VOL, REP], &[]);
+        assert!(
+            out.contains(&format!("metadata.{field}")),
+            "{field}: names what the delete could not be bound to: {out}"
+        );
+    }
+}
+
+// Review c08384ab (2026-12-07, blocking): the signed plan named the volume
+// and the replica but neither uid. The replica's uid lived only in the
+// write invocation's own render, so the delete's precondition proved that
+// invocation's reads agreed — never that the replica, or the volume whose
+// count it lowers, was the object the passkey approved. One deleted and
+// recreated under its name between the approval and the write re-rendered
+// to the same bytes and was lowered and retired. Both uids are now in the
+// signed bytes, so the write refuses before its first patch; the
+// resourceVersions stay out of them, so status churn does not spend the
+// approval.
+#[test]
+fn a_volume_or_replica_recreated_under_its_name_after_approval_is_not_retired() {
+    let l = Longhorn::new("rvr-uid-plan");
+    let (plan, hash) = l.plan();
+    for want in [
+        "volume uid: volume-uid".to_string(),
+        format!("retire uid: uid-{REP}"),
+    ] {
+        assert!(
+            plan.lines().any(|line| line == want),
+            "the signed bytes say {want:?}:\n{plan}"
+        );
+    }
+    // Status churn on the same two objects is not a new object: same bytes.
+    let mut v = l.volume_now();
+    v["metadata"]["resourceVersion"] = json!("7");
+    l.volume(v);
+    let mut reps = Longhorn::four();
+    for r in reps.as_array_mut().expect("an array") {
+        r["metadata"]["resourceVersion"] = json!("7");
+    }
+    l.replicas(reps);
+    assert_eq!(
+        l.plan().1,
+        hash,
+        "a new resourceVersion alone does not need a new approval"
+    );
+
+    type Recreate = fn(&Longhorn);
+    let cases: [(&str, Recreate, &str); 2] = [
+        (
+            "volume",
+            |l| {
+                let mut v = l.volume_now();
+                v["metadata"]["uid"] = json!("volume-uid-recreated");
+                l.volume(v);
+            },
+            "volume uid: volume-uid-recreated",
+        ),
+        (
+            "replica",
+            |l| {
+                let mut reps = Longhorn::four();
+                for r in reps.as_array_mut().expect("an array") {
+                    if r["metadata"]["name"] == REP {
+                        r["metadata"]["uid"] = json!("uid-recreated");
+                    }
+                }
+                l.replicas(reps);
+            },
+            "retire uid: uid-recreated",
+        ),
+    ];
+    for (name, recreate, read) in cases {
+        let l = Longhorn::new(&format!("rvr-recreated-{name}"));
+        let (_, hash) = l.plan();
+        recreate(&l);
+        let o = l.run(&[VOL, REP, &hash], &[]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(78), "{name}: {out}");
+        assert!(
+            out.contains(read) && out.contains(&hash),
+            "{name}: names the uid it read and the approval it refused: {out}"
+        );
+        assert!(l.writes().is_empty(), "{name}: {:?}", l.writes());
+        assert_eq!(l.volume_now()["spec"]["numberOfReplicas"], 4, "{name}");
+        assert!(
+            l.replicas_now().iter().any(|r| r.starts_with(REP)),
+            "{name}: {out}"
+        );
+        assert!(effect_lines(&out).is_empty(), "{name}: {out}");
+    }
+
+    // A volume read without its uid has none to sign.
+    let l = Longhorn::new("rvr-no-volume-uid");
+    let mut v = l.volume_now();
+    v["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("uid");
+    l.volume(v);
+    let out = l.refused(&["--plan", VOL, REP], &[]);
+    assert!(out.contains("metadata.uid"), "{out}");
 }
 
 #[test]
@@ -2596,6 +3013,17 @@ fn the_verb_files_bound_what_a_packet_can_ask() {
         !about.contains("at no moment"),
         "the healthy count can drop in the instant before the delete, and the about text \
          must not claim otherwise: {about}"
+    );
+    // The plan refuses a named copy read without EITHER its uid or its
+    // resourceVersion (review 208f17f5 N1), and an N-th copy is an N-th
+    // place, a disk where the volume allows two copies on one node.
+    assert!(
+        about.contains("lacks either") && !about.contains("carries neither"),
+        "{about}"
+    );
+    assert!(
+        about.contains("healthy on an N-th place") && !about.contains("N-th node"),
+        "{about}"
     );
     assert_eq!(w["requires_approval"], true);
     assert_eq!(w["plan_verb"], "plan-a-volume-replica-retirement");

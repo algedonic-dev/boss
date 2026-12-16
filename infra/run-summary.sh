@@ -28,7 +28,9 @@
 #   2. every script that KNOWS a fact records it here itself, as soon as
 #      it knows it — no caller parses another script's prose, and a run
 #      that dies keeps whatever it had already recorded;
-#   3. boss-step.sh merges the file onto the step and DELETES it.
+#   3. boss-step.sh merges the file onto the step and takes it away: it is
+#      deleted when the packet holds it and moved aside, whole, when the
+#      packet refused it (backlog 523a559c).
 #
 # (3) plus `run_summary_reset` at the top of a run is what stops a stale
 # summary being read as this run's: the remove happens before the run can

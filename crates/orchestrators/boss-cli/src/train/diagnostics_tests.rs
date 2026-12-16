@@ -147,6 +147,8 @@ impl Door for Port {
             ];
             return Err(PreCreateRefusal {
                 schema: 1,
+                cause: None,
+                observed_baseline: None,
                 intent: intent.clone(),
                 invocation,
                 native_launch: NativeLaunchAbsent::Absent,
@@ -229,13 +231,13 @@ impl Door for Port {
 
 fn fetch_refusal_port() -> Port {
     let mut port = Port::new();
-    let specs = boss_jobs::seed_loader::parse_workflows(
-        include_str!("../../../../../infra/platform/workflows/diagnostic-request.toml"),
-        "platform",
-        "diagnostic-request.toml",
-    )
-    .unwrap();
-    port.inputs.pinned_protocol = serde_json::to_value(&specs[0]).unwrap();
+    // These fixtures exercise the retained v2 wire contract even after new
+    // admissions pin the v3 operation.
+    port.inputs.pinned_protocol = json!({
+        "steps": [{"title": "execute", "metadata_defaults": {
+            "diagnostic_operation": {"handler": "isolated-consist", "version": 2}
+        }}]
+    });
     port.state.lock().unwrap().fetch_refused = true;
     port
 }
@@ -368,6 +370,72 @@ async fn legacy_fetch_failure_and_create_ambiguity_cannot_become_pre_create_refu
         Advance::Unknown(_)
     ));
     assert_eq!(create.state.lock().unwrap().effects, 1);
+}
+
+#[tokio::test]
+async fn v3_baseline_moved_requires_successful_originals_and_a_different_pinned_sha() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let port = fetch_refusal_port();
+    advance(&port, Uuid::from_u128(1)).await.unwrap();
+    let mut wire = serde_json::to_value(
+        port.state
+            .lock()
+            .unwrap()
+            .pre_create_refusal
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+    let observed = "f".repeat(40);
+    wire["schema"] = json!(2);
+    wire["cause"] = json!("baseline-moved");
+    wire["observed_baseline"] = json!(observed);
+    wire["intent"]["inputs"]["pinned_protocol"]["steps"][0]["metadata_defaults"]["diagnostic_operation"]
+        ["version"] = json!(3);
+    wire["originals"][1]["observation"]["exit"] = json!(0);
+    wire["command"] = json!({
+        "argv": ["rev-parse", "origin/main"], "version": 1, "exit": 0,
+        "input_b64": null, "stdout_b64": STANDARD.encode(format!("{observed}\n")),
+        "stderr_b64": ""
+    });
+    let command = wire["command"].clone();
+    wire["originals"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"sequence": 2, "observation": command}));
+    let accepted = serde_json::from_value::<PreCreateRefusal>(wire.clone()).unwrap();
+    validate_pre_create_refusal(&accepted).unwrap();
+
+    let mut fetch_failed = wire.clone();
+    fetch_failed["originals"][1]["observation"]["exit"] = json!(128);
+    let mut stdout_differs = wire.clone();
+    stdout_differs["observed_baseline"] = json!("e".repeat(40));
+    let mut baseline_unchanged = wire.clone();
+    baseline_unchanged["intent"]["inputs"]["request"]["baseline"] = json!(observed);
+    let mut rev_parse_failed = wire.clone();
+    rev_parse_failed["command"]["exit"] = json!(1);
+    rev_parse_failed["originals"][2]["observation"]["exit"] = json!(1);
+    let mut entered_create = wire.clone();
+    entered_create["originals"].as_array_mut().unwrap().insert(
+        1,
+        json!({"sequence":1,"observation":{"phase":"entering-create"}}),
+    );
+    entered_create["originals"][2]["sequence"] = json!(2);
+    entered_create["originals"][3]["sequence"] = json!(3);
+    let mut pinned_v2 = wire;
+    pinned_v2["intent"]["inputs"]["pinned_protocol"]["steps"][0]["metadata_defaults"]["diagnostic_operation"]
+        ["version"] = json!(2);
+    for invalid in [
+        fetch_failed,
+        stdout_differs,
+        baseline_unchanged,
+        rev_parse_failed,
+        entered_create,
+        pinned_v2,
+    ] {
+        assert!(validate_pre_create_refusal(&serde_json::from_value(invalid).unwrap()).is_err());
+    }
 }
 
 #[tokio::test]
@@ -692,7 +760,7 @@ fn registered_diagnostic_protocol_uses_owning_loader_and_actor_projection() {
     assert!(execute.selectors().authority_role.is_none());
     assert_eq!(
         execute.metadata_defaults["diagnostic_operation"]["version"],
-        2
+        3
     );
     assert_eq!(
         execute.metadata_defaults["diagnostic_operation"]["capacity"],

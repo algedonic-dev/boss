@@ -36,6 +36,7 @@
 
 import { isHumanActor } from '../../data/actor';
 import { fetchRemote, type Remote } from '../../data/remote';
+import { escalates, type Priority } from '../../jobs/priority';
 import { failedVerb, type FailedVerb } from '../../steps/failedVerb';
 
 // ---------------------------------------------------------------------
@@ -245,8 +246,12 @@ export type Provenance = Readonly<{
   noArea: ReadonlyArray<WaitingRow>;
 }>;
 
+// Urgent here is the band that escalates, Critical — emergency, urgent
+// and a Critical number alike — as the Rust receiving region counts it
+// (review 1157e2b7, B1). It counted the urgent word alone until backlog
+// cff9ba35 (car 2b-2b-1 of design 67f17da0, 2026-12-07).
 const urgentIn = (rows: ReadonlyArray<WaitingRow>): number =>
-  rows.filter((r) => r.priority === 'urgent').length;
+  rows.filter((r) => escalates(r.priority)).length;
 
 const largestFirst = <T extends { rows: ReadonlyArray<unknown> }>(key: (t: T) => string) =>
   (a: T, b: T): number => b.rows.length - a.rows.length || key(a).localeCompare(key(b));
@@ -321,7 +326,9 @@ export type InboundRow = Readonly<{
   status: 'open' | 'closed';
   openedOn: string;
   closedOn: string | null;
-  priority: string;
+  /** As the read served it: today's stored word, or the number the
+   *  next car serves (design 67f17da0 D1). */
+  priority: Priority | string;
   /** The lane the server read ([`laneOf`]). */
   lane: string;
   laneBasis: LaneBasis;
@@ -388,7 +395,7 @@ export function parseJobsPage(raw: unknown): JobsPage {
         status: r.status === 'closed' ? 'closed' : 'open',
         openedOn,
         closedOn: str(r.closed_on),
-        priority: str(r.priority) ?? 'standard',
+        priority: typeof r.priority === 'number' ? r.priority : str(r.priority) ?? 'standard',
         lane: ln.lane,
         laneBasis: ln.basis,
         source: origin.source,

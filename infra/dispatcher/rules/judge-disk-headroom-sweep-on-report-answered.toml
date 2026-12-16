@@ -32,9 +32,15 @@ disk-report.sh). An unclean reading completes nothing — the judgement
 of a finding stays a person's — and a report with no verdict line
 (a verb that predates it) writes nothing. Self-filters to this one
 sweep by the (target, verb) pair, which sweep_verdict_rules.rs pins to
-the pair the measure rule files.
+the pair the measure rule files. A finding left to a person must HAVE
+one: on an unclean or failed reading whose Inspect step nobody holds,
+the one agent the registry seats at the `reader` station is nominated
+(backlog 0f93c8d9: a cluster-conformance finding stood unread twelve
+days and its open sweep held its own daily cadence shut).
 """
-version = 2
+# Version 4 (backlog 0f93c8d9): the `reader` arg. Nothing else changed.
+version = 4
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.closed"
 # `failed` and `indeterminate` are how the ops-request row closes a verb
 # that RAN with a nonzero or an unknown exit (design b7bb1625, backlog
@@ -45,4 +51,5 @@ on_event = "jobs.job.closed"
 when = 'kind = "ops-request" AND (outcome = "answered" OR outcome = "failed" OR outcome = "indeterminate")'
 [[rule.do]]
 handler = "maintenance.sweep.judge"
-args = { target = "\"disk-headroom\"", verb = "\"disk-report\"" }
+# `reader`: the station whose one seated agent reads a finding (0f93c8d9).
+args = { target = "\"disk-headroom\"", verb = "\"disk-report\"", reader = "\"algedonic\"" }

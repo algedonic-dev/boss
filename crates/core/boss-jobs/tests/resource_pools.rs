@@ -65,6 +65,13 @@ boss_testing::adapters_agree! {
         in_memory => (InMemoryPools::default(), ()),
         postgres => {
             let db = boss_testing::TestDb::new().await;
+            sqlx::raw_sql(
+                "CREATE COLLATION suite_pool_locale (provider = icu, locale = 'en-u-ka-shifted');
+                 ALTER TABLE resource_pools ALTER COLUMN name TYPE text COLLATE suite_pool_locale;",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("use a locale that puts collation-ab before collation-a-z");
             (PgPools::new(db.pool.clone()), db)
         },
     }
@@ -72,7 +79,29 @@ boss_testing::adapters_agree! {
         both_adapters_preserve_the_declared_seed_contract,
         both_adapters_publish_and_retire_through_the_live_door,
         both_adapters_hold_a_signed_publish_to_its_baseline_inside_the_write,
+        active_pools_are_ordered_by_name_bytes,
     }
+}
+
+async fn active_pools_are_ordered_by_name_bytes<R: PoolRegistry>(registry: &R, adapter: &str) {
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let actor = ActorId::Automation("pools-door-test".into());
+    let expected = ["robots:collation-a-z", "robots:collation-ab"];
+    for name in expected.into_iter().rev() {
+        registry
+            .publish_declared(pool(name, 1), &actor, now)
+            .await
+            .expect("publish a test pool");
+    }
+    let actual: Vec<String> = registry
+        .list_active()
+        .await
+        .expect("list active pools")
+        .into_iter()
+        .map(|row| row.name)
+        .filter(|name| name.starts_with("robots:collation-"))
+        .collect();
+    assert_eq!(actual, expected, "{adapter}");
 }
 
 /// Review R1 of car 4019ba69 (2026-11-08): a publish signed over live
@@ -272,7 +301,112 @@ async fn postgres_pool_retire_lands_its_fact_in_the_same_transaction() {
     );
 }
 
-/// The live door runs the seed's three cross-registry lints (a pool's
+/// An account row that names an agent takes that agent's next claim
+/// (backlog e97cb864), so a row that could not grant it, that lends the
+/// account, or that gives the agent a second one is refused at publish.
+#[test]
+fn an_account_row_names_one_agent_it_can_grant() {
+    use boss_jobs::pools::{authored_row, registry_change_failures, validate_account_draws};
+    let row = |name: &str, change: serde_json::Value| {
+        let mut row = json!({"name":name,"version":1,"status":"active","unit":"slot",
+            "kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"3"},
+            "draws":["agent-claude"]});
+        for (key, value) in change.as_object().expect("object") {
+            row[key] = value.clone();
+        }
+        row
+    };
+    let a = "account:anthropic:claude-a";
+    let good = authored_row(&row(a, json!({}))).expect("publishable");
+    assert_eq!(good.draws, ["agent-claude"]);
+    for (name, change) in [
+        ("robots:opus", json!({})),
+        ("account:claude-a", json!({})),
+        (a, json!({"capacity":{"state":"unknown"}})),
+        (a, json!({"capacity":{"state":"configured","amount":"0"}})),
+        (a, json!({"shape":"rate"})),
+        (a, json!({"shape":null})),
+        (a, json!({"unit":"USD/h"})),
+        (a, json!({"draws":["agent-claude","agent-claude-b"]})),
+        (a, json!({"draws":["agent-claude","agent-claude"]})),
+        (a, json!({"draws":["claude@algedonic.dev"]})),
+    ] {
+        let refused = authored_row(&row(name, change.clone()))
+            .expect_err("a row that cannot grant its agent a slot")
+            .to_string();
+        assert!(refused.contains("account"), "{name} {change}: {refused}");
+    }
+    // A row naming nobody is an account no claim draws yet: publishable
+    // with its capacity still unknown.
+    let mut idle = row(a, json!({"capacity":{"state":"unknown"}}));
+    idle.as_object_mut().expect("object").remove("draws");
+    assert!(authored_row(&idle).expect("publishable").draws.is_empty());
+    let mut second = good.clone();
+    second.name = "account:anthropic:second".into();
+    let both = [good.clone(), second.clone()];
+    let failures = registry_change_failures(std::slice::from_ref(&good), &both, &[], &[]);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("agent-claude"), "{failures:?}");
+    second.status = boss_jobs::registry::WorkflowStatus::Retired;
+    assert!(validate_account_draws(&[good, second]).is_empty());
+}
+
+/// One agent's second account is refused by the seed too when the first
+/// is a LIVE row no tree file holds (backlog e97cb864, F1 of car
+/// f06a32e4's review): the account rows go live through the pools door,
+/// so a lint over the tree's files alone could not see them.
+#[tokio::test]
+async fn the_seed_refuses_a_second_account_for_an_agent_a_live_row_names() {
+    let account = |name: &str, version: i32, draws: &[&str]| -> PoolSpec {
+        serde_json::from_value(json!({"name":name,"version":version,"status":"active",
+            "unit":"slot","kind":"flow","shape":"capacity",
+            "capacity":{"state":"configured","amount":"3"},"draws":draws}))
+        .expect("account row")
+    };
+    let registry = InMemoryPools::default();
+    let registry: &dyn PoolRegistry = &registry;
+    let actor = ActorId::Automation("platform-workflow-seed".into());
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let live = account("account:anthropic:live", 1, &["agent-claude"]);
+    registry
+        .publish_declared(live.clone(), &actor, now)
+        .await
+        .expect("the live door's row");
+    let tree = account("account:anthropic:tree", 1, &["agent-claude"]);
+    let beside = pool("robots:fable", 1);
+    for dry_run in [true, false] {
+        let refused = seed_pools(
+            registry,
+            &[beside.clone(), tree.clone()],
+            &actor,
+            now,
+            dry_run,
+        )
+        .await
+        .expect_err("two accounts for one agent")
+        .to_string();
+        for named in ["agent-claude", &live.name, &tree.name] {
+            assert!(refused.contains(named), "{named}: {refused}");
+        }
+        assert_eq!(
+            registry.list_active().await.expect("rows").len(),
+            1,
+            "a refused seed writes nothing"
+        );
+    }
+    // The tree that takes the agent off the live row as it names the new
+    // one leaves one account, and a row the live lineage moved past is not
+    // published, so it names nobody.
+    let off = account("account:anthropic:live", 2, &[]);
+    seed_pools(registry, &[off, tree.clone()], &actor, now, false)
+        .await
+        .expect("one account when the seed ends");
+    seed_pools(registry, &[live, tree], &actor, now, false)
+        .await
+        .expect("a superseded row is left to the live lineage");
+}
+
+/// The live door runs the seed's four cross-registry lints (a pool's
 /// station, the station tree, every active protocol's bills) on the
 /// registry before and after the change, and refuses only what the
 /// change breaks (backlog f399458f).
@@ -589,7 +723,7 @@ terminal={outcome="done"}
     let pools = scratch.join("pools");
     boss_testing::create_dir(&pools);
     boss_testing::write_file(
-        &pools.join("fixture:refused.toml"),
+        &pools.join("fixture+refused.toml"),
         "[[pool]]\nname='fixture:refused'\nversion=1\nstatus='active'\n\
          unit='changed without a version'\nkind='flow'\ncapacity={state='unknown'}\n",
     );
@@ -749,7 +883,7 @@ terminal={outcome="done"}
             .output()
             .expect("actual seed executable")
     };
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("no-such-station"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("no-such-station"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
@@ -759,7 +893,7 @@ terminal={outcome="done"}
     );
     // The control: a declared station passes the lint and the run goes on
     // to the connect, which fails without naming any station.
-    boss_testing::write_file(&pools.join("disk:fixture.toml"), &row("gates"));
+    boss_testing::write_file(&pools.join("disk+fixture.toml"), &row("gates"));
     let output = run(&pools);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unreachable database: {stderr}");

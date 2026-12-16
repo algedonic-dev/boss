@@ -238,7 +238,10 @@ fn board_rows(b: &BoardingPredicate, trains: &[TrainStatus], now: DateTime<Utc>)
                     SOURCE_CADENCE,
                 );
                 let met = i64::try_from(d).unwrap_or(i64::MAX) >= i64::from(threshold);
-                if !met || on_track > 0 {
+                // A board in progress (5b392fd4) has no next time either:
+                // the next board follows this one's outcome, and the
+                // cooldown it started would promise one too early.
+                if !met || on_track > 0 || b.hold.board_in_progress {
                     NextEvent {
                         basis: b.hold.next_board.clone(),
                         ..base
@@ -607,6 +610,7 @@ mod tests {
             summary: String::new(),
             hold: BoardHold {
                 held_because: cooldown_left.map(|m| format!("cooldown — {m} min left")),
+                board_in_progress: false,
                 cooldown_remaining_minutes: cooldown_left,
                 cooldown_rule: Some("train-board-on-dock-depth".into()),
                 last_board_at: Some(t("2026-09-27T16:46:00Z")),
@@ -624,6 +628,7 @@ mod tests {
             active: vec![],
             queued: vec![],
             typical_seconds: None,
+            floor: None,
         };
         y
     }
@@ -779,6 +784,56 @@ mod tests {
         );
     }
 
+    /// Backlog 5b392fd4: a board that fired a minute ago and has recorded
+    /// no outcome is assembling its train. NEXT UP (and `boss orient`,
+    /// which prints it) used to promise the next board when its cooldown
+    /// clears — a time for a board that has not finished the current one.
+    /// Built through `yard::boarding_predicate`, the handler's path.
+    #[test]
+    fn a_board_in_progress_promises_no_next_board_time() {
+        use crate::cadence::{CadenceRuleRow, LastFiring};
+        use crate::yard::{BoardFirings, BoardingReadings};
+        let rule = CadenceRuleRow {
+            name: "train-board-on-dock-depth".into(),
+            verb: "board".into(),
+            basis: "queue-depth".into(),
+            every_minutes: None,
+            at_times: None,
+            min_dock_depth: Some(1),
+            cooldown_minutes: Some(30),
+            cadence: None,
+            anchor_date: None,
+            business_calendar: None,
+        };
+        let last = LastFiring {
+            firing_id: "cadence:train-board-on-dock-depth:2026-09-27T17:07Z".into(),
+            fired_at: t("2026-09-27T17:07:00Z"),
+            rc: None,
+            observations: None,
+            board_decision: None,
+        };
+        let b = crate::yard::boarding_predicate(
+            &[rule],
+            Some(3),
+            BoardFirings {
+                depth: Some(&last),
+                clock: None,
+            },
+            0,
+            Some(t(NOW)),
+            BoardingReadings::default(),
+        );
+        assert!(b.hold.board_in_progress, "{b:?}");
+        let rows = run(&yard(b), Ok(vec![]), Ok(vec![]));
+        let board = of(&rows, NextKind::TrainBoard);
+        assert_eq!(board.len(), 1, "{rows:#?}");
+        assert_eq!(board[0].at, None, "{rows:#?}");
+        assert_eq!(
+            board[0].basis, "when the board in progress records its outcome",
+            "{rows:#?}"
+        );
+    }
+
     /// Past the last window of the day, the next is tomorrow's first.
     #[test]
     fn the_window_after_the_last_of_the_day_is_tomorrows_first() {
@@ -904,6 +959,7 @@ mod tests {
                 },
             ],
             typical_seconds: Some(15 * 60),
+            floor: None,
         };
         let rows = run(&y, Ok(vec![]), Ok(vec![]));
         let gates = of(&rows, NextKind::Gates);

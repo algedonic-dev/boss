@@ -28,6 +28,8 @@ mod a_preflight_reads_the_edit_level_through_the_door;
 mod a_probe_rehearsal_reads_through_the_pods_door;
 #[path = "../a_refused_alert_does_not_hold_the_spool.rs"]
 mod a_refused_alert_does_not_hold_the_spool;
+#[path = "../a_refused_summary_keeps_its_evidence.rs"]
+mod a_refused_summary_keeps_its_evidence;
 #[path = "../a_root_replay_refuses_a_spool_it_does_not_own.rs"]
 mod a_root_replay_refuses_a_spool_it_does_not_own;
 #[path = "../a_step_close_has_a_deadline.rs"]
@@ -104,6 +106,8 @@ mod the_fold_records_where_it_landed;
 mod the_machine_door_carries_every_read_surface;
 #[path = "../the_platform_workflows_belong_to_the_platform.rs"]
 mod the_platform_workflows_belong_to_the_platform;
+#[path = "../the_pool_runners_ship_switched_off.rs"]
+mod the_pool_runners_ship_switched_off;
 #[path = "../the_receipt_counts_the_shared_caches.rs"]
 mod the_receipt_counts_the_shared_caches;
 #[path = "../the_receipt_says_where_the_runner_spent_its_time.rs"]
@@ -112,6 +116,8 @@ mod the_receipt_says_where_the_runner_spent_its_time;
 mod the_role_report_owners_cover_the_service_registry;
 #[path = "../the_stack_keeps_memory_pressure_off_cp1.rs"]
 mod the_stack_keeps_memory_pressure_off_cp1;
+#[path = "../the_trial_seed_freeze_is_a_tree_job.rs"]
+mod the_trial_seed_freeze_is_a_tree_job;
 #[path = "../the_tunnel_connector_runs_in_the_cluster.rs"]
 mod the_tunnel_connector_runs_in_the_cluster;
 #[path = "../the_verdict_does_not_wait_for_the_seed.rs"]

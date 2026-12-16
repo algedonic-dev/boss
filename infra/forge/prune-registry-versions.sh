@@ -93,9 +93,10 @@
 #      whose index could not be read (its children are unknown), and —
 #      while ANY index was unreadable — every untagged version no
 #      readable index references. Unclassified is kept and named.
-#      A listing that cannot be shown WHOLE judges nothing: fewer
-#      versions read than the forge's X-Total-Count, a count that is not
-#      a number, or a live / rollback / `latest` tag missing from it is a
+#      A listing that cannot be shown WHOLE judges nothing: distinct
+#      versions read other than the forge's X-Total-Count, a count that
+#      is not a number or that moved between the walk's first and last
+#      page (8a0e533d), or a live / rollback / `latest` tag missing from it is a
 #      REFUSAL (backlog 8d77d670, M1; until the re-review of 1bef55a6 it
 #      only held the orphans, and a short listing planned 0 and passed).
 #
@@ -219,6 +220,14 @@ set -uo pipefail
 ME="prune-registry-versions"
 say() { echo "$ME: $*" >&2; }
 refuse() { say "REFUSED — $*"; say "  Nothing was deleted."; exit 2; }
+# count_where <awk condition> <tsv> — how many rows of <tsv> meet the
+# condition, or non-zero. ONE awk with no pipe after it (backlog f280dd01
+# item 4): `awk … | grep -c . || true` read an awk that failed as 0 rows,
+# and a plan, a tag total or a deleted count of 0 is a plausible reading.
+# Before the deletes a failed count refuses; after them it is
+# count_failed, which says the deletes were sent.
+count_where() { awk -F'\t' 'NF && ('"$1"') { n++ } END { print n + 0 }' "$2"; }
+count_failed() { say "FAILED — could not count $1 (awk exited $2), so this run's record cannot be written; the DELETEs this run planned were sent (a dry run sends none), and the registry, not this run, now says what is gone."; exit 1; }
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SELF_DIR/../.." && pwd)"
@@ -483,26 +492,43 @@ say "keep: latest, and every version newer than $KEEP_HOURS h"
 # A LIMIT IS NOT A FILTER: pages of 50 until an empty page, with the
 # X-Total-Count the forge reports beside the count read, so the record
 # says how much of the registry was seen. Versions arrive every train,
-# so the two can differ by a push; a push in flight is inside the
-# freshness window either way.
+# and a push DURING the walk moves the count between its first and last
+# page: that listing is refused rather than judged (backlog 8a0e533d),
+# and tomorrow's run reads a registry that held still.
 NOW=$(date -u +%s)
 : > "$TMP/versions.tsv"   # name<TAB>version<TAB>created_at<TAB>epoch, the two
 # One reader for the whole listing, used twice: before the plan, and
 # after the deletes (backlog 1bef55a6 (1), the re-list below). Returns 0
 # with every version in <out> (name<TAB>version<TAB>created_at) and
-# L_LISTED / L_TOTAL / L_PAGES set; or non-zero with L_CODE (the HTTP
-# code, empty when the page answered but was not a list) and L_WHY.
+# L_LISTED / L_ROWS / L_TOTAL / L_TOTAL_END / L_PAGES set; or non-zero
+# with L_CODE (the HTTP code, empty when the page answered but was not a
+# list) and L_WHY.
+#
+# ROWS ARE NOT VERSIONS (backlog 8a0e533d (1), the third review of
+# 1bef55a6). Forgejo pages newest-first by offset, so a push during the
+# walk shifts a row onto the next page twice, and a concurrent delete in
+# the part already read shifts one past the walk unread. The two cancel
+# in a row count — 25 rows of a registry of 25, one of them a repeat and
+# one version never seen — and the version never seen can be a kept
+# landed-train tag whose child is then judged an orphan. So <out> holds
+# each (name, version) ONCE, L_LISTED counts those and L_ROWS the rows
+# read, and the forge's count is read on the LAST page as well as the
+# first (L_TOTAL_END): the caller requires distinct == count and the two
+# counts equal, so a listing that moved under its walk judges nothing.
 list_versions() { # <out>
-    local out="$1" page=1 code n
+    local out="$1" page=1 code n pt
     : > "$out"
-    L_LISTED=0; L_TOTAL=""; L_PAGES=0; L_CODE=""; L_WHY=""
+    : > "$out.rows"
+    L_LISTED=0; L_ROWS=0; L_TOTAL=""; L_TOTAL_END=""; L_PAGES=0; L_CODE=""; L_WHY=""
     while :; do
         code=$(http "$BASIC_CFG" GET "$FORGE_URL/api/v1/packages/$OWNER?type=container&limit=50&page=$page" "$TMP/page.json" -D "$TMP/page.hdr")
         if [ "$code" != 200 ]; then
             L_CODE="$code"; L_WHY="the registry listing (page $page) answered $code, not 200"
             return 1
         fi
-        [ -n "$L_TOTAL" ] || L_TOTAL=$(tr -d '\r' < "$TMP/page.hdr" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount: *//p' | awk 'NR == 1')
+        pt=$(tr -d '\r' < "$TMP/page.hdr" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount: *//p' | awk 'NR == 1')
+        [ "$page" != 1 ] || L_TOTAL="$pt"
+        L_TOTAL_END="$pt"
         n=$(jq -r 'if type == "array" then length else "notlist" end' "$TMP/page.json" 2>/dev/null)
         case "$n" in
             ''|notlist) L_WHY="the registry listing (page $page) is not a version list this can read"; return 1 ;;
@@ -517,12 +543,18 @@ list_versions() { # <out>
             L_WHY="the registry listing (page $page) held an element this cannot read as a version ($(head -c 200 "$TMP/page.err" | tr '\n' ' '))"
             return 1
         fi
-        cat "$TMP/page.tsv" >> "$out"
-        L_LISTED=$((L_LISTED + n))
+        cat "$TMP/page.tsv" >> "$out.rows"
+        L_ROWS=$((L_ROWS + n))
         page=$((page + 1))
         [ "$page" -le 400 ] || { L_WHY="the registry listing did not end after 400 pages"; return 1; }
     done
     L_PAGES=$((page - 1))
+    # The first row of each (name, version), in the order the forge sent.
+    if ! awk -F'\t' '!seen[$1 FS $2]++' "$out.rows" > "$out"; then
+        L_WHY="the $L_ROWS listed row(s) could not be reduced to distinct versions (awk exited non-zero)"
+        return 1
+    fi
+    L_LISTED=$(count_where 1 "$out") || { L_WHY="the distinct versions listed could not be counted"; return 1; }
 }
 if ! list_versions "$TMP/versions.raw"; then
     case "$L_CODE" in
@@ -558,7 +590,16 @@ TOTAL="$L_TOTAL"
 case "$TOTAL" in
     ''|*[!0-9]*) refuse "the forge sent no numeric X-Total-Count with the listing, so the $LISTED version(s) read cannot be shown to be the whole registry" ;;
 esac
-[ "$LISTED" -ge "$TOTAL" ] || refuse "the listing read $LISTED version(s) of the $TOTAL the forge counts; the unread remainder may hold a tag that owns an 'orphan', a keep tag, or the versions this run would judge"
+# Distinct versions EQUAL to the count, on both ends of the walk
+# (backlog 8a0e533d (1)): `-ge` over rows let a repeat stand in for a
+# version never read. The last page's count is printed only once it is
+# shown to be digits, for the reason above.
+case "$L_TOTAL_END" in
+    "$TOTAL") ;;
+    ''|*[!0-9]*) refuse "the forge sent no numeric X-Total-Count on the listing's last page, so the registry cannot be shown not to have moved under the walk" ;;
+    *) refuse "the forge counted $TOTAL version(s) on the listing's first page and $L_TOTAL_END on its last, so the registry moved under the walk and the pages are not one registry" ;;
+esac
+[ "$LISTED" -eq "$TOTAL" ] || refuse "the listing read $LISTED version(s) of the $TOTAL the forge counts ($L_ROWS row(s), $((L_ROWS - LISTED)) of them a repeat); the unread remainder may hold a tag that owns an 'orphan', a keep tag, or the versions this run would judge"
 say "registry: $LISTED version(s) listed for $OWNER (the forge counts $TOTAL), in $L_PAGES page(s)"
 
 # Only the two packages; the epoch parsed by date, unparsable -> empty,
@@ -629,7 +670,7 @@ UNREADABLE=$(grep -c . "$TMP/unreadable.tsv" || true)
 # The percentage rides the verdict line too, where the daily watch judges
 # it again (watch-prune-registry-versions-daily, v2).
 READ_FLOOR_PCT=90
-TAGS_TOTAL=$(awk -F'\t' '$2 !~ /^sha256:/' "$TMP/versions.tsv" | grep -c . || true)
+TAGS_TOTAL=$(count_where '$2 !~ /^sha256:/' "$TMP/versions.tsv") || refuse "could not count the tags among the listed versions (awk exited $?)"
 INDEX_READ=0
 [ "$INDEX_OK" = 1 ] && INDEX_READ=$((TAGS_TOTAL - UNREADABLE))
 READ_PCT=100
@@ -899,7 +940,7 @@ else
 fi
 MAX_PERCENT="${BOSS_PRUNE_MAX_PERCENT:-90}"
 case "$MAX_DELETE$MAX_PERCENT" in *[!0-9]*|'') refuse "the ceiling is not two whole numbers (BOSS_PRUNE_MAX_DELETE=$MAX_DELETE, BOSS_PRUNE_MAX_PERCENT=$MAX_PERCENT)" ;; esac
-PLANNED_TOTAL=$(awk -F'\t' '$3 == "delete"' "$TMP/classes.tsv" | grep -c . || true)
+PLANNED_TOTAL=$(count_where '$3 == "delete"' "$TMP/classes.tsv") || refuse "could not count the versions the plan deletes (awk exited $?), so the ceiling cannot be judged"
 CEILING=""
 LIFT=""
 if [ "$PLANNED_TOTAL" -gt "$MAX_DELETE" ]; then
@@ -1059,7 +1100,12 @@ if [ "$DRY" = 0 ] && [ -z "$REFUSED_SCOPE" ] && [ -z "$FAIL_CODE" ] && [ -s "$TM
         RELIST_WHY="$L_WHY"
     elif case "$L_TOTAL" in ''|*[!0-9]*) true ;; *) false ;; esac; then
         RELIST_WHY="the re-list came with no numeric X-Total-Count, so it cannot be shown whole"
-    elif [ "$L_LISTED" -lt "$L_TOTAL" ]; then
+    elif [ "$L_TOTAL_END" != "$L_TOTAL" ]; then
+        # Not printed: a last-page count that is not the first one may
+        # not be digits either (the first listing's reason, above).
+        RELIST_WHY="the forge's count moved under the re-list's walk, so its pages are not one registry"
+    elif [ "$L_LISTED" -ne "$L_TOTAL" ]; then
+        # Distinct versions, not rows (backlog 8a0e533d (1)): the same hole.
         RELIST_WHY="the re-list read $L_LISTED version(s) of the $L_TOTAL the forge counts"
     elif ! awk -F'\t' 'FILENAME == ARGV[1] { listed[$1 "\t" $2] = 1; next }
                        $3 != "delete" && !(($1 "\t" $2) in listed) { print $1 ":" $2 }' \
@@ -1100,7 +1146,7 @@ PACKAGES_JSON=$(jq -n -R -c --rawfile classes "$TMP/classes.tsv" --rawfile done 
             index_unreadable: ([ $u[] | select(.[0] == $n) ] | length) } } ]
     | from_entries')
 LIVE_JSON=$(jq -n -R -c --rawfile live "$TMP/live.txt" '$live | split("\n") | map(select(length > 0))')
-DELETED_TOTAL=$(awk -F'\t' '$3 == "deleted"' "$TMP/deleted.tsv" | grep -c . || true)
+DELETED_TOTAL=$(count_where '$3 == "deleted"' "$TMP/deleted.tsv") || count_failed "the DELETEs answered 204" "$?"
 # What the run did, read off the registry rather than off the DELETEs'
 # answers (review finding 1). A 404 alone is a version someone else
 # deleted first, and counting it apart made a concurrent delete read
@@ -1108,11 +1154,11 @@ DELETED_TOTAL=$(awk -F'\t' '$3 == "deleted"' "$TMP/deleted.tsv" | grep -c . || t
 # but a 404 is the forge's CLAIM, and a moved route answers it to every
 # DELETE. So DONE is the planned versions the re-list no longer holds;
 # `deleted` (204) and `gone` (404) stay two numbers in the record.
-GONE_TOTAL=$(awk -F'\t' '$3 == "gone"' "$TMP/deleted.tsv" | grep -c . || true)
-PLANNED_TOTAL=$(awk -F'\t' '$3 == "delete"' "$TMP/classes.tsv" | grep -c . || true)
+GONE_TOTAL=$(count_where '$3 == "gone"' "$TMP/deleted.tsv") || count_failed "the DELETEs answered 404" "$?"
+PLANNED_TOTAL=$(count_where '$3 == "delete"' "$TMP/classes.tsv") || count_failed "the planned versions" "$?"
 STILL_TOTAL=$(grep -c . "$TMP/still.tsv" || true)
 DONE_TOTAL=$((PLANNED_TOTAL - STILL_TOTAL))
-UNCLASSIFIED_TOTAL=$(awk -F'\t' '$3 == "unclassified"' "$TMP/classes.tsv" | grep -c . || true)
+UNCLASSIFIED_TOTAL=$(count_where '$3 == "unclassified"' "$TMP/classes.tsv") || count_failed "the unclassified versions" "$?"
 jq -n -c \
     --arg verb "$ME" --argjson dry "$( [ "$DRY" = 1 ] && echo true || echo false )" \
     --arg registry "$REG_HOST" --arg owner "$OWNER" --arg pkgs "$PACKAGES" \

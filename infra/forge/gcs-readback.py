@@ -228,6 +228,68 @@ def verify(bucket, token, work, receipt=None, sink=None):
                 receipt['gzip_test_exit_code'] = checker.wait(timeout=5)
 
 
+AGE_HEADER = b'age-encryption.org/v1\n'
+
+
+def verify_auth(bucket, token, receipt):
+    """The encrypted boss-auth archive stamped beside the verified dump.
+
+    Backlog c8dd1293, design c950d7ca: the nightly backup ships
+    boss-auth-<stamp>.tar.gz.age beside boss-<stamp>.sql.gz. It is read
+    back by its exact name, generation-pinned, and only its first line is
+    read: an age file opens with its version line. It is never decrypted,
+    because no host holds the private key. Missing, or not an age file,
+    fails the check: a dump without its pair is a night whose break-glass
+    rows have no offsite copy.
+    """
+    receipt.update(result='failed', stage='auth-list')
+    stamp = receipt['object'][len('boss-'):-len('.sql.gz')]
+    want = 'boss-auth-' + stamp + '.tar.gz.age'
+    base = 'https://storage.googleapis.com/storage/v1/b/' + quote(bucket, safe='') + '/o'
+    found, seen, page_token = None, set(), None
+    while True:
+        params = {'prefix': 'boss-auth-', 'maxResults': '1000'}
+        if page_token is not None:
+            params['pageToken'] = page_token
+        request = Request(base + '?' + urlencode(params), headers={'Authorization': 'Bearer ' + token})
+        with urlopen(request, timeout=60) as response:
+            page = json.load(response)
+        if not isinstance(page, dict) or page.get('kind') != 'storage#objects':
+            raise ValueError('auth-list: response is not an objects list')
+        items = page.get('items', [])
+        if not isinstance(items, list):
+            raise ValueError('auth-list: items is not an array')
+        for item in items:
+            if not isinstance(item, dict) or item.get('name') != want:
+                continue
+            for key in ('generation', 'size'):
+                if not isinstance(item.get(key), str) or not re.fullmatch(r'[0-9]+', item[key]):
+                    raise ValueError('auth-list: auth archive has invalid ' + key)
+            if int(item['size']) < len(AGE_HEADER) or int(item['generation']) <= 0 or item.get('bucket') != bucket:
+                raise ValueError('auth-list: auth archive has invalid size, generation or bucket')
+            found = item
+        page_token = page.get('nextPageToken')
+        if page_token is None:
+            break
+        if not isinstance(page_token, str) or not page_token or page_token in seen:
+            raise ValueError('auth-list: invalid or repeated page token')
+        seen.add(page_token)
+    if found is None:
+        raise ValueError('auth-list: no encrypted auth archive stamped beside the newest dump')
+    receipt.update(auth_object=want, auth_generation=found['generation'], auth_bytes=int(found['size']),
+                   stage='auth-header')
+    params = dict(alt='media', generation=found['generation'], ifGenerationMatch=found['generation'])
+    request = Request(base + '/' + quote(want, safe='') + '?' + urlencode(params),
+                      headers={'Authorization': 'Bearer ' + token,
+                               'Range': 'bytes=0-' + str(len(AGE_HEADER) - 1)})
+    with urlopen(request, timeout=60) as response:
+        head = response.read(len(AGE_HEADER))
+    if head != AGE_HEADER:
+        raise ValueError('auth-header: the auth archive is not an age file')
+    receipt.update(result='ok', stage='verified', auth_age_header=True)
+    return receipt
+
+
 def main():
     receipt = dict(claim='remote-archive-integrity', result='failed', stage='configuration')
     def interrupted(signum, frame):
@@ -254,7 +316,12 @@ def main():
         save = sys.argv[1] if len(sys.argv) > 1 else None
         with tempfile.TemporaryDirectory(dir='/work') as work:
             if save is None:
-                verify(bucket, access.stdout.decode().strip(), work, receipt)
+                token = access.stdout.decode().strip()
+                verify(bucket, token, work, receipt)
+                # check-gcs-backup also reads back the encrypted auth
+                # archive beside that dump (c8dd1293); the restore drill,
+                # which restores the database alone, does not.
+                verify_auth(bucket, token, receipt)
             else:
                 with open(save, 'xb') as sink:
                     verify(bucket, access.stdout.decode().strip(), work, receipt, sink)

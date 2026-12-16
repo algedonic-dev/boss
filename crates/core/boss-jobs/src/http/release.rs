@@ -3,9 +3,9 @@
 //! `boss release <car> --review <run>` calls it, and so does the yard's
 //! Release control. The rule is [`crate::car_release::judge`], the code
 //! `boss-cli` ran alone until now. The write goes through the step
-//! metadata merge handler ([`patch_step_metadata`]) unchanged, so the
+//! metadata merge handler ([`patch_step_metadata`]), so the
 //! release passes the same policy, scope, signer and terminal-step checks
-//! as any other write to the review step. It is one body: `{hold: null,
+//! as any other write to the judged step. It is one body: `{hold: null,
 //! release: record}`, as `boss release` always wrote it.
 //!
 //! Body: [`crate::car_release::ReleaseAsk`]. Answers 200 with `{car,
@@ -36,19 +36,135 @@ use axum::extract::Path;
 use boss_core::actor::{ActorId, ExecutorKind};
 
 use crate::car_release::{self, ExecutorRecordReader, ReleaseAsk};
-use crate::yard::HeldCarOwed;
 
 /// The rule's reads, answered from this process's own stores. These
 /// are the same rows `GET /api/workflows/{kind}/versions/{v}` and `GET
 /// /api/jobs/{id}/steps/{step}/records/{key}` serve the CLI.
 pub(super) struct StoreReader<'a, R: JobsRepository, B: EventBus> {
     pub state: &'a JobsApiState<R, B>,
+    pub(super) history_scope: Option<(&'a boss_policy_client::User, &'a boss_policy_client::Scope)>,
+}
+
+async fn review_history_rows<R: JobsRepository>(
+    jobs: &R,
+    car: &str,
+) -> anyhow::Result<Vec<(Job, Vec<Step>)>> {
+    let filter = JobFilter {
+        kind: Some("agent-run".into()),
+        review_car: Some(car.into()),
+        ..Default::default()
+    };
+    // Read the whole population before applying visibility. A subset
+    // cannot establish that another review or its findings are absent.
+    let (rows, total) = jobs
+        .list_jobs(&filter, car_release::REVIEW_HISTORY_LIMIT, 0)
+        .await?;
+    anyhow::ensure!(
+        i64::try_from(rows.len()) == Ok(total),
+        "the car's review history was not read whole"
+    );
+    let rows = rows
+        .into_iter()
+        .filter(|job| car_release::review_history_member(&job.metadata, car))
+        .collect();
+    Ok(super::yard::rows_with_steps(jobs, rows).await?)
+}
+
+fn review_history_row(job: &Job, steps: &[Step]) -> serde_json::Value {
+    let metadata = [
+        "packet",
+        "step",
+        "agent",
+        crate::opened_by::OPENED_BY_KEY,
+        car_release::REVIEW_KEY,
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        job.metadata
+            .get(key)
+            .map(|value| (key.into(), value.clone()))
+    })
+    .collect::<serde_json::Map<_, _>>();
+    let building = steps
+        .iter()
+        .find(|step| step.spec_slug.as_deref() == Some(car_release::BUILDING_SLUG))
+        .map(|step| serde_json::json!({"id": step.id, "spec_slug": car_release::BUILDING_SLUG}));
+    serde_json::json!({"id": job.id, "kind": job.kind, "metadata": metadata,
+        "steps": building.into_iter().collect::<Vec<_>>() })
+}
+
+/// Read the reviewer seats excluded from a separately declared release step.
+/// A verdict elsewhere in history cannot stand in for the completed review's
+/// passing verdict. Other passing authors still count once that source stands.
+pub(super) async fn reviewers_for_release<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    job: &Job,
+) -> anyhow::Result<Vec<crate::eligibility::Reviewer>> {
+    let car = packet_value(state, job.clone())
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let Some(source_run) = car_release::completed_review_run(&car) else {
+        return Ok(Vec::new());
+    };
+    let Some(head) = car_release::hold_sha(&car) else {
+        return Ok(Vec::new());
+    };
+    let car_id = job.id.to_string();
+    let rows = review_history_rows(state.jobs.as_ref(), &car_id).await?;
+    let Some((source, steps)) = rows.iter().find(|(run, _)| {
+        run.id.to_string() == source_run
+            && run.metadata["packet"] == car_id.as_str()
+            && run.metadata["step"] == crate::car::REVIEW_SLUG
+    }) else {
+        return Ok(Vec::new());
+    };
+    let source = serde_json::to_value(JobDetail::new(source.clone(), steps.clone()))?;
+    let rows = rows
+        .into_iter()
+        .map(|(job, steps)| review_history_row(&job, &steps))
+        .collect::<Vec<_>>();
+    let reader = StoreReader {
+        state,
+        history_scope: None,
+    };
+    let reviewers = car_release::reviewers_at_held_head(&reader, &car, head, &rows).await?;
+    if !reviewers.iter().any(|reviewer| reviewer.run == source_run) {
+        return Ok(Vec::new());
+    }
+    // The completed source owes release only when the ordinary review guard
+    // vouches for it. Other passing authors still count for seat separation.
+    let reviewed = source["metadata"][car_release::REVIEW_KEY]["reviewed_sha"]
+        .as_str()
+        .unwrap_or_default();
+    let eligibility =
+        car_release::read_executor_eligibility(&reader, &source, &car, reviewed).await?;
+    if car_release::vouches_with_executor(&source, &car, reviewed, &eligibility).is_err() {
+        return Ok(Vec::new());
+    }
+    Ok(reviewers)
 }
 
 #[async_trait::async_trait]
 impl<R: JobsRepository + 'static, B: EventBus + 'static> ExecutorRecordReader
     for StoreReader<'_, R, B>
 {
+    async fn review_runs(&self, car: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+        let (user, scope) = self
+            .history_scope
+            .ok_or_else(|| anyhow::anyhow!("review history scope is absent"))?;
+        review_history_rows(self.state.jobs.as_ref(), car)
+            .await?
+            .into_iter()
+            .map(|(job, steps)| {
+                anyhow::ensure!(
+                    packet_readable_reported(self.state, user, scope, &job, &steps),
+                    "the caller cannot read the whole review history of this car"
+                );
+                Ok(review_history_row(&job, &steps))
+            })
+            .collect()
+    }
+
     async fn release_actor_rows(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         let registry = self.state.agents.as_ref().ok_or_else(|| {
             anyhow::anyhow!("the agents registry is not configured for release aliases")
@@ -117,6 +233,51 @@ impl<R: JobsRepository + 'static, B: EventBus + 'static> ExecutorRecordReader
     }
 }
 
+/// The car's review runs, and beside them the findings a RELEASE answers
+/// with a reason for each recorded review left out (backlog 66646900):
+/// `findings` is the release door's own reading at this moment
+/// ([`car_release::applicable_findings`]), because the rows alone showed a
+/// blocker the door did not count. A reading that fails is said in
+/// `findings_unread`. The rows still answer: the door reads them, and it
+/// refuses on the same failure itself.
+pub(super) async fn get_review_history<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path(id): Path<String>,
+    CurrentUser(user): CurrentUser,
+) -> Response {
+    let scope = match job_read_scope(&state, &user).await {
+        Ok(scope) => scope,
+        Err(refusal) => return refusal,
+    };
+    let job = match readable_path_job(&state, &user, &scope, &id).await {
+        Ok(job) if job.kind == "ship-a-change" => job,
+        Ok(_) => return packet_not_found(),
+        Err(refusal) => return refusal,
+    };
+    let car = job.id.to_string();
+    let reader = StoreReader {
+        state: &state,
+        history_scope: Some((&user, &scope)),
+    };
+    let rows = match reader.review_runs(&car).await {
+        Ok(rows) => rows,
+        Err(error) => return refused(format!("reading the car's review history: {error:#}")),
+    };
+    let now = boss_clock_client::wall_now();
+    let findings = match packet_value(&state, job).await {
+        Ok(packet) => car_release::applicable_findings(&reader, &packet, &rows, now)
+            .await
+            .map_err(|error| format!("{error:#}")),
+        Err(error) => Err(error),
+    };
+    let mut body = serde_json::json!({"car": car, "total": rows.len(), "data": rows});
+    match findings {
+        Ok(findings) => body["findings"] = serde_json::json!(findings),
+        Err(why) => body["findings_unread"] = serde_json::json!(why),
+    }
+    Json(body).into_response()
+}
+
 /// A packet as `GET /api/jobs/{id}` serves it: the rule reads the same
 /// shape on both sides of the wire.
 pub(super) async fn packet_value<R: JobsRepository, B: EventBus>(
@@ -148,12 +309,26 @@ pub(super) async fn with_release_decisions<R: JobsRepository + 'static, B: Event
     let Ok(scope) = job_read_scope(state, user).await else {
         return status;
     };
-    let reader = StoreReader { state };
+    let reader = StoreReader {
+        state,
+        history_scope: Some((user, &scope)),
+    };
     for held in status
         .held_cars
         .iter_mut()
         .filter(|h| h.kind == crate::yard::CarHoldKind::Operator)
     {
+        // A FOLDED car's carrier, read as this viewer reads it (design
+        // 2f75d67d D2, backlog 6e6ab9ac): spent without landing, the car
+        // will not land with it and no rule retires it, so the row says
+        // so. Read before the car's own read, on which it does not
+        // depend; a carrier this viewer cannot read states nothing.
+        if let Some(into) = held.folded_into.as_deref().and_then(parse_job_id)
+            && let Ok(job) = readable_job(state, user, &scope, &into).await
+            && let Ok(carrier) = packet_value(state, job).await
+        {
+            held.carrier_spent = crate::car_fold::carrier_spent(&carrier);
+        }
         let Some(car_id) = parse_job_id(&held.car.id) else {
             continue;
         };
@@ -181,37 +356,10 @@ pub(super) async fn with_release_decisions<R: JobsRepository + 'static, B: Event
         held.owed = run
             .as_ref()
             .ok()
-            .and_then(|run| changes_owed(&car, run, &decision));
+            .and_then(|run| crate::yard::held_car_owed(&car, run));
         held.release = Some(decision);
     }
     status
-}
-
-fn changes_owed(
-    car: &serde_json::Value,
-    run: &serde_json::Value,
-    decision: &car_release::Decision,
-) -> Option<HeldCarOwed> {
-    let hold = car_release::holdable(car).ok()?;
-    crate::stranded::marked(hold.get("metadata")?, "hold")?;
-    let review = run.get("metadata")?.get(car_release::REVIEW_KEY)?;
-    let run_id = decision.review.as_deref()?;
-    if decision.verdict.as_deref() != Some("changes")
-        || run.get("kind").and_then(serde_json::Value::as_str) != Some("agent-run")
-        || review.get("car") != car.get("id")
-        || car_release::builder_run(car) == Some(run_id)
-    {
-        return None;
-    }
-
-    match car_release::reviewed_head_matches(
-        decision.head.as_deref()?,
-        decision.reviewed_sha.as_deref()?,
-    ) {
-        Some(true) => Some(HeldCarOwed::Repair),
-        Some(false) => Some(HeldCarOwed::ReReview),
-        None => None,
-    }
 }
 
 /// The car's open review step when it names a releaser: the only steps
@@ -230,6 +378,129 @@ pub(super) fn reserved_review(steps: &[Step]) -> Option<&Step> {
         .and_then(serde_json::Value::as_str)
         .is_some_and(|r| !r.trim().is_empty());
     (matches!(review.status, StepStatus::Ready | StepStatus::Active) && names_one).then_some(review)
+}
+
+/// A car's release reserved for a person, judged as that person.
+struct ReservedRelease<'a> {
+    review: &'a Step,
+    car: serde_json::Value,
+    releaser: String,
+    /// The reviewer's run, `None` when it is not named or not readable.
+    run: Option<serde_json::Value>,
+    decision: car_release::Decision,
+}
+
+/// The one reading of a reserved release, for the human-required view's
+/// line and the releaser's assignments: `None` unless the open review
+/// step names a person. It is judged AS THE RESERVED ACTOR, through
+/// [`car_release::decision_for`], with the reviewer's run read under the
+/// caller's scope.
+async fn reserved_release<'a, R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    job: &Job,
+    steps: &'a [Step],
+) -> Option<ReservedRelease<'a>> {
+    let review = reserved_review(steps)?;
+    let car = serde_json::to_value(JobDetail::new(job.clone(), steps.to_vec())).ok()?;
+    let releaser = car_release::reserved_for(&car)?.to_string();
+    // These reads are for people. Decide from the reservation, even
+    // though the review step itself can be assigned to an agent (bfb71dd4).
+    if !is_person(&releaser) {
+        return None;
+    }
+    let run = match car_release::dispatched_reviewer(&car).and_then(parse_job_id) {
+        None => Err("its review step names no reviewer run".to_string()),
+        Some(id) => match readable_job(state, user, scope, &id).await {
+            Ok(run) => packet_value(state, run).await,
+            Err(_) => Err("the reviewer's run could not be read".to_string()),
+        },
+    };
+    let decision = car_release::decision_for(
+        &StoreReader {
+            state,
+            history_scope: Some((user, scope)),
+        },
+        &car,
+        run.as_ref().map_err(Clone::clone),
+        &releaser,
+        &crate::car::stamp(boss_clock_client::wall_now()),
+    )
+    .await;
+    Some(ReservedRelease {
+        review,
+        car,
+        releaser,
+        run: run.ok(),
+        decision,
+    })
+}
+
+fn is_person(id: &str) -> bool {
+    id.parse::<ActorId>()
+        .is_ok_and(|actor| actor.executor_kind() == ExecutorKind::Human)
+}
+
+/// The held cars whose release is reserved for `who`, each as its review
+/// step's assignment row and the words that row carries
+/// ([`crate::owned_wait_queue::release_wait`], backlog ee9a627a). Only a
+/// person's queue is asked, as the human-required view asks (bfb71dd4). A
+/// folded car lands with its carrier and no release lifts its hold
+/// (design 2f75d67d Q1), so it is nobody's act here.
+pub(super) async fn reserved_for_assignee<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    who: &str,
+) -> Result<Vec<(crate::port::AssignmentRow, serde_json::Value)>, crate::JobsError> {
+    if !is_person(who) {
+        return Ok(Vec::new());
+    }
+    let cars = crate::owned_wait_queue::open_cars(state.jobs.as_ref()).await?;
+    let mut mine = Vec::new();
+    for (job, steps) in super::yard::rows_with_steps(state.jobs.as_ref(), cars).await? {
+        // The row's readers know the review step by its slug, so a step
+        // found by its title alone is not routed.
+        let named = reserved_review(&steps).is_some_and(|review| {
+            review.spec_slug.as_deref() == Some(crate::car::REVIEW_SLUG)
+                && review.metadata[crate::car::RELEASER]
+                    .as_str()
+                    .map(str::trim)
+                    == Some(who)
+        });
+        if !named {
+            continue;
+        }
+        let Some(held) = reserved_release(state, user, scope, &job, &steps).await else {
+            continue;
+        };
+        let Some(hold) = car_release::held_review(&held.car)
+            .and_then(|step| crate::stranded::marked(&step["metadata"], "hold"))
+        else {
+            continue;
+        };
+        if crate::car_fold::folded_into(&held.car).is_some() {
+            continue;
+        }
+        let reviewed_at = held
+            .run
+            .as_ref()
+            .and_then(|run| run["metadata"][car_release::REVIEW_KEY]["at"].as_str());
+        let wait = crate::owned_wait_queue::release_wait(
+            &job.id.to_string(),
+            who,
+            &hold,
+            &held.decision,
+            held.run.is_some(),
+            reviewed_at,
+        );
+        mine.push((
+            crate::port::AssignmentRow::of(&job, held.review.clone()),
+            wait,
+        ));
+    }
+    Ok(mine)
 }
 
 /// The human-required view's line for a car whose release is reserved
@@ -258,27 +529,13 @@ pub(super) async fn reserved_release_line<R: JobsRepository + 'static, B: EventB
     job: &Job,
     steps: &[Step],
 ) -> Option<serde_json::Value> {
-    let review = reserved_review(steps)?;
-    let car = serde_json::to_value(JobDetail::new(job.clone(), steps.to_vec())).ok()?;
-    let releaser = car_release::reserved_for(&car)?;
-    // The view is for people. Decide from the reservation, even though
-    // the review step itself can be assigned to an agent (bfb71dd4).
-    let actor = releaser.parse::<ActorId>().ok()?;
-    if actor.executor_kind() != ExecutorKind::Human {
-        return None;
-    }
-    let run_id = car_release::dispatched_reviewer(&car).and_then(parse_job_id)?;
     let scope = job_read_scope(state, user).await.ok()?;
-    let run = readable_job(state, user, &scope, &run_id).await.ok()?;
-    let run = packet_value(state, run).await.ok()?;
-    let decision = car_release::decision_for(
-        &StoreReader { state },
-        &car,
-        Ok(&run),
+    let ReservedRelease {
+        review,
         releaser,
-        &crate::car::stamp(boss_clock_client::wall_now()),
-    )
-    .await;
+        decision,
+        ..
+    } = reserved_release(state, user, &scope, job, steps).await?;
     if !decision.releasable {
         return None;
     }
@@ -316,25 +573,34 @@ fn refused(why: impl Into<String>) -> Response {
 /// in the rule's words, and nothing was written. Every other answer is
 /// passed on as the merge door gave it.
 async fn hold_moved_refusal(written: Response, car: boss_core::job::JobId) -> Response {
-    if written.status() != StatusCode::CONFLICT {
-        return written;
-    }
-    let (parts, body) = written.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-        return (parts.status, "the merge door's refusal could not be read").into_response();
-    };
-    let race = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .is_ok_and(|b| crate::step_metadata_write::is_step_race(&b));
+    let (race, written) = step_raced(written).await;
     if race {
         return refused(format!(
-            "boss release: REFUSED — car {}'s review step changed while this release was being \
+            "boss release: REFUSED — car {}'s judged step changed while this release was being \
              written, so its hold or release reservation is not the authority that was judged (review \
              792b871a N1). Nothing was written. Read the car again and judge the hold it \
              carries.",
             car.to_string().chars().take(8).collect::<String>()
         ));
     }
-    Response::from_parts(parts, axum::body::Body::from(bytes))
+    written
+}
+
+/// Is the merge door's answer the step race (409 `step_changed`)? The
+/// answer comes back whole beside the reading, to pass on.
+pub(super) async fn step_raced(written: Response) -> (bool, Response) {
+    if written.status() != StatusCode::CONFLICT {
+        return (false, written);
+    }
+    let (parts, body) = written.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        let unread = (parts.status, "the merge door's refusal could not be read");
+        return (false, unread.into_response());
+    };
+    let race = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .is_ok_and(|b| crate::step_metadata_write::is_step_race(&b));
+    let answer = Response::from_parts(parts, axum::body::Body::from(bytes));
+    (race, answer)
 }
 
 pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'static>(
@@ -377,9 +643,18 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         Err(refusal) => return refusal,
     };
     let car_id = car_job.id;
-    let car = match packet_value(&state, car_job).await {
+    let (steps, versions): (Vec<_>, Vec<_>) = match state.jobs.list_steps_versioned(&car_id).await {
+        Ok(rows) => rows.into_iter().unzip(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let separate_release_version = steps
+        .iter()
+        .zip(versions)
+        .find(|(step, _)| step.spec_slug.as_deref() == Some(crate::eligibility::RELEASE_STEP))
+        .map(|(step, version)| (step.id.to_string(), version));
+    let car = match serde_json::to_value(JobDetail::new(car_job, steps)) {
         Ok(v) => v,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let Some(run_id) = parse_job_id(ask.review.trim()) else {
         return refused(format!(
@@ -396,18 +671,27 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         Err(refusal) => return refusal,
     };
     let at = crate::car::stamp(boss_clock_client::wall_now());
-    let reader = StoreReader { state: &state };
+    let reader = StoreReader {
+        state: &state,
+        history_scope: Some((&user, &scope)),
+    };
     let by = release_actor(&user);
     let granted = match car_release::judge(&reader, &car, &run, &ask, &by, &at).await {
         Ok(g) => g,
         Err(why) if why.starts_with("boss release:") => return refused(why),
         Err(why) => return refused(format!("boss release: REFUSED — {why}")),
     };
-    // The write lands only while the review step still carries the hold
-    // the judge read (review 792b871a N1): the asker's hold was compared
-    // with this read, and this read is compared with the row under the
-    // write's own lock. The raw releaser is compared there too, so a
-    // reservation placed or changed after judgment refuses this write.
+    // The legacy write fences the Review hold and reservation it judged.
+    // The separate phase also fences Release's whole row, including the
+    // status and holder the judge just checked. Both checks ride the
+    // adapter's write lock. The staged writer records release evidence;
+    // phase completion and publication depend on the hold transfer and
+    // boarding readers moving to Release.
+    let version = match separate_release_version {
+        Some((step_id, version)) if step_id == granted.step_id => Some(version),
+        Some(_) => return refused("the judged step does not match the separate release row"),
+        None => None,
+    };
     let written = patch_step_metadata_expecting(
         State(state.clone()),
         Path((car_id.to_string(), granted.step_id.clone())),
@@ -415,14 +699,16 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         caller,
         headers,
         Json(granted.patch.clone()),
-        granted.expect.as_object().cloned(),
+        StepMetadataExpectation {
+            metadata: granted.expect.as_object().cloned(),
+            release_version: version.map(|version| (version, by)),
+        },
     )
     .await;
     if !written.status().is_success() {
         return hold_moved_refusal(written, car_id).await;
     }
-    // Read back, as the CLI did: an answered write that does not read as
-    // released is a failure, said aloud.
+    // Read back the write we made before reporting success.
     let after = match state.jobs.get_job(&car_id).await {
         Ok(Some(job)) => match packet_value(&state, job).await {
             Ok(v) => v,
@@ -431,25 +717,46 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         Ok(None) => return packet_not_found(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let review_md = car_release::review_step(&after)
-        .and_then(|s| s.get("metadata"))
-        .cloned()
-        .unwrap_or_default();
-    if let Some(h) = crate::stranded::marked(&review_md, "hold") {
+    release_response(car_id, &after, &granted)
+}
+
+fn release_response(
+    car_id: boss_core::job::JobId,
+    after: &serde_json::Value,
+    granted: &car_release::Granted,
+) -> Response {
+    // D4 will let the judge choose a separate Release step. Even on
+    // Review, a later same-head release is not the record we just wrote.
+    let metadata = after["steps"]
+        .as_array()
+        .and_then(|steps| {
+            steps
+                .iter()
+                .find(|s| s["id"].as_str() == Some(granted.step_id.as_str()))
+        })
+        .and_then(|step| step.get("metadata"))
+        .unwrap_or(&serde_json::Value::Null);
+    if let Some(hold) = crate::stranded::marked(metadata, "hold") {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the release was written but the review step still reads as held: {h:?}"),
+            format!("the release was written but the judged step still reads as held: {hold:?}"),
         )
             .into_response();
     }
-    if review_md.pointer(&format!("/{}/sha", crate::car::RELEASE))
-        != Some(&serde_json::json!(granted.head))
-    {
+    if crate::car::has_operator_stop(metadata) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the release was written but the judged step still carries an operator stop",
+        )
+            .into_response();
+    }
+    let release = metadata.get(crate::car::RELEASE);
+    if release != Some(&granted.record) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
-                "the release was written but the car does not read back a release at {}",
-                granted.head
+                "the release was written but step {} does not read back the judged release at {}",
+                granted.step_id, granted.head
             ),
         )
             .into_response();
@@ -458,7 +765,7 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         "car": car_id.to_string(),
         "branch": after.pointer("/metadata/branch").cloned().unwrap_or_default(),
         "head": granted.head,
-        "release": review_md.get(crate::car::RELEASE).cloned().unwrap_or_default(),
+        "release": release,
     }))
     .into_response()
 }
@@ -478,6 +785,217 @@ mod tests {
             .await
             .expect("a body");
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_release_readback_follows_the_judged_step() {
+        let car = boss_core::job::JobId::from_uuid(uuid::Uuid::new_v4());
+        let review_step_id = uuid::Uuid::new_v4().to_string();
+        let release_step_id = uuid::Uuid::new_v4().to_string();
+        let head = "1111111111111111111111111111111111111111";
+        let granted = |step_id: &str| car_release::Granted {
+            step_id: step_id.into(),
+            head: head.into(),
+            record: serde_json::json!({"sha": head, "review": "fixture-review"}),
+            patch: serde_json::Value::Null,
+            expect: serde_json::Value::Null,
+        };
+        let legacy_grant = granted(&review_step_id);
+        let mut legacy = serde_json::json!({"steps": [{
+            "id": review_step_id, "spec_slug": "review", "metadata": {"release": legacy_grant.record}
+        }]});
+        assert_eq!(
+            release_response(car, &legacy, &legacy_grant).status(),
+            StatusCode::OK
+        );
+        legacy["steps"][0]["metadata"]["release"]["review"] = serde_json::json!("other-review");
+        assert_eq!(
+            release_response(car, &legacy, &legacy_grant).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a different record at the same head cannot confirm a legacy write"
+        );
+
+        let separate_grant = granted(&release_step_id);
+        let mut separate = serde_json::json!({"steps": [{
+            "id": review_step_id, "spec_slug": "review", "metadata": {"release": legacy_grant.record}
+        }, {
+            "id": release_step_id, "spec_slug": "release", "metadata": {"hold": "still held"}
+        }]});
+        assert_eq!(
+            release_response(car, &separate, &separate_grant).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a record on Review cannot confirm a write to Release"
+        );
+
+        separate["steps"][1]["metadata"] =
+            serde_json::json!({"release": {"sha": head, "review": "other-review"}});
+        assert_eq!(
+            release_response(car, &separate, &separate_grant).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the same head alone cannot confirm the judged record"
+        );
+
+        separate["steps"][1]["metadata"]["release"] = separate_grant.record.clone();
+        separate["steps"][1]["metadata"]["operator_stop"] = serde_json::json!(true);
+        assert_eq!(
+            release_response(car, &separate, &separate_grant).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the judged step must read back without a stop"
+        );
+        separate["steps"][1]["metadata"] = serde_json::json!({"release": separate_grant.record});
+        let (status, body) = said(release_response(car, &separate, &separate_grant)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["release"],
+            separate_grant.record
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_release_source_must_be_independent_of_the_latest_editor() {
+        use crate::InMemoryWorkflows;
+        use crate::agents::{AgentsRegistry, InMemoryAgents, types::AgentInput};
+        use boss_core::job::{Priority, Subject};
+        use boss_core::publish::PublishMode;
+        use boss_core::publisher::EventStamp;
+
+        let jobs = Arc::new(crate::InMemoryJobs::new());
+        let bus = boss_testing::RecordingEventBus::new();
+        let policy = Arc::new(boss_policy_client::FakePolicyClient::builder().build());
+        let mut state = JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            boss_core::publisher::DomainPublisher::new(bus, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        );
+        let spec = crate::seed_loader::parse_workflows(
+            include_str!("../../../../../infra/platform/workflows/ship-a-change.toml"),
+            "platform",
+            "ship-a-change.toml",
+        )
+        .unwrap()
+        .remove(0);
+        let version = spec.version;
+        let protocols = Arc::new(InMemoryWorkflows::for_bootstrap());
+        protocols.seed(spec).unwrap();
+        state.kind_registry = Some(protocols);
+        let agents = Arc::new(InMemoryAgents::new());
+        agents
+            .publish(
+                &[AgentInput {
+                    id: "agent-editor".into(),
+                    display_name: "Editor".into(),
+                    default_model: "fixture".into(),
+                    aliases: vec!["editor@example.test".into()],
+                    model_class: None,
+                    role: Some("platform-admin".into()),
+                    department: None,
+                    factory_rotation: Some(true),
+                    hourly_budget_usd_micros: None,
+                    max_concurrent_runs: None,
+                    stations: None,
+                }],
+                PublishMode::Take,
+                &EventStamp::new("jobs", ActorId::Automation("test".into())),
+            )
+            .await
+            .unwrap();
+        state.agents = Some(agents);
+
+        let packet = |kind| {
+            Job::new(
+                kind,
+                Subject::new("custom", "fixture"),
+                "release claim source fixture",
+                "emp-owner",
+                Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            )
+        };
+        let head = "1111111111111111111111111111111111111111";
+        for (actor, eligible) in [("agent-reviewer", true), ("agent-editor", false)] {
+            let mut car = packet("ship-a-change").with_workflow_version(version);
+            car.metadata = serde_json::json!({"built_by": "editor@example.test"});
+            jobs.create_job(&car).await.unwrap();
+            let mut run = packet("agent-run");
+            run.metadata = serde_json::json!({
+                "packet": car.id,
+                "step": "review",
+                "agent": actor,
+                "review": {"car": car.id, "verdict": "release", "reviewed_sha": head},
+            });
+            jobs.create_job(&run).await.unwrap();
+            let review = Step {
+                spec_slug: Some(crate::car::REVIEW_SLUG.into()),
+                status: boss_core::job::StepStatus::Completed,
+                metadata: serde_json::json!({"agent_run": run.id, "hold_sha": head}),
+                ..Step::new(car.id, "task", crate::car::REVIEW, 1)
+            };
+            jobs.add_step(&review).await.unwrap();
+            let reviewers = reviewers_for_release(&state, &car).await.unwrap();
+            assert_eq!(reviewers.iter().any(|r| r.actor == actor), eligible);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_can_read_only_the_car_cannot_read_a_partial_history() {
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+        let jobs = Arc::new(crate::InMemoryJobs::new());
+        let bus = boss_testing::RecordingEventBus::new();
+        let policy = Arc::new(
+            FakePolicyClient::builder()
+                .allow(
+                    "platform-admin",
+                    Action::Read,
+                    Resource::job(),
+                    Scope::Self_,
+                )
+                .build(),
+        );
+        let state = Arc::new(JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            boss_core::publisher::DomainPublisher::new(bus, "jobs"),
+            policy,
+            Arc::new(boss_clock_client::WallClockClient),
+        ));
+        let job = |kind, owner| {
+            Job::new(
+                kind,
+                boss_core::job::Subject::new("custom", "fixture"),
+                "review history scope",
+                owner,
+                boss_core::job::Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            )
+        };
+        let car = job("ship-a-change", "emp-car-owner");
+        let mut hidden = job("agent-run", "emp-other");
+        hidden.metadata = serde_json::json!({"review": {"car": car.id}});
+        jobs.create_job(&car).await.unwrap();
+        jobs.create_job(&hidden).await.unwrap();
+
+        let response = get_review_history(
+            State(state.clone()),
+            Path(car.id.to_string()),
+            CurrentUser(user("emp-car-owner")),
+        )
+        .await;
+        let (status, text) = said(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            text.contains("cannot read the whole review history"),
+            "{text}"
+        );
+        assert!(!text.contains(&hidden.id.to_string()), "{text}");
+        let response = get_review_history(
+            State(state),
+            Path(car.id.to_string()),
+            CurrentUser(user("emp-other")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     /// THE DOOR'S OWN READ-TO-WRITE GAP (review 792b871a N1). The write

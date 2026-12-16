@@ -138,6 +138,98 @@ def lh_expansion($required; $opct; $mpct):
     lh_validate_expansion($required; $opct; $mpct) as $v
     | if $v != [] then $v else lh_schedulable($required; 0; $opct; $mpct) end;
 def lh_placement($size; $actual; $opct; $mpct): lh_schedulable($size; $actual; $opct; $mpct);
+# WHERE THE COPIES OF A VOLUME MAY GO, AND WHAT COUNTS AS TWO OF THEM (backlog
+# f50996f0, 2026-12-06). set-volume-placement steers a volume with a
+# diskSelector and its two anti-affinity rules; the doors that raise,
+# lower or judge the copies of a volume read the SAME rule from here, so a
+# volume steered onto two disks of one node is not refused as "two
+# copies on one node" by the next door it needs.
+#
+#   lh_rule($V; $s) — the placement rule of volume $V, with $s the settings
+#     object {"<setting name>": "true"|"false"} for
+#     allow-empty-disk-selector-volume, allow-empty-node-selector-volume,
+#     replica-soft-anti-affinity and replica-disk-soft-anti-affinity
+#     (a volume field reading `ignored` defers to its setting; a missing
+#     setting makes the rule null, and a caller refuses to judge on it).
+#     .place is "node" when same-node copies are refused, else "disk":
+#     a volume that allows two copies on one node is judged by distinct
+#     DISKS, and so is one that also allows same-disk copies — two copies
+#     on one disk are one failure from none, and no door counts them as two.
+#   lh_admits($rule) — on an lh_disks entry: the tags of the disk carry every
+#     diskSelector tag and its node every nodeSelector tag, and an untagged
+#     volume lands on a tagged disk or node only where the allow-empty
+#     setting says so. The conditions of the Longhorn scheduler are .why/.node_why.
+#   lh_place($rule) — on a replica: the place it occupies under the rule,
+#     its spec.nodeID or its spec.diskID ("" when unassigned).
+#   lh_rule_reads($V; $rule; $disks) — the Longhorn settings the rule of
+#     $V reads on these lh_disks entries, each named with why: an
+#     anti-affinity field that reads `ignored` (or is absent) defers to its
+#     setting, and an empty selector reads its allow-empty setting wherever
+#     a disk (or its node) carries a tag. A setting is its own object, so a
+#     door whose write must hold the whole rule refuses a rule that reads
+#     one (review 6cb8e17b): no patch of the volume can test it.
+def lh_rule($V; $s):
+    def soft($own; $key): ($own // "ignored") as $o
+        | if $o == "ignored" then (if $s[$key] == "true" then true elif $s[$key] == "false" then false else null end)
+          else $o == "enabled" end;
+    soft($V.spec.replicaSoftAntiAffinity; "replica-soft-anti-affinity") as $node_soft
+    | soft($V.spec.replicaDiskSoftAntiAffinity; "replica-disk-soft-anti-affinity") as $disk_soft
+    | if $node_soft == null or $disk_soft == null
+         or ([$s["allow-empty-disk-selector-volume"], $s["allow-empty-node-selector-volume"]]
+             | any(. != "true" and . != "false"))
+      then null
+      else {sel: (($V.spec.diskSelector // []) | unique),
+            node_selector: (($V.spec.nodeSelector // []) | unique),
+            allow_empty: ($s["allow-empty-disk-selector-volume"] == "true"),
+            allow_empty_node: ($s["allow-empty-node-selector-volume"] == "true"),
+            node_soft: $node_soft, disk_soft: $disk_soft,
+            place: (if $node_soft then "disk" else "node" end),
+            place_word: (if $node_soft then "distinct disks" else "distinct nodes" end)} end;
+def lh_admits($rule):
+    (($rule.sel - ((.tags // []) | unique)) == [])
+    and ($rule.sel != [] or (.tags // []) == [] or $rule.allow_empty)
+    and (($rule.node_selector - ((.node_tags // []) | unique)) == [])
+    and ($rule.node_selector != [] or (.node_tags // []) == [] or $rule.allow_empty_node);
+def lh_place($rule): if $rule.place == "node" then (.spec.nodeID // "") else (.spec.diskID // "") end;
+def lh_rule_reads($V; $rule; $disks):
+    def deferred($k): ($V.spec[$k] // "ignored") == "ignored";
+    [(if deferred("replicaSoftAntiAffinity")
+      then "replica-soft-anti-affinity (spec.replicaSoftAntiAffinity reads \($V.spec.replicaSoftAntiAffinity // "nothing"))" else empty end),
+     (if deferred("replicaDiskSoftAntiAffinity")
+      then "replica-disk-soft-anti-affinity (spec.replicaDiskSoftAntiAffinity reads \($V.spec.replicaDiskSoftAntiAffinity // "nothing"))" else empty end),
+     (([$disks[] | select((.tags // []) != []) | "\(.node)/\(.name)"] | unique) as $td
+      | if $rule.sel == [] and $td != []
+        then "allow-empty-disk-selector-volume (no diskSelector, and disk(s) \($td | join(", ")) carry tags)" else empty end),
+     (([$disks[] | select((.node_tags // []) != []) | .node] | unique) as $tn
+      | if $rule.node_selector == [] and $tn != []
+        then "allow-empty-node-selector-volume (no nodeSelector, and node(s) \($tn | join(", ")) carry tags)" else empty end)];
+# WHAT A SIGNED WRITE OF A VOLUME HOLDS (backlog 4a47b5dd, 2026-12-08). The
+# volume doors bound their JSON patch to the volume as read by testing its
+# metadata.resourceVersion. Longhorn writes the status of an attached,
+# serving volume many times a minute, and every status write moves that
+# version, so the signed raise of pgdata to three copies (ops-request
+# e914fc3a) was refused 422 for a change to nothing it signed: the guard
+# read just before the patch had found uid, count and rule as signed. A
+# door now tests the fields its plan signs, and only those:
+#   lh_holds($V; $fields) — the test operations: the uid of $V, then each
+#     named spec field at the value $V had, null where $V had no such key.
+#     The API server applies a JSON patch with gopkg.in/evanphx/json-patch.v4,
+#     which passes a null test on an absent key and fails it on any value
+#     (measured through kubectl v1.33.3 patch --local, the same library,
+#     2026-12-08), so an absent field gaining a value still fails the write
+#     (review 6cb8e17b) without a version that status churn moves.
+#   lh_moved($was; $now; $fields) — after a refused patch, one sentence
+#     naming which of those moved between the two reads, or saying none
+#     did, so a refusal names its cause rather than leaving a guess.
+def lh_holds($V; $fields):
+    [{op: "test", path: "/metadata/uid", value: $V.metadata.uid}]
+    + [$fields[] as $k | {op: "test", path: "/spec/\($k)", value: $V.spec[$k]}];
+def lh_moved($was; $now; $fields):
+    [["metadata", "uid"], ($fields[] | ["spec", .])]
+    | map(. as $p | ($was | getpath($p)) as $a | ($now | getpath($p)) as $b
+          | select($a != $b) | "\($p | join(".")) \($a | tojson) -> \($b | tojson)")
+    | if . == [] then "no field the plan signed moved between the plan read and this one (metadata.resourceVersion \($was.metadata.resourceVersion // "unread") -> \($now.metadata.resourceVersion // "unread"), which a status write alone moves)"
+      else "signed field(s) moved between the plan read and this one: \(join("; "))" end;
 def lh_physical($required; $opct; $mpct):
     if .max == null or .available == null or .reserved == null or $opct == null or $mpct == null
     then ["its live storageAvailable, storageMaximum or storageReserved is unreported"]

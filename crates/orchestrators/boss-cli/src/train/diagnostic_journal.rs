@@ -11,6 +11,9 @@ use std::process::Output;
 // exhaust the controller that records unrelated gates (23007610, 2026-10-16).
 pub(super) const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_READ_FILES: usize = 4096;
+// The age observation can inventory the 7,215-row historic journal
+// (192c8420), while still capping work against an unexpectedly large tree.
+const MAX_ALARM_INVENTORY_ROWS: usize = 4 * MAX_READ_FILES;
 
 pub(super) fn check_read_bound(files: usize, bytes: u64) -> Result<()> {
     if files > MAX_READ_FILES || bytes > MAX_READ_BYTES {
@@ -22,7 +25,21 @@ pub(super) fn check_read_bound(files: usize, bytes: u64) -> Result<()> {
 }
 
 pub(super) fn private_directory(path: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
+    check_ancestry(path)?;
+    if !path.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            // mode-bits-ok: a private journal directory, never an executable file
+            .mode(0o700)
+            .create(path)?;
+    }
+    check_private_directory(&std::fs::symlink_metadata(path)?)?;
+    Ok(path.to_path_buf())
+}
+
+fn check_ancestry(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let uid = rustix::process::geteuid().as_raw();
     for ancestor in path
         .ancestors()
@@ -38,18 +55,71 @@ pub(super) fn private_directory(path: &Path) -> Result<PathBuf> {
             bail!("diagnostic journal ancestry is replaceable or unowned");
         }
     }
-    if !path.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            // mode-bits-ok: a private journal directory, never an executable file
-            .mode(0o700)
-            .create(path)?;
-    }
-    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(())
+}
+
+fn check_private_directory(metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = rustix::process::geteuid().as_raw();
     if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
         bail!("diagnostic journal is not a private owned directory");
     }
-    Ok(path.to_path_buf())
+    Ok(())
+}
+
+/// Read only published row names and mtimes, including for a journal whose
+/// bodies cannot be opened under the evidence size bound.
+pub(super) fn newest_original(path: &Path) -> Result<Option<(std::time::SystemTime, String)>> {
+    use std::os::unix::fs::MetadataExt;
+    check_ancestry(path)?;
+    let directory = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    check_private_directory(&directory)?;
+
+    let uid = rustix::process::geteuid().as_raw();
+    let mut newest = None;
+    for (index, entry) in std::fs::read_dir(path)?.enumerate() {
+        if index == MAX_ALARM_INVENTORY_ROWS {
+            bail!(
+                "diagnostic journal exceeds the alarm's {MAX_ALARM_INVENTORY_ROWS}-entry inventory bound"
+            );
+        }
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("diagnostic original name is not UTF-8"))?;
+        if matches!(name.as_str(), "journal.lock" | "pending") {
+            continue;
+        }
+        let Some((sequence, digest)) = name
+            .strip_suffix(".json")
+            .and_then(|stem| stem.split_once('-'))
+        else {
+            bail!("diagnostic original has no published row name");
+        };
+        if sequence.len() != 20
+            || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            bail!("diagnostic original has no published row name");
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+            bail!("diagnostic original is not a private owned regular file");
+        }
+        let candidate = (metadata.modified()?, name);
+        if newest.as_ref().is_none_or(|old| &candidate > old) {
+            newest = Some(candidate);
+        }
+    }
+    Ok(newest)
 }
 
 pub(super) fn keep(path: &Path, value: &Value) -> Result<()> {

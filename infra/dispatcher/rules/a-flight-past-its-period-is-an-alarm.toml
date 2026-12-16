@@ -36,6 +36,8 @@ twice), withdraws it once the flight is decided or cleaned up, and never
 touches the flight's packet.
 """
 schedule = { cadence = "hourly", anchor_date = "2026-09-24" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.flight_overdue"
 args = { started_by = "\"turn-on,extend\"", decided_by = "\"decide,pull\"", cleaned_by = "\"cleanup\"", grace_days = "7", cleanup_days = "14" }

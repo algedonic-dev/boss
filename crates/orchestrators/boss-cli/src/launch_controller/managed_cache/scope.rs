@@ -158,6 +158,8 @@ pub(crate) enum Query {
 }
 /// No Debug or public serialization: full response originals belong only to
 /// the broker's private descriptor archive, not metadata IPC diagnostics.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Observation {
     pub result: Result<Value, CacheError>,
     pub(super) original: Value,
@@ -187,11 +189,19 @@ async fn observed_request(request: impl Into<MetadataRequest>) -> Observation {
         Err(error) => {
             return Observation {
                 result: Err(CacheError::Unavailable),
-                original: json!({"kind":"http","status":null,"body_base64":"","complete":false,"error":error.to_string()}),
+                original: json!({"kind":"http","status":null,"headers":[],"body_base64":"","complete":false,"error":error.to_string()}),
             };
         }
     };
     let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            json!({"name":name.as_str(),
+                "value_base64":base64::engine::general_purpose::STANDARD.encode(value.as_bytes())})
+        })
+        .collect::<Vec<_>>();
     let mut bytes = Vec::new();
     let mut complete = false;
     let mut error = None;
@@ -223,7 +233,7 @@ async fn observed_request(request: impl Into<MetadataRequest>) -> Observation {
     };
     Observation {
         result,
-        original: json!({"kind":"http","status":status.as_u16(),"body_base64":base64::engine::general_purpose::STANDARD.encode(&bytes),"complete":complete,"error":error}),
+        original: json!({"kind":"http","status":status.as_u16(),"headers":headers,"body_base64":base64::engine::general_purpose::STANDARD.encode(&bytes),"complete":complete,"error":error}),
     }
 }
 
@@ -377,7 +387,10 @@ impl ipc::ScopePort<MetadataOnly> for Resolver {
     ) -> Result<ipc::Scope<MetadataOnly>, CacheError> {
         // Collection is a different authenticated private transport under design001.
         // Never open a local path or pretend its PVC is mounted in boss.
-        if matches!(request.phase, ipc::Phase::Collect | ipc::Phase::Reconcile) {
+        // A publication command needs authority no metadata scope can supply.
+        if matches!(request.phase, ipc::Phase::Collect | ipc::Phase::Reconcile)
+            || request.phase.needs_publication_authority()
+        {
             return Err(CacheError::Unavailable);
         }
         if request.schema != 1

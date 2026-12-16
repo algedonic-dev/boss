@@ -162,12 +162,49 @@ fn app() -> (Router, Arc<InMemoryJobs>) {
     app_with_design_review_declaration(None)
 }
 
+/// The people registry as [`FixedRoster`] until `down` is set, then
+/// unable to answer any read, as a people-api outage reaches the jobs
+/// API after the packet was filed.
+struct OutageRoster {
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl RosterLookup for OutageRoster {
+    async fn active_holders(&self, role: &str) -> Result<Vec<String>, String> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("people-api 503".into());
+        }
+        FixedRoster.active_holders(role).await
+    }
+    async fn is_active_employee(&self, id: &str) -> Result<bool, String> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("people-api 503".into());
+        }
+        FixedRoster.is_active_employee(id).await
+    }
+}
+
 fn app_with_design_review_declaration(human_only: Option<bool>) -> (Router, Arc<InMemoryJobs>) {
+    app_with(Arc::new(FixedRoster), human_only)
+}
+
+fn app_with(
+    roster: Arc<dyn RosterLookup>,
+    human_only: Option<bool>,
+) -> (Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     kinds.seed(rotation_spec()).unwrap();
     kinds.seed(review_spec()).unwrap();
     kinds.seed(decide_spec()).unwrap();
-    let mut design = boss_jobs::registry::seedable_platform_workflows()
+    let bundle = boss_jobs::registry::seedable_platform_workflows();
+    let rotation = bundle
+        .iter()
+        .find(|row| row.kind == "rotate-a-credential")
+        .unwrap()
+        .clone();
+    kinds.seed(rotation).unwrap();
+    let mut design = bundle
         .into_iter()
         .find(|row| row.kind == "design-doc")
         .unwrap();
@@ -193,7 +230,7 @@ fn app_with_design_review_declaration(human_only: Option<bool>) -> (Router, Arc<
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
-        roster: Some(Arc::new(FixedRoster)),
+        roster: Some(roster),
         gateway_verifier: Some(Arc::new(boss_jobs::http::FixtureGatewayVerifier::new(
             boss_testing::passkey::TEST_GATEWAY_KEY.to_vec(),
         ))),
@@ -221,7 +258,7 @@ async fn read(resp: axum::http::Response<Body>) -> (StatusCode, serde_json::Valu
 async fn file(app: &Router, jobs: &InMemoryJobs, kind: &str, metadata: serde_json::Value) -> Job {
     let mut job = Job::new(
         kind,
-        Subject::new("custom", "boss-dev-forge-token"),
+        Subject::new("custom", "fixture-credential"),
         "Maiden rotation",
         "automation:filer",
         Priority::Standard,
@@ -384,6 +421,42 @@ async fn a_human_only_step_accepts_an_employee_assignee() {
     assert!(status.is_success(), "{status} {text}");
     let stored = jobs.get_step(&kill.id).await.unwrap().unwrap();
     assert_eq!(stored.assignee_id.as_deref(), Some(DAVID));
+}
+
+/// FAIL CLOSED (David, 2026-12-07T14:50Z, bf04cfca N6: "person_check
+/// refuses when the people roster cannot answer"). A roster that cannot
+/// answer cannot say an id is a person's, so a human-only step refuses
+/// even an employee's id until it can — and the refusal names that
+/// cause, so the caller retries rather than reading it as "not a
+/// person". Before this the id was kept on grace and the write landed.
+#[tokio::test]
+async fn a_roster_that_cannot_answer_refuses_the_human_only_assignment() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (app, jobs) = app_with(Arc::new(OutageRoster { down: down.clone() }), None);
+    let job = file(&app, &jobs, "rotation", serde_json::json!({})).await;
+    let kill = step_by_slug(&jobs, &job, "kill").await;
+    // The outage begins after the packet is filed.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (status, body, text) = put_step(
+        &app,
+        &kill,
+        &dispatcher(),
+        serde_json::json!({ "assignee_id": DAVID }),
+    )
+    .await;
+    assert_refused(status, &body, &kill, DAVID);
+    assert!(
+        body["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("roster could not answer")),
+        "the refusal names the unanswered roster as its cause: {text}"
+    );
+    let stored = jobs.get_step(&kill.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.assignee_id, None,
+        "a refused assignment writes nothing"
+    );
 }
 
 #[tokio::test]
@@ -647,6 +720,44 @@ async fn an_agent_cannot_complete_an_unassigned_human_only_step() {
         assert_completion_refused(status, &body, &text, &kill, agent);
         assert_still_open(&jobs, &kill).await;
     }
+}
+
+#[tokio::test]
+async fn a_bundled_rotation_requires_a_person_to_scope_it() {
+    use boss_core::job::StepStatus;
+    use serde_json::json;
+
+    let (app, jobs) = app();
+    let job = file(&app, &jobs, "rotate-a-credential", json!({})).await;
+    let scope = step_by_slug(&jobs, &job, "scope").await;
+    assert_eq!(scope.status, StepStatus::Ready);
+    assert_eq!(scope.metadata["credential"], json!("fixture-credential"));
+    let signed = user(AGENT, "platform-admin");
+
+    let reason = patch_metadata(&app, &scope, &signed, json!({"reason": "fixture reason"})).await;
+    let (status, body, text) =
+        put_step(&app, &scope, &signed, json!({"status": "completed"})).await;
+    assert_completion_refused(status, &body, &text, &scope, AGENT);
+
+    let (status, body, text) = reason;
+    assert_write_refused(status, &body, &text, &scope, AGENT, "reason");
+    let (status, body, text) = patch_metadata(
+        &app,
+        &scope,
+        &signed,
+        json!({"credential": "another-fixture-credential"}),
+    )
+    .await;
+    assert_write_refused(status, &body, &text, &scope, AGENT, "credential");
+    assert_still_open(&jobs, &scope).await;
+    assert_eq!(
+        jobs.get_step(&scope.id).await.unwrap().unwrap().metadata,
+        scope.metadata
+    );
+    assert_eq!(
+        step_by_slug(&jobs, &job, "issue").await.status,
+        StepStatus::Pending
+    );
 }
 
 /// Skipping is completing by another name — a dependent's `ready_when`

@@ -114,6 +114,30 @@ only in `~/talos-homelab/v2` on a laptop, applied by hand with
   `talos_check_declared_sh.rs` holds that pin. Declared before it was
   applied: each reads `ABSENT` until node-converge applies it, narrowed
   to the selector alone.
+- **w-4, since 2026-12-04** — the second build node joined that day
+  (backlog `a4f981e4`, join-a-node `780e99f4`), declared with what the
+  join APPLIED that a converge reads: the image-GC pair, the forge
+  mirror, the dev-build tag and Longhorn's `/var/lib/longhorn` kubelet
+  bind. All of them are expected `MATCH`, save the bind if
+  `base-worker.yaml` already carries it: the apply then appended a second
+  copy, the first read says `DOUBLED`, and node-converge leaves it as
+  found and applies nothing (review 974824e5); step 1 of w-4's sequence,
+  the last section below, says what that read must show before the
+  sequence goes on. It declares no user volume (its one NVMe
+  is EPHEMERAL whole, and Longhorn's default disk on it is its scratch
+  disk, David's decision; the sequence is the last section below) and no
+  install selector: the join selected the disk by wwid, and a declared
+  model beside a live wwid reads `DRIFT` and refuses every converge of
+  the node, while the model rule above is for nodes with a second drive.
+- **w-1, since 2026-12-06** — Longhorn's `/var/lib/longhorn` kubelet
+  bind (backlog `1d3d97f6`). It was live and load-bearing (w-1's
+  Longhorn default disk is there) but read `UNDECLARED` on every plan
+  since 2026-11-12, so a node rebuilt from the tree would have lost it.
+  The plan prints no live value, so the tuple declared is w-4's, and
+  `plan-a-node-converge w-1 <commit>` proves it: `MATCH`, or `DRIFT`,
+  which is a stop and never a converge. Being live, it is never in the
+  narrowed patch. w-2 read the bind `UNDECLARED` too on 2026-11-12
+  (plan `0d9c2572`) and does not declare it yet; w-3 did not carry it.
 - **every node but w-2** — `machine.registries.mirrors` for
   `10.20.0.15:3000`, the forge's registry every image in the cluster is
   pulled through.
@@ -222,9 +246,16 @@ talosctl -n <address> patch machineconfig --mode=no-reboot --dry-run --patch @<f
 talosctl -n <address> patch machineconfig --mode=no-reboot --patch @<fragment>.yaml
 ```
 
-The listed classes apply live: `files`, `extraMounts`, `extraConfig`,
-`registries`, `nodeAnnotations` and `UserVolumeConfig`. The sixth,
-`install.diskSelector`, is read only when Talos installs or upgrades,
+These classes apply live: `extraMounts`, `extraConfig`, `registries`,
+`nodeAnnotations` and `UserVolumeConfig`. **`files` does not**: Talos
+v1.13.8 refuses to create a new `machine.files` entry in `no-reboot`
+mode ("this config change can't be applied in immediate mode", w-4's
+gate marker, ops-request `52d0e9f9`; this list named `files` until then).
+A narrowed patch Talos refuses so is applied **staged** instead
+(backlog `61934727`): `--mode=staged` stores it as the config the node
+boots next, the running node does not change, and the entry is live
+only after `reboot-node`, its own signed plan. And
+`install.diskSelector` is read only when Talos installs or upgrades,
 so applying it changes nothing running; that Talos takes it in
 `no-reboot` mode beside a live `install.disk` is unmeasured until the
 first plan's dry run says so (backlog `25d682bd`). A kubelet
@@ -301,6 +332,15 @@ it does and refuses, in order:
   character, because Talos matches `model` as a glob and a size, type
   or bus path matches both of w-1's 1 TB disks or moves with a slot; the
   kernel name, `wipe` and `image` are never written by this door;
+- a declared install model is the model of the disk Talos is INSTALLED ON,
+  and of no other disk on the node (backlog `665d807b`): before any dry
+  run the plan reads `systemdisk` and the whole `disks` inventory and
+  judges them with `infra/forge/install-disk-observation.py`. Another
+  drive's model, a model two drives share, and an observation unread or
+  malformed are each refused, whether the selector is ABSENT or already
+  live, because the next install or upgrade wipes the disk it names. The
+  disk and model are printed in the plan, so the passkey signs them. A
+  declaration without an install selector reads no disk;
 - `talosctl patch machineconfig --mode=no-reboot --dry-run`, whose
   summary must read "Applied configuration without a reboot" and whose
   diff must change something — so an applied plan is never run twice;
@@ -724,6 +764,154 @@ the next worker volume's replica is on `u-scratch`
 w-3's data disks) `durable`, giving the existing durable volumes
 `diskSelector: durable` on the Longhorn volume itself (no door does
 that yet either), and pointing new durable claims at `longhorn-durable`
+(except `boss-backups-2`, which plan A gives `longhorn-durable-pair`)
 — in that order, after the control planes hold no replica, because the
 disk-tag door refuses the control planes and refuses to strand a
 replica.
+
+## w-4's default disk becomes a scratch disk: the sequence
+
+Backlog `a4f981e4` (urgent). w-4, the Dell Precision 3660, joined on
+2026-12-04 as the second build node (join-a-node `780e99f4`,
+`boss.dev/purpose=build`), and by 14:46Z it had carried no build: no
+estate row, so no `host:w-4` for a building claim to book, and its one
+Longhorn disk untagged, so the scratch class could not place a worker
+volume there. David decided the same day (14:52Z, recorded on the item):
+ALL of w-4's one 1 TB NVMe is build scratch, and durable data stays off
+the build node.
+
+**What the tree declares** (this car): w-4's estate row; `patches/w-4.yaml`
+(the entries the join applied that a converge reads, all expected live);
+the pool `host:w-4`. NOT engineering's reservation of it: a building claim
+books only a host pool engineering reserves, so reserving `host:w-4`
+would send the next builder there at the converge, its test database
+writing to the NVMe that still holds a synchronous replica of the
+system-of-record database (review 974824e5 of car ebb82025). That is
+step 6, its own car, held at the dock until steps 1-5 read clean; until
+it boards, `BUILD_NODES_AWAITING_SCRATCH` in `station_tree.rs` on main
+names w-4 as the one build node engineering does not reserve. No user volume: Talos
+gives the disk past its boot partitions to EPHEMERAL, and Longhorn's
+default disk at `/var/lib/longhorn` is on it, so the scratch disk is that
+default disk, `default-disk-<hex>` (14:46Z: `default-disk-1030400000000`,
+1021 GB max). The disk-tag door admits a default disk and the `scratch`
+spelling (`infra/forge/longhorn-disk-tags.sh`). Nothing below changes
+while the tree converges; each step is a door.
+
+**What runs, in order** — each mutating step is a plan and David's
+passkey, and each read says whether the next may run:
+
+1. The join finishes first (`780e99f4`): with the row published,
+   `registry-probe w-4`, `node-labels w-4` (AGREES on `build`) and
+   `node-pods w-4` stop being refused. `check-declared.sh w-4` (through
+   `plan-a-node-converge w-4 <commit>`) should read every declared entry
+   `MATCH`; anything else is a finding, never a converge to make it so.
+   ONE finding is already known to be possible, the bind (the w-4 entry
+   above): if `base-worker.yaml` already carried it, the read says
+   `DOUBLED` for `machine.kubelet.extraMounts[/var/lib/longhorn]`, 2
+   copies, the check exits 1 and the plan refuses. That is a stop, not a
+   pass, and never a converge or an apply to clear it: node-converge
+   leaves it as found, and the double is removed live only as w-1's seed
+   file is, by a decision of its own. Step 2 follows it only on this
+   evidence, recorded on the join packet: the check's whole output, in
+   which that DOUBLED line is the only hard finding (0 drift, 0 absent,
+   and no `DRIFT` line for the bind, so both copies are the declared
+   value). Any other finding stops the sequence until it is explained
+   (review c7b397e6; `w4s_doubled_longhorn_bind_is_a_stop_its_sequence_names`
+   in `talos_check_declared_sh.rs` measures that read and holds this
+   step to it).
+2. Read before writing: `read-longhorn-setting
+   allow-empty-disk-selector-volume`, `read-longhorn-node-tags w-4` (the
+   default disk's exact name, untagged) and `read-volume-replica-history`.
+   That read prints only a summary; the per-replica inventory is the
+   attached manifest it names (`replica-history-manifest.json` and its
+   parts), and only a SUCCESSFUL read (exit 0, `state: observed`) is
+   evidence: an unavailable or partial read naming no w-4 replica says
+   nothing about w-4. At 14:46Z and again at 21:25Z it named one durable
+   replica there, `boss/pgdata-postgres-0`'s
+   (`pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56`, no disk selector).
+3. Keep durable volumes off a tagged disk. DONE 2026-12-04 under David's
+   passkey: `set-longhorn-selector-policy false` (41d1082e, read back
+   `false`). Before it, the volume's leftover fourth replica on w-3 was
+   retired (`finish-volume-replica-move` 0ffc4ccc), and David chose two
+   copies (`lower-volume-replicas` 417e2430 retired the one on w-1's
+   u-scratch; it reported FAILED/UNKNOWN after landing, backlog
+   243ae5ec, and a fresh read confirmed two healthy copies, w-3 u-postgres
+   and w-4).
+4. Move the durable replica off w-4. **PENDING: the direct move is
+   refused.** `plan-a-volume-replica-move` (6066eeab, again 600c9c72)
+   lets Longhorn choose among untagged disks, and cp-1 and cp-2 lack the
+   headroom for the volume's next growth; `move-volume-replica-to-disk`
+   moves only within one node. David's plan A (2026-12-04, recorded as
+   `decision_20261204` on backlog `e24e0dfb`) is the route: w-3 is the
+   data node, every durable volume keeps both copies on w-3's two Micron
+   drives (u-postgres, u-data). It waits on the `set-volume-placement`
+   door (`e24e0dfb`): give the volume `[durable]` with same-node copies
+   allowed and same-disk copies refused, tag u-data `durable` once nothing
+   without a rule is on it, raise to three copies (the new one can land
+   only on w-3), then lower to two, retiring w-4's. Until a fresh,
+   successful step-2 read shows no durable replica on w-4, steps 5 and 6
+   wait.
+5. Tag the disk: `plan-a-longhorn-disk-tags w-4 default-disk-<hex>
+   scratch` / `set-longhorn-disk-tags`. With the setting `false`, the plan
+   refuses while any replica without a disk selector is still on it —
+   step 4 again. `read-longhorn-node-tags w-4` then reads the default
+   disk `[scratch]` and the node `[dev-build]`.
+6. Then builders: a car reserves `host:w-4` in engineering's row (a float
+   of four worker claims at agent-run's 2.5, w-1's float) and removes w-4
+   from `BUILD_NODES_AWAITING_SCRATCH`; the pin refuses one without the
+   other. It also raises dev-build's `WORKER_VOLUME_LIMIT` 6 -> 8: two
+   build nodes float eight worker claims, and at 6 the seventh and eighth
+   builders would be claimed and then refused at the worker door rather
+   than wait in the host pool's line (review 974824e5, finding 3), now
+   pinned by `the_worker_volume_limit_admits_every_worker_claim_engineering_floats`.
+   David approved building it ahead (2026-12-05T21:38Z): it is parked
+   HELD, and boards only once steps 2 and 5 read clean.
+
+**Measured by**: the worker door's budget line names `w-4/default-disk-…`
+beside `w-1/u-scratch`; a building claim reads `host:w-4` (`boss orient`,
+`GET /api/claims`) and its dev-build worker's Pod runs on w-4;
+`read-volume-replica-history` shows no durable replica on w-4 a week
+later.
+
+**Not in this car**: w-4's gate volume and the gates station's fourth
+bay (design `121f44a1`): a later declared car once w-4 has proven work.
+Once its one disk is scratch (step 5), that car is also where the gate's
+disk comes from.
+
+## w-4's gate directory: the sequence
+
+Design `f0a10a23` D2 (backlog `739d417d`; David's option A, 2026-12-09
+~01:05Z): w-4's gate bay keeps its seed and workspaces in
+`/var/local/gate` on w-4's EPHEMERAL, shared with builds. Car 3 declares
+it: `patches/w-4.yaml` gains the `machine.files` marker
+`/var/local/gate/.declared-by-talos` and the kubelet bind of
+`/var/local/gate`, and `infra/cluster/manifests/gate-seed-local.yaml`
+gains PV `gate-w-4` and claim `boss-dev/gate-w-4` on that path, on w-4
+only. Both halves are inert until a pod mounts the claim, and no gate
+does until cars 2 and 5 land.
+
+1. `plan-a-node-converge w-4 <the commit car 3 merged as>`. Read against
+   w-4 now, the two entries are the only findings (`ABSENT`), so the plan
+   narrows to them and never re-sends the live Longhorn bind
+   (`w4_declares_its_gate_directory_and_its_converge_narrows_to_it`). A
+   `DOUBLED` Longhorn bind (step 1 of the sequence above) still stops it.
+   Talos v1.13.8 refused that narrowed patch in `--mode=no-reboot` ("this
+   config change can't be applied in immediate mode", over the new
+   `files` entry; ops-request `52d0e9f9`), so the plan renders it
+   **staged** (car 3b, backlog `61934727`, David's option A on approval
+   `26da759c`): two `--mode=staged` dry runs, additions only, and bytes
+   saying it takes effect at w-4's next reboot.
+2. `node-converge w-4 <commit> <plan_sha256>`, signed by David's passkey.
+   It stores the two entries as the config w-4 boots next and reads them
+   back there (`get machineconfig persistent`, each `MATCH`), with the
+   running config unchanged. Nothing restarts and nothing reboots.
+3. `plan-a-node-reboot w-4`, then `reboot-node w-4 <plan_sha256>`, signed
+   by David's passkey: w-4 boots the staged config. Then
+   `plan-a-node-converge w-4 <commit>` reads every declared entry live; it
+   refuses with nothing to converge, every entry `MATCH`.
+4. The proof, as the seed directory's: a pod in boss-dev on claim
+   `gate-w-4`, as the gate's identity, writes a file, `cp --reflink=always`
+   succeeds, and the device it reads is w-4's EPHEMERAL. No verb runs this
+   yet: `prove-gate-volume` proves claim `gate` and refuses EPHEMERAL by
+   design. The `shared-scratch` disk kind (car 4) is the runner's own
+   assertion of the same device.

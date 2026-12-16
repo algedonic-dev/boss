@@ -61,7 +61,10 @@
 //! moves from the reviewed workload is red by name even where the policy
 //! would still admit it (a schedule, a history limit — what the policy
 //! does not bound). The fold dropped the manifest's Namespace document
-//! and changed nothing else in it.
+//! and changed nothing else in it. One line has moved since, in the
+//! manifest, the policy and the fixture together: the nodeSelector gained
+//! `kubernetes.io/hostname: w-1` on 2026-12-05, because the build label
+//! alone had come to select w-4 too (backlog 6abc79e0).
 //!
 //! WHAT IT CANNOT HOLD, stated: the evaluator is cel-rust, not the API
 //! server's cel-go. cel-rust has NO TYPE CHECKER, so anything the
@@ -1057,6 +1060,26 @@ fn moves() -> Vec<(&'static str, Edit, &'static str)> {
         m(
             "a second selector key",
             |t| t["spec"]["nodeSelector"]["x"] = json!("y"),
+            NODE,
+        ),
+        // The build label alone selects EVERY build node, and since w-4
+        // joined on 2026-12-04 carrying it there are two: on w-4 the two
+        // hostPath directories do not exist, the pod never starts, and
+        // the Job fails DeadlineExceeded (boss-node-trim-29939800,
+        // backlog 6abc79e0). The paths are w-1's, so the pod names w-1.
+        m(
+            "the build label alone (any build node, w-4 among them)",
+            |t| t["spec"]["nodeSelector"] = json!({"boss.dev/purpose": "build"}),
+            NODE,
+        ),
+        m(
+            "another build node by name",
+            |t| t["spec"]["nodeSelector"]["kubernetes.io/hostname"] = json!("w-4"),
+            NODE,
+        ),
+        m(
+            "the node by name alone, without the build label",
+            |t| t["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": "w-1"}),
             NODE,
         ),
         m(

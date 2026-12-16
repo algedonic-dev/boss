@@ -220,6 +220,7 @@ pub(crate) struct GateJob {
     pub carrier: bool,
     /// Does it carry [`LAYOUT_LABEL`]`=`[`LAYOUT_JUDGED_INIT`]?
     pub judged_init: bool,
+    pub(super) inputs: super::native_edit_level::GateInputs,
     /// `None` while neither `succeeded` nor `failed` is set and the Job
     /// is live by [`crate::gate::job_live`] (backlog db6bdb4f).
     pub finished: Option<Finished>,
@@ -273,6 +274,7 @@ pub(crate) fn gate_jobs_from_json(list: &Value) -> Vec<GateJob> {
                 carrier: labels.get(CARRIER_LABEL).and_then(Value::as_str) == Some(CARRIER_POD_LOG),
                 judged_init: labels.get(LAYOUT_LABEL).and_then(Value::as_str)
                     == Some(LAYOUT_JUDGED_INIT),
+                inputs: super::native_edit_level::gate_inputs(j),
                 finished,
             })
         })
@@ -304,6 +306,17 @@ pub(crate) struct GatePod {
     /// by tag; this is which build ran (design cdf626ac Q1). Empty where
     /// the cluster states none.
     pub image_ids: std::collections::BTreeMap<String, String>,
+    /// The newest pod's `metadata.uid`, empty where the cluster states
+    /// none.
+    pub pod_uid: String,
+    /// Each started container's incarnation, the kubelet's:
+    /// `{container_id, restart_count, started_at}` by name, init
+    /// containers included. The runner reads the postgres sidecar's
+    /// memory.peak through that server and names its pod from the
+    /// downward API, but only the kubelet can say which container the
+    /// server ran in and whether it restarted (backlog 4d3550a8; design
+    /// f9cad6eb D3; postgres-sidecar-evidence.py joins the two).
+    pub containers: std::collections::BTreeMap<String, Value>,
 }
 
 /// How a container ended: the kubelet's own account.
@@ -422,12 +435,36 @@ pub(crate) fn gate_pod_from_json(list: &Value) -> GatePod {
     let waiting = gate
         .map(|c| text(c, "/state/waiting/reason"))
         .unwrap_or_default();
-    let image_ids = ["/status/initContainerStatuses", "/status/containerStatuses"]
-        .iter()
-        .filter_map(|p| pod.pointer(p).and_then(Value::as_array))
-        .flatten()
+    let statuses = || {
+        ["/status/initContainerStatuses", "/status/containerStatuses"]
+            .iter()
+            .filter_map(|p| pod.pointer(p).and_then(Value::as_array))
+            .flatten()
+    };
+    let image_ids = statuses()
         .map(|c| (text(c, "/name"), text(c, "/imageID")))
         .filter(|(name, id)| !name.is_empty() && !id.is_empty())
+        .collect();
+    // A container with no id was never started, so it has no incarnation.
+    let containers = statuses()
+        .map(|c| (text(c, "/name"), text(c, "/containerID"), c))
+        .filter(|(name, id, _)| !name.is_empty() && !id.is_empty())
+        .map(|(name, id, c)| {
+            let started = [
+                text(c, "/state/running/startedAt"),
+                text(c, "/state/terminated/startedAt"),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty());
+            (
+                name,
+                json!({
+                    "container_id": id,
+                    "restart_count": c.get("restartCount").cloned().unwrap_or(Value::Null),
+                    "started_at": started,
+                }),
+            )
+        })
         .collect();
     let seen = [
         text(pod, "/status/phase"),
@@ -450,6 +487,8 @@ pub(crate) fn gate_pod_from_json(list: &Value) -> GatePod {
         judged_init,
         maintenance,
         image_ids,
+        pod_uid: text(pod, "/metadata/uid"),
+        containers,
     }
 }
 
@@ -945,6 +984,10 @@ pub(crate) fn judge_by(
             // Which build ran each container: the kubelet's resolved
             // imageID, since the manifest names a tag (cdf626ac Q1).
             "image_ids": pod.image_ids,
+            // Which pod, and which incarnation of each container: the
+            // kubelet's half of the sidecar's memory reading (4d3550a8).
+            "pod_uid": pod.pod_uid,
+            "containers": pod.containers,
             // The conductor's account of the runner's gate.log frames:
             // verified, a verified prefix, refused, or why there are none.
             "gate_log": gate_log,
@@ -1286,9 +1329,16 @@ pub(crate) struct Kubectl {
     pub bound: std::time::Duration,
 }
 
+/// The child's whole output, with `input` on its stdin when there is one:
+/// fed and drained together, so neither side waits on the other's full
+/// pipe.
 async fn cluster_command_output(
     mut command: tokio::process::Command,
+    input: Option<&[u8]>,
 ) -> std::io::Result<std::process::Output> {
+    if input.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    }
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1297,10 +1347,25 @@ async fn cluster_command_output(
     // boundary off the executor whose timer bounds this read. If its waiter
     // is dropped, the blocking task retains ownership; its eventual Child
     // result is dropped with kill_on_drop rather than becoming an orphan.
-    let child = tokio::task::spawn_blocking(move || command.spawn())
+    let mut child = tokio::task::spawn_blocking(move || command.spawn())
         .await
         .map_err(std::io::Error::other)??;
-    child.wait_with_output().await
+    let stdin = child.stdin.take();
+    let feed = async move {
+        match (stdin, input) {
+            (Some(mut stdin), Some(input)) => {
+                tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await
+            }
+            _ => Ok(()),
+        }
+    };
+    let (fed, out) = tokio::join!(feed, child.wait_with_output());
+    let out = out?;
+    // A client that failed before reading says why on its own stderr.
+    if out.status.success() {
+        fed?;
+    }
+    Ok(out)
 }
 
 impl Default for Kubectl {
@@ -1315,21 +1380,9 @@ impl Default for Kubectl {
 impl Kubectl {
     /// One bounded read: stdout on success, the client's own words on a
     /// refusal, and a line naming the bound when it ran out.
-    async fn read(&self, namespace: &str, args: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) async fn read(&self, namespace: &str, args: &[&str]) -> Result<Vec<u8>> {
         let what = args.join(" ");
-        let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(["-n", namespace])
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let out = match tokio::time::timeout(self.bound, cluster_command_output(cmd)).await {
-            Ok(out) => out.with_context(|| format!("running {} {what}", self.program))?,
-            Err(_) => bail!(
-                "{} {what} did not answer within {}s; client cleanup remains owned",
-                self.program,
-                self.bound.as_secs_f32()
-            ),
-        };
+        let out = self.output(namespace, args, None).await?;
         if !out.status.success() {
             bail!(
                 "{} {what} failed: {}",
@@ -1338,6 +1391,32 @@ impl Kubectl {
             );
         }
         Ok(out.stdout)
+    }
+
+    /// One bounded invocation, whatever its exit status, with `input` on
+    /// its stdin when there is one. An error is a client that never
+    /// answered, so a WRITE that ends in one may have landed: `boss check`
+    /// creates its Job through here and says so.
+    pub(crate) async fn output(
+        &self,
+        namespace: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output> {
+        let what = args.join(" ");
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.args(["-n", namespace])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(self.bound, cluster_command_output(cmd, input)).await {
+            Ok(out) => out.with_context(|| format!("running {} {what}", self.program)),
+            Err(_) => bail!(
+                "{} {what} did not answer within {}s; client cleanup remains owned",
+                self.program,
+                self.bound.as_secs_f32()
+            ),
+        }
     }
 }
 
@@ -1807,6 +1886,7 @@ mod tests {
             created: "2026-10-06T19:00:00Z".into(),
             carrier: true,
             judged_init: false,
+            inputs: Default::default(),
             finished: finished.map(|failed| Finished {
                 failed,
                 reason: if failed {
@@ -2581,6 +2661,76 @@ mod tests {
         let got: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(got["recorded_by"]["image_ids"]["gate"], gate);
         assert_eq!(got["recorded_by"]["image_ids"]["postgres"], pg);
+    }
+
+    /// WHICH POD, AND WHICH INCARNATION OF EACH CONTAINER, from the
+    /// kubelet (backlog 4d3550a8; design f9cad6eb D3). The runner reads
+    /// the postgres sidecar's memory.peak through its own server and
+    /// names its pod from the downward API; only the recorder can say
+    /// which container that server ran in and whether it restarted, so it
+    /// writes the pod's uid and every started container's id, restart
+    /// count and start beside the runner's facts. A container the kubelet
+    /// has not started has no incarnation and is left out.
+    #[test]
+    fn a_recorded_receipt_names_the_pod_and_each_containers_incarnation() {
+        let pg = "containerd://0123456789abcdef";
+        let list = json!({"items": [{"metadata": {"name": "p", "uid": "pod-uid-1",
+                "creationTimestamp": "t"},
+            "status": {
+                "initContainerStatuses": [{"name": "postgres", "containerID": pg,
+                    "restartCount": 0, "state": {"terminated": {"exitCode": 0,
+                        "startedAt": "2026-12-02T17:00:00Z"}}}],
+                "containerStatuses": [{"name": "gate", "containerID": "containerd://g",
+                    "restartCount": 0, "state": {"terminated": {"exitCode": 0,
+                        "reason": "Completed", "message": "m",
+                        "startedAt": "2026-12-02T17:00:05Z"}}},
+                    {"name": "unstarted", "containerID": "", "restartCount": 0,
+                        "state": {"waiting": {}}}]}}]});
+        let pod = gate_pod_from_json(&list);
+        assert_eq!(pod.pod_uid, "pod-uid-1");
+        assert_eq!(
+            pod.containers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["gate", "postgres"]
+        );
+        assert_eq!(
+            pod.containers["postgres"],
+            json!({"container_id": pg, "restart_count": 0,
+                   "started_at": "2026-12-02T17:00:00Z"})
+        );
+        let payload = json!({"verdict": "green", "head": HEAD}).to_string();
+        let log = framed(JOB, "green", &payload);
+        let mut ended_pod = ended_on(&first_trailer(&log), 0, "Completed");
+        ended_pod.pod_uid = pod.pod_uid.clone();
+        ended_pod.containers = pod.containers.clone();
+        let Carried::Record { receipt, .. } =
+            judge(&open_run(), &job(None), &ended_pod, &log, "boss-dev", at())
+        else {
+            panic!("a complete frame is recorded");
+        };
+        let got: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(got["recorded_by"]["pod_uid"], "pod-uid-1");
+        assert_eq!(
+            got["recorded_by"]["containers"]["postgres"]["container_id"],
+            pg
+        );
+        assert_eq!(
+            got["recorded_by"]["containers"]["postgres"]["restart_count"],
+            0
+        );
+        // A restarted sidecar says so, and a running one is dated from
+        // its running state.
+        let restarted = json!({"items": [{"metadata": {"name": "p", "uid": "u"},
+            "status": {"initContainerStatuses": [{"name": "postgres",
+                "containerID": pg, "restartCount": 2,
+                "state": {"running": {"startedAt": "2026-12-02T17:09:00Z"}}}]}}]});
+        assert_eq!(
+            gate_pod_from_json(&restarted).containers["postgres"],
+            json!({"container_id": pg, "restart_count": 2,
+                   "started_at": "2026-12-02T17:09:00Z"})
+        );
     }
 
     /// The receipt is recorded on the packet the JOB names. What it says
@@ -3542,7 +3692,7 @@ mod tests {
         let baseline = ticks.load(Ordering::SeqCst);
         let bound = std::time::Duration::from_millis(400);
         let began = std::time::Instant::now();
-        let request = tokio::time::timeout(bound, cluster_command_output(command));
+        let request = tokio::time::timeout(bound, cluster_command_output(command, None));
         tokio::pin!(request);
         let initial = futures::poll!(&mut request);
         let first_poll = began.elapsed();
@@ -3601,7 +3751,7 @@ mod tests {
             let request = tokio::spawn(async move {
                 tokio::time::timeout(
                     std::time::Duration::from_millis(400),
-                    cluster_command_output(command),
+                    cluster_command_output(command, None),
                 )
                 .await
             });

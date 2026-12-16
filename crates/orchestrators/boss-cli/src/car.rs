@@ -43,6 +43,7 @@
 
 use anyhow::{Context, Result, bail};
 use boss_jobs::car::{self, BUILD, BUILD_SLUG};
+use boss_jobs::testing_frame;
 use serde_json::{Value, json};
 
 /// WHICH ITEM THIS CAR IS FOR — exactly one of three answers, stated at
@@ -789,6 +790,9 @@ pub(crate) async fn into_gate(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<String>> {
     let cars = open_cars_via(door).await?;
+    if let Some(id) = into_testing_frame(door, &cars, branch, gate_run, head, now).await? {
+        return Ok(Some(id));
+    }
     let found = match car::run_car_for(&cars, agent_run, item, branch)
         .map_err(|why| anyhow::anyhow!("boss gate: the car was not moved — {why}"))?
     {
@@ -867,6 +871,59 @@ pub(crate) async fn into_gate(
     Ok(Some(id))
 }
 
+/// A CAR AT THE TESTING STATION IS TESTED THERE (backlog 4d416279): the
+/// launch stamps the frame's `test` step with its gate-run and head
+/// ([`testing_frame::launch`]), and the verdict completes the frame, not
+/// the car's own `gate` step. `None` when the branch has no car at the
+/// station, which is every car until Engineering's routes are published.
+async fn into_testing_frame(
+    door: &dyn crate::car_retire::Door,
+    cars: &[Value],
+    branch: &str,
+    gate_run: &str,
+    head: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>> {
+    let at_testing: Vec<&Value> = cars
+        .iter()
+        .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
+        .filter(|c| testing_frame::open_test_step(c).is_some())
+        .collect();
+    let found = match at_testing.as_slice() {
+        [] => return Ok(None),
+        [one] => *one,
+        more => bail!(
+            "{} open cars on {branch} stand at the Testing station, and a gate-run tests one",
+            more.len()
+        ),
+    };
+    let id = found
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("the car at the Testing station has no id"))?;
+    let Some(plan) =
+        testing_frame::launch(found, gate_run, head, now).map_err(anyhow::Error::msg)?
+    else {
+        return Ok(None);
+    };
+    if crate::car_retire::patch_step_metadata_expecting(
+        door,
+        id,
+        &plan.step,
+        plan.merge,
+        &plan.expect,
+    )
+    .await?
+        == crate::car_retire::Judged::Moved
+    {
+        bail!(
+            "car {id}'s Testing frame took another launch after it was read, so gate-run \
+             {gate_run} does not hold it"
+        );
+    }
+    Ok(Some(id.to_string()))
+}
+
 /// A MACHINE RELAUNCH HOLDS THE GATE ITS LOST RUN HELD (backlog 37111b65
 /// car (a), design 689d1f7f). The conductor's relaunch of a lost car gate
 /// takes the car's `gate` step over — `car::relaunch_takeover`'s judged
@@ -924,7 +981,9 @@ pub(crate) async fn relaunch_into_gate(
 /// THE GATE-RUN'S R8 EDGE, READ BACK OFF THE CAR (design 689d1f7f car 2,
 /// backlog a3a367e4): once `car` reads as held by `gate_run`, the
 /// gate-run records the edge to that car's `gate` step
-/// (`boss_jobs::fulfils`) and its verdict follows it. `false` when the
+/// (`boss_jobs::fulfils`) and its verdict follows it. A car at the
+/// Testing station is read off its frame's `test` step first, as the
+/// launch stamped it ([`testing_frame::edge_patch`]). `false` when the
 /// car no longer reads as held by it — a stamp that lost to an ending or
 /// a newer launch writes no edge. One writer for both doors that hold a
 /// gate: `boss gate`'s launch and the conductor's relaunch.
@@ -935,13 +994,15 @@ pub(crate) async fn fulfils_from_read_back(
 ) -> Result<bool> {
     let read = crate::car_retire::read_via(door, car).await?;
     let read = read.get("data").cloned().unwrap_or(read);
-    let Some(edge) = car::gate_edge(&read, gate_run) else {
+    let edge = testing_frame::edge_patch(&read, gate_run)
+        .or_else(|| car::gate_edge(&read, gate_run).map(|edge| edge.patch()));
+    let Some(edge) = edge else {
         return Ok(false);
     };
     door.send(
         reqwest::Method::PATCH,
         &format!("/api/jobs/{gate_run}/metadata"),
-        Some(edge.patch()),
+        Some(edge),
     )
     .await?;
     Ok(true)
@@ -1205,6 +1266,41 @@ pub(crate) async fn waits_on(
     Ok(())
 }
 
+/// `boss car editor-from-gate <car>` — ask the server to supply the car's
+/// missing editor from its own gate-run (backlog fd463d62). Thin by
+/// design: the rule, the reads and the write are the server's
+/// (`POST /api/jobs/{car}/editor-from-gate`, `boss_jobs::car_editor`), so
+/// the write is judged where it lands; this resolves the car and prints
+/// the answer, or the door's refusal as it came. It names no gate-run:
+/// the server reads only the one the car records (review a8abd76a F1).
+pub(crate) async fn editor_from_gate(given: &str, dry_run: bool) -> Result<()> {
+    let http = crate::sor_client::machine_client()?;
+    let (found, branch) = crate::rerail::find_car(&http, given).await?;
+    let id = found
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("car {branch} carries no id"))?;
+    let body = json!({});
+    let path = format!("/api/jobs/{id}/editor-from-gate");
+    if dry_run {
+        println!("boss car editor-from-gate: DRY — would POST {path} with {body}");
+        return Ok(());
+    }
+    let answer = crate::sor_client::api(&http, reqwest::Method::POST, &path, Some(body))
+        .await?
+        .unwrap_or_default();
+    println!(
+        "boss car editor-from-gate: {branch} ({id}) now records built_by {} from gate-run {} (event {})",
+        answer["built_by"],
+        answer
+            .pointer("/built_by_source/gate_run")
+            .cloned()
+            .unwrap_or_default(),
+        answer["event_id"],
+    );
+    Ok(())
+}
+
 /// The fields of a declared wait as a writer was GIVEN them — by `boss
 /// car waits-on`'s flags, by `boss gate --park-waits-on*`, or by the
 /// `[waits_on]` table of a park file. Each is the `boss_jobs::car` key
@@ -1394,6 +1490,95 @@ pub(crate) fn waits_on_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One car in the jobs API, its step metadata written only as judged.
+    struct OneCar(std::sync::Mutex<Value>, std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::car_retire::Door for OneCar {
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<Option<Value>> {
+            if method == reqwest::Method::GET {
+                let car = self.0.lock().unwrap().clone();
+                return Ok(Some(if path.starts_with("/api/jobs?") {
+                    json!({"data": [car], "total": 1})
+                } else {
+                    car
+                }));
+            }
+            let said = format!("{method} {path} {}", body.unwrap_or_default());
+            self.1.lock().unwrap().push(said);
+            Ok(None)
+        }
+
+        async fn send_expecting(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+            expect: &serde_json::Map<String, Value>,
+        ) -> Result<Option<Value>> {
+            assert_eq!(method, reqwest::Method::PATCH);
+            let id = path.split('/').nth(5).unwrap();
+            let mut car = self.0.lock().unwrap();
+            let steps = car["steps"].as_array_mut().unwrap();
+            let step = steps.iter_mut().find(|s| s["id"] == id).unwrap();
+            for (key, read) in expect {
+                assert_eq!(&step["metadata"][key.as_str()], read, "{key}");
+            }
+            for (key, value) in body.unwrap().as_object().unwrap() {
+                step["metadata"][key] = value.clone();
+            }
+            Ok(None)
+        }
+    }
+
+    /// A CAR AT THE TESTING STATION IS TESTED THERE (backlog 4d416279):
+    /// the launch stamps its frame's `test` step, not the car's own
+    /// `gate` step, and the gate-run's edge leads to the frame. A car with
+    /// no open frame is launched on its `gate` step as before.
+    #[tokio::test]
+    async fn a_launch_takes_the_test_step_of_a_car_at_the_testing_station() {
+        let step = |id: &str, slug: &str, status: &str| {
+            json!({"id": id, "spec_slug": slug, "status": status,
+                   "metadata": {"fulfilled_by": "gate-run"}})
+        };
+        let head = "c90876d34a8d0f1e";
+        for (status, held, waits) in [("ready", "t", "g"), ("completed", "g", "t")] {
+            let door = OneCar(
+                json!({"id": "car", "kind": "ship-a-change", "status": "open",
+                       "metadata": {"branch": "feat/tested"},
+                       "steps": [step("b", "build", "completed"), step("g", "gate", "ready"),
+                                 step("t", "test", status)]})
+                .into(),
+                Default::default(),
+            );
+            let now = chrono::Utc::now();
+            let moved = into_gate(&door, "feat/tested", "run", head, "t", None, None, now)
+                .await
+                .unwrap();
+            assert_eq!(moved.as_deref(), Some("car"));
+            let car = door.0.lock().unwrap().clone();
+            let stamped = |id: &str| {
+                let steps = car["steps"].as_array().unwrap();
+                let step = steps.iter().find(|s| s["id"] == id).unwrap();
+                step["metadata"].get(car::GATE_RUN).cloned()
+            };
+            assert_eq!(stamped(held), Some(json!("run")), "{status}");
+            assert_eq!(stamped(waits), None, "{status}");
+
+            assert!(fulfils_from_read_back(&door, "car", "run").await.unwrap());
+            let writes = door.1.lock().unwrap();
+            let edge = writes.last().unwrap();
+            assert!(edge.starts_with("PATCH /api/jobs/run/metadata "), "{edge}");
+            assert!(edge.contains(&format!("\"step\":\"{held}\"")), "{edge}");
+            assert_eq!(edge.contains("answers"), held == "t", "{edge}");
+        }
+    }
 
     #[test]
     fn a_padded_no_item_reason_survives_its_own_green_and_regate() {

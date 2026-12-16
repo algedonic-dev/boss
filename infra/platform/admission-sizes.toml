@@ -1,0 +1,6 @@
+# Initial names a filer may record to describe the size of a change.
+size = [
+    { name = "small" },
+    { name = "medium" },
+    { name = "large" },
+]

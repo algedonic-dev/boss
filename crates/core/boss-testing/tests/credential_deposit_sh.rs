@@ -25,7 +25,10 @@
 //! also checks is that none of them reaches the output, the run
 //! summary, or a request body.
 
-use boss_testing::{repo_root, scratch_dir, without_proxy, write_exec, write_file};
+use boss_jobs::credentials::credential_fingerprint as fingerprint;
+use boss_testing::{
+    assert_absent, credential_runs, repo_root, scratch_dir, without_proxy, write_exec, write_file,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -40,6 +43,14 @@ const CONVERGE: &str = "infra/forge/forge-converge.sh";
 const OLD: &str = "0ld00000000000000000000000000000c0ffee01";
 const NEW: &str = "new11111111111111111111111111111feedbe02";
 const BAD: &str = "bad22222222222222222222222222222deadba03";
+
+// For the fragment check alone: mixed case with no digit runs, so no four
+// characters of any occur in anything the script honestly prints (its
+// name, the paths, the URL, the packet ids) — the check then catches a
+// printed fragment and nothing else (the shape of credential_render_sh.rs).
+const RUN_OLD: &str = "QzVwKxPmJtRyBnHfLdGsAeUoQiKqWvZrTxMbNcLp";
+const RUN_NEW: &str = "ZrHtQmXbNkCwVyGjPdSfLaEuRoNhIxZyWkTbVcMq";
+const RUN_BAD: &str = "PwLsKdJfHgYtRqEzWxCvBnMaUiOkNjMhGbVfTrDe";
 
 fn last8(s: &str) -> &str {
     &s[s.len() - 8..]
@@ -489,7 +500,11 @@ fn the_first_pass_moves_the_url_credential_into_a_file_and_strips_the_remote() {
             fill.contains("username=david") && fill.contains(&format!("password={OLD}")),
             "git's own credential fill for the forge URL answers from the file: {fill}"
         );
-        assert_eq!(c.summary("checkout_token_last_eight"), last8(OLD), "{out}");
+        assert_eq!(
+            c.summary("checkout_token_fingerprint"),
+            fingerprint(OLD),
+            "{out}"
+        );
         assert_eq!(c.summary("deposit_secret"), "absent", "{out}");
         assert!(c.summary("deposit_action").contains("cutover"), "{out}");
         assert_eq!(c.summary("deposit_remote"), "stripped", "{out}");
@@ -542,8 +557,11 @@ fn a_new_secret_value_is_proved_then_installed_and_its_delivery_recorded() {
         "the Secret's value is installed"
     );
     assert!(c.fill().contains(&format!("password={NEW}")));
-    assert_eq!(c.summary("checkout_token_last_eight"), last8(NEW));
-    assert_eq!(c.summary("deposit_secret"), format!("held:{}", last8(NEW)));
+    assert_eq!(c.summary("checkout_token_fingerprint"), fingerprint(NEW));
+    assert_eq!(
+        c.summary("deposit_secret"),
+        format!("held:{}", fingerprint(NEW))
+    );
     assert!(c.summary("deposit_action").contains("installed"), "{out}");
     let kubectl = std::fs::read_to_string(c.root.join("kubectl.log")).unwrap();
     assert!(
@@ -563,7 +581,11 @@ fn a_new_secret_value_is_proved_then_installed_and_its_delivery_recorded() {
         writes[0]
     );
     let merged: serde_json::Value = serde_json::from_str(&writes[0].body).unwrap();
-    assert_eq!(merged["delivered_last_eight"], last8(NEW));
+    // Backlog 0d9a9b86 car 2 (design c55a1862): the record names the
+    // value by fingerprint alone. The last eight went once the published
+    // rotate-a-credential row required the fingerprint in its place.
+    assert_absent!(merged, "delivered_last_eight");
+    assert_eq!(merged["delivered_fingerprint"], fingerprint(NEW));
     assert!(
         merged["delivered_to"]
             .as_str()
@@ -619,7 +641,7 @@ fn a_dead_secret_value_does_not_stop_the_url_cutover() {
             action.contains("cutover") && action.contains("did not authenticate"),
             "{userinfo:?}: the record names both — the cutover and the dead value: {action}"
         );
-        assert!(action.contains(last8(BAD)), "{action}");
+        assert!(action.contains(&fingerprint(BAD)), "{action}");
         assert_eq!(c.summary("deposit_remote"), "stripped", "{out}");
         assert!(c.server.writes().is_empty(), "no delivery of a dead value");
         c.assert_nothing_leaked(&out);
@@ -666,8 +688,106 @@ fn a_secret_that_moves_during_the_pass_records_no_delivery() {
     let writes = c.server.writes();
     assert_eq!(writes.len(), 2, "{out}");
     let merged: serde_json::Value = serde_json::from_str(&writes[0].body).unwrap();
-    assert_eq!(merged["delivered_last_eight"], last8(NEW), "{merged}");
+    assert_absent!(merged, "delivered_last_eight");
+    assert_eq!(
+        merged["delivered_fingerprint"],
+        fingerprint(NEW),
+        "{merged}"
+    );
     c.assert_nothing_leaked(&out);
+}
+
+/// Backlog 0d9a9b86 car 2 (design c55a1862 D5): the forge-converge
+/// packet this pass writes every ten minutes names a token by its sha256
+/// fingerprint, and no run of four or more of a token's characters
+/// reaches its output or its summary — on the cutover, the refusal, the
+/// install with its delivery recorded, and a Secret that moved. The
+/// rotation packet's delivered step is judged with them: what is written
+/// there is kept for good.
+#[test]
+fn the_converge_record_names_tokens_by_fingerprint_and_carries_no_four_of_their_characters() {
+    // The control: a fingerprint is no fragment of its value, so a
+    // coincidental hex overlap cannot pass for a leak below.
+    for v in [RUN_OLD, RUN_NEW, RUN_BAD] {
+        assert!(
+            credential_runs(v, &fingerprint(v)).is_empty(),
+            "the fixture's own fingerprint carries a run of it: {}",
+            fingerprint(v)
+        );
+    }
+    let judge = |c: &Case, what: &str, out: &str| {
+        let summary = std::fs::read_to_string(&c.summary).unwrap_or_default();
+        let written: String = c.server.writes().into_iter().map(|w| w.body).collect();
+        for v in [RUN_OLD, RUN_NEW, RUN_BAD] {
+            for (where_, text) in [
+                ("output", out),
+                ("summary", summary.as_str()),
+                ("delivered step", written.as_str()),
+            ] {
+                assert!(!text.contains("last_eight"), "{what}, {where_}: {text}");
+                let runs = credential_runs(v, text);
+                assert!(
+                    runs.is_empty(),
+                    "{what}: {runs:?} of a token reached the {where_}:\n{text}"
+                );
+            }
+        }
+    };
+
+    // A dead Secret value and the URL cutover, in one pass.
+    let c = Case::new("runs-cutover");
+    c.set_remote(&c.url(&format!("david:{RUN_OLD}@")));
+    c.put_secret(RUN_BAD);
+    c.server.accept(&[RUN_OLD]);
+    let (rc, out) = c.run(&[], &[]);
+    assert_eq!(rc, 1, "{out}");
+    let action = c.summary("deposit_action");
+    assert!(
+        action.contains(&fingerprint(RUN_OLD)) && action.contains(&fingerprint(RUN_BAD)),
+        "both values are named, by fingerprint: {action}"
+    );
+    assert_eq!(
+        c.summary("checkout_token_fingerprint"),
+        fingerprint(RUN_OLD)
+    );
+    judge(&c, "cutover", &out);
+
+    // A new value installed, and its delivery recorded.
+    let c = Case::new("runs-install");
+    c.converted(RUN_OLD);
+    c.put_secret(RUN_NEW);
+    c.server.accept(&[RUN_OLD, RUN_NEW]);
+    c.jobs(&[c.open_rotation("forge-host-checkout-token", "ready")]);
+    let (rc, out) = c.run(&[], &[]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        c.summary("deposit_delivery"),
+        format!("recorded on c4fe0001: delivered {}", fingerprint(RUN_NEW)),
+        "{out}"
+    );
+    assert_eq!(
+        c.summary("deposit_secret"),
+        format!("held:{}", fingerprint(RUN_NEW))
+    );
+    assert_eq!(c.server.writes().len(), 2, "the delivered step was written");
+    judge(&c, "install", &out);
+
+    // A Secret that moved between the pass's two reads.
+    let c = Case::new("runs-moved");
+    c.converted(RUN_OLD);
+    c.put_secret(RUN_OLD);
+    let later = c.root.join("secret-later");
+    write_file(&later, RUN_NEW);
+    c.server.accept(&[RUN_OLD, RUN_NEW]);
+    c.jobs(&[c.open_rotation("forge-host-checkout-token", "ready")]);
+    let (rc, out) = c.run(&[], &[("STUB_SECRET_LATER", later.to_str().unwrap())]);
+    assert_eq!(rc, 0, "{out}");
+    let delivery = c.summary("deposit_delivery");
+    assert!(
+        delivery.contains("moved") && delivery.contains(&fingerprint(RUN_OLD)),
+        "{delivery}"
+    );
+    judge(&c, "moved", &out);
 }
 
 #[test]

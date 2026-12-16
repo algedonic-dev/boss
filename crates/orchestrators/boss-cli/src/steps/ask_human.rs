@@ -35,11 +35,16 @@
 //! `boss step nominate`. A step that already carries a different ask
 //! keeps it: the door does not overwrite protocol data.
 //!
-//! WHAT THIS CAR DOES NOT DO (the item's later cars). The server does
-//! not yet refuse an AGENT completing a step a person was asked for —
-//! today only `human_only` does that, and it brings passkey presence,
-//! which a runtime ask cannot introduce. And a design carrying founder
-//! questions is not yet routed through this door by itself.
+//! THE SERVER KEEPS THE ANSWER THE PERSON'S (the item's second car).
+//! While the ask stands — the step carries it, its nomination names the
+//! person, and the person holds it — the jobs API refuses a non-person
+//! completing or skipping it, moving it out of their queue, or writing
+//! their record on it (`boss_jobs::human_only::asked_person`). It is the
+//! roster half of the human-only rule: the passkey stays the protocol's,
+//! because a runtime ask cannot raise a step to presence.
+//!
+//! NOT YET: a design carrying founder questions is not routed through
+//! this door by itself.
 
 use std::path::PathBuf;
 
@@ -50,11 +55,11 @@ use super::{WAITING_STATUS, Wire, open_step, short, standing, status_of, step_af
 
 /// The key My Day reads the ask from — protocol data on a row, and the
 /// same key this door writes onto a running step.
-pub(crate) const PRESENTATION_KEY: &str = "human_presentation";
+pub(crate) const PRESENTATION_KEY: &str = boss_jobs::human_only::PRESENTATION_KEY;
 
 /// The record `boss step nominate` writes beside the assignee: who was
-/// asked for, why, by whom, when.
-pub(crate) const NOMINATION_KEY: &str = "nomination_requested";
+/// asked for, why, by whom, when — the key the server's guard reads.
+pub(crate) const NOMINATION_KEY: &str = boss_jobs::human_only::NOMINATION_KEY;
 
 /// One ask field's bound. The ask rides on a step every reader of the
 /// packet loads, so it is bounded before the write rather than after
@@ -223,6 +228,16 @@ pub(crate) fn judge(packet: &Value, step: &Value, presentation: &Value) -> Resul
 /// answered whole and non-empty — an empty or partial read cannot say
 /// who is an agent, so it is refused rather than read as "nobody".
 pub(crate) fn not_an_agent(agents: &Value, who: &str) -> Result<(), String> {
+    match why_an_agent(agents, who)? {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+/// What makes `who` an agent, or `None` for a person. `Err` is a registry
+/// that cannot say, which is neither (backlog d47d28d0: `boss design
+/// --replaces` must tell the two apart).
+pub(crate) fn why_an_agent(agents: &Value, who: &str) -> Result<Option<String>, String> {
     let rows = agents
         .get("data")
         .and_then(Value::as_array)
@@ -244,22 +259,22 @@ pub(crate) fn not_an_agent(agents: &Value, who: &str) -> Result<(), String> {
         ));
     }
     if let Some(spellings) = crate::factory::spellings(agents, who) {
-        return Err(format!(
+        return Ok(Some(format!(
             "{who:?} is an agent (agents registry: {}) — this door asks a PERSON; an agent \
              is nominated with `boss step nominate`",
             spellings.join(", ")
-        ));
+        )));
     }
     // The jobs domain's ONE definition of machine-shaped (CLAUDE.md §9a),
     // never a prefix list of this door's own: that copy had drifted
     // narrower and let `system` and every `<mode>:<model>` id through as a
     // person (review e887fdc9 B1, 2026-11-28).
     if boss_jobs::owner_resolution::is_automation_shaped(who) {
-        return Err(format!(
+        return Ok(Some(format!(
             "{who:?} is spelled as an agent or an automation, not a person"
-        ));
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The addressee: `--who`, or the packet's owner.

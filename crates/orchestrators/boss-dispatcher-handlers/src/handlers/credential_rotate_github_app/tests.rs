@@ -6,8 +6,9 @@
 
 use super::*;
 use crate::handlers::credential_issuer::{GitHubApi, GitHubAppRoot, Unconfigured};
-use crate::handlers::credential_subject::stub::{About, steerings};
+use crate::handlers::credential_subject::stub::{About, PASTED, assert_unechoed, steerings};
 use crate::handlers::github_stub::{self, APP_ID, GitHubStub, INSTALLATION_ID};
+use boss_jobs::credentials::credential_fingerprint;
 use std::sync::Mutex;
 
 const NS: &str = "boss";
@@ -381,16 +382,23 @@ fn the_declared_narrowing_parses_or_is_refused() {
 }
 
 #[test]
-fn a_scope_can_name_only_the_value_the_secret_holds() {
-    let held = "ghs_0123456789abcdefABCDEF0123456789wxyz";
-    assert!(judge_scope_naming(None, None, Some(held)).is_ok());
-    assert!(judge_scope_naming(None, None, None).is_ok());
-    assert!(judge_scope_naming(None, Some("6789wxyz"), Some(held)).is_ok());
-    let e = judge_scope_naming(None, Some("deadbeef"), Some(held)).unwrap_err();
-    assert!(e.contains("6789wxyz") && e.contains("deadbeef"), "{e}");
-    assert!(judge_scope_naming(None, Some("6789wxyz"), None).is_err());
-    let e = judge_scope_naming(Some("the-old-one"), None, Some(held)).unwrap_err();
+fn a_scope_names_nothing_the_broker_does_not_hold() {
+    let scope = |v: JsonValue| v.as_object().cloned().unwrap();
+    assert!(judge_scope_naming(&scope(json!({"credential": CREDENTIAL}))).is_ok());
+    // A field left empty names nothing.
+    for empty in [json!(null), json!(""), json!("  ")] {
+        assert!(
+            judge_scope_naming(&scope(json!({"old_token_last_eight": empty}))).is_ok(),
+            "{empty}"
+        );
+    }
+    let e = judge_scope_naming(&scope(json!({"old_token": "the-old-one"}))).unwrap_err();
     assert!(e.contains("no name or id"), "{e}");
+    // Any last eight is refused, unread and unechoed (backlog 0d9a9b86).
+    for eight in [json!("6789wxyz"), json!(42)] {
+        let e = judge_scope_naming(&scope(json!({"old_token_last_eight": eight}))).unwrap_err();
+        assert!(e.contains("v11") && !e.contains("6789wxyz"), "{e}");
+    }
 }
 
 // ----- the refresh (clock) door -----
@@ -669,12 +677,9 @@ async fn a_rotation_mints_verifies_revokes_the_held_value_installs_and_records_e
     secrets.watch(&gh, &old);
     let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
 
-    h.invoke(
-        &args(&[]),
-        &scope_ctx(json!({"credential": CREDENTIAL, "old_token_last_eight": last_eight(&old)})),
-    )
-    .await
-    .expect("rotation");
+    h.invoke(&args(&[]), &scope_ctx(json!({"credential": CREDENTIAL})))
+        .await
+        .expect("rotation");
 
     let new = secrets.get(KEY).unwrap();
     assert_ne!(new, old);
@@ -719,10 +724,58 @@ async fn a_rotation_mints_verifies_revokes_the_held_value_installs_and_records_e
     );
     assert!(flat.contains(DELIVERY_NOT_AWAITED), "{flat}");
     assert!(
-        flat.contains(&format!("ending in {}", last_eight(&old))),
-        "{flat}"
+        flat.contains(&credential_fingerprint(&old)),
+        "the revoke names the held value by its fingerprint: {flat}"
     );
     first_mint_probe_reads(&api);
+}
+
+/// Backlog 0d9a9b86 car 2 (design c55a1862, decided by David 2026-11-30):
+/// the broker's own records — the step fields and every phase it posts —
+/// name a token by its sha256 fingerprint and never by its last eight
+/// characters. The ops-runner broker stopped
+/// in car 2a (4b4c02bd); this is its GitHub App sibling.
+#[tokio::test]
+async fn a_rotation_names_the_held_token_by_fingerprint_never_by_its_last_eight() {
+    let gh = github_stub::serve(&[REPO]).await;
+    let old = a_live_token(&gh).await;
+    let api = jobs(PENDING).await;
+    let secrets = Arc::new(FakeSecrets::default());
+    secrets.seed(KEY, &old);
+    secrets.seed("token.expires-at", &in_minutes(50));
+    secrets.seed("token.minted-for", MINTED_BY_REFRESH);
+    secrets.watch(&gh, &old);
+    let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
+
+    h.invoke(&args(&[]), &scope_ctx(json!({"credential": CREDENTIAL})))
+        .await
+        .expect("rotation");
+
+    let new = secrets.get(KEY).unwrap();
+    let flat = api.everything_written();
+    for (what, value) in [("the held value", old.as_str()), ("the new value", &new)] {
+        assert!(
+            !flat.contains(&value[value.len() - 8..]),
+            "{what}'s last eight characters reached the record:\n{flat}"
+        );
+    }
+    assert!(
+        !flat.contains("last_eight"),
+        "a suffix field was written:\n{flat}"
+    );
+    let revoked = api
+        .rotations
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.ends_with("/revoked"))
+        .map(|(_, v)| v.clone())
+        .expect("a revoked phase");
+    assert_eq!(
+        revoked["old_token_fingerprint"],
+        json!(credential_fingerprint(&old)),
+        "{revoked}"
+    );
 }
 
 /// The car's recorded probe finds the first real mint by these words on
@@ -852,6 +905,7 @@ async fn a_scope_naming_a_token_the_broker_cannot_revoke_is_refused_before_the_m
     let old = a_live_token(&gh).await;
     for metadata in [
         json!({"old_token": "boss-dr-push"}),
+        json!({"old_token_id": "7"}),
         json!({"old_token_last_eight": "deadbeef"}),
     ] {
         let api = jobs(PENDING).await;
@@ -866,10 +920,80 @@ async fn a_scope_naming_a_token_the_broker_cannot_revoke_is_refused_before_the_m
             matches!(err, HandlerError::Permanent(_)),
             "{metadata}: {err:?}"
         );
+        // Nobody is sent to a credential's own characters to name it
+        // (design c55a1862 D4): the held token is the only one the broker
+        // can end, so the way past a name is to name nothing.
+        if metadata
+            .get("old_token")
+            .or(metadata.get("old_token_id"))
+            .is_some()
+        {
+            let said = err.to_string();
+            assert!(said.ends_with("Leave both empty"), "{said}");
+        }
         assert_eq!(secrets.writes(), 0);
         assert!(api.phases().is_empty());
     }
     assert_eq!(gh.minted(), 1, "only the fixture's own mint");
+}
+
+/// Backlog 0d9a9b86 (design c55a1862 D4): the rotate-a-credential row
+/// stopped offering `old_token_last_eight` at v11 (published
+/// 2026-12-13T14:55Z), and no broker reads it any more. A scope that still
+/// carries it is refused before the mint, EVEN when the eight are the held
+/// token's: the broker no longer judges them, and the refusal repeats none.
+#[tokio::test]
+async fn a_scope_naming_the_held_token_by_its_last_eight_is_refused_though_it_matches() {
+    let gh = github_stub::serve(&[REPO]).await;
+    let old = a_live_token(&gh).await;
+    let api = jobs(PENDING).await;
+    let secrets = Arc::new(FakeSecrets::default());
+    secrets.seed(KEY, &old);
+    let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
+    let eight = &old[old.len() - 8..];
+    let err = h
+        .invoke(
+            &args(&[]),
+            &scope_ctx(json!({"credential": CREDENTIAL, "old_token_last_eight": eight})),
+        )
+        .await
+        .expect_err("the retired field is refused, not judged");
+    assert!(matches!(err, HandlerError::Permanent(_)), "{err:?}");
+    let said = format!("{err} {err:?}");
+    assert!(
+        said.contains("old_token_last_eight") && said.contains("v11"),
+        "the refusal names the retired field and the version that dropped it: {said}"
+    );
+    assert!(!said.contains(eight), "{said}");
+    assert_eq!(secrets.writes(), 0);
+    assert!(api.phases().is_empty());
+    assert_eq!(gh.minted(), 1, "only the fixture's own mint");
+    assert!(gh.state.lock().unwrap().live.contains(&old));
+}
+
+/// Backlog f63545d4. An installation token has no name, so whatever is
+/// typed as `old_token` is refused, and a pasted value would be copied out
+/// of the step into the refusal. The refusal names the field instead.
+#[tokio::test]
+async fn a_refused_old_token_is_named_by_its_field_and_never_repeated() {
+    let gh = github_stub::serve(&[REPO]).await;
+    let api = jobs(PENDING).await;
+    let secrets = Arc::new(FakeSecrets::default());
+    secrets.seed(KEY, &a_live_token(&gh).await);
+    let h = CredentialRotateGitHubApp::new(api.url.clone(), issuer(&gh), secrets.clone());
+    let err = h
+        .invoke(&args(&[]), &scope_ctx(json!({"old_token": PASTED})))
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, HandlerError::Permanent(_)), "{err:?}");
+    let said = format!("{err} {err:?}");
+    assert_unechoed(PASTED, &said);
+    assert!(
+        said.contains("old_token") && said.contains("no name or id"),
+        "{said}"
+    );
+    assert_eq!(secrets.writes(), 0);
+    assert!(api.phases().is_empty());
 }
 
 /// Backlog fb38a691. The packet's Subject is the credential: a scope step

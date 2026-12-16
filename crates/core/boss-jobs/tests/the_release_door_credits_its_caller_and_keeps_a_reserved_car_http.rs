@@ -44,8 +44,16 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/corrections.rs"]
+mod corrections;
+#[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/new_reservations.rs"]
+mod new_reservations;
 #[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/raw_hold_readback.rs"]
 mod raw_hold_readback;
+#[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/release_step_doors.rs"]
+mod release_step_doors;
+#[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/review_step_writers.rs"]
+mod review_step_writers;
 
 #[tokio::test]
 async fn gate_submission_poison_cannot_start_a_repoint_or_bare_release_sequence() {
@@ -335,6 +343,8 @@ struct RacePolicy {
     inner: Arc<dyn PolicyClient>,
     jobs: Arc<InMemoryJobs>,
     race: ReservationRace,
+    /// What the race writes onto the step.
+    patch: Value,
 }
 
 #[async_trait::async_trait]
@@ -348,11 +358,10 @@ impl PolicyClient for RacePolicy {
         if action == Action::Update {
             let step = self.race.lock().unwrap().take();
             if let Some(step) = step {
-                let patch = json!({boss_jobs::car::RELEASER:"emp-another"});
                 self.jobs
                     .merge_step_metadata_at(
                         &step,
-                        patch.as_object().unwrap(),
+                        self.patch.as_object().unwrap(),
                         &boss_core::publisher::EventStamp::new(
                             "jobs",
                             boss_core::actor::ActorId::Automation("test-race".into()),
@@ -394,6 +403,17 @@ fn app_with_readback_rehold(
     roster: Option<Arc<dyn boss_jobs::owner_resolution::RosterLookup>>,
     rehold: Option<ReservationRace>,
 ) -> (Router, Arc<InMemoryJobs>) {
+    let patch = json!({boss_jobs::car::RELEASER:"emp-another"});
+    app_with_race_patch(actors, race, patch, roster, rehold)
+}
+
+fn app_with_race_patch(
+    actors: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>,
+    race: ReservationRace,
+    patch: Value,
+    roster: Option<Arc<dyn boss_jobs::owner_resolution::RosterLookup>>,
+    rehold: Option<ReservationRace>,
+) -> (Router, Arc<InMemoryJobs>) {
     let jobs = Arc::new(InMemoryJobs::new());
     let stations = Arc::new(boss_jobs::InMemoryStations::new());
     let mut dock = boss_jobs::StationSpec::draft(
@@ -422,13 +442,27 @@ fn app_with_readback_rehold(
         "Ship a change",
         "test",
         vec!["custom".into()],
-        vec![boss_jobs::StepSpec {
-            title: "review".into(),
-            kind: "task".into(),
-            ready_when: "true".into(),
-            title_template: boss_jobs::car::REVIEW.into(),
-            ..Default::default()
-        }],
+        vec![
+            boss_jobs::StepSpec {
+                title: "review".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                title_template: boss_jobs::car::REVIEW.into(),
+                ..Default::default()
+            },
+            boss_jobs::StepSpec {
+                title: "release".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                title_template: "release".into(),
+                eligibility: serde_json::from_value(json!([
+                    "not-latest-editor",
+                    "not-the-reviewer"
+                ]))
+                .unwrap(),
+                ..Default::default()
+            },
+        ],
     );
     spec.version = 16;
     kinds.seed(spec).unwrap();
@@ -460,6 +494,7 @@ fn app_with_readback_rehold(
                 inner: policy,
                 jobs: jobs.clone(),
                 race,
+                patch,
             }),
             Arc::new(boss_clock_client::FixedClockClient::new(
                 boss_clock_client::ClockNow {
@@ -764,6 +799,9 @@ async fn the_yard_judges_the_reserved_release_for_its_actual_viewer_without_writ
             .find(|r| r["branch"] == "feat/car-300")
             .unwrap_or_else(|| panic!("the actual held car in {body}"));
         assert_eq!(row["release"]["releasable"], expected, "{actor}: {row}");
+        // The same fields whoever reads them (backlog ee9a627a).
+        assert_eq!(row["release"]["releaser"], "agent-owner", "{actor}: {row}");
+        assert_eq!(row["release"]["verdict_stands"], true, "{actor}: {row}");
     }
     assert_eq!(review_md(&jobs, car).await, md_before);
     assert_eq!(jobs.recorded_events().len(), before);
@@ -983,6 +1021,10 @@ impl boss_jobs::owner_resolution::RosterLookup for LateReservationRoster {
         }
         Ok(true)
     }
+
+    async fn native_person_exists(&self, _id: &str) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// The human-only roster port is called after reservation judgment and
@@ -1177,11 +1219,18 @@ async fn transferring_a_reservation_is_fenced_against_a_change_during_alias_judg
     let race = Arc::new(std::sync::Mutex::new(None));
     let actors = Arc::new(NativeAliases {
         inner: boss_jobs::agents::InMemoryAgents::new()
-            .with_agent("agent-owner", ["owner@login.example"]),
+            .with_agent("agent-owner", ["owner@login.example"])
+            .with_agent("agent-next", []),
         race: race.clone(),
         unavailable: false,
     });
-    let (app, jobs) = app_with_actors(Some(actors));
+    let (app, jobs) = app_with_race_and_roster(
+        Some(actors),
+        Arc::new(std::sync::Mutex::new(None)),
+        Some(Arc::new(new_reservations::NativeReservationRoster {
+            person: Ok(false),
+        })),
+    );
     let (car, _) = held_car(&jobs, 952, json!({"releaser":"agent-owner"})).await;
     let step = jobs
         .list_steps(&JobId::from_uuid(car))
@@ -1215,7 +1264,13 @@ async fn transferring_a_reservation_is_fenced_against_a_change_during_alias_judg
 #[tokio::test]
 async fn the_current_owner_can_transfer_or_delete_its_own_reservation() {
     for replacement in [json!(null), json!("agent-next")] {
-        let (app, jobs) = app();
+        let (app, jobs) = app_with_race_and_roster(
+            Some(no_aliases()),
+            Arc::new(std::sync::Mutex::new(None)),
+            Some(Arc::new(new_reservations::NativeReservationRoster {
+                person: Ok(true),
+            })),
+        );
         let (car, _) = held_car(&jobs, 953, json!({"releaser":"emp-david"})).await;
         let (status, text) = metadata_patch(
             &app,
@@ -1388,4 +1443,144 @@ async fn a_body_naming_its_own_releaser_is_refused() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
     assert_still_held(&review_md(&jobs, car).await);
+}
+
+/// The agents registry lists agent-codex. Armed, its next `list()` — the
+/// release judge's reservation read, after the door has read the car —
+/// moves the review step's `agent_run` to [`OTHER_RUN`]: a review claim
+/// changing while the door judges.
+struct ReviewClaimRace {
+    inner: boss_jobs::agents::InMemoryAgents,
+    race: AliasRace,
+}
+
+const OTHER_RUN: &str = "0be70be7-0000-4000-8000-000000000000";
+
+#[async_trait::async_trait]
+impl boss_jobs::agents::AgentsRegistry for ReviewClaimRace {
+    async fn resolve_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<String>, boss_jobs::agents::AgentsError> {
+        self.inner.resolve_login(login).await
+    }
+    async fn list(
+        &self,
+    ) -> Result<Vec<boss_jobs::agents::AgentRow>, boss_jobs::agents::AgentsError> {
+        let rows = self.inner.list().await?;
+        let target = self.race.lock().unwrap().take();
+        if let Some((jobs, step)) = target {
+            jobs.merge_step_metadata_at(
+                &step,
+                json!({"agent_run": OTHER_RUN}).as_object().unwrap(),
+                &boss_core::publisher::EventStamp::new(
+                    "jobs",
+                    boss_core::actor::ActorId::Automation("review-claim-race".into()),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        Ok(rows)
+    }
+    async fn publish(
+        &self,
+        rows: &[boss_jobs::agents::AgentInput],
+        mode: boss_core::publish::PublishMode,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<boss_jobs::agents::AgentsBatchOutcome, boss_jobs::agents::AgentsError> {
+        self.inner.publish(rows, mode, stamp).await
+    }
+    async fn list_automations(
+        &self,
+    ) -> Result<Vec<boss_jobs::agents::AutomationActor>, boss_jobs::agents::AgentsError> {
+        self.inner.list_automations().await
+    }
+    async fn declare_automations(
+        &self,
+        rows: &[boss_jobs::agents::AutomationActor],
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<boss_jobs::agents::AutomationsSeedOutcome, boss_jobs::agents::AgentsError> {
+        self.inner.declare_automations(rows, stamp).await
+    }
+}
+
+/// THE RULE OVER AN AGENT'S RESERVATION RELEASES ONLY ON THE RUN THE
+/// REVIEW STEP NAMES (review 68bc1cb7 B1 on backlog 3fa58e94), end to end
+/// through the door. The dispatcher compares its verdict's run to the
+/// step's `agent_run` on its own read; the door reads the car again and
+/// writes under a fence. A claim that moved before the door's read is
+/// the judge's refusal, and one that moves between the judgement and the
+/// write is the fence's: either way the hold stays and no release is
+/// recorded on a verdict the step no longer names.
+#[tokio::test]
+async fn the_rule_over_an_agents_reservation_releases_only_on_the_run_the_step_names() {
+    let race: AliasRace = Arc::new(std::sync::Mutex::new(None));
+    let agents = Arc::new(ReviewClaimRace {
+        inner: boss_jobs::agents::InMemoryAgents::new()
+            .with_agent("agent-codex", ["codex@login.example"]),
+        race: race.clone(),
+    });
+    let (app, jobs) = app_with_actors(Some(agents));
+    let reserved = json!({boss_jobs::car::RELEASER: "agent-codex"});
+    let review_step = |car: Uuid| {
+        let jobs = jobs.clone();
+        async move {
+            jobs.list_steps(&JobId::from_uuid(car))
+                .await
+                .unwrap()
+                .remove(0)
+        }
+    };
+
+    // The control: the step names the run, and the rule releases.
+    let (car, run) = held_car(&jobs, 1500, reserved.clone()).await;
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        review_md(&jobs, car).await[boss_jobs::car::RELEASE]["by"],
+        json!(format!("automation:rule:{RULE}"))
+    );
+
+    // The claim moved before the door read the car.
+    let (car, run) = held_car(&jobs, 1501, reserved.clone()).await;
+    jobs.merge_step_metadata_at(
+        &review_step(car).await.id,
+        json!({"agent_run": OTHER_RUN}).as_object().unwrap(),
+        &boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::Automation("review-claim-moved".into()),
+        ),
+    )
+    .await
+    .unwrap();
+    let before = jobs.recorded_events().len();
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(text.contains("names run"), "{text}");
+    assert_still_held(&review_md(&jobs, car).await);
+    assert_eq!(jobs.recorded_events().len(), before, "nothing was written");
+
+    // The claim moves after the door read the car, before its write.
+    let (car, run) = held_car(&jobs, 1502, reserved).await;
+    *race.lock().unwrap() = Some((jobs.clone(), review_step(car).await.id));
+    let before = jobs.recorded_events().len();
+    let (status, text) = release(&app, &the_rule(), car, ask(run)).await;
+    assert!(
+        race.lock().unwrap().is_none(),
+        "the judge's reservation read was reached"
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("changed while this release was being written"),
+        "{text}"
+    );
+    let md = review_md(&jobs, car).await;
+    assert_still_held(&md);
+    assert_eq!(md["agent_run"], OTHER_RUN);
+    assert_eq!(
+        jobs.recorded_events().len(),
+        before + 1,
+        "only the controlled claim change wrote an event"
+    );
 }

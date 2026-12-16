@@ -24,12 +24,10 @@
 //!
 //! WHAT THIS CANNOT SEE, measured and said rather than implied. The
 //! asserted user is ASSERTED: a caller that sends a depositor's id is
-//! read as that depositor. And the peer cannot tell one LAN host from
-//! another — in the 72 hours of facts read 2026-10-09 every caller from
-//! outside the pod network arrived as ONE address (the node's, 1,398
-//! facts under 24 asserted ids) — so a depositor is excused by id alone,
-//! not by where it called from. This names the caller who does not know
-//! the estate's ids. It is not a boundary, and it refuses nothing.
+//! read as that depositor. Several callers can share a node address
+//! (1,398 facts under 24 ids shared one address in the 72-hour window read
+//! 2026-10-09). Other pods can present distinct peer addresses. The
+//! depositor exception uses the asserted id.
 //!
 //! WHERE IT READS. The protected durable window
 //! (`/api/events/gate-window?gate=machine-gate`), not a port's live
@@ -326,13 +324,10 @@ fn stranger_detail(strangers: &[Asker], depositors: &[String], now: &str, rule: 
          loopback nor a depositor the rule names ({depositors}): {askers}. The value matched \
          NOTHING, so the ask admitted no one and read no slot; what it says is that someone holds \
          a value they believe is a machine token — a host file one rotation behind, a value out \
-         of a transcript, or a depositor asking under no id (the probe-reader deposit sends none, \
-         and asks in the minute between a reader rotation's stage and its projection). Ids here \
-         are ASSERTED by the caller and every caller from outside the pod network arrives as the \
-         node's address, so an asker named as a depositor is not listed and a peer does not name \
-         a host. Read the row's port and time against the rotation packets open then. This alarm \
-         refuses nothing and the machine does not withdraw it: an ask that stopped is not an ask \
-         explained.",
+         of a transcript, or a depositor asking under no id. Any caller can assert a depositor's \
+         id and be excluded from this alarm. Several callers can share a node address, and other \
+         pods can show distinct peer addresses. Read the row's port and time against the rotation \
+         packets open then. The alarm stays open for a person to judge.",
         window = window_path(),
         depositors = depositors.join(", "),
     )
@@ -663,8 +658,7 @@ mod tests {
         "/api/jobs?kind=backlog-item&status=open&metadata_has=machine_gate_asked_finding";
     const WINDOW: &str = "/api/events/gate-window?gate=machine-gate&hours=2";
     const DEPOSIT: &str = "automation:machine-token-deposit";
-    /// The one address every caller from outside the pod network arrives
-    /// as, read off the live window 2026-10-09.
+    /// A node address from the live window read on 2026-10-09.
     const NODE: &str = "10.244.0.179";
 
     fn at() -> DateTime<Utc> {
@@ -775,6 +769,32 @@ mod tests {
         let header: Json =
             serde_json::from_str(&super::super::common::dispatcher_reader_header()).unwrap();
         assert_eq!(header["id"], DISPATCHER);
+    }
+
+    #[test]
+    fn the_shipped_rule_recognizes_the_probe_reader_deposit() {
+        let path = boss_testing::repo_root()
+            .join("infra/dispatcher/rules/an-ask-from-a-stranger-is-read-hourly.toml");
+        let registry = boss_dispatcher::rules::registry::parse_raw_file(&path).unwrap();
+        let step = &registry.rules[0].do_steps[0];
+        let names: String = serde_json::from_str(&step.args[DEPOSITORS_ARG]).unwrap();
+        let depositors = depositors_arg(&[(DEPOSITORS_ARG.into(), Value::String(names))]).unwrap();
+        let observed = window(
+            vec![
+                asked("jobs", NODE, "automation:probe-reader-deposit", 30),
+                asked("jobs", NODE, "-", 20),
+                asked("jobs", NODE, "automation:unknown", 10),
+            ],
+            tally("jobs", vec![], vec![]),
+        );
+        let strangers = judge(observed.observation.as_ref().unwrap(), &depositors).unwrap();
+        assert_eq!(strangers.len(), 2);
+        assert!(strangers.iter().any(|asker| asker.user == "-"));
+        assert!(
+            strangers
+                .iter()
+                .any(|asker| asker.user == "automation:unknown")
+        );
     }
 
     #[test]
@@ -1170,11 +1190,13 @@ mod tests {
         let stub = listing_stub::serve(vec![(ALARMS, listing(vec![alarm]))]).await;
         assert!(handler(&stub).invoke(&args(), &ctx()).await.is_err());
         assert_eq!(stub.read_count(WINDOW), 2, "still only one short retry");
+        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
+            .expect("urgent is a stored word");
         assert!(
             stub.sent()
                 .iter()
                 .any(|(method, body)| method == "PUT /api/jobs/al-1/priority"
-                    && body["priority"] == "urgent"),
+                    && body["priority"] == urgent),
             "two distinct failed ticks must become urgent through the priority door: {:?}",
             stub.sent()
         );

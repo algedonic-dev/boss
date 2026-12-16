@@ -110,6 +110,7 @@ fn state(pool: sqlx::PgPool, policy: Arc<dyn PolicyClient>) -> HttpState {
                 firing_id: "dispatcher:cadence-silence-sweep-daily:clock-day:2026-09-27".into(),
                 fired_on: "clock.day".into(),
                 fired_at: t("2026-09-27T00:00:03Z"),
+                executed_by: None,
             },
         )]));
     HttpState {

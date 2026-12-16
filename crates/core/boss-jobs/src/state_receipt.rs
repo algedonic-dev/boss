@@ -22,10 +22,9 @@ pub fn first_record(
             .ok_or("first record lacks step state")?,
     )
     .map_err(|_| "first record step state is invalid".to_string())?;
-    let record: crate::first_record::FirstRecord = serde_json::from_value(
+    let record = crate::first_record::FirstRecord::from_event(
         ev.payload
             .get("record")
-            .cloned()
             .ok_or("first record lacks receipt")?,
     )
     .map_err(|_| "first record receipt is invalid".to_string())?;

@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use boss_policy_client::{Predicate, Resource, User};
+use boss_policy_client::{Predicate, User};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgRow};
 
@@ -410,12 +410,7 @@ impl PgViewResolver {
     /// A refusal is an error, not an empty scope (backlog 5392cf23): it
     /// used to answer zero rows, which the page printed as "0 matches".
     async fn scope_for(&self, source: ViewSource, user: &User) -> Result<SourceScope, ViewsError> {
-        let resource = match source {
-            ViewSource::Jobs => Resource::job(),
-            ViewSource::Steps => Resource::step(),
-            ViewSource::Subjects => Resource::subject(),
-            ViewSource::Events => Resource::event(),
-        };
+        let resource = source.resource();
         let predicate = self.policy.scope_predicate(user, resource.clone()).await?;
         let scope = if shape_of(source).owner_column.is_some() {
             // One translation, shared with boss-search: `None` means
@@ -710,7 +705,7 @@ mod tests {
     /// as zero rows too; it is the same refusal now.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_grant_the_source_cannot_apply_is_refused_not_emptied() {
-        use boss_policy_client::{Action, FakePolicyClient, Scope};
+        use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
         let self_only: Arc<dyn boss_policy_client::PolicyClient> = Arc::new(
             FakePolicyClient::builder()
                 .allow("clerk", Action::Read, Resource::subject(), Scope::Self_)

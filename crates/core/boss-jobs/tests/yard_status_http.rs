@@ -180,6 +180,63 @@ async fn late_closed_cars_and_rerail_origins_clear_only_settled_lanes() {
     assert!(lane_branches(&body, "stranded").is_empty(), "{body}");
 }
 
+/// A held run keeps its `hold` for life, so the held read is every run
+/// ever gated on one; a run whose car settled awaits nothing and its
+/// steps, which carry the gate's whole receipt, are not read (backlog
+/// e150d1aa: about 180 MB on every status and map read). One whose car is
+/// open, and one no car carries, are read however old they are.
+#[tokio::test]
+async fn a_held_run_whose_car_settled_costs_no_steps_read() {
+    let (app, jobs) = app_with(vec![], vec![]);
+    for (n, branch, status) in [
+        (0xa100, "feat/landed", JobStatus::Closed),
+        (0xa101, "feat/reworked", JobStatus::Open),
+    ] {
+        let car = job(
+            "ship-a-change",
+            &Uuid::from_u128(n).to_string(),
+            "A car",
+            status,
+            json!({"branch":branch}),
+        );
+        jobs.create_job_at(&car, t(NOW), &[]).await.unwrap();
+    }
+    history_gate(&jobs, 0, "feat/landed", "green", true).await;
+    history_gate(&jobs, 1, "feat/reworked", "failed", true).await;
+    history_gate(&jobs, 2, "feat/kept", "green", true).await;
+    // Push all three past the recency window, which reads whatever it holds.
+    for n in 0..boss_jobs::yard::GATE_RUN_WINDOW {
+        let mut newer = job(
+            "gate-run",
+            &Uuid::from_u128(0xe000 + u128::from(n.unsigned_abs())).to_string(),
+            "A newer gate",
+            JobStatus::Closed,
+            json!({"branch":"main", "main_gate": true}),
+        );
+        newer.opened_on = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+        jobs.create_job_at(&newer, t(NOW), &[]).await.unwrap();
+    }
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lane_branches(&body, "held"), vec!["feat/kept"], "{body}");
+    assert_eq!(
+        lane_branches(&body, "garage"),
+        vec!["feat/reworked"],
+        "{body}"
+    );
+    let reads = |n: u128| {
+        jobs.steps_reads(&boss_core::job::JobId::from_uuid(Uuid::from_u128(
+            0xc000 + n,
+        )))
+    };
+    assert_eq!(reads(0), 0, "its car landed: nothing awaits this run");
+    assert!(
+        reads(1) > 0,
+        "its car is open: the garage needs its verdict"
+    );
+    assert!(reads(2) > 0, "no car carries it: the held lane needs it");
+}
+
 #[tokio::test]
 async fn every_car_page_keeps_the_callers_scope_and_invisible_cars_spend_no_green() {
     let (app, jobs) = app_with(vec![depth_rule()], vec![]);
@@ -413,6 +470,7 @@ fn policy_row() -> StoredPolicy {
             gate_queue_owner: boss_jobs::delivery::legacy_gate_queue_owner(),
             car_gate_age_bound_mins: boss_jobs::delivery::DEFAULT_CAR_GATE_AGE_BOUND_MINS,
             held_review_bound: boss_jobs::delivery::DEFAULT_HELD_REVIEW_BOUND,
+            gate_queue_floor: boss_jobs::delivery::DEFAULT_GATE_QUEUE_FLOOR,
             channels: serde_json::Value::Null,
         },
         status: "active".into(),
@@ -985,6 +1043,80 @@ async fn seed_held_dock(jobs: &InMemoryJobs, holds: [Value; 2]) {
     }
 }
 
+#[tokio::test]
+async fn a_car_waiting_for_release_appears_on_both_dock_reads() {
+    let (app, jobs) = app_with(vec![depth_rule()], vec![policy_row()]);
+    seed_held_dock(&jobs, [json!("waiting for review"), Value::Null]).await;
+    let (status, before_yard) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{before_yard}");
+    let queue_path = "/api/stations/loading-dock/queue";
+    let (status, before_queue) = get_uri(&app, "operator", queue_path).await;
+    assert_eq!(status, StatusCode::OK, "{before_queue}");
+    assert_eq!(before_queue["total"], 1, "{before_queue}");
+    assert!(before_yard.get("release_phase").is_none(), "{before_yard}");
+    assert!(
+        before_queue.get("release_phase").is_none(),
+        "{before_queue}"
+    );
+
+    let parked = job(
+        "ship-a-change",
+        "66666666-6666-6666-6666-666666666666",
+        "A car awaiting release",
+        JobStatus::Open,
+        json!({
+            "branch": "feat/awaiting-release",
+            "regate_receipt": {"verdict": "green", "head": "1111111111111111111111111111111111111111"}
+        }),
+    );
+    let now = t(NOW);
+    jobs.create_job_at(&parked, now, &[]).await.unwrap();
+    for s in [
+        step(
+            &parked.id,
+            "review",
+            "Review",
+            StepStatus::Completed,
+            json!({}),
+        ),
+        step(
+            &parked.id,
+            "release",
+            "Release",
+            StepStatus::Ready,
+            json!({}),
+        ),
+    ] {
+        jobs.add_step_at(&s, now, &[]).await.unwrap();
+    }
+
+    let (status, yard) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{yard}");
+    let (status, queue) = get_uri(&app, "operator", queue_path).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert_eq!(yard["dock"], before_yard["dock"]);
+    assert_eq!(yard["held_cars"], before_yard["held_cars"]);
+    assert_eq!(
+        yard["boarding"]["dock_depth"],
+        before_yard["boarding"]["dock_depth"]
+    );
+    assert_eq!(queue["total"], before_queue["total"]);
+    for answer in [&yard, &queue] {
+        let rows = answer["release_phase"]
+            .as_array()
+            .expect("Release phase rows");
+        assert_eq!(rows.len(), 1, "{answer}");
+        assert_eq!(rows[0]["id"], parked.id.to_string());
+        assert_eq!(rows[0]["branch"], "feat/awaiting-release");
+        assert_eq!(
+            rows[0]["reasons"],
+            json!([
+                "its release step records no release that stands: it boards once that step is released at this head (backlog 74515a2c)"
+            ])
+        );
+    }
+}
+
 /// THE MEASURED FAILURE (backlog 36c3d4ca). At 18:07:34Z on 2026-09-10,
 /// right after train 8fa00047 took the two boardable cars,
 /// `/api/yard/status` said `dock_depth: 2`, `threshold_met: true` and "2
@@ -1399,12 +1531,52 @@ async fn a_recent_board_firing_reads_as_a_cooldown_hold_with_the_minutes_left() 
     assert_eq!(b["dock_depth"], 2);
     assert_eq!(b["threshold_met"], true);
     assert_eq!(b["held_because"], "cooldown — 87 min left");
+    // A finished board is no board in progress, and says nothing new on
+    // the wire: the key is absent, as it is to every older reader.
+    assert!(b.get("board_in_progress").is_none(), "{b}");
     assert_eq!(b["cooldown_remaining_minutes"], 87);
     assert_eq!(b["last_board_at"], "2026-09-03T11:27:00Z");
     assert_eq!(
         b["next_board"],
         "boards on the next tick once the cooldown clears (87 min)"
     );
+}
+
+/// Backlog 5b392fd4: the board records its firing before it opens the
+/// train packet, so for the ~70 s of assembly and consist check the
+/// block read as a board that produced no train and spent its cooldown.
+/// A firing with no outcome yet, and no train on the track, is served as
+/// the board in progress — and its cooldown minutes stand, unchanged.
+#[tokio::test]
+async fn a_board_firing_with_no_outcome_yet_reads_as_boarding_in_progress() {
+    let mut d = depth_rule();
+    d.min_dock_depth = Some(2);
+    let cadence = InMemoryCadence::new(vec![d]);
+    fire(
+        &cadence,
+        "train-board-on-dock-depth",
+        "board",
+        "2026-09-03T11:59:10Z",
+        None,
+    )
+    .await;
+    let (app, jobs) = app_with_cadence(cadence, vec![policy_row()]);
+    seed_dock_only(&jobs).await;
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let b = &body["boarding"];
+    assert_eq!(
+        b["held_because"], "boarding in progress since 11:59Z (no outcome recorded yet)",
+        "{b}"
+    );
+    assert_eq!(
+        b["next_board"], "when the board in progress records its outcome",
+        "{b}"
+    );
+    assert_eq!(b["board_in_progress"], true, "{b}");
+    assert_eq!(b["cooldown_remaining_minutes"], 120, "{b}");
+    assert_eq!(b["last_board_at"], "2026-09-03T11:59:10Z", "{b}");
 }
 
 /// 43fb424f, measured 2026-09-14 off the live yard: train 33eaad45
@@ -1620,6 +1792,10 @@ async fn the_dock_recent_stranded_and_policy_all_read_from_the_record() {
     // `held_cars`, at the key `crate::owed_review::pile` reads it by
     // (boss-cli; backlog 544984e5).
     assert_eq!(body["policy"]["held_review_bound"], 10);
+    // The gates' queue floor, served as policy and against the line
+    // (backlog 9dbac3e7).
+    assert_eq!(body["policy"]["gate_queue_floor"], 3);
+    assert_eq!(body["gates"]["floor"]["floor"], 3);
 
     // The server clock rides along so the client dates elapsed times
     // against it, not its own wallclock.
@@ -2542,6 +2718,83 @@ async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
     }
 }
 
+/// A FOLDED CAR WHOSE CARRIER WAS SPENT SAYS SO (design 2f75d67d D2,
+/// backlog 6e6ab9ac): "an abandoned carrier leaves the folded car closed
+/// by nothing and drawn as orphaned". The row named the carrier and said
+/// it lands when that car lands, whatever the carrier had become; the
+/// yard now reads the carrier and carries how it was spent. A carrier
+/// still in flight carries nothing, and neither does an unfolded car.
+#[tokio::test]
+async fn a_folded_car_names_a_carrier_spent_without_landing() {
+    let (app, jobs) = app_with(vec![depth_rule(), clock_rule()], vec![policy_row()]);
+    let now = t(NOW);
+    let abandoned = "a4d3f84e-0000-4000-8000-000000000001";
+    let in_flight = "a4d3f84e-0000-4000-8000-000000000002";
+    for (id, status, outcome) in [
+        (abandoned, JobStatus::Closed, json!("abandoned")),
+        (in_flight, JobStatus::Open, Value::Null),
+    ] {
+        let mut md = json!({ "branch": format!("fix/carrier-{}", &id[30..]) });
+        if !outcome.is_null() {
+            md["outcome"] = outcome;
+        }
+        jobs.create_job_at(&job("ship-a-change", id, "A carrier", status, md), now, &[])
+            .await
+            .unwrap();
+    }
+    for (i, (branch, into)) in [
+        ("feat/orphaned", Some(abandoned)),
+        ("feat/riding", Some(in_flight)),
+        ("feat/unfolded", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let car_id = format!("66666666-6666-4666-8666-{i:012}");
+        let car = job(
+            "ship-a-change",
+            &car_id,
+            "A held car",
+            JobStatus::Open,
+            json!({ "branch": branch }),
+        );
+        jobs.create_job_at(&car, now, &[]).await.unwrap();
+        let mut md = json!({ "hold": "waiting on a node" });
+        if let Some(into) = into {
+            md[boss_jobs::car_fold::FOLDED_INTO] = json!(into);
+        }
+        jobs.add_step_at(
+            &step(&car.id, "review", "Open for review", StepStatus::Active, md),
+            now,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let held = body["held_cars"].as_array().unwrap();
+    let row = |branch: &str| {
+        held.iter()
+            .find(|row| row["branch"] == branch)
+            .unwrap_or_else(|| panic!("{branch} in {body}"))
+    };
+    assert_eq!(
+        row("feat/orphaned")["carrier_spent"],
+        "closed, outcome 'abandoned'",
+        "{body}"
+    );
+    assert_eq!(row("feat/orphaned")["folded_into"], abandoned);
+    for branch in ["feat/riding", "feat/unfolded"] {
+        assert!(
+            row(branch).get("carrier_spent").is_none(),
+            "{}",
+            row(branch)
+        );
+    }
+}
+
 /// A RELEASED hold — `hold: false`, the marker written off rather than
 /// the key deleted — is no hold. `truthy`/`is_some` readings differ from
 /// the marker definition on exactly this value, and a car stranded in
@@ -3039,6 +3292,10 @@ async fn a_held_cars_row_carries_what_its_release_rests_on() {
     assert_eq!(a["reviewed_sha"], H1);
     assert_eq!(a["head"], H1);
     assert_eq!(a["head_matches"], true);
+    // Whose release it is and whether a verdict stands at the held head
+    // are fields, not only the refusal's prose (backlog ee9a627a).
+    assert_eq!(a["verdict_stands"], true, "{a}");
+    assert_eq!(a["releaser"], Value::Null, "reserved for no one: {a}");
     assert_eq!(
         a["safe_line"],
         "SAFE TO RELEASE WITHOUT DAVID: yes. Narrow."
@@ -3083,6 +3340,7 @@ async fn a_held_cars_row_carries_what_its_release_rests_on() {
     let b = row("feat/b");
     assert_eq!(b["releasable"], false, "{b}");
     assert_eq!(b["head_matches"], false, "{b}");
+    assert_eq!(b["verdict_stands"], false, "{b}");
     assert!(
         b["refusal"]
             .as_str()

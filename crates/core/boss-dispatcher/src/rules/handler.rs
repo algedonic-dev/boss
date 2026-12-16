@@ -22,11 +22,12 @@ use thiserror::Error;
 // ---------------------------------------------------------------------------
 
 /// Per-invocation context. Carries the actor provenance the
-/// audit_log shape established in the design doc:
-/// every dispatcher-fired event has `actor = rule:<rule-name>`,
-/// `triggered_by_event_id = <upstream id>`, `executed_by =
-/// automation:dispatcher`. Real handlers will stamp these onto every
-/// downstream event they emit.
+/// audit_log shape established in the design doc: every
+/// dispatcher-fired write signs `actor = rule:<rule-name>`, caused by
+/// `triggered_by_event_id = <upstream id>`. Which station's dispatcher
+/// row EXECUTED a firing is attributed on the dispatcher's own firing
+/// record (`_executed_by`, [`super::attribution`], design 3d91184f D2),
+/// not here: a handler's writes carry no executor key of their own.
 ///
 /// `event_payload` carries the full inner payload of the
 /// triggering event so handlers that need structured access (step

@@ -1487,6 +1487,50 @@ fn a_generate_name_template_declares_its_kind_and_the_objects_that_carry_its_lab
     assert!(all.contains("declares no Job in `boss`"), "{all}");
 }
 
+/// THE CHECK LANE'S JOBS ARE DECLARED BY THEIR TEMPLATE (item 0ce148fc,
+/// review 0079efe1 F6). `boss check` creates `check-lane-<n>` from
+/// infra/check-lane/check-lane.yaml, which this script did not read, so a
+/// live check would have stood on every dev-pod pre-flight as undeclared
+/// and, through `delete-orphan-object`, deletable from under its builder.
+#[test]
+fn a_check_lane_job_is_declared_by_its_template() {
+    let c = Case::new("check-lane-template", &[]);
+    let real = std::fs::read_to_string(repo_root().join("infra/check-lane/check-lane.yaml"))
+        .expect("the check lane's template");
+    assert!(
+        real.contains("  generateName: check-lane-\n") && real.contains("    app: check-lane\n"),
+        "the fixture below is the real template's shape"
+    );
+    std::fs::create_dir_all(c.tree.join("infra/check-lane")).unwrap();
+    std::fs::write(
+        c.tree.join("infra/check-lane/check-lane.yaml"),
+        "{\"kind\":\"Job\",\"metadata\":{\"generateName\":\"check-lane-\",\"namespace\":\"boss-dev\",\
+         \"labels\":{\"app\":\"check-lane\",\"boss.dev/branch\":\"$CHECK_NAME_HINT\"}}}\n",
+    )
+    .unwrap();
+    c.add_live_labelled(
+        "Job",
+        "boss-dev",
+        "check-lane-7",
+        "app=check-lane,boss.dev/branch=feat-x",
+    );
+    c.add_live("Job", "boss-dev", "seed-dir-probe-2", "");
+    let (rc, stdout, all) = c.run(&["--list"]);
+    assert_eq!(rc, 0, "{all}");
+    assert_eq!(
+        stdout.trim(),
+        "Job\tboss-dev\tseed-dir-probe-2",
+        "the hand-made Job is the one finding: {all}"
+    );
+    let (rc, _, all) = c.run(&["--check", "Job/boss-dev/check-lane-7"]);
+    assert_eq!(rc, 3, "{all}");
+    names_all(
+        &all,
+        &["infra/check-lane/check-lane.yaml", "app=check-lane"],
+        "the template refusal names the file and the selector",
+    );
+}
+
 /// A TEMPLATE'S OBJECTS OUTLIVE AN EDIT TO ITS LABELS (backlog 934ccad1).
 /// The gate Job template gained the literal label
 /// `boss.dev/verdict-carrier=pod-log`, and a selector made of every

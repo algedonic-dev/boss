@@ -168,7 +168,7 @@ pub(crate) async fn run<T: Transport, J: Journal>(
                     &json!({"error":format!("{other:?}"),"intent":intent}),
                 )
                 .await?;
-            job_observation(object(
+            job_observation(typed_items(
                 &request(
                     transport,
                     journal,
@@ -385,6 +385,30 @@ fn object(n: &Native) -> Result<Value, String> {
     }
     serde_json::from_slice(&n.stdout).map_err(|e| format!("native response is not JSON: {e}"))
 }
+/// A native list names its items' type once, on the list: the items themselves
+/// carry neither `apiVersion` nor `kind` (read from this cluster 2026-12-15),
+/// and the bindings refuse an untyped object. The received bytes are already
+/// in the journal. An item that declares any type keeps it and is judged by it.
+/// The run, recovery and the private collector all read their Job and Pods
+/// through the same two list reads, so all three take the type from here
+/// (68e53553; the run and recovery refused every real list until then).
+fn typed_items(native: &Native) -> Result<Value, String> {
+    let mut list = object(native)?;
+    let version = list["apiVersion"].clone();
+    let kind = list["kind"]
+        .as_str()
+        .and_then(|kind| kind.strip_suffix("List"))
+        .map(str::to_owned);
+    if let (Some(kind), Some(items)) = (kind, list.get_mut("items").and_then(Value::as_array_mut)) {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            if !item.contains_key("apiVersion") && !item.contains_key("kind") {
+                item.insert("apiVersion".into(), version.clone());
+                item.insert("kind".into(), json!(kind));
+            }
+        }
+    }
+    Ok(list)
+}
 fn job_observation(raw: Value) -> Result<Value, String> {
     if raw["kind"] != "JobList" {
         return Ok(raw);
@@ -418,10 +442,10 @@ async fn observe<T: Transport, J: Journal>(
     b: &crate::launch_binding::JobBinding,
     d: tokio::time::Instant,
 ) -> Result<(Value, Value), String> {
-    let job = job_observation(object(
+    let job = job_observation(typed_items(
         &request(t, j, Effect::ReadJob(b.name().into()), d).await?,
     )?)?;
-    let pods = object(&request(t, j, Effect::ListPods(b.uid().into()), d).await?)?;
+    let pods = typed_items(&request(t, j, Effect::ListPods(b.uid().into()), d).await?)?;
     Ok((job, pods))
 }
 async fn bound_exec<T: Transport, J: Journal>(
@@ -556,7 +580,7 @@ pub(crate) async fn recover<T: Transport, J: Journal>(
     .await;
     let native = match native {
         Ok(native) if native.exit == Some(0) => object(&native)?,
-        _ => job_observation(object(
+        _ => job_observation(typed_items(
             &request(
                 transport,
                 journal,
@@ -644,6 +668,40 @@ mod tests {
             stdout: serde_json::to_vec(&value).unwrap(),
             stderr: Vec::new(),
             exit: Some(0),
+        }
+    }
+    /// The answers in the shape KubeTransport's two list reads get from this
+    /// cluster (read 2026-12-15, 68e53553): ReadJob and ListPods are
+    /// `get --raw` list reads, and a list names its items' type once, on the
+    /// list, so no item carries `apiVersion` or `kind`. A Job answer becomes
+    /// its exact-name JobList, a Status the empty one.
+    struct AsListed(MemoryTransport);
+    #[async_trait]
+    impl Transport for AsListed {
+        async fn perform(&mut self, effect: Effect, bound: Duration) -> Result<Native, String> {
+            let read_job = matches!(effect, Effect::ReadJob(_));
+            let listed = read_job || matches!(effect, Effect::ListPods(_));
+            let mut answer = self.0.perform(effect, bound).await?;
+            if !listed {
+                return Ok(answer);
+            }
+            let mut list: Value = serde_json::from_slice(&answer.stdout).unwrap();
+            if read_job && list["kind"] != "JobList" {
+                let items = if list["kind"] == "Job" {
+                    vec![list]
+                } else {
+                    vec![]
+                };
+                list = json!({"apiVersion":"batch/v1","kind":"JobList",
+                    "metadata":{"resourceVersion":"1","continue":""},"items":items});
+            }
+            let items = list.get_mut("items").and_then(Value::as_array_mut);
+            for item in items.into_iter().flatten().filter_map(Value::as_object_mut) {
+                item.remove("apiVersion");
+                item.remove("kind");
+            }
+            answer.stdout = serde_json::to_vec(&list).unwrap();
+            Ok(answer)
         }
     }
     pub(super) fn prepared() -> Prepared {
@@ -769,6 +827,36 @@ mod tests {
         assert!(t.effects.iter().any(|e|matches!(e,Effect::DeleteJob {options,..} if options["preconditions"]["uid"]=="job-uid")));
         assert!(!j.originals.is_empty());
         assert!(t.answers.is_empty());
+    }
+
+    /// Every fixture above answers ReadJob with a bare Job and ListPods with
+    /// typed items, a shape the cluster never returns, so the run's bindings
+    /// refused the real lists unseen (68e53553, evidence of run 23981dba). The
+    /// second leg loses the CREATE reply and binds from the read-back list.
+    #[tokio::test(start_paused = true)]
+    async fn the_run_binds_its_job_and_pod_from_lists_whose_items_carry_no_type() {
+        let p = prepared();
+        for create_reply_lost in [false, true] {
+            let mut answers = successful_answers(&p);
+            if create_reply_lost {
+                answers[1].exit = Some(9);
+                answers.insert(2, answers[2].clone());
+            }
+            let mut t = AsListed(MemoryTransport {
+                answers: answers.into(),
+                effects: vec![],
+            });
+            let mut j = MemoryJournal::default();
+            let outcome = run(&p, &mut t, &mut j).await.unwrap();
+            assert!(
+                outcome.evidence_complete,
+                "{create_reply_lost}: {}",
+                outcome.ending
+            );
+            assert!(outcome.stop_observed, "{create_reply_lost}");
+            assert_eq!(outcome.job_uid.as_deref(), Some("job-uid"));
+            assert!(t.0.answers.is_empty(), "{create_reply_lost}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -901,10 +989,12 @@ mod tests {
         assert_eq!(transport.effects.len(), 3);
     }
 
-    #[tokio::test]
-    async fn recovery_collects_available_bytes_without_login_or_rewriting_interrupted_outcome() {
-        let p = prepared();
-        let (pvc, original, _) = objects(&p);
+    const RECOVERED: &[u8] = b"original partial error\x00\xff";
+
+    /// The retained workspace, the original Job, and every answer of one
+    /// recovery that collects RECOVERED and observes its collector stop.
+    fn recovery_answers(p: &Prepared) -> (Value, Value, Vec<Native>) {
+        let (pvc, original, _) = objects(p);
         let spec = launch_job::Spec {
             run_id: &p.run,
             image: &p.image,
@@ -915,7 +1005,7 @@ mod tests {
         let mut collector = launch_job::recovery_manifest(&spec).unwrap();
         collector["metadata"]["uid"] = json!("collector-uid");
         collector["metadata"]["resourceVersion"] = json!("1");
-        let mut pod = objects(&p).2["items"][0].clone();
+        let mut pod = objects(p).2["items"][0].clone();
         pod["metadata"]["ownerReferences"][0]["name"] = collector["metadata"]["name"].clone();
         pod["metadata"]["ownerReferences"][0]["uid"] = json!("collector-uid");
         pod["metadata"]["labels"] = collector["spec"]["template"]["metadata"]["labels"].clone();
@@ -934,8 +1024,7 @@ mod tests {
             native(pods.clone()),
         ];
         use base64::Engine;
-        let bytes = b"original partial error\x00\xff";
-        let recovered = json!({"schema":1,"completion":"interrupted","missing":{"transcript":"not retained"},"artifacts":{"stderr":{"data":base64::engine::general_purpose::STANDARD.encode(bytes),"bytes":bytes.len(),"sha256":hash(bytes)}}});
+        let recovered = json!({"schema":1,"completion":"interrupted","missing":{"transcript":"not retained"},"artifacts":{"stderr":{"data":base64::engine::general_purpose::STANDARD.encode(RECOVERED),"bytes":RECOVERED.len(),"sha256":hash(RECOVERED)}}});
         for value in [
             json!({"pod_uid":"pod-uid","pid1_start_ticks":1,"pid_namespace_inode":2,"boot_id":"fixture"}),
             recovered,
@@ -954,6 +1043,13 @@ mod tests {
             native(empty_job),
             native(empty_pods),
         ]);
+        (pvc, original, answers)
+    }
+
+    #[tokio::test]
+    async fn recovery_collects_available_bytes_without_login_or_rewriting_interrupted_outcome() {
+        let p = prepared();
+        let (pvc, original, answers) = recovery_answers(&p);
         let mut t = MemoryTransport {
             answers: answers.into(),
             effects: vec![],
@@ -965,7 +1061,7 @@ mod tests {
         assert!(
             j.originals
                 .iter()
-                .any(|(kind, raw)| kind == "recovered_stderr" && raw == bytes)
+                .any(|(kind, raw)| kind == "recovered_stderr" && raw == RECOVERED)
         );
         assert!(t.answers.is_empty());
         assert!(
@@ -987,5 +1083,27 @@ mod tests {
                     .iter()
                     .any(|v| v.get("secret").is_some()))
         );
+    }
+
+    /// Recovery reads its collector back through the same two list reads as
+    /// the run, so it binds from the cluster's untyped items too (68e53553).
+    #[tokio::test]
+    async fn recovery_binds_its_collector_from_lists_whose_items_carry_no_type() {
+        let p = prepared();
+        let (pvc, original, answers) = recovery_answers(&p);
+        let mut t = AsListed(MemoryTransport {
+            answers: answers.into(),
+            effects: vec![],
+        });
+        let mut j = MemoryJournal::default();
+        let receipt = recover(&p, &original, &pvc, &mut t, &mut j).await.unwrap();
+        assert!(receipt["collection"]["Ok"].is_object(), "{receipt}");
+        assert_eq!(receipt["collector_stopped"], true);
+        assert!(
+            j.originals
+                .iter()
+                .any(|(kind, raw)| kind == "recovered_stderr" && raw == RECOVERED)
+        );
+        assert!(t.0.answers.is_empty());
     }
 }

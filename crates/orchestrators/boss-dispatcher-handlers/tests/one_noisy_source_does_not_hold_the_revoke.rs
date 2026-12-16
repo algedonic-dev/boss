@@ -6,8 +6,9 @@
 //! the tally's `overflow` was above zero — for as long as that one caller
 //! kept sending. The gate now gives each source its own share and counts
 //! what a source sends past it by what it presented; the drain holds on
-//! a `previous` there and on an overflow no one source can be charged
-//! with, and names a source's other noise on the revoke without holding.
+//! a `previous` there, and on a tally overflow only when it counts a
+//! `previous` or cannot say what it counted (backlog 1746c33c), and
+//! names other noise on the revoke without holding.
 //!
 //! Every case here sends real requests through the REAL gate's router
 //! and hands the tally it records to `judge_drain`, so what the drain
@@ -150,14 +151,42 @@ async fn a_real_caller_after_one_noisy_source_is_named_on_the_hold() {
 }
 
 /// Many sources are not one noisy caller. Sixteen full shares are the
-/// whole tally, what comes after is unattributed `overflow`, and the
-/// drain holds on it exactly as before.
+/// whole miss room, and what comes after is `overflow` no one source is
+/// charged with — but the gate counts it by what it presented, and a
+/// spray of `none` cannot hide a `previous`, so it no longer holds the
+/// revoke (backlog 1746c33c N1: sixteen cheap addresses held every
+/// revoke). It is named on the revoke's record instead. A caller still
+/// on the old value after the spray takes the estate previous room of
+/// its own and holds the revoke by name (design adadb528, D2).
 #[tokio::test]
-async fn a_many_source_spray_still_holds_the_revoke_as_before() {
-    let requests =
-        (0..100).flat_map(|i| (0..64u8).map(move |s| ([10, 20, 1, s], format!("spray-{i}"), None)));
+async fn a_many_source_spray_of_none_is_named_and_a_previous_after_it_holds() {
+    let spray = || {
+        (0..100).flat_map(|i| (0..64u8).map(move |s| ([10, 20, 1, s], format!("spray-{i}"), None)))
+    };
+    let jobs = tally_after("jobs", spray()).await;
+    let text = judge_drain(&[dispatcher().await, jobs], Utc::now(), day(), &[])
+        .expect("an overflow counted as none cannot hide a previous");
+    assert!(
+        text.contains("jobs tally overflow (") && text.contains(" none)"),
+        "the spray's overflow is named on the revoke: {text}"
+    );
+
+    let requests = spray().chain([(
+        [10, 20, 0, 30],
+        "automation:forge-converge".to_string(),
+        Some("prev"),
+    )]);
     let jobs = tally_after("jobs", requests).await;
     let held = judge_drain(&[dispatcher().await, jobs], Utc::now(), day(), &[])
-        .expect_err("an overflow no one source can be charged with holds");
-    assert!(held.iter().any(|h| h.contains("overflowed")), "{held:?}");
+        .expect_err("a caller still on previous holds");
+    assert!(
+        held.iter().any(|h| h.contains("10.20.0.30")
+            && h.contains("automation:forge-converge")
+            && h.contains("still presents previous")),
+        "{held:?}"
+    );
+    assert!(
+        !held.iter().any(|h| h.contains("overflowed")),
+        "the spray's none is not why it holds: {held:?}"
+    );
 }

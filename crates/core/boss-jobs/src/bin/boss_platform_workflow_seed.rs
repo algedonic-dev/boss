@@ -69,6 +69,13 @@
 //! departed under, so a version bump here changes the rules for the
 //! NEXT boarding and never for a train in flight.
 //!
+//! THE PRIORITY BANDS RIDE IT TOO (backlog 9ca42fe5, design 67f17da0
+//! D2). `infra/platform/priority-bands/` — the sibling again,
+//! `--priority-bands-path` to override — read through
+//! `boss_core::priority::parse_dir`, so a set the reader refuses is a
+//! refused bundle, and published into `priority_bands` by
+//! `boss_jobs::priority_bands::seed_priority_bands`, the same table.
+//!
 //! THE AUTOMATIONS RIDE IT AFTER (backlog ddf0773e, design abf9eeae
 //! car 1). Every `automation:*` id that writes, with the role it signs
 //! as — `infra/platform/automations/`, the sibling again,
@@ -86,9 +93,13 @@ use boss_jobs::cadence::{CadenceRuleSpec, PgCadence};
 use boss_jobs::cadence_seed::{cadence_beside, seed_cadence_rules};
 use boss_jobs::delivery::{DeliveryPolicySpec, PgDeliveryPolicy};
 use boss_jobs::delivery_policy_seed::{delivery_policy_beside, seed_delivery_policies};
+use boss_jobs::operating_rule_seed::{baseline_dir, load_baselines, seed_baselines};
 use boss_jobs::pools::{
-    PgPools, PoolSpec, load_pools, pools_beside, seed_pools, validate_pool_stations,
+    PgPools, PoolRegistry, PoolSpec, load_pools, pools_beside, seed_pools, validate_pool_stations,
     validate_step_declarations,
+};
+use boss_jobs::priority_bands::{
+    PgPriorityBands, PriorityBandSpec, priority_bands_beside, seed_priority_bands,
 };
 use boss_jobs::registry::PgWorkflows;
 use boss_jobs::seed_loader::{
@@ -99,7 +110,7 @@ use boss_jobs::station_seed::{seed_stations, stations_beside};
 use boss_jobs::step_executor::{Declarations, RoleVocabulary, declares_a_role, live_role_codes};
 use boss_jobs::step_plugin_seed::{seed_step_plugins, step_plugins_beside};
 use boss_jobs::workflow_seed::seed_workflows;
-use boss_jobs::{PgStations, PgStepPlugins, StationSpec, StepPluginSpec};
+use boss_jobs::{PgJobs, PgStations, PgStepPlugins, StationSpec, StepPluginSpec};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 
@@ -141,6 +152,11 @@ struct Cli {
     #[arg(long)]
     cadence_path: Option<PathBuf>,
 
+    /// Operating-rule baselines. Defaults to rules/ beside the workflow bundle
+    /// when that bundle is present.
+    #[arg(long)]
+    operating_rules_path: Option<PathBuf>,
+
     /// The delivery-policy bundle: a directory of `<name>.toml` files.
     /// Defaults to the `delivery-policy` directory BESIDE `--seed-path`
     /// (`infra/platform/delivery-policy` for the in-tree default).
@@ -152,6 +168,12 @@ struct Cli {
     /// (`infra/platform/automations` for the in-tree default).
     #[arg(long)]
     automations_path: Option<PathBuf>,
+
+    /// The priority band bundle: a directory of `<name>.toml` files.
+    /// Defaults to the `priority-bands` directory BESIDE `--seed-path`
+    /// (`infra/platform/priority-bands` for the in-tree default).
+    #[arg(long)]
+    priority_bands_path: Option<PathBuf>,
 
     /// Report what would be inserted and write nothing.
     #[arg(long)]
@@ -260,6 +282,26 @@ fn load_delivery_policy_bundle(cli: &Cli) -> Result<Option<(PathBuf, Vec<Deliver
     )
 }
 
+/// The bands, through the one reader's run-time parse, so the seed
+/// refuses exactly the sets `boss_core::priority` refuses.
+fn load_priority_band_bundle(
+    cli: &Cli,
+) -> Result<Option<(PathBuf, Vec<boss_core::priority::Band>)>> {
+    load_sibling_bundle(
+        cli,
+        "platform-priority-band-seed",
+        "priority-bands",
+        "--priority-bands-path",
+        &cli.priority_bands_path,
+        priority_bands_beside,
+        |dir| {
+            boss_core::priority::parse_dir(dir)
+                .map(|bands| bands.all().to_vec())
+                .map_err(|e| SeedLoaderError::Parse(dir.display().to_string(), e.to_string()))
+        },
+    )
+}
+
 fn load_automations_bundle(cli: &Cli) -> Result<Option<(PathBuf, Vec<AutomationActor>)>> {
     load_sibling_bundle(
         cli,
@@ -324,10 +366,14 @@ async fn main() -> Result<()> {
     // item 3 of design ccfe87ff, backlog 56efd9c2). This seed is the one
     // door a pool row is published through, so an unknown station is
     // refused here, by name, before any row of any registry is written.
-    let failures = validate_pool_stations(declared_pools, declared_stations);
+    // And no agent is named by two account rows (backlog e97cb864): the
+    // claim door would refuse every run of it. `seed_pools` asks it again
+    // beside the live rows, which no file here holds.
+    let mut failures = validate_pool_stations(declared_pools, declared_stations);
+    failures.extend(boss_jobs::pools::validate_account_draws(declared_pools));
     if !failures.is_empty() {
         anyhow::bail!(
-            "pool station lint failed before any publish:\n{}",
+            "pool row lint failed before any publish:\n{}",
             failures.join("\n")
         );
     }
@@ -384,6 +430,18 @@ async fn main() -> Result<()> {
                 .join("\n")
         );
     }
+    let failures =
+        boss_jobs::stations::validate_bundled_admission_protocols(declared_stations, &specs);
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "station admission protocol lint failed before any publish:\n{}",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
     // A station's placement overlaps no sibling's on its parent's floor
     // (backlog e3a927c3), refused here for the reason an edge is: this
     // seed is the one door a platform station row is published through,
@@ -415,7 +473,11 @@ async fn main() -> Result<()> {
     }
     let step_plugins = load_step_plugin_bundle(&cli)?;
     let cadence = load_cadence_bundle(&cli)?;
+    let operating_rules = baseline_dir(&cli.seed_path, cli.operating_rules_path.as_deref())?
+        .map(|path| load_baselines(&path).map(|rows| (path, rows)))
+        .transpose()?;
     let delivery_policy = load_delivery_policy_bundle(&cli)?;
+    let priority_bands = load_priority_band_bundle(&cli)?;
     let automations = load_automations_bundle(&cli)?;
     if specs.is_empty() {
         println!("platform-workflow-seed: bundle is empty, nothing to do");
@@ -562,10 +624,25 @@ async fn main() -> Result<()> {
         } else if pools_not_seeded {
             not_seeded.push(withheld("stations", &dir));
         } else {
+            // The pools as they stand now that their own bundle has seeded:
+            // what a linked pair's budgets are judged against (backlog
+            // 58ee2187). Read live, not from the bundle, since a pool
+            // row may have been published past the bundle's version.
             let registry = PgStations::new(pool.clone());
-            match seed_stations(&registry, &station_specs, &actor, now, cli.dry_run).await {
-                Ok(report) => println!("{report}"),
-                Err(e) => not_seeded.push(refusal("stations", &dir, e)),
+            match PgPools::new(pool.clone()).list_active().await {
+                Ok(live) => {
+                    match seed_stations(&registry, &station_specs, &live, &actor, now, cli.dry_run)
+                        .await
+                    {
+                        Ok(report) => println!("{report}"),
+                        Err(e) => not_seeded.push(refusal("stations", &dir, e)),
+                    }
+                }
+                Err(e) => not_seeded.push(refusal(
+                    "stations",
+                    &dir,
+                    format!("reading the live pools its budgets are judged against: {e}"),
+                )),
             }
         }
     }
@@ -613,6 +690,35 @@ async fn main() -> Result<()> {
                 Err(e) => not_seeded.push(refusal("delivery-policy", &dir, e)),
             }
         }
+    }
+
+    // The priority bands (backlog 9ca42fe5, design 67f17da0 D2): the
+    // directory every binary compiles in, published as the audited
+    // record of which band versions went live. Nothing depends on it
+    // yet, so a refusal here withholds no other bundle.
+    if let Some((dir, bands)) = priority_bands {
+        let registry = PgPriorityBands::new(pool.clone());
+        let specs: Vec<PriorityBandSpec> = bands
+            .into_iter()
+            .map(|band| PriorityBandSpec {
+                status: boss_jobs::registry::WorkflowStatus::Active,
+                band,
+                created_at: now,
+            })
+            .collect();
+        match seed_priority_bands(&registry, &specs, &actor, now, cli.dry_run).await {
+            Ok(report) => println!("{report}"),
+            Err(e) => not_seeded.push(refusal("priority-bands", &dir, e)),
+        }
+    }
+
+    if let Some((dir, rows)) = operating_rules {
+        let registry = PgJobs::new(pool.clone());
+        if let Err(error) = seed_baselines(&registry, &rows, &actor, cli.dry_run).await {
+            not_seeded.push(refusal("operating rules", &dir, format!("{error:#}")));
+        }
+    } else {
+        println!("platform-operating-rule-seed: no declared baseline directory");
     }
 
     // Insert-if-absent and nothing else (the agents registry's posture,

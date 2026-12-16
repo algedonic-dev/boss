@@ -19,6 +19,11 @@
 //! not green, or no `--park-*` intent was stamped (a plain manual gate).
 //! The rule's `when` filters most of those, but the handler re-checks so
 //! it is correct on its own terms.
+//!
+//! A GATE-RUN THAT TESTED A CHANGE AT THE TESTING STATION files no car and
+//! hands no step back. Its edge names the station's frame, and every
+//! verdict, green or not, completes that frame's steps
+//! (`JobsAutoPark::answer_frame`, backlog 4d416279).
 
 use std::sync::Arc;
 
@@ -27,7 +32,10 @@ use serde_json::{Value, json};
 
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
 use boss_jobs::car::{self, Receipt};
+use boss_jobs::car_editor::{self, opener_as_editor};
 use boss_jobs::car_refresh;
+use boss_jobs::item_bundle;
+use boss_jobs::testing_frame;
 
 use super::common::{
     Judged, StepEvent, api_client, dispatcher_actor_header, get_json, owner_for_filing,
@@ -168,12 +176,17 @@ impl JobsAutoPark {
         verdict: &str,
         rule: &str,
     ) -> Result<(), HandlerError> {
-        let run = get_json(
+        let run = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{gate_run}", self.base()),
             rule,
         )
         .await?;
+        if let Some(edge) = testing_frame::edge_of(&run["metadata"]) {
+            return self
+                .answer_frame(&run, gate_run, edge, &Brings::Nothing, rule)
+                .await;
+        }
         let edge = match boss_jobs::fulfils::of(run.get("metadata").unwrap_or(&Value::Null)) {
             Ok(Some(edge)) => edge,
             Ok(None) => return self.hand_gate_back(gate_run, verdict, rule).await,
@@ -183,7 +196,7 @@ impl JobsAutoPark {
                 return self.hand_gate_back(gate_run, verdict, rule).await;
             }
         };
-        let held = get_json(
+        let held = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), edge.job),
             rule,
@@ -215,6 +228,275 @@ impl JobsAutoPark {
             "the gate ended {verdict}: the gate step its edge names is handed back and waits \
              for its next gate");
         Ok(())
+    }
+
+    /// THE VERDICT ANSWERS THE TESTING FRAME ITS EDGE NAMES (backlog
+    /// 4d416279), green or not: each of the frame's steps in turn, as the
+    /// one before it readies it, each judged on the packet read for it
+    /// ([`testing_frame::next_answer`]). The frame's terminal is completed
+    /// by the rule that completes every marker, which returns the frame.
+    ///
+    /// A verdict that may not answer completes nothing, and the gate-run
+    /// says why: redelivering it would be refused the same way. A stamp
+    /// that moved under a write is read again and refused there.
+    ///
+    /// A green's park intent is written between the frame's two answers
+    /// ([`Self::bring_intent`]): once `test` is completed no launch can
+    /// restamp it, so no overtaken green writes on the car. Intent the car
+    /// cannot take, and a green that brings a car none, are refused BEFORE
+    /// `test` is completed, for the same reason: the frame is still there
+    /// for the next launch. A bare green moved no car before this station
+    /// stood either, and returned here it would reach the dock without the
+    /// hold its item owes. A train's gate states no intent and needs none.
+    async fn answer_frame(
+        &self,
+        run: &Value,
+        gate_run: &str,
+        edge: Result<boss_jobs::fulfils::Fulfils, String>,
+        brings: &Brings<'_>,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        /// The frame answers at most three steps. The rest is for a stamp
+        /// that moved.
+        const READS: usize = 6;
+        let edge = match edge {
+            Ok(edge) => edge,
+            Err(why) => return self.frame_refused(gate_run, &why, rule).await,
+        };
+        for _ in 0..READS {
+            let packet = super::common::get_row(
+                &self.client,
+                &format!("{}/api/jobs/{}", self.base(), edge.job),
+                rule,
+            )
+            .await?;
+            let answer = match testing_frame::next_answer(&packet, &edge, run) {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return Ok(()),
+                Err(why) => return self.frame_refused(gate_run, &why, rule).await,
+            };
+            match brings {
+                Brings::NoIntent
+                    if answer.title == testing_frame::TEST && packet["kind"] == CAR_KIND =>
+                {
+                    let why = "this green was launched without park intent, so the car would \
+                        leave the Testing station with no proof and no hold: gate the branch \
+                        again with `boss gate <branch> --park-file <park.toml> \
+                        --park-partial-item <item>` (--park-backlog-item when the car \
+                        completes its item), and --hold when the car waits for a review";
+                    return self.frame_refused(gate_run, why, rule).await;
+                }
+                Brings::Intent(green) if answer.title == testing_frame::TEST => {
+                    let refused = unproven_refusal(Some(&packet), green.inputs)
+                        .or_else(|| hold_write(&packet, green.inputs, None).err());
+                    if let Some(why) = refused {
+                        tracing::error!(rule = %rule, gate_run = %gate_run, "{why}");
+                        return Err(HandlerError::Permanent(why));
+                    }
+                }
+                Brings::Intent(green) if answer.title == testing_frame::JUDGED => {
+                    self.bring_intent(&packet, green, rule).await?;
+                }
+                _ => {}
+            }
+            let path = format!("/api/jobs/{}/steps/{}", edge.job, answer.step);
+            let writes = [
+                ("PATCH", format!("{path}/metadata"), answer.fields),
+                ("PUT", path, json!({"status": "completed"})),
+            ];
+            for (method, path, body) in writes {
+                let write = car::JudgedWrite {
+                    method,
+                    path,
+                    body,
+                    expect: answer.expect.clone(),
+                };
+                if self.send_judged(&write, rule).await? == Judged::Moved {
+                    break;
+                }
+            }
+        }
+        Err(HandlerError::Downstream(format!(
+            "gate-run {gate_run}: packet {}'s Testing frame still had a step to answer after \
+             {READS} reads",
+            edge.job
+        )))
+    }
+
+    /// REFRESH `parked` WITH A FRESH GREEN: the hold first, then the
+    /// receipt with the intent it was gated for, then the facts beside
+    /// them. A car at the dock and a car the Testing station has just
+    /// passed take the same writes, so neither can miss one.
+    async fn refresh_car(
+        &self,
+        parked: &Value,
+        green: &ParkingGreen<'_>,
+        note: &str,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let inputs = green.inputs;
+        let id = parked
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HandlerError::Downstream("auto-park: parked car has no id".into()))?;
+        // THE ONE CAR, WHOLE, BEFORE ITS HOLD IS JUDGED (backlog
+        // 4a5630a3). The open list that found this car is slim — no
+        // step carries its metadata — so a hold judged on its row
+        // reads as no hold: a bound green's compare (949438f1)
+        // refused every re-gate of a held car, and before it (an
+        // unread diff's green until now) a STOP's, a person's or a
+        // red train's words were written over as if the step held
+        // nothing. One GET of the car found, not a `full` listing;
+        // the row's own marker says it was left short.
+        let slim = car::find_step(parked, car::REVIEW_SLUG, car::REVIEW)
+            .is_some_and(|s| s.get(boss_core::job::SLIM_STEP_MARKER).is_some());
+        let whole = if slim {
+            let url = format!("{}/api/jobs/{id}", self.base());
+            Some(super::common::get_row(&self.client, &url, rule).await?)
+        } else {
+            None
+        };
+        let parked = whole.as_ref().unwrap_or(parked);
+        // A held re-gate holds the car it refreshes, FIRST: the car
+        // is already at the dock, so the fresh receipt must not make
+        // it boardable a moment before the brake is on.
+        // The review hold this re-gate owes is the one `hold_write`
+        // asks of `car::carried_hold` itself, for the adopt path has
+        // no re-gate to hand it one; the carriage hold is handed over.
+        let car::Regate {
+            patch, carriage, ..
+        } = refresh_patch(parked, inputs, note);
+        let by = format!("gate-run {}", green.gate_run);
+        if !self.keep_release(parked, inputs, &patch, &by, rule).await? {
+            self.hold_car(parked, inputs, carriage, rule).await?;
+        }
+        write_json(
+            &self.client,
+            reqwest::Method::PATCH,
+            &format!("{}/api/jobs/{}/metadata", self.base(), id),
+            &patch,
+            rule,
+        )
+        .await?;
+        // The editor beside the receipt it vouches for, judged on the
+        // car as read before the refresh (design efb0e44d D2).
+        self.record_editor(parked, &green.editor, rule).await?;
+        // The re-gate a red train owed this car, paid by this green or
+        // not (backlog 316f50d4): decided on the car as read above and
+        // sent after the receipt it answers, to the conditional door,
+        // which lands it only while the car still carries the marker
+        // judged — a newer red's marker stamped since is not erased by
+        // a payment of the older one (review a1ae0317 of car
+        // a1a65381). A refusal leaves the marker for the dock's
+        // ordinary re-gate, which is what every refresh did before
+        // 316f50d4, so it is logged and the refresh goes on.
+        if let Some(payment) = owed_payment(parked, inputs)
+            && let Err(e) = write_json(
+                &self.client,
+                reqwest::Method::POST,
+                &format!("{}{}", self.base(), car::regate_owed_payment_path(id)),
+                &payment,
+                rule,
+            )
+            .await
+        {
+            tracing::warn!(rule = %rule, car = %id,
+                "the owed re-gate this green answers was NOT paid: {e} — the receipt \
+                 landed; the dock still judges the car for the marker it carries now");
+        }
+        // A re-gate may also be the run where the builder first said
+        // which car this one lands behind. Separate and best-effort
+        // for the reason `boards_after_patch` documents: this packet
+        // has just had a fresh receipt written onto it and must not
+        // lose that to a redelivery over an edge.
+        if let Some(edge) = boards_after_patch(Some(parked), inputs)
+            && let Err(e) = write_json(
+                &self.client,
+                reqwest::Method::PATCH,
+                &format!("{}/api/jobs/{}/metadata", self.base(), id),
+                &edge,
+                rule,
+            )
+            .await
+        {
+            tracing::warn!(rule = %rule, car = %id,
+                "the re-gate's --park-after edge would not attach: {e} — this car is NOT \
+                 held behind that one; PATCH /api/jobs/{id}/metadata with boards_after");
+        }
+        // A re-gate restates the route too: the item may still be
+        // un-triaged from the first park (this is new), and a
+        // second pass over an item already routed writes nothing.
+        if let Some(item) = inputs
+            .backlog_item
+            .as_deref()
+            .filter(|_| !green.link_refused)
+        {
+            self.triage_linked_item(item, id, &inputs.branch, green.gate_run, rule)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// WHAT A GREEN WAS ASKED TO PARK REACHES THE CAR WHILE IT STILL
+    /// STANDS AT THE TESTING STATION (backlog 4d416279). It is written as
+    /// [`Self::refresh_car`] writes a re-gate's, so every reader of a car's
+    /// current receipt, proof, hold and editors reads it where it already
+    /// looks, and before the frame can return: the parent routes a green on
+    /// its hold.
+    ///
+    /// The editor goes first, as on a car this green finishes: a car that
+    /// carries a receipt and no list is read as green before the rule.
+    async fn bring_intent(
+        &self,
+        car: &Value,
+        green: &ParkingGreen<'_>,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+        let url = format!("{}/api/jobs/{id}", self.base());
+        self.record_editor(car, &green.editor, rule).await?;
+        // Best effort and apart, as on a car this green finishes
+        // ([`adopt_edge_patch`]).
+        if let Some(edge) = adopt_edge_patch(car, green.inputs)
+            && let Err(e) = write_json(
+                &self.client,
+                reqwest::Method::PATCH,
+                &format!("{url}/metadata"),
+                &edge,
+                rule,
+            )
+            .await
+        {
+            tracing::warn!(rule = %rule, car = %id,
+                "the gate's backlog edge would not attach to the tested car: {e} — link it \
+                 by hand");
+        }
+        let car = super::common::get_row(&self.client, &url, rule).await?;
+        let head = &green.inputs.receipt.head;
+        let note = format!(
+            "tested green at {} by gate-run {} at the Testing station — receipt machine-copied \
+             to regate_receipt by the auto-park handler",
+            &head[..12.min(head.len())],
+            green.gate_run
+        );
+        self.refresh_car(&car, green, &note, rule).await
+    }
+
+    async fn frame_refused(
+        &self,
+        gate_run: &str,
+        why: &str,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        tracing::warn!(rule = %rule, gate_run = %gate_run, "no Testing frame answered: {why}");
+        write_json(
+            &self.client,
+            reqwest::Method::PATCH,
+            &format!("{}/api/jobs/{gate_run}/metadata", self.base()),
+            &json!({ "testing_frame_refused": { "why": why } }),
+            rule,
+        )
+        .await
     }
 
     /// One [`car::JudgedWrite`], sent with its expectation.
@@ -299,6 +581,40 @@ impl JobsAutoPark {
             rule,
         )
         .await
+    }
+
+    /// Append this green's editor to `car`'s [`car_editor::EDITORS`], as
+    /// [`car_editor::editors_patch`] decides on `car` as read, through the
+    /// conditional door judged on that list (builder rule 21.5): a writer
+    /// landing between the read and this write makes it land nothing, and
+    /// the refusal is retried, so the redelivery reads the list again and,
+    /// the head already named, appends nothing twice.
+    async fn record_editor(
+        &self,
+        car: &Value,
+        green: &car_editor::Green<'_>,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let Some(patch) = car_editor::editors_patch(car, green) else {
+            return Ok(());
+        };
+        match super::common::merge_while_unchanged(
+            &self.client,
+            self.base(),
+            car,
+            &[car_editor::EDITORS],
+            patch,
+            rule,
+        )
+        .await?
+        {
+            Judged::Written => Ok(()),
+            Judged::Moved => Err(HandlerError::Downstream(format!(
+                "auto-park: car {}'s editors moved since this green read them; the redelivery \
+                 reads them again",
+                car.get("id").and_then(Value::as_str).unwrap_or("?")
+            ))),
+        }
     }
 
     /// Keep the release a green's refresh would hold the car over: `true`
@@ -566,6 +882,10 @@ impl JobsAutoPark {
             .json()
             .await
             .map_err(|_| ("read-item", LinkRoutingRefusal::InvalidItemResponse))?;
+        // A body that is not the item is an invalid answer, not an item
+        // with no triage to route (backlog 602640e1).
+        let item = super::common::row_or_refuse(item, "GET item")
+            .map_err(|_| ("read-item", LinkRoutingRefusal::InvalidItemResponse))?;
         let Some(write) = car::triage_on_park(&item, car_id, branch) else {
             return Ok(());
         };
@@ -639,6 +959,13 @@ struct AutoParkInputs {
     /// on the gate-run only, so a car that arrived through a re-gate or
     /// a rerail left its run at `building`.
     agent_run: serde_json::Map<String, Value>,
+    /// THE EDITOR OF A CAR NO RUN BUILT (backlog fd463d62): `built_by` =
+    /// the gate-run's `opened_by` when the gate names no `agent_run`, so
+    /// the claim door has an editor to keep off the car's review. Read
+    /// off the RAW gate-run in `invoke` ([`opener_as_editor`]), so
+    /// `auto_park_inputs` leaves it empty. Written only onto a car that
+    /// records no editor of its own ([`editor_patch`]).
+    built_by: serde_json::Map<String, Value>,
     /// THE TIERS THIS CAR TOUCHES (ba429e7f, design 01c3cc3f): the
     /// gate-run's `software_tiers` + `software_tier`, stamped by `boss
     /// gate` from the same diff as `delivery_channel` and copied onto
@@ -646,6 +973,24 @@ struct AutoParkInputs {
     /// aggregate a train's tiers without a checkout. Empty when the
     /// gate could not classify the diff: absent, never nulled.
     tiers: serde_json::Map<String, Value>,
+    /// WHERE THIS CAR'S AUTHORED PROTOCOL SCOPE LIVES (backlog b141b8e4,
+    /// design 52b65a31): `protocol_scope::SOURCE` → the locator of the
+    /// observation `boss gate` froze in the gate-run's immutable
+    /// submission, bound to this green's receipt head, or `unknown` with
+    /// its reason. Read off the RAW gate-run in `invoke`, before the
+    /// projection drops the submission's command, so `auto_park_inputs`
+    /// leaves it empty. Carried by all three park paths, and written on
+    /// every green with park intent: `invoke` inserts it only after
+    /// `auto_park_inputs` finds that intent, so a bare green writes none.
+    /// THE GAP THAT LEAVES (backlog a80516c3): a bare re-gate at head B
+    /// finished by `boss rerail --finish`, or `boss park` refreshing a
+    /// car in place, copies B's receipt to `regate_receipt` while the
+    /// locator keeps naming head A — neither CLI path writes it. The
+    /// locator carries its own `head`, so a reader holds it to the
+    /// receipt's head before trusting it. A green WITH park intent
+    /// refreshes it. Backlog 37111b65 plans to retire `--finish` (open as
+    /// of 2026-12-05).
+    scope_source: serde_json::Map<String, Value>,
     /// THE WAIT THE BUILDER DECLARED AT PARK (backlog e9b164a1 piece 3):
     /// the gate-run's `park_waits_on` object, as stamped. Not a ready
     /// patch like the maps above, because a car that already exists may
@@ -661,6 +1006,28 @@ struct AutoParkInputs {
     /// false only when the gate-run says its hold is an unread diff
     /// alone (`car::HOLD_UNBOUND`, backlog b7b02024 review F1).
     hold_bound: bool,
+}
+
+/// The kind of packet a green's park intent is for.
+const CAR_KIND: &str = "ship-a-change";
+
+/// What a verdict brings the packet at the Testing station beside the
+/// frame's answers.
+enum Brings<'a> {
+    /// Nothing is owed: the run did not go green.
+    Nothing,
+    /// A green whose launch stated no park intent.
+    NoIntent,
+    Intent(&'a ParkingGreen<'a>),
+}
+
+/// A green with park intent, as the writes onto its car read it.
+struct ParkingGreen<'a> {
+    gate_run: &'a str,
+    inputs: &'a AutoParkInputs,
+    editor: car_editor::Green<'a>,
+    /// This gate-run's linked item refused its route before.
+    link_refused: bool,
 }
 
 /// A review-step merge write: its path, its body, and the review-step
@@ -697,6 +1064,10 @@ type HoldWrite = (String, Value, Option<serde_json::Map<String, Value>>);
 /// refresh (`car::regate`, review 5c2f0b26 B1-residual) — `None` on the
 /// filing path, where the car has no green head a fold could have been
 /// proved on yet (`car_fold::claim_writes` refuses a carrier without one).
+///
+/// PAST ITS REVIEW, a car whose protocol has its own Release step is held
+/// there (backlog 74515a2c): its head is carried, and the hold that stands
+/// keeps its reason, as a bound review hold keeps its own.
 fn hold_write(
     car: &Value,
     inputs: &AutoParkInputs,
@@ -719,8 +1090,12 @@ fn hold_write(
     // review, carries that hold to the head the green vouches for, so the
     // review of that head releases it. `car::carried_hold` is the hold
     // `car::regate` hands every refresh door beside its receipt.
-    let Some(reason) = inputs.hold.as_deref() else {
+    let phase = boss_jobs::car_release::release_phase(car).filter(|_| !car_id.is_empty());
+    let held_there =
+        phase.is_some_and(|step| boss_jobs::stranded::marked(&step["metadata"], "hold").is_some());
+    let Some(reason) = inputs.hold.as_deref().filter(|_| !held_there) else {
         return Ok(review
+            .or_else(|| phase?.get("id").and_then(Value::as_str))
             .and(car::carried_hold(car, head))
             .map(|carried| {
                 (
@@ -911,7 +1286,9 @@ fn refresh_patch(car: &Value, inputs: &AutoParkInputs, note: &str) -> car::Regat
         m.extend(inputs.proof.clone());
         m.extend(inputs.flake.clone());
         m.extend(inputs.agent_run.clone());
+        m.extend(editor_patch(Some(car), inputs));
         m.extend(inputs.tiers.clone());
+        m.extend(inputs.scope_source.clone());
         m.extend(waits_on_patch(Some(car), inputs));
         m.extend(car::regate_prose(
             &inputs.summary,
@@ -1017,6 +1394,13 @@ fn auto_park_inputs(
                 md.get(car::PARK_NO_ITEM).and_then(Value::as_str),
             );
             p.extend(car::also_answers(md.get(car::PARK_ALSO_ANSWERS)));
+            if let Some(leaves) = md.get(item_bundle::PARK_BUNDLE_LEAVES) {
+                p.insert(item_bundle::BUNDLE_LEAVES.to_string(), leaves.clone());
+                // A complete declaration replaces prior member claims.
+                // An older gate that supplies neither key keeps them.
+                p.entry(car::ALSO_ANSWERS.to_string())
+                    .or_insert_with(|| json!([]));
+            }
             p
         },
         // The ordering edge the gate's `--park-after` stamped. Blank is
@@ -1037,7 +1421,9 @@ fn auto_park_inputs(
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default(),
         agent_run: agent_run_of(md),
+        built_by: serde_json::Map::new(),
         tiers: car::tier_stamps(md),
+        scope_source: serde_json::Map::new(),
         waits_on: md
             .get(car::PARK_WAITS_ON)
             .filter(|w| w.is_object())
@@ -1058,11 +1444,16 @@ fn auto_park_inputs(
 /// this green would file). `boss gate` refuses such a park at launch;
 /// this is the second door, for an intent stamped before that refusal
 /// existed or by anything other than the verb.
+///
+/// The remedy follows the green's case (backlog 6aba2abd): `boss park
+/// --park-file` can still add the proof to this green when it is unheld
+/// and no car is parked for it, and refuses otherwise, so the shared text
+/// names it only then. The re-gate is named in every case.
 fn unproven_refusal(existing: Option<&Value>, inputs: &AutoParkInputs) -> Option<String> {
-    car::unproven_park(existing, &inputs.proof).map(|why| {
+    let door = car::ProofDoor::for_green(existing, &inputs.branch, inputs.hold.is_some());
+    car::unproven_park(existing, &inputs.proof, door).map(|why| {
         format!(
-            "auto-park: no car parked for {}: {why}\n\nRe-gate it with its park flags and \
-             a probe; this green stays on its gate-run.",
+            "auto-park: no car parked for {}: {why}\n\nThis green stays on its gate-run.",
             inputs.branch
         )
     })
@@ -1082,6 +1473,20 @@ fn agent_run_of(md: &serde_json::Map<String, Value>) -> serde_json::Map<String, 
             out
         })
         .unwrap_or_default()
+}
+
+/// PURE: the editor a park writes onto `existing` (`None` for a car this
+/// green files) — [`AutoParkInputs::built_by`] only when that car records
+/// no editor of its own. A `built_by` signed at `boss car open`, or the
+/// run of an earlier green, is kept: absent, never overwritten or nulled.
+fn editor_patch(
+    existing: Option<&Value>,
+    inputs: &AutoParkInputs,
+) -> serde_json::Map<String, Value> {
+    if existing.is_some_and(|c| boss_jobs::car_editor::recorded_editor_key(c).is_some()) {
+        return serde_json::Map::new();
+    }
+    inputs.built_by.clone()
 }
 
 /// PURE: the record written on the gate-run INSTEAD of a car, when a car
@@ -1278,7 +1683,9 @@ fn adopt_patch(car: &Value, inputs: &AutoParkInputs) -> Value {
     patch.extend(inputs.item_provenance.clone());
     patch.extend(inputs.flake.clone());
     patch.extend(inputs.agent_run.clone());
+    patch.extend(editor_patch(Some(car), inputs));
     patch.extend(inputs.tiers.clone());
+    patch.extend(inputs.scope_source.clone());
     patch.extend(waits_on_patch(Some(car), inputs));
     patch.extend(clear_stale_item_answer(car, inputs));
     if let Some(dc) = inputs.delivery_channel.as_deref() {
@@ -1586,11 +1993,19 @@ fn car_body_with_proof(inputs: &AutoParkInputs, owner: &str) -> Value {
         owner,
     );
     if let Some(md) = body.get_mut("metadata").and_then(Value::as_object_mut) {
-        md.extend(inputs.proof.clone());
+        md.extend(
+            inputs
+                .proof
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         md.extend(inputs.item_provenance.clone());
         md.extend(inputs.flake.clone());
         md.extend(inputs.agent_run.clone());
+        md.extend(editor_patch(None, inputs));
         md.extend(inputs.tiers.clone());
+        md.extend(inputs.scope_source.clone());
         md.extend(waits_on_patch(None, inputs));
     }
     body
@@ -1662,12 +2077,15 @@ impl Handler for JobsAutoPark {
         }
 
         // The gate-run packet carries the branch + the `park_*` intent.
-        let gate_run = get_json(
+        let gate_run = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), ev.job_id),
             &ctx.rule_name,
         )
         .await?;
+        // A change at the Testing station is answered there, on the run as
+        // it reads here, once the park intent below is read.
+        let frame = testing_frame::edge_of(&gate_run["metadata"]).map(|e| (gate_run.clone(), e));
         // THE EDGE IS READ OFF THE RAW METADATA, before the projection
         // below narrows it to the immutable submission source: `boss gate`
         // writes it AFTER the submission is accepted, once the car reads
@@ -1683,6 +2101,28 @@ impl Handler for JobsAutoPark {
         )
         .map_err(HandlerError::Permanent)?
         .clone();
+        // Located on the RAW gate-run: the projection below keeps the
+        // submission's source and drops the command that names it
+        // (backlog b141b8e4).
+        let scope_source = boss_jobs::protocol_scope::source(
+            ev.job_id,
+            gate_run.get("metadata").unwrap_or(&Value::Null),
+            gated_head(ev.metadata).as_deref().unwrap_or_default(),
+        );
+        // Off the RAW gate-run too: `opened_by` is the key admission
+        // stamps from the signer and no later write may set, and the
+        // projection keeps only the submission's copy (backlog fd463d62).
+        let built_by = opener_as_editor(&gate_run);
+        // The facts this green's EDITORS entry is credited from (design
+        // efb0e44d D2, `car_editor::green_editor`): the signed opener off
+        // the RAW gate-run, as above, and the run off the frozen source,
+        // the `agent_run` the car itself is stamped with, never a raw key
+        // a later PATCH could move.
+        let editor_facts = json!({"metadata": {
+            boss_jobs::eligibility::AGENT_RUN: source.get(boss_jobs::eligibility::AGENT_RUN),
+            boss_jobs::opened_by::OPENED_BY_KEY:
+                gate_run.pointer(&format!("/metadata/{}", boss_jobs::opened_by::OPENED_BY_KEY)),
+        }});
         let gate_run = {
             let mut projected = gate_run;
             projected["metadata"] = source;
@@ -1720,10 +2160,139 @@ impl Handler for JobsAutoPark {
             }
         }
 
-        let Some(inputs) = auto_park_inputs(&gate_run, ev.metadata) else {
-            // Green, but no park intent — a manual gate. Nothing to do.
-            return Ok(());
+        let Some(mut inputs) = auto_park_inputs(&gate_run, ev.metadata) else {
+            // Green, but no park intent — a manual gate. Nothing to park.
+            return match frame {
+                Some((run, edge)) => {
+                    self.answer_frame(&run, ev.job_id, edge, &Brings::NoIntent, &ctx.rule_name)
+                        .await
+                }
+                None => Ok(()),
+            };
         };
+        let metadata = &gate_run["metadata"];
+        // An explicit empty list clears old leaves on refresh. It
+        // places no member against an approved bundle, so an ordinary
+        // multi-item car can carry it through the rollout (d02adad5).
+        if let Some(raw_leaves) = metadata
+            .get(item_bundle::PARK_BUNDLE_LEAVES)
+            .filter(|leaves| leaves.as_array().is_none_or(|list| !list.is_empty()))
+        {
+            let leaves = item_bundle::leave_pairs(raw_leaves).map_err(HandlerError::Permanent)?;
+            let mut closes: Vec<&str> = inputs.backlog_item.as_deref().into_iter().collect();
+            if let Some(answers) = metadata.get(car::PARK_ALSO_ANSWERS) {
+                let answers = answers.as_array().ok_or_else(|| {
+                    HandlerError::Permanent("additional park answers must be a list".into())
+                })?;
+                for answer in answers {
+                    let id = answer.as_str().ok_or_else(|| {
+                        HandlerError::Permanent("additional park answers need item ids".into())
+                    })?;
+                    if closes.contains(&id) {
+                        return Err(HandlerError::Permanent(format!(
+                            "item {id} is declared more than once"
+                        )));
+                    }
+                    closes.push(id);
+                }
+            }
+            if closes.len() > car::BUNDLE_MAX_ITEMS {
+                return Err(HandlerError::Permanent(format!(
+                    "at most {} closing items can accompany a bundle declaration",
+                    car::BUNDLE_MAX_ITEMS
+                )));
+            }
+            let mut placed = vec![false; leaves.len()];
+            for &id in &closes {
+                let full = uuid::Uuid::try_parse(id)
+                    .ok()
+                    .filter(|uuid| !uuid.is_nil() && uuid.hyphenated().to_string() == id)
+                    .ok_or_else(|| {
+                        HandlerError::Permanent(format!(
+                            "bundle leaves need full closing item ids, not {id}"
+                        ))
+                    })?;
+                let parent = super::common::get_row(
+                    &self.client,
+                    &format!("{}/api/jobs/{full}", self.base()),
+                    &ctx.rule_name,
+                )
+                .await?;
+                if !parent["metadata"].is_object() {
+                    return Err(HandlerError::Permanent(format!(
+                        "closing item {id} has no metadata object to judge its bundle"
+                    )));
+                }
+                if parent["metadata"].get(item_bundle::BUNDLE).is_some() {
+                    item_bundle::closing_parent_coverage(
+                        id,
+                        &parent["metadata"],
+                        &closes,
+                        &leaves,
+                        &mut placed,
+                    )
+                    .map_err(HandlerError::Permanent)?;
+                }
+            }
+            if let Some(index) = placed.iter().position(|placed| !placed) {
+                return Err(HandlerError::Permanent(format!(
+                    "bundle leave {}: not a member of any bundle parent this car closes",
+                    leaves[index].0
+                )));
+            }
+        }
+        inputs
+            .scope_source
+            .insert(boss_jobs::protocol_scope::SOURCE.to_string(), scope_source);
+        inputs.built_by = built_by;
+        // WHO THIS GREEN'S EDIT IS CREDITED TO (design efb0e44d D2): the
+        // agent its run signed as, read off the run now, else its signed
+        // opener. A run the record does not hold names nobody, and the
+        // entry says so; a read that fails, or answers a body that is no
+        // job, is retried, never read as nobody (builder rule 21.2).
+        let editor_run = car_editor::gate_run_names(&editor_facts).map(str::to_string);
+        let editor_run_packet = match editor_run.as_deref() {
+            Some(id) => {
+                use car_refresh::Reads as _;
+                SorReads {
+                    handler: self,
+                    rule: &ctx.rule_name,
+                }
+                .get(&format!("/api/jobs/{id}"))
+                .await
+                .and_then(|run| {
+                    run.map(|run| super::common::row_or_refuse(run, "GET the gate's run"))
+                        .transpose()
+                        .map_err(anyhow::Error::msg)
+                })
+                .map_err(|e| {
+                    HandlerError::Downstream(format!(
+                        "auto-park: reading run {id}, the editor this green credits: {e:#}"
+                    ))
+                })?
+            }
+            None => None,
+        };
+        let editor_actor =
+            car_editor::green_editor(&editor_facts, editor_run_packet.as_ref()).map(str::to_string);
+        let editor_at = ctx.firing_instant().ok().map(|at| at.to_rfc3339());
+        let parking = ParkingGreen {
+            gate_run: ev.job_id,
+            inputs: &inputs,
+            editor: car_editor::Green {
+                actor: editor_actor.as_deref(),
+                run: editor_run.as_deref(),
+                head: &inputs.receipt.head,
+                at: editor_at.as_deref(),
+            },
+            link_refused,
+        };
+        if let Some((run, edge)) = frame {
+            let brings = Brings::Intent(&parking);
+            return self
+                .answer_frame(&run, ev.job_id, edge, &brings, &ctx.rule_name)
+                .await;
+        }
 
         // THE VERDICT COMPLETES THE STEP ITS GATE-RUN FULFILS (design
         // 689d1f7f car 2, backlog a3a367e4). A gate launched on a car
@@ -1741,7 +2310,7 @@ impl Handler for JobsAutoPark {
             .map(str::to_string);
         let by_edge = match &edge {
             Ok(Some(edge)) => {
-                let full = get_json(
+                let full = super::common::get_row(
                     &self.client,
                     &format!("{}/api/jobs/{}", self.base(), edge.job),
                     &ctx.rule_name,
@@ -1872,30 +2441,6 @@ impl Handler for JobsAutoPark {
         }
 
         if let Some(parked) = parked {
-            let id = parked.get("id").and_then(Value::as_str).ok_or_else(|| {
-                HandlerError::Downstream("auto-park: parked car has no id".into())
-            })?;
-            // THE ONE CAR, WHOLE, BEFORE ITS HOLD IS JUDGED (backlog
-            // 4a5630a3). The open list that found this car is slim — no
-            // step carries its metadata — so a hold judged on its row
-            // reads as no hold: a bound green's compare (949438f1)
-            // refused every re-gate of a held car, and before it (an
-            // unread diff's green until now) a STOP's, a person's or a
-            // red train's words were written over as if the step held
-            // nothing. One GET of the car found, not a `full` listing;
-            // the row's own marker says it was left short.
-            let slim = car::find_step(parked, car::REVIEW_SLUG, car::REVIEW)
-                .is_some_and(|s| s.get(boss_core::job::SLIM_STEP_MARKER).is_some());
-            let whole = if slim {
-                let url = format!("{}/api/jobs/{id}", self.base());
-                Some(get_json(&self.client, &url, &ctx.rule_name).await?)
-            } else {
-                None
-            };
-            let parked = whole.as_ref().unwrap_or(parked);
-            // A held re-gate holds the car it refreshes, FIRST: the car
-            // is already at the dock, so the fresh receipt must not make
-            // it boardable a moment before the brake is on.
             let note = format!(
                 "re-gated in place: green at {} (gate-run {}) — receipt machine-copied to \
                  regate_receipt by the auto-park handler; the frozen gate step stays as the \
@@ -1903,78 +2448,9 @@ impl Handler for JobsAutoPark {
                 &inputs.receipt.head[..12.min(inputs.receipt.head.len())],
                 ev.job_id
             );
-            // The review hold this re-gate owes is the one `hold_write`
-            // asks of `car::carried_hold` itself, for the adopt path has
-            // no re-gate to hand it one; the carriage hold is handed over.
-            let car::Regate {
-                patch, carriage, ..
-            } = refresh_patch(parked, &inputs, &note);
-            let by = format!("gate-run {}", ev.job_id);
-            if !self
-                .keep_release(parked, &inputs, &patch, &by, &ctx.rule_name)
-                .await?
-            {
-                self.hold_car(parked, &inputs, carriage, &ctx.rule_name)
-                    .await?;
-            }
-            write_json(
-                &self.client,
-                reqwest::Method::PATCH,
-                &format!("{}/api/jobs/{}/metadata", self.base(), id),
-                &patch,
-                &ctx.rule_name,
-            )
-            .await?;
-            // The re-gate a red train owed this car, paid by this green or
-            // not (backlog 316f50d4): decided on the car as read above and
-            // sent after the receipt it answers, to the conditional door,
-            // which lands it only while the car still carries the marker
-            // judged — a newer red's marker stamped since is not erased by
-            // a payment of the older one (review a1ae0317 of car
-            // a1a65381). A refusal leaves the marker for the dock's
-            // ordinary re-gate, which is what every refresh did before
-            // 316f50d4, so it is logged and the refresh goes on.
-            if let Some(payment) = owed_payment(parked, &inputs)
-                && let Err(e) = write_json(
-                    &self.client,
-                    reqwest::Method::POST,
-                    &format!("{}{}", self.base(), car::regate_owed_payment_path(id)),
-                    &payment,
-                    &ctx.rule_name,
-                )
-                .await
-            {
-                tracing::warn!(rule = %ctx.rule_name, car = %id,
-                    "the owed re-gate this green answers was NOT paid: {e} — the receipt \
-                     landed; the dock still judges the car for the marker it carries now");
-            }
-            // A re-gate may also be the run where the builder first said
-            // which car this one lands behind. Separate and best-effort
-            // for the reason `boards_after_patch` documents: this packet
-            // has just had a fresh receipt written onto it and must not
-            // lose that to a redelivery over an edge.
-            if let Some(edge) = boards_after_patch(Some(parked), &inputs)
-                && let Err(e) = write_json(
-                    &self.client,
-                    reqwest::Method::PATCH,
-                    &format!("{}/api/jobs/{}/metadata", self.base(), id),
-                    &edge,
-                    &ctx.rule_name,
-                )
-                .await
-            {
-                tracing::warn!(rule = %ctx.rule_name, car = %id,
-                    "the re-gate's --park-after edge would not attach: {e} — this car is NOT \
-                     held behind that one; PATCH /api/jobs/{id}/metadata with boards_after");
-            }
-            // A re-gate restates the route too: the item may still be
-            // un-triaged from the first park (this is new), and a
-            // second pass over an item already routed writes nothing.
-            if let Some(item) = inputs.backlog_item.as_deref().filter(|_| !link_refused) {
-                self.triage_linked_item(item, id, &inputs.branch, ev.job_id, &ctx.rule_name)
-                    .await;
-            }
-            return Ok(());
+            return self
+                .refresh_car(parked, &parking, &note, &ctx.rule_name)
+                .await;
         }
 
         // A GREEN FINISHES ONLY THE GATE ITS RUN HOLDS (Codex review of car
@@ -1998,7 +2474,7 @@ impl Handler for JobsAutoPark {
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let full = get_json(
+                let full = super::common::get_row(
                     &self.client,
                     &format!("{}/api/jobs/{id}", self.base()),
                     &ctx.rule_name,
@@ -2126,12 +2602,19 @@ impl Handler for JobsAutoPark {
         };
         let car_id = car_id.as_str();
 
-        let car = get_json(
+        let car = super::common::get_row(
             &self.client,
             &format!("{}/api/jobs/{}", self.base(), car_id),
             &ctx.rule_name,
         )
         .await?;
+
+        // ITS FIRST EDITOR, BEFORE ITS RECEIPT (design efb0e44d D2): this
+        // green files or finishes the car, and the gate step that takes
+        // the receipt is written below, so a car that already carries one
+        // was green before and is left without a list.
+        self.record_editor(&car, &parking.editor, &ctx.rule_name)
+            .await?;
 
         // THE ORDERING EDGE, BEFORE THE CAR IS PARKED. The gate step's
         // completion below is what makes `review` ready, which is what
@@ -2225,11 +2708,19 @@ mod tests {
             http::{Method, StatusCode},
             response::IntoResponse,
         };
-        let source = json!({"branch":"fix/x","sha":"deadbeef","park_summary":"original work",
+        // A uuid and a full object id, so the scope locator can bind
+        // (backlog b141b8e4); the drift below must not reach it either.
+        const GATE: &str = "8d31e09b-ade0-4934-8ff3-88a036a61fc4";
+        const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        use boss_jobs::protocol_scope::OBSERVATION;
+        let source = json!({"branch":"fix/x","sha":HEAD,"park_summary":"original work",
             "park_excludes":"original exclusions","park_test":"actual original tests","park_verified":"original observations",
             "park_probe":"printf original-proof","park_expect":"original-proof","park_proof_event":"proof.original",
             "park_partial_item":"11111111-1111-4111-8111-111111111111","hold":"original required review",
-            "agent_run":"22222222-2222-4222-8222-222222222222","worktree":"/scratch/original"});
+            "agent_run":"22222222-2222-4222-8222-222222222222","worktree":"/scratch/original",
+            OBSERVATION:{"version":1,"basis":"authored-platform-workflow-diff",
+                "base":BASE,"head":HEAD,"state":"unknown","reason":"no-platform-declaration-changes"}});
         let envelope = serde_json::to_value(boss_jobs::gate_reservation::Submission {
             contract_version: 1,
             command: uuid::Uuid::new_v4(),
@@ -2237,10 +2728,10 @@ mod tests {
             supervisor: "automation:train-conductor".into(),
             intent: boss_jobs::gate_reservation::LaunchIntent {
                 contract_version: 1,
-                packet: "gate-fixture".into(),
+                packet: GATE.into(),
                 namespace: "fixture".into(),
                 name: "fixture-retained-job".into(),
-                head: "deadbeef".into(),
+                head: HEAD.into(),
                 mode: "full".into(),
                 transition_generation: None,
                 file_id: "fixture-file".into(),
@@ -2250,6 +2741,7 @@ mod tests {
             source: source.as_object().unwrap().clone(),
         })
         .unwrap();
+        let command = envelope["command"].clone();
         let mut metadata = source.clone();
         metadata["gate_submission"] = envelope.clone();
         metadata["_immutable_metadata"] = json!({"gate_submission":envelope});
@@ -2264,8 +2756,9 @@ mod tests {
             .unwrap()
             .remove("park_partial_item");
         metadata["park_backlog_item"] = json!("33333333-3333-4333-8333-333333333333");
-        let gate =
-            json!({"id":"gate-fixture","kind":"gate-run","status":"closed","metadata":metadata});
+        // A raw observation written after launch is not the frozen one.
+        metadata[OBSERVATION] = json!({"version":1,"head":"later raw head"});
+        let gate = json!({"id":GATE,"kind":"gate-run","status":"closed","metadata":metadata});
         let car = json!({"id":"car-fixture","kind":"ship-a-change","status":"open","metadata":{"branch":"fix/x"},
             "steps":[{"id":"review-fixture","spec_slug":"review","status":"ready","metadata":{}}]});
         type Writes = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
@@ -2277,7 +2770,7 @@ mod tests {
                 let path = request.uri().path().to_string();
                 let query = request.uri().query().unwrap_or_default().to_string();
                 if request.method() == Method::GET {
-                    return if path == "/api/jobs/gate-fixture" {
+                    return if path == format!("/api/jobs/{GATE}") {
                         Json(gate).into_response()
                     } else if path == "/api/jobs" {
                         Json(if query.contains("status=closed") {
@@ -2305,12 +2798,19 @@ mod tests {
             base,
             Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
         );
+        let mut verdict = green_step_meta();
+        verdict.insert(
+            "receipt".into(),
+            Value::String(
+                json!({"verdict":"green","head":HEAD,"mode":"full","fails":[]}).to_string(),
+            ),
+        );
         let ctx = InvocationContext {
             rule_name: "jobs.auto-park".into(),
             triggering_event_id: "evt-original-green".into(),
             triggering_topic: "step.done.gate-verdict".into(),
             event_timestamp: None,
-            event_payload: json!({"job_id":"gate-fixture","step_id":"verdict","kind":"gate-verdict","metadata":green_step_meta()}),
+            event_payload: json!({"job_id":GATE,"step_id":"verdict","kind":"gate-verdict","metadata":verdict}),
         };
         let result = handler.invoke(&[], &ctx).await;
         server.abort();
@@ -2338,7 +2838,13 @@ mod tests {
         assert_eq!(patch[car::PARTIAL_ITEM], source["park_partial_item"]);
         assert_eq!(patch["agent_run"], source["agent_run"]);
         assert!(patch.get(car::BACKLOG_ITEM).is_none_or(Value::is_null));
-        assert_eq!(patch["regate_receipt"], green_step_meta()["receipt"]);
+        assert_eq!(patch["regate_receipt"], verdict["receipt"]);
+        assert_eq!(
+            patch[boss_jobs::protocol_scope::SOURCE],
+            json!({"version":1,"state":"bound","gate_run":GATE,
+                "submission_command":command,
+                "base":BASE,"head":HEAD}),
+        );
     }
 
     #[test]
@@ -2463,6 +2969,34 @@ mod tests {
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    /// THE SCOPE LOCATOR RIDES ALL THREE PARK PATHS (backlog b141b8e4):
+    /// a filed, an adopted and a refreshed car each carry where their
+    /// frozen workflow scope lives, so no path leaves a car the readiness
+    /// join cannot find — or, on a refresh, a locator for an older head.
+    #[test]
+    fn all_three_park_paths_carry_the_scope_locator() {
+        let gr = gate_run(json!({"park_summary": "s", "park_probe": "echo ok",
+            "park_expect": "ok"}));
+        let mut inputs = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
+        assert!(
+            inputs.scope_source.is_empty(),
+            "located on the raw gate-run in invoke, never on the projection"
+        );
+        let locator = json!({"version": 1, "state": "unknown", "reason": "observation-absent"});
+        inputs.scope_source.insert(
+            boss_jobs::protocol_scope::SOURCE.to_string(),
+            locator.clone(),
+        );
+        let key = boss_jobs::protocol_scope::SOURCE;
+        assert_eq!(
+            car_body_with_proof(&inputs, "emp-owner")["metadata"][key],
+            locator
+        );
+        let car = json!({"kind": "ship-a-change", "metadata": {"branch": "fix/x"}});
+        assert_eq!(adopt_patch(&car, &inputs)[key], locator);
+        assert_eq!(refresh_patch(&car, &inputs, "n").patch[key], locator);
     }
 
     /// Measured 2026-09-16 (c30e6276): a re-gate wrote the fresh
@@ -2658,6 +3192,57 @@ mod tests {
         assert_eq!(body["kind"], "ship-a-change");
     }
 
+    #[test]
+    fn park_key_samples_follow_the_proof_and_clear_on_replacement() {
+        let finding = json!([{
+            "kind": "maintenance-forge-converge", "key": "exit_status", "sampled": 40
+        }]);
+        let mut gate = gate_run(json!({
+            "park_summary": "s", "park_probe": "echo proof", "park_expect": "proof",
+            car::PARK_PROBE_UNPRODUCED: finding,
+        }));
+        let colored = &green_step_meta();
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        let parked = car_body_with_proof(&inputs, "emp-owner");
+        assert_eq!(parked["metadata"][car::PROOF_PROBE_UNPRODUCED], finding);
+        assert_eq!(
+            adopt_patch(&parked, &inputs)[car::PROOF_PROBE_UNPRODUCED],
+            finding
+        );
+        gate["metadata"][car::PARK_PROBE_UNPRODUCED] = json!([]);
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        let patch = refresh_patch(&parked, &inputs, "refreshed").patch;
+        assert_eq!(patch.get(car::PROOF_PROBE_UNPRODUCED), Some(&Value::Null));
+        assert!(
+            car_body_with_proof(&inputs, "emp-owner")["metadata"]
+                .get(car::PROOF_PROBE_UNPRODUCED)
+                .is_none()
+        );
+
+        gate["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove(car::PARK_PROBE_UNPRODUCED);
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        assert_eq!(
+            refresh_patch(&parked, &inputs, "refreshed")
+                .patch
+                .get(car::PROOF_PROBE_UNPRODUCED),
+            Some(&Value::Null)
+        );
+
+        for key in [car::PARK_PROBE, car::PARK_EXPECT] {
+            gate["metadata"].as_object_mut().unwrap().remove(key);
+        }
+        let inputs = auto_park_inputs(&gate, colored).unwrap();
+        assert!(
+            refresh_patch(&parked, &inputs, "refreshed")
+                .patch
+                .get(car::PROOF_PROBE_UNPRODUCED)
+                .is_none()
+        );
+    }
+
     /// THE RUN THAT BUILT THE CAR RIDES ONTO IT (design c87fb59b car 3,
     /// backlog cb78818d). `boss gate` stamps `agent_run` on the gate-run
     /// when a dispatched builder exports BOSS_AGENT_RUN; car 2's landing
@@ -2711,6 +3296,113 @@ mod tests {
                     .is_none()
             );
             assert!(adopt_patch(&car, &got).get("agent_run").is_none());
+        }
+    }
+
+    /// The `park_*` intent plus `extra`, as a gate-run carries it raw.
+    fn gate_run_with(extra: Value) -> Value {
+        let mut md = json!({
+            "park_summary": "s", "park_excludes": "e", "park_test": "t", "park_verified": "v",
+        });
+        if let (Some(dst), Some(src)) = (md.as_object_mut(), extra.as_object()) {
+            dst.extend(src.clone());
+        }
+        gate_run(md)
+    }
+
+    /// The inputs `invoke` builds from a raw gate-run: the projection's,
+    /// plus the editor read off the raw packet.
+    fn inputs_of(gr: &Value) -> AutoParkInputs {
+        let mut got = auto_park_inputs(gr, &green_step_meta()).expect("parks");
+        got.built_by = opener_as_editor(gr);
+        got
+    }
+
+    /// A CAR NO RUN BUILT RECORDS ITS GATE'S OPENER AS ITS EDITOR (backlog
+    /// fd463d62). Measured 2026-12-09: car e3a8a11c was filed by a green
+    /// whose gate-run 49799263 named no `agent_run`, so it carried neither
+    /// `built_by` nor a run, the claim door refused its review to every
+    /// seat ("this car records no editor"), and the unheld-review watch
+    /// refiled an urgent alarm hourly. The gate-run's `opened_by` is the
+    /// signer admission stamped, which no later write may set; it rides
+    /// onto the car as `built_by` on all three park paths, and the claim
+    /// door's own predicate then names it the car's latest editor — so
+    /// that seat is refused and every other one may claim.
+    #[test]
+    fn a_gate_no_run_built_records_its_opener_as_the_cars_editor() {
+        use boss_jobs::eligibility::{EditorSource, RunFact, latest_editor_of};
+        for opener in ["agent-claude", "emp-david"] {
+            let got = inputs_of(&gate_run_with(json!({ "opened_by": opener })));
+            let bare = json!({ "metadata": { "branch": "fix/x" } });
+            for md in [
+                car_body_with_proof(&got, "emp-owner")["metadata"].clone(),
+                refresh_patch(&bare, &got, "n").patch,
+                adopt_patch(&bare, &got),
+            ] {
+                assert_eq!(md[car::BUILT_BY], opener, "{md}");
+                let editor = latest_editor_of(&md, RunFact::Read(None)).expect("an editor");
+                assert_eq!(editor.actor, opener);
+                assert_eq!(editor.source, EditorSource::BuiltBy);
+            }
+
+            // A car that already records an editor keeps it: the
+            // `built_by` its builder signed at open, or the run of an
+            // earlier green. Nothing is overwritten and nothing nulled.
+            for recorded in [
+                json!({ "built_by": "codex@algedonic.dev" }),
+                json!({ "agent_run": "5b1d2c3e-0000-4000-8000-000000000001" }),
+            ] {
+                let existing = json!({ "metadata": recorded });
+                assert!(
+                    refresh_patch(&existing, &got, "n")
+                        .patch
+                        .get(car::BUILT_BY)
+                        .is_none()
+                );
+                assert!(adopt_patch(&existing, &got).get(car::BUILT_BY).is_none());
+            }
+        }
+    }
+
+    /// ...AND ONLY A NAMED SEAT'S RUN-LESS GATE. A gate that names its run
+    /// is judged by the run (`agent_run` rides as before). An opener that
+    /// is an automation or an unregistered session names no seat a claim
+    /// could be told apart from, and a blank or absent opener names nobody:
+    /// each writes no `built_by`, so the car still records no editor and
+    /// the claim door's guard still refuses its review to every seat.
+    #[test]
+    fn only_a_named_seat_opening_a_run_less_gate_is_recorded_as_editor() {
+        use boss_jobs::eligibility::{RunFact, latest_editor_of};
+        let bare = json!({ "metadata": { "branch": "fix/x" } });
+        for extra in [
+            json!({ "opened_by": "agent-claude",
+                    "agent_run": "5b1d2c3e-0000-4000-8000-000000000001" }),
+            json!({ "opened_by": "automation:train-conductor" }),
+            json!({ "opened_by": "claude:opus-5" }),
+            json!({ "opened_by": "  " }),
+            json!({}),
+        ] {
+            let got = inputs_of(&gate_run_with(extra.clone()));
+            let body = car_body_with_proof(&got, "o")["metadata"].clone();
+            assert!(body.get(car::BUILT_BY).is_none(), "{extra}: {body}");
+            assert!(
+                adopt_patch(&bare, &got).get(car::BUILT_BY).is_none(),
+                "{extra}"
+            );
+            assert!(
+                refresh_patch(&bare, &got, "n")
+                    .patch
+                    .get(car::BUILT_BY)
+                    .is_none(),
+                "{extra}"
+            );
+            if extra.get("agent_run").is_none() {
+                assert_eq!(
+                    latest_editor_of(&body, RunFact::Read(None)),
+                    None,
+                    "{extra}: the car fails closed"
+                );
+            }
         }
     }
 
@@ -2829,6 +3521,39 @@ mod tests {
         assert_eq!(patch[car::BOARDS_AFTER], "a1b2c3d4");
     }
 
+    #[test]
+    fn bundle_leaves_reach_the_parked_car_without_delivery_edges() {
+        let member = "ee7ef18b-92a5-40de-b0f9-75b75937992a";
+        let answered = "f82a6534-de44-4394-9ef8-0ba80fd59e7d";
+        let leaves = json!([{ "member": member, "reason": "needs separate proof" }]);
+        let gr = gate_run(json!({
+            "park_summary": "s",
+            car::PARK_ALSO_ANSWERS: [answered],
+            "park_bundle_leaves": leaves,
+        }));
+        let inputs = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
+        let body = car_body_with_proof(&inputs, "emp-owner");
+        assert_eq!(body["metadata"]["bundle_leaves"], leaves);
+        assert_eq!(body["metadata"][car::ALSO_ANSWERS], json!([answered]));
+
+        let car = json!({ "metadata": { car::ALSO_ANSWERS: [member] } });
+        assert_eq!(adopt_patch(&car, &inputs)["bundle_leaves"], leaves);
+        let refreshed = refresh_patch(&car, &inputs, "new green");
+        assert_eq!(refreshed.patch["bundle_leaves"], leaves);
+        assert_eq!(refreshed.patch[car::ALSO_ANSWERS], json!([answered]));
+        let all_left = gate_run(json!({"park_summary": "s", "park_bundle_leaves": leaves}));
+        let all_left = auto_park_inputs(&all_left, &green_step_meta()).expect("parks");
+        assert_eq!(
+            refresh_patch(&car, &all_left, "new green").patch[car::ALSO_ANSWERS],
+            json!([])
+        );
+        let legacy = gate_run(json!({"park_summary": "s"}));
+        let legacy = auto_park_inputs(&legacy, &green_step_meta()).expect("parks");
+        let legacy = refresh_patch(&car, &legacy, "new green");
+        assert!(legacy.patch.get(car::ALSO_ANSWERS).is_none());
+        assert!(legacy.patch.get("bundle_leaves").is_none());
+    }
+
     /// IDEMPOTENT, AND NOTHING WRITTEN WHEN NOTHING WAS SAID. A re-gate
     /// restating the same edge writes nothing (the value was ref-checked
     /// when it was first stored), and a gate with no `--park-after` must
@@ -2911,6 +3636,42 @@ mod tests {
         );
         let bare_car = json!({"metadata": {"branch": "fix/x"}});
         assert!(unproven_refusal(Some(&bare_car), &got).is_some());
+    }
+
+    /// THE REFUSAL NAMES THE DOOR THAT ACCEPTS ITS CASE (backlog
+    /// 6aba2abd). `boss park --park-file` adds proof to an unheld green
+    /// no car is parked for, and refuses a held green and a parked car;
+    /// this text used to name it for all three. A park-flagged re-gate
+    /// accepts every case, so every case names it.
+    #[test]
+    fn an_unproven_refusal_names_the_file_park_only_where_it_is_accepted() {
+        const FILE_PARK: &str = "boss park <branch> --park-file <path>";
+        let plain = gate_run(json!({
+            "park_summary": "s", "park_excludes": "e", "park_test": "t", "park_verified": "v",
+        }));
+        let mut got = auto_park_inputs(&plain, &green_step_meta()).expect("reads the intent");
+        assert_eq!(got.hold, None);
+        let parked = json!({"status": "open", "metadata": {"branch": "fix/x"}, "steps": [
+            {"spec_slug": "review", "title": car::REVIEW, "status": "ready"}
+        ]});
+        let opened = json!({"status": "open", "metadata": {"branch": "fix/x"}, "steps": [
+            {"spec_slug": "gate", "title": car::GATE, "status": "active"},
+            {"spec_slug": "review", "title": car::REVIEW, "status": "pending"}
+        ]});
+        let unheld_no_car = unproven_refusal(None, &got).expect("refused");
+        let unheld_opened = unproven_refusal(Some(&opened), &got).expect("refused");
+        let unheld_parked = unproven_refusal(Some(&parked), &got).expect("refused");
+        got.hold = Some("await the operator".into());
+        let held_no_car = unproven_refusal(None, &got).expect("refused");
+        for (why, accepted) in [
+            (&unheld_no_car, true),
+            (&unheld_opened, true),
+            (&unheld_parked, false),
+            (&held_no_car, false),
+        ] {
+            assert_eq!(why.contains(FILE_PARK), accepted, "{why}");
+            assert!(why.contains("boss gate <branch> --park-probe"), "{why}");
+        }
     }
 
     /// THE PARTIAL EDGE RIDES ONTO THE CAR, AND THE CLOSING KEY DOES
@@ -3422,6 +4183,134 @@ mod park_routes_its_item_tests {
 
     const ITEM: &str = "5942f205-0f0e-4a51-9a31-2f8f3b0b7a11";
     const CAR_ID: &str = "9442139b-1616-4b8d-8a7a-d1e34ff96486";
+
+    #[tokio::test]
+    async fn a_green_refresh_applies_bundle_leaves_from_their_closing_parent() {
+        use axum::{
+            Json, Router,
+            extract::Request,
+            http::{Method, StatusCode},
+            response::IntoResponse,
+        };
+
+        const RUN: &str = "6b1c0d2e-3f4a-4b5c-8d6e-7f8091a2b3c4";
+        const PARENT: &str = "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
+        const ANSWERED: &str = "2c3d4e5f-6a7b-4c8d-ae9f-1a2b3c4d5e6f";
+        const LEFT: &str = "3d4e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f70";
+        const STRAY: &str = "4e5f6a7b-8c9d-4eaf-80b1-3c4d5e6f7081";
+
+        for members in [
+            None,
+            Some(vec![]),
+            Some(vec![LEFT]),
+            Some(vec![LEFT, STRAY]),
+        ] {
+            let secondary_bundle = members.as_ref().is_some_and(|members| !members.is_empty());
+            let leaves = members.as_ref().map(|members| {
+                json!(
+                    members
+                        .iter()
+                        .map(|id| { json!({"member": id, "reason": "separate work"}) })
+                        .collect::<Vec<_>>()
+                )
+            });
+            let mut gate_metadata = json!({
+                "branch": "fix/x", "sha": "deadbeef",
+                "park_summary": "s", "park_excludes": "e",
+                "park_test": "t", "park_verified": "v",
+                "park_probe": "echo ok", "park_expect": "ok",
+                "park_backlog_item": ITEM,
+                "park_also_answers": [PARENT, ANSWERED],
+            });
+            if let Some(leaves) = &leaves {
+                gate_metadata["park_bundle_leaves"] = leaves.clone();
+            }
+            let patch = Arc::new(std::sync::Mutex::new(None));
+            let observed = patch.clone();
+            let app = Router::new().fallback(move |request: Request| {
+                let gate_metadata = gate_metadata.clone();
+                let observed = observed.clone();
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_string();
+                    if method == Method::GET {
+                        let body = match path.as_str() {
+                            "/api/jobs" => json!({"total": 1, "data": [{
+                                "id": CAR_ID, "kind": "ship-a-change", "status": "open",
+                                "metadata": {"branch": "fix/x", "bundle_leaves": [
+                                    {"member": LEFT, "reason": "earlier declaration"}
+                                ]},
+                                "steps": [
+                                    {"spec_slug": "gate", "title": car::GATE, "status": "completed"},
+                                    {"spec_slug": "review", "title": car::REVIEW, "status": "ready"},
+                                ],
+                            }]}),
+                            _ if path == format!("/api/jobs/{RUN}") => {
+                                json!({"id": RUN, "metadata": gate_metadata})
+                            }
+                            _ if path == format!("/api/jobs/{PARENT}") => json!({
+                                "id": PARENT,
+                                "metadata": if secondary_bundle {
+                                    json!({"bundle": {"members": [ANSWERED, LEFT]}})
+                                } else {
+                                    json!({})
+                                }
+                            }),
+                            _ if path == format!("/api/jobs/{ITEM}") => {
+                                json!({"id": ITEM, "metadata": {}, "steps": []})
+                            }
+                            _ if path == format!("/api/jobs/{ANSWERED}") => {
+                                json!({"id": ANSWERED, "metadata": {"bundled_into": PARENT}})
+                            }
+                            _ => return StatusCode::NOT_FOUND.into_response(),
+                        };
+                        return Json(body).into_response();
+                    }
+                    if method == Method::PATCH && path == format!("/api/jobs/{CAR_ID}/metadata") {
+                        let bytes = axum::body::to_bytes(request.into_body(), 16384).await.unwrap();
+                        *observed.lock().unwrap() = Some(serde_json::from_slice::<Value>(&bytes).unwrap());
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h = JobsAutoPark::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let ctx = InvocationContext {
+                rule_name: "jobs.auto-park".into(),
+                triggering_event_id: "evt-green".into(),
+                triggering_topic: "step.done.gate-verdict".into(),
+                event_timestamp: None,
+                event_payload: json!({
+                    "job_id": RUN, "step_id": "verdict", "kind": "gate-verdict",
+                    "metadata": {
+                        "verdict": "green",
+                        "receipt": r#"{"verdict":"green","head":"deadbeef","mode":"full"}"#,
+                    },
+                }),
+            };
+            let result = h.invoke(&[], &ctx).await;
+            server.abort();
+            let patch = patch.lock().unwrap().take();
+            if members
+                .as_ref()
+                .is_some_and(|members| members.contains(&STRAY))
+            {
+                assert!(result.unwrap_err().to_string().contains(STRAY));
+                assert!(patch.is_none(), "a stray leave must refuse before refresh");
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    patch.expect("park refresh").get("bundle_leaves"),
+                    leaves.as_ref(),
+                    "omission preserves the old record and an explicit list replaces it"
+                );
+            }
+        }
+    }
 
     /// Every step write the stand-in received, in arrival order:
     /// `(method, step_id, body)`.
@@ -3972,7 +4861,9 @@ mod building_car_tests {
             proof: serde_json::Map::new(),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4007,6 +4898,13 @@ mod building_car_tests {
             async move {
                 let method = request.method().clone();
                 let path = request.uri().path().to_string();
+                // The gate-run itself is a row with no fulfils edge, so
+                // the red is handed back by the scan; a listing answered
+                // here would now be refused as no row (backlog 602640e1).
+                if method == Method::GET && path == "/api/jobs/gr-red" {
+                    return Json(json!({"id": "gr-red", "kind": "gate-run", "metadata": {}}))
+                        .into_response();
+                }
                 if method == Method::GET {
                     return Json(cars).into_response();
                 }
@@ -4095,7 +4993,9 @@ mod building_car_tests {
             proof: car::proof_intent(Some("echo hi"), Some("hi"), None),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4158,7 +5058,9 @@ mod building_car_tests {
             proof: serde_json::Map::new(),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4216,7 +5118,9 @@ mod building_car_tests {
             proof: serde_json::Map::new(),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4288,7 +5192,9 @@ mod building_car_tests {
             proof: serde_json::Map::new(),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -4365,7 +5271,9 @@ mod building_car_tests {
                 proof: serde_json::Map::new(),
                 flake: serde_json::Map::new(),
                 agent_run: serde_json::Map::new(),
+                built_by: serde_json::Map::new(),
                 tiers: serde_json::Map::new(),
+                scope_source: serde_json::Map::new(),
                 waits_on: None,
                 hold: None,
                 hold_bound: true,
@@ -4442,7 +5350,9 @@ mod building_car_tests {
                 proof: serde_json::Map::new(),
                 flake: serde_json::Map::new(),
                 agent_run: serde_json::Map::new(),
+                built_by: serde_json::Map::new(),
                 tiers: serde_json::Map::new(),
+                scope_source: serde_json::Map::new(),
                 waits_on: None,
                 hold: None,
                 hold_bound: true,
@@ -4497,7 +5407,9 @@ mod building_car_tests {
             proof: car::proof_intent(Some("echo hi"), Some("hi"), None),
             flake: serde_json::Map::new(),
             agent_run: serde_json::Map::new(),
+            built_by: serde_json::Map::new(),
             tiers: serde_json::Map::new(),
+            scope_source: serde_json::Map::new(),
             waits_on: None,
             hold: None,
             hold_bound: true,
@@ -5108,6 +6020,52 @@ mod held_park_tests {
         assert_eq!(hold_write(&parked, &inputs, None), Ok(None));
     }
 
+    /// Past its review, a car of a protocol with its own Release step
+    /// carries its hold there (backlog 74515a2c). A re-gate of it finds
+    /// the car and moves that hold's head, whether or not the gate brings
+    /// a `--hold`; it is refused where that step stands free or released.
+    #[test]
+    fn a_regate_of_a_phased_car_moves_the_head_its_release_step_is_held_at() {
+        let mut phased = fresh_car();
+        phased["kind"] = json!("ship-a-change");
+        phased["status"] = json!("open");
+        phased["metadata"]["branch"] = json!("feat/x");
+        phased["steps"][3]["status"] = json!("completed");
+        phased["steps"][3]["spec_slug"] = json!(car::REVIEW_SLUG);
+        let old = "2222222222222222222222222222222222222222";
+        phased["steps"].as_array_mut().unwrap().push(json!({
+            "id": "s-release", "title": "release", "spec_slug": "release", "status": "active",
+            "metadata": {"hold": "area policy", "hold_sha": old}}));
+        let cars = [phased.clone()];
+        assert!(matches!(
+            park_action(&cars, &cars, "feat/x", false),
+            ParkAction::Refresh(_)
+        ));
+        let held = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        let mut unheld = auto_park_inputs(&held_gate_run(), &green_meta()).unwrap();
+        unheld.hold = None;
+        for inputs in [&held, &unheld] {
+            let (path, body, judged) = hold_write(&phased, inputs, None).unwrap().unwrap();
+            assert_eq!(path, "/api/jobs/stub-created/steps/s-release/metadata");
+            assert_eq!(body, json!({ car::HOLD_SHA: inputs.receipt.head }));
+            assert_eq!(
+                judged,
+                Some(car::hold_as_judged(&phased["steps"][4]["metadata"]))
+            );
+            let mut there = phased.clone();
+            there["steps"][4]["metadata"][car::HOLD_SHA] = json!(inputs.receipt.head);
+            assert_eq!(hold_write(&there, inputs, None), Ok(None));
+        }
+        for md in [
+            json!({}),
+            json!({"hold_sha": old, "release": {"sha": old, "review": "r", "verdict": "release"}}),
+        ] {
+            phased["steps"][4]["metadata"] = md;
+            assert!(hold_write(&phased, &held, None).is_err());
+            assert_eq!(hold_write(&phased, &unheld, None), Ok(None));
+        }
+    }
+
     /// A held gate whose car has no open review cannot be held, and must
     /// not be parked as though it were: refused, naming the hold.
     #[test]
@@ -5259,6 +6217,179 @@ mod held_park_tests {
             "nothing filed: {:?}",
             dark.writes()
         );
+    }
+
+    // -- every editor whose green moved the head (efb0e44d D2) ----------
+
+    const EDITOR_RUN: &str = "5b1d2c3e-0000-4000-8000-000000000001";
+
+    fn green_ctx() -> InvocationContext {
+        InvocationContext {
+            event_timestamp: Some(
+                chrono::DateTime::parse_from_rfc3339("2026-09-10T18:30:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            ),
+            rule_name: "jobs.auto-park".into(),
+            triggering_event_id: "evt-green-editor".into(),
+            triggering_topic: "step.done.gate-verdict".into(),
+            event_payload: json!({"job_id": GATE_RUN, "step_id": "s-verdict",
+                "kind": "gate-verdict", "metadata": green_meta()}),
+        }
+    }
+
+    /// The conditional merge that carries `editors`, as sent.
+    fn editors_sent(stub: &crate::handlers::listing_stub::Stub, car_id: &str) -> Option<Value> {
+        let write = format!("POST /api/jobs/{car_id}/metadata/conditional");
+        stub.sent()
+            .into_iter()
+            .find(|(w, body)| *w == write && body["patch"].get(car_editor::EDITORS).is_some())
+            .map(|(_, body)| body)
+    }
+
+    /// THE GREEN THAT FILES A CAR STARTS ITS EDITORS (design efb0e44d D2,
+    /// backlog 74515a2c): one entry crediting the agent the gate's run
+    /// signed as, read off that run, judged on the list's absence so a
+    /// concurrent writer's list is never overwritten.
+    #[tokio::test]
+    async fn a_filed_car_records_its_first_editor_off_the_gates_run() {
+        let mut gate_run = held_gate_run();
+        gate_run["metadata"]["agent_run"] = json!(EDITOR_RUN);
+        let stub = serve(vec![
+            ("/api/jobs/5e1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+            (
+                "/api/jobs/5b1d2c3e-0000-4000-8000-000000000001",
+                json!({"id": EDITOR_RUN, "kind": "agent-run",
+                       "metadata": {"agent": "codex@algedonic.dev"}}),
+            ),
+            ("/api/jobs/stub-created", fresh_car()),
+            ("/api/jobs?status=open", empty_listing()),
+            ("/api/jobs?status=closed", empty_listing()),
+        ])
+        .await;
+        let owner = Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
+        JobsAutoPark::new(stub.base.clone(), owner)
+            .invoke(&[], &green_ctx())
+            .await
+            .expect("a green parks");
+        let body =
+            editors_sent(&stub, "stub-created").expect("the filed car's editors are written");
+        assert_eq!(
+            body["patch"][car_editor::EDITORS],
+            json!([{"actor": "codex@algedonic.dev", "run": EDITOR_RUN, "sha": "deadbeef",
+                    "kind": "build", "at": "2026-09-10T18:30:00+00:00"}])
+        );
+        assert_eq!(
+            body["expected"][car_editor::EDITORS],
+            json!({"present": false, "value": null})
+        );
+    }
+
+    /// AN UNREADABLE RUN IS NOT AN ABSENT ONE (backlog 602640e1): a 200
+    /// body that is no job refuses the green for a retry, before any
+    /// write, where reading it as a run would file the car crediting
+    /// nobody.
+    #[tokio::test]
+    async fn a_gates_run_that_reads_as_no_job_is_retried_and_files_nothing() {
+        let mut gate_run = held_gate_run();
+        gate_run["metadata"]["agent_run"] = json!(EDITOR_RUN);
+        let stub = serve(vec![
+            ("/api/jobs/5e1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+            (
+                "/api/jobs/5b1d2c3e-0000-4000-8000-000000000001",
+                json!({"error": "upstream unavailable"}),
+            ),
+            ("/api/jobs/stub-created", fresh_car()),
+            ("/api/jobs?status=open", empty_listing()),
+            ("/api/jobs?status=closed", empty_listing()),
+        ])
+        .await;
+        let owner = Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
+        let err = JobsAutoPark::new(stub.base.clone(), owner)
+            .invoke(&[], &green_ctx())
+            .await
+            .expect_err("a body that is no job is not a run");
+        assert!(!err.is_permanent(), "a later read may answer: {err}");
+        assert!(err.to_string().contains("answered no row"), "{err}");
+        assert!(err.to_string().contains(EDITOR_RUN), "{err}");
+        assert_eq!(stub.writes(), Vec::<String>::new());
+    }
+
+    /// A REFRESH APPENDS THE REPAIRER to a car whose list it finds, judged
+    /// on the list as read; a car green before the list existed gets none.
+    #[tokio::test]
+    async fn a_refresh_appends_its_editor_only_to_a_car_that_keeps_a_list() {
+        let first = json!({"actor": "agent-claude", "run": "r1", "sha": "0ldhead",
+                           "kind": "build", "at": "2026-09-09T00:00:00+00:00"});
+        for (listed, appended) in [(Some(json!([first.clone()])), true), (None, false)] {
+            let mut gate_run = held_gate_run();
+            gate_run["metadata"]["agent_run"] = json!(EDITOR_RUN);
+            gate_run["metadata"].as_object_mut().unwrap().remove("hold");
+            let mut md = json!({"branch": "fix/x", "summary": "does a thing.",
+                "proof_probe": "echo ok", "proof_expect": "ok", "agent_run": "r1",
+                "partial_item": "b8e75382-0000-0000-0000-000000000000"});
+            if let Some(list) = &listed {
+                md[car_editor::EDITORS] = list.clone();
+            }
+            let parked = json!({
+                "id": RELEASED_CAR, "kind": "ship-a-change", "status": "open",
+                "workflow_version": 7, "metadata": md,
+                "steps": [
+                    {"id": "s-scope", "spec_slug": "scope", "title": car::SCOPE,
+                     "status": "completed", "metadata": {}},
+                    {"id": "s-build", "spec_slug": "build", "title": car::BUILD,
+                     "status": "completed", "metadata": {}},
+                    {"id": "s-gate", "spec_slug": "gate", "title": car::GATE,
+                     "status": "completed", "metadata": {"receipt": {"head": "0ldhead"}}},
+                    {"id": RELEASED_STEP, "spec_slug": "review", "title": car::REVIEW,
+                     "status": "ready", "metadata": {}},
+                ],
+            });
+            let stub = serve(vec![
+                ("/api/jobs/5e1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+                (
+                    "/api/jobs/5b1d2c3e-0000-4000-8000-000000000001",
+                    json!({"id": EDITOR_RUN, "kind": "agent-run",
+                           "metadata": {"agent": "agent-claude-b"}}),
+                ),
+                (
+                    "/api/jobs/777774ad-6300-4af7-897c-11fd602b6f6d",
+                    parked.clone(),
+                ),
+                (
+                    "/api/jobs?status=open",
+                    json!({"data": [parked], "total": 1}),
+                ),
+                ("/api/jobs?status=closed", empty_listing()),
+            ])
+            .await;
+            let owner = Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
+            JobsAutoPark::new(stub.base.clone(), owner)
+                .invoke(&[], &green_ctx())
+                .await
+                .expect("the green refreshes the car");
+            assert!(
+                stub.writes()
+                    .contains(&format!("PATCH /api/jobs/{RELEASED_CAR}/metadata")),
+                "the car is refreshed: {:?}",
+                stub.writes()
+            );
+            let body = editors_sent(&stub, RELEASED_CAR);
+            if !appended {
+                assert_eq!(body, None, "a car green before the list gets none");
+                continue;
+            }
+            let body = body.expect("the repair's editor is appended");
+            assert_eq!(
+                body["patch"][car_editor::EDITORS],
+                json!([first, {"actor": "agent-claude-b", "run": EDITOR_RUN, "sha": "deadbeef",
+                               "kind": "repair", "at": "2026-09-10T18:30:00+00:00"}])
+            );
+            assert_eq!(
+                body["expected"][car_editor::EDITORS],
+                json!({"present": true, "value": listed.unwrap()})
+            );
+        }
     }
 
     // -- a release the refresh did not change is kept (ee1deebf) --------

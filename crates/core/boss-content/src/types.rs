@@ -29,13 +29,15 @@ impl BulletinPriority {
         }
     }
 
+    /// The word read back, through [`Self::as_str`] — one table, not two
+    /// (CLAUDE.md §9a). A bulletin's `urgent` is not a job priority, and
+    /// its second table was the one line outside job priority that
+    /// `priority-is-read-through-its-reader` counted, which car 2b-1 of
+    /// design 67f17da0 made a refusal in Rust.
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "normal" => Some(Self::Normal),
-            "pinned" => Some(Self::Pinned),
-            "urgent" => Some(Self::Urgent),
-            _ => None,
-        }
+        [Self::Normal, Self::Pinned, Self::Urgent]
+            .into_iter()
+            .find(|p| p.as_str() == s)
     }
 
     /// Sort key — lower comes first on the board.
@@ -275,6 +277,20 @@ pub struct ManualPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `parse` reads back what `as_str` writes, and nothing else.
+    #[test]
+    fn a_bulletin_priority_reads_back_its_own_word_and_only_that() {
+        for p in [
+            BulletinPriority::Normal,
+            BulletinPriority::Pinned,
+            BulletinPriority::Urgent,
+        ] {
+            assert_eq!(BulletinPriority::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(BulletinPriority::parse("Urgent"), None);
+        assert_eq!(BulletinPriority::parse(""), None);
+    }
 
     fn user(role: &str, department: Option<&str>) -> UserContext {
         UserContext {

@@ -39,6 +39,7 @@ fields = [
   { name = "trend", field_type = "non-empty-string", required = true },
 ]
 [workflow.step.metadata_defaults]
+at = "134464a5-0b56-4386-86cb-d354c7448fdf"
 human_only = false
 procedure = '''
 Read the estate registry (/api/estate/*), boss orient REGIONS and THIRDS, gate receipts, and dev-build controller refusal records. Keep source packet ids, read times and original evidence. Cover gate bay occupancy and queue wait, worker refusals and placeable slots, per-node CPU/memory/disk, disk_tight and replica health alarms, and build/gate durations. Compare each figure with the previous completed capacity-review; say when no comparable earlier figure exists.
@@ -58,7 +59,7 @@ fields = [
   { name = "reason", field_type = "non-empty-string", required = true },
   { name = "fix_packets", field_type = "array", required = true },
 ]
-metadata_defaults = { human_only = false, procedure = "Test whether software, configuration, placement or use of existing equipment can remove the measured constraint. If so, file the fixes as backlog packets, record their ids in fix_packets and route use-first: this review ends with NO hardware proposal. Otherwise route scan and explain, from the measurements, why the hardware we already have cannot answer the need. An empty fix_packets array belongs only to scan; do not record an unfiled fix as delivered." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = false, procedure = "Test whether software, configuration, placement or use of existing equipment can remove the measured constraint. If so, file the fixes as backlog packets, record their ids in fix_packets and route use-first: this review ends with NO hardware proposal. Otherwise route scan and explain, from the measurements, why the hardware we already have cannot answer the need. An empty fix_packets array belongs only to scan; do not record an unfiled fix as delivered." }
 
 [[workflow.step]]
 title = "scan"
@@ -73,7 +74,7 @@ fields = [
   { name = "scan", field_type = "non-empty-string", required = true },
   { name = "refusals", field_type = "array", required = true },
 ]
-metadata_defaults = { human_only = false, procedure = "Read the AVAILABLE seed balance from the ledger with its currency, as-of time and source receipt; never type a remembered seed amount or treat a missing balance as money available. Read the role requirements registry for the proposed role. If either required read is unavailable, record the blocker and leave this step incomplete; the later ledger and role-registry cars supply these reads, not an invented URL. Search current public sources for used and new hardware within that balance. Date and link each source. Include drives, NIC, delivery and power in total cost; state assumptions and name each refusal against the role requirements. Price cloud as a comparison only: do not provision cloud hardware. Retain the scan and refusals for propose." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = false, procedure = "Read the AVAILABLE seed balance from the ledger with its currency, as-of time and source receipt; never type a remembered seed amount or treat a missing balance as money available. Read the role requirements registry for the proposed role. If either required read is unavailable, record the blocker and leave this step incomplete; the later ledger and role-registry cars supply these reads, not an invented URL. Search current public sources for used and new hardware within that balance. Date and link each source. Include drives, NIC, delivery and power in total cost; state assumptions and name each refusal against the role requirements. Price cloud as a comparison only: do not provision cloud hardware. Retain the scan and refusals for propose." }
 
 [[workflow.step]]
 title = "propose"
@@ -88,7 +89,7 @@ fields = [
   { name = "balance_read", field_type = "non-empty-string", required = true },
   { name = "rationale", field_type = "non-empty-string", required = true },
 ]
-metadata_defaults = { human_only = false, procedure = "Return a ranked candidates array from the dated scan. Each element's required fields are nonempty strings: rank, specs, price, total_cost, currency, included_parts (drives, NIC, delivery and power), source_url, read_at, role, expected_change in the ONE measured constraint, and placement in the estate. Re-read the available ledger balance and retain its receipt in balance_read. Recommend candidate only for a nonempty ranked list whose first candidate meets the role requirements and fits the measured available balance. Otherwise recommend none, use an empty candidates array and explain why. Never turn an unavailable balance or requirements registry into a proposal. Proposing neither spends money nor authorizes a purchase." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = false, procedure = "Return a ranked candidates array from the dated scan. Each element's required fields are nonempty strings: rank, specs, price, total_cost, currency, included_parts (drives, NIC, delivery and power), source_url, read_at, role, expected_change in the ONE measured constraint, and placement in the estate. Re-read the available ledger balance and retain its receipt in balance_read. Recommend candidate only for a nonempty ranked list whose first candidate meets the role requirements and fits the measured available balance. Otherwise recommend none, use an empty candidates array and explain why. Never turn an unavailable balance or requirements registry into a proposal. Proposing neither spends money nor authorizes a purchase." }
 
 [[workflow.step]]
 title = "decide"
@@ -100,7 +101,7 @@ fields = [
   { name = "decision", field_type = "approved|declined|deferred", required = true },
   { name = "reason", field_type = "non-empty-string", required = true },
 ]
-metadata_defaults = { human_only = true, human_presentation = { ask = "Approve, decline or defer the proposed capacity purchase", why_person = "David approves every purchase; agents have no spending authority.", action = "Read the measurement, use-first finding, ranked candidates and ledger balance, then record your decision", after = "Only approval allows the human purchase step; declining or deferring ends this review.", evidence = "current-step" }, procedure = "The human platform owner, David today, decides. Read the original constraint, the use-first finding, role requirements, dated candidates, full cost and available ledger balance. Approve only the supported first-ranked candidate within that balance. Record approved, declined or deferred and the reason. No agent may complete or sign this step, and no cloud provisioning is authorized. A deferred review ends with that outcome; the weekly cadence can ask again next week." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = true, human_presentation = { ask = "Approve, decline or defer the proposed capacity purchase", why_person = "David approves every purchase; agents have no spending authority.", action = "Read the measurement, use-first finding, ranked candidates and ledger balance, then record your decision", after = "Only approval allows the human purchase step; declining or deferring ends this review.", evidence = "current-step" }, procedure = "The human platform owner, David today, decides. Read the original constraint, the use-first finding, role requirements, dated candidates, full cost and available ledger balance. Approve only the supported first-ranked candidate within that balance. Record approved, declined or deferred and the reason. No agent may complete or sign this step, and no cloud provisioning is authorized. A deferred review ends with that outcome; the weekly cadence can ask again next week." }
 
 [[workflow.step]]
 title = "purchase"
@@ -116,7 +117,7 @@ fields = [
   { name = "expected_arrival", field_type = "date", required = true },
   { name = "serials", field_type = "array", required = true },
 ]
-metadata_defaults = { human_only = true, human_presentation = { ask = "Make the approved purchase and record what was paid", why_person = "David makes every purchase; BOSS has no spending mechanism.", action = "Read the approved candidate, make the purchase yourself, then enter vendor, order reference, price paid, currency, expected arrival and known serials", after = "The receipt permits placement and bring-up through existing doors; it is not proof of installed capacity.", evidence = "current-step" }, procedure = "This is David's human act, not a payment call an agent can make. Purchase only the approved first-ranked item. Record the vendor receipt's order reference, exact decimal price_paid as a string, currency and expected arrival as YYYY-MM-DD. List vendor-provided serials; an empty list means the vendor has not supplied them yet, and bring-up must read them from the delivered device. Retain the receipt for the later ledger-posting integration: the paid amount is an expense, not a guessed balance deduction. Until that integration exists, do not claim an automatic ledger posting or a balance changed by this step." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = true, human_presentation = { ask = "Make the approved purchase and record what was paid", why_person = "David makes every purchase; BOSS has no spending mechanism.", action = "Read the approved candidate, make the purchase yourself, then enter vendor, order reference, price paid, currency, expected arrival and known serials", after = "The receipt permits placement and bring-up through existing doors; it is not proof of installed capacity.", evidence = "current-step" }, procedure = "This is David's human act, not a payment call an agent can make. Purchase only the approved first-ranked item. Record the vendor receipt's order reference, exact decimal price_paid as a string, currency and expected arrival as YYYY-MM-DD. List vendor-provided serials; an empty list means the vendor has not supplied them yet, and bring-up must read them from the delivered device. Retain the receipt for the later ledger-posting integration: the paid amount is an expense, not a guessed balance deduction. Until that integration exists, do not claim an automatic ledger posting or a balance changed by this step." }
 
 [[workflow.step]]
 title = "place-and-bring-up"
@@ -130,7 +131,7 @@ fields = [
   { name = "bring_up_packets", field_type = "array", required = true },
   { name = "device_identity", field_type = "non-empty-string", required = true },
 ]
-metadata_defaults = { human_only = false, procedure = "Record the planned placement in the estate registry before arrival, naming its car or registry receipt. On arrival read stable serial/by-id identity from the actual device. Bring it up only through the existing node-converge, add-longhorn-disk and estate-observer doors or their recorded successor; requests needing a passkey stay on their own packets for the conductor to batch to David. Never hand-stop, kill, delete or provision equipment. Record the original door packet ids and readbacks. Declaration and component health alone are not delivered capacity; prove must remeasure actual work." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = false, procedure = "Record the planned placement in the estate registry before arrival, naming its car or registry receipt. On arrival read stable serial/by-id identity from the actual device. Bring it up only through the existing node-converge, add-longhorn-disk and estate-observer doors or their recorded successor; requests needing a passkey stay on their own packets for the conductor to batch to David. Never hand-stop, kill, delete or provision equipment. Record the original door packet ids and readbacks. Declaration and component health alone are not delivered capacity; prove must remeasure actual work." }
 
 [[workflow.step]]
 title = "prove"
@@ -145,7 +146,7 @@ fields = [
   { name = "proof_packets", field_type = "array", required = true },
   { name = "result", field_type = "moved|unchanged|worse", required = true },
 ]
-metadata_defaults = { human_only = false, procedure = "Repeat the measurement that identified the ONE binding constraint at measure, on comparable actual workload and units. Keep original source packet ids and before/after values, including gate or worker outcomes rather than component health alone. Record moved, unchanged or worse and explain the effect honestly. A purchase that did not help is still a measured result; an unavailable after-read is not proof and keeps this step open. The later ledger integration owns expense posting and the next available-balance read; do not invent either from this receipt." }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf", human_only = false, procedure = "Repeat the measurement that identified the ONE binding constraint at measure, on comparable actual workload and units. Keep original source packet ids and before/after values, including gate or worker outcomes rather than component health alone. Record moved, unchanged or worse and explain the effect honestly. A purchase that did not help is still a measured result; an unavailable after-read is not proof and keeps this step open. The later ledger integration owns expense posting and the next available-balance read; do not invent either from this receipt." }
 
 [[workflow.step]]
 title = "use-first-closed"

@@ -27,7 +27,7 @@
 # forge's admin kubeconfig, proves the value by a login the registry
 # accepts, writes it ROOT-ONLY as a docker config under
 # /etc/boss/registry-push (root:root, 0700 and 0600), and completes the
-# rotation packet's `delivered` step with the last eight it installed.
+# rotation packet's `delivered` step with the fingerprint it installed.
 # `delivery = "off-host"` stops THIS firing after verify; the revoke runs
 # on `broker-revokes-the-forge-registry-push-token-on-delivery`, which
 # hands the handler this same declaration (pinned equal by
@@ -46,9 +46,13 @@
 # the operator's docker login is not known to the tree. Pruning those is
 # administration, David's, once the second car has moved the build off
 # them (forge-tokens.toml says why the audit never deletes). Later
-# rotations name this credential's own previous instance by its last
-# eight, which the deposit records on every converge packet
-# (`registry_token_last_eight`). `spare` is every token another consumer
+# rotations name this credential's own previous instance by its forge
+# NAME in `old_token` and its numeric id in `old_token_id` — the broker
+# minted it as the Secret's name plus the first eight of that rotation's
+# packet id (rotation_token_name), and its issue step records both. The
+# deposit records only a sha256 fingerprint on the converge packet
+# (`registry_token_fingerprint`; it recorded the last eight until backlog
+# 0d9a9b86 car 2). `spare` is every token another consumer
 # is DECLARED to hold, pinned by forge_host_checkout_token_rules.rs.
 #
 # The Secret is created EMPTY by the cluster converge from this file's
@@ -72,7 +76,8 @@ packet that fired it and spawns nothing. Design c8502e17 (2026-10-07).
 # `boss-gcp-root-tree-token-*`, the read-only token root on boss-gcp
 # fetches its tree with — another token of the same forge user. A
 # content edit is a version bump (backlog 732c3cf9).
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "forge-registry-push-token"'
 [[rule.do]]

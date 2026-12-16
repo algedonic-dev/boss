@@ -104,12 +104,13 @@
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    RECOVERED_AT, api_client, complete_step, get_json, open_jobs_of_kind, owner_for_filing,
-    recovery_note, row_or_refuse, withdrawal_fields, write_json,
+    RECOVERED_AT, Recovery, api_client, complete_step, get_json, open_jobs_of_kind,
+    owner_for_filing, recovery_note, row_or_refuse, with_withdrawal_baseline, withdrawal,
+    withdrawal_fields, write_json,
 };
 use super::jobs_complete_linked_step::step_by_slug;
 use super::ops_judge::JUDGED;
-use super::verdict_streak::{ADMITTED_AT, Recovery, with_withdrawal_baseline, withdrawal};
+use super::verdict_streak::ADMITTED_AT;
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
@@ -480,7 +481,7 @@ fn finding_own_keys(ctx: &InvocationContext) -> BTreeSet<String> {
 /// ONLY A LATER TICK: the tick opened after the item was filed, so a
 /// redelivered old tick judges nothing. Then the shared judgement: closed
 /// `stale` while nobody has acted on it, told otherwise
-/// ([`verdict_streak::withdrawal`]).
+/// ([`withdrawal`]).
 fn cleared(
     item: &serde_json::Value,
     rule: &str,

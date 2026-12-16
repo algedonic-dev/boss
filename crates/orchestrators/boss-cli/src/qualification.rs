@@ -266,10 +266,10 @@ pub(crate) async fn open(
     .chars()
     .take(200)
     .collect();
-    let body = crate::job::envelope(
+    let mut body = crate::job::envelope(
         KIND,
         &title,
-        text(&car, "/priority"),
+        None,
         Some(car_id),
         owner,
         Some(json!({
@@ -279,6 +279,14 @@ pub(crate) async fn open(
             "commit": commit,
         })),
     );
+    // The car's priority as served, word or number, carried on as it reads
+    // and serialised as the door reads it: a legacy const as its word, any
+    // other number as itself (design 67f17da0 D3; review c60157e0 F3: read
+    // as a string, a car served 800 filed its qualification at standard).
+    // A car with no readable priority keeps the envelope's standard.
+    if let Some(p) = boss_core::priority::on_wire(&car["priority"]) {
+        body["priority"] = json!(p);
+    }
     let created = crate::job::create_if_no_open_subject(wire, KIND, car_id, body)
         .await
         .context("filing the qualification packet")?;

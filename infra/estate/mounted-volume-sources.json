@@ -1,7 +1,7 @@
 [
   {
     "namespace": "boss",
-    "claim": "boss-backups",
+    "claim": "boss-backups-2",
     "workflow": "maintenance-backup",
     "step": "run",
     "cronjob": "boss-pg-backup",

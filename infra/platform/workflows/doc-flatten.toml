@@ -23,7 +23,9 @@
 # The live lineage's v2 (2026-09-27, backlog ede02a78) is v1 plus an
 # agent block on each work step, published from this file with
 # `boss workflow publish` after the live v1 was read back equal to it.
-# Nothing else changed.
+# Design f60d96e8 and review e25cdba3 declare the procedures and
+# survey fields in this source. Publication leaves existing packets
+# pinned to their admitted versions.
 # ---------------------------------------------------------------------------
 
 [[workflow]]
@@ -55,11 +57,20 @@ title_template = "Find what has settled but not folded"
 # analyst setting.
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
 fields = [
-  { name = "resolved_found", field_type = "string", required = true },
-  { name = "source_docs", field_type = "string", required = true },
+  { name = "settled_unfolded", field_type = "string", required = true },
   { name = "already_folded", field_type = "string" },
+  { name = "superseded", field_type = "string" },
+  { name = "living_keep", field_type = "string" },
+  { name = "unsettled", field_type = "string" },
+  { name = "surveyed", field_type = "string", required = true },
 ]
-metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", procedure = '''
+Sort the paths under docs/design/ and survey at most eight. Start at the first path after the last surveyed path on the most recent closed doc-flatten packet and wrap at the end. Start at the first path if that packet has no usable cursor. Count a packet-only disposition against the same limit. In surveyed, record the source packet ID or none and the starting path on the first line, followed by one surveyed path per line in order.
+
+Give each surveyed path one disposition. Format each line in its field as path — deciding packet ID or none — brief reason. Check living_keep first. Use git grep to find a current reference in CLAUDE.md, a lint or a pin, and record its file and line as evidence to keep the living contract.
+
+For the remaining paths, read the deciding packet through the jobs API and check that it records a settled decision. A status heading in the file supplies no decision evidence. Use settled_unfolded when the decision lacks its citation in docs/architecture-decisions.md, already_folded when the citation is present, and superseded when a later recorded decision or document replaces it. Use unsettled for ongoing discussion or missing decision evidence. Name the open design if it exists. If there is neither an open design nor a backlog item to open one, file one discovery item sourced to this flatten packet, then record its ID with the reason. Record none in settled_unfolded when no path belongs there.
+''' }
 
 [[workflow.step]]
 title = "fold"
@@ -73,7 +84,11 @@ fields = [
   { name = "decisions_folded", field_type = "string", required = true },
   { name = "target_sections", field_type = "string", required = true },
 ]
-metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", procedure = '''
+Fold the settled_unfolded decisions and any superseding decision absent from docs/architecture-decisions.md into their sections. End each added or rewritten decision paragraph with a resolvable citation. Use (decided: <packet-id>), (decided: commit <sha>), or (decided: legacy <id>, <path>@<sha>) for an older ID held in git history. Check the citation before filing the car. Record one path and citation per line in decisions_folded and name the sections in target_sections.
+
+When settled_unfolded is none and all superseding decisions are already cited, record none in both fields and finish this step without a car. Curate still receives the survey's other dispositions.
+''' }
 
 [[workflow.step]]
 title = "curate"
@@ -88,7 +103,11 @@ fields = [
   { name = "retired", field_type = "string", required = true },
   { name = "kept", field_type = "string", required = true },
 ]
-metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", procedure = '''
+Read the survey and the landed fold before retiring any source. Keep the living_keep paths and link evidence, and keep unsettled paths with their open decision. Retire the already_folded, superseded and newly folded paths once the decision they point to is in the record and a reference scan confirms they are not living contracts.
+
+Remove the retired files and update current in-tree references to their paths in the same car. Preserve historical references that must stay verbatim, such as paths in applied migrations, and name each exception and its reason in kept. Name every retired path in retired and each retained path with its reason in kept.
+''' }
 
 [[workflow.step]]
 title = "verify"
@@ -102,7 +121,9 @@ fields = [
   { name = "lint", field_type = "string", required = true },
   { name = "references", field_type = "string", required = true },
 ]
-metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", procedure = '''
+On the landed tree, run infra/gate.sh --quick and scan for each retired path. Record the exit and any matches outside the recorded historical exceptions in lint. Read the landed fold diff and check every new or edited decision citation. Read a packet citation through the jobs API, verify a commit citation with git cat-file -e, and use git show <sha>:<path> to check a legacy ID against its historical text. Record the results and every unresolved reference in references.
+''' }
 
 [[workflow.step]]
 title = "review"
@@ -111,7 +132,9 @@ ready_when = "steps.verify.done"
 title_template = "Ratify the fold"
 authority_role = "platform-admin"
 fields = [{ name = "decision", field_type = "pending|approved|rejected|changes-requested", required = true }]
-metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007" }
+metadata_defaults = { at = "cc856b32-3667-4e70-b6cd-667f6fe89007", procedure = '''
+Read survey, fold, curate and verify together. Check the retired paths, preserved living links, citation results and any historical reference exceptions before recording the sign-off. Record the reasons for any changes requested with the decision.
+''' }
 
 [[workflow.step]]
 title = "recorded"

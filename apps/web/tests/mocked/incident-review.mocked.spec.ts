@@ -215,6 +215,51 @@ test('the findings render as one document: job metadata + what each step found',
   expect(errs, `plugin threw: ${errs.join(' | ')}`).toEqual([]);
 });
 
+// What a step's placement and its protocol's other projections look like
+// on the packet (backlog e832a488). Once an incident step named its
+// station, an `At` section holding a station id would have been drawn as
+// something that step found. First the two keys that place a step, then
+// every key `merge_metadata` (boss-jobs registry.rs) writes from the row.
+const WRITTEN_BY_THE_ROW = {
+  at: '9660c60f-eb47-4405-ae08-fcbb30c71e5f',
+  fulfilled_by: 'ship-a-change',
+  authority_role: 'platform-admin',
+  audience: { station: 'operations' },
+  station: 'operations',
+  claimable: false,
+  eligibility: ['not-the-author'],
+  credential_executor: 'automation:ops-runner',
+  agent_profile: 'analyst',
+  agent_model: 'opus-5-5',
+  agent_budget_usd: 2,
+  agent_effort: 'medium',
+  agent_executor_provenance: 'advisory',
+};
+
+test('where a step stands is not something it found', async ({ page }) => {
+  const errs: string[] = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  const found = {
+    ...JOB.steps[1]!,
+    title: 'Name the root cause',
+    metadata: { ...WRITTEN_BY_THE_ROW, root_cause: 'sshd exits on a 0660 host key' },
+  };
+  // A step that recorded nothing has no card at all, stationed or not.
+  const silent = { ...found, id: 's-t2', title: 'Nothing recorded', metadata: WRITTEN_BY_THE_ROW };
+  await installIncidentReviewMocks(page, REVIEW_STEP);
+  await page.route('**/api/jobs/job-ipm-1', (r) =>
+    r.fulfill({ json: { ...JOB, steps: [found, silent, REVIEW_STEP] } }),
+  );
+
+  await mountPage(page, '/jobs/job-ipm-1/steps/step-review', { root: '.step-focus' });
+  await findingsRendered(page, errs);
+
+  await expect(page.locator('.sir-step .sir-label')).toHaveText(['Root cause']);
+  await expect(page.locator('.sir-step .sir-body')).toHaveText(['sshd exits on a 0660 host key']);
+  await expect(page.locator('.sir-step')).toHaveCount(1);
+  expect(errs, `plugin threw: ${errs.join(' | ')}`).toEqual([]);
+});
+
 test('completing the review PUTs status=completed and refreshes', async ({ page }) => {
   await installIncidentReviewMocks(page, REVIEW_STEP);
   const puts: Array<Record<string, unknown>> = [];

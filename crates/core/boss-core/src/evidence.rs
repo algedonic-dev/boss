@@ -95,6 +95,29 @@ pub enum PutRefusal {
     Refused(String),
 }
 
+/// Why a store returned no bytes for a file id, told apart by what the
+/// answer proves (backlog 065b9d3c). A replay that reads a reference
+/// back must refuse one whose file the store says it does not hold, and
+/// must not refuse — nor pass — one it simply could not ask about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetRefusal {
+    /// The store answered, and holds no bytes under that id: never
+    /// stored, detached, or collected. A finding about the reference.
+    Absent(String),
+    /// The store could not be asked, or did not answer with bytes or
+    /// their absence (unreachable, refused the caller, failed). Nothing
+    /// is known about the reference.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for GetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent(said) | Self::Unreadable(said) => f.write_str(said),
+        }
+    }
+}
+
 /// The file store as an evidence writer and reader need it. An adapter
 /// (the CLI's attach door, a dispatcher handler's client) implements it;
 /// a store that answers a duplicate upload with the row it already holds
@@ -103,7 +126,7 @@ pub enum PutRefusal {
 #[async_trait]
 pub trait EvidenceStore: Send + Sync {
     async fn put(&self, bytes: &[u8], mime: &str) -> Result<Stored, PutRefusal>;
-    async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, String>;
+    async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, GetRefusal>;
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -124,6 +147,11 @@ pub enum EvidenceError {
         "evidence {file_id} is unreadable: {reason}; the reference names bytes the store did not return"
     )]
     Unreadable { file_id: Uuid, reason: String },
+    #[error(
+        "evidence {file_id} is absent from the file store: {reason}; the reference names bytes \
+         the store does not hold"
+    )]
+    Absent { file_id: Uuid, reason: String },
     #[error(
         "evidence {file_id} disagrees with its reference: expected {expected_size} bytes sha256 \
          {expected_sha256}, found {found_size} bytes sha256 {found_sha256}"
@@ -246,9 +274,15 @@ impl EvidenceRef {
         let bytes = store
             .get(self.file_id)
             .await
-            .map_err(|reason| EvidenceError::Unreadable {
-                file_id: self.file_id,
-                reason,
+            .map_err(|refusal| match refusal {
+                GetRefusal::Absent(reason) => EvidenceError::Absent {
+                    file_id: self.file_id,
+                    reason,
+                },
+                GetRefusal::Unreadable(reason) => EvidenceError::Unreadable {
+                    file_id: self.file_id,
+                    reason,
+                },
             })?;
         self.verify(&bytes)?;
         Ok(bytes)
@@ -461,9 +495,9 @@ mod tests {
                 size_bytes,
             })
         }
-        async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, String> {
+        async fn get(&self, file_id: Uuid) -> Result<Vec<u8>, GetRefusal> {
             if self.refuse_get {
-                return Err("GET /api/files -> 404".into());
+                return Err(GetRefusal::Unreadable("GET /api/files -> 503".into()));
             }
             let mut bytes = self
                 .files
@@ -471,7 +505,7 @@ mod tests {
                 .unwrap()
                 .get(&file_id)
                 .cloned()
-                .ok_or_else(|| "GET /api/files -> 404".to_string())?;
+                .ok_or_else(|| GetRefusal::Absent("GET /api/files -> 404".into()))?;
             if self.corrupt_on_get
                 && let Some(b) = bytes.first_mut()
             {
@@ -583,12 +617,14 @@ mod tests {
         let written = externalise_if_large(&store, &large()).await.unwrap();
         let reference = EvidenceRef::from_value(&written).unwrap().unwrap();
 
-        // Missing: the store no longer holds the bytes.
+        // Missing: the store answers that it no longer holds the bytes —
+        // a finding about the reference, told apart from a store that
+        // could not be asked (backlog 065b9d3c).
         store.files.lock().unwrap().clear();
         let err = resolve(&store, &written).await.unwrap_err();
         assert_eq!(
             err,
-            EvidenceError::Unreadable {
+            EvidenceError::Absent {
                 file_id: reference.file_id,
                 reason: "GET /api/files -> 404".into()
             }

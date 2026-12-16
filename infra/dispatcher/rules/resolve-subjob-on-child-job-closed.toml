@@ -8,5 +8,7 @@ definition can express it.
 """
 on_event = "jobs.job.closed"
 when = "parent_step_id != null"
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.subjob_resolve"

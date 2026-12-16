@@ -936,6 +936,10 @@ impl SensorPoll {
             return Ok(());
         };
         let job = self.get(&format!("/api/jobs/{id}")).await?;
+        // A body that is not the alarm is a bad answer, not an alarm
+        // with no triage step to close (backlog 602640e1).
+        let job = super::common::row_or_refuse(job, &format!("GET /api/jobs/{id}"))
+            .map_err(HandlerError::Downstream)?;
         match retraction(&job) {
             None => {
                 tracing::warn!(finding = %key, packet = %id, "sensor.poll: the open alarm has no triage step to close");
@@ -1497,6 +1501,17 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    /// The fixture's clock for the readings' retention sweep. The real
+    /// door cuts at WALL time less `RETENTION_DAYS`, so every fixed date
+    /// in this module aged out on a calendar day: from 2026-12-14 the
+    /// payout dated 2026-09-15 was swept between its stamp and its read
+    /// back and main went red (backlog e2f33bca), and the 2026-09-17
+    /// readings of twelve more tests here followed from 2026-12-16
+    /// (measured by shifting the sweep's clock three days). The stub
+    /// answers the sweep with the same `sweep_retention` the door runs,
+    /// at the day every firing in these tests is dated.
+    const FIXTURE_SWEEP_NOW: &str = "2026-09-17T12:00:00Z";
+
     fn sensor() -> SensorRow {
         SensorRow {
             id: "stripe-sponsorships".into(),
@@ -1756,6 +1771,7 @@ mod tests {
         let poll_refusal = refuse_poll_mark.clone();
         let unreadable_reading_ack = Arc::new(Mutex::new(false));
         let unreadable_ack = unreadable_reading_ack.clone();
+        let sweep_repo = sensors.clone();
         let (c1, c2, c3, c4) = (
             captured.clone(),
             captured.clone(),
@@ -1943,7 +1959,16 @@ mod tests {
                 let split=split_refusal.clone();
                 let poll=poll_refusal.clone();
                 let unreadable_ack=unreadable_ack.clone();
+                let sweep_repo = sweep_repo.clone();
                 async move {
+                    // The sweep at the fixture's clock, not the wall's
+                    // (FIXTURE_SWEEP_NOW).
+                    if request.method() == axum::http::Method::POST
+                        && request.uri().path() == "/api/sensors/sweep"
+                    {
+                        let swept = boss_jobs::sensors::sweep_retention(sweep_repo.as_ref(), at(FIXTURE_SWEEP_NOW)).await.unwrap();
+                        return AxJson(swept).into_response();
+                    }
                     if request.method() == axum::http::Method::POST
                         && request.uri().path().ends_with("/polled") && *poll.lock().unwrap()
                     {
@@ -2571,6 +2596,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stub.packets().len(), 1);
+    }
+
+    /// The sweep riding a firing cuts at the fixture's clock, never the
+    /// wall's (backlog e2f33bca): a stamped reading 91 days before
+    /// FIXTURE_SWEEP_NOW goes, one dated 2026-09-14 stays. At the wall's
+    /// time the second went too from 2026-12-13, which is the shape that
+    /// turned main red; and a stub that stopped sweeping at all would
+    /// keep the first.
+    #[tokio::test]
+    async fn the_sweep_riding_a_firing_cuts_at_the_fixture_clock_not_the_wall() {
+        let stub = stub_jobs_api(vec![]).await;
+        declare(&stub).await;
+        stub.sensors
+            .record(
+                "stripe-sponsorships",
+                &[
+                    NewReading {
+                        external_id: "ch_aged".into(),
+                        observed_at: at("2026-06-18T12:00:00Z"),
+                        payload: json!({"id": "ch_aged", "amount": 100}),
+                    },
+                    NewReading {
+                        external_id: "ch_kept".into(),
+                        observed_at: at("2026-09-14T12:00:00Z"),
+                        payload: json!({"id": "ch_kept", "amount": 200}),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let h = handler(&stub, InMemorySource::answering(vec![]), Some("k"));
+        h.invoke(&[], &ctx()).await.unwrap();
+        assert_eq!(stub.packets().len(), 2, "both owed readings opened");
+        let kept: Vec<String> = stub
+            .sensors
+            .readings()
+            .await
+            .into_iter()
+            .map(|r| r.external_id)
+            .collect();
+        assert_eq!(
+            kept,
+            ["ch_kept"],
+            "stamped, then swept at the fixture's clock"
+        );
     }
 
     /// THE DEDUP READS ONLY ESTATE PACKETS (backlog c5ac71de). Unfiltered,
@@ -3496,7 +3566,9 @@ mod tests {
             .unwrap();
         // 1_789_430_400 is 2026-09-15T00:00:00Z — inside the readings'
         // 90-day retention from the firing, so the sweep that rides
-        // every firing leaves the reading to be read back.
+        // every firing leaves the reading to be read back. That holds
+        // only because the stub sweeps at FIXTURE_SWEEP_NOW: at the
+        // wall's time it stopped holding on 2026-12-14 (e2f33bca).
         let (stripe, seen) = stub::stub_stripe(
             200,
             Some(vec![stub::payout("po_1", 1_789_430_400, "paid", 250_075)]),

@@ -36,6 +36,7 @@
   import Link from '@boss/web-kit/ui/Link.svelte';
   import { entityHref } from '@boss/web-kit/ui/entity-href';
   import { idSegments, jobAnnotations } from './annotations';
+  import { executionLine, executionTone, readExecution } from '../it/ops-execution';
 
   let { jobId } = $props<{ jobId: string }>();
 
@@ -315,6 +316,9 @@
   </div>
 {:else}
   {@const j = job}
+  {@const execute = j.kind === 'ops-request'
+    ? j.steps?.find((step) => step.spec_slug === 'execute' && step.status === 'completed')
+    : undefined}
   <div class="catalog theme-exec">
     <PageHeader
       eyebrow={`${j.kind} · ${j.status}${refreshing ? ' · refreshing…' : ''}`}
@@ -352,6 +356,17 @@
     {/if}
 
     <div class="tab-grid">
+      {#if execute}
+        {@const execution = readExecution(execute.metadata ?? {})}
+        <Section title="Execution result" wide>
+          <p class="jd-execution-result {executionTone(execution)}" data-testid="ops-execution-result">
+            {executionLine(execution)}
+          </p>
+          {#if execution.kind === 'answered' && execution.effect.kind === 'shown'}
+            <p class="jd-ann-prose">{execution.effect.text}</p>
+          {/if}
+        </Section>
+      {/if}
       <ArrivalReport job={j} />
       <GateTimes jobId={j.id} open={j.status === 'open'} metadata={j.metadata} />
       <FileTheRequest jobId={j.id} metadata={j.metadata} />
@@ -473,6 +488,10 @@
 {/if}
 
 <style>
+  .jd-execution-result { margin: 0; font-weight: 600; }
+  .jd-execution-result.ok { color: var(--ok); }
+  .jd-execution-result.warn { color: var(--warn); }
+  .jd-execution-result.err { color: var(--err); }
   .jd-actions {
     display: flex;
     align-items: center;

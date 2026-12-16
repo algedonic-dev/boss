@@ -1,0 +1,24 @@
+# The publish approval's source gate is read again as the approval opens
+# (backlog 44db84f6, design 9370a31d decision 7): `review` completing is
+# what makes `approve` ready. Its sibling,
+# a-publish-approval-rereads-its-source-gate-when-that-gate-closes, reads
+# on the gate's own close; this one covers what that one cannot: a gate
+# that closed between the measurement's read and its landing, a close the
+# dispatcher never delivered, and a packet older than either rule
+# (b27e9627, still reading `pending` eleven hours after its gate's green).
+[[rule]]
+name = "a-publish-approval-rereads-its-source-gate-when-review-ends"
+why = """
+A CROSS-PROTOCOL REACTOR: what it writes on `publish-to-github`'s
+`approve` is read off `gate-run` packets, which a Workflow's own
+`ready_when` and consequences cannot see. No authority widened: the one
+key written is the filer context the measurement already writes there, by
+the same reader, and only while nobody has decided.
+"""
+version = 1
+station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
+on_event = "step.done.checklist"
+when = 'workflow_kind = "publish-to-github" AND spec_slug = "review"'
+[[rule.do]]
+handler = "jobs.refresh_source_gate"
+args = { kind = "\"publish-to-github\"", step = "\"approve\"", control_sha = "\"1d371be53b8cccb1a001d07b8b376dadfcb6a1c9\"", control_gate = "\"3a625365-ac4b-44d1-ae97-0185b2e2e55b\"" }

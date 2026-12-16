@@ -10,17 +10,18 @@
 # `broker-rotates-the-boss-gcp-root-tree-token` stops after verify, and
 # the host's deposit completes the packet's `delivered` step — the
 # dedicated kind `credential-delivery`, so this fires on nothing else —
-# carrying the last eight of the value it installed. The handler then
-# re-plans (a delivery firing never mints), compares the host's last
-# eight with the Secret's, and only then revokes the token the scope
-# step named.
+# carrying the fingerprint of the value it installed. The handler then
+# re-plans (a delivery firing never mints), compares the host's
+# fingerprint with the Secret's, and only then revokes the token the
+# scope step named.
 #
 # THE ARGS ARE THE ROTATION RULE'S, verbatim: one declaration, two
 # triggers. crates/core/boss-dispatcher/tests/
 # boss_gcp_root_tree_token_rules.rs pins them equal (CLAUDE.md §9a).
 [[rule]]
 name = "broker-revokes-the-boss-gcp-root-tree-token-on-delivery"
-version = 2
+version = 3
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 EXTERNAL GLUE, the same class as the rotation rule it completes: the
 effect is a DELETE on the forge's admin API, which no Workflow

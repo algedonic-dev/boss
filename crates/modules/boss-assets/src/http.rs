@@ -11,7 +11,7 @@ use boss_catalog_client::CatalogClient;
 use boss_classes_client::ClassesClient;
 use boss_core::port::EventBus;
 use boss_core::primitives::ClassRef;
-use boss_inventory_client::InventoryClient;
+use boss_inventory_client::{InventoryClient, InventoryClientError};
 
 use boss_people_client::{PeopleClient, PeopleClientError};
 use boss_policy::{Decision, Scope};
@@ -311,8 +311,17 @@ async fn asset_insights<R: AssetsRepository + 'static, B: EventBus + 'static>(
             .filter(|p| p.high_usage)
             .map(|p| p.part_sku.clone())
             .collect();
-        match clients.inventory.parts_stock_by_skus(&skus).await {
+        match clients.inventory.parts_stock_by_skus(&user, &skus).await {
             Ok(s) => s,
+            Err(InventoryClientError::UnexpectedStatus(403)) => {
+                return (StatusCode::FORBIDDEN, "inventory stock read denied").into_response();
+            }
+            Err(InventoryClientError::UnexpectedStatus(503)) => {
+                return boss_policy_client::PolicyClientError::Unreachable(
+                    "inventory stock read".into(),
+                )
+                .into_response();
+            }
             Err(e) => {
                 return (StatusCode::BAD_GATEWAY, format!("inventory: {e}")).into_response();
             }
@@ -707,6 +716,125 @@ mod tests {
             clock: Arc::new(boss_clock_client::WallClockClient),
         };
         (router(state), assets)
+    }
+
+    #[tokio::test]
+    async fn asset_insights_forward_the_stock_caller_and_preserve_policy_responses() {
+        use boss_catalog_client::{CatalogClientError, CatalogModelSummary, SparePart};
+        use boss_inventory_client::ReqwestInventoryClient;
+        use boss_policy_client::User;
+
+        struct ModelFixture;
+
+        #[async_trait::async_trait]
+        impl CatalogClient for ModelFixture {
+            async fn model_summary_by_sku(
+                &self,
+                sku: &str,
+            ) -> Result<Option<CatalogModelSummary>, CatalogClientError> {
+                Ok(Some(CatalogModelSummary {
+                    sku: sku.into(),
+                    name: "fixture model".into(),
+                    manufacturer: "fixture".into(),
+                    failure_modes: vec![],
+                    spare_parts: vec![SparePart {
+                        part_sku: "fixture-part".into(),
+                        name: "fixture part".into(),
+                        lead_time_days: 1,
+                        high_usage: true,
+                    }],
+                }))
+            }
+        }
+
+        let caller = User {
+            id: "fixture-insights-reader".into(),
+            role: "fixture-insights-reader".into(),
+            territory_account_ids: vec!["fixture-account".into()],
+            ..User::anonymous()
+        };
+        let identity = serde_json::to_string(&caller).unwrap();
+        for stock_status in [
+            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let expected_caller = identity.clone();
+            let stock = Router::new().route(
+                "/api/inventory/items",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    if headers
+                        .get("x-boss-user")
+                        .and_then(|value| value.to_str().ok())
+                        != Some(expected_caller.as_str())
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    if stock_status != StatusCode::OK {
+                        return stock_status.into_response();
+                    }
+                    Json(serde_json::json!([{"part_sku": "fixture-part", "on_hand": 12}]))
+                        .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                ReqwestInventoryClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let (shutdown, stopped) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, stock)
+                    .with_graceful_shutdown(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            let mut received = received_event_with_source("fixture-insights", "fixture-source");
+            if let AssetEventKind::Received { sku, .. } = &mut received.kind {
+                *sku = Some("fixture-model".into());
+            }
+            let app = router(AssetsApiState {
+                assets: Arc::new(InMemoryAssets::with_events(vec![received]).unwrap()),
+                bus: RecordingEventBus::new(),
+                people_client: Arc::new(AlwaysExistsPeople),
+                classes_client: None,
+                hub: SseHub::new(),
+                policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+                insights_clients: Some(InsightsClients {
+                    catalog: Arc::new(ModelFixture),
+                    inventory: Arc::new(client),
+                }),
+                clock: Arc::new(boss_clock_client::WallClockClient),
+            });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/assets/SN-GATE-1/insights")
+                        .header("x-boss-user", identity.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            shutdown.send(()).unwrap();
+            server.await.unwrap();
+            assert_eq!(response.status(), stock_status);
+            if stock_status == StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(
+                    response.headers()[axum::http::header::RETRY_AFTER],
+                    boss_policy_client::POLICY_OUTAGE_RETRY_AFTER_SECS.to_string()
+                );
+            }
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            if stock_status == StatusCode::OK {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["likely_failure_parts"][0]["stock"]["on_hand"], 12);
+            } else if stock_status == StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(body.as_ref(), b"policy-unreachable");
+            }
+        }
     }
 
     /// Backlog 6c0f6547 (2026-09-26): the single-event door asked

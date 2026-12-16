@@ -1,0 +1,31 @@
+# The dimensions a backlog packet serves to admission readers (187ab077 D3).
+[[tag_kind]]
+kind = "area"
+metadata_key = "area"
+source = "area"
+
+[[tag_kind]]
+kind = "company-outcome"
+metadata_key = "company_outcome"
+source = "company-outcome"
+
+[[tag_kind]]
+kind = "defect-class"
+metadata_key = "defect_class"
+source = "defect-class"
+
+[[tag_kind]]
+kind = "trust-area"
+metadata_key = "trust_boundary"
+metadata_member = "area"
+source = "trust-area"
+
+[[tag_kind]]
+kind = "size"
+metadata_key = "size"
+source = "size"
+
+[[tag_kind]]
+kind = "source-lane"
+metadata_key = "input_channel"
+source = "source-lane"

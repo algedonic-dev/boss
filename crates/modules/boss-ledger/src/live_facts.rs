@@ -21,6 +21,9 @@
 //! `maintenance-ledger-replay` chore (`boss-ledger-replay-check --deep`)
 //! remains the read that finds what the live path missed. A storage
 //! failure NAKs for redelivery on the platform's schedule.
+//! Once the condition behind a refusal has changed (the month reopened,
+//! the rule published), `POST /api/ledger/financial-facts/post-logged-event`
+//! runs the logged event again ([`crate::post_logged_event`]).
 //!
 //! Filtering: the consumer's `filter_subjects` are the coarse
 //! first-token wildcards of the rule set's event kinds (the same
@@ -40,7 +43,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::error::LedgerError;
-use crate::events::record_fact_in_tx;
+use crate::events::{FactRecorded, record_fact_in_tx};
 use crate::postgres::post_fact_in_tx;
 use crate::rebuild_facts::{ProjectedFact, ProjectionError, ProjectionRules, project_event};
 use crate::types::FactRef;
@@ -143,7 +146,21 @@ async fn record_and_post(pool: &PgPool, projected: &ProjectedFact) -> Result<Uui
         .begin()
         .await
         .map_err(|e| LedgerError::Storage(e.to_string()))?;
-    let recorded = record_fact_in_tx(&mut tx, projected.as_write()).await?;
+    let recorded = record_and_post_in_tx(&mut tx, projected).await?;
+    tx.commit()
+        .await
+        .map_err(|e| LedgerError::Storage(e.to_string()))?;
+    Ok(recorded.id)
+}
+
+/// The fact and its entry in the caller's transaction: one definition for
+/// the live projector and the door that runs a refused event again
+/// ([`crate::post_logged_event`]).
+pub(crate) async fn record_and_post_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    projected: &ProjectedFact,
+) -> Result<FactRecorded, LedgerError> {
+    let recorded = record_fact_in_tx(tx, projected.as_write()).await?;
     // Post ONLY the fact this call inserted. A fact that already
     // existed was handled by whoever wrote it — its domain writer
     // posted it in-tx, a rebuild posted it, or an operator retired it
@@ -154,7 +171,7 @@ async fn record_and_post(pool: &PgPool, projected: &ProjectedFact) -> Result<Uui
     // common case on first start, not a corner.
     if recorded.inserted {
         post_fact_in_tx(
-            &mut tx,
+            tx,
             &FactRef {
                 id: recorded.id,
                 kind: &projected.fact_kind,
@@ -164,10 +181,7 @@ async fn record_and_post(pool: &PgPool, projected: &ProjectedFact) -> Result<Uui
         )
         .await?;
     }
-    tx.commit()
-        .await
-        .map_err(|e| LedgerError::Storage(e.to_string()))?;
-    Ok(recorded.id)
+    Ok(recorded)
 }
 
 /// Settle classification for one delivery: ACK when nothing asks for a

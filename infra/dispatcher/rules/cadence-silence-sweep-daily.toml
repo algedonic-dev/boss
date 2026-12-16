@@ -138,7 +138,8 @@ silent kind. (Ratchet history: 59 -> 60, 2026-09-08, migration
 # version this file declares, retiring the incumbent, so a bump is the
 # whole act and no migration follows it.
 # v11 watches the one-minute packet-backed PXE refresh too (0fafa280).
-version = 11
+version = 12
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "daily", anchor_date = "2026-09-09" }
 [[rule.do]]
 handler = "cadence.silence.sweep"

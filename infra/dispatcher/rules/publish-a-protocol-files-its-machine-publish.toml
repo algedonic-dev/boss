@@ -41,6 +41,8 @@ terminal command.
 """
 on_event = "step.ready.task"
 when = 'metadata.ops_verb = "publish-workflow"'
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
 args = { kind = "\"ops-request\"", subject_kind = "\"custom\"", subject = "\"boss-gcp\"", title = "\"publish a protocol on boss-gcp — its owner signed the publish\"", "metadata.host" = "\"boss-gcp\"", "metadata.verb" = "\"publish-workflow\"", "metadata.args" = "[metadata.protocol_kind]", "metadata.for_protocol_publish" = "job_id" }

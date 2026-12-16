@@ -522,6 +522,7 @@ async fn oversized_optional_recovery_keeps_ordinary_gate_recording_alive() {
             created: "2026-10-16T00:00:00Z".into(),
             carrier: true,
             judged_init: false,
+            inputs: Default::default(),
             finished: Some(Finished {
                 failed: false,
                 reason: "Complete".into(),

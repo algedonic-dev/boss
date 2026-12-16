@@ -209,18 +209,18 @@ address = "10.20.0.16"
 role = "talos-worker"
 cpu = 4
 memory_gb = 15
-disk_gb = 110
-disks = [{ model = "Samsung SSD 850", size_bytes = 120034123776 }]
-notes = "Utility worker (boss.dev/purpose=utility). Joined 2026-08-25 and went unrecorded for five days. One drive bay: the KINGSTON SNV3S1000G 1 TB fitted on 2026-10-19 (join-a-node 829f75a8) failed on 2026-11-11 and is no longer detected, so the old system disk, a Samsung SSD 850 120 GB SATA, is back in (talos-get w-2 disks, ops-request e08c4930; backlog 371789f4). The Kingston will be replaced by RMA, and that replacement is a later join-a-node. disk_gb is the nodefs measured 2026-11-11 (109.6 GiB, node-disk-usage ops-request d2535ce2), down from 929."
+disk_gb = 929
+disks = [{ model = "KINGSTON SNV3S1000G", size_bytes = 1000204886016 }]
+notes = "Utility worker (boss.dev/purpose=utility). Joined 2026-08-25. One drive bay: the first Kingston NVMe failed on 2026-11-11, and the original Samsung SATA disk served until Talos was reinstalled on the replacement KINGSTON SNV3S1000G 1 TB NVMe on 2026-12-13. The completed join-a-node packet 9494242a records the installed system disk. The 929 GiB nodefs capacity is from the check-lane placement observation in design b1559f5f."
 
 # w-3, the Dell Precision 5820 (Xeon W-2125, 4 cores and 8 threads; 64 GB),
 # declared 2026-11-11 (backlog 9323f4bf) so the forge node doors that refuse
 # an undeclared node (node-status, talos-get, node-disk-usage) take it.
-# disk_gb and both size_bytes are the drives' RATED figures, not a reading:
-# correct them from the first `talos-get w-3 disks` and `node-disk-usage w-3`.
-# The two Micron 7400 PROs David fitted the same day are in notes, not disks:
-# an EstateDisk is a model string and a byte count, and no door could read
-# either while this row was missing. The capacity car declares them from that read.
+# disk_gb is the system disk's RATED figure, not a reading: correct it from
+# the first `node-disk-usage w-3`. The four drives are `talos-get w-3 disks`
+# of 2026-11-12 (ops-request e6c84e6f, and 0797d89f before it: the same four;
+# backlog 665d807b). Until then this row listed two and left the pair that
+# holds the system of record in its notes.
 [[node]]
 id = "w-3"
 label = "w-3"
@@ -229,8 +229,32 @@ role = "talos-worker"
 cpu = 8
 memory_gb = 63
 disk_gb = 447
-disks = [{ model = "SSDSC2BB480G7R", size_bytes = 480103981056 }, { model = "ST1000VX005-2EZ1", size_bytes = 1000204886016 }]
-notes = "THE DATA NODE (boss.dev/purpose=database), design 3c475a19: the system-of-record PostgreSQL and durable Longhorn on its two Micron 7400 PRO 960 GB drives, fitted in its PCIe adapter cards on 2026-11-11 after the join and not yet read by any door; the dev pod standby host (47601829); the playground stack (instances.toml, backlog 2b7c78f8: an application stack, not a build); never a build node or a control plane. Joined 2026-11-11 by network boot from the forge (car d825bd38). Installed on the SSDSC2BB480G7R (wwid naa.55cd2e414e09e330); the 1 TB ST1000VX005-2EZ1 is rotational, unused, and not in the placement."
+disks = [{ model = "SSDSC2BB480G7R", size_bytes = 480103981056 }, { model = "ST1000VX005-2EZ1", size_bytes = 1000204886016 }, { model = "Micron_7400_MTFDKCB960TDZ", size_bytes = 960197124096 }, { model = "Micron_7400_MTFDKCB960TDZ", size_bytes = 960197124096 }]
+notes = "THE DATA NODE (boss.dev/purpose=database), design 3c475a19: the system-of-record PostgreSQL and durable Longhorn on its two Micron 7400 PRO 960 GB drives, fitted in its PCIe adapter cards on 2026-11-11 after the join; the dev pod standby host (47601829); the playground stack (instances.toml, backlog 2b7c78f8: an application stack, not a build); never a build node or a control plane. Joined 2026-11-11 by network boot from the forge (car d825bd38). Installed on the SSDSC2BB480G7R (wwid naa.55cd2e414e09e330); the 1 TB ST1000VX005-2EZ1 is rotational, unused, and not in the placement."
+
+# w-4, the Dell Precision 3660, declared 2026-12-04 (backlog a4f981e4) so
+# the forge node doors that refuse an undeclared node take it: node-status
+# ops-request 57e41388 answered "the estate registry holds 0 node(s) with
+# id 'w-4'". The row is the one recorded on the item (`estate_row_draft`)
+# plus David's 14:52Z decision in its notes (all of the disk is build
+# scratch), its hardware facts the join's own measurement (join-a-node
+# 780e99f4, step measure, in maintenance mode: the disk's model and
+# size_bytes as `talosctl get disks` reports them, the i7-12700's 20
+# threads, two of four DIMM slots filled with 16 GiB each). cpu,
+# memory_gb and disk_gb are as the observer measures and rounds them, the
+# rule above: kubernetes-nodes observation 42b76e0b (2026-12-04T20:00:06Z)
+# read w-4 at cpu 20, memory_gb 31, disk_gb 951 (review 974824e5; 954 was
+# the drive's raw size).
+[[node]]
+id = "w-4"
+label = "w-4"
+address = "10.20.0.18"
+role = "talos-worker"
+cpu = 20
+memory_gb = 31
+disk_gb = 951
+disks = [{ model = "3500 Micron 1024GB", size_bytes = 1024209543168 }]
+notes = "THE SECOND BUILD NODE (boss.dev/purpose=build), David 2026-12-04: a Dell Precision 3660 (serial 5J0LCW3; i7-12700, 12 cores and 20 threads; 32 GB in 2 of 4 DIMM slots; Intel UHD 770 only). Joined 2026-12-04 by network boot from the forge (join-a-node 780e99f4), installed on its only disk, the Micron 3500 1 TB NVMe (wwid eui.000000000000000100a075244b95ef87), which held a factory Windows install David approved wiping. ALL of that disk is build scratch (David, 2026-12-04, recorded on backlog a4f981e4): the target is Longhorn's default disk there tagged scratch with nothing durable on it, which the README's w-4 sequence reaches by observed steps and does not yet claim. Engineering reserves no host:w-4 until that is so (infra/cluster/talos/README.md, the w-4 scratch sequence). No gate volume yet: that and the gates station's fourth bay are a later declared car."
 
 [[node]]
 id = "forge"
@@ -241,7 +265,10 @@ roles = ["cluster-operator", "ops-runner"]
 cpu = 16
 memory_gb = 30
 disk_gb = 228
-notes = "Forgejo, the container registry, and the CI runner. A cold CI job needs ~74GB of target/. cluster-operator (design 1bc4b4ed): holds talosctl, kubectl and the cluster credentials under /etc/boss-ops."
+# Read on 2026-12-05 by `boss ops forge list-block-devices` (ops-request
+# f9a0739e-cb6b-452a-b1f0-85faf3597ad6). disk_gb is the root filesystem.
+disks = [{ model = "Samsung SSD 970 EVO Plus 250GB", size_bytes = 250059350016 }, { model = "KINGSTON SNV3S1000G", size_bytes = 1000204886016 }]
+notes = "Forgejo, the container registry, and the CI runner. The KINGSTON SNV3S1000G backs /srv/boss-data. A cold CI job needs ~74GB of target/. cluster-operator (design 1bc4b4ed): holds talosctl, kubectl and the cluster credentials under /etc/boss-ops."
 
 [[node]]
 id = "boss-gcp"

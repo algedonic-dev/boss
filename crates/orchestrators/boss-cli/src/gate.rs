@@ -32,8 +32,9 @@
 //! What remains bounded is the NODE, not correctness. Five parallel
 //! gates put w-1 at 65% I/O pressure with CPU pressure at 0.00 and
 //! stretched a 35-minute gate to 93 minutes — so this verb counts live
-//! gate Jobs and holds at [`DEFAULT_MAX_CONCURRENT`] (override:
-//! BOSS_GATE_MAX_CONCURRENT). The count is best-effort against a race
+//! gate Jobs and holds at the gates station's bays, the sum of its
+//! gate_hosts (design f0a10a23 D1), with [`DEFAULT_MAX_CONCURRENT`] the
+//! fallback when the row cannot be read. The count is best-effort against a race
 //! (two verbs counting at once can both see N-1), which is acceptable
 //! now that over-admission costs minutes, not verdicts; the scheduler's
 //! ephemeral-storage accounting is the hard backstop on the disk.
@@ -109,15 +110,20 @@ use crate::sor_client::{all_open_cars, api, api_at, jobs_base, stamp};
 // The ONE rows helper (backlog 7b7e0529): a body that is not a list
 // refuses rather than reading as an empty yard. See `train::rows`.
 use crate::train::rows;
+mod contact;
+pub(crate) mod node_binding;
 mod reservation;
+pub(crate) mod trial_arm;
 mod workflow_scope;
+pub(crate) use contact::lost_contact_exit;
 pub(crate) use reservation::bay::NoGateBay;
 /// The one reading of "the cluster ended this gate Job" (backlog db6bdb4f):
 /// the bay frees on it and the conductor's recorder reads a Job finished on it.
 pub(crate) use reservation::bay::{job_live, terminal_condition};
+pub(crate) use reservation::gate_executor;
 /// A car gate's age bound (backlog 7c2ad89b), read by orient's marker and
 /// the dock's re-gate count; it lives with the line's order it decides.
-pub(crate) use reservation::line_order::past_the_bound;
+pub(crate) use reservation::line_order::{GateQueueAge, gate_queue_age, past_the_bound};
 
 /// PURE: whether a launch error is the bay reservation's refusal — the
 /// bound reached at the moment of the create, a place in the line rather
@@ -153,9 +159,16 @@ pub(crate) async fn supervise_queue(
     }
 }
 
-/// The existing conductor and operator producers share the exact guarded
-/// sender. This does not adopt old attempts: incompatible pinned packets
-/// refuse before any native send, and ambiguous attempts remain UNKNOWN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlledLaunch {
+    Started,
+    Queued,
+}
+
+pub(crate) use reservation::line_order::queued_train;
+
+/// The guarded conductor sender. It can submit a train request to the
+/// resident when the bay check confirms that nothing can be sent yet.
 pub(crate) async fn launch_controlled(
     http: &crate::machine_http::MachineClient,
     jobs: &str,
@@ -165,7 +178,7 @@ pub(crate) async fn launch_controlled(
     mode: &str,
     manifest: &str,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<String> {
+) -> Result<ControlledLaunch> {
     reservation::launch_for_conductor(http, jobs, packet, namespace, head, mode, manifest, now)
         .await
 }
@@ -220,12 +233,13 @@ pub(crate) async fn preview_launch_request(
 }
 
 /// The COMPILED fallback for how many gates run at once — the last
-/// resort when neither the env override nor the `gates` station can be
-/// read. It is not the source: the number an operator tunes is the
-/// `bays` of the `gates` equipment station
-/// (`infra/platform/stations/gates.toml`), which this verb fetches the
-/// same way the conductor does, so raising the bound is a station
-/// version bump, not a code car. This constant survives only so a gate
+/// resort when the `gates` station cannot be read. It is not the source:
+/// the bound is the `bays` of the `gates` equipment station, which the
+/// seed loader derives as the sum of its `gate_hosts` rows' bays
+/// (`infra/platform/stations/gates.toml`, design f0a10a23 D1), and this
+/// verb fetches it the same way the conductor does — so the number an
+/// operator tunes is a host row's `bays`, and raising the bound is a
+/// station version bump, not a code car. This constant survives only so a gate
 /// can still run when the registry is unreachable.
 ///
 /// It IS the one compiled fallback, not a copy of it (CLAUDE.md §9a —
@@ -396,41 +410,6 @@ pub(crate) fn name_hint(branch: &str) -> String {
     }
 }
 
-/// The concurrency bound: the env override when set, else `fallback`.
-///
-/// THE SOURCE CHAIN is env > gates bays > compiled. This function owns
-/// the env leg — it is pure over the raw env value so the parsing rules
-/// pin in tests — and takes the resolved `fallback` (the `gates`
-/// equipment station's `bays`, or the compiled default when the registry
-/// was unreadable) for when no override is set. The override keeps its
-/// old meaning: it is the operator's escape hatch when the node has
-/// grown or shrunk between versions of the gates row.
-///
-/// An unparseable override REFUSES rather than silently meaning the
-/// fallback — a typo'd bound that quietly becomes some other number is
-/// the same defect class as the wrong-instance default this file already
-/// refuses (packet aa783636): right sometimes, silently wrong when it
-/// matters. Zero refuses too: it would deny every gate forever, which is
-/// a misconfiguration, not a policy — set 1 to serialize.
-pub(crate) fn max_concurrent_from(raw: Option<&str>, fallback: usize) -> Result<usize> {
-    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(fallback);
-    };
-    let n: usize = v.parse().map_err(|_| {
-        anyhow!(
-            "BOSS_GATE_MAX_CONCURRENT={v} is not a count. Set a positive integer \
-             (currently {fallback}), or unset it to take the gates station's bays."
-        )
-    })?;
-    if n == 0 {
-        bail!(
-            "BOSS_GATE_MAX_CONCURRENT=0 would refuse every gate. Set 1 to \
-             serialize, or unset it to take the gates station's bays ({fallback})."
-        );
-    }
-    Ok(n)
-}
-
 /// Where the gate capacity is read: every version of the `gates`
 /// equipment station, of which the ACTIVE one carries the bays (item
 /// 0a78f8f8). The lineage route rather than the queue, because the bays
@@ -476,8 +455,17 @@ async fn station_max_concurrent(http: &crate::machine_http::MachineClient) -> us
     let versions = match fetched {
         Ok(Some(v)) if !v.is_null() => v,
         // No row, a null answer, or an unreachable registry: the
-        // compiled default is the honest fallback.
-        _ => return DEFAULT_MAX_CONCURRENT,
+        // compiled default is the honest fallback, and it says so — with
+        // the env override gone this is the one path where the bound is
+        // not the row's (review 160015ba F5).
+        other => {
+            let why = match other {
+                Err(e) => format!("the registry could not be read ({e:#})"),
+                _ => "the registry answered no gates station".to_string(),
+            };
+            eprintln!("boss gate: {why} — using the compiled bound of {DEFAULT_MAX_CONCURRENT}");
+            return DEFAULT_MAX_CONCURRENT;
+        }
     };
     match active_station_row(&versions).and_then(bays_of) {
         Some(bays) => bays,
@@ -491,14 +479,13 @@ async fn station_max_concurrent(http: &crate::machine_http::MachineClient) -> us
     }
 }
 
-/// The concurrency bound in force: env override > the gates station's
-/// bays > compiled fallback.
-pub(crate) async fn max_concurrent(http: &crate::machine_http::MachineClient) -> Result<usize> {
-    let fallback = station_max_concurrent(http).await;
-    max_concurrent_from(
-        std::env::var("BOSS_GATE_MAX_CONCURRENT").ok().as_deref(),
-        fallback,
-    )
+/// The concurrency bound in force: the gates station's bays (the sum of
+/// its gate_hosts, design f0a10a23 D1) > compiled fallback. The env
+/// override BOSS_GATE_MAX_CONCURRENT that once sat in front of both is
+/// deleted (backlog 33fbff95): a number an env var can change is a
+/// second home for the bound that no reader of the row can see.
+pub(crate) async fn max_concurrent(http: &crate::machine_http::MachineClient) -> usize {
+    station_max_concurrent(http).await
 }
 
 /// Who is asking the bound for a slot.
@@ -530,7 +517,7 @@ impl Requester {
 
 /// THE ONE DEFINITION OF ADMISSION AT THE GATE BOUND. `live` is the
 /// count of running gate Jobs, whoever filed them; `max` is the `gates`
-/// equipment station's `bays` (or the env override), and
+/// equipment station's `bays`, and
 /// it is the TOTAL — trains included, nothing ever admitted at it
 /// (design 1e787fc2, backlog 0f4224bc). `ahead` is the claims standing
 /// in front of a car: waiting trains ([`trains_waiting`]), then the
@@ -656,16 +643,18 @@ pub(crate) fn trains_claiming(trains: &[Value], gate_runs: &[Value]) -> Vec<Stri
     trains
         .iter()
         .filter(|t| claims_a_place(t, gate_runs))
-        .map(|t| {
-            let title = t.get("title").and_then(Value::as_str).unwrap_or_default();
-            let id = t.get("id").and_then(Value::as_str).unwrap_or_default();
-            if title.is_empty() {
-                format!("train {}", &id[..8.min(id.len())])
-            } else {
-                title.to_string()
-            }
-        })
+        .map(train_queue_name)
         .collect()
+}
+
+fn train_queue_name(train: &Value) -> String {
+    let title = train["title"].as_str().unwrap_or_default();
+    let id = train["id"].as_str().unwrap_or_default();
+    if title.is_empty() {
+        format!("train {}", id.get(..8).unwrap_or(id))
+    } else {
+        title.to_string()
+    }
 }
 
 /// PURE: the one predicate [`trains_claiming`] counts — an explicit unfiled
@@ -809,9 +798,8 @@ async fn last_firing_now(
 /// The waiting trains, read now. BEST-EFFORT, LOUDLY, exactly as the
 /// dock's claims are ([`dock_waiting_now`]): a read that fails counts no
 /// train ahead — a failed read never blocks a car forever — and the
-/// `Err` says why for the caller to print. The claiming trains' open
-/// gate-runs and the reconcile rule's firing are read only when some train
-/// claims a bay.
+/// `Err` says why for the caller to print. An open train's own gate-runs
+/// distinguish a queued original from a bay that already has its Job.
 pub(crate) async fn trains_waiting_now(
     http: &crate::machine_http::MachineClient,
     now: chrono::DateTime<chrono::Utc>,
@@ -819,7 +807,7 @@ pub(crate) async fn trains_waiting_now(
     let trains = api(
         http,
         reqwest::Method::GET,
-        "/api/jobs?kind=pr-train&status=open&limit=100",
+        "/api/jobs?kind=pr-train&status=open&full=true&limit=100",
         None,
     )
     .await
@@ -827,7 +815,11 @@ pub(crate) async fn trains_waiting_now(
     .map_err(|e| format!("could not read the open trains ({e:#}) — counting no train ahead"))?;
     let candidates: Vec<&str> = trains
         .iter()
-        .filter(|t| claims_a_place(t, &[]))
+        .filter(|t| {
+            claims_a_place(t, &[])
+                || crate::train::find_step(t, "ci", "CI verdict")
+                    .is_some_and(|step| matches!(step["status"].as_str(), Some("ready" | "active")))
+        })
         .filter_map(|t| t.get("id").and_then(Value::as_str))
         .collect();
     if candidates.is_empty() {
@@ -866,9 +858,21 @@ pub(crate) async fn trains_waiting_now(
         })?;
         gate_runs.extend(runs);
     }
+    // A durable original holds its place independently of a conductor
+    // retry. The resident already orders these submissions itself.
+    let queued: Vec<_> = trains
+        .iter()
+        .filter(|train| {
+            gate_runs.iter().any(|run| {
+                run["metadata"][boss_jobs::gate_reservation::INTENT].is_null()
+                    && reservation::line_order::queued_train_matches(run, train)
+            })
+        })
+        .map(train_queue_name)
+        .collect();
     let claiming = trains_claiming(&trains, &gate_runs).len();
     if claiming == 0 {
-        return Ok(Vec::new());
+        return Ok(queued);
     }
     let reconcile = last_firing_now(http, TRAIN_RECONCILE_RULE)
         .await
@@ -878,13 +882,15 @@ pub(crate) async fn trains_waiting_now(
                  claim(s) not counted"
             )
         })?;
-    trains_waiting(
+    let mut waiting = trains_waiting(
         &trains,
         &gate_runs,
         reconcile.as_ref(),
         now,
         QUEUE_PLACE_TTL_SECS,
-    )
+    )?;
+    waiting.extend(queued);
+    Ok(waiting)
 }
 
 /// The waiting trains for an admission, with the reason printed when
@@ -896,17 +902,22 @@ fn trains_or_say(read: std::result::Result<Vec<String>, String>) -> Vec<String> 
     })
 }
 
-/// The polite refusal at the concurrency bound, or None below it.
+/// Why a gate at the concurrency bound is QUEUED, or None below it.
 ///
 /// Pure, and it NAMES the running gates — the operator's next move is
 /// to wait for or watch one of them, and a bound that says only "3
 /// running" sends them off to run the kubectl this verb already ran.
+/// It is a queue's reason, not a refusal: since the process-held waiter
+/// was retired (7d9fdff2) a gate at the bound is filed and the resident
+/// supervisor launches it when a bay frees. [`Admission::Queue`] carries
+/// these words to the accepted line ([`accepted_line`]); until review
+/// 19fde614 F1 admission dropped them and they reached only a test.
 ///
 /// `trains` are the trains waiting for a bay ([`trains_waiting`]) and
 /// `dock_waiting` the dock's claims on one ([`dock_waiting`]): a slot
 /// either is waiting for is not free to a builder, and a train goes
 /// before the dock (design 1e787fc2).
-pub(crate) fn crowd_refusal(
+pub(crate) fn crowd_queue(
     live: &[String],
     trains: &[String],
     dock_waiting: usize,
@@ -932,11 +943,12 @@ pub(crate) fn crowd_refusal(
         )
     };
     Some(format!(
-        "{n} gate(s) already running ({names}){train}{dock} — at the concurrency bound of {max}.\n  \
-         Every workspace is per-run so the verdicts stay independent, but the gates \
-         share one build node and one seed disk: at five concurrent, I/O pressure hit \
-         65% and a ~35-minute gate took ~93 (measured 2026-08-26). Wait for one to \
-         finish, or raise BOSS_GATE_MAX_CONCURRENT if the node has grown.",
+        "{n} gate(s) already running ({names}){train}{dock} — at the concurrency bound of {max}, \
+         so this gate is QUEUED: the resident supervisor launches it when a bay frees, \
+         oldest first.\n  Every workspace is per-run so the verdicts stay independent, but \
+         the gates share one build node and one seed disk: at five concurrent, I/O pressure \
+         hit 65% and a ~35-minute gate took ~93 (measured 2026-08-26). The bound is the \
+         gates station's bays, the sum of its gate_hosts (infra/platform/stations/gates.toml).",
         n = live.len(),
         names = live.join(", "),
     ))
@@ -968,8 +980,31 @@ pub(crate) const QUEUE_HEARTBEAT_AT: &str = "queue_heartbeat_at";
 /// Why the resident supervisor last kept a queued gate-run in line, on
 /// the packet itself: `{reason, since}`, written when the reason changes
 /// and deleted once the packet is no longer retained (backlog 9f510bcf).
-/// The supervisor writes it; `boss orient` prints it beside the wait.
+/// The supervisor writes it; `boss orient` and the waiter print it
+/// ([`retained_line`]).
 pub(crate) const QUEUE_RETAINED: &str = "gate_queue_retained";
+
+/// PURE: why the supervisor holds this request back and for how long, as
+/// every reader says it; `None` when the packet carries no reason.
+pub(crate) fn retained_line(md: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let retained = md.get(QUEUE_RETAINED)?;
+    let reason = retained
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())?;
+    let since = retained.get("since").and_then(Value::as_str);
+    let held = since
+        .and_then(parse_instant)
+        .map(|at| {
+            let minutes = (now - at).num_minutes().max(0);
+            format!(" ({})", boss_jobs::region_states::duration_text(minutes))
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "RETAINED since {}{held}: {reason}",
+        since.unwrap_or("an unrecorded time")
+    ))
+}
 
 /// An RFC3339 stamp as an instant. `None` for anything that does not
 /// parse: a stamp that cannot be read is no stamp, never a guess into
@@ -999,8 +1034,9 @@ pub(crate) enum Admission {
     /// supervisor launches it when a bay frees, in acceptance order.
     /// Until 7d9fdff2 this was a place a live `--wait` process held, and
     /// a caller without one was refused here; every gate is durable now,
-    /// so there is no process to require.
-    Queue,
+    /// so there is no process to require. It carries [`crowd_queue`]'s
+    /// words, which the accepted line prints (review 19fde614 F1).
+    Queue(String),
     /// NOTHING IS FILED. The reason is the operator's whole answer.
     Refuse(String),
 }
@@ -1061,10 +1097,32 @@ pub(crate) fn admission(
             names = live.join(", "),
         ));
     }
-    if crowd_refusal(live, trains, dock_waiting, max).is_none() {
-        return Admission::Launch;
+    match crowd_queue(live, trains, dock_waiting, max) {
+        None => Admission::Launch,
+        Some(why) => Admission::Queue(why),
     }
-    Admission::Queue
+}
+
+/// The line `boss gate` prints when its durable submission is accepted.
+/// At the bound it goes on to say the gate is QUEUED and why, in
+/// [`crowd_queue`]'s words — the running gates and the gates station's
+/// gate_hosts — because an accepted packet with no word of the bound is
+/// what a saturated operator saw until review 19fde614 F1.
+pub(crate) fn accepted_line(
+    packet: &str,
+    applied_at: &str,
+    actor: &str,
+    queued: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "boss gate: durable submission {packet} accepted {applied_at} by {actor}; resident \
+         supervisor owns progress"
+    );
+    if let Some(why) = queued {
+        line.push_str("\nboss gate: QUEUED — ");
+        line.push_str(why);
+    }
+    line
 }
 
 /// The line, oldest place first, dead places dropped.
@@ -1660,6 +1718,7 @@ pub(crate) fn render_job(
 /// `infra/lint/a-car-stays-under-the-edit-level.sh` judges it and makes
 /// no request (backlog 934ccad1).
 pub(crate) const EDIT_LEVEL_ENV: &str = "BOSS_EDIT_LEVEL_ANSWER";
+pub(crate) const EDIT_LEVEL_BASE_ENV: &str = "BOSS_EDIT_LEVEL_BASE";
 
 /// The manifest line the handed variable is rendered after: the gate
 /// container's carrier variable. A manifest without it is from a branch
@@ -1692,9 +1751,19 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
     let Some(answer) = handable_edit_level(answer) else {
         return job.to_string();
     };
+    hand_gate_env(job, EDIT_LEVEL_ENV, &answer)
+}
+
+/// Freeze a lighter train's base in its admitted Job so the recorder can
+/// compare its delivery plan against the native launch rather than a live ref.
+pub(crate) fn hand_edit_level_base(job: &str, base: &str) -> String {
+    hand_gate_env(job, EDIT_LEVEL_BASE_ENV, base)
+}
+
+fn hand_gate_env(job: &str, name: &str, value: &str) -> String {
     // A YAML single-quoted scalar: everything is literal but the quote,
     // which is doubled. Compact JSON has no line break to fold.
-    let value = answer.replace('\'', "''");
+    let value = value.replace('\'', "''");
     let mut handed = false;
     let mut out = String::with_capacity(job.len() + value.len() + 80);
     for line in job.split_inclusive('\n') {
@@ -1704,9 +1773,7 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
             if !line.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&format!(
-                "{indent}- {{name: {EDIT_LEVEL_ENV}, value: '{value}'}}\n"
-            ));
+            out.push_str(&format!("{indent}- {{name: {name}, value: '{value}'}}\n"));
             handed = true;
         }
     }
@@ -1867,6 +1934,7 @@ pub use boss_jobs::probe::{
     reads_the_sor_unidentified as probe_reads_the_sor_unidentified,
 };
 
+use boss_jobs::car::PARK_PROBE_UNPRODUCED;
 /// The gate-run key each proof flag stamps. The auto-park handler
 /// reads these and writes the car's `proof_*` keys
 /// (`boss_jobs::car::PROOF_*`).
@@ -2283,7 +2351,9 @@ impl ParkIntent {
             self.proof_event.as_deref(),
         );
         let car = boss_jobs::car::car_a_park_lands_on(cars, branch);
-        match boss_jobs::car::unproven_park(car, &proof) {
+        // The reader is launching this gate, so its own flags are the
+        // remedy and no second verb is named (backlog 6aba2abd).
+        match boss_jobs::car::unproven_park(car, &proof, boss_jobs::car::ProofDoor::ThisGate) {
             Some(why) => anyhow::bail!("{why}"),
             None => Ok(()),
         }
@@ -2580,6 +2650,32 @@ impl ParkIntent {
             .collect()
     }
 
+    /// The items this car CLOSES when it lands, each once, with the words
+    /// that named it: its own item (`--park-backlog-item`, or the design
+    /// `design` that resolved to it) and every `--park-also-answers` id,
+    /// which the arrival rule closes the same way. `--park-partial-item`
+    /// closes nothing (backlog 1674441a, review 61b4080b finding 1).
+    pub fn closing_items(&self, design: Option<&str>) -> Vec<(String, &str)> {
+        let own = self.backlog_item.as_deref().map(|id| {
+            let words = match design {
+                Some(design) => format!("--park-design {design}"),
+                None => format!("--park-backlog-item {}", id.trim()),
+            };
+            (words, id.trim())
+        });
+        let also = self
+            .also_answers
+            .iter()
+            .map(|id| (format!("--park-also-answers {}", id.trim()), id.trim()));
+        let mut closes: Vec<(String, &str)> = Vec::new();
+        for (words, id) in own.into_iter().chain(also) {
+            if !id.is_empty() && !closes.iter().any(|(_, seen)| *seen == id) {
+                closes.push((words, id));
+            }
+        }
+        closes
+    }
+
     pub fn unresolvable(&self, exists: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
         self.named_refs()
             .into_iter()
@@ -2632,12 +2728,245 @@ impl ParkIntent {
             PARK_NO_ITEM: Value::Null,
             PARK_BOARDS_AFTER: Value::Null,
             PARK_PROBE: Value::Null,
+            PARK_PROBE_UNPRODUCED: Value::Null,
             PARK_EXPECT: Value::Null,
             PARK_PROOF_EVENT: Value::Null,
             PARK_WAITS_ON: Value::Null,
             PARK_ALSO_ANSWERS: Value::Null,
         })
     }
+}
+
+/// Read only the fixed, bounded jobs-list sample as the gate caller.
+/// The supplied probe and its query are never executed or forwarded.
+async fn park_probe_key_sample(
+    http: &crate::machine_http::MachineClient,
+    park: &ParkIntent,
+) -> Option<Value> {
+    use boss_jobs::probe::{KEY_SAMPLE_ROWS, record_kinds_read, unproduced_keys};
+
+    let Some(probe) = park.probe.as_deref() else {
+        return park.proof_event.is_some().then(|| json!([]));
+    };
+    let kinds = record_kinds_read(probe);
+    if kinds.is_empty() {
+        eprintln!("boss gate: probe key check not applicable (no literal kind= job-list read)");
+    }
+    let mut samples = Vec::new();
+    for kind in &kinds {
+        let path = format!("/api/jobs?kind={kind}&order=newest&limit={KEY_SAMPLE_ROWS}&full=true");
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            api(http, reqwest::Method::GET, &path, None),
+        )
+        .await;
+        if let Ok(Ok(Some(body))) = reply
+            && body
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .all(|row| row.get("kind").and_then(Value::as_str) == Some(kind.as_str()))
+                })
+        {
+            samples.push((kind.as_str(), body));
+        }
+    }
+    let readable: Vec<_> = samples.iter().map(|(kind, value)| (*kind, value)).collect();
+    let findings = unproduced_keys(probe, &readable);
+    for finding in &findings {
+        match &finding.key {
+            Some(key) => eprintln!(
+                "{LAUNCH_WARNING_LEAD}--park-probe names key {key}, absent from all {} sampled {} packets",
+                finding.sampled, finding.kind
+            ),
+            None => eprintln!("boss gate: probe key sample for {} is unread", finding.kind),
+        }
+    }
+    Some(json!(findings))
+}
+
+/// A CAR THAT CLOSES A BUNDLE'S PARENT NAMES EVERY MEMBER (backlog
+/// 1674441a, design 8d6eff86 D1).
+///
+/// `boss bundle` records the members on the parent and blocks each on
+/// it, and the parent's car is meant to carry them on
+/// `--park-also-answers`, which the arrival rule closes on merge. Nothing
+/// read the record back against the car: car 98c4dd89 named only bundle
+/// 2ac825b9, parked clean, merged in #2096 and closed the parent, and the
+/// wait-clear lifted member a4710bb8 onto the build-ready backlog with
+/// nothing to close it. Thirteen members stood that way on 2026-12-02.
+/// The gate is the first place that holds both the approval (the
+/// parent's `bundle`) and the delivery claim (the car's links), so it
+/// refuses here, before anything is filed.
+///
+/// EVERY ITEM THE CAR CLOSES, by whichever flag named it (review 61b4080b
+/// finding 1). The arrival rule closes `also_answers` exactly as it
+/// closes `backlog_item`, so a parent riding `--park-also-answers` beside
+/// its lead member strands the rest the same way; and a member still
+/// waiting on its open parent, closed by a car that names no parent, is
+/// pointed at the parent's car. A member whose wait has already cleared
+/// (its parent closed) stands alone, and its own car may close it.
+/// `--park-partial-item` closes nothing, so a car that does not answer
+/// every member names the parent there: the parent and its members stay
+/// open for the car that does. This gate records no leave.
+///
+/// ONE DEFINITION (CLAUDE.md §9a). The coverage judgement is
+/// `boss_jobs::item_bundle::checked_park_coverage`, the one auto-park
+/// reads a declaration with (car 911af426): a member is answered only by
+/// its own id on the car's edge (the parent's close delivers none, D5).
+/// A record it cannot read, and a closing item it did not read, are
+/// refused rather than read as no bundle.
+pub fn bundle_closure_refusal(
+    park: &ParkIntent,
+    design: Option<&str>,
+    read: &std::collections::BTreeMap<String, Value>,
+) -> Option<String> {
+    let named: Vec<&str> = park
+        .item_members()
+        .into_iter()
+        .map(|(_, id)| id.trim())
+        .collect();
+    let findings = bundle_closure_findings(&park.closing_items(design), &named, read);
+    (!findings.is_empty()).then(|| {
+        format!(
+            "boss gate: REFUSED — this car would close a bundle parent without each member, \
+             or a member without its parent:\n{}\n  When a parent closes, each member's wait \
+             lifts, and a member the car does not close stays open with nothing to close it \
+             (backlog 1674441a: bundle 2ac825b9 left a4710bb8 that way). Name each member this \
+             car answers on --park-also-answers beside the parent, and the arrival rule closes \
+             it on merge; a member already closed another way rides there too, and the car \
+             records that it answers it. This gate records no leave, so a car that does not \
+             answer every member names the parent with --park-partial-item instead: the \
+             parent and its members stay open for the car that does.",
+            bullets(&findings)
+        )
+    })
+}
+
+/// `boss park`'s half of [`bundle_closure_refusal`] (review 61b4080b
+/// finding 2), judged on the car AS IT WILL STAND (review a1f77195 N1,
+/// N2): `closes` is every item that car closes on merge, with the words
+/// that name it — the `--backlog-item` a car it files carries, or the
+/// `backlog_item` and `also_answers` a car it finishes or refreshes
+/// already carries, since this verb writes no item onto an existing car.
+/// `named` is every item the car names, closing or not; `read` the
+/// metadata of each closing item read, keyed by its full id.
+pub fn park_bundle_closure_refusal(
+    closes: &[(String, &str)],
+    named: &[&str],
+    read: &std::collections::BTreeMap<String, Value>,
+) -> Option<String> {
+    let findings = bundle_closure_findings(closes, named, read);
+    (!findings.is_empty()).then(|| {
+        format!(
+            "boss park: REFUSED — this car would close a bundle parent without each member, \
+             or a member without its parent:\n{}\n  This verb writes no also_answers: a car \
+             it files carries only its --backlog-item, and a car it finishes or refreshes \
+             keeps the edges it already carries. A member the car does not close stays open \
+             with nothing to close it once the parent closes (backlog 1674441a). Park it \
+             through boss gate instead, whose --park-also-answers writes each member the car \
+             answers onto this car, or whose --park-partial-item leaves the parent open for \
+             the car that does.",
+            bullets(&findings)
+        )
+    })
+}
+
+fn bullets(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("  - {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The pure judgement both doors share: for each item the car closes
+/// (`closes`, with the words that named it), what strands a member.
+/// `named` is every item the car names, closing or not; `read` is the
+/// metadata of each packet read, keyed by its full id.
+fn bundle_closure_findings(
+    closes: &[(String, &str)],
+    named: &[&str],
+    read: &std::collections::BTreeMap<String, Value>,
+) -> Vec<String> {
+    use boss_jobs::item_bundle::{BUNDLE, bundled_into, checked_park_coverage, members};
+    let same = |a: &str, b: &str| a == b || (a.len() >= 8 && b.starts_with(a));
+    let mut findings = Vec::new();
+    for (words, id) in closes {
+        let Some(md) = read.get(*id) else {
+            findings.push(format!(
+                "{words}: this verb could not read it, and a record it could not read is not \
+                 an item without a bundle"
+            ));
+            continue;
+        };
+        if md.get(BUNDLE).is_some() {
+            let answers: Vec<&str> = closes
+                .iter()
+                .map(|(_, other)| *other)
+                .filter(|other| other != id)
+                .collect();
+            if let Err(why) = checked_park_coverage(id, md, Some(&json!(answers)), None) {
+                let listed = md[BUNDLE]["members"].as_array().map_or(0, Vec::len);
+                let held = members(md).unwrap_or_default();
+                let missing: Vec<&str> = held
+                    .iter()
+                    .copied()
+                    .filter(|m| !closes.iter().any(|(_, c)| c == m))
+                    .collect();
+                findings.push(if held.len() == listed && !missing.is_empty() {
+                    format!(
+                        "{words} closes bundle parent {id}; members this car does not close \
+                         ({})",
+                        missing.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{words} closes bundle parent {id}, whose record cannot be judged: {why}"
+                    )
+                });
+            }
+        }
+        if let Some(parent) = bundled_into(md)
+            && boss_jobs::block::waits_on(md).is_some_and(|edge| same(edge, parent))
+            && !named.iter().any(|n| same(n, parent) || same(parent, n))
+        {
+            findings.push(format!(
+                "{words} is a member of bundle {parent} and still waits on it; close it on the \
+                 parent's car: --park-backlog-item {parent} with {id} on --park-also-answers"
+            ));
+        }
+    }
+    findings
+}
+
+/// The id a read packet carries (a prefix resolves to its full id),
+/// keyed to its metadata, for [`bundle_closure_refusal`]. Every named
+/// packet goes in, whichever flag named it (review 61b4080b finding 3).
+pub fn record_read(
+    read: &mut std::collections::BTreeMap<String, Value>,
+    typed: &str,
+    packet: &Value,
+) {
+    let id = packet
+        .get("data")
+        .unwrap_or(packet)
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(typed);
+    read.insert(id.to_string(), packet_metadata(packet));
+}
+
+/// A packet's metadata, whether the jobs API wrapped the job in `data` or
+/// not — the same unwrapping `item_a_design_answers` reads through.
+pub(crate) fn packet_metadata(packet: &Value) -> Value {
+    packet
+        .get("data")
+        .unwrap_or(packet)
+        .get("metadata")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// THE ITEM A DESIGN'S CAR CLOSES — read off the design, not typed
@@ -3340,6 +3669,78 @@ pub(crate) fn green_frees(job: &Value) -> Option<(String, PathBuf, String)> {
         .and_then(Value::as_str)
         .unwrap_or("(branch unrecorded)");
     Some((run.to_string(), PathBuf::from(worktree), branch.to_string()))
+}
+
+/// THE REPLAY IS RECORDED ON ITS CAR (backlog aedf1a8d). A review is
+/// bound to the head it read, so this verb's own `--rebase` used to throw
+/// it away: car acfe5331, reviewed RELEASE at 71a42f4e and replayed to
+/// cf581ca2, waited for a second review of the same commits. The jobs
+/// API has no git, so the fact the release door judges is computed here,
+/// where both heads are in the clone: the ordered patch-ids of the car's
+/// commits at the head it left and at the head it made, recorded on the
+/// car beside the two heads ([`boss_jobs::review_carry::replay_patch`]).
+/// Best effort, like every stamp this verb writes: a replay not recorded
+/// is a review not carried, which is what every replay was before, and
+/// the line says so.
+async fn record_replay(
+    http: &crate::machine_http::MachineClient,
+    cars: &[Value],
+    branch: &str,
+    done: &crate::freshness::Rebased,
+    at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let (from, to) = (&done.old_head, &done.new_head);
+    let (from8, to8) = (&from[..8.min(from.len())], &to[..8.min(to.len())]);
+    let not = |why: &str| {
+        format!(
+            "boss gate: the replay {from8} → {to8} is not recorded ({why}), so a review of \
+             {from8} is not carried to {to8}"
+        )
+    };
+    let Some(car) = boss_jobs::car::open_car_for(cars, branch) else {
+        return not(&format!("no open car carries {branch}"));
+    };
+    let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+    let repo = Path::new(".");
+    let lists = crate::freshness::car_patch_ids(repo, "origin/main", from)
+        .and_then(|a| crate::freshness::car_patch_ids(repo, "origin/main", to).map(|b| (a, b)));
+    let (ids_from, ids_to) = match lists {
+        Ok(lists) => lists,
+        Err(why) => return not(&why),
+    };
+    let at = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let body = match boss_jobs::review_carry::replay_patch(
+        car,
+        from,
+        to,
+        &ids_from,
+        &ids_to,
+        "boss gate --rebase",
+        &at,
+    ) {
+        Ok(body) => body,
+        Err(why) => return not(&why),
+    };
+    let same = if ids_from == ids_to {
+        "the same ordered patch-ids at both heads: a RELEASE review of the old head is a candidate for the dock's independent replay check"
+    } else {
+        "the patch-ids DIFFER: a review of the old head does not carry"
+    };
+    match api(
+        http,
+        reqwest::Method::PATCH,
+        &format!("/api/jobs/{car_id}/metadata"),
+        Some(body),
+    )
+    .await
+    {
+        Ok(_) => format!(
+            "boss gate: recorded the replay {from8} → {to8} on car {} ({} commit(s); {same})",
+            &car_id[..8.min(car_id.len())],
+            ids_to.len()
+        ),
+        Err(e) => not(&format!("the write was refused: {e:#}")),
+    }
 }
 
 /// THE GREEN FREES THE RUN'S SCRATCH TARGET (backlog a3355e14). The
@@ -4438,21 +4839,15 @@ pub(crate) const LINTS_FLAG: &str = "--lints";
 
 /// The receipt `mode` gate.sh writes for a `--lints` run. ONE spelling for
 /// the gate's writer and every reader that must refuse such a receipt as
-/// a car's gate (`park::receipt_for`) or accept it as a delta
-/// (`dock_regate::delta_next`).
+/// a car's gate (`park::receipt_for`). The dock accepted it as a delta
+/// until backlog 40776aa6.
 pub(crate) const LINTS_RECEIPT_MODE: &str = "lints";
 
 /// The gate-run key that says the dock filed this run as a lint delta —
 /// for which car, head, main and gate change, and which lints. Spelled
 /// here, beside the readers that must tell a delta from a car's gate
-/// (`reusable_packet`), and written by `train::dock_regate::delta_marks`.
+/// (`reusable_packet`); the dock wrote it until backlog 40776aa6.
 pub(crate) const DOCK_DELTA: &str = "dock_delta";
-
-/// PURE: the runner argument that runs `lints` (top-level
-/// `infra/lint/<name>.sh` paths) and nothing else.
-pub(crate) fn lints_mode(lints: &[String]) -> String {
-    format!("{LINTS_FLAG} {}", lints.join(","))
-}
 
 /// PURE: the lints a `--lints` argument names, or `None` when it is not
 /// one or names anything but top-level `infra/lint/<name>.sh` files. The
@@ -4888,6 +5283,34 @@ pub(crate) fn launch_head(
     ))
 }
 
+fn expected_gate_base(
+    repo: &Path,
+    branch: &str,
+    expected: &str,
+    resolved: &str,
+) -> Result<crate::freshness::BaseObservation> {
+    use crate::freshness::{self, Base};
+
+    if expected != resolved {
+        bail!(
+            "boss gate: REFUSED — expected {branch}@{expected}, but the forge carries {resolved}"
+        );
+    }
+    let base = freshness::observe_with_head(repo, branch, Some(expected));
+    match base.standing {
+        Base::Current => Ok(base),
+        Base::Behind => bail!(
+            "boss gate: REFUSED — {branch}@{expected} is behind origin/main@{}; submit the new \
+             expected head after updating the branch",
+            base.main_head
+        ),
+        Base::Unanswered => bail!(
+            "boss gate: REFUSED — could not confirm a current base for {branch}@{expected}: {}",
+            base.unreadable.as_deref().unwrap_or("no reason recorded")
+        ),
+    }
+}
+
 /// `git ls-remote` the branch so a record carries a real head — for the
 /// verbs that READ a car's head (`boss park`, `boss rerail --finish`),
 /// which keep the symbolic `origin/<branch>` fallback for any lookup
@@ -5168,6 +5591,10 @@ pub async fn run(
     hold: Option<String>,
     despite_hold: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
+    // One arm of the gate-width trial (`--trial` with `--arm`, backlog
+    // 4d3550a8); `None` for every ordinary gate.
+    trial: Option<trial_arm::TrialArm>,
+    expected_head: Option<&str>,
 ) -> Result<()> {
     // A full packet id is a read handle. Resolve it before looking at
     // the local branch/tree, runner manifest, process run marker or any
@@ -5184,13 +5611,23 @@ pub async fn run(
             || rebase
             || hold.is_some()
             || despite_hold.is_some()
+            || trial.is_some()
+            || expected_head.is_some()
         {
             bail!(
                 "a gate packet handle accepts only --wait; submission modifiers cannot change the original request"
             );
         }
-        let http = crate::sor_client::machine_client()?;
+        let http = contact::client()?;
         return reservation::observe(&http, branch).await;
+    }
+    if let Some(expected) = expected_head {
+        if !reservation::is_full_head(expected) {
+            bail!("boss gate: REFUSED — --expected-head requires a full lowercase commit SHA");
+        }
+        if rebase {
+            bail!("boss gate: REFUSED — --expected-head cannot be combined with --rebase");
+        }
     }
     // Carries `now` forward to a stamp written later in this verb.
     let verb_started = std::time::Instant::now();
@@ -5271,6 +5708,11 @@ pub async fn run(
     let mut sha = {
         let here = Path::new(".");
         let lookup = look_up_forge_branch_in(here, branch);
+        if let Some(expected) = expected_head
+            && !lookup.readable
+        {
+            bail!("boss gate: REFUSED — could not read the forge head for {branch}@{expected}");
+        }
         let forge = if lookup.head.is_some() {
             String::new()
         } else {
@@ -5286,7 +5728,13 @@ pub async fn run(
             Err(why) => bail!("{why}"),
         }
     };
-    let http = crate::sor_client::machine_client()?;
+    // Check the fetched head and base before attaching to or updating a
+    // packet. The durable submission keeps this exact head and the
+    // resident supervisor checks it again before launch.
+    let pinned_base = expected_head
+        .map(|expected| expected_gate_base(Path::new("."), branch, expected, &sha))
+        .transpose()?;
+    let http = contact::client()?;
     // THE GATES HOLD (backlog 95401d82), read before anything is filed,
     // reused, replayed or pushed: a declared quiet window on the gate
     // volume refuses an operator's gate exactly as it defers the
@@ -5340,6 +5788,11 @@ pub async fn run(
         // the same packets, so the refusal below costs no read of its
         // own (backlog 486dde37).
         let mut marks: Vec<(&'static str, String, crate::trust_boundary::Mark)> = Vec::new();
+        // Every named packet's metadata, keyed by the id it carries, for
+        // the bundle-closure refusal below (backlog 1674441a). Kept for
+        // every flag, not picked by one: which items the car closes is
+        // `ParkIntent::closing_items`'s to say (review 61b4080b).
+        let mut read: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
         for (flag, id) in park.named_refs() {
             // `api` raises on every non-2xx; a 404 here is the answer,
             // not an error — the rest (unreachable, 5xx) still raise.
@@ -5354,6 +5807,7 @@ pub async fn run(
                 Ok(Some(packet)) => {
                     found.insert(id.to_string());
                     marks.extend(trust_mark(flag, &packet));
+                    record_read(&mut read, id, &packet);
                     // STAMP WHAT WAS RESOLVED, not what was typed. The
                     // jobs API answers a unique prefix, so an 8-char id
                     // passes this check — and rode the gate-run as
@@ -5408,6 +5862,7 @@ pub async fn run(
         // INPUT to the item question, not an answer of its own, so it
         // leaves as `backlog_item` and no rule, handler or gate-run key
         // learns a new word (de6f28d6).
+        let resolved_design = park.design.clone();
         if let Some(design) = park.design.clone() {
             let packet = api(
                 &http,
@@ -5430,11 +5885,24 @@ pub async fn run(
                 None,
             )
             .await
-            .with_context(|| format!("reading item {item}, which design {design} answers"))?
-            .unwrap_or(Value::Null);
+            .with_context(|| format!("reading item {item}, which design {design} answers"))?;
+            // An item that answered no body is left unread, and the
+            // closure below refuses it rather than read it as no bundle
+            // (review 61b4080b finding 6).
+            if let Some(item_packet) = &item_packet {
+                record_read(&mut read, &item, item_packet);
+            }
+            let item_packet = item_packet.unwrap_or(Value::Null);
             marks.extend(trust_mark("--park-design", &item_packet));
             park.design = None;
             park.backlog_item = Some(item);
+        }
+        // A CAR THAT CLOSES A BUNDLE'S PARENT NAMES EVERY MEMBER (backlog
+        // 1674441a). Judged on every item the car closes once the design
+        // has resolved to its item, before anything is filed. See
+        // `bundle_closure_refusal`.
+        if let Some(why) = bundle_closure_refusal(&park, resolved_design.as_deref(), &read) {
+            bail!("{why}");
         }
         // A BUNDLE NEVER MIXES TRUST AREAS (backlog c6e4d75e). Judged on
         // every item the car names, the design's item included, and before
@@ -5456,10 +5924,9 @@ pub async fn run(
         // requires (backlog bd331d38).
         trust_marks = Some(marks);
     }
-    // The concurrency bound: env override > delivery policy > compiled.
-    // Fetched here, before the packet, so a bad env override refuses
-    // without side effects — the policy read never fails, it falls back.
-    let max = max_concurrent(&http).await?;
+    // The concurrency bound: the gates station's bays > compiled. Read
+    // here, before the packet; the read never fails, it falls back.
+    let max = max_concurrent(&http).await;
     // Read against the tip just resolved, which is the tree the car
     // carries; a sha this clone does not have reads as nothing, and the
     // warning is simply not said (8ac42ee5).
@@ -5524,6 +5991,17 @@ pub async fn run(
     // matched nothing and filed a new packet with no intent (backlog
     // e9cdd83f, 2026-09-24: 91594262 and 03af83b4).
     let reuse = reusable_packet(&open, branch, &sha);
+    // REUSE NEEDS THE SAME TRIAL IDENTITY (review d8454f22 finding 3):
+    // branch@sha alone made an ordinary gate report an arm's packet as its
+    // own, and an arm another arm's or an ordinary gate's.
+    if let Some(id) = reuse.as_deref()
+        && let Some(found) = open
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        && let Some(why) = trial_arm::reuse_refusal(found, trial.as_ref())
+    {
+        bail!("{why}");
+    }
     if let Some(id) = reuse.as_deref()
         && let Some(existing) = open
             .iter()
@@ -5628,7 +6106,8 @@ pub async fn run(
     // "stale", and this is the single door every car passes through, so a
     // guard that failed closed on a forge blip would stop all delivery,
     // which is worse than the defect it guards.
-    let mut base_obs = crate::freshness::observe(std::path::Path::new("."), branch);
+    let mut base_obs =
+        pinned_base.unwrap_or_else(|| crate::freshness::observe(Path::new("."), branch));
     // `--rebase`: the refusal below was always followed by the same three
     // hand steps (worktree, cherry-pick, force-with-lease — seven times on
     // 2026-09-12), so the verb does them, in a temporary worktree, and
@@ -5658,6 +6137,19 @@ pub async fn run(
         // First live use (2026-09-12, dfc747c5) recorded the pre-rebase
         // sha, because it was resolved before the guard ran.
         sha = done.new_head.clone();
+        // A replay keeps a review only when it is recorded (backlog
+        // aedf1a8d): a merge-forward is no replay, and records nothing.
+        if !done.merged && done.new_head != done.old_head {
+            // Dated as the launch stamp is: the clock-routed `now`
+            // advanced by the monotonic time since (no-wallclock).
+            let at = now
+                + chrono::Duration::from_std(verb_started.elapsed())
+                    .unwrap_or_else(|_| chrono::Duration::zero());
+            println!(
+                "{}",
+                record_replay(&http, &open_cars, branch, &done, at).await
+            );
+        }
     }
     match crate::freshness::stale_base_guard(branch, &base_obs, stale_base_anyway.as_deref()) {
         crate::freshness::BaseGuard::Note(note) => println!("{note}"),
@@ -5818,10 +6310,59 @@ pub async fn run(
         &trains_or_say(trains_waiting_now(&http, now).await),
     ) {
         Admission::Refuse(why) => bail!("{why}"),
-        Admission::Queue => true,
-        Admission::Launch => false,
+        Admission::Queue(why) => Some(why),
+        Admission::Launch => None,
     };
-    if !queued && !live.is_empty() {
+    // ONE ARM OF THE WIDTH TRIAL is judged here with every other refusal,
+    // before a packet exists (backlog 4d3550a8; D5 as amended 2026-11-27):
+    // a full gate, admitted while capacity is free, inside 06:00-14:00Z, of an open
+    // protocol-experiment, while no other arm's gate-run is open. The Job
+    // is handed its widths once here too, so a manifest it cannot hand
+    // refuses now rather than after the packet is filed.
+    if let Some(arm) = &trial {
+        let trial_row = api(
+            &http,
+            reqwest::Method::GET,
+            &format!("/api/jobs/{}", arm.trial),
+            None,
+        )
+        .await?
+        .map(|row| match row {
+            Value::Object(mut o) if o.contains_key("data") => {
+                o.remove("data").unwrap_or(Value::Null)
+            }
+            other => other,
+        });
+        let open = api(
+            &http,
+            reqwest::Method::GET,
+            "/api/jobs?kind=gate-run&status=open&limit=200&full=true",
+            None,
+        )
+        .await?;
+        let total = open
+            .as_ref()
+            .and_then(|page| page.get("total"))
+            .and_then(Value::as_u64);
+        let open = rows(open)?;
+        if let Some(why) = trial_arm::refusal(
+            arm,
+            now,
+            &mode,
+            queued.is_some(),
+            !park.is_empty(),
+            trial_row.as_ref(),
+            &open,
+            total,
+        ) {
+            bail!("{why}");
+        }
+        trial_arm::hand(
+            &render_job(&manifest_text, branch, "trial-arm-check", &mode)?,
+            arm,
+        )?;
+    }
+    if queued.is_none() && !live.is_empty() {
         println!(
             "boss gate: {} gate(s) already running ({}) — workspaces are per-run, \
              verdicts stay independent; launching alongside",
@@ -5862,6 +6403,13 @@ pub async fn run(
                     .await?,
                 )?;
                 if let Some(id) = reusable_packet(&filed_meanwhile, branch, &sha) {
+                    if let Some(found) = filed_meanwhile
+                        .iter()
+                        .find(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                        && let Some(why) = trial_arm::reuse_refusal(found, trial.as_ref())
+                    {
+                        bail!("{why}");
+                    }
                     println!("{}", second_launch_line(&id, branch, &sha));
                     return if wait {
                         reservation::observe(&http, &id).await
@@ -5902,15 +6450,13 @@ pub async fn run(
     // itself; the resident supervisor is what launches one.
     if dry {
         render_job(&manifest_text, branch, &packet, &mode)?;
-        if queued {
-            println!(
-                "boss gate: DRY the node is at the bound — the resident supervisor would \
-                 launch this when a bay frees"
-            );
+        if let Some(why) = &queued {
+            println!("boss gate: DRY would be QUEUED — {why}");
         }
         println!("boss gate: DRY would submit a durable request for {branch} (packet {packet})");
         return Ok(());
     }
+    let probe_key_sample = park_probe_key_sample(&http, &park).await;
     reservation::capability(&http).await?;
     reservation::renew(&http, &packet, now).await?;
     let mut patch = ParkIntent::clear_patch()
@@ -5923,6 +6469,9 @@ pub async fn run(
             .cloned()
             .unwrap_or_default(),
     );
+    if let Some(sample) = probe_key_sample {
+        patch.insert(PARK_PROBE_UNPRODUCED.to_string(), sample);
+    }
     patch.extend(
         crate::freshness::base_metadata(&base_obs, stale_base_anyway.as_deref())
             .as_object()
@@ -5942,6 +6491,11 @@ pub async fn run(
         patch.insert(boss_jobs::car::HOLD_UNBOUND.into(), Value::Null);
     }
     patch.insert("mode".into(), json!(reservation::execution_mode(&mode)?.0));
+    // The arm and the widths it was handed, on the gate-run: what the
+    // one-arm-at-a-time read above and the trial's receipts read.
+    if let Some(arm) = &trial {
+        patch.insert(trial_arm::KEY.into(), arm.record());
+    }
     patch.insert(
         "gate_queue_policy".into(),
         ownership_policy
@@ -5975,8 +6529,15 @@ pub async fn run(
     }
     let job = render_job(&manifest_text, branch, &packet, &mode)?;
     let job = hand_edit_level(&job, edit_level_answer(&http).await.as_ref());
+    let job = match &trial {
+        Some(arm) => trial_arm::hand(&job, arm)?,
+        None => job,
+    };
+    let at = now
+        + chrono::Duration::from_std(verb_started.elapsed())
+            .unwrap_or_else(|_| chrono::Duration::zero());
     let (intent, _bytes) =
-        reservation::prepare(&http, &packet, namespace, &sha, &mode, &job).await?;
+        reservation::prepare(&http, &packet, namespace, &sha, &mode, &job, at).await?;
     let receipt = reservation::submit(&http, &intent, &Value::Object(patch)).await?;
     // THE HAND-OFF (backlogs a99dd722 and 0c55e31d): the run's slot
     // and its worker are given up here, at the accepted submission,
@@ -5992,8 +6553,13 @@ pub async fn run(
     .await;
     car_into_gate(branch, &packet, &sha, &park, agent_run.as_ref(), now).await;
     println!(
-        "boss gate: durable submission {packet} accepted {} by {}; resident supervisor owns progress",
-        receipt.applied_at, receipt.actor
+        "{}",
+        accepted_line(
+            &packet,
+            &receipt.applied_at.to_string(),
+            &receipt.actor,
+            queued.as_deref(),
+        )
     );
     if wait {
         reservation::observe(&http, &packet).await
@@ -6532,8 +7098,17 @@ const ABSENCE_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(18
 /// alternative is matching on reqwest internals, which is both harder
 /// to read and harder to pin.
 pub(crate) fn is_transient(msg: &str) -> bool {
+    // An answered status decides it: a 5xx is the service failing, not
+    // deciding, whatever its body says (backlog 22c142af: a 500 whose body
+    // was the API's own database lookup failing matched no phrase below
+    // and ended two waits as red); any other status is an answer, even one
+    // whose body quotes an outage.
+    if let Some(status) = answered_status(msg) {
+        return (500..600).contains(&status);
+    }
     let m = msg.to_ascii_lowercase();
     m.contains("connection refused")
+        || m.contains("reading the response body")
         || m.contains("tcp connect error")
         || m.contains("error sending request")
         || m.contains("connection reset")
@@ -6549,6 +7124,13 @@ pub(crate) fn is_transient(msg: &str) -> bool {
         || crate::train::names_a_policy_outage(msg)
 }
 
+/// The HTTP status an error carries, as the one signed door spells it
+/// (`sor_client::http_refusal`: `<service> <method> <path> -> <status>`).
+fn answered_status(msg: &str) -> Option<u16> {
+    let (_, answer) = msg.split_once(" -> ")?;
+    answer.get(..3)?.parse().ok()
+}
+
 /// What the wait says it is waiting out, named off the error that
 /// sent it there: a dark SoR, or a live one whose policy check is
 /// failing closed. The two send an operator to different services.
@@ -6556,6 +7138,8 @@ fn absence_named(msg: &str) -> &'static str {
     if crate::train::names_a_policy_outage(msg) {
         "the jobs API is refusing reads because its policy service is failing \
          (a 503: policy-unreachable)"
+    } else if answered_status(msg).is_some() {
+        "the jobs API is answering with an error (a 5xx), not with the packet"
     } else {
         "system of record unreachable"
     }
@@ -6592,7 +7176,7 @@ async fn wait_for_verdict(
     //
     // Observed on 2026-08-30: the SoR dropped mid-gate, this poller
     // died, and the gate it was watching went green on its own.
-    let mut absent_since: Option<std::time::Instant> = None;
+    let mut contact = contact::Contact::new(packet, ABSENCE_TOLERANCE);
     // When this wait first saw a verdict-carrying Job finished with its
     // packet still silent (934ccad1) — the conductor's turn, timed.
     let mut carried_since: Option<std::time::Instant> = None;
@@ -6604,38 +7188,16 @@ async fn wait_for_verdict(
     let mut unstarted_held: Option<UnstartedRead> = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        let fetched = match api(
+        let began = std::time::Instant::now();
+        let read = api(
             http,
             reqwest::Method::GET,
             &format!("/api/jobs/{packet}"),
             None,
         )
-        .await
-        {
-            Ok(v) => {
-                absent_since = None;
-                v
-            }
-            Err(e) if is_transient(&format!("{e:#}")) => {
-                let since = *absent_since.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() > ABSENCE_TOLERANCE {
-                    bail!(
-                        "the system of record has been unreachable for over {}s, which is \
-                         longer than a deploy takes — giving up on the WAIT, not on the \
-                         gate.\n  The Job {job_name} may still be running; read the packet \
-                         {packet} when the API is back.\n  Last error: {e:#}",
-                        ABSENCE_TOLERANCE.as_secs()
-                    );
-                }
-                eprintln!(
-                    "boss gate: {} ({}s) — a deploy rolls it briefly; the gate Job is \
-                     unaffected, still waiting",
-                    absence_named(&format!("{e:#}")),
-                    since.elapsed().as_secs()
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
+        .await;
+        let Some(fetched) = contact.judge(began, read)? else {
+            continue;
         };
         let Some(job) = fetched else {
             continue;
@@ -7088,10 +7650,16 @@ mod tests {
         let judged = submission
             .find("launch_head(branch,")
             .expect("run judges the head through launch_head");
+        let pinned = submission
+            .find("expected_gate_base(")
+            .expect("run checks the expected head against the freshness fetch");
         let client = submission
-            .find("crate::sor_client::machine_client()")
+            .find("contact::client()")
             .expect("the submission's client");
-        assert!(judged < client, "launch_head precedes the first SoR client");
+        assert!(
+            judged < pinned && pinned < client,
+            "the head and freshness judgments precede the first SoR client"
+        );
         assert!(
             !body.contains("resolve_sha("),
             "the launch does not take the fallback reader"
@@ -7105,6 +7673,46 @@ mod tests {
         let (clone, _, head) = forge_and_clone("gate-forge-present");
         let lookup = look_up_forge_branch_in(&clone, "main");
         assert_eq!(launch_head("main", "origin", &lookup), Ok((head, None)));
+    }
+
+    #[test]
+    fn expected_gate_head_requires_the_same_head_in_the_freshness_fetch() {
+        let (clone, forge, first_head) = forge_and_clone("gate-expected-head");
+        let branch = "fix/expect-head";
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", &forge])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["branch", branch]);
+        assert!(expected_gate_base(&clone, branch, &first_head, &first_head).is_ok());
+        assert!(expected_gate_base(&clone, branch, &first_head, "origin/fix/expect-head").is_err());
+        assert!(expected_gate_base(&clone, "fix/gone", &first_head, &first_head).is_err());
+
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "next",
+        ]);
+        let why = expected_gate_base(&clone, branch, &first_head, &first_head).unwrap_err();
+        assert!(why.to_string().contains("is behind origin/main"), "{why}");
+
+        let new_head = git(&["rev-parse", "HEAD"]);
+        git(&["branch", "-f", branch, "main"]);
+        let why = expected_gate_base(&clone, branch, &first_head, &first_head).unwrap_err();
+        assert!(why.to_string().contains(&first_head), "{why}");
+        assert!(why.to_string().contains(&new_head), "{why}");
+        assert!(expected_gate_base(&clone, branch, &new_head, &new_head).is_ok());
     }
 
     /// A forge that cannot be READ is not a forge without the branch: the
@@ -8732,13 +9340,16 @@ mod tests {
                 ..Default::default()
             },
         };
-        let stampable: std::collections::BTreeSet<String> = everything
+        let mut stampable: std::collections::BTreeSet<String> = everything
             .metadata_patch()
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
+        // This observation is read by the launch door at park time,
+        // after the builder's declared intent has been rendered.
+        stampable.insert(PARK_PROBE_UNPRODUCED.to_string());
         let cleared: std::collections::BTreeSet<String> =
             p.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
@@ -8804,6 +9415,9 @@ mod tests {
             boss_jobs::car::UNPROVEN_PARK,
             "one text for every park door"
         );
+        // The reader is launching a gate: its remedy is this gate's own
+        // flags, never a second verb (backlog 6aba2abd).
+        assert!(!e.contains("boss park"), "{e}");
 
         let mut event = bare.clone();
         event.proof_event = Some("event-bound — the next red train".into());
@@ -10203,6 +10817,249 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         );
     }
 
+    /// THE 2ac825b9 SHAPE (backlog 1674441a). Bundle 2ac825b9 recorded
+    /// one member, a4710bb8; car 98c4dd89 named only the parent, parked
+    /// clean, merged in #2096 and closed the parent, and the member's wait
+    /// lifted onto a build-ready item nothing closed. A car that closes a
+    /// bundle's parent is refused unless every member rides its
+    /// `--park-also-answers`, which the arrival rule closes on merge.
+    #[test]
+    fn a_car_closing_a_bundle_parent_is_refused_for_a_member_it_does_not_answer() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        const PARENT: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const B: &str = "a4710bb8-0000-4000-8000-000000000002";
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let parent = json!({ BUNDLE: record(&ids(&[A]), "one change", "claude-b", "t") });
+        let car = |answers: &[&str]| ParkIntent {
+            backlog_item: Some(PARENT.into()),
+            also_answers: ids(answers),
+            ..Default::default()
+        };
+        let read = |md: &Value| [(PARENT.to_string(), md.clone())].into_iter().collect();
+
+        // The measured car: the parent alone, no member named.
+        let why = bundle_closure_refusal(&car(&[]), None, &read(&parent))
+            .expect("a car naming only the parent leaves its member standing");
+        assert!(why.contains(A), "names the member: {why}");
+        assert!(why.contains("--park-also-answers"), "names the fix: {why}");
+        assert!(
+            why.contains("--park-partial-item"),
+            "names the other arm: {why}"
+        );
+        // Review 61b4080b finding 5: no act the gate cannot record.
+        assert!(!why.contains("leave reason"), "no leave advert: {why}");
+
+        // Two members, one answered: the other is named, the answered not.
+        let two = json!({ BUNDLE: record(&ids(&[A, B]), "one change", "claude-b", "t") });
+        let mut both = read(&two);
+        both.insert(A.into(), json!({}));
+        let why = bundle_closure_refusal(&car(&[A]), None, &both).expect("B is unanswered");
+        assert!(
+            why.contains(B) && !why.contains(&format!("members this car does not close ({A}")),
+            "only the missing member: {why}"
+        );
+
+        // Every member answered, or no bundle at all: no refusal.
+        both.insert(B.into(), json!({}));
+        assert_eq!(bundle_closure_refusal(&car(&[B, A]), None, &both), None);
+        assert_eq!(
+            bundle_closure_refusal(&car(&[]), None, &read(&json!({}))),
+            None
+        );
+
+        // A record the gate cannot read is not an empty bundle.
+        let unread = json!({ BUNDLE: { "members": [A, 42] } });
+        assert!(bundle_closure_refusal(&car(&[A]), None, &read(&unread)).is_some());
+        let no_list = json!({ BUNDLE: { "why": "x" } });
+        assert!(bundle_closure_refusal(&car(&[]), None, &read(&no_list)).is_some());
+    }
+
+    /// REVIEW 61b4080b FINDING 1: every item the car CLOSES is judged, not
+    /// only the one `--park-backlog-item` names. The arrival rule closes
+    /// `also_answers` too, so a parent riding there — the lead-member
+    /// confusion, `--park-backlog-item A --park-also-answers P` — closed P
+    /// and stranded B exactly as 98c4dd89 stranded a4710bb8. The same for
+    /// `--park-partial-item X --park-also-answers P`.
+    #[test]
+    fn a_bundle_parent_on_also_answers_is_judged_like_the_backlog_item() {
+        use boss_jobs::item_bundle::{BUNDLE, BUNDLED_INTO, record};
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const B: &str = "a4710bb8-0000-4000-8000-000000000002";
+        const X: &str = "a4710bb8-0000-4000-8000-000000000003";
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let member = json!({ BUNDLED_INTO: P, "waiting_on": P });
+        let read: std::collections::BTreeMap<String, Value> = [
+            (
+                P.to_string(),
+                json!({ BUNDLE: record(&ids(&[A, B]), "one change", "claude-b", "t") }),
+            ),
+            (A.to_string(), member.clone()),
+            (B.to_string(), member),
+            (X.to_string(), json!({})),
+        ]
+        .into_iter()
+        .collect();
+
+        // The lead member named as the item, the parent beside it.
+        let lead = ParkIntent {
+            backlog_item: Some(A.into()),
+            also_answers: ids(&[P]),
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&lead, None, &read).expect("B is stranded");
+        assert!(why.contains(B), "names the stranded member: {why}");
+        assert!(
+            why.contains(&format!("--park-also-answers {P}")),
+            "names the flag that closes the parent: {why}"
+        );
+
+        // A partial item, the parent beside it.
+        let partial = ParkIntent {
+            partial_item: Some(X.into()),
+            also_answers: ids(&[P]),
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&partial, None, &read).expect("A and B are stranded");
+        assert!(why.contains(A) && why.contains(B), "both members: {why}");
+
+        // The lead member with the parent AND the other member: covered.
+        let whole = ParkIntent {
+            backlog_item: Some(A.into()),
+            also_answers: ids(&[P, B]),
+            ..Default::default()
+        };
+        assert_eq!(bundle_closure_refusal(&whole, None, &read), None);
+
+        // A member still waiting on its open parent, closed by a car that
+        // names no parent, is pointed at the parent's car.
+        let alone = ParkIntent {
+            backlog_item: Some(A.into()),
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&alone, None, &read).expect("A belongs to P's car");
+        assert!(why.contains(P), "points at the parent: {why}");
+        // The parent as this car's partial item stays open with B still
+        // waiting on it: nothing is stranded.
+        let piece = ParkIntent {
+            partial_item: Some(P.into()),
+            also_answers: ids(&[A]),
+            ..Default::default()
+        };
+        assert_eq!(bundle_closure_refusal(&piece, None, &read), None);
+        // A member whose parent already closed (its wait cleared) stands
+        // alone now, and its own car may close it (236cc51b's shape).
+        let mut residual = read.clone();
+        residual.insert(A.into(), json!({ BUNDLED_INTO: P }));
+        assert_eq!(bundle_closure_refusal(&alone, None, &residual), None);
+    }
+
+    /// REVIEW 61b4080b FINDINGS 3, 5 AND 6: the metadata judged is picked
+    /// by the packets read, keyed by the id each packet carries — not by
+    /// which flag named it — and a closing item the gate did not read is
+    /// refused, never read as no bundle. On the `--park-design` path the
+    /// refusal names the flag the operator typed.
+    #[test]
+    fn the_bundle_closure_reads_every_closing_packet_and_refuses_an_unread_one() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const D: &str = "8d6eff86-8769-49cb-a179-1e5b862daaac";
+        let mut read = std::collections::BTreeMap::new();
+        // The API answers a unique prefix; the packet carries the full id.
+        let packet = json!({ "data": { "id": P, "metadata": {
+            BUNDLE: record(&[A.to_string()], "one change", "claude-b", "t") } } });
+        record_read(&mut read, "2ac825b9", &packet);
+        assert!(
+            read.contains_key(P),
+            "keyed by the packet's own id: {read:?}"
+        );
+        record_read(&mut read, A, &json!({ "id": A }));
+        assert_eq!(
+            read.get(A),
+            Some(&Value::Null),
+            "a read packet with no metadata"
+        );
+
+        // Closed by --park-design: named as the operator typed it.
+        let design = ParkIntent {
+            backlog_item: Some(P.into()),
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&design, Some(D), &read).expect("A is stranded");
+        assert!(why.contains(&format!("--park-design {D}")), "{why}");
+        assert!(
+            !why.contains("--park-backlog-item"),
+            "a flag not typed: {why}"
+        );
+
+        // A closing item that was never read is refused.
+        let unread = ParkIntent {
+            backlog_item: Some(P.into()),
+            also_answers: vec![A.into(), "c0ffee00-0000-4000-8000-000000000009".into()],
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&unread, None, &read).expect("an unread item");
+        assert!(
+            why.contains("c0ffee00-0000-4000-8000-000000000009"),
+            "{why}"
+        );
+        assert!(why.contains("could not read"), "{why}");
+    }
+
+    /// REVIEW 61b4080b FINDING 2: `boss park --backlog-item` files a car
+    /// that closes its item and has no `--also-answers` at all, so on a
+    /// bundle parent it can only strand the members. Refused, pointing at
+    /// the gate's `--park-*` arms.
+    #[test]
+    fn boss_park_refuses_a_bundle_parent_as_its_item() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        let bundle = json!({ BUNDLE: record(&[A.to_string()], "one change", "claude-b", "t") });
+        let closes = [(format!("--backlog-item {P}"), P)];
+        let read = |md: Value| [(P.to_string(), md)].into_iter().collect();
+        let why = park_bundle_closure_refusal(&closes, &[P], &read(bundle)).expect("A is stranded");
+        assert!(why.starts_with("boss park: REFUSED"), "{why}");
+        assert!(why.contains(A), "{why}");
+        assert!(why.contains(&format!("--backlog-item {P}")), "{why}");
+        assert!(why.contains("boss gate"), "points at the gate: {why}");
+        assert!(why.contains("--park-partial-item"), "{why}");
+        assert_eq!(
+            park_bundle_closure_refusal(&closes, &[P], &read(json!({}))),
+            None
+        );
+        assert!(
+            park_bundle_closure_refusal(&closes, &[P], &Default::default()).is_some(),
+            "unread"
+        );
+    }
+
+    /// The bundle's closure is judged in `run` after every item is read and
+    /// the design resolved to its item (whose car also closes it), and
+    /// before the gate files anything.
+    #[test]
+    fn the_bundle_closure_refusal_follows_the_reads() {
+        let src = include_str!("gate.rs");
+        let start = src.find("pub async fn run(").expect("fn run");
+        let end = start
+            + src[start..]
+                .find("\nasync fn wait_for_verdict(")
+                .expect("the fn after run");
+        let body = &src[start..end];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is not in fn run"))
+        };
+        let read = at("record_read(&mut read, id, &packet);");
+        let design = at("park.backlog_item = Some(item);");
+        let closure = at("bundle_closure_refusal(&park, resolved_design.as_deref(), &read)");
+        assert!(read < design, "every named packet is read first");
+        let hold = at("crate::trust_boundary::gate_refusal(hold.as_deref(), &marks)");
+        assert!(design < closure && closure < hold, "reads, closure, hold");
+    }
+
     /// The bundle's trust-area refusal is judged in `run` once every item
     /// is read — the design's item included — and before the hold
     /// refusal: a bundle mixing areas is not repaired by a `--hold`.
@@ -10538,9 +11395,53 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(
             matches!(
                 admission(&live, 3, false, "m.yaml", 0, &[]),
-                Admission::Queue
+                Admission::Queue(_)
             ),
-            "at the bound with --wait the gate takes a place in line"
+            "at the bound the gate takes a place in line"
+        );
+    }
+
+    /// THE BOUND'S MESSAGE REACHES THE OPERATOR (review 19fde614 F1). At
+    /// the bound the gate is filed and queued, and the line the operator
+    /// reads at acceptance says so: QUEUED, the running gates, and where
+    /// the bound lives (the gates station's gate_hosts). Until this the
+    /// message reached only a unit test: `admission` kept whether it
+    /// existed and dropped its words, and the accepted line was the same
+    /// below and at the bound.
+    #[test]
+    fn a_gate_at_the_bound_is_accepted_queued_naming_the_gates_and_gate_hosts() {
+        let live: Vec<String> = vec![
+            "gate-feat-x-ab1".into(),
+            "gate-fix-y-ef3".into(),
+            "gate-fix-z-0c9".into(),
+        ];
+        let Admission::Queue(why) = admission(&live, 3, false, "m.yaml", 0, &[]) else {
+            panic!("at the bound the gate queues")
+        };
+        let said = accepted_line("0448698f", "2026-12-10T02:30:00Z", "agent-x", Some(&why));
+        assert!(
+            said.starts_with(
+                "boss gate: durable submission 0448698f accepted 2026-12-10T02:30:00Z by agent-x"
+            ),
+            "{said}"
+        );
+        for named in [
+            "QUEUED",
+            "gate-feat-x-ab1",
+            "gate-fix-z-0c9",
+            "gate_hosts",
+            "infra/platform/stations/gates.toml",
+        ] {
+            assert!(said.contains(named), "missing {named}: {said}");
+        }
+        assert!(
+            !said.to_lowercase().contains("refus"),
+            "a queued gate was filed, not refused: {said}"
+        );
+        let below = accepted_line("0448698f", "2026-12-10T02:30:00Z", "agent-x", None);
+        assert!(
+            !below.contains("QUEUED") && !below.contains("gate_hosts"),
+            "below the bound the accepted line is the plain one: {below}"
         );
     }
 
@@ -10864,11 +11765,11 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(
             matches!(
                 admission(&live, 3, false, "m.yaml", 1, &[]),
-                Admission::Queue
+                Admission::Queue(_)
             ),
             "the free slot is the dock's: a waiting builder queues"
         );
-        let why = crowd_refusal(&live, &[], 1, 3).expect("the dock is a crowd");
+        let why = crowd_queue(&live, &[], 1, 3).expect("the dock is a crowd");
         assert!(why.contains("dock"), "the crowd names the dock: {why}");
         assert!(
             matches!(
@@ -10883,7 +11784,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(
             matches!(
                 admission(&live, 3, false, "m.yaml", 0, &train),
-                Admission::Queue
+                Admission::Queue(_)
             ),
             "the free slot is the waiting train's: a waiting builder queues"
         );
@@ -11123,33 +12024,37 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
 
     /// THE BOUND, below and at. Below: silence (None), because gates in
     /// parallel is now the designed state, not an anomaly to warn about.
-    /// At: a refusal that NAMES the running gates — the operator's next
-    /// verb targets one of them.
+    /// At: the queue's reason, NAMING the running gates — the operator's
+    /// next verb targets one of them.
     #[test]
-    fn the_crowd_refusal_fires_at_the_bound_and_names_the_gates() {
+    fn the_crowd_queue_fires_at_the_bound_and_names_the_gates() {
         let live: Vec<String> = vec!["gate-feat-x-ab1".into(), "gate-fix-y-ef3".into()];
         assert_eq!(
-            crowd_refusal(&live, &[], 0, 3),
+            crowd_queue(&live, &[], 0, 3),
             None,
             "below the bound is silence"
         );
 
-        let msg = crowd_refusal(&live, &[], 0, 2).expect("at the bound refuses");
+        let msg = crowd_queue(&live, &[], 0, 2).expect("at the bound queues");
         assert!(msg.contains("gate-feat-x-ab1"), "{msg}");
         assert!(msg.contains("gate-fix-y-ef3"), "{msg}");
+        // The bound has ONE home since design f0a10a23 car 1: the gates
+        // station's gate_hosts. The env override that could tighten it is
+        // gone (backlog 33fbff95), so the queue's reason names where the
+        // number lives, or the bound reads as a wall.
         assert!(
-            msg.contains("BOSS_GATE_MAX_CONCURRENT"),
-            "the refusal must name the override, or the bound reads as a wall: {msg}"
+            msg.contains("gate_hosts") && !msg.contains("BOSS_GATE_MAX_CONCURRENT"),
+            "the reason must name the gates station's gate_hosts, not a retired override: {msg}"
         );
         assert!(
-            crowd_refusal(&live, &[], 0, 1).is_some(),
-            "past the bound refuses too (gates launched before a lower bound was set)"
+            crowd_queue(&live, &[], 0, 1).is_some(),
+            "past the bound queues too (gates launched before a lower bound was set)"
         );
     }
 
     #[test]
     fn an_idle_cluster_admits_even_at_bound_one() {
-        assert_eq!(crowd_refusal(&[], &[], 0, 1), None);
+        assert_eq!(crowd_queue(&[], &[], 0, 1), None);
     }
 
     /// THE ONE DEFINITION OF ADMISSION, both callers (design 1e787fc2,
@@ -11217,18 +12122,18 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             "one bay free and a train waiting: the bay is the train's"
         );
         // The car-side readers of the bound are that predicate:
-        // `crowd_refusal` refuses at the bound and when a waiting train
+        // `crowd_queue` queues at the bound and when a waiting train
         // claims the last free bay, naming the train; the resident
         // supervisor counts the claims ahead of a request the same way.
         let live: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
-        assert!(crowd_refusal(&live, &[], 0, 3).is_some());
+        assert!(crowd_queue(&live, &[], 0, 3).is_some());
         let two: Vec<String> = vec!["a".into(), "b".into()];
-        assert_eq!(crowd_refusal(&two, &[], 0, 3), None);
+        assert_eq!(crowd_queue(&two, &[], 0, 3), None);
         let train = vec!["PR train 2026-10-10 07:09".to_string()];
-        let why = crowd_refusal(&two, &train, 0, 3).expect("the train's bay is not a car's");
+        let why = crowd_queue(&two, &train, 0, 3).expect("the train's bay is not a car's");
         assert!(
             why.contains("PR train 2026-10-10 07:09") && why.contains("goes first"),
-            "the refusal names the waiting train: {why}"
+            "the queue's reason names the waiting train: {why}"
         );
         assert!(!admits(3, 0, 3, Requester::Car));
         assert!(admits(2, 0, 3, Requester::Car) && !admits(2, 1, 3, Requester::Car));
@@ -11365,43 +12270,6 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             Ok(Vec::new()),
             "no claims: nothing to judge, nothing to say"
         );
-    }
-
-    /// The env override: absent means the FALLBACK (the delivery
-    /// policy's bound, resolved by the caller), a count means that count,
-    /// and GARBAGE REFUSES rather than silently meaning the fallback — a
-    /// typo that becomes some other number is the aa783636 defect shape
-    /// (right sometimes, silently wrong when it matters).
-    #[test]
-    fn the_concurrency_bound_parses_or_refuses() {
-        // Absent / blank override → the fallback the caller passed, which
-        // is the policy value in production and the compiled default when
-        // the registry was unreadable. Two fallbacks prove it is the
-        // argument, not a baked-in 3.
-        assert_eq!(max_concurrent_from(None, 4).unwrap(), 4);
-        assert_eq!(
-            max_concurrent_from(None, DEFAULT_MAX_CONCURRENT).unwrap(),
-            DEFAULT_MAX_CONCURRENT
-        );
-        assert_eq!(max_concurrent_from(Some(""), 4).unwrap(), 4);
-        assert_eq!(max_concurrent_from(Some("  "), 7).unwrap(), 7);
-
-        // A set override WINS over the fallback — the operator's escape
-        // hatch when the node grew or shrank between policy edits.
-        assert_eq!(max_concurrent_from(Some("5"), 3).unwrap(), 5);
-        assert_eq!(max_concurrent_from(Some(" 1 "), 9).unwrap(), 1);
-
-        for bad in ["three", "-1", "2.5"] {
-            let err = max_concurrent_from(Some(bad), 3).expect_err("garbage must refuse");
-            assert!(
-                err.to_string().contains("BOSS_GATE_MAX_CONCURRENT"),
-                "the refusal must name the variable: {err}"
-            );
-        }
-        // Zero would refuse every gate forever — a misconfiguration,
-        // not a policy. The message teaches `1` for serialize.
-        let err = max_concurrent_from(Some("0"), 3).expect_err("zero must refuse");
-        assert!(err.to_string().contains("Set 1 to serialize"), "{err}");
     }
 
     /// The name hint: branch characters a Job name/label can carry,
@@ -11614,7 +12482,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
     fn a_launch_may_run_named_lints_and_the_cli_may_not() {
         let one = "infra/lint/the-controls-are-bounded-verbs.sh".to_string();
         let two = "infra/lint/the-estate-address-lives-once.sh".to_string();
-        let mode = lints_mode(&[one.clone(), two.clone()]);
+        let mode = format!("{LINTS_FLAG} {one},{two}");
         assert_eq!(
             mode,
             "--lints infra/lint/the-controls-are-bounded-verbs.sh,\
@@ -12223,6 +13091,17 @@ kind: Job\n\
         // Nowhere to hand it: a manifest from before the carrier.
         let old = job.replace(CARRIER_ENV_LINE, "");
         assert_eq!(hand_edit_level(&old, Some(&none)), old);
+        let base = "a".repeat(40);
+        let bound = hand_edit_level_base(&handed, &base);
+        let base_line = bound
+            .lines()
+            .find(|line| line.contains(EDIT_LEVEL_BASE_ENV))
+            .unwrap();
+        assert_eq!(
+            base_line.trim(),
+            format!("- {{name: {EDIT_LEVEL_BASE_ENV}, value: '{base}'}}")
+        );
+        assert_eq!(bound.replace(&format!("{base_line}\n"), ""), handed);
     }
 
     /// Every launcher hands it, on the Job it is about to create — held
@@ -12694,6 +13573,16 @@ kind: Job\n\
             "operation timed out",
             "connection reset by peer",
             "dns error: failed to lookup address",
+            // Backlog 22c142af: the API answering that its OWN database
+            // lookup failed, and a gateway or registry outage. No 5xx is
+            // a decision about the packet.
+            "jobs api GET /api/jobs/x -> 500 Internal Server Error: storage failure: failed to \
+             lookup address information: Name or service not known",
+            "jobs api GET /api/jobs/x -> 502 Bad Gateway: upstream",
+            "jobs api GET /api/jobs/x -> 503 Service Unavailable: the agents registry could not \
+             answer, so this agent's role is unknown",
+            "reading the packet: jobs api GET /api/jobs/x -> 504 Gateway Timeout: ",
+            "jobs api GET /api/jobs/x: reading the response body: error decoding response body",
             // Backlog 5d4ad086: the 21:35Z outage that ended a wait on a
             // gate that went green — the policy client failing closed
             // while the policy service rolled, answered since #699 as a
@@ -12729,6 +13618,8 @@ kind: Job\n\
             "jobs api GET /api/jobs/x: 404 job not found",
             "invalid job id",
             "the gate receipt names no head",
+            // A refusal that QUOTES an outage is still the API's answer.
+            "jobs api GET /api/jobs/x -> 409 Conflict: the upstream read timed out -> 503",
             // A pre-#699 server's deny of a policy 5xx: no door has sent
             // this reason since, and it no longer names an outage
             // (backlog 9b8ab2a0).
@@ -12781,6 +13672,7 @@ mod agent_run_tests {
                 expected: Default::default(),
                 patch: Default::default(),
                 immutable_keys: vec![],
+                expected_step: None,
                 guarded_keys: vec![],
             },
             applied_at: chrono::Utc::now(),
@@ -12883,7 +13775,7 @@ mod agent_run_tests {
         let refused = at("crate::shared_checkout::refusal(");
         assert!(refused < at("let agent_run = with_worktree("));
         let branch_client = body[refused..]
-            .find("crate::sor_client::machine_client()")
+            .find("contact::client()")
             .expect("submission client after refusal");
         assert!(branch_client > 0);
         let reader = &body[..refused];
@@ -13426,6 +14318,7 @@ mod hand_to_gate_tests {
                 expected: Default::default(),
                 patch,
                 immutable_keys: vec!["gate_submission".into()],
+                expected_step: None,
                 guarded_keys: vec![],
             },
             applied_at: chrono::Utc::now(),

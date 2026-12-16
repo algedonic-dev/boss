@@ -117,7 +117,8 @@ has no vocabulary for, 3 adopted by hand (655c5917).
 # The seed publishes the version this file declares and retires the
 # incumbent (infra/dispatcher/rules/README.md) — no migration writes
 # rules, and `no-migration-writes-a-dispatcher-rule.sh` refuses one.
-version = 4
+version = 5
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.closed"
 when = "kind = \"maintenance-sweep\" AND outcome = \"change-needed\" AND NOT open_job_exists(\"backlog-item\", subject_id)"
 [[rule.do]]

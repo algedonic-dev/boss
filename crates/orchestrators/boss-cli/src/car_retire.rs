@@ -650,6 +650,360 @@ pub(crate) fn judge_successor(
     }
 }
 
+/// What a rejection records, judged by [`judge_rejection`]: the review,
+/// the decision and who answered it, the head the review judged, the
+/// reason, and the evidence sentence.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Rejection {
+    pub review: String,
+    pub decision: String,
+    pub decided_by: String,
+    pub head: String,
+    pub reason: String,
+    pub evidence: String,
+}
+
+/// The item's metadata key naming the car withdrawn from it.
+pub(crate) const ABANDONED_CAR: &str = "abandoned_car";
+
+/// The `action` an approval carries when what it asks is to withdraw the
+/// car its `source` names (review 4cfc2534 F1). Filed as `boss job file
+/// --kind approval --source car:<car> --metadata <file>` with this in the
+/// file beside `question`, `context_md` and `proposed`.
+pub(crate) const WITHDRAW_ACTION: &str = "withdraw-car";
+
+/// PURE: judge `--rejected-by-review` (backlog 058719b6). Both packets
+/// are READ, not quoted.
+///
+/// THE REVIEW: `review` must be a run whose recorded review
+/// ([`crate::review_verdict::REVIEW_KEY`], written by `boss review`)
+/// judges THIS car `changes` — a release is no rejection — and still
+/// stands on the car's review step
+/// ([`boss_jobs::car_release::verdict_stands`]), at the head the car's
+/// review hold reads now ([`boss_jobs::car_release::hold_sha`], which a
+/// re-gate carries to the new head). A repaired car keeps its id while its
+/// head moves, so a review of its old head is superseded (review 4cfc2534
+/// F2). The plan binds the same head again at the write
+/// ([`car_retire::retire_writes`]).
+///
+/// THE DECISION: an `approval` packet whose `action` is
+/// [`WITHDRAW_ACTION`] and whose `source` is this car, closed `approved`,
+/// its `decide` step completed `approved` by an actor that is neither
+/// machinery, nor its own asker, nor anyone but the person the question
+/// was put to when it was put to one. That actor is recorded as who
+/// decided. Until this, any packet that existed passed — the first cut's
+/// own fixture was an open backlog item — and the terminal said
+/// "withdrawn on that decision" all the same (review 4cfc2534 F1).
+///
+/// The reason is bounded as a flag's why is
+/// ([`boss_jobs::flags::MAX_WHY_BYTES`]): it is written onto the
+/// terminal, the job and the item.
+///
+/// WHY. On 2026-12-13 review 1e70e4e6 found three blocking design flaws in
+/// car 4efa1607, and the decision was to withdraw it. `boss car retire`
+/// demanded a carrier or a successor, and `boss step complete --step
+/// abandoned` was refused while the car stood at review, so the car stood
+/// held at the dock with nowhere to go.
+pub(crate) fn judge_rejection(
+    car: &Value,
+    review: &Value,
+    decision: &Value,
+    reason: &str,
+) -> Result<Rejection, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(
+            "--reason is empty — a withdrawal records why, and a blank one records \
+             nothing"
+                .into(),
+        );
+    }
+    if reason.len() > boss_jobs::flags::MAX_WHY_BYTES {
+        return Err(format!(
+            "--reason is {} bytes; at most {} are recorded — it is written onto the \
+             terminal, the car and its item. Name the review and decision; they hold the rest.",
+            reason.len(),
+            boss_jobs::flags::MAX_WHY_BYTES
+        ));
+    }
+    let id_of = |v: &Value| {
+        v.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let (car_id, run_id, decision_id) = (id_of(car), id_of(review), id_of(decision));
+    let s8 = |s: &str| s[..8.min(s.len())].to_string();
+    let Some(record) = review
+        .pointer(&format!("/metadata/{}", crate::review_verdict::REVIEW_KEY))
+        .filter(|r| r.is_object())
+    else {
+        return Err(format!(
+            "run {} records no review — a rejection names the run whose `boss review` \
+             verdict judged the car",
+            s8(&run_id)
+        ));
+    };
+    let reviewed_car = record.get("car").and_then(Value::as_str).unwrap_or("");
+    if reviewed_car != car_id {
+        return Err(format!(
+            "run {}'s review is of car {}, not car {} — name the review of this car",
+            s8(&run_id),
+            if reviewed_car.is_empty() {
+                "(none recorded)".to_string()
+            } else {
+                s8(reviewed_car)
+            },
+            s8(&car_id)
+        ));
+    }
+    let verdict = record.get("verdict").and_then(Value::as_str).unwrap_or("");
+    if verdict == crate::review_verdict::RELEASE
+        || !crate::review_verdict::VERDICTS.contains(&verdict)
+    {
+        return Err(format!(
+            "run {}'s verdict on car {} is `{verdict}` — only a `changes` verdict rejects \
+             an approach",
+            s8(&run_id),
+            s8(&car_id)
+        ));
+    }
+    // F2: the review is of the car AS IT STANDS — still the review its
+    // review step stands on, at the head its hold reads now.
+    if !boss_jobs::car_release::verdict_stands(car, &run_id, "changes") {
+        return Err(format!(
+            "run {}'s review no longer stands on car {}'s review step (it names {}) — a \
+             newer review supersedes it; name that one",
+            s8(&run_id),
+            s8(&car_id),
+            boss_jobs::car_release::reviewer_of_record(car).map_or("no run".into(), s8)
+        ));
+    }
+    let held_at = boss_jobs::car_release::hold_sha(car).unwrap_or("");
+    if held_at.is_empty() {
+        return Err(format!(
+            "car {}'s review step holds it at no head — a rejection frees a car its review \
+             holds, at the head that review judged",
+            s8(&car_id)
+        ));
+    }
+    if let Some(green) = receipt_head(car).filter(|g| g != held_at) {
+        return Err(format!(
+            "car {}'s green vouches for {} and its review hold reads {} — the car is \
+             between heads; let its re-gate finish, then judge again",
+            s8(&car_id),
+            s8(&green),
+            s8(held_at)
+        ));
+    }
+    let reviewed_sha = record
+        .get("reviewed_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if boss_jobs::car_release::reviewed_head_matches(held_at, reviewed_sha) != Some(true) {
+        return Err(format!(
+            "run {} reviewed {}, and the car's head is {} — a review of another head is no \
+             rejection of the car as it stands",
+            s8(&run_id),
+            if reviewed_sha.is_empty() {
+                "no recorded head".into()
+            } else {
+                s8(reviewed_sha)
+            },
+            s8(held_at)
+        ));
+    }
+    if decision_id.is_empty() || decision_id == car_id || decision_id == run_id {
+        return Err(
+            "--decision names the packet that records the decision to withdraw the car — \
+             not the car itself, and not the review that judged it"
+                .into(),
+        );
+    }
+    let decided_by = judge_withdrawal_decision(car, decision)?;
+    let decided_at = car::find_step(decision, "decide", "Answer the question")
+        .and_then(|s| s.get("completed_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let findings = record
+        .get("findings_items")
+        .and_then(Value::as_array)
+        .map(|f| {
+            let blocking = f
+                .iter()
+                .filter(|i| i.get("severity").and_then(Value::as_str) == Some("blocking"))
+                .count();
+            format!(" ({blocking} of {} findings blocking)", f.len())
+        })
+        .unwrap_or_default();
+    let evidence = format!(
+        "rejected: review {} judged it `changes` at {}{findings}; withdrawn on decision {} \
+         (approval, decided by {decided_by} at {decided_at}): {reason}",
+        s8(&run_id),
+        s8(held_at),
+        s8(&decision_id),
+    );
+    Ok(Rejection {
+        review: run_id,
+        decision: decision_id,
+        decided_by,
+        head: held_at.to_string(),
+        reason: reason.to_string(),
+        evidence,
+    })
+}
+
+/// PURE: is `decision` an authorized, recorded withdrawal of `car`? The
+/// deciding actor when it is ([`judge_rejection`]'s THE DECISION; review
+/// 4cfc2534 F1), else the refusal naming the fact that failed.
+fn judge_withdrawal_decision(car: &Value, decision: &Value) -> Result<String, String> {
+    let s = |v: &Value, p: &str| {
+        v.pointer(p)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let id = s(decision, "/id");
+    let d8 = &id[..8.min(id.len())];
+    let car_id = s(car, "/id");
+    let kind = s(decision, "/kind");
+    if kind != "approval" {
+        return Err(format!(
+            "--decision {d8} is a {kind} packet, not an approval — a withdrawal is decided \
+             on an approval that asks it: `boss job file --kind approval --source car:<car>` \
+             with `action: {WITHDRAW_ACTION}` in its metadata, answered `approved`"
+        ));
+    }
+    let action = s(decision, "/metadata/action");
+    if action != WITHDRAW_ACTION {
+        return Err(format!(
+            "approval {d8} asks `{}`, not `{WITHDRAW_ACTION}` — an approval of something else \
+             withdraws nothing",
+            if action.is_empty() {
+                "none recorded"
+            } else {
+                &action
+            }
+        ));
+    }
+    let about = s(decision, "/metadata/source/id");
+    if about.is_empty() {
+        return Err(format!(
+            "approval {d8} names no car (`metadata.source`) — a withdrawal is bound to the \
+             car it withdraws"
+        ));
+    }
+    if about != car_id {
+        return Err(format!(
+            "approval {d8} is about car {}, not car {}",
+            &about[..8.min(about.len())],
+            &car_id[..8.min(car_id.len())]
+        ));
+    }
+    let status = s(decision, "/status");
+    if status != "closed" {
+        return Err(format!(
+            "approval {d8} is {status} — the decision has not been made"
+        ));
+    }
+    let outcome = s(decision, "/metadata/outcome");
+    if outcome != "approved" {
+        return Err(format!(
+            "approval {d8} closed `{outcome}` — only an approved withdrawal withdraws a car"
+        ));
+    }
+    let Some(decide) = car::find_step(decision, "decide", "Answer the question") else {
+        return Err(format!(
+            "approval {d8} has no decide step to read who decided"
+        ));
+    };
+    let step_status = s(decide, "/status");
+    if step_status != "completed" {
+        return Err(format!("approval {d8}'s decide step is {step_status}"));
+    }
+    let verdict = s(decide, "/metadata/verdict");
+    if verdict != "approved" {
+        return Err(format!("approval {d8} was answered `{verdict}`"));
+    }
+    let by = s(decide, "/completed_by");
+    if by.is_empty() {
+        return Err(format!(
+            "approval {d8}'s decide step was answered by no one on the record"
+        ));
+    }
+    if by.starts_with("automation:") || by.starts_with("rule:") {
+        return Err(format!(
+            "approval {d8} was answered by machinery ({by}) — a withdrawal is a decision, \
+             not a rule's"
+        ));
+    }
+    let asked_by = car::find_step(decision, "asked", "Asked").map(|a| s(a, "/completed_by"));
+    let askers = [
+        s(decision, "/metadata/requester"),
+        s(decision, "/metadata/opened_by"),
+        asked_by.unwrap_or_default(),
+    ];
+    if askers.contains(&by) {
+        return Err(format!(
+            "approval {d8} was answered by its own asker {by} — a question answered by who \
+             asked it decides nothing"
+        ));
+    }
+    let put_to = s(decide, "/assignee_id");
+    if !put_to.is_empty() && put_to != by {
+        return Err(format!(
+            "approval {d8}'s question was put to {put_to}, and {by} answered it"
+        ));
+    }
+    Ok(by)
+}
+
+/// PURE: the item note a CLOSED withdrawal owes, rebuilt from what the
+/// car itself recorded when it closed — its marker names the review, the
+/// decision, who decided and why — so the note never depends on the
+/// arguments of the call that writes it (review 4cfc2534 F3). `None` for a
+/// car with no item; a refusal for a car not closed through a recorded
+/// rejection.
+pub(crate) fn withdrawal_note(car: &Value) -> Result<Option<(String, Value)>, String> {
+    let id = car.get("id").and_then(Value::as_str).unwrap_or("");
+    let outcome = md(car, "outcome").unwrap_or("none");
+    let closed = car.get("status").and_then(Value::as_str) == Some("closed");
+    let (Some(review), Some(decision), true) = (
+        md(car, car_retire::REJECTED_BY_REVIEW),
+        md(car, car_retire::ABANDON_DECISION),
+        closed && outcome == car_retire::ABANDONED_SLUG,
+    ) else {
+        return Err(format!(
+            "car {} reads {} with outcome {outcome} and no recorded rejection — there is no \
+             withdrawal to note",
+            &id[..8.min(id.len())],
+            car.get("status").and_then(Value::as_str).unwrap_or("?"),
+        ));
+    };
+    let Some(item) = md(car, car::BACKLOG_ITEM).or_else(|| md(car, car::PARTIAL_ITEM)) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        item.to_string(),
+        serde_json::json!({ (ABANDONED_CAR): {
+            "car": id,
+            "branch": md(car, "branch"),
+            "review": review,
+            "decision": decision,
+            "decided_by": md(car, car_retire::ABANDON_DECIDED_BY),
+            "reason": md(car, car_retire::ABANDON_REASON),
+        }}),
+    )))
+}
+
+/// PURE: does `item` already carry the note for car `car_id`?
+fn noted(item: &Value, car_id: &str) -> bool {
+    item.pointer(&format!("/metadata/{ABANDONED_CAR}/car"))
+        .and_then(Value::as_str)
+        == Some(car_id)
+}
+
 // ----------------------------------------------------------------------
 // Git: reads only. Run in the working directory's clone, like `boss
 // merged`; every read that fails is a refusal, never a default.
@@ -995,11 +1349,22 @@ fn prove_carried(
     ))
 }
 
+/// `--rejected-by-review`: the review run, the decision packet and the
+/// reason (backlog 058719b6).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rejected<'a> {
+    pub review: &'a str,
+    pub decision: &'a str,
+    pub reason: &'a str,
+}
+
 /// `boss car retire`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn retire(
     given: &str,
     carried_by: Option<&str>,
     superseded_by: Option<&str>,
+    rejected: Option<Rejected<'_>>,
     other_item_why: Option<&str>,
     accept_replay: bool,
     accept_net_diff: bool,
@@ -1013,6 +1378,12 @@ pub(crate) async fn retire(
     } else {
         crate::identity::sign(&reqwest::Method::PATCH, "/api/jobs")?
     };
+    if let Some(r) = rejected {
+        if carried_by.is_some() || superseded_by.is_some() {
+            bail!("name exactly one of --carried-by, --superseded-by or --rejected-by-review");
+        }
+        return withdraw(&Http(&http), given, r, dry_run).await;
+    }
     let (twin, branch) = crate::rerail::find_car(&http, given).await?;
     let id = twin
         .get("id")
@@ -1060,7 +1431,7 @@ pub(crate) async fn retire(
                 evidence: proof.evidence,
             }
         }
-        _ => bail!("name exactly one of --carried-by or --superseded-by"),
+        _ => bail!("name exactly one of --carried-by, --superseded-by or --rejected-by-review"),
     };
     println!("  evidence: {}", evidence_of(&retirement));
     match &retired_head {
@@ -1151,11 +1522,344 @@ pub(crate) async fn retire(
     Ok(())
 }
 
+/// `boss car retire --rejected-by-review` through any [`Door`] (backlog
+/// 058719b6; review 4cfc2534).
+///
+/// The car is the one the review's own record names, and `given` must
+/// name it too. Every judgement — the review bound to the car's head, the
+/// decision an approved withdrawal of it — is made before the first
+/// write, and the plan binds the head again at the hold lift.
+///
+/// AN IDEMPOTENT CONTINUATION (F3). The item note is a separate write
+/// after the close, so an interruption or a refused note leaves a closed
+/// car with its note owed, and the close cannot be repeated. So when the
+/// car already reads CLOSED through a rejection recording THIS review
+/// and THIS decision, the same command writes nothing to the car: it
+/// reads the recorded abandonment back and writes only the item note it
+/// owes ([`withdrawal_note`]), or nothing when the item already carries
+/// it. A car closed any other way is refused.
+pub(crate) async fn withdraw(
+    door: &dyn Door,
+    given: &str,
+    r: Rejected<'_>,
+    dry_run: bool,
+) -> Result<()> {
+    let review = read_via(door, r.review)
+        .await
+        .with_context(|| format!("reading review run {}", r.review))?;
+    let run_id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(r.review)
+        .to_string();
+    let car_id = review
+        .pointer(&format!(
+            "/metadata/{}/car",
+            crate::review_verdict::REVIEW_KEY
+        ))
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "boss car retire: REFUSED — run {} records no review of a car; a rejection \
+                 names the run whose `boss review` verdict judged it",
+                &run_id[..8.min(run_id.len())]
+            )
+        })?
+        .to_string();
+    let twin = read_via(door, &car_id).await?;
+    let branch = md(&twin, "branch").unwrap_or("").to_string();
+    if given != branch && !(given.len() >= 8 && car_id.starts_with(given)) {
+        bail!(
+            "boss car retire: REFUSED — run {}'s review is of car {} ({branch}), not {given}",
+            &run_id[..8.min(run_id.len())],
+            &car_id[..8.min(car_id.len())]
+        );
+    }
+    println!(
+        "boss car retire: car {} ({branch})",
+        &car_id[..8.min(car_id.len())]
+    );
+    let decision = read_via(door, r.decision)
+        .await
+        .with_context(|| format!("reading decision packet {}", r.decision))?;
+    let decision_id = decision
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(r.decision);
+
+    let is_open = car::is_open(&twin);
+    if !is_open || car_retire::withdrawal_recorded(&twin) {
+        // The marker is the decision point. A retry after that write can
+        // finish only the withdrawal already on the car.
+        let recorded = (
+            md(&twin, car_retire::REJECTED_BY_REVIEW),
+            md(&twin, car_retire::ABANDON_DECISION),
+        );
+        if recorded != (Some(run_id.as_str()), Some(decision_id)) {
+            bail!(
+                "boss car retire: REFUSED — car {} is already closed or marked for abandonment (outcome {}), and not by a \
+                 withdrawal on review {} and decision {} — there is nothing left to retire",
+                &car_id[..8.min(car_id.len())],
+                md(&twin, "outcome").unwrap_or("none recorded"),
+                &run_id[..8.min(run_id.len())],
+                &decision_id[..8.min(decision_id.len())]
+            );
+        }
+        if is_open {
+            if dry_run {
+                println!(
+                    "boss car retire: DRY — would finish the recorded abandonment and note it on its item"
+                );
+                return Ok(());
+            }
+            let closed = complete_withdrawal(door, &car_id, &twin).await?;
+            return note_withdrawal(door, &closed, false).await;
+        }
+        println!(
+            "  car {} is already closed through `{}` by this withdrawal — continuing with \
+             what it owes its item, and writing nothing to the car",
+            &car_id[..8.min(car_id.len())],
+            car_retire::ABANDONED_SLUG
+        );
+        return note_withdrawal(door, &twin, dry_run).await;
+    }
+
+    let judged = judge_rejection(&twin, &review, &decision, r.reason)
+        .map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?;
+    let retirement = Retirement::Rejected {
+        review: judged.review,
+        decision: judged.decision,
+        decided_by: judged.decided_by,
+        head: judged.head,
+        reason: judged.reason,
+        evidence: judged.evidence,
+    };
+    println!("  evidence: {}", evidence_of(&retirement));
+    println!("  branch: {branch} is kept — no machine-proven head to release it at");
+    let slug = retirement.outcome_slug();
+    let writes = car_retire::retire_writes(&twin, &retirement)
+        .map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?;
+    let command = conditional_withdrawal(&twin, writes.marker)?;
+    if dry_run {
+        println!(
+            "boss car retire: DRY — would keep the hold, conditionally record {}, \
+             complete `{slug}`, and note the withdrawal on its item",
+            Value::Object(command.patch),
+        );
+        return Ok(());
+    }
+    door.send(
+        reqwest::Method::POST,
+        &format!("/api/jobs/{car_id}/metadata/conditional"),
+        Some(serde_json::to_value(command)?),
+    )
+    .await
+    .context("recording abandonment against the held head and review of record")?;
+    let marked = read_via(door, &car_id).await?;
+    if md(&marked, car_retire::REJECTED_BY_REVIEW) != Some(run_id.as_str())
+        || md(&marked, car_retire::ABANDON_DECISION) != Some(decision_id)
+    {
+        bail!("car {car_id}'s withdrawal write was answered, but the decision does not read back");
+    }
+    let closed = complete_withdrawal(door, &car_id, &marked).await?;
+    note_withdrawal(door, &closed, false).await?;
+    notes(&twin, &retirement, false);
+    Ok(())
+}
+
+/// Judge the open packet and its review step in the write that records the
+/// decision. The hold remains history on the car, including after closure.
+fn conditional_withdrawal(
+    car: &Value,
+    marker: Value,
+) -> Result<boss_jobs::conditional_metadata::Command> {
+    use boss_jobs::conditional_metadata::{Command, Expected, StepExpectation};
+
+    fn expectation(metadata: &Value, key: &str) -> (String, Expected) {
+        let value = metadata.get(key);
+        (
+            key.to_string(),
+            Expected {
+                present: value.is_some(),
+                value: value.cloned().unwrap_or(Value::Null),
+            },
+        )
+    }
+
+    let review = boss_jobs::car_release::review_step(car)
+        .context("withdrawal requires the held review step")?;
+    let review_metadata = &review["metadata"];
+    let metadata = &car["metadata"];
+    let Value::Object(mut patch) = marker else {
+        bail!("withdrawal requires a marker object");
+    };
+    // Readiness is a later write, after the terminal carries the evidence.
+    patch.remove(car_retire::ABANDONED_MARKER);
+    let mut keys = boss_jobs::car_release::release_write_expectation(car);
+    for key in [
+        boss_jobs::agent_runs::EDGE_KEY,
+        boss_jobs::step_release::KEY,
+        "pr_url",
+    ] {
+        keys.entry(key.to_string()).or_insert(Value::Null);
+    }
+    Ok(Command {
+        contract_version: 2,
+        idempotency_key: uuid::Uuid::new_v4(),
+        expected: [
+            "branch",
+            "train",
+            "merged",
+            car_retire::ABANDONED_MARKER,
+            car_retire::REJECTED_BY_REVIEW,
+            car_retire::ABANDON_DECISION,
+        ]
+        .into_iter()
+        .map(|key| expectation(metadata, key))
+        .collect(),
+        patch,
+        immutable_keys: Vec::new(),
+        guarded_keys: Vec::new(),
+        expected_step: Some(StepExpectation {
+            id: serde_json::from_value(review["id"].clone())?,
+            status: serde_json::from_value(review["status"].clone())?,
+            metadata: keys
+                .keys()
+                .map(|key| expectation(review_metadata, key))
+                .collect(),
+        }),
+    })
+}
+
+/// The decision already stands on the packet. A process that
+/// loses its answer can resume from them without touching the review hold.
+async fn complete_withdrawal(door: &dyn Door, car_id: &str, marked: &Value) -> Result<Value> {
+    if !car::is_open(marked) {
+        if md(marked, "outcome") != Some(car_retire::ABANDONED_SLUG) {
+            bail!("car {car_id} closed with a different outcome");
+        }
+        return Ok(marked.clone());
+    }
+    let terminal = car::find_step(marked, car_retire::ABANDONED_SLUG, "Abandoned")
+        .and_then(|step| step.get("id"))
+        .and_then(Value::as_str)
+        .context("the recorded withdrawal names no abandoned terminal step")?;
+    if !car::is_marked(marked, car_retire::ABANDONED_MARKER) {
+        let mut evidence = serde_json::Map::new();
+        for (source, target) in [
+            (car_retire::RETIRE_EVIDENCE, car_retire::EVIDENCE),
+            (
+                car_retire::REJECTED_BY_REVIEW,
+                car_retire::REJECTED_BY_REVIEW,
+            ),
+            (car_retire::ABANDON_DECISION, car_retire::ABANDON_DECISION),
+            (
+                car_retire::ABANDON_DECIDED_BY,
+                car_retire::ABANDON_DECIDED_BY,
+            ),
+            (car_retire::REJECTED_AT_HEAD, car_retire::REJECTED_AT_HEAD),
+            (car_retire::ABANDON_REASON, car_retire::ABANDON_REASON),
+        ] {
+            let value = md(marked, source)
+                .filter(|value| !value.trim().is_empty())
+                .with_context(|| format!("the recorded withdrawal lacks {source}"))?;
+            evidence.insert(target.to_string(), Value::String(value.to_string()));
+        }
+        door.send(
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{car_id}/steps/{terminal}/metadata"),
+            Some(Value::Object(evidence)),
+        )
+        .await
+        .context("the withdrawal decision stands, but the terminal evidence was not confirmed")?;
+        door.send(
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{car_id}/metadata"),
+            Some(serde_json::json!({(car_retire::ABANDONED_MARKER): "true"})),
+        )
+        .await
+        .context(
+            "the withdrawal decision and terminal evidence stand, but readiness was not confirmed",
+        )?;
+    }
+    let ready = read_via(door, car_id).await?;
+    if ready["status"] == "closed" && md(&ready, "outcome") == Some(car_retire::ABANDONED_SLUG) {
+        return Ok(ready);
+    }
+    let completion = door
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/jobs/{car_id}/steps/{terminal}"),
+            Some(serde_json::json!({"status": "completed"})),
+        )
+        .await;
+    let closed = read_via(door, car_id).await?;
+    if car::is_open(&closed) || md(&closed, "outcome") != Some(car_retire::ABANDONED_SLUG) {
+        completion.context("the abandonment decision stands, but its terminal did not complete")?;
+        bail!(
+            "car {car_id}'s decision stands, but its `abandoned` terminal does not read back closed"
+        );
+    }
+    Ok(closed)
+}
+
+/// Write the item note a closed withdrawal owes, read from the car's own
+/// record ([`withdrawal_note`]), unless the item already carries it, and
+/// confirm it by reading the item back. A failure says what already
+/// landed and that the same command finishes it (review 4cfc2534 F3).
+async fn note_withdrawal(door: &dyn Door, closed: &Value, dry_run: bool) -> Result<()> {
+    let car_id = closed.get("id").and_then(Value::as_str).unwrap_or("?");
+    let c8 = &car_id[..8.min(car_id.len())];
+    let Some((item, body)) =
+        withdrawal_note(closed).map_err(|e| anyhow!("boss car retire: REFUSED — {e}"))?
+    else {
+        println!("  car {c8} names no item — no note is owed");
+        return Ok(());
+    };
+    let i8 = &item[..8.min(item.len())];
+    let owed = |e: &str| {
+        format!(
+            "car {c8} IS closed through `{}` (read back), but its item {i8}'s note {e} — run \
+             the same `boss car retire` again: it writes nothing to the car and finishes the note",
+            car_retire::ABANDONED_SLUG
+        )
+    };
+    let current = read_via(door, &item)
+        .await
+        .with_context(|| owed("could not be judged: the item was not read"))?;
+    if noted(&current, car_id) {
+        println!("  item {i8} already carries the note for car {c8} — nothing owed");
+        return Ok(());
+    }
+    if dry_run {
+        println!("boss car retire: DRY — would merge {body} onto item {i8}");
+        return Ok(());
+    }
+    door.send(
+        reqwest::Method::PATCH,
+        &format!("/api/jobs/{item}/metadata"),
+        Some(body.clone()),
+    )
+    .await
+    .with_context(|| owed("was not written"))?;
+    let after = read_via(door, &item)
+        .await
+        .with_context(|| owed("was sent and not read back"))?;
+    if !noted(&after, car_id) {
+        bail!("{}", owed("was answered but does not read back"));
+    }
+    println!(
+        "  item {i8} annotated with {body} — it is not closed by this; its own triage closes it"
+    );
+    Ok(())
+}
+
 fn evidence_of(r: &Retirement) -> &str {
     match r {
-        Retirement::CarriedBy { evidence, .. } | Retirement::SupersededBy { evidence, .. } => {
-            evidence
-        }
+        Retirement::CarriedBy { evidence, .. }
+        | Retirement::SupersededBy { evidence, .. }
+        | Retirement::Rejected { evidence, .. } => evidence,
     }
 }
 
@@ -1207,8 +1911,8 @@ pub(crate) enum Judged {
 /// `job_id`'s step `step_id` only while that step's metadata still reads
 /// as `expect` under the write's row lock. Every client that decides a
 /// hold write on one read and sends it later writes through here —
-/// `boss rerail --finish` carrying a review hold to the refreshed head
-/// today; the strike release's lift of a red-train hold is the next.
+/// `boss rerail --finish` carrying a review hold to the refreshed head,
+/// the strike release's lift of a red-train hold (backlog df57ede3).
 /// The step race is answered as [`Judged::Moved`]; every other refusal
 /// is an error, as the plain door's.
 pub(crate) async fn patch_step_metadata_expecting(
@@ -1286,75 +1990,23 @@ pub(crate) async fn read_via(door: &dyn Door, id: &str) -> Result<Value> {
         .with_context(|| format!("car {id} read back empty"))
 }
 
-/// The judgement a retirement's hold clear carries: the release door's
-/// keys as `car_json` read them, with NO fold — the retirement's own
-/// unfold landed first, and any fold standing now is one it did not read
-/// (review 8d84d014 F2).
-pub(crate) fn held_as_judged(car_json: &Value) -> serde_json::Map<String, Value> {
-    let mut expect = boss_jobs::car_release::release_write_expectation(car_json);
-    expect.insert(boss_jobs::car_fold::FOLDED_INTO.into(), Value::Null);
-    expect
-}
-
-/// PURE: the judged write that puts back what a retirement took off
-/// `car_json`'s review step — the hold when `lifted`, and the fold its
-/// unfold ended — as `(review step, body, expect)`, or `None` when it took
-/// nothing. JUDGED on the step reading exactly as the retirement left it,
-/// so a fold or hold someone wrote since is never overwritten with this
-/// read's (review 8d84d014 F2: the first cut's put-back wrote the old fold
-/// unjudged and discarded its answer).
-pub(crate) fn put_back_write(
-    car_json: &Value,
-    w: &car_retire::RetireWrites,
-    lifted: bool,
-) -> Option<(String, Value, serde_json::Map<String, Value>)> {
-    let review_md = car::find_step(car_json, car::REVIEW_SLUG, car::REVIEW)
-        .and_then(|s| s.get("metadata"))
-        .unwrap_or(&Value::Null);
-    let as_read = |key: &str| review_md.get(key).cloned().unwrap_or(Value::Null);
-    let mut back = serde_json::Map::new();
-    let mut expect = serde_json::Map::new();
-    if lifted
-        && let Some(reason) = review_md.get("hold").and_then(Value::as_str)
-        && let Value::Object(hold) = crate::steps::hold_patch(review_md, reason)
-    {
-        back.extend(hold);
-        if let Value::Object(lift) = crate::steps::release_patch_body() {
-            for (key, left) in lift {
-                back.entry(key.clone()).or_insert_with(|| as_read(&key));
-                expect.insert(key, left);
-            }
-        }
-    }
-    if let Some(unfold) = &w.unfold
-        && let Value::Object(ended) = &unfold.body
-    {
-        for (key, left) in ended {
-            back.insert(key.clone(), as_read(key));
-            expect.insert(key.clone(), left.clone());
-        }
-    }
-    let review = w
-        .held_review
-        .clone()
-        .filter(|_| lifted)
-        .or_else(|| w.unfold.as_ref().map(|u| u.review_step.clone()))?;
-    (!back.is_empty()).then_some((review, Value::Object(back), expect))
-}
-
-/// Put back what the retirement took off, judged ([`put_back_write`]),
+/// Put back what the retirement took off, judged
+/// ([`car_retire::RetireWrites::put_back`], the one plan `boss car
+/// retire` shares with `jobs.retire_folded_cars`, backlog 6e6ab9ac (c)),
 /// and say what the record now holds — never "put back" unless it was.
+/// `lift` is the hold lift that landed, if one did.
 async fn put_back(
     door: &dyn Door,
     id: &str,
     car_json: &Value,
     w: &car_retire::RetireWrites,
-    lifted: bool,
+    lift: Option<&boss_jobs::car_fold::FoldWrites>,
 ) -> String {
-    let Some((review, body, expect)) = put_back_write(car_json, w, lifted) else {
+    let Some(back) = w.put_back(car_json, lift, car_retire::Retirer::Person) else {
         return "nothing was taken off its review step".into();
     };
-    match patch_step_metadata_expecting(door, id, &review, body, &expect).await {
+    match patch_step_metadata_expecting(door, id, &back.review_step, back.body, &back.expect).await
+    {
         Ok(Judged::Written) => "what it took off the review step (hold, fold) was put back".into(),
         Ok(Judged::Moved) => "what it took off the review step was NOT put back: the step \
              changed since this retirement wrote it, and its new state stands — read the packet"
@@ -1366,7 +2018,8 @@ async fn put_back(
     }
 }
 
-/// The writes, in `retire_writes`' order, then the read-back that is the
+/// The writes, in the plan's one order
+/// ([`car_retire::RetireWrites::in_order`]), then the read-back that is the
 /// only confirmation: a 204 is a claim, the closed packet is the fact.
 /// Shared with `boss prove --disproved` (08664157), whose writes are the
 /// same three in the same order; `verb` is who prints the confirmation.
@@ -1392,116 +2045,121 @@ pub(crate) async fn apply_via(
     slug: &str,
     verb: &str,
 ) -> Result<()> {
+    use car_retire::RetireWrite;
     use reqwest::Method;
-    door.send(
-        Method::PATCH,
-        &w.outcome.merge_path(id),
-        Some(w.outcome.metadata.clone()),
-    )
-    .await
-    .context("recording the evidence on the terminal")?;
-    // A folded car's hold is lifted by no release (design 2f75d67d Q1),
-    // so its retirement ends the fold first, on the record (6e6ab9ac) —
-    // ONLY the fold it read: the write is judged on that fold's keys, so a
-    // newer fold committed since is refused here and stands (review
-    // 8d84d014 F2).
-    if let Some(unfold) = &w.unfold {
-        match patch_step_metadata_expecting(
-            door,
-            id,
-            &unfold.review_step,
-            unfold.body.clone(),
-            &unfold.expect,
-        )
-        .await
-        // An answer that never came is no proof the write did not commit
-        // (review ecb0a95f N3): say what is known, and where to read the rest.
-        .context(
-            "ending the car's fold before its hold comes off (the evidence on the terminal \
-             landed; the fold's end may have landed — read the packet)",
-        )? {
-            Judged::Written => {}
-            Judged::Moved => bail!(
-                "car {id}'s fold changed since it was read — undone, or a newer fold committed — \
-                 so this retirement did not end it and nothing but the evidence on the `{slug}` \
-                 terminal was written. Read the packet, then retire again (review 8d84d014 F2)."
-            ),
-        }
-    }
-    let held = w.held_review.as_deref();
-    if let Some(review) = held {
-        // Judged on the hold as read and on there being NO fold — the one
-        // just ended, or none — so a fold committed after the read keeps
-        // its hold (review 8d84d014 F2).
-        let expect = held_as_judged(car_json);
-        match patch_step_metadata_expecting(
-            door,
-            id,
-            review,
-            crate::steps::release_patch_body(),
-            &expect,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "releasing the hold (the evidence on the terminal landed{}; the release may have \
-                 landed — read the packet)",
-                if w.unfold.is_some() {
-                    " and the fold it read was ended"
-                } else {
-                    ""
+    // What a refusal after the fold's end says of it.
+    let fold_ended = if w.unfold.is_some() {
+        " and the fold it read was ended"
+    } else {
+        ""
+    };
+    let mut lifted = None;
+    // The order is the plan's, shared with `jobs.retire_folded_cars`
+    // (6e6ab9ac (c)); what each failure means to a person is said here.
+    for write in w.in_order(car_json, car_retire::Retirer::Person) {
+        match write {
+            RetireWrite::Evidence(outcome) => {
+                door.send(
+                    Method::PATCH,
+                    &outcome.merge_path(id),
+                    Some(outcome.metadata.clone()),
+                )
+                .await
+                .context("recording the evidence on the terminal")?;
+            }
+            // A folded car's hold is lifted by no release (design 2f75d67d
+            // Q1), so its retirement ends the fold first, on the record
+            // (6e6ab9ac) — ONLY the fold it read: the write is judged on
+            // that fold's keys, so a newer fold committed since is refused
+            // here and stands (review 8d84d014 F2).
+            RetireWrite::Unfold(unfold) => {
+                match patch_step_metadata_expecting(
+                    door,
+                    id,
+                    &unfold.review_step,
+                    unfold.body,
+                    &unfold.expect,
+                )
+                .await
+                // An answer that never came is no proof the write did not
+                // commit (review ecb0a95f N3): say what is known, and where
+                // to read the rest.
+                .context(
+                    "ending the car's fold before its hold comes off (the evidence on the \
+                     terminal landed; the fold's end may have landed — read the packet)",
+                )? {
+                    Judged::Written => {}
+                    Judged::Moved => bail!(
+                        "car {id}'s fold changed since it was read — undone, or a newer fold \
+                         committed — so this retirement did not end it and nothing but the \
+                         evidence on the `{slug}` terminal was written. Read the packet, then \
+                         retire again (review 8d84d014 F2)."
+                    ),
                 }
-            )
-        })? {
-            Judged::Written => {}
-            Judged::Moved => {
-                let back = put_back(door, id, car_json, w, false).await;
-                bail!(
-                    "car {id}'s hold or fold changed since it was read, so its hold was not \
-                     lifted. The evidence on the `{slug}` terminal landed{}; {back}. Read the \
-                     packet, then retire again.",
-                    if w.unfold.is_some() {
-                        " and the fold it read was ended"
-                    } else {
-                        ""
+            }
+            // Judged on the hold as read and on there being NO fold — the
+            // one just ended, or none — so a fold committed after the read
+            // keeps its hold (review 8d84d014 F2).
+            RetireWrite::LiftHold(lift) => {
+                match patch_step_metadata_expecting(
+                    door,
+                    id,
+                    &lift.review_step,
+                    lift.body.clone(),
+                    &lift.expect,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "releasing the hold (the evidence on the terminal landed{fold_ended}; \
+                         the release may have landed — read the packet)"
+                    )
+                })? {
+                    Judged::Written => lifted = Some(lift),
+                    Judged::Moved => {
+                        let back = put_back(door, id, car_json, w, None).await;
+                        bail!(
+                            "car {id}'s hold or fold changed since it was read, so its hold was \
+                             not lifted. The evidence on the `{slug}` terminal \
+                             landed{fold_ended}; {back}. Read the packet, then retire again."
+                        );
                     }
-                );
+                }
+            }
+            RetireWrite::Marker(marker) => {
+                if let Err(e) = door
+                    .send(
+                        Method::PATCH,
+                        &format!("/api/jobs/{id}/metadata"),
+                        Some(marker.clone()),
+                    )
+                    .await
+                {
+                    // Put the brake back on: a released duplicate with no
+                    // terminal would board the next train and red it on an
+                    // empty diff.
+                    let back = put_back(door, id, car_json, w, lifted.as_ref()).await;
+                    return Err(e.context(format!("setting the terminal's marker ({back})")));
+                }
+            }
+            // The marker readied the terminal; the dispatcher completes a
+            // ready outcome on its own, so it may already be done. Complete
+            // it here only if it is not — and judge by the read-back below
+            // either way.
+            RetireWrite::Complete(outcome) => {
+                if !w.completed(&read_via(door, id).await?)
+                    && let Err(e) = door
+                        .send(
+                            Method::PUT,
+                            &outcome.status_path(id),
+                            Some(outcome.status_body.clone()),
+                        )
+                        .await
+                {
+                    println!("  completing `{slug}` answered {e} — reading the car to see who did");
+                }
             }
         }
-    }
-    if let Err(e) = door
-        .send(
-            Method::PATCH,
-            &format!("/api/jobs/{id}/metadata"),
-            Some(w.marker.clone()),
-        )
-        .await
-    {
-        // Put the brake back on: a released duplicate with no terminal
-        // would board the next train and red it on an empty diff.
-        let back = put_back(door, id, car_json, w, held.is_some()).await;
-        return Err(e.context(format!("setting the terminal's marker ({back})")));
-    }
-    // The marker readied the terminal; the dispatcher completes a ready
-    // outcome on its own, so it may already be done. Complete it here
-    // only if it is not — and judge by the read-back either way.
-    let marked = read_via(door, id).await?;
-    let done = |c: &Value| {
-        car::find_step(c, slug, "")
-            .and_then(|s| s.get("status"))
-            .and_then(Value::as_str)
-            == Some("completed")
-    };
-    if !done(&marked)
-        && let Err(e) = door
-            .send(
-                Method::PUT,
-                &w.outcome.status_path(id),
-                Some(w.outcome.status_body.clone()),
-            )
-            .await
-    {
-        println!("  completing `{slug}` answered {e} — reading the car to see who did");
     }
     let after = read_via(door, id).await?;
     let outcome = after.pointer("/metadata/outcome").and_then(Value::as_str);
@@ -1516,7 +2174,7 @@ pub(crate) async fn apply_via(
     println!(
         "{verb}: car {} closed through `{slug}`{} — confirmed by reading it back",
         &id[..8.min(id.len())],
-        if held.is_some() {
+        if lifted.is_some() {
             ", hold released"
         } else {
             ""
@@ -1544,7 +2202,19 @@ fn notes(c: &Value, r: &Retirement, cross_item: bool) {
                 "  note: item {} rides on with the successor.",
                 &item[..8.min(item.len())]
             ),
+            Retirement::Rejected { .. } => {}
         }
+    }
+    // A rejected car's item may be either edge; the annotation above
+    // named it. It stays open for another approach or its own triage.
+    if let Retirement::Rejected { .. } = r
+        && let Some(item) = md(c, car::BACKLOG_ITEM).or_else(|| md(c, car::PARTIAL_ITEM))
+    {
+        println!(
+            "  note: item {} stays OPEN — a rejected approach answers nothing. Its next car, \
+             or its own triage, closes it.",
+            &item[..8.min(item.len())]
+        );
     }
 }
 
@@ -1605,11 +2275,22 @@ pub(crate) mod tests {
         assert_eq!(unfold.expect[FOLDED_INTO], json!(carrier));
         assert_eq!(unfold.expect[FOLD_CLAIM], json!("t1"));
 
-        let cleared = held_as_judged(&car);
+        // The person's lift, from the plan it shares with the machine
+        // (backlog 6e6ab9ac (c)): the release door's own body, judged on
+        // the hold as read and on NO fold.
+        let lift = w
+            .hold_lift(&car, car_retire::Retirer::Person)
+            .expect("a held car's hold is lifted");
+        assert_eq!(lift.review_step, "s-review");
+        assert_eq!(lift.body, crate::steps::release_patch_body());
+        let cleared = &lift.expect;
         assert_eq!(cleared["hold"], json!("folded into car a4d3f84e"));
         assert_eq!(cleared[FOLDED_INTO], Value::Null, "{cleared:?}");
 
-        let (review, body, expect) = put_back_write(&car, &w, true).unwrap();
+        let back = w
+            .put_back(&car, Some(&lift), car_retire::Retirer::Person)
+            .unwrap();
+        let (review, body, expect) = (back.review_step, back.body, back.expect);
         assert_eq!(review, "s-review");
         assert_eq!(body["hold"], json!("folded into car a4d3f84e"));
         assert_eq!(body[FOLDED_INTO], json!(carrier));
@@ -1620,8 +2301,8 @@ pub(crate) mod tests {
         }
         assert_eq!(expect[UNFOLDED], unfold.body[UNFOLDED]);
         // Only the fold, when the hold was never lifted.
-        let (_, body, expect) = put_back_write(&car, &w, false).unwrap();
-        assert!(body.get("hold").is_none() && !expect.contains_key("hold"));
+        let back = w.put_back(&car, None, car_retire::Retirer::Person).unwrap();
+        assert!(back.body.get("hold").is_none() && !back.expect.contains_key("hold"));
     }
 
     /// THE FOUR CARS' SHAPES, MEASURED 2026-09-24. One commit whose
@@ -2362,5 +3043,513 @@ pub(crate) mod tests {
 
         // A ref that is not there is an error, never a verdict.
         assert!(whole_tree(repo, &main, "0000000000000000000000000000000000000000").is_err());
+    }
+
+    const CAR: &str = "4efa1607-aa75-4247-a598-89ae68be6e56";
+    const RUN: &str = "1e70e4e6-a2da-40e5-9c37-daeffb395833";
+    const DECISION: &str = "26da759c-f8e7-4518-bd75-7aee5a20b2f5";
+    const ITEM: &str = "a053a052-12bc-429a-b0c5-68bce7857151";
+    const REVIEWED: &str = "d3e3a5e61e26117152ebf60837ac2c9c90e797fd";
+    const REPAIRED: &str = "0f4a90faae1569584476e8f283ff4b3a8005511e";
+
+    /// Car 4efa1607 and its review as the record held them on 2026-12-13:
+    /// held at review at the head its reviewer read, a partial item, and a
+    /// reviewer run whose recorded verdict on this car is `changes` with
+    /// three blocking findings. The decision is the approval the record
+    /// lacked that day (review 4cfc2534 F1): one bound to this car, asking
+    /// to withdraw it, answered `approved` by the person it was put to.
+    fn rejected_shape() -> (Value, Value, Value) {
+        let mut car = open_car(
+            CAR,
+            "fix/the-gate-refuses-a-commit-signed-as-another-seat",
+            Some(("partial_item", ITEM)),
+        );
+        car["metadata"]["built_by"] = json!("agent-claude");
+        car["steps"] = json!([
+            {"id": "s-review", "spec_slug": "review", "title": "Review", "status": "active",
+             "metadata": {"hold": "trust-boundary car: waits for its adversarial review",
+                          "hold_sha": REVIEWED, "agent_run": RUN}},
+            {"id": "s-abandoned", "spec_slug": "abandoned", "title": "Abandoned",
+             "status": "pending"},
+        ]);
+        let review = json!({"id": RUN, "kind": "agent-run", "metadata": {"review": {
+            "car": CAR,
+            "branch": "fix/the-gate-refuses-a-commit-signed-as-another-seat",
+            "reviewed_sha": REVIEWED,
+            "verdict": "changes",
+            "findings_items": [
+                {"id": "F1", "severity": "blocking"}, {"id": "F2", "severity": "blocking"},
+                {"id": "F3", "severity": "blocking"}, {"id": "F4", "severity": "advisory"},
+            ],
+        }}});
+        let decision = json!({"id": DECISION, "kind": "approval", "status": "closed",
+        "title": "Withdraw car 4efa1607?",
+        "metadata": {"outcome": "approved", "action": "withdraw-car",
+                     "source": {"kind": "car", "id": CAR},
+                     "requester": "agent-claude-b", "opened_by": "agent-claude-b"},
+        "steps": [
+            {"id": "d-asked", "spec_slug": "asked", "title": "Asked",
+             "status": "completed", "completed_by": "agent-claude-b"},
+            {"id": "d-decide", "spec_slug": "decide", "title": "Answer the question",
+             "status": "completed", "completed_by": "emp-david",
+             "completed_at": "2026-12-13T01:20:00Z", "assignee_id": "emp-david",
+             "metadata": {"verdict": "approved", "answer": "Yes"}},
+        ]});
+        (car, review, decision)
+    }
+
+    /// REVIEW 4cfc2534 F1: the decision is READ for what it decided. A
+    /// packet that merely exists (the open backlog item the first cut
+    /// accepted), an approval of something else, about another car, not
+    /// yet or not `approved`, or answered by its own asker or by
+    /// machinery, decides no withdrawal — each refused, naming why.
+    #[test]
+    fn a_decision_that_is_not_an_approved_withdrawal_of_this_car_is_refused() {
+        let (car, review, decision) = rejected_shape();
+        let why = "withdrawn";
+        type Edit = fn(&mut Value);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("not an approval", |d| {
+                *d = json!({"id": DECISION, "kind": "backlog-item", "status": "open",
+                    "title": "No door abandons a held car whose approach was rejected"})
+            }),
+            ("asks `release`", |d| {
+                d["metadata"]["action"] = json!("release")
+            }),
+            ("asks `none recorded`", |d| {
+                d["metadata"].as_object_mut().unwrap().remove("action");
+            }),
+            ("about car c1da9891", |d| {
+                d["metadata"]["source"]["id"] = json!("c1da9891-0000-0000-0000-000000000000")
+            }),
+            ("names no car", |d| {
+                d["metadata"].as_object_mut().unwrap().remove("source");
+            }),
+            ("is open", |d| d["status"] = json!("open")),
+            ("closed `declined`", |d| {
+                d["metadata"]["outcome"] = json!("declined")
+            }),
+            ("answered `declined`", |d| {
+                d["steps"][1]["metadata"]["verdict"] = json!("declined")
+            }),
+            ("decide step is active", |d| {
+                d["steps"][1]["status"] = json!("active")
+            }),
+            ("answered by no one", |d| {
+                d["steps"][1]["completed_by"] = Value::Null
+            }),
+            ("by machinery", |d| {
+                d["steps"][1]["completed_by"] = json!("automation:rule:complete-marker");
+                d["steps"][1]["assignee_id"] = Value::Null;
+            }),
+            ("its own asker", |d| {
+                d["steps"][1]["completed_by"] = json!("agent-claude-b");
+                d["steps"][1]["assignee_id"] = Value::Null;
+            }),
+            ("put to emp-david", |d| {
+                d["steps"][1]["completed_by"] = json!("agent-codex")
+            }),
+        ];
+        for (want, edit) in cases {
+            let mut d = decision.clone();
+            edit(&mut d);
+            let e = judge_rejection(&car, &review, &d, why).expect_err(want);
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    /// REVIEW 4cfc2534 F2: a repaired car keeps its id while its head
+    /// moves, and its review hold follows the head. A `changes` review of
+    /// the OLD head is superseded — refused; so is a review the car's
+    /// review step no longer stands on (a newer reviewer dispatched).
+    #[test]
+    fn a_review_of_another_head_or_a_superseded_review_is_refused() {
+        let (car, review, decision) = rejected_shape();
+        let mut repaired = car.clone();
+        repaired["steps"][0]["metadata"]["hold_sha"] = json!(REPAIRED);
+        let e = judge_rejection(&repaired, &review, &decision, "withdrawn").unwrap_err();
+        assert!(e.contains("reviewed d3e3a5e6"), "{e}");
+        assert!(e.contains("head is 0f4a90fa"), "{e}");
+
+        let mut rereviewed = car.clone();
+        rereviewed["steps"][0]["metadata"]["agent_run"] =
+            json!("9b1c2d3e-0000-0000-0000-000000000000");
+        let e = judge_rejection(&rereviewed, &review, &decision, "withdrawn").unwrap_err();
+        assert!(e.contains("no longer stands"), "{e}");
+
+        let mut unheld = car.clone();
+        unheld["steps"][0]["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hold_sha");
+        let e = judge_rejection(&unheld, &review, &decision, "withdrawn").unwrap_err();
+        assert!(e.contains("no head"), "{e}");
+    }
+
+    /// 058719b6: a rejection names the review that judged the car
+    /// `changes` and the decision packet that withdrew it, and both are
+    /// READ — the review's own record must judge THIS car `changes` — so
+    /// the terminal carries references the machine can look up, not a
+    /// relayed sentence. The car's item stays open, annotated.
+    #[test]
+    fn a_rejection_is_a_changes_review_of_this_car_and_a_recorded_decision() {
+        let (car, review, decision) = rejected_shape();
+        let why = "approach withdrawn; the root fix is the pod's git config";
+        let r = judge_rejection(&car, &review, &decision, why).unwrap();
+        for part in [
+            "review 1e70e4e6",
+            "`changes`",
+            "d3e3a5e6",
+            "3 of 4 findings blocking",
+            "decision 26da759c",
+            "decided by emp-david at 2026-12-13T01:20:00Z",
+            why,
+        ] {
+            assert!(r.evidence.contains(part), "{part}: {}", r.evidence);
+        }
+        // Who decided is read off the approval, and the head is the one
+        // the review judged and the hold reads (review 4cfc2534 F1, F2).
+        assert_eq!(r.decided_by, "emp-david");
+        assert_eq!(r.head, REVIEWED);
+        assert_eq!(r.reason, why);
+        // The plan built from it is bound to that head.
+        let plan = car_retire::retire_writes(
+            &car,
+            &Retirement::Rejected {
+                review: r.review,
+                decision: r.decision,
+                decided_by: r.decided_by,
+                head: r.head,
+                reason: r.reason,
+                evidence: r.evidence,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.marker["abandon_decided_by"], "emp-david");
+    }
+
+    /// The car as the plan leaves it once it closed: the recorded
+    /// abandonment every note is rebuilt from.
+    fn withdrawn_car() -> Value {
+        let (mut car, _, _) = rejected_shape();
+        car["status"] = json!("closed");
+        let md = car["metadata"].as_object_mut().unwrap();
+        for (k, v) in [
+            ("outcome", "abandoned"),
+            ("abandoned", "true"),
+            ("rejected_by_review", RUN),
+            ("abandon_decision", DECISION),
+            ("abandon_decided_by", "emp-david"),
+            ("rejected_at_head", REVIEWED),
+            ("abandon_reason", "withdrawn"),
+        ] {
+            md.insert(k.into(), json!(v));
+        }
+        car
+    }
+
+    /// The item note is read from the car's own record, never from the
+    /// call that writes it, so a continuation writes the same note the
+    /// first pass would have (review 4cfc2534 F3).
+    #[test]
+    fn the_item_note_is_rebuilt_from_the_recorded_abandonment() {
+        let (item, body) = withdrawal_note(&withdrawn_car()).unwrap().unwrap();
+        assert_eq!(item, ITEM);
+        assert_eq!(
+            body,
+            json!({"abandoned_car": {
+                "car": CAR,
+                "branch": "fix/the-gate-refuses-a-commit-signed-as-another-seat",
+                "review": RUN,
+                "decision": DECISION,
+                "decided_by": "emp-david",
+                "reason": "withdrawn",
+            }})
+        );
+        let mut itemless = withdrawn_car();
+        itemless["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_item");
+        assert_eq!(withdrawal_note(&itemless), Ok(None));
+        // An open car, or one closed some other way, owes no such note.
+        let (open, _, _) = rejected_shape();
+        assert!(withdrawal_note(&open).is_err());
+        let mut superseded = withdrawn_car();
+        superseded["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rejected_by_review");
+        assert!(withdrawal_note(&superseded).is_err());
+    }
+
+    /// A fake jobs API: GETs answered from `rows`, every other call
+    /// recorded; an item-metadata merge is applied to the item, so it
+    /// reads back as the merge door would leave it.
+    struct Rows {
+        rows: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+        writes: std::sync::Mutex<Vec<(reqwest::Method, String)>>,
+        refuse_item_note: bool,
+    }
+
+    impl Rows {
+        fn new(rows: &[&Value]) -> Self {
+            Self {
+                rows: std::sync::Mutex::new(
+                    rows.iter()
+                        .map(|r| (r["id"].as_str().unwrap().to_string(), (*r).clone()))
+                        .collect(),
+                ),
+                writes: std::sync::Mutex::new(Vec::new()),
+                refuse_item_note: false,
+            }
+        }
+        fn writes(&self) -> Vec<(reqwest::Method, String)> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Door for Rows {
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<Option<Value>> {
+            let id = path
+                .strip_prefix("/api/jobs/")
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if method == reqwest::Method::GET {
+                return self
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("404 no packet {id}"));
+            }
+            self.writes.lock().unwrap().push((method, path.to_string()));
+            if path == format!("/api/jobs/{ITEM}/metadata") {
+                if self.refuse_item_note {
+                    bail!("503 the jobs API is restarting");
+                }
+                let mut rows = self.rows.lock().unwrap();
+                let item = rows.get_mut(ITEM).unwrap();
+                for (k, v) in body.unwrap().as_object().unwrap() {
+                    item["metadata"][k] = v.clone();
+                }
+            }
+            Ok(None)
+        }
+
+        async fn send_expecting(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            _body: Option<Value>,
+            _expect: &serde_json::Map<String, Value>,
+        ) -> Result<Option<Value>> {
+            self.writes.lock().unwrap().push((method, path.to_string()));
+            Ok(None)
+        }
+    }
+
+    fn item_row() -> Value {
+        json!({"id": ITEM, "kind": "backlog-item", "status": "open", "metadata": {}})
+    }
+
+    fn withdrawal(reason: &str) -> Rejected<'_> {
+        Rejected {
+            review: RUN,
+            decision: DECISION,
+            reason,
+        }
+    }
+
+    const BRANCH: &str = "fix/the-gate-refuses-a-commit-signed-as-another-seat";
+
+    #[tokio::test]
+    async fn withdrawal_starts_with_a_conditional_marker_and_never_clears_the_hold() {
+        let (mut car, review, decision) = rejected_shape();
+        car["steps"][0]["id"] = json!("d08da973-e281-4039-bce7-2a1913f13ccd");
+        let door = Rows::new(&[&car, &review, &decision]);
+        // The stub leaves the car open and the close read-back fails.
+        let _ = withdraw(&door, BRANCH, withdrawal("withdrawn"), false).await;
+        let writes = door.writes();
+        assert_eq!(
+            writes.first(),
+            Some(&(
+                reqwest::Method::POST,
+                format!("/api/jobs/{CAR}/metadata/conditional")
+            )),
+        );
+        assert!(
+            writes.iter().all(|(_, path)| !path.ends_with("/metadata")),
+            "withdrawal must keep the hold while the terminal can still be pending: {writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_withdrawal_resumes_at_the_terminal_without_rejudging_the_review() {
+        let (_, review, decision) = rejected_shape();
+        let mut accepted = withdrawn_car();
+        accepted["status"] = json!("open");
+        accepted["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("abandoned");
+        accepted["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("outcome");
+        accepted["metadata"]["retire_evidence"] = json!("decision had already been recorded");
+        accepted["steps"][0]["metadata"]["agent_run"] = json!("a different review run");
+        let door = Rows::new(&[&accepted, &review, &decision]);
+        withdraw(&door, BRANCH, withdrawal("unchanged"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            door.writes(),
+            vec![
+                (
+                    reqwest::Method::PATCH,
+                    format!("/api/jobs/{CAR}/steps/s-abandoned/metadata")
+                ),
+                (reqwest::Method::PATCH, format!("/api/jobs/{CAR}/metadata")),
+                (
+                    reqwest::Method::PUT,
+                    format!("/api/jobs/{CAR}/steps/s-abandoned")
+                ),
+            ],
+        );
+    }
+
+    /// REVIEW 4cfc2534 F1 and F2 through the door: an unbound decision
+    /// and a review of the car's old head are refused BEFORE any write —
+    /// the car is left exactly as it was read.
+    #[tokio::test]
+    async fn an_unbound_decision_or_a_superseded_review_writes_nothing() {
+        let (car, review, mut decision) = rejected_shape();
+        decision["metadata"]["source"]["id"] = json!("c1da9891-0000-0000-0000-000000000000");
+        let door = Rows::new(&[&car, &review, &decision, &item_row()]);
+        let e = withdraw(&door, BRANCH, withdrawal("withdrawn"), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("about car c1da9891"), "{e:#}");
+        assert!(door.writes().is_empty(), "{:?}", door.writes());
+
+        let (mut repaired, review, decision) = rejected_shape();
+        repaired["steps"][0]["metadata"]["hold_sha"] = json!(REPAIRED);
+        let door = Rows::new(&[&repaired, &review, &decision, &item_row()]);
+        let e = withdraw(&door, BRANCH, withdrawal("withdrawn"), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("head is 0f4a90fa"), "{e:#}");
+        assert!(door.writes().is_empty(), "{:?}", door.writes());
+
+        // A car the review did not judge is not the one named.
+        let (car, review, decision) = rejected_shape();
+        let door = Rows::new(&[&car, &review, &decision]);
+        let e = withdraw(&door, "fix/another-car", withdrawal("withdrawn"), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not fix/another-car"), "{e:#}");
+        assert!(door.writes().is_empty());
+    }
+
+    /// REVIEW 4cfc2534 F3: the car closed and its item note was lost
+    /// (refused, or the process stopped between the two writes). The SAME
+    /// command again writes nothing to the car — it reads the recorded
+    /// abandonment back and writes only the note — and once the item
+    /// carries the note, it writes nothing at all.
+    #[tokio::test]
+    async fn a_closed_withdrawal_recovers_its_item_note_without_closing_again() {
+        let (_, review, decision) = rejected_shape();
+        let closed = withdrawn_car();
+        let mut door = Rows::new(&[&closed, &review, &decision, &item_row()]);
+
+        // The note refused: the car stays closed, the error says so and
+        // names the command that finishes it.
+        door.refuse_item_note = true;
+        let e = withdraw(&door, BRANCH, withdrawal("withdrawn"), false)
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("IS closed"), "{e}");
+        assert!(e.contains("run the same `boss car retire` again"), "{e}");
+
+        door.refuse_item_note = false;
+        door.writes.lock().unwrap().clear();
+        // A different reason on the retry changes nothing: the note is the
+        // record's.
+        withdraw(&door, BRANCH, withdrawal("typed differently"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            door.writes(),
+            vec![(reqwest::Method::PATCH, format!("/api/jobs/{ITEM}/metadata"))]
+        );
+        let item = door.rows.lock().unwrap()[ITEM].clone();
+        assert_eq!(item["metadata"]["abandoned_car"]["car"], CAR);
+        assert_eq!(item["metadata"]["abandoned_car"]["reason"], "withdrawn");
+        assert_eq!(item["metadata"]["abandoned_car"]["decided_by"], "emp-david");
+
+        // Noted: the same command again writes nothing.
+        door.writes.lock().unwrap().clear();
+        withdraw(&door, &CAR[..8], withdrawal("withdrawn"), false)
+            .await
+            .unwrap();
+        assert!(door.writes().is_empty(), "{:?}", door.writes());
+
+        // A car closed some other way is refused, and nothing is written.
+        let mut other = withdrawn_car();
+        other["metadata"]["abandon_decision"] = json!("5e1f0000-0000-0000-0000-000000000000");
+        let door = Rows::new(&[&other, &review, &decision, &item_row()]);
+        let e = withdraw(&door, BRANCH, withdrawal("withdrawn"), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("already closed"), "{e:#}");
+        assert!(door.writes().is_empty());
+    }
+
+    /// Each refusal names why: a release is no rejection, another car's
+    /// review is not this one's, a run with no recorded review judged
+    /// nothing, the decision is neither the car nor its review, and a
+    /// blank or unbounded reason is refused.
+    #[test]
+    fn a_rejection_without_its_review_decision_or_reason_is_refused() {
+        let (car, review, decision) = rejected_shape();
+        let why = "withdrawn";
+
+        let mut released = review.clone();
+        released["metadata"]["review"]["verdict"] = json!("release");
+        let e = judge_rejection(&car, &released, &decision, why).unwrap_err();
+        assert!(e.contains("`release`"), "{e}");
+
+        let mut other = review.clone();
+        other["metadata"]["review"]["car"] = json!("c1da9891-0000-0000-0000-000000000000");
+        let e = judge_rejection(&car, &other, &decision, why).unwrap_err();
+        assert!(e.contains("car c1da9891"), "{e}");
+
+        let none = json!({"id": RUN, "kind": "agent-run", "metadata": {}});
+        let e = judge_rejection(&car, &none, &decision, why).unwrap_err();
+        assert!(e.contains("records no review"), "{e}");
+
+        for same in [&car, &review] {
+            let e = judge_rejection(&car, &review, same, why).unwrap_err();
+            assert!(e.contains("--decision"), "{e}");
+        }
+
+        let e = judge_rejection(&car, &review, &decision, "  ").unwrap_err();
+        assert!(e.contains("--reason"), "{e}");
+        let long = "x".repeat(boss_jobs::flags::MAX_WHY_BYTES + 1);
+        let e = judge_rejection(&car, &review, &decision, &long).unwrap_err();
+        assert!(e.contains("bytes"), "{e}");
     }
 }

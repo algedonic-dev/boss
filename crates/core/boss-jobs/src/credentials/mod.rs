@@ -54,6 +54,7 @@
 //! door, the same shape as `delivery` and `cadence`.
 
 pub mod broker_stage;
+pub mod generation;
 pub mod http;
 pub mod in_memory;
 pub mod port;
@@ -66,6 +67,35 @@ pub mod runner_delivery;
 pub mod seed;
 pub mod types;
 
+/// Stable identifier for a minted, high-entropy credential, over its exact bytes.
+pub fn credential_fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(value.as_bytes());
+    format!("sha256:{}", hex::encode(&digest[..6]))
+}
+
+pub fn valid_credential_fingerprint(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 12
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// During rollout, require at least one identifier. When both are recorded,
+/// each must name the same credential; an invalid one cannot be ignored.
+pub fn credential_identity_matches(
+    value: &str,
+    last_eight: Option<&str>,
+    fingerprint: Option<&str>,
+) -> bool {
+    (last_eight.is_some() || fingerprint.is_some())
+        && last_eight.is_none_or(|suffix| suffix.len() == 8 && value.ends_with(suffix))
+        && fingerprint.is_none_or(|fingerprint| fingerprint == credential_fingerprint(value))
+}
+
 pub use in_memory::InMemoryCredentials;
 pub use port::{CredentialsError, CredentialsRegistry, declared_event, retired_event, retired_id};
 #[cfg(feature = "postgres")]
@@ -75,3 +105,33 @@ pub use types::{
     CredentialBatch, CredentialInput, CredentialRow, CredentialsBatchOutcome, Retirement,
     RotationPhase, validate_credential,
 };
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn shell_and_rust_fingerprints_agree_on_the_exact_bytes() {
+        let helper = boss_testing::repo_root().join("infra/lib/credential-fingerprint.sh");
+        for value in [
+            "fake-runner-generation-installed-on-forge",
+            "sample-fixture-12345678\n",
+            "fixture--with a space ",
+        ] {
+            let output = std::process::Command::new("bash")
+                .args(["-ec", ". \"$1\"; fingerprint \"$2\"", "fingerprint-test"])
+                .arg(&helper)
+                .arg(value)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let observed = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(observed, credential_fingerprint(value));
+            assert!(valid_credential_fingerprint(&observed));
+        }
+        assert_eq!(
+            credential_fingerprint("fake-runner-generation-installed-on-forge"),
+            "sha256:a587538bff85"
+        );
+    }
+}

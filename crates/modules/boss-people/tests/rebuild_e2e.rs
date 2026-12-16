@@ -115,6 +115,7 @@ fn fixture(
         status: Some("active".to_string()),
         certifications: certs,
         annual_salary_cents: Some(8_500_000),
+        stations: None,
     }
 }
 

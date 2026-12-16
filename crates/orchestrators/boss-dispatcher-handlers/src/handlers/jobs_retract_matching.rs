@@ -34,7 +34,7 @@
 //! act can be read off the packet without opening the log. Then the
 //! packet is WITHDRAWN at the step it is waiting on, by the one
 //! judgement every machine that closes its own alarm reads
-//! (`common::retraction`, a2d8bad3, e61093a1): an open `triage`, or a
+//! (`common::retraction`, a2d8bad3, e61093a1): a READY `triage`, or a
 //! READY `build`/`measure` a person routed it to, is completed `stale`
 //! — the backlog-item terminal "the claim no longer holds" — with
 //! `evidence` naming the act and the rule's `because`; an ACTIVE step

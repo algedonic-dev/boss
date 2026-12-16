@@ -21,11 +21,19 @@
 # `placement`, where Operations stands on the company's floor, {x, y, w,
 # h} in floor units: right of Engineering, whose outbound it receives.
 # Nothing else changed.
+#
+# Version 4 (backlog 713cf842, David 2026-12-05; bumped from the LIVE
+# newest, v3): host:w-1 9, which it holds for its estate (estate.toml v3):
+# the build node's overhead, read off the manifests and node-pods as
+# engineering.toml v9 records it (the dev pod's request 4.3, Longhorn's
+# guaranteed instance-manager CPU 3.84, the DaemonSets ~0.1), so every
+# vCPU of w-1 belongs to a station. The "allocates nothing yet" above held
+# until this version. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "operations"
-version = 3
+version = 4
 status = "active"
 title = "Operations — runs the software and the servers"
 kind = "group"
@@ -35,6 +43,7 @@ parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 mode = "standing"
 placement = { x = 780, y = 120, w = 540, h = 420 }
 line = "hosting"
+allocation = { "host:w-1" = 9 }
 
 [station.predicate]
 tags_any = ["station:operations"]

@@ -73,6 +73,15 @@ pub struct RawRule {
     pub delay: Option<String>,
     #[serde(default = "default_version")]
     pub version: u32,
+    /// The id of the standing station this rule runs for (design 3d91184f
+    /// D1, backlog 096a4354): data on the rule, never derived per firing,
+    /// so "which station runs rule X" has one answer. CONTENT — the row
+    /// holds it in `dispatcher_rules.station`, so re-parenting a rule is
+    /// one line and a version bump. `None` stands at the root. The
+    /// dispatcher reads it only to attribute the rule's firings to its
+    /// station's dispatcher row ([`Registry::attributed`], car 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
     /// The standing exemption this rule claims, as the rule file says
     /// it — AUTHORING metadata, read here only so the closed key set
     /// above accepts the field every rule file is required to carry.
@@ -402,7 +411,7 @@ pub async fn rules_fingerprint(pool: &sqlx::PgPool) -> Result<String, RegistryEr
     sqlx::query_scalar(
         "SELECT COALESCE(md5(string_agg(concat_ws('|', \
              name, version::text, status, on_event, when_expr, do_steps::text, delay, \
-             schedule_cadence, schedule_anchor::text, schedule_calendar), \
+             schedule_cadence, schedule_anchor::text, schedule_calendar, station), \
              '~' ORDER BY name, version)), 'empty') \
          FROM dispatcher_rules",
     )
@@ -465,7 +474,7 @@ pub async fn load_active_rules(pool: &sqlx::PgPool) -> Result<RawRegistry, Regis
 /// same-version comparison (`super::seed`, backlog 732c3cf9), so the two
 /// cannot disagree about what "the row" is.
 pub(crate) const RULE_COLUMNS: &str = "name, delivery_lane, on_event, when_expr, do_steps, delay, version, \
-     schedule_cadence, schedule_anchor, schedule_calendar";
+     schedule_cadence, schedule_anchor, schedule_calendar, station";
 
 /// One `dispatcher_rules` row as [`RULE_COLUMNS`] selects it.
 #[derive(sqlx::FromRow)]
@@ -483,6 +492,7 @@ pub(crate) struct RuleRow {
     schedule_cadence: Option<String>,
     schedule_anchor: Option<NaiveDate>,
     schedule_calendar: Option<String>,
+    station: Option<String>,
 }
 
 impl RuleRow {
@@ -526,6 +536,7 @@ impl RuleRow {
             do_steps,
             delay: r.delay,
             version: r.version as u32,
+            station: r.station,
             // A table row carries no justification; the read surface
             // joins it against the authored directory (`authored_why`).
             why: None,
@@ -586,6 +597,10 @@ pub struct Rule {
     pub do_steps: Vec<DoStep>,
     pub delay: Option<String>,
     pub version: u32,
+    /// The standing station this rule runs for, as its row names it
+    /// (design 3d91184f D1); `None` stands at the root. Read only to
+    /// attribute its firings ([`Registry::attributed`]).
+    pub station: Option<String>,
 }
 
 impl Rule {
@@ -724,6 +739,10 @@ impl TopicPattern {
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
     rules: Vec<Rule>,
+    /// Each rule's station's dispatcher row, by rule name (design 3d91184f
+    /// D2): filled only by [`Registry::attributed`], so a registry nobody
+    /// attributed names no machine for any rule rather than the root.
+    executed_by: BTreeMap<String, String>,
 }
 
 impl Registry {
@@ -749,11 +768,50 @@ impl Registry {
                 return Err(RegistryError::DuplicateName(r.name.clone()));
             }
         }
-        Ok(Registry { rules })
+        Ok(Registry {
+            rules,
+            executed_by: BTreeMap::new(),
+        })
     }
 
     pub fn rules(&self) -> &[Rule] {
         &self.rules
+    }
+
+    /// This registry with every rule attributed to its station's
+    /// dispatcher row, read off `stations` and `automations`
+    /// ([`super::attribution::executed_by`]), and one line per rule the
+    /// walk could not resolve. A rule refused carries NO attribution —
+    /// never the root's — so an unread tree or row list leaves every
+    /// firing record as it was before design 3d91184f. Attribution only:
+    /// nothing a rule's write signs as is read from here (D3).
+    pub fn attributed(
+        mut self,
+        stations: &[boss_jobs::stations::StationSpec],
+        automations: &[boss_jobs::agents::automations::AutomationActor],
+    ) -> (Self, Vec<String>) {
+        let mut refused = Vec::new();
+        self.executed_by = self
+            .rules
+            .iter()
+            .filter_map(|r| {
+                match super::attribution::executed_by(r.station.as_deref(), stations, automations) {
+                    Ok(row) => Some((r.name.clone(), row)),
+                    Err(why) => {
+                        refused.push(format!("{}: {why}", r.name));
+                        None
+                    }
+                }
+            })
+            .collect();
+        (self, refused)
+    }
+
+    /// The dispatcher row `rule`'s firings are attributed to, or `None`
+    /// when this registry was not attributed or the rule's walk was
+    /// refused.
+    pub fn executed_by(&self, rule: &str) -> Option<&str> {
+        self.executed_by.get(rule).map(String::as_str)
     }
 }
 
@@ -827,6 +885,7 @@ impl Rule {
             do_steps,
             delay: r.delay,
             version: r.version,
+            station: r.station,
         })
     }
 }
@@ -1648,6 +1707,7 @@ handler = "h"
             do_steps: vec![],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         };
         let v = serde_json::to_value(&raw_sched).unwrap();
@@ -1663,6 +1723,7 @@ handler = "h"
             do_steps: vec![],
             delay: None,
             version: 1,
+            station: None,
             why: None,
         };
         let v = serde_json::to_value(&raw_event).unwrap();

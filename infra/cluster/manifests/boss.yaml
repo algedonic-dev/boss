@@ -98,6 +98,23 @@ spec:
                     operator: In
                     values: [database]
       # postgres-placement: end
+      # How long PostgreSQL may take to stop before the kubelet kills it;
+      # unset, 30 s (79160c15). A fast shutdown ends with a checkpoint that
+      # writes every dirty buffer, up to the 2GB of shared_buffers below.
+      # Cut short, no committed row is lost, but the next start runs crash
+      # recovery and the outage is longer.
+      # 180, derived: 2GB is 262144 buffers, and the checkpointer's mean
+      # write here was 0.44 ms (4.48 million buffers in 1956 s, 2026-11-09
+      # to 12-01, ops-request 925ad5f4): 115 s, and half as much again for
+      # the syncs and the stalls. It is a worst case. A usual checkpoint
+      # writes 6 MiB, and the stop of 2026-11-16 took under 3 s.
+      # A ceiling, not a delay: a stop that ends sooner is not held. Only
+      # one that hangs costs more, 150 s longer dark before the kill. Not
+      # higher, because the converge waits 300 s for the stop AND the next
+      # start (postgres-rollout.py) and rolls back, a second restart, when
+      # that runs out; the pin holds the two together. A Talos node reboot
+      # allows 20 s whatever is written here (infra/forge/reboot-node.sh).
+      terminationGracePeriodSeconds: 180
       imagePullSecrets:
         - {name: forgejo-registry}
       containers:
@@ -136,7 +153,7 @@ spec:
           # disks) stalls for seconds. These write less WAL, and wait on
           # it less; they do not change what a commit waits for.
           # - shared_buffers=2GB (from the 128MB default). The pod declares
-          #   no memory limit (request 3Gi, below), so "25% of the limit" has no
+          #   no memory limit (request 4Gi, below), so "25% of the limit" has no
           #   number; the bound is the node. It floats over cp-1 (15 GiB),
           #   cp-2 and cp-3 (31 GiB each; estate.toml), and the smallest
           #   one also runs etcd, the apiserver, kanidm, Longhorn and can
@@ -217,10 +234,39 @@ spec:
           # etcd, the apiserver, kanidm and Longhorn. No limit is added:
           # an OOM kill of the system of record is worse than a page
           # cache squeezed by its neighbours.
+          # 4Gi, from 3Gi (34402c2f, 2026-12-15): the /dev/shm volume below
+          # can hold 1Gi more of this pod's memory, and 3Gi was already
+          # spent without it: the database observation of 2026-12-01
+          # (ops-request 925ad5f4) read 1.08 GiB of anonymous and 2.14 GiB
+          # of shared memory. Since 3c475a19 the system of record runs on
+          # w-3, where 7.5 of 62 GiB was requested on 2026-12-05. The
+          # playground's copy of this pod still floats over the control
+          # planes: it was on cp-2 (4.2 of 30.4 GiB requested, 2026-11-22),
+          # and on cp-1 the 7.3 GiB above becomes 8.3 of 15.
           resources:
-            requests: {cpu: "500m", memory: 3Gi}
+            requests: {cpu: "500m", memory: 4Gi}
           volumeMounts:
             - {name: pgdata, mountPath: /var/lib/postgresql/data}
+            # Without this, /dev/shm is the container default 64Mi, and
+            # every parallel query's shared segment lives in it. Full, the
+            # query fails: "could not resize shared memory segment ... No
+            # space left on device". Production's own log held 720 of those
+            # between 05:16Z and 14:36Z on 2026-12-15, none asking for more
+            # than 6.1 MiB, and the API answered 500 for them (34402c2f).
+            - {name: pg-shm, mountPath: /dev/shm}
+      volumes:
+        # 1Gi, the size the dev pod, the gate and the check lane give the
+        # same image. One parallel hash may take 24 MiB here (work_mem 4MB
+        # x hash_mem_multiplier 2, both read live 2026-12-01, x a leader
+        # and the default two workers), so three filled the old 64Mi. The
+        # worst second on 2026-12-15 refused nine backends: 216 MiB at that
+        # budget, beside the 64Mi already in use. 1Gi is over three times
+        # that and bounds the node's exposure. It is a ceiling, not a
+        # reservation: a page counts against the pod and the node only
+        # while a query holds it. The tmpfs is mounted at this size, so a
+        # query past it fails as it does today.
+        - name: pg-shm
+          emptyDir: {medium: Memory, sizeLimit: 1Gi}
   volumeClaimTemplates:
     - metadata: {name: pgdata}
       spec:
@@ -701,6 +747,35 @@ spec:
             secretName: ops-runner-credential
             optional: true
             defaultMode: 0400
+        # THE LIFECYCLE OBSERVERS' CREDENTIAL SLOTS (design 38d4db5b Q1,
+        # answered as proposed by David 2026-12-08; backlog 7bfa8db1):
+        # Secret lifecycle-observer-credential, one key per adapter and
+        # slot (`factory-loop.current`, `.next`, `.previous`), which only
+        # the credential broker writes (`credential.rotate.lifecycle-
+        # observer`, name-scoped in boss-credential-broker.yaml). The jobs
+        # API's observer credential door (boss_jobs::observer_credential)
+        # reads this directory on every request that presents
+        # x-boss-observer-credential, and the broker's first mint verifies
+        # by effect through it (GET /api/jobs/observer-credential). Its
+        # OWN Secret and its own directory, never the runner slots above:
+        # both doors resolve slot files by one grammar, so a shared
+        # directory would let a runner's value read as an observer's.
+        # Whole, `optional` and 0400 for the runner mount's reasons: no
+        # Secret is an empty directory, every request passes with no
+        # observer, as before this mount; the converge creates it empty
+        # from the broker rule. Pinned by crates/orchestrators/boss-
+        # dispatcher-handlers/tests/a_lifecycle_observer_credential_is_
+        # declared_once.rs. The one client that presents a value is the
+        # observer pod, boss-factory-observer.yaml (2026-12-16), which
+        # mounts this Secret under its own ServiceAccount.
+        - name: observer-credential
+          secret:
+            secretName: lifecycle-observer-credential
+            optional: true
+            defaultMode: 0400
+        # As above, for the launcher (7bfa8db1).
+        - name: launcher-credential
+          secret: {secretName: launcher-credential, optional: true, defaultMode: 0400}
         # THE ESTATE MACHINE TOKEN (design 6805c764, car 4; backlog
         # 2710c8fc): Secret boss-machine-token, slots `current`, `next`
         # and `previous`, which only the credential broker writes
@@ -1159,6 +1234,12 @@ spec:
             # DEFAULT_DIR). Whole, read-only; pinned by
             # crates/core/boss-dispatcher/tests/ops_runner_credential_rules.rs.
             - {name: runner-credential, mountPath: /etc/boss/runner-credential, readOnly: true}
+            # The lifecycle observers' credential slots (the observer-
+            # credential volume above), at the directory the observer
+            # credential door reads by default (boss_jobs::
+            # observer_credential::DEFAULT_DIR). Whole, read-only.
+            - {name: observer-credential, mountPath: /etc/boss/observer-credential, readOnly: true}
+            - {name: launcher-credential, mountPath: /etc/boss/launcher-credential, readOnly: true}
             # The machine token and the gate's mode (the two volumes
             # above), at boss-core's defaults — machine_token::
             # DEFAULT_TOKEN_DIR and machine_gate::DEFAULT_MODE_FILE — so

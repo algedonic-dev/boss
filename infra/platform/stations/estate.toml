@@ -13,9 +13,23 @@
 # machines list goes. A station's machines are the automation rows whose
 # station is this row's id, read from them (station_tree::machines_at).
 # Nothing else changed.
+#
+# Version 3 (backlog 713cf842, David 2026-12-05: "formally reserve whatever
+# CPU is not available so we don't have to wonder in the future"; bumped
+# from the LIVE newest, v2): host:w-1 9 — the build node's own overhead,
+# held here so every vCPU of w-1 belongs to a station (engineering 23 +
+# estate 9 = the pool's 32). What it is, as engineering.toml v9 reads it
+# from the manifests and node-pods: the dev pod's request 4.3
+# (infra/cluster/manifests/boss-dev.yaml), Longhorn's guaranteed
+# instance-manager CPU 3.84 (12% of the node), the DaemonSets ~0.1, and
+# the 0.05 the box's allocatable falls short of 32 — 8.29, held as the
+# whole 9 left. No claim draws it; it reads as reserved, idle, so no
+# one plans builders on it. It shrinks as those requests are measured
+# and right-sized. The "allocates nothing" above held until this version.
+# Nothing else changed.
 [[station]]
 name = "estate"
-version = 2
+version = 3
 status = "active"
 title = "Estate — the hosts, observed and kept"
 kind = "group"
@@ -23,6 +37,7 @@ discipline = ["priority", "age"]
 id = "134464a5-0b56-4386-86cb-d354c7448fdf"
 parent = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 mode = "standing"
+allocation = { "host:w-1" = 9 }
 
 [station.predicate]
 tags_any = ["station:estate"]

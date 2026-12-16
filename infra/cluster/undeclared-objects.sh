@@ -502,8 +502,9 @@ MANIFESTS=("$DIR"/*.yaml)
 # so an object they declare IS declared — just not converged. Reading
 # them is what kept the gate's old claim `gate-runner-disk` from reading
 # as an orphan while it was declared there (retired 2026-10-10, backlog
-# 1f13b894), and it collapses two more exemption lines.
-OTHER_MANIFESTS=("$TREE"/infra/gate-runner/*.yaml)
+# 1f13b894), and it collapses two more exemption lines. The check lane's
+# Job is the same shape (`boss check` creates it, item 0ce148fc).
+OTHER_MANIFESTS=("$TREE"/infra/gate-runner/*.yaml "$TREE"/infra/check-lane/*.yaml)
 shopt -u nullglob
 
 if [ "${#MANIFESTS[@]}" -lt 10 ]; then

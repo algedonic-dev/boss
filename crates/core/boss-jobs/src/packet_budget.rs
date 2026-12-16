@@ -28,6 +28,8 @@
 //! - over the bound itself no write that carries the row can be staged —
 //!   the bus could never carry it — and that refusal names the recovery
 //!   dependency too, instead of reading as a storage outage;
+//! - a conditional write also checks its receipt event against the bound.
+//!   The state event alone is subject to the growth budget;
 //! - EXCEPT THE CLOSE (backlog b96df4f8). A packet that grew past the
 //!   bound before this budget existed had no reserve to spend, and its
 //!   close was refused like any write: 044b189b (~984 KB, 762 keys, used
@@ -76,7 +78,7 @@ pub struct Refusal {
     /// The packet (Job id) the event is about — a step event names its
     /// Job, because recovery works on the packet.
     pub packet: String,
-    /// The state event's kind (`jobs.job.updated`, `jobs.step.updated`).
+    /// The event kind, including a conditional receipt marker.
     pub kind: String,
     /// What the event would have encoded to.
     pub event_bytes: usize,
@@ -227,8 +229,9 @@ pub fn admit_whole_row(events: &[Event], moves_status: bool, found: &Value) -> R
 /// the payload of [`crate::events::JOB_CLOSED_OVER_BOUND`] (backlog
 /// b96df4f8). The close's own fields, which the rebuild applies to the
 /// row the log has already built, and the digest of the row the close
-/// leaves, which the rebuild must reproduce before it goes on — so the
-/// record proves the post-close row without carrying it.
+/// leaves, so the record proves the post-close row without carrying it:
+/// a rebuild that does not reproduce the digest counts the close
+/// (`bounded_closes_unreproduced`) and goes on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoundedClose {
     /// The packet closed.
@@ -258,14 +261,31 @@ pub struct BoundedClose {
 /// The digest and size of a Job row as its whole-row state event
 /// carries it — `serde_json::to_vec` of the row's JSON value, without
 /// the stamp's `_actor` / `_partition`, which describe the write and
-/// not the row. One function, so the close that records a digest and
-/// the rebuild that checks it cannot spell the encoding two ways.
+/// not the row — with its priority spelt as [`digest_of`] says. One
+/// function, so the close that records a digest and the rebuild that
+/// checks it cannot spell the encoding two ways.
 pub fn row_digest(job: &Job) -> (String, usize) {
-    digest_of(&serde_json::to_value(job).unwrap_or_default())
+    digest_of(serde_json::to_value(job).unwrap_or_default())
 }
 
-fn digest_of(row: &Value) -> (String, usize) {
-    let bytes = serde_json::to_vec(row).unwrap_or_default();
+/// A priority with a stored word is digested AS that word, however the
+/// row serves it (backlog 9ca42fe5, design 67f17da0 D5, readers first).
+/// The log keeps each digest as it was taken, over a row that spelt the
+/// word, so once the row serves the number the same row would hash to
+/// something else. Measured 2026-12-12 on the one bounded close in the
+/// log, 044b189b: its served row hashes to the recorded 0ff7cca5 (982,886
+/// bytes) with `"standard"` and not with `200` (982,879). The rebuild
+/// would count that close unreproduced at every run, and a translation's
+/// replay, which refuses on this digest, would end the rebuild.
+fn digest_of(mut row: Value) -> (String, usize) {
+    let stored = row
+        .get("priority")
+        .and_then(boss_core::priority::on_wire)
+        .and_then(boss_core::priority::word);
+    if let Some(word) = stored {
+        row["priority"] = word.into();
+    }
+    let bytes = serde_json::to_vec(&row).unwrap_or_default();
     (boss_core::evidence::sha256_hex(&bytes), bytes.len())
 }
 
@@ -303,7 +323,7 @@ pub fn close_event_purging(
         Ok(()) => return Ok(whole),
         Err(refusal) => refusal.event_bytes,
     };
-    let (row_sha256, row_bytes) = digest_of(&row);
+    let (row_sha256, row_bytes) = digest_of(row);
     let delta = BoundedClose {
         id: closed.id,
         status: closed.status,
@@ -403,6 +423,47 @@ mod tests {
                 "{size}-byte event"
             );
         }
+    }
+
+    /// The digest in a close already logged was taken over a row that
+    /// spelt its priority as a word (backlog 9ca42fe5). The same row with
+    /// the number that word migrates to must hash to it, or every rebuild
+    /// after the number is served counts that close as unreproduced. A
+    /// number between the words never had one and hashes as itself.
+    #[test]
+    fn a_recorded_row_digest_holds_when_the_priority_is_served_as_its_number() {
+        use boss_core::job::{Priority, Subject};
+
+        let hashed = |row: &Value| {
+            let bytes = serde_json::to_vec(row).unwrap();
+            (boss_core::evidence::sha256_hex(&bytes), bytes.len())
+        };
+        let bands = boss_core::priority::bands().unwrap();
+        let mut words = 0;
+        for (word, &number) in bands.all().iter().flat_map(|band| &band.migrates_from) {
+            words += 1;
+            let job = Job::new(
+                "fixture",
+                Subject::new("asset", "fixture"),
+                "closed over the bound",
+                "emp-operator",
+                Priority::try_from(number).unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
+            );
+            let mut recorded = serde_json::to_value(&job).unwrap();
+            recorded["priority"] = json!(word);
+            let mut served = recorded.clone();
+            served["priority"] = json!(number);
+            let digest = hashed(&recorded);
+            assert_eq!(digest_of(recorded), digest, "as recorded, {word}");
+            assert_eq!(digest_of(served), digest, "served as {number}, {word}");
+            assert_eq!(row_digest(&job), digest, "the row itself, {word}");
+        }
+        assert_eq!(words, 4, "every word a row was ever digested under");
+
+        let between = json!({"priority": 650});
+        let digest = hashed(&between);
+        assert_eq!(digest_of(between), digest);
     }
 
     #[test]

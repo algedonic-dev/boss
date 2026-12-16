@@ -489,6 +489,33 @@ class ControllerContract(unittest.TestCase):
                 self.mod.ensure_run(run, "a" * 40, local, root, refused, head_at=lambda tree: "a" * 40, forge_has=lambda head: None)
             self.assertEqual(len(calls), 2, "a stopped run gets no worker")
 
+    def test_admission_publishes_the_run_owner_under_the_session_receipt_lock(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root, local = Path(tmp), Path(tmp) / "tree"
+            local.mkdir()
+            (local / ".git").write_text("gitdir: fixture\n")
+            name, run = "dev-build-1234567890abcdef", "11111111-1111-4111-8111-111111111111"
+            session = self.mod.Session(name, "job", "pod", "pod-uid", "container", "a" * 40, "volume")
+            self.mod.save_record(root / (name + ".json"), self.mod.asdict(session))
+            self.mod.save_record(root / (name + ".binding.json"),
+                                 {"session": name, "local_root": str(local), "source_head": "a" * 40})
+            save = self.mod.save_record
+            owner_path = root / (name + ".run-owner.json")
+
+            def publish(path, record):
+                if path == owner_path:
+                    with self.assertRaises(BlockingIOError):
+                        with self.mod.controller_lock(root / (name + ".observation.lock"), wait=False):
+                            self.fail("the archive writer could enter during owner publication")
+                save(path, record)
+
+            with patch.object(self.mod, "save_record", side_effect=publish):
+                self.mod.ensure_run(run, "a" * 40, local, root, lambda *args: self.fail("worker already bound"),
+                                    inspect=lambda _: None, head_at=lambda _: "a" * 40,
+                                    forge_has=lambda _: self.fail("adopting a worker needs no forge read"))
+            self.assertEqual(self.mod.run_owner(root, name), run)
+
     def half_written_admission(self, root, local, run, name, head="a" * 40):
         """The state run 4cfa7b7f left (backlog 74229190, 2026-11-05): the
         run intent and one `get pvc` observation, and no launch intent,
@@ -3185,6 +3212,26 @@ class ControllerContract(unittest.TestCase):
         self.assertNotIn(volume, ran)
         self.assertNotIn("DISK FULL", err)
 
+    # Design 831a2f20 D1 (backlog e9e9c2b6, 2026-12-07): the note told a
+    # builder "The run's next worker starts on an empty volume", which
+    # holds only for a NEW run. Run 784ddafc read it, ran `dev-build
+    # stop-run` for a fresh volume, and so retired its own worker with no
+    # replacement. The note now says stop-run is final for the run, names
+    # the ways to keep working, and gives a whole suite's verdict to the
+    # gate (builder rule 4).
+    def test_the_disk_full_note_says_stop_run_is_final_and_names_the_ways_on(self):
+        size = self.mod.WORKER_VOLUME_GIB * GIB
+        read = subprocess.CompletedProcess(self.mod.volume_argv(), 0, b"%d %d\n" % (size, 0), b"")
+        note = self.mod.full_volume_note(read)
+        self.assertIn("DISK FULL IN THE WORKER", note)
+        self.assertNotIn("next worker starts on an empty volume", note)
+        self.assertIn("dev-build stop-run", note)
+        self.assertIn("RETIRES this run's worker", note)
+        self.assertIn("no replacement", note)
+        self.assertIn("--test <name>", note)
+        self.assertIn("wt-cargo suite <crate>", note)
+        self.assertIn("belongs to the gate (builder rule 4", note)
+
     # Design 40517105 D2: only the caller's command is a process group an
     # interrupted controller reaps; the controller's own reads are not.
     def test_main_groups_the_callers_command_and_nothing_else(self):
@@ -3447,7 +3494,7 @@ class ControllerContract(unittest.TestCase):
         import contextlib
         import io
         ran = []
-        def observed(session, worker_argv, stdin, transport, inspect, record, group=False):
+        def worker_exec(session, worker_argv, stdin, transport):
             ran.append((session.job, worker_argv))
             return subprocess.CompletedProcess(worker_argv, 0, b"", b"")
         m = self.mod
@@ -3457,11 +3504,11 @@ class ControllerContract(unittest.TestCase):
             for name, value in (("source_head", lambda *a: "1" * 40), ("same_worker", lambda *a: None),
                                 ("follow", lambda *a: ("1" * 40, "1" * 40)), ("check_binding", lambda *a: None),
                                 ("edit_level_hand_in", lambda *a: []), ("caller_input", lambda *a: b""),
-                                ("observed_exec", observed)):
+                                ("observe", lambda *a: None), ("worker_exec", worker_exec),
+                                ("grouped_argv", lambda group, argv: argv), ("drop_worker_group", lambda *a: None)):
                 stack.enter_context(patch.object(m, name, value))
             stack.enter_context(patch.object(m.os, "getcwd", lambda: str(cwd)))
-            if run is not None:
-                stack.enter_context(patch.dict(os.environ, {"BOSS_AGENT_RUN": run}))
+            stack.enter_context(patch.dict(os.environ, {"BOSS_AGENT_RUN": run} if run is not None else {}, clear=True))
             stack.enter_context(contextlib.redirect_stderr(stream))
             stack.enter_context(contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())))
             try:
@@ -3470,6 +3517,38 @@ class ControllerContract(unittest.TestCase):
                 outcome = refused
             stream.flush()
         return outcome, ran, err.getvalue().decode()
+
+    def test_published_wt_web_observes_a_baseline_on_the_bound_review_worker(self):
+        path = Path(__file__).with_name("control-tools.py")
+        spec = importlib.util.spec_from_file_location("control_tools", path)
+        published = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(published)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _, _ = self.owned_store(tmp)
+            generation = Path(tmp) / "generation"
+            kubeconfig = generation / "infra/dev/kubeconfig"
+            kubeconfig.parent.mkdir(parents=True)
+            kubeconfig.write_text("apiVersion: v1\nkind: Config\n")
+
+            argv, env = published.tool_plan(generation, "wt-web", ["bun", "--version"],
+                                            {"BOSS_AGENT_RUN": self.RUN_A})
+            code, ran, _ = self.drive_owned(root, "/work/boss", env.get("BOSS_AGENT_RUN"), argv[3:])
+            self.assertEqual(code, 0, code)
+            command = ["/workspace/source/infra/dev/wt-web", "bun", "--version"]
+            self.assertEqual(ran, [(self.SESSION_A, ["/usr/bin/env", "-C", "/workspace/source", *command])])
+            receipts = list(root.glob(self.SESSION_A + ".exec-*.json"))
+            terminal, = [json.loads(path.read_text()) for path in receipts if not path.name.endswith(".started.json")]
+            self.assertEqual(terminal["completion"], "observed")
+            self.assertEqual(terminal["exit"], 0)
+            self.assertEqual(terminal["run"], self.RUN_A)
+            self.assertEqual(terminal["session"]["job"], self.SESSION_A)
+            self.assertEqual(terminal["caller_argv"], command)
+
+            argv, env = published.tool_plan(generation, "wt-web", ["bun", "--version"], {})
+            refusal, ran, _ = self.drive_owned(root, "/work/boss", env.get("BOSS_AGENT_RUN"), argv[3:])
+            self.assertIsInstance(refusal, ValueError)
+            self.assertIn("nothing executed", str(refusal))
+            self.assertEqual(ran, [])
 
     def test_an_exec_auto_from_the_checkout_with_the_owning_run_lands_in_its_bound_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3829,7 +3908,8 @@ sys.exit(mod.cli())
                 thread.join(timeout=30)
             self.assertFalse(any(thread.is_alive() for thread in starts), "a start never returned")
         self.assertEqual(len(created), 1, "two starts against five held volumes created %s" % created)
-        self.assertEqual(len([r for r in refusals if "worker storage budget reached: 6 of 6" in r]), 1, refusals)
+        ceiling = "worker storage budget reached: %d of %d" % (self.mod.WORKER_VOLUME_LIMIT, self.mod.WORKER_VOLUME_LIMIT)
+        self.assertEqual(len([r for r in refusals if ceiling in r]), 1, refusals)
 
     # Backlog a386866e (2026-10-19): the count above admitted six 100Gi
     # volumes, but node-disk-usage w-1 (ca3c5881, 22:12Z) read 928.9 GiB
@@ -3850,7 +3930,7 @@ sys.exit(mod.cli())
     def incident_gib(self, gib):
         return "%.1f" % (gib * self.mod.WORKER_VOLUME_GIB / 100)
 
-    def budget_launch(self, nodes, held_count, floor="25", longhorn_exit=0, retiring=0, overprovision="100"):
+    def budget_launch(self, nodes, held_count, floor="25", longhorn_exit=0, retiring=0, overprovision="100", *, node=None):
         held = [{"metadata": {"name": "dev-build-%016x" % i}} for i in range(held_count)]
         held += [{"metadata": {"name": "dev-build-%016x" % i, "deletionTimestamp": "2026-10-22T03:50:00Z"}}
                  for i in range(held_count, held_count + retiring)]
@@ -3868,8 +3948,11 @@ sys.exit(mod.cli())
             # The volume create is refused: what is under test ends there.
             return subprocess.CompletedProcess(argv, 1, b"", b"refused by the test")
         with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
             with self.assertRaises(RuntimeError) as raised:
-                self.mod.launch("a" * 40, self.config(), Path(tmp), transport=transport)
+                self.mod.launch("a" * 40, self.config(), root, transport=transport, node=node)
+            if all(argv[0] == "get" for argv in calls):
+                self.assertEqual(list(root.glob("*.intent.json")), [])
         return str(raised.exception), [argv[0] for argv in calls]
 
     # Backlog bf5bc4a1 (2026-10-22 ~03:50Z): a start refused "2 worker
@@ -3900,15 +3983,16 @@ sys.exit(mod.cli())
         self.assertNotIn("marked for deletion", message)
 
     def test_the_volume_ceiling_counts_a_volume_marked_for_deletion_and_says_so(self):
-        message, verbs = self.budget_launch([], 5, retiring=1)
-        self.assertIn("worker storage budget reached: 6 of 6 worker volumes held", message)
-        self.assertIn("1 of them already marked for deletion (dev-build-0000000000000005)", message)
+        limit = self.mod.WORKER_VOLUME_LIMIT
+        message, verbs = self.budget_launch([], limit - 1, retiring=1)
+        self.assertIn("worker storage budget reached: %d of %d worker volumes held" % (limit, limit), message)
+        self.assertIn("1 of them already marked for deletion (dev-build-%016x)" % (limit - 1), message)
         self.assertIn("`dev-build stop <name>` releases one", message)
         self.assertNotIn("create", verbs)
         # Review 52a992e6 N2: a ceiling made only of marked volumes sends
         # nobody to a stop that has already run.
-        message, _ = self.budget_launch([], 0, retiring=6)
-        self.assertIn("6 of them already marked for deletion", message)
+        message, _ = self.budget_launch([], 0, retiring=limit)
+        self.assertIn("%d of them already marked for deletion" % limit, message)
         self.assertNotIn("dev-build stop", message)
 
     def test_the_storage_budget_is_the_space_longhorn_can_place_not_a_count(self):
@@ -3936,13 +4020,15 @@ sys.exit(mod.cli())
     # what Longhorn read; an unread Longhorn there says it was not read.
     def test_the_ceiling_refusal_names_the_live_longhorn_reading(self):
         w2 = self.incident_node("w-2", 1240, 1240)
-        message, verbs = self.budget_launch([w2], self.mod.WORKER_VOLUME_LIMIT)
-        self.assertIn("worker storage budget reached: 6 of 6", message)
+        limit = self.mod.WORKER_VOLUME_LIMIT
+        ceiling = "worker storage budget reached: %d of %d" % (limit, limit)
+        message, verbs = self.budget_launch([w2], limit)
+        self.assertIn(ceiling, message)
         self.assertIn("Longhorn can place 9 of %s" % self.mod.WORKER_VOLUME, message)
         self.assertIn("w-2/u-scratch %s GiB placeable" % self.incident_gib(930), message)
         self.assertNotIn("create", verbs)
-        message, verbs = self.budget_launch([w2], self.mod.WORKER_VOLUME_LIMIT, longhorn_exit=1)
-        self.assertIn("worker storage budget reached: 6 of 6", message)
+        message, verbs = self.budget_launch([w2], limit, longhorn_exit=1)
+        self.assertIn(ceiling, message)
         self.assertIn("the live reading was not taken", message)
         self.assertNotIn("create", verbs)
 
@@ -3980,7 +4066,7 @@ sys.exit(mod.cli())
             return subprocess.CompletedProcess(argv, 1, b'', b'fixture refuses create')
         with tempfile.TemporaryDirectory() as tmp, patch.object(self.mod.time, "sleep") as pause:
             with self.assertRaisesRegex(RuntimeError, "fresh private volume not acknowledged"):
-                self.mod.launch("a" * 40, self.config(), Path(tmp), transport=transport)
+                self.mod.launch("a" * 40, self.config(), Path(tmp), transport=transport, node="w-1")
         self.assertEqual(len(reads), 2)
         self.assertEqual(len(writes), 1)
         pause.assert_called_once_with(2)
@@ -4002,6 +4088,36 @@ sys.exit(mod.cli())
                 self.mod.launch("a" * 40, self.config(), Path(tmp), transport=transport)
         self.assertEqual(len(reads), 2)
         pause.assert_called_once_with(2)
+
+    def test_pinned_worker_needs_its_own_longhorn_ready_condition_before_creating(self):
+        other = longhorn_node("w-1", 1000, 900)
+        down = longhorn_node("w-4", 1000, 900, ready=False)
+        down["status"]["conditions"][0].update(reason="ManagerPodDown", lastTransitionTime="2026-12-14T17:21:05Z")
+        unknown = longhorn_node("w-4", 1000, 900)
+        unknown["status"]["conditions"][0]["status"] = "Unknown"
+        missing = longhorn_node("w-4", 1000, 900)
+        missing["status"]["conditions"] = []
+        duplicate = longhorn_node("w-4", 1000, 900)
+        duplicate["status"]["conditions"].append({"type": "Ready", "status": "False"})
+        for observations, evidence in (
+                ([down], "Ready=False.*ManagerPodDown.*2026-12-14T17:21:05Z"),
+                ([unknown], "Ready=Unknown"),
+                ([], "node record missing"),
+                ([missing], "Ready condition missing"),
+                ([duplicate], "Ready condition ambiguous"),
+                ([down, unknown], "node record ambiguous")):
+            with self.subTest(evidence=evidence):
+                message, verbs = self.budget_launch([other, *observations], 0, node="w-4")
+                self.assertEqual(verbs, ["get"] * 4)
+                self.assertRegex(message, "w-4.*" + evidence + ".*nothing created")
+
+    def test_ready_pinned_worker_can_use_a_replica_on_another_node(self):
+        replica = longhorn_node("w-1", 1000, 900)
+        host = longhorn_node("w-4", 1000, 900, allow=False, tags=())
+        host["status"]["conditions"] = disk_conditions(Ready=True, Schedulable=False)
+        message, verbs = self.budget_launch([replica, host], 0, node="w-4")
+        self.assertIn("fresh private volume not acknowledged", message)
+        self.assertEqual(verbs, ["get"] * 4 + ["create"])
 
     def test_only_disks_longhorn_may_place_on_count_toward_the_budget(self):
         nodes = [longhorn_node("w-1", 928.9, 603.8),
@@ -4535,7 +4651,29 @@ sys.exit(mod.cli())
                 self.assertEqual(len(slept), job_reads - 1)
                 self.assertLessEqual(sum(slept), 12, "three tries span about 10 s")
                 self.assertTrue(all(call[0] == "get" for call in calls))
-                self.assertEqual(len(list(root.glob(name + ".observation-*.json"))), len(calls), "every read keeps its receipt")
+                self.assertEqual(len(list((root / "observations" / name).glob(name + ".observation-*.json"))),
+                                 len(calls), "every read keeps its receipt")
+
+    def test_a_changed_job_whose_retirement_is_on_file_is_refused_as_retired(self):
+        # Backlog bdc1ae74: run 7be3b3be's pre-flight ended "worker Job
+        # changed" 31 s after its worker's retire-intent was written, and
+        # the refusal sent its reader looking for a lost Job.
+        for requested in (False, True):
+            with self.subTest(requested=requested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                name, objects, _, _ = self.recovery_fixture(root)
+                session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid", "container-id", "a" * 40, "volume-uid")
+                objects["job"]["metadata"]["deletionTimestamp"] = "2026-12-13T16:55:09Z"
+                intent = root / (name + ".retire-intent.json")
+                if requested:
+                    self.mod.save_record(intent, {"session": self.mod.asdict(session)})
+                def transport(argv, objects=objects):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(objects[argv[1]]).encode(), b"")
+                with self.assertRaises(RuntimeError) as refused:
+                    self.mod.observe(session, root=root, transport=transport)
+                message = str(refused.exception)
+                self.assertTrue(message.startswith("worker Job changed"), message)
+                self.assertEqual("retirement was requested" in message and str(intent) in message, requested, message)
 
     def test_observation_publication_orders_originals_under_the_session_lock(self):
         from unittest.mock import patch
@@ -4558,7 +4696,8 @@ sys.exit(mod.cli())
 
             with patch.object(self.mod, "save_record", side_effect=save_while_locked):
                 self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
-            records = sorted((self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")),
+            shard = root / "observations" / name
+            records = sorted((self.mod.load_record(p) for p in shard.glob(name + ".observation-*.json")),
                              key=lambda row: row["publication_order"]["monotonic_ns"])
             self.assertEqual([row["argv"][1] for row in records], ["job", "pod", "pvc"])
             self.assertEqual(len({(row["publication_order"]["boot_id"], row["publication_order"]["time_namespace"])
@@ -4579,11 +4718,86 @@ sys.exit(mod.cli())
 
             with patch.object(self.mod, "BOOT_ID", root / "unavailable-boot-id"):
                 self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
-            records = [self.mod.load_record(p) for p in root.glob(name + ".observation-*.json")]
+            shard = root / "observations" / name
+            records = [self.mod.load_record(p) for p in shard.glob(name + ".observation-*.json")]
             self.assertEqual(len(records), 3)
             for row in records:
                 self.assertIsNone(row["publication_order"])
                 self.assertEqual(json.loads(base64.b64decode(row["stdout_base64"])), objects[case[row["argv"][1]]])
+
+    def test_observation_receipts_live_in_their_sessions_shard_not_the_flat_store(self):
+        # Backlog ca0349c1: every observe() wrote three receipts into the one
+        # flat store, and nothing retires them. Measured 2026-12-04 00:12Z:
+        # 333,401 entries, 202,617 of them observations, 15,882 observations
+        # written in the last day out of about 28,000 new entries. Every
+        # controller scan of the store (bindings, owned-runs) pays for each
+        # one. A session's shard is the unit its run owns, so the flat store
+        # stops growing by observations and the whole shard is the future
+        # retirement unit; no existing receipt moves.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name, objects, _, _ = self.recovery_fixture(root)
+            session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                       "container-id", "a" * 40, "volume-uid")
+            case = {"job": "job", "pod": "pod", "pvc": "volume"}
+
+            def transport(argv):
+                return subprocess.CompletedProcess(argv, 0, json.dumps(objects[case[argv[1]]]).encode(), b"")
+
+            flat_before = sorted(p.name for p in root.iterdir())
+            self.assertEqual(self.mod.observe(session, root, transport), objects["pod"])
+            self.assertEqual(self.mod.observation_shard(root, name), root / "observations" / name)
+            shard = root / "observations" / name
+            self.assertEqual(len(list(shard.glob(name + ".observation-*.json"))), 3)
+            self.assertEqual(sorted(p.name for p in root.iterdir() if ".observation-" in p.name), [],
+                             "no observation receipt is written into the flat store")
+            self.assertEqual(sorted(set(p.name for p in root.iterdir()) - set(flat_before)),
+                             sorted(["observations", name + ".observation.lock"]),
+                             "the flat store gains one shard root, not one entry per read")
+            for directory in (root / "observations", shard):
+                self.assertTrue(directory.is_dir() and not directory.is_symlink())
+                self.assertEqual(directory.stat().st_mode & 0o077, 0, "a shard is private to the controller")
+
+    def test_an_unsafe_observation_shard_refuses_before_any_read(self):
+        # The shard is a path the controller writes evidence into, so it is
+        # held to the store's own rule (run_verb): a directory, ours, private.
+        # A symlink is never followed and a shard open to others is refused.
+        cases = {"symlinked shard": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).symlink_to(elsewhere, target_is_directory=True)),
+                 "symlinked shard root": lambda root, name, elsewhere: (
+                     (root / "observations").symlink_to(elsewhere, target_is_directory=True)),
+                 "shard open to others": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).mkdir(mode=0o700),
+                     (root / "observations" / name).chmod(0o755)),
+                 "shard is a file": lambda root, name, elsewhere: (
+                     (root / "observations").mkdir(mode=0o700),
+                     (root / "observations" / name).write_text("not a directory"))}
+        for mode, plant in cases.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    tempfile.TemporaryDirectory() as elsewhere:
+                root = Path(tmp)
+                name, objects, _, _ = self.recovery_fixture(root)
+                session = self.mod.Session(name, "job-uid", name + "-pod", "pod-uid",
+                                           "container-id", "a" * 40, "volume-uid")
+                plant(root, name, Path(elsewhere))
+                reads = []
+
+                def transport(argv):
+                    reads.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"job": objects["job"]}).encode(), b"")
+
+                with self.assertRaisesRegex(ValueError, "observation shard"):
+                    self.mod.observe(session, root, transport)
+                self.assertEqual(reads, [], "the shard is judged before any read it would leave unrecorded")
+                self.assertEqual(list(Path(elsewhere).iterdir()), [], "nothing is written through a symlink")
+                self.assertEqual([p.name for p in root.iterdir() if ".observation-" in p.name], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("../dev-build-1234567890abcdef", "dev-build-12/4567890abcdef", "worker"):
+                with self.subTest(session=bad), self.assertRaisesRegex(ValueError, "observation shard"):
+                    self.mod.observation_shard(Path(tmp), bad)
+            self.assertEqual(list(Path(tmp).iterdir()), [], "a refused session name creates nothing")
 
     def test_observation_clock_refuses_shifted_or_unjoined_time_namespaces(self):
         from unittest.mock import patch
@@ -5158,6 +5372,134 @@ class ExecReceipts(unittest.TestCase):
 
     def receipts(self, root, **filters):
         return self.mod.exec_receipts(root, self.RUN, **filters)
+
+    def test_exec_publication_respects_archive_exclusion_for_its_session(self):
+        from unittest.mock import patch
+        root = self.store()
+        session_lock = root / (self.SESSION + ".observation.lock")
+        other_session = "dev-build-1111111111111111"
+        exec_id = "1" * 32
+        writer = self.mod.exec_recorder(root, self.SESSION, run=self.RUN)
+        other_writer = self.mod.exec_recorder(root, other_session, run=self.RUN)
+        lock = self.mod.controller_lock
+
+        # Keep the real flock. A nonblocking acquisition lets the fixture
+        # observe contention without a thread or a timing assertion.
+        def nonblocking(path, *, wait):
+            return lock(path, wait=False)
+
+        with lock(session_lock), patch.object(self.mod, "controller_lock",
+                                              side_effect=nonblocking):
+            for completion in ("started", "observed"):
+                with self.subTest(completion=completion), self.assertRaises(BlockingIOError):
+                    writer({"id": exec_id, "completion": completion})
+            other_writer({"id": exec_id, "completion": "observed"})
+            self.assertEqual(list(root.glob(self.SESSION + ".exec-*.json")), [])
+
+        writer({"id": exec_id, "completion": "started"})
+        writer({"id": exec_id, "completion": "observed"})
+        for session, suffix, completion in ((self.SESSION, ".started.json", "started"),
+                                            (self.SESSION, ".json", "observed"),
+                                            (other_session, ".json", "observed")):
+            path = root / (session + ".exec-" + exec_id + suffix)
+            self.assertEqual(self.mod.load_record(path),
+                             {"run": self.RUN, "id": exec_id, "completion": completion})
+
+    def placement_failures(self, root):
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.mod.main(["receipt", "--run", self.RUN, "--placement-failures"], root), 0)
+        return json.loads(output.getvalue())
+
+    def test_placement_receipt_keeps_a_capacity_miss_after_readmission(self):
+        replacement = "dev-build-1122334455667788"
+        job_uid = "39484880-cdb7-481a-b6fc-80bc11b95267"
+        pod_uid = "bb5a8352-2e63-4fd1-9b18-267706019a7f"
+        observation = {"namespace": "boss-dev", "name": self.SESSION + "-abcde", "uid": pod_uid,
+                       "read_started_at": "2026-12-02T05:00:00Z", "read_finished_at": "2026-12-02T05:00:01Z",
+                       "assigned_node": None, "required_node": "w-1"}
+        message = "0/6 nodes available: Insufficient cpu"
+        failure = {"name": self.SESSION, "head": "a" * 40, "job_uid": job_uid,
+                   "cause_class": "capacity", "pod_observation": observation,
+                   "cause": "PodScheduled Unschedulable: " + message,
+                   "pod_status": {"conditions": [{"type": "PodScheduled", "status": "False",
+                                                 "reason": "Unschedulable", "message": message}]}}
+        for cause_class in ("capacity", None):
+            with self.subTest(cause_class=cause_class):
+                root = self.store()
+                claim = self.mod.load_record(self.mod.run_worker_path(root, self.RUN, "intent.json"))
+                self.mod.save_record(self.mod.run_worker_path(root, self.RUN, "readmit-1.json"),
+                                     dict(claim, session=replacement, replaces=self.SESSION))
+                path = root / (self.SESSION + ".failure.json")
+                self.mod.save_record(path, dict(failure, cause_class=cause_class))
+                original = path.read_bytes()
+                self.assertEqual(self.placement_failures(root), {
+                    "schema": 1, "run": self.RUN, "attempts": [
+                        {"session": self.SESSION, "state": "capacity", "head": "a" * 40,
+                         "job_uid": job_uid, "pod": observation},
+                        {"session": replacement, "state": "unknown", "why": "no retained launch failure"},
+                    ],
+                })
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_placement_receipt_keeps_legacy_capacity_without_a_pod_witness_unknown(self):
+        replacement = "dev-build-1122334455667788"
+        for cause in ("FailedScheduling: 0/6 nodes available: Insufficient cpu", "Pod volume affinity conflict"):
+            with self.subTest(cause=cause):
+                root = self.store()
+                claim = self.mod.load_record(self.mod.run_worker_path(root, self.RUN, "intent.json"))
+                self.mod.save_record(self.mod.run_worker_path(root, self.RUN, "readmit-1.json"),
+                                     dict(claim, session=replacement, replaces=self.SESSION, cause_class="capacity"))
+                path = root / (self.SESSION + ".failure.json")
+                self.mod.save_record(path, {"name": self.SESSION, "head": "a" * 40,
+                                           "cause_class": None, "cause": cause})
+                failed, _replacement = self.placement_failures(root)["attempts"]
+                self.assertEqual(failed["state"], "unknown")
+                self.assertNotIn("pod", failed)
+
+    def test_placement_receipt_refuses_an_absent_worker_chain(self):
+        root = self.store()
+        self.mod.run_worker_path(root, self.RUN, "intent.json").unlink()
+        with self.assertRaisesRegex(ValueError, "no retained worker chain"):
+            self.mod.main(["receipt", "--run", self.RUN, "--placement-failures"], root)
+
+    def test_placement_receipt_rejects_a_scheduler_event_for_a_different_pod_uid(self):
+        for matching in (True, False):
+            with self.subTest(matching=matching):
+                root = self.store()
+                pod = {"namespace": "boss-dev", "name": self.SESSION + "-abcde",
+                       "uid": "bb5a8352-2e63-4fd1-9b18-267706019a7f"}
+                witness = dict(pod, read_started_at="2026-12-02T05:00:00Z",
+                               read_finished_at="2026-12-02T05:00:01Z", assigned_node=None, required_node="w-1")
+                target = dict(pod, kind="Pod")
+                if not matching:
+                    target["uid"] = "dc823143-5671-4151-82c8-34ffa1953ae3"
+                message = "0/6 nodes available: Insufficient memory"
+                failure = {"name": self.SESSION, "head": "a" * 40, "cause_class": "capacity",
+                           "job_uid": "39484880-cdb7-481a-b6fc-80bc11b95267", "pod_observation": witness,
+                           "cause": "FailedScheduling: " + message,
+                           "events": [{"type": "Warning", "reason": "FailedScheduling",
+                                       "message": message, "involvedObject": target}]}
+                self.mod.save_record(root / (self.SESSION + ".failure.json"), failure)
+                attempt, = self.placement_failures(root)["attempts"]
+                self.assertEqual(attempt["state"], "capacity" if matching else "unknown")
+
+    def test_placement_receipt_refuses_to_attribute_unbound_or_unverified_failures(self):
+        for name, head, cause_class, expected in [
+            (self.SESSION, "b" * 40, "capacity", "unknown"),
+            (self.SESSION, "a" * 40, "capacity", "unknown"),
+            (self.SESSION, "a" * 40, None, "other"),
+            ("dev-build-0000000000000000", "a" * 40, "capacity", "unknown"),
+        ]:
+            with self.subTest(name=name, head=head, cause_class=cause_class):
+                root = self.store()
+                self.mod.save_record(root / (self.SESSION + ".failure.json"),
+                                     {"name": name, "head": head, "cause_class": cause_class,
+                                      "cause": "Pod volume affinity conflict"})
+                attempt, = self.placement_failures(root)["attempts"]
+                self.assertEqual(attempt["state"], expected)
+                self.assertNotIn("pod", attempt)
 
     def test_a_pass_printed_before_exit_1_is_recorded_as_exit_1_after_a_started_record(self):
         root = self.store()

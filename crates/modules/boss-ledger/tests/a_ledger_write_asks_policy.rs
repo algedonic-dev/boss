@@ -105,7 +105,7 @@ fn registry_doors() -> Vec<(Method, &'static str, Resource)> {
 
 /// How many write routes the router serves, at equality: a door added
 /// or removed is a change to this car's sweep that someone must read.
-const WRITE_ROUTES: usize = 29;
+const WRITE_ROUTES: usize = 30;
 
 /// The router's body, from `pub fn router_with(` to its closing brace —
 /// the one function that holds every route since it took both ports,

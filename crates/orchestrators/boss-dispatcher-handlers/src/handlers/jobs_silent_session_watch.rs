@@ -49,8 +49,9 @@
 //!     rule names `factory_restart_`, the key infra/dev/factory-loop.sh
 //!     writes when it relaunches the CLI after a failed turn, and
 //!     `factory_turn`, which rides with the `last_active_at` the loop
-//!     stamps at every turn start and end so the age-out never closes a
-//!     live factory. A supervisor that is alive while the model is not is
+//!     stamps at every turn start and a clean turn's end so the age-out
+//!     never closes a live factory (a failed turn's end writes
+//!     `factory_turn` alone, 2d79f0f3). A supervisor that is alive while the model is not is
 //!     still a factory that builds nothing, and its writes (a turn start
 //!     at least every 30 min while it climbs the ladder, or one at the
 //!     reset a provider's limit named, 4d092b09) would otherwise hold
@@ -401,7 +402,8 @@ pub fn claimed(rows: &[Json], actor: &Actor) -> Vec<Held> {
                     "{} `{}` ({}, {})",
                     text(r, "workflow"),
                     text(step, "spec_slug"),
-                    text(r, "priority"),
+                    // Word or number, as served (design 67f17da0 D3).
+                    boss_core::priority::spelt(&r["priority"]).unwrap_or_default(),
                     text(r, "job_title"),
                 ),
             })
@@ -1867,6 +1869,15 @@ mod tests {
         let c = claimed(&queue, &codex());
         assert_eq!(c.len(), 1, "{c:?}");
         assert_eq!(c[0].packet, "j-s1");
+
+        // Readers first (design 67f17da0 D3, 2026-12-08): a claim served
+        // with its priority as the NUMBER is named as with the word; a
+        // string read named it with an empty priority, `(, t)`.
+        let mut numbered = queue[0].clone();
+        numbered["priority"] = json!(800);
+        let n = claimed(&[numbered], &codex());
+        assert_eq!(n[0].what, c[0].what);
+        assert!(n[0].what.contains("(urgent, t)"), "{}", n[0].what);
     }
 
     #[test]
@@ -2742,7 +2753,7 @@ mod tests {
     }
 
     /// B1's other half: infra/dev/factory-loop.sh writes `last_active_at`
-    /// at every turn start and end, so the six-hour age-out never closes
+    /// at every turn start and a clean turn's end, so the six-hour age-out never closes
     /// a live factory's session. That heartbeat is the SUPERVISOR's — it
     /// rides with a `factory_turn` key — and must not read as the factory
     /// speaking, or a loop relaunching a limited CLI every 30 minutes

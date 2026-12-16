@@ -34,6 +34,7 @@
   import { fetchNeedsYou, type NeedsYou } from '../yard/human-needs';
   import { safeLinkHref } from '@boss/web-kit/links';
   import StationFloor from './StationFloor.svelte';
+  import LocalUtc from './LocalUtc.svelte';
   import { resourcesHref } from './resources/resources';
   import { claimsPath, parseTree, rootIdOf, treeHref, type StationTree } from './station-tree';
   import { parsePageClaims, stationPage, type PageClaims, type PageReads } from './station-page';
@@ -210,6 +211,29 @@
         </div>
       </div>
       {#if model.card.plate.why !== null}<p class="why" data-plate-why>{model.card.plate.why}</p>{/if}
+      {#each model.feeds as { station: receiver, reading } (receiver)}
+        <p class="feed" data-builder-feed={receiver}>
+          <strong>{receiver} feed</strong>
+          <span class="feed-note">Advisory</span>
+          {#if reading.kind === 'ready'}
+            {@const feed = reading.data}
+            {#if feed.kind === 'counted'}
+              <span>{feed.mayStart ? 'Open' : 'Full'} · {feed.count} of {feed.limit}</span>
+              <span>{feed.room} {feed.room === 1 ? 'slot' : 'slots'} available</span>
+              {#if !feed.mayStart}<span>A build or repair would wait at this limit</span>{/if}
+            {:else}
+              <span>Unread{feed.limit === null ? '' : ` · Limit ${feed.limit}`}</span>
+              <span>{feed.reason}</span>
+            {/if}
+            {#if feed.readAt !== null}<span class="feed-note">Read <LocalUtc at={feed.readAt} date seconds /></span>{/if}
+          {:else if reading.kind === 'failed'}
+            <span>Unread</span>
+            <span>{reading.error}</span>
+          {:else}
+            <span>Reading…</span>
+          {/if}
+        </p>
+      {/each}
     </header>
 
     <!-- THE FLOOR: the body (backlog dd0eb058). Keyed by the station, so
@@ -284,6 +308,8 @@
   /* The answer band: the line's rail, the name, three linked counts, and
      the binding plate. */
   .head { margin-bottom: var(--s3); }
+  .feed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 8px 0 0; font-size: 12px; }
+  .feed-note { color: var(--static); }
   .band { display: flex; align-items: stretch; flex-wrap: wrap; background: var(--band); color: var(--on-band);
     border-radius: var(--radius); overflow: hidden; min-height: 56px; }
   .band.adhoc { outline: 2px dashed var(--static); outline-offset: -2px; }

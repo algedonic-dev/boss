@@ -30,6 +30,8 @@
 //! - `path_stub`, the one spelling of a stub bin directory first on
 //!   PATH: the call log, the handoff to the real binary, and which calls
 //!   the fixture never answers (backlog 59f4b65d)
+//! - `pinned_toolchain`, the one way a test that builds a crate outside
+//!   the repository runs the repository's cargo (backlog 42041d35)
 //! - `adapters_agree!`, one body of assertions run against every adapter
 //!   of a port, one test per (case, adapter) — see `adapter_suite`
 //!   (design 3036296f, mechanism C)
@@ -58,6 +60,7 @@ pub mod signals;
 #[cfg(feature = "postgres")]
 pub mod test_db;
 pub mod test_values;
+pub mod toolchain;
 pub mod tree;
 
 pub use assertions::*;
@@ -72,6 +75,7 @@ pub use scratch::{copy_exec, create_dir, scratch_dir, scratch_path, write_exec, 
 pub use signals::with_default_signals;
 #[cfg(feature = "postgres")]
 pub use test_db::TestDb;
+pub use toolchain::pinned_toolchain;
 pub use tree::{
     CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, LINT_LIB_DIRS, TREE_WIDE_FILE_PATTERN,
     TREE_WIDE_TEST_PATTERN, copy_gate_sh, copy_lint_libs, dispatcher_rules_dir, repo_root,

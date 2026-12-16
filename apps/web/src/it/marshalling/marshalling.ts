@@ -50,7 +50,18 @@ export type StationLoadRow = Readonly<{
   /** Members that also stand at another station in the same read.
    *  `null` from a server that does not count it — unknown, not none. */
   alsoElsewhere: number | null;
+  feed: StationFeed | null;
 }>;
+
+type FeedDetails = Readonly<{
+  fedBy: readonly string[];
+  readAt: string | null;
+}>;
+
+export type StationFeed = FeedDetails & (
+  | Readonly<{ kind: 'counted'; count: number; limit: number; room: number; mayStart: boolean }>
+  | Readonly<{ kind: 'unread'; limit: number | null; reason: string }>
+);
 
 /** The load read whole: its rows, and how many DISTINCT packets they
  *  hold between them — which is not their depths' sum, because a packet
@@ -98,6 +109,28 @@ const LOAD_PATH = '/api/stations/load';
 const FLOW_PATH = '/api/stations/flow';
 const QUEUE_AGE_PATH = '/api/jobs/queue-age';
 
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((value): value is string => typeof value === 'string' && value !== '') : [];
+
+function parseFeed(raw: unknown): StationFeed | null {
+  if (raw === null || raw === undefined) return null;
+  const feed = typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const readAt = str(feed.read_at);
+  const details = {
+    fedBy: strings(feed.fed_by),
+    readAt: readAt !== null && Number.isFinite(Date.parse(readAt)) ? readAt : null,
+  };
+  const limit = count(feed.limit);
+  const total = count(feed.count);
+  const room = count(feed.room);
+  const mayStart = feed.may_start;
+  const unread = strings(feed.unread);
+  if (unread.length === 0 && limit !== null && total !== null && room !== null && typeof mayStart === 'boolean') {
+    return { ...details, kind: 'counted', limit, count: total, room, mayStart };
+  }
+  return { ...details, kind: 'unread', limit, reason: unread.join(' · ') || 'The station load returned an incomplete feed reading' };
+}
+
 export function parseStationLoad(raw: unknown): ReadonlyArray<StationLoadRow> {
   return readEnvelope(LOAD_PATH, raw).data
     .map((r) => ({
@@ -107,6 +140,7 @@ export function parseStationLoad(raw: unknown): ReadonlyArray<StationLoadRow> {
       depth: num(r.depth) ?? 0,
       oldestAgeDays: num(r.oldest_age_days),
       alsoElsewhere: num(r.also_elsewhere),
+      feed: parseFeed(r.feed),
     }))
     .filter((r) => r.station !== '');
 }

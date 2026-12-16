@@ -56,11 +56,13 @@
 # the branch-writing below is reached only once the judge can adopt, and
 # the car that teaches it re-qualifies it with its own fixture.
 #
-# NOT THIS CAR either: the review-source change that lets
-# merge-tenant-main accept this verb's ops-request as the branch's author
-# (until it lands, ops-runner verify_review refuses a merge of this
-# branch, correctly: no agent-run built it); and the triggers — after
-# every publish-tenant read-back, and a daily clock rule.
+# THE BRANCH'S AUTHOR IS THIS VERB'S REQUEST (design 77e36e73 car c2):
+# no agent-run builds it, so ops-runner verify_review accepts as the
+# merge's source the export-tenant request whose runner-recorded effect
+# is this script's last line below, `<repo> <branch> is <commit>`, for
+# exactly the branch and commit the merge plan names. An "already held"
+# run pushed nothing and authors nothing. NOT THIS CAR: the triggers —
+# after every publish-tenant read-back, and a daily clock rule.
 #
 # THE BOUND IS BY CONSTRUCTION. The repo and ref are the instance's own
 # `tenant_repo` / `tenant_ref` from infra/cluster/instances.toml, never a
