@@ -44,9 +44,27 @@ fn historical_receipt_v1_replays_its_original_successor_admission() {
     for key in ["_actor", "_partition", "_simulated"] {
         retained.as_object_mut().unwrap().remove(key);
     }
+    // The log keeps the words this receipt was recorded with, and they
+    // read back as the priorities they migrate to. What the receipt
+    // SERVES now is each of its rows' numbers (backlog 9ca42fe5, design
+    // 67f17da0 D5); nothing else of it changed. The births inside the
+    // command are retained events, so they keep their recorded words.
+    let mut served = retained.clone();
+    for row in [
+        "/source",
+        "/source_before",
+        "/command/request/translation/successor",
+    ] {
+        let priority = served
+            .pointer_mut(&format!("{row}/priority"))
+            .unwrap_or_else(|| panic!("the receipt carries {row}"));
+        let recorded = boss_core::priority::on_wire(priority).expect("a recorded word reads");
+        assert!(priority.is_string(), "{row} was recorded as a word");
+        *priority = serde_json::json!(recorded.number());
+    }
     assert_eq!(
         serde_json::to_value(&receipts[&marker.event_id]).unwrap(),
-        retained
+        served
     );
 }
 

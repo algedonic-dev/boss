@@ -58,6 +58,7 @@ pub(super) const PAYLOAD_KEYS: &[&str] = &[
     // Where a pool's capacity number comes from (T5, backlog 84f570a1).
     "capacity_from",
     "draws",
+    "subscription_weekly_usage",
     // The station that keeps a pool (backlog 42cd9a83).
     "keeper",
     "claim",
@@ -414,7 +415,9 @@ async fn advance_native(
 #[cfg(test)]
 mod tests {
     use super::{PAYLOAD_KEYS, RetentionPace};
-    use crate::pools::{PoolCapacity, PoolKind, PoolSpec, RosterDeclaration};
+    use crate::pools::{
+        PoolCapacity, PoolKind, PoolSpec, RosterDeclaration, SubscriptionWeeklyUsage,
+    };
 
     /// Backlog b8622460: refusals in a row wait longer each time, to two
     /// minutes, and one pass that holds ends the wait.
@@ -466,6 +469,11 @@ mod tests {
             keeper: Some("operations".into()),
             models: vec!["opus-5-5".into()],
             draws: vec!["agent-claude".into()],
+            subscription_weekly_usage: Some(SubscriptionWeeklyUsage {
+                used_percent: 52.25,
+                resets_at: chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::days(4),
+                read_at: chrono::DateTime::UNIX_EPOCH,
+            }),
             capacity_from: Some("the agents registry".into()),
             created_at: chrono::Utc::now(),
         };

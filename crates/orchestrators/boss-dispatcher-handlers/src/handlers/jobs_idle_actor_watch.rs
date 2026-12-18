@@ -26,7 +26,8 @@
 //! registry ties to it):
 //!   - it holds at least one READY step on an open packet whose priority
 //!     the rule's `priorities` names (the shipped rule: urgent,
-//!     emergency) — read from the actor's own queue
+//!     emergency, read as the Critical band both migrate into, review
+//!     6108c1ac A4) — read from the actor's own queue
 //!     (`/api/jobs/assignments?assignee_id=`), so a nomination on any
 //!     kind counts, not only backlog builds;
 //!   - NO agent-run of it is open (an open run is the actor working, and
@@ -88,10 +89,11 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Failures, Hold, api_client, complete_step, dispatcher_actor_header, empty_roster_refusal,
-    get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority, hold_window,
-    jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner,
-    told_recovered, with_lane, with_note, withdrawal_fields, write_json,
+    Failures, Hold, api_client, complete_step, declared_band, dispatcher_actor_header,
+    empty_roster_refusal, get_json, held_evidence, hold, hold_end_note, hold_note, hold_priority,
+    hold_window, in_declared_bands, jobs_where_slim, owner_for_filing, recovery_note, retraction,
+    rows_or_refuse, tell_owner, told_recovered, with_lane, with_note, withdrawal_fields,
+    write_json,
 };
 use super::jobs_age_out_step::last_moved;
 use super::open_work::{Carried, OpenWork, changes_note, names};
@@ -138,10 +140,6 @@ const WAIT_RECORD: &str = "idle_actor_watch_first_wait";
 #[cfg(test)]
 mod wire_tests;
 
-fn is_priority(word: &str) -> bool {
-    serde_json::from_value::<boss_core::job::Priority>(json!(word)).is_ok()
-}
-
 /// The rule's declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bounds {
@@ -176,9 +174,12 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
     if priorities.is_empty() {
         return Err("`priorities` names no priority — the watch would read nothing".into());
     }
-    if let Some(bad) = priorities.iter().find(|p| !is_priority(p)) {
+    // A word that names no band would match nothing — a watch that is
+    // not running — so it refuses by name (`common::declared_band`).
+    if let Some(bad) = priorities.iter().find(|p| declared_band(p).is_none()) {
         return Err(format!(
-            "`priorities` names `{bad}`, which is not a job priority — it would match no step"
+            "`priorities` names `{bad}`, which is neither a priority band nor a word one \
+             absorbs — it would match no step"
         ));
     }
     let idle_minutes = match arg(args, "idle_minutes") {
@@ -316,10 +317,14 @@ pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> 
     let mut out: Vec<Nomination> = rows
         .iter()
         .filter_map(|r| {
-            // The packet's priority as served, word or number, spelt as
-            // the rule declares it (design 67f17da0 D3).
-            let priority =
-                boss_core::priority::spelt(&r["priority"]).filter(|p| b.priorities.contains(p))?;
+            // The packet's priority as served, word or number (design
+            // 67f17da0 D3), watched when its number falls in a band the
+            // rule declares — a Critical 750 like an urgent 800 (review
+            // 6108c1ac A4) — and spelt for the alarm as served.
+            if !in_declared_bands(&r["priority"], &b.priorities) {
+                return None;
+            }
+            let priority = boss_core::priority::spelt(&r["priority"])?;
             let step = r.get("step")?;
             let assignee = text(step, "assignee_id");
             if text(step, "status") != "ready" || !actor.spellings.contains(assignee) {
@@ -1971,7 +1976,7 @@ mod tests {
             "the note first, so the lowering's guard reads the hold it lowers for"
         );
         assert_eq!(sent[1].1["priority"], "scheduled");
-        assert_eq!(sent[1].1["expected"]["priority"], "urgent");
+        assert_eq!(sent[1].1["expected"]["priority"], 800);
         landed(&mut record.alarms[0], &sent);
 
         assert!(
@@ -1991,7 +1996,7 @@ mod tests {
             .iter()
             .find(|(p, _)| p == "PUT /api/jobs/idle-alarm/priority")
             .unwrap_or_else(|| panic!("a relapse restores the priority: {sent:?}"));
-        assert_eq!(restored.1["priority"], "urgent");
+        assert_eq!(restored.1["priority"], 800);
         assert_eq!(restored.1["expected"]["priority"], "scheduled");
         assert!(sent.iter().all(|(p, _)| p != "POST /api/jobs"));
     }
@@ -2061,7 +2066,7 @@ mod tests {
             .iter()
             .find(|(p, _)| p == priority)
             .unwrap_or_else(|| panic!("the next pass restores the priority: {sent:?}"));
-        assert_eq!(restored.1["priority"], "urgent");
+        assert_eq!(restored.1["priority"], 800);
         assert!(
             sent.iter()
                 .all(|(p, _)| p != "PATCH /api/jobs/idle-alarm/metadata"),
@@ -2144,7 +2149,7 @@ mod tests {
                 .unwrap()
                 .contains("HOLD ENDED")
         );
-        assert_eq!(sent[1].1["priority"], "urgent");
+        assert_eq!(sent[1].1["priority"], 800);
     }
 
     #[tokio::test]
@@ -2279,6 +2284,44 @@ mod tests {
             nominations(&as_numbers, &actor_b(), &b()),
             nominations(&measured_queue(), &actor_b(), &b())
         );
+    }
+
+    /// The declaration names a BAND (backlog 9ca42fe5, design 67f17da0
+    /// D3; review 6108c1ac A4, 2026-12-17): `urgent,emergency` is the
+    /// Critical band they both migrate to, so a nomination on a packet
+    /// typed anywhere in it — 750, 850 — is held work like one at 800,
+    /// spelt as the number it is. Matched as words, an idle actor holding
+    /// only such work was never alarmed. The band's own name declares the
+    /// same scope.
+    #[test]
+    fn a_priority_anywhere_in_the_critical_band_is_watched() {
+        let queued = |p: Json| {
+            let mut rows = measured_queue();
+            rows.retain(|r| r["priority"] != "standard");
+            for r in &mut rows {
+                r["priority"] = p.clone();
+            }
+            rows
+        };
+        let held = |declared: &str, p: Json| {
+            let mut a = args();
+            a[0].1 = Value::String(declared.into());
+            nominations(&queued(p), &actor_b(), &bounds(&a).expect("reads"))
+        };
+        let at_800 = held("urgent,emergency", json!(800)).len();
+        assert!(at_800 > 0, "the measured queue holds urgent work");
+        for declared in ["urgent,emergency", "critical"] {
+            for p in [json!(700), json!(750), json!(850), json!(1000)] {
+                let got = held(declared, p.clone());
+                assert_eq!(got.len(), at_800, "{declared}: {p}");
+                // Spelt for the alarm as served: the number itself.
+                let spelt = p.to_string();
+                assert!(got.iter().all(|n| n.priority == spelt), "{declared}: {p}");
+            }
+            for p in [json!(699), json!(500), json!(200), json!("standard")] {
+                assert!(held(declared, p.clone()).is_empty(), "{declared}: {p}");
+            }
+        }
     }
 
     // -- the measured shape, replayed --------------------------------------

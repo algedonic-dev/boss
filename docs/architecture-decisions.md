@@ -2768,6 +2768,32 @@ of 2026-12-03 none of the four is built.
 | 3 | [3caac797](/jobs/3caac797-7a8a-48b0-8613-22f55d1c5569) | the zone triggers: queue size and oldest-ready age per row, dispatching an analyst robot (D5) | none |
 | 4 | [fd7540e6](/jobs/fd7540e6-313c-42a0-848d-e69085a63cce) | the open backlog re-admitted once through Engineering's admission station (D6) | `00fa31bf`, `631e65d8`, `e5c3ed96`, `9ca42fe5` |
 
+**Testing decides intake before a gate starts.** David approved Q1 of
+[79a93644](/jobs/79a93644-df7e-44f0-b95c-bd25c23595e0) on 2026-12-16.
+Testing runs D1 and D4 before occupying a gate bay. For a current Testing
+frame with a matching recorded intake decision, the station return
+machinery may copy the recorded reason into `return_output.reason` and
+close the frame as `refused` before a gate starts. The return retains the
+deciding actor and the intake evidence. Once a gate has started, only its
+observed result supplies the failure reason. The published `green`, `red`,
+`refused` and `lost` outcomes keep their existing fields.
+
+An unfinished or unread intake keeps the Testing frame in place and
+blocks gate launch. A legacy car without a Testing frame uses its own
+gate. Implementation must work with current pinned workflow versions and
+published route sets. Qualification covers pending intake blocking launch,
+a pre-test refusal retaining its reason and provenance, duplicate return
+delivery, and all four existing gate verdicts. The required tag kinds
+and the existing rules for held review and later route or workflow
+publication still apply. Lost-gate relaunch remains tracked on `4d416279`.
+
+As of 2026-12-17, the live registry served `test-a-change` v2. Its
+`unjudged` step was the declared producer of `return_output.reason`,
+and main (`161dd4b98f`) still selected the Testing launch path by an open
+`test` step. The duties, the pre-test return and the launch refusal are in the
+tree under [631e65d8](/jobs/631e65d8-8948-4ee5-b06d-89556d1b5ee4), and run
+once `test-a-change` is published after v2.
+
 **The tag-kind registry compiles its registries in, the trust-area list
 among them** (design-doc `a1ccfebb`, 2026-12-04, answering backlog
 `6986138a`, which blocked position 1). `boss-jobs` `include_str!`s
@@ -4162,6 +4188,18 @@ of them and activates no rule, credential, grant or tenant publication.
 
 ## Executors, runs and seats
 
+**Weekly subscription usage and API credits belong to separate pools.**
+David's 2026-12-17 direction on
+[fb2592ae](/jobs/fb2592ae-3022-488c-b952-61f4fbe67e56) applies
+[43dae74a D1](/jobs/43dae74a-a0e1-4774-beda-a2a025e91812).
+Favor subscriptions and use API credits to bring usage back to a pace
+that can last the week across the three subscriptions. As of 2026-12-17,
+account slot rows can carry the subscription's used percentage, provider
+reset time and reading time. Compare the used share with the share of
+the seven days that had elapsed when the reading was taken. An absent
+reading leaves usage unknown. Separate API credit stock rows and their
+balance evidence remain on the item.
+
 Decision `d0c1d10f` keeps review independence at the registered actor
 and alias boundary. Runs and seats for the same actor supply no
 independent reviewer. The review brief and refusal diagnostic should
@@ -4264,6 +4302,36 @@ because neither is a trust, money or strategy question.
   predicate, the success probe (car 6), and the rest of car 5 through
   its own items `f1e06d91` and `d2f33deb`. Backlog `74515a2c` tracks the
   remaining work.
+
+**Review carries the existing brakes into Release.** David approved
+[e35dc601](/jobs/e35dc601-ef37-4280-9b4a-220652fc4cad) on 2026-12-16.
+For a car whose pinned workflow declares a separate Release step, the
+station machine may complete Review once an eligible reviewer has
+recorded a qualifying RELEASE verdict for the exact head. In one
+conditional write it opens Release and carries the existing hold,
+operator stop, bound head and named reservation. Review retains the
+reviewer run and historical hold head. If the head, hold, stop or
+reservation changes concurrently, the machine reads the record and
+judges again. Replaying the transition preserves the original evidence.
+The separate Release judgment keeps its existing authority and
+eligibility requirements.
+
+An operator acting under existing operator-stop authority may stop the
+car after Release. The stop leaves the recorded release intact.
+Only the operator or the existing reserved releaser may lift it
+through the judged door. Every car whose workflow declares the separate
+phase needs a standing explicit Release for its current head before
+boarding, even when unheld. An operator stop independently bars
+boarding.
+
+[74515a2c](/jobs/74515a2c-3310-416b-b0fc-cf3a82070591) tracks
+implementation. In-flight cars keep their pinned workflows. The
+existing CHANGES return and independent review requirements apply.
+Qualification exercises a stopped car, a named reservation, a concurrent
+head or reservation change, replay, legacy cars, the CHANGES path, and
+boarding before and after a stop on a released car. The dock must show
+ready phased cars and agree with orientation on red re-gates (F4) before
+the separate phase is published.
 
 David answered [20dc4b03](/jobs/20dc4b03-51dd-4129-86ba-972564e68592)
 on 2026-12-13. The existing rules return a stranded review nomination
@@ -4661,11 +4729,70 @@ separate work under `7bfa8db1`. The first credential mint and any
 grant require David's passkey. The factory-loop refusal and native
 exclusion continue to guard the live seats.
 
+**What a factory seat may reach when it runs in its own pod.**
+David answered design
+[a58f8eab](/jobs/a58f8eab-ffbd-4761-ac32-c57192a23ada) on 2026-12-17,
+option A on each of its three questions. It follows `a9365399` and
+`b1a57de0` above and belongs to backlog `7bfa8db1`. A seat's pod holds
+no cluster key, because with one a seat could edit the record that says
+which agent it is. (Q1) **A seat asks for a gate or a worker.** It files
+a signed request through the jobs API, and a program that already has
+the power creates the Job from the definition on main. The seat chooses
+the branch and the run the Job is for, and nothing else in it. A key
+that can only create Jobs was declined: the cluster cannot limit by
+permission what a Job contains. (Q2) **The cluster checks each pod the
+launcher creates.** An admission rule admits a pod from the launcher
+only when it matches the reviewed definition, and refuses when the rule
+cannot be read. The check inside the launcher was declined as the only
+limit, because it runs in the program it is meant to limit. (Q3) **A
+seat sees the code, the worktrees, the tools and its own login**, not
+the SSH folders or the other agents' logins. This reduces the risk and
+does not end it: a seat can still change code and tools that the dev
+pod runs later. A disk of its own for each seat is the real separation
+and was suggested as a later step, not decided.
+
+The same design records three engineering decisions, which David was not
+asked to make. A seat stays on the dev pod's machine, because `/work`
+attaches to one machine at a time. Before a planned move of the dev pod
+the launcher lets each seat finish its turn, ends it, and starts it
+again after the move. If the machine itself fails, the seats stop with
+it and are started again. A seat that stops is never restarted in place:
+it gets a new pod and a new launch record. The forge token the gates
+read with is replaced before the first seat starts (backlog `9723009a`).
+
+As of 2026-12-17 no seat runs this way. The seat pod template,
+`infra/cluster/factory-seat-pod.yaml`, landed that day (car `f42d4050`,
+train #2400). It mounted all of `/work` at first. It now names the
+folders of Q3 one by one, and `bind_factory_pod` refuses any other, adds
+the login of the agent the pod is bound to and refuses an agent with no
+one login of its own. The checkout and the tools are read-only. Its
+`.git` is not, because the worktrees keep their state there, so a seat
+can still leave code that the dev pod's next git command runs. No
+launcher reads the template. On that date main held no launcher, worker
+request or admission rule for seats, and two things on it did not meet
+Q1. A gate was already a filed request whose Job the conductor
+creates, but the request carried the whole Job as the submitter rendered
+it, and filing one needed `kubectl`. A worker ran each command through
+`kubectl exec` from `infra/dev/dev-build.py`, which needs a cluster key,
+so creating the Job for a seat is only half of giving it a worker.
+Backlog `7bfa8db1` holds what is left. These answers grant nothing. The
+launcher's credential and each new permission still need David's
+passkey.
+
 [1bd241ef](/jobs/1bd241ef-dfef-4935-bd22-ddd216244155) puts factory
 supervision settings in a versioned registry under existing scoped
 platform publication authority. An immutable seat ID references its
-registered executor. The revision holds the CLI and drain document,
-turn interval, pull mode, interactive twin and explicit default.
+registered executor. [65d19d13](/jobs/65d19d13-fece-4e14-ba95-8873b41c8792)
+(2026-12-15) took the drain document and prompt off the row: each seat
+holds its CLI, turn interval, pull mode and interactive twin, and the
+revision holds an explicit default. The twin is the interactive session
+that signs as the seat's agent and is never started beside it, stated
+on every seat or as null and never by omission (`6384ea44`). It carries
+that exclusion and no login. A seat's CLI login home is its agent's, the
+one the harness signing as that agent declares in
+`infra/platform/harnesses/`; `dev-session.sh` reads it there and does not
+start a seat whose agent has no one home declared for the seat's CLI
+(`37e71bb1`). So the login home needs no field of its own.
 Stations and capacity come from the executor and resource registries.
 Boot, the loop and recovery use one validated revision, and the
 launcher records it at start. A running loop keeps its admitted
@@ -4673,9 +4800,12 @@ revision until a supported transition. Off switches and exclusion follow the
 immutable seat ID. Activating changes to an executor binding, launch
 namespace, controller set or credential boundary requires separate
 recorded David approval. The credentialed launcher and independent
-observer keep their authorities. As of 2026-12-14, boot and the loop
-still read the source table. Delivery is tracked on `37e71bb1`. The
-privacy refusal and rename decision remain on `62f5c5ae`.
+observer keep their authorities. A draft revision is one immutable audit
+fact, `jobs.factory_seat.draft_saved`, and never a row of the revision
+table, so no reader can select it. As of 2026-12-17, nothing stages or
+publishes a draft and only tests read a revision; boot and the loop
+still read the source table. Delivery is tracked on `37e71bb1`. The privacy refusal and rename decision remain
+on `62f5c5ae`.
 
 **A dev-build worker starts from a warm target built from origin/main**
 (design `12559782`, 2026-11-13, answering backlog `db949aee`). This is
@@ -7883,6 +8013,36 @@ root-tree rules minting for `boss-reader`. Not built: `boss-writer` is
 not declared in `forge-accounts.json`, no writer rule names it, and item
 `70555ffd` is open.
 
+**The gates' read token is replaced before the old `boss-gcp` token is
+deleted, and nobody looks at what it held** (design-doc *Retire the old
+boss-gcp forge token: replace the gates read token first, then delete
+it*, `6061e46a`, David 2026-12-16, both questions accepted as proposed;
+answers backlog `9723009a`). `boss-gcp` is a `write:repository` token of
+a site admin, and its conductor left boss-gcp on 2026-09-04. It looked
+safe to delete, but `infra/platform/forge-tokens.toml` says the same
+value was put in Secret `boss-dev/forge-read`, which every gate clones
+with, and nothing records that being undone. Finding out would mean
+comparing secret values, and replacing the value makes the answer
+irrelevant. (Q1) **`forge-read` becomes a registered, broker-made,
+read-only token of `boss-reader`.** The Secret keeps its name, so its
+eight mounts do not change, and the existing handler
+`credential.rotate.forgejo` mints it. The broker installs a token before
+it verifies it, so the account is proved first where a failure is cheap:
+boss-gcp's own read token moves to `boss-reader`, and only when boss-gcp
+has fetched with it is `forge-read` rotated, while no train is being
+gated. Each of the two spares the other's instances. (Q2) **A person
+deletes `boss-gcp` on the forge's token page**, at least one day after
+the gates have moved, and writes its name and number on the `revoke`
+step of the `forge-read` rotation, which names no old token and so waits
+for a person. If the page shows it used since the swap it is not
+deleted, and its user is found first. A signed revoke-only road was
+declined: the need comes up only a few more times, as the remaining
+tokens leave david's account, and for one person it costs more than it
+saves. Declared by the rule `broker-rotates-the-forge-read-token`, the
+Role `credential-broker-forge-read` and the row in
+`infra/cluster/forge-read-declaration.toml`. As of 2026-12-16 neither
+rotation has run; item `9723009a` holds where the plan stands.
+
 **Who may act on a step is a predicate over authoritative actor facts, and
 eligibility never grants authority or implies presence.** Design
 `347d14ee` (answers b4330f74; David decided that human is an actor
@@ -10695,6 +10855,26 @@ when the registry does not already serve it under `:rust1.96` too. The double ru
 on 2026-09-13 taught that a tag in the mirror *list* is a declaration
 and the registry holding it is the fact, which the converge now closes
 before it builds.
+
+**Repair admission after a judged-red train requires exact-head attribution.**
+David approved Q1 and Q2 of design `b9e1e3b3` on 2026-12-17.
+Implementation remains open under `11b73605` as of 2026-12-17.
+
+- **Q1.** Only a conductor-authorized attribution from the checked
+  judged-red hold transition can qualify a car for repair. The typed
+  audit record binds the train, its frozen verdict and assembled commit,
+  the exact car and boarded commit, and the applicable hold revision.
+  Authorship comes from the authorized writer and its audit stamp.
+  Admission requires a settled product failure with a uniquely attributed
+  car under the existing judgment (`cb31f4a5`). The repair claim must
+  check the attribution against the current hold and exact forge head,
+  then apply its existing eligibility rules and single-writer fence.
+  The repair stays on the same car under its hold. It still requires a
+  separate re-gate and independent review of the newly gated head.
+- **Q2.** When the typed attribution is absent, keep the car held and
+  refuse this repair admission. An unlocated one-car red can still place
+  a hold. Historical attestation requires a separate reviewed contract
+  for authority and exact evidence.
 
 **A tree is proven once: a one-car train whose inputs equal its car's
 gate carries the car's green.** Design `cdf626ac` ("Prove each tree once,
@@ -14776,19 +14956,25 @@ revokes the token. As of 2026-12-09, both Claude harnesses still declare
 `3869107c` tracks launch and activation.
 
 **A build-pool pull settles on a recorded outcome.** Design `cccd9440`
-keeps a resource refusal as a reconciled state with zero account or feed
-reservations. Its retry time or the Empty interval schedules an ordinary
-rejudgment at the station door. A third consecutive refusal of the same
-resource files one alarm. An unresolved `Pending` pull can settle on an
-authoritative outcome for its exact request. A committed native claim
-settles to its original outcome. If no pull committed, proof
-comes from an explicit station precommit refusal for that request or the
-server-owned terminal fence in design `73e6ed27` Q1 and Q2, keyed by
-request ID and shared by both journals. A timeout, missing receipt or
-repeated negative read leaves the hold visible. An overdue reservation
-files one alarm. Replaying a settled receipt is a no-op. Each new pull
-reserves by request ID. Implementation was open on 2026-12-09 in
-`6175feff` and depends on the terminal fence.
+keeps a recorded resource refusal as a reconciled state with zero
+account or feed reservations. Its retry time or the Empty interval
+schedules an ordinary rejudgment at the station door. D2a's precommit
+refusal answers one send. The station stores no outcome for it, and
+another send under the same request may still claim. The reservation
+holds until the exact request's receipt settles it. When the station
+serves no selection and the launcher sees no robot that may still run,
+the runner can send the same request again. The build station's live
+Empty recheck interval spaces sends, and the journal records each resend
+before launching. An unread receipt leaves the hold visible with its
+reason. Replaying a settled receipt is a no-op. Each new pull reserves by
+request ID.
+
+D2b, ending a pull without sending it again, requires the server-owned
+terminal fence in design `73e6ed27` Q1 and Q2, keyed by request ID and
+shared by both journals. The design also calls for one alarm on the third
+consecutive refusal of the same resource and one on an overdue
+reservation. Backlog `6175feff` records the remaining alarm work as of
+2026-12-17.
 
 **So today** (origin/main `5f3cd40d0`, 2026-11-13): a launched agent
 runs in the dev pod as the session's Unix account. A `process` launch is
@@ -15560,17 +15746,30 @@ may be corrected once by the founder** (design `2b3a267e`; David's
 answer, 2026-11-22, on approval `9885f815`, copied to Q1; backlog
 `c3e83668`). A reservation that holds only an agent's alias locks out the
 agent it names, and the release rule above refuses it on purpose.
-Decided: the server is to refuse a new alias reservation and offer the
-agent's id, and to refuse when it cannot read who a person is; the
-release rule does not change. Q1 approves building one fenced, one-use correction that changes
-only the reserved owner, and applying it to car `909a8593` needs its own
-exact approval. Not built as of 2026-11-28 (main `54d97acff`): the
-reservation write judges no identity and there is no correction door.
+The reservation write refuses a new alias and offers the agent's native
+id. It also refuses an unread identity. Car `bd2bac33` shipped that
+check and Q1's one-use correction door on 2026-12-16. The correction
+changes only the reserved owner, leaves the hold in place, and preserves
+the ordinary release rules. Approval `d4272e13` covered the exact
+correction for car `909a8593`.
+
+`boss reservation request <car> --new-releaser <agent> --expires-at <instant> --why-file <file>`
+copies the reservation, hold, head and fence from one versioned review
+step read and files the `correct-a-release-reservation` packet. The
+founder signs the approval step with a passkey. Then
+`boss reservation apply <car> --approval <approval>` sends the packet
+id, and nothing else, to the correction door,
+`POST /api/jobs/{car}/release-reservation/corrections`, which checks the
+signed evidence, the expiry and the current fence before recording the
+result. **The approval is the boundary**: whoever sends it adds no
+authority, a refusal is printed and followed by no other write, and one
+approval corrects one review step once. The same approval sent again
+returns the recorded result while that correction still stands, and is
+refused if the reservation has changed since.
 The build was under a recorded safety stop on `c3e83668` from
 2026-11-23 until 2026-12-01, when David's order lifted it (recorded on
 the item as `stop_lifted`; how a stop is to be written and lifted is
-design `edea3c00`, under §Executors, runs and seats). The car is still
-held as of 2026-12-03.
+design `edea3c00`, under §Executors, runs and seats).
 
 ## Both review holds stay; the cost is the wait after a verdict (e2f42de3, 2026-11-15)
 

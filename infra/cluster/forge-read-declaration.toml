@@ -1,0 +1,52 @@
+# The registry row of the READ-ONLY forge token every gate clones with
+# (design 6061e46a, question Q1, David 2026-12-16; backlog 9723009a). A
+# registry row is INSTANCE DATA (docs/tenant-contract.md, "Credentials
+# are declared, never carried"): nothing in this tree publishes it, and
+# the converge does not read this file. It is here so the row is reviewed
+# with the car that declares the credential. It is held equal to its rule
+# (infra/dispatcher/rules/broker-rotates-the-forge-read-token.toml) by
+# crates/core/boss-dispatcher/tests/forge_read_token_rule.rs, and to the
+# workloads that mount the Secret by crates/core/boss-testing/tests/
+# the_gates_read_token_names_every_mount.rs.
+#
+# TO PUBLISH, by the operator, once that rule has converged and
+# boss-gcp has fetched with the token of the rotation that goes first
+# (design 6061e46a, step 1): add the [[credential]] block below,
+# unchanged, to the instance repository's seeds/credentials.toml and run
+# `boss tenant publish` there. Publishing rotates nothing. A
+# rotate-a-credential packet on Subject forge-read can then be filed; its
+# `scope` step is David's, names no old token, and is signed when no
+# train is being gated.
+#
+# PUBLISH BEFORE THE SCOPE IS SIGNED. credential.rotate.forgejo reads
+# this row before it mints (backlog f9d686ee) and refuses a credential the
+# registry does not hold: nothing is minted, the Secret is not written and
+# the gates go on cloning, but the signed packet does not fire again, so
+# the rotation needs a new packet and a second signature.
+#
+# THE CONSUMERS are every workload that mounts the Secret, each with the
+# file that declares the mount. Read them before revoking anything. The
+# factory seat's line names a template: as of 2026-12-17 nothing launches
+# one (backlog 7bfa8db1), and one that runs is a pod per invocation.
+#
+# No value is ever a field here: the registry holds locations.
+[[credential]]
+id = "forge-read"
+kind = "forgejo-access-token"
+issuer = "forgejo (the forge host), minted by the credential broker (credential.rotate.forgejo)"
+principal = "user boss-reader"
+scopes = ["read:repository"]
+storage_location = "k8s Secret boss-dev/forge-read key token"
+consumers = [
+  { kind = "secret-mount", location = "/etc/forge/token in every gate pod (infra/gate-runner/gate-runner.yaml): the clone of the branch under test; a gate cannot start without the Secret" },
+  { kind = "secret-mount", location = "/etc/forge/token in the check lane's fetch container (infra/check-lane/check-lane.yaml)" },
+  { kind = "secret-mount", location = "/etc/forge/token in the train's consist worker (infra/consist-worker/job.json)" },
+  { kind = "secret-mount", location = "/bootstrap-forge/token in an isolated dev build's bootstrap (infra/dev/dev-build.py)" },
+  { kind = "secret-mount", location = "/etc/forge/token in the boss-dev pod (infra/cluster/manifests/boss-dev.yaml): the pod's git credential helper for the forge" },
+  { kind = "secret-mount", location = "/etc/forge/token in the dev pod's standby (infra/cluster/manifests/boss-dev-standby.yaml)" },
+  { kind = "secret-mount", location = "/etc/forge/token in the nightly playground crawl (infra/cluster/manifests/boss-playground-crawl.yaml)" },
+  { kind = "secret-mount", location = "/etc/forge/token in the daily recovery sheet (infra/cluster/manifests/boss-recovery-sheet.yaml)" },
+  { kind = "secret-mount", location = "/etc/forge/token in each factory seat's pod, once a launcher creates them (infra/cluster/factory-seat-pod.yaml)" },
+]
+rotation_policy = "on-demand"
+notes = "The token every gate clones david/boss with, read-only (design 6061e46a, David 2026-12-16). Placed by hand until its first rotation, so the value it holds before then has no record. Rotated by the credential broker: dispatcher rule broker-rotates-the-forge-read-token fires credential.rotate.forgejo off the scope step of a rotate-a-credential packet, mints a forgejo token for user boss-reader, a read collaborator on one repository, with scope read:repository, stores it in this Secret, and proves it by reading that repository. Forge-side instances are named forge-read-<first 8 of packet id>. The first rotation names no old token; its revoke step is where the deletion of the old token boss-gcp is recorded. Not a token of the forge's site admin, whose read:repository reads every repository on the forge (design 0af333ee)."

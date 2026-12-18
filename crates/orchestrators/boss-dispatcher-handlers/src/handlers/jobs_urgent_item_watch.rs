@@ -18,7 +18,8 @@
 //! had a run, or whose run ended `refused`, is never freed.
 //!
 //! SCOPED BY PRIORITY, AND THE SCOPE IS THE RULE'S ARGS. `priorities`
-//! names which items are read (the shipped rule: `urgent,emergency`);
+//! names which items are read (the shipped rule: `urgent,emergency`,
+//! read as the Critical band both migrate into, review 6108c1ac A4);
 //! everything else is not read at all, so a standard build is never
 //! released and never alarmed — the flat list the overdue alarm stands
 //! apart from stays unshouted. The three bounds ride beside it as
@@ -74,8 +75,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value as Json, json};
 
 use super::common::{
-    api_client, empty_roster_refusal, get_json, jobs_where_slim, row_or_refuse, rows_or_refuse,
-    write_json,
+    api_client, declared_band, empty_roster_refusal, get_json, in_declared_bands, jobs_where_slim,
+    row_or_refuse, rows_or_refuse, write_json,
 };
 use super::jobs_age_out_step::last_moved;
 use super::jobs_agent_step_overdue::agent_identities;
@@ -114,14 +115,6 @@ const LEGACY_ITEM_KEY: &str = "rescope_item";
 /// The key the schedule runner writes the firing instant under, on
 /// every sub-day tick (`schedule_runner::tick`).
 const TICK_AT: &str = "_at";
-
-/// Is `word` a job priority, as the jobs API spells one? Read off
-/// `boss_core::job::Priority`'s own serde form rather than a copy of
-/// its words (CLAUDE.md §9a). A `priorities` word that is not one would
-/// match nothing — a watch that is not running — so it refuses by name.
-fn is_priority(word: &str) -> bool {
-    serde_json::from_value::<boss_core::job::Priority>(json!(word)).is_ok()
-}
 
 /// The rule's declaration: which priorities are read, and the three
 /// bounds.
@@ -166,9 +159,12 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
     if priorities.is_empty() {
         return Err("`priorities` names no priority — the watch would read nothing".into());
     }
-    if let Some(bad) = priorities.iter().find(|p| !is_priority(p)) {
+    // A word that names no band would match nothing — a watch that is
+    // not running — so it refuses by name (`common::declared_band`).
+    if let Some(bad) = priorities.iter().find(|p| declared_band(p).is_none()) {
         return Err(format!(
-            "`priorities` names `{bad}`, which is not a job priority — it would match no item"
+            "`priorities` names `{bad}`, which is neither a priority band nor a word one \
+             absorbs — it would match no item"
         ));
     }
     Ok(Bounds {
@@ -181,9 +177,10 @@ pub fn bounds(args: &[(String, Value)]) -> Result<Bounds, String> {
 
 /// Watch the declared priorities, excluding legacy RESCOPE packets. The
 /// item's priority is read as served, word or number (design 67f17da0
-/// D3), and matched spelt as the declaration spells it.
+/// D3), and matched by the BAND its number falls in, so a Critical item
+/// typed 750 is watched like an urgent one (review 6108c1ac A4).
 fn watched(item: &Json, b: &Bounds) -> bool {
-    boss_core::priority::spelt(&item["priority"]).is_some_and(|p| b.priorities.contains(&p))
+    in_declared_bands(&item["priority"], &b.priorities)
         && item["metadata"].get(LEGACY_ITEM_KEY).is_none()
 }
 
@@ -819,6 +816,32 @@ mod tests {
         assert!(!served(json!(200)));
         assert!(!served(json!(650)));
         assert!(!served(Json::Null));
+    }
+
+    /// The declaration names a BAND (backlog 9ca42fe5, design 67f17da0
+    /// D3; review 6108c1ac A4, 2026-12-17): `urgent,emergency` is the
+    /// Critical band they both migrate to, so a packet typed anywhere in
+    /// it — 750, 850 — is watched like 800 and 900. Matched as words, a
+    /// Critical packet the door had stored at 750 was never read, and an
+    /// urgent item claimed with nothing executing it sat unreleased.
+    /// The band's own name declares the same scope.
+    #[test]
+    fn a_priority_anywhere_in_the_critical_band_is_watched() {
+        let watched_under = |declared: &str, p: Json| {
+            let mut a = args();
+            a[0].1 = Value::String(declared.into());
+            let mut it = item("urgent", NOW, "active", "agent-claude-b");
+            it["priority"] = p;
+            watched(&it, &bounds(&a).expect("the declaration reads"))
+        };
+        for declared in ["urgent,emergency", "critical"] {
+            for p in [json!(700), json!(750), json!(850), json!(1000)] {
+                assert!(watched_under(declared, p.clone()), "{declared}: {p}");
+            }
+            for p in [json!(699), json!(500), json!(200), json!("standard")] {
+                assert!(!watched_under(declared, p.clone()), "{declared}: {p}");
+            }
+        }
     }
 
     #[test]

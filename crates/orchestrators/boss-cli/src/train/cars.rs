@@ -485,11 +485,10 @@ pub(crate) fn parked_ready(job: &Value) -> bool {
     if boss_jobs::car_fold::unproven_carriage(job).is_some() {
         return false;
     }
-    // Past its review on a protocol with its own Release step, a car waits
-    // for a release that stands at the head its green vouches for (backlog
-    // 74515a2c). `dock` asks the same of the branch's own head; asked here
-    // too, such a car does not count toward a departure it would not join.
-    if boss_jobs::car_release::release_phase(job).is_some() {
+    // A declared Release step requires a completed Review and a release
+    // that stands at the gated head (design e35dc601 Q3). The dock also
+    // checks the fork head before including the car in the consist.
+    if boss_jobs::car_release::separate_release_step(job).is_some() {
         let green = boss_jobs::car::select_receipt(job);
         let head = green
             .as_ref()
@@ -1559,6 +1558,27 @@ mod tests {
     /// (backlog 74515a2c) is boardable only on a release that stands, at
     /// the head its green vouches for. Anything else is at the dock and
     /// does not count toward a departure it would not join.
+    #[test]
+    fn a_phased_car_with_open_review_does_not_count_as_parked_ready() {
+        const H: &str = "1111111111111111111111111111111111111111";
+        let mut car = ready_car();
+        car["kind"] = json!("ship-a-change");
+        car["steps"][0]["spec_slug"] = json!("review");
+        car["metadata"]["regate_receipt"] = json!({"head": H, "verdict": "green"});
+        assert!(parked_ready(&car), "legacy control");
+        car["steps"].as_array_mut().unwrap().push(json!({
+            "spec_slug": "release", "status": "pending", "metadata": {}
+        }));
+        assert!(boss_jobs::car::is_parked(&car));
+        assert!(!parked_ready(&car));
+        car["steps"][1]["metadata"] = json!({"hold_sha": H, "release":
+            {"sha": H, "review": "r", "verdict": "release"}});
+        assert!(
+            !parked_ready(&car),
+            "a retained release cannot count either"
+        );
+    }
+
     #[test]
     fn a_phased_car_is_ready_only_on_the_release_its_green_stands_at() {
         const H1: &str = "1111111111111111111111111111111111111111";

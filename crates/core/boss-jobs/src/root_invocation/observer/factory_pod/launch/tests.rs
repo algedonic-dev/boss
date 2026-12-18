@@ -19,6 +19,31 @@ fn binding() -> RootBinding {
     }
 }
 
+const LOGINS: [SeatLogin<'static>; 3] = [
+    SeatLogin {
+        actor: "agent-codex",
+        home: ".codex",
+    },
+    SeatLogin {
+        actor: "agent-claude",
+        home: ".claude",
+    },
+    SeatLogin {
+        actor: "agent-claude-b",
+        home: ".claude-b",
+    },
+];
+
+/// The launch under test, with every agent's login declared.
+fn bind_factory_pod(template: &Value, binding: &RootBinding) -> Result<Value, FactoryPodRefusal> {
+    super::bind_factory_pod(template, binding, &LOGINS)
+}
+
+/// What every container of a seat's pod must say for itself.
+fn confined() -> Value {
+    json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}})
+}
+
 fn template() -> Value {
     json!({
         "apiVersion": "v1",
@@ -32,7 +57,11 @@ fn template() -> Value {
         "spec": {
             "restartPolicy": "Never",
             "automountServiceAccountToken": false,
-            "containers": [{"name": "executor", "image": "seat"}, {"name": "helper"}]
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [
+                {"name": "executor", "image": "seat", "securityContext": confined()},
+                {"name": "helper", "securityContext": confined()}
+            ]
         }
     })
 }
@@ -262,4 +291,389 @@ fn a_template_that_hands_the_pod_an_api_token_is_refused() {
         json!([{"name": "ca", "projected": {"sources": [{"configMap": {"name": "ca"}}]}}]),
     );
     assert!(bind_factory_pod(&projected_ca, &binding()).is_ok());
+}
+
+/// `template()` with one volume beside the executor.
+fn with_volume(volume: Value) -> Value {
+    template_with("/spec", "volumes", json!([volume]))
+}
+
+#[test]
+fn a_secret_nobody_reviewed_for_a_seat_is_refused_wherever_the_pod_names_it() {
+    let items = json!([{"key": "token", "path": "t"}]);
+    let projected = |name: &str| {
+        with_volume(json!({"name": "v", "projected": {"sources": [
+            {"configMap": {"name": "ca"}}, {"secret": {"name": name, "items": items}}
+        ]}}))
+    };
+    let env = |list: &str, name: &str| {
+        template_with(
+            "/spec",
+            list,
+            json!([{"name": "executor", "securityContext": confined(), "env": [
+                {"name": "PLAIN", "value": "x"},
+                {"name": "T", "valueFrom": {"secretKeyRef": {"name": name, "key": "token"}}}
+            ]}]),
+        )
+    };
+    let env_from = |name: &str| {
+        template_with(
+            "/spec/containers/1",
+            "envFrom",
+            json!([{"configMapRef": {"name": "c"}}, {"secretRef": {"name": name}}]),
+        )
+    };
+    let mounted = |name: &str| {
+        with_volume(json!({"name": "v", "secret": {"secretName": name, "items": items}}))
+    };
+
+    // dev-session-token is the dev session's own long-lived API token.
+    for name in ["dev-session-token", "launcher-credential", ""] {
+        for pod in [
+            mounted(name),
+            projected(name),
+            env("containers", name),
+            env("initContainers", name),
+            env_from(name),
+        ] {
+            assert_eq!(
+                bind_factory_pod(&pod, &binding()),
+                Err(FactoryPodRefusal::UnreviewedSecret),
+                "{pod}"
+            );
+        }
+    }
+    for name in FACTORY_SEAT_SECRETS {
+        for pod in [
+            mounted(name),
+            projected(name),
+            env("containers", name),
+            env("initContainers", name),
+        ] {
+            assert!(bind_factory_pod(&pod, &binding()).is_ok(), "{pod}");
+        }
+        // Whole, as the machine token's rotating slots need: every reviewed
+        // Secret but the one a person filled.
+        let whole = with_volume(json!({"name": "v", "secret": {"secretName": name}}));
+        for pod in [whole, env_from(name)] {
+            let want = (name == "forge-read").then_some(FactoryPodRefusal::MoreThanTheToken);
+            assert_eq!(bind_factory_pod(&pod, &binding()).err(), want, "{pod}");
+        }
+    }
+    // A Secret reference that names nothing is not a reviewed one.
+    assert_eq!(
+        bind_factory_pod(
+            &with_volume(json!({"name": "v", "secret": {"optional": true}})),
+            &binding()
+        ),
+        Err(FactoryPodRefusal::UnreviewedSecret)
+    );
+}
+
+#[test]
+fn the_forges_read_token_is_given_by_its_one_key_and_never_more() {
+    let env = template_with(
+        "/spec/containers/0",
+        "env",
+        json!([{"name": "T", "valueFrom": {"secretKeyRef": {"name": "forge-read", "key": "k"}}}]),
+    );
+    let mut given = vec![env];
+    // An empty list is the API's word for every key.
+    for items in [
+        json!(null),
+        json!([]),
+        json!([{"key": "kubeconfig", "path": "token"}]),
+        json!([{"key": "token", "path": "token"}, {"key": "kubeconfig", "path": "k"}]),
+        json!("token"),
+    ] {
+        given.push(with_volume(json!({"name": "v", "secret": {
+            "secretName": "forge-read", "items": items
+        }})));
+        given.push(with_volume(json!({"name": "v", "projected": {"sources": [
+            {"secret": {"name": "forge-read", "items": items}}
+        ]}})));
+    }
+    for pod in given {
+        assert_eq!(
+            bind_factory_pod(&pod, &binding()),
+            Err(FactoryPodRefusal::MoreThanTheToken),
+            "{pod}"
+        );
+    }
+}
+
+#[test]
+fn a_volume_nobody_reviewed_for_a_seat_is_refused() {
+    for volume in [
+        json!({"name": "v", "hostPath": {"path": "/var/lib/kubelet"}}),
+        json!({"name": "v", "csi": {"driver": "secrets-store.csi.k8s.io"}}),
+        json!({"name": "v", "ephemeral": {"volumeClaimTemplate": {}}}),
+        json!({"name": "v", "persistentVolumeClaim": {"claimName": "boss-conductor-home"}}),
+        json!({"name": "v", "projected": {"sources": [{"podCertificate": {"signerName": "s"}}]}}),
+        json!({"name": "v", "projected": {}}),
+        // Two sources in one volume, and none: neither says what it is.
+        json!({"name": "v", "emptyDir": {}, "hostPath": {"path": "/"}}),
+        json!({"name": "v"}),
+        json!("v"),
+    ] {
+        assert_eq!(
+            bind_factory_pod(&with_volume(volume.clone()), &binding()),
+            Err(FactoryPodRefusal::UnreviewedVolume),
+            "{volume}"
+        );
+    }
+    let not_a_list = template_with("/spec", "volumes", json!({"name": "v"}));
+    assert_eq!(
+        bind_factory_pod(&not_a_list, &binding()),
+        Err(FactoryPodRefusal::UnreviewedVolume)
+    );
+    for volume in [
+        json!({"name": "v", "emptyDir": {}}),
+        json!({"name": "v", "configMap": {"name": "c"}}),
+        json!({"name": "v", "downwardAPI": {"items": []}}),
+        json!({"name": "v", "persistentVolumeClaim": {"claimName": FACTORY_SEAT_CLAIM}}),
+    ] {
+        assert!(
+            bind_factory_pod(&with_volume(volume.clone()), &binding()).is_ok(),
+            "{volume}"
+        );
+    }
+}
+
+#[test]
+fn a_pod_that_shares_its_node_is_refused() {
+    for key in ["hostNetwork", "hostPID", "hostIPC"] {
+        for value in [json!(true), json!("true")] {
+            assert_eq!(
+                bind_factory_pod(&template_with("/spec", key, value), &binding()),
+                Err(FactoryPodRefusal::SharesTheNode),
+                "{key}"
+            );
+        }
+        assert!(bind_factory_pod(&template_with("/spec", key, json!(false)), &binding()).is_ok());
+    }
+    for list in ["containers", "initContainers"] {
+        for (context, shares) in [
+            (json!({"privileged": true}), true),
+            (json!({"capabilities": {"add": ["SYS_ADMIN"]}}), true),
+            (json!({"capabilities": {"add": "ALL"}}), true),
+            (
+                json!({
+                    "privileged": false,
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {"add": [], "drop": ["ALL"]}
+                }),
+                false,
+            ),
+        ] {
+            let pod = template_with(
+                "/spec",
+                list,
+                json!([{"name": "executor", "securityContext": context}]),
+            );
+            let bound = bind_factory_pod(&pod, &binding());
+            if shares {
+                assert_eq!(bound, Err(FactoryPodRefusal::SharesTheNode), "{pod}");
+            } else {
+                assert!(bound.is_ok(), "{pod}");
+            }
+        }
+    }
+
+    for list in ["containers", "initContainers"] {
+        let pod = template_with(
+            "/spec",
+            list,
+            json!([{
+                "name": "executor",
+                "securityContext": confined(),
+                "ports": [{"containerPort": 22}, {"containerPort": 22, "hostPort": 22}]
+            }]),
+        );
+        assert_eq!(
+            bind_factory_pod(&pod, &binding()),
+            Err(FactoryPodRefusal::SharesTheNode),
+            "{pod}"
+        );
+    }
+}
+
+#[test]
+fn a_container_confined_less_than_a_seat_is_refused() {
+    let with = |list: &str, context: Value| {
+        template_with(
+            "/spec",
+            list,
+            json!([{"name": "executor", "securityContext": context}]),
+        )
+    };
+    let changed = |key: &str, value: Value| {
+        let mut context = confined();
+        context[key] = value;
+        context
+    };
+    for list in ["containers", "initContainers"] {
+        for context in [
+            json!(null),
+            json!({"capabilities": {"drop": ["ALL"]}}),
+            json!({"allowPrivilegeEscalation": false}),
+            changed("allowPrivilegeEscalation", json!(true)),
+            changed("capabilities", json!({"drop": ["NET_RAW"]})),
+            changed("seccompProfile", json!({"type": "Unconfined"})),
+            changed("appArmorProfile", json!({"type": "Unconfined"})),
+            changed("seLinuxOptions", json!({"type": "spc_t"})),
+            changed("procMount", json!("Unmasked")),
+        ] {
+            let pod = with(list, context);
+            assert_eq!(
+                bind_factory_pod(&pod, &binding()),
+                Err(FactoryPodRefusal::LessConfined),
+                "{pod}"
+            );
+        }
+    }
+    // The pod's own settings reach every container that names none.
+    let runtime = json!({"type": "RuntimeDefault"});
+    for context in [
+        json!(null),
+        json!({"seccompProfile": {"type": "Unconfined"}}),
+        json!({"seccompProfile": runtime, "seLinuxOptions": {"type": "spc_t"}}),
+        json!({"seccompProfile": runtime, "appArmorProfile": {"type": "Unconfined"}}),
+        json!({"seccompProfile": runtime, "sysctls": [{"name": "s", "value": "1"}]}),
+    ] {
+        let pod = template_with("/spec", "securityContext", context);
+        assert_eq!(
+            bind_factory_pod(&pod, &binding()),
+            Err(FactoryPodRefusal::LessConfined),
+            "{pod}"
+        );
+    }
+    let annotated = template_with(
+        "/metadata",
+        "annotations",
+        json!({"container.apparmor.security.beta.kubernetes.io/executor": "unconfined"}),
+    );
+    assert_eq!(
+        bind_factory_pod(&annotated, &binding()),
+        Err(FactoryPodRefusal::LessConfined)
+    );
+
+    // Who it runs as is the template's to say, and so is a profile of the
+    // container's own.
+    let mut own = with(
+        "containers",
+        json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": runtime,
+            "readOnlyRootFilesystem": true,
+            "runAsUser": 0
+        }),
+    );
+    own["spec"]["securityContext"] = json!({"runAsUser": 0, "fsGroup": 1500});
+    assert!(bind_factory_pod(&own, &binding()).is_ok(), "{own}");
+}
+
+/// `template()` whose executor mounts the seats' volume as `mounts` say.
+fn with_folders(list: &str, mounts: Value) -> Value {
+    let mut pod = with_volume(
+        json!({"name": "work", "persistentVolumeClaim": {"claimName": FACTORY_SEAT_CLAIM}}),
+    );
+    if list == "initContainers" {
+        pod["spec"][list] = json!([{"name": "first", "securityContext": confined()}]);
+    }
+    pod["spec"][list][0]["volumeMounts"] = mounts;
+    pod
+}
+
+#[test]
+fn a_seat_is_given_its_own_agents_login_and_the_folders_the_template_names() {
+    let tools = json!({
+        "name": "work", "mountPath": "/work/tools", "subPath": "tools", "readOnly": true
+    });
+    for (actor, home) in [("agent-codex", ".codex"), ("agent-claude-b", ".claude-b")] {
+        let seat = RootBinding {
+            actor: ActorId::RegisteredAgent(actor.into()),
+            ..binding()
+        };
+        let login = json!({
+            "name": "work",
+            "mountPath": format!("/work/home/{home}"),
+            "subPath": format!("home/{home}"),
+            "readOnly": false
+        });
+        let bound = bind_factory_pod(&with_folders("containers", json!([tools])), &seat).unwrap();
+        let containers = &bound["spec"]["containers"];
+        assert_eq!(containers[0]["volumeMounts"], json!([tools, login]));
+        assert_eq!(containers[1], template()["spec"]["containers"][1]);
+    }
+}
+
+#[test]
+fn a_seat_whose_agent_has_no_one_login_home_of_its_own_is_refused() {
+    let login = |actor, home| SeatLogin { actor, home };
+    let codex = login("agent-codex", ".codex");
+    let claude = login("agent-claude", ".claude");
+    for logins in [
+        vec![],
+        vec![claude],
+        vec![codex, codex],
+        vec![codex, login("agent-codex", ".codex-2")],
+        // Another agent's login under this agent's name.
+        vec![login("agent-codex", ".claude"), claude],
+        vec![login("agent-codex", "")],
+        vec![login("agent-codex", ".")],
+        vec![login("agent-codex", "..")],
+        vec![login("agent-codex", "../.ssh")],
+        vec![login("agent-codex", ".config/boss")],
+    ] {
+        for pod in [template(), with_folders("containers", json!([]))] {
+            assert_eq!(
+                super::bind_factory_pod(&pod, &binding(), &logins),
+                Err(FactoryPodRefusal::NoLoginHome),
+                "{logins:?}"
+            );
+        }
+    }
+    assert!(super::bind_factory_pod(&template(), &binding(), &[claude, codex]).is_ok());
+}
+
+#[test]
+fn more_of_the_seats_volume_than_the_reviewed_folders_is_refused() {
+    let mount = |path: &str, folder: Value, read_only: Value| json!({"name": "work", "mountPath": path, "subPath": folder, "readOnly": read_only});
+    let mut expanded = mount("/work/tools", json!("tools"), json!(true));
+    expanded["subPathExpr"] = json!("$(FOLDER)");
+    for list in ["containers", "initContainers"] {
+        for refused in [
+            json!({"name": "work", "mountPath": "/work"}),
+            json!({"name": "work", "mountPath": "/work", "readOnly": true}),
+            mount("/work", json!(""), json!(true)),
+            mount("/work/home", json!("home"), json!(true)),
+            mount("/work/.ssh", json!(".ssh"), json!(true)),
+            mount("/work/ssh", json!("ssh"), json!(true)),
+            // Not even the seat's own login: the binding chooses it.
+            mount("/work/home/.codex", json!("home/.codex"), json!(false)),
+            mount("/work/tools", json!("tools/../.ssh"), json!(true)),
+            // A reviewed folder at another path, writable, or silent.
+            mount("/work/code", json!("boss"), json!(true)),
+            mount("/work/tools", json!("tools"), json!(false)),
+            mount("/work/tools", json!("tools"), json!(null)),
+            expanded.clone(),
+        ] {
+            let pod = with_folders(list, json!([refused]));
+            assert_eq!(
+                bind_factory_pod(&pod, &binding()),
+                Err(FactoryPodRefusal::UnreviewedFolder),
+                "{list} {refused}"
+            );
+        }
+        for (folder, writable) in FACTORY_SEAT_FOLDERS {
+            let reviewed = mount(&format!("/work/{folder}"), json!(folder), json!(!writable));
+            let pod = with_folders(list, json!([reviewed]));
+            assert!(
+                bind_factory_pod(&pod, &binding()).is_ok(),
+                "{list} {folder}"
+            );
+        }
+    }
 }

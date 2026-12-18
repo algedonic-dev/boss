@@ -480,6 +480,36 @@ pub(crate) async fn pin_run_originals(
     Ok(originals)
 }
 
+/// Retry the pins from a committed run, and name any failure without
+/// changing the result of the operation that found the run.
+pub(crate) async fn reconcile_run_originals(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    content_base: Option<&str>,
+    actor: &str,
+    run: &str,
+    metadata: &Value,
+) -> String {
+    let content = match content_base {
+        Some(content) => Ok(content.to_owned()),
+        None => crate::tenant_publish::service_on_door(base, "content"),
+    };
+    match content {
+        Ok(content) => pin_run_originals(http, &content, actor, run, metadata)
+            .await
+            .map(|pinned| {
+                format!(
+                    "{} retained original(s) pinned as evidence of it",
+                    pinned.len()
+                )
+            })
+            .unwrap_or_else(|e| format!("WARNING: {e:#}")),
+        Err(e) => {
+            format!("WARNING: its retained originals are NOT pinned: no content door ({e:#})")
+        }
+    }
+}
+
 /// A native executor accepts the original string or a verified complete
 /// attachment. URLs never ride the reference: the existing service door
 /// chooses the target, and the file id cannot select another host/path.

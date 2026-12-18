@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(board[0].opened_at, t("2026-09-25T00:00:00Z"));
         let wire = serde_json::to_value(&board[0]).unwrap();
         assert_eq!(wire["stations"], serde_json::Value::Null);
-        assert_eq!(wire["priority"], json!("urgent"));
+        assert_eq!(wire["priority"], json!(800));
     }
 
     /// With nothing outranking, the board is an empty list — the

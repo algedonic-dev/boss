@@ -385,20 +385,24 @@ async fn a_move_of_more_than_a_pair_is_refused_before_any_write() {
     }
     let operations = row(&shared, "operations").id.clone();
     let mut reparented = moved(2);
+    // Operations holds its own shares and every one Engineering brings,
+    // read off the row: a pool Engineering reserves later (its account
+    // pools since v13, backlog e97cb864) is no line to add here.
+    let brought = row(&reparented, "engineering").allocation.clone();
     for s in &mut reparented {
         if s.name == "engineering" {
             s.parent = operations.clone();
         }
         if s.name == "operations" {
             s.version += 1;
-            for (pool, held) in [
-                ("host:w-1", 32),
-                ("host:w-2", 3),
-                ("host:w-4", 10),
-                ("robots:opus", 0),
-                ("robots:sol", 0),
-            ] {
-                s.allocation.insert(pool.into(), Quantity::from(held));
+            for (pool, share) in &brought {
+                let own = match s.allocation.get(pool) {
+                    Some(own) => own.amount().unwrap(),
+                    None => Amount::zero(),
+                };
+                let held = own.checked_add(&share.amount().unwrap()).unwrap();
+                s.allocation
+                    .insert(pool.clone(), Quantity::parse(&held.to_string()).unwrap());
             }
         }
     }

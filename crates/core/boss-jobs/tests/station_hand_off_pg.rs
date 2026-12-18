@@ -18,16 +18,20 @@ use boss_core::calendar::{
     BusinessCalendar, Reservation, ReservationId, ReservationRequest, TimeWindow,
 };
 use boss_core::event::Event;
-use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
+use boss_core::job::{
+    Job, JobId, JobStatus, Priority, Step, StepField, StepId, StepStatus, Subject,
+};
 use boss_core::port::EventBus;
 use boss_core::publisher::{DomainPublisher, EventStamp};
 use boss_jobs::events::{STATION_FRAME_POPPED, STATION_FRAME_PUSHED, STEP_COMPLETED};
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::registry::{
-    PgWorkflows, StepSpec, Terminal, WorkflowRegistry, WorkflowSpec, materialize_steps,
+    PgWorkflows, StepSpec, Terminal, WorkflowRegistry, WorkflowSpec, WorkflowStatus,
+    materialize_steps,
 };
 use boss_jobs::station_frames::{AT_STATION, StationFrame, replay};
 use boss_jobs::station_queue::StationPredicate;
+use boss_jobs::station_routes::StationRouteSet;
 use boss_jobs::stations::{StationMode, StationTrustBoundary};
 use boss_jobs::step_registry::StepRegistry;
 use boss_jobs::{JobsRepository, PgJobs, PgStations, StationKind, StationRegistry, StationSpec};
@@ -782,7 +786,8 @@ async fn the_default_frame_records_which_tag_kinds_its_packet_lacks() {
     let finding = |step: &Step| step.metadata["measured_at_admission"].clone();
     let duty = slug(&repo, job, DUTY).await;
     let recorded = finding(&duty);
-    assert_eq!(recorded["priority"], "standard");
+    // The number, as every read serves it (design 67f17da0 D5).
+    assert_eq!(recorded["priority"], 200);
     assert_eq!(recorded["tag_kinds"]["read"], "judged");
     assert_eq!(
         recorded["tag_kinds"]["absent"],
@@ -1084,4 +1089,308 @@ async fn a_retried_return_settles_a_release_the_calendar_refused() {
     .await
     .unwrap();
     assert_eq!(pops, 1, "one pop");
+}
+
+// ---------------------------------------------------------------------------
+// What a frame's steps may wait on (backlog 4d416279, point (b))
+// ---------------------------------------------------------------------------
+
+const LINE_ROOT: &str = "line-root-id";
+const LINE: &str = "line-id";
+const TESTS: &str = "line-tests-id";
+const WORKSHOP: &str = "line-workshop-id";
+const DOCK: &str = "line-dock-id";
+
+/// A station protocol of `steps` as (title, kind, ready_when); a step of
+/// kind `outcome` is the terminal of that name.
+fn line_protocol(owner: &str, steps: &[(&str, &str, &str)]) -> WorkflowSpec {
+    let rows = steps
+        .iter()
+        .map(|(title, kind, ready_when)| StepSpec {
+            title: (*title).into(),
+            kind: (*kind).into(),
+            ready_when: (*ready_when).into(),
+            terminal: (*kind == "outcome").then(|| Terminal {
+                outcome: (*title).into(),
+            }),
+            metadata_defaults: match *kind {
+                "outcome" => json!({"outcome_kind": "completed"}),
+                AT_STATION => json!({"station": TESTS}),
+                _ => json!({}),
+            },
+            fields: match *title {
+                "test" => vec![StepField {
+                    required: true,
+                    ..StepField::new("verdict", "green|red")
+                }],
+                _ => Vec::new(),
+            },
+            ..Default::default()
+        })
+        .collect();
+    let mut spec = WorkflowSpec::platform_seed(
+        format!("{owner}-intake"),
+        "Line station",
+        "test",
+        vec!["custom".into()],
+        rows,
+    );
+    let outcomes: Vec<Value> = steps
+        .iter()
+        .filter(|(_, kind, _)| *kind == "outcome")
+        .map(|(title, _, _)| json!({"outcome": title}))
+        .collect();
+    spec.metadata = json!({
+        "owner": owner,
+        "returns": {"version": 1, "outcomes": outcomes}
+    });
+    spec
+}
+
+/// The line 4d416279's decision of 2026-12-17 describes, in its smallest
+/// form: a station that routes among three children, tests that return
+/// green or red, a workshop that repairs a red and lets a green go when
+/// nothing holds it, and a dock that lets a packet go when a train takes
+/// it. Each waits on a fact the packet already carries, so nobody
+/// completes a step to repeat it.
+async fn line(db: &TestDb) -> WorkflowSpec {
+    let stamp = stamp();
+    let protocols = [
+        line_protocol(
+            LINE,
+            &[
+                ("intake", "task", "true"),
+                ("enter", AT_STATION, "steps.intake.done"),
+                (
+                    "loaded",
+                    "outcome",
+                    "steps.enter.done AND job.returned.station = \"line-dock-id\" \
+                     AND job.returned.outcome = \"boarded\"",
+                ),
+            ],
+        ),
+        line_protocol(
+            TESTS,
+            &[
+                ("test", "task", "true"),
+                (
+                    "green",
+                    "outcome",
+                    "steps.test.done AND steps.test.metadata.verdict = \"green\"",
+                ),
+                (
+                    "red",
+                    "outcome",
+                    "steps.test.done AND steps.test.metadata.verdict = \"red\"",
+                ),
+            ],
+        ),
+        line_protocol(
+            WORKSHOP,
+            &[
+                ("intake", "task", "true"),
+                (
+                    "repair",
+                    "task",
+                    "steps.intake.done AND job.returned.outcome = \"red\"",
+                ),
+                ("repaired", "outcome", "steps.repair.done"),
+                (
+                    "cleared",
+                    "outcome",
+                    "steps.intake.done AND job.returned.outcome = \"green\" AND job.unheld",
+                ),
+            ],
+        ),
+        line_protocol(
+            DOCK,
+            &[
+                ("intake", "task", "true"),
+                (
+                    "boarded",
+                    "outcome",
+                    "steps.intake.done AND job.metadata.train > \"\"",
+                ),
+            ],
+        ),
+        parent_protocol(LINE),
+    ];
+    for spec in &protocols {
+        let errors = boss_jobs::workflow_lint::validate_workflow(spec, &StepRegistry::v1());
+        assert!(errors.is_empty(), "{}: {errors:?}", spec.kind);
+    }
+    let workflows = PgWorkflows::for_fixture(db.pool.clone());
+    workflows
+        .bootstrap_reconcile(&protocols, stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    let stations = PgStations::new(db.pool.clone());
+    for (id, parent) in [
+        (LINE_ROOT, None),
+        (LINE, Some(LINE_ROOT)),
+        (TESTS, Some(LINE)),
+        (WORKSHOP, Some(LINE)),
+        (DOCK, Some(LINE)),
+    ] {
+        let row = StationSpec {
+            id: Some(id.into()),
+            parent: parent.map(str::to_owned),
+            admits_with: parent.map(|_| format!("{id}-intake")),
+            mode: Some(StationMode::Standing),
+            status: WorkflowStatus::Active,
+            ..StationSpec::draft(
+                id,
+                "Line station",
+                StationKind::Group,
+                StationPredicate::default(),
+                stamp.timestamp,
+            )
+        };
+        stations
+            .publish_declared(row, stamp.actor(), stamp.timestamp)
+            .await
+            .unwrap();
+    }
+    let routes: StationRouteSet = serde_json::from_value(json!({
+        "parent": LINE,
+        "version": 1,
+        "rules": [
+            {"from": TESTS, "outcome": "green", "to": WORKSHOP},
+            {"from": TESTS, "outcome": "red", "to": WORKSHOP},
+            {"from": WORKSHOP, "outcome": "repaired", "to": TESTS},
+            {"from": WORKSHOP, "outcome": "cleared", "to": DOCK},
+            {"from": DOCK, "outcome": "boarded", "to": "return", "as": "loaded"},
+        ]
+    }))
+    .unwrap();
+    let staged = stations.stage_routing_draft(&routes, &stamp).await.unwrap();
+    stations
+        .publish_routing(LINE, 1, staged, &stamp)
+        .await
+        .unwrap();
+    workflows.get_active(PARENT).await.unwrap()
+}
+
+/// What the dispatcher's two rules do, until neither has anything left: a
+/// ready marker is completed and a ready hand-off is handed off. A
+/// terminal that is ready before its time is completed here as it would
+/// be live, and its frame's return is refused while another stands on it.
+async fn run_rules(app: &Router, repo: &PgJobs, job: JobId) {
+    loop {
+        let steps = repo.list_steps(&job).await.unwrap();
+        let Some(step) = steps.iter().find(|step| {
+            step.status == StepStatus::Ready && matches!(step.kind.as_str(), "outcome" | AT_STATION)
+        }) else {
+            return;
+        };
+        let answer = if step.kind == AT_STATION {
+            admit(app, job, step.id).await
+        } else {
+            complete(app, job, step.id).await
+        };
+        assert!(
+            (200..300).contains(&answer.0),
+            "{:?}: {answer:?}",
+            step.spec_slug
+        );
+    }
+}
+
+async fn finish(app: &Router, repo: &PgJobs, job: JobId, title: &str, fields: Value) {
+    let step = frame_step(repo, job, title).await;
+    assert_eq!(step.status, StepStatus::Ready, "`{title}`");
+    let uri = format!("/api/jobs/{job}/steps/{}/metadata", step.id);
+    ok(&send(app, "PATCH", uri, fields).await);
+    ok(&complete(app, job, step.id).await);
+    run_rules(app, repo, job).await;
+}
+
+/// The stations whose frames stand open on the packet, outermost first.
+async fn standing(db: &TestDb, job: JobId) -> Vec<String> {
+    stack(db, job)
+        .await
+        .into_iter()
+        .filter(|frame| frame.returned.is_none())
+        .map(|frame| frame.admitted.station)
+        .collect()
+}
+
+async fn mark_hold(app: &Router, repo: &PgJobs, job: JobId, hold: Value) {
+    // The packet's own step, as a car's hold is on its own `review`.
+    let step = slug(repo, job, "accepted").await;
+    let uri = format!("/api/jobs/{job}/steps/{}/metadata", step.id);
+    ok(&send(app, "PATCH", uri, json!({"hold": hold})).await);
+    run_rules(app, repo, job).await;
+}
+
+/// A FRAME WAITS ON WHAT ITS PACKET CARRIES (backlog 4d416279). Nothing
+/// but the packet's facts moves it: which station returned last and with
+/// what, whether another of its steps is held, and its own metadata.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_car_goes_round_its_line_on_the_facts_it_carries() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let protocol = line(&db).await;
+    let app = app(&db);
+    let job = packet(&repo, &protocol).await;
+    ok(&handed(&app, &repo, job).await);
+    finish(&app, &repo, job, "intake", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, TESTS]);
+    let loaded = frame_step(&repo, job, "loaded").await.id;
+
+    // A red is repaired in the workshop and tested again.
+    finish(&app, &repo, job, "test", json!({"verdict": "red"})).await;
+    assert_eq!(standing(&db, job).await, [LINE, WORKSHOP]);
+    let parent = repo.get_step(&loaded).await.unwrap().unwrap();
+    assert_eq!(
+        parent.status,
+        StepStatus::Pending,
+        "the parent's terminal waits for the return its route names"
+    );
+    finish(&app, &repo, job, "intake", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, WORKSHOP]);
+    finish(&app, &repo, job, "repair", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, TESTS]);
+
+    // A green on a held packet stays until the hold is released, and
+    // the release is all it takes.
+    mark_hold(&app, &repo, job, json!("waits for its review")).await;
+    finish(&app, &repo, job, "test", json!({"verdict": "green"})).await;
+    finish(&app, &repo, job, "intake", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, WORKSHOP]);
+    assert_eq!(
+        frame_step(&repo, job, "repair").await.status,
+        StepStatus::Pending,
+        "a green is not repaired"
+    );
+    mark_hold(&app, &repo, job, json!(false)).await;
+    assert_eq!(standing(&db, job).await, [LINE, DOCK]);
+
+    // The train's mark on the packet takes it off the dock, and the
+    // parent returns in the same step, through its own terminal.
+    finish(&app, &repo, job, "intake", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, DOCK]);
+    let uri = format!("/api/jobs/{job}/metadata");
+    ok(&send(&app, "PATCH", uri, json!({"train": "a-train"})).await);
+    run_rules(&app, &repo, job).await;
+    assert_eq!(standing(&db, job).await, Vec::<String>::new());
+    assert_eq!(
+        slug(&repo, job, "admission").await.metadata["returned"],
+        json!("loaded")
+    );
+}
+
+/// With no hold a green passes the workshop as soon as its intake is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unheld_green_leaves_the_workshop_at_once() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let protocol = line(&db).await;
+    let app = app(&db);
+    let job = packet(&repo, &protocol).await;
+    ok(&handed(&app, &repo, job).await);
+    finish(&app, &repo, job, "intake", json!({})).await;
+    finish(&app, &repo, job, "test", json!({"verdict": "green"})).await;
+    finish(&app, &repo, job, "intake", json!({})).await;
+    assert_eq!(standing(&db, job).await, [LINE, DOCK]);
 }

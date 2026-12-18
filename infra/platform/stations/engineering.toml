@@ -163,11 +163,22 @@
 #     w-4, the dev pod fits there beside everything the rows admit, by
 #     infra/estate/build-host-load.toml's arithmetic (29.57 of 30.5Gi).
 # Nothing else changed.
+#
+# Version 13 (backlog e97cb864, design 44e1e770 Q2, David 2026-12-01: "We
+# want to seat Codex in Engineering right now, same with Claude A. Claude B
+# is sitting at Algedonic."; bumped from the LIVE newest, v12, read
+# 2026-12-16 on GET /api/stations/engineering/versions): Engineering
+# reserves account:openai:codex and account:anthropic:claude-a whole, so a
+# run of either agent at build or review reads reserved. No station
+# reserves account:anthropic:claude-b, which any station borrows from the
+# root. A claim by Codex or Claude A standing OUTSIDE Engineering would be
+# refused: every run claims at build today (agent-run.toml `at`), and item
+# 38775675, which changes that, must settle it first. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "engineering"
-version = 12
+version = 13
 status = "active"
 title = "Engineering — makes the change"
 kind = "group"
@@ -176,7 +187,7 @@ id = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 mode = "standing"
 placement = { x = 120, y = 120, w = 600, h = 420 }
-allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = 10, "robots:opus" = 0, "robots:sol" = 0 }
+allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = 10, "robots:opus" = 0, "robots:sol" = 0, "account:openai:codex" = 8, "account:anthropic:claude-a" = 6 }
 borrow_limit = { "host:w-1" = 0, "host:w-2" = 0, "host:w-4" = 0 }
 line = "engineering"
 

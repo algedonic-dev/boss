@@ -26,6 +26,8 @@ mod a_live_tally_that_did_not_cover_the_cut_is_not_yet;
 mod a_map_edge_is_served_not_drawn_sh;
 #[path = "../a_mutating_verb_declares_its_effect.rs"]
 mod a_mutating_verb_declares_its_effect;
+#[path = "../a_pg_test_declares_its_feature_sh.rs"]
+mod a_pg_test_declares_its_feature_sh;
 #[path = "../a_prose_line_refused_as_dml_is_told_why.rs"]
 mod a_prose_line_refused_as_dml_is_told_why;
 #[path = "../a_quick_preflight_refuses_an_untracked_file.rs"]

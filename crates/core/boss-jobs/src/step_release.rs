@@ -225,6 +225,88 @@ pub const CLAIM_ENDED_RECORDS: [&str; 7] = [
     crate::station_queue::RETURNED_FOR_CHANGES,
 ];
 
+/// The longest return a writer may send: a run's bounded account
+/// (2000 characters of report beside its few facts) with room to spare.
+const MAX_RETURN_BYTES: usize = 32 * 1024;
+
+/// The claim an ended run left, and what its step says once it is given
+/// back: the body of `POST /api/jobs/{id}/steps/{step_id}/return-claim`
+/// (backlog ea0b576b; design a0951d90 Q2, Q3).
+///
+/// ONE COMMIT. The edge comes off, the record of why goes on, the step
+/// goes `ready` and what the claim held is freed in one row write. It was
+/// two, the metadata merge and then the status PUT, and a writer stopped
+/// between them left a step active, held, and naming no run. Every rule
+/// that returns a step finds it by that name, so nothing offered it again.
+///
+/// FENCED on the run the step names and the acquisition it holds
+/// ([`crate::flow_resources::EXIT_CLAIM_KEY`]). The writer decides that
+/// the run has ended; this decides only whether the step is still the
+/// claim that writer read. A declared wait is untouched: it keeps its
+/// reason, and the next offer judges it afresh (design a0951d90 Q2).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimReturn {
+    /// The run the step names as its executor.
+    pub run: String,
+    /// Where the record goes, one of [`CLAIM_ENDED_RECORDS`].
+    pub record_key: String,
+    /// Why the claim ended. Its [`FROM_RUN`] is `run`.
+    pub record: Value,
+    /// The nominee it goes back to; nobody when absent.
+    #[serde(default)]
+    pub assignee_id: Option<String>,
+    /// The acquisition the step held when the writer read it, if any.
+    #[serde(default)]
+    pub resource_claim_id: Option<String>,
+}
+
+/// What the step as read says to a [`ClaimReturn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnJudged<'a> {
+    /// It is still the claim the return names.
+    Held,
+    /// This run's claim was given back before; the record that says so.
+    AlreadyReturned(&'a Value),
+    /// It is another claim, or none, and nothing here ended this one.
+    Moved,
+}
+
+impl ClaimReturn {
+    /// Whether it says why under a key every reader of an ended claim looks
+    /// at, of the run it names, at a size a step can carry.
+    pub fn valid(&self) -> bool {
+        CLAIM_ENDED_RECORDS.contains(&self.record_key.as_str())
+            && self.record.get(FROM_RUN).and_then(Value::as_str) == Some(&self.run)
+            && self.record.to_string().len() <= MAX_RETURN_BYTES
+    }
+
+    /// Judge the step as the write's own read of it stands: whether it is
+    /// `active`, and its metadata.
+    pub fn judge<'a>(&self, active: bool, metadata: &'a Value) -> ReturnJudged<'a> {
+        let named = metadata.get(crate::agent_runs::EDGE_KEY);
+        if named.and_then(Value::as_str) == Some(&self.run) {
+            return if active {
+                ReturnJudged::Held
+            } else {
+                ReturnJudged::Moved
+            };
+        }
+        metadata
+            .get(&self.record_key)
+            .filter(|record| record.get(FROM_RUN).and_then(Value::as_str) == Some(&self.run))
+            .map_or(ReturnJudged::Moved, ReturnJudged::AlreadyReturned)
+    }
+
+    /// The step-metadata keys the return writes; `null` takes one off.
+    pub fn metadata(&self) -> serde_json::Map<String, Value> {
+        serde_json::Map::from_iter([
+            (crate::agent_runs::EDGE_KEY.to_string(), Value::Null),
+            (self.record_key.clone(), self.record.clone()),
+        ])
+    }
+}
+
 /// On a record that released no claim, when the claim named by the record
 /// it replaced under the same key ended (the dock red's note).
 pub const CLAIM_ENDED_AT: &str = "claim_ended_at";

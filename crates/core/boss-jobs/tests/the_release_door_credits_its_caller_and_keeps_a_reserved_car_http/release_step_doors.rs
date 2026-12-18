@@ -70,6 +70,374 @@ async fn release_row(jobs: &InMemoryJobs, car: Uuid) -> Step {
     row(jobs, car, "release").await
 }
 
+async fn pending_transfer(jobs: &impl JobsRepository, n: u128) -> (Uuid, Uuid) {
+    pending_transfer_with_review(
+        jobs,
+        n,
+        json!({"operator_stop": true, "releaser":"emp-david"}),
+    )
+    .await
+}
+
+async fn pending_transfer_with_review(
+    jobs: &impl JobsRepository,
+    n: u128,
+    review_metadata: Value,
+) -> (Uuid, Uuid) {
+    let (car, run) = held_car_at(jobs, n, review_metadata).await;
+    let mut release = Step::new(JobId::from_uuid(car), "task", "release", 1);
+    release.spec_slug = Some("release".into());
+    release.status = StepStatus::Pending;
+    release.metadata = json!({"eligibility": ["not-latest-editor", "not-the-reviewer"]});
+    jobs.add_step_at(&release, t(NOW), &[]).await.unwrap();
+    let mut car_row = jobs.get_job(&JobId::from_uuid(car)).await.unwrap().unwrap();
+    car_row.metadata["regate_receipt"] = json!({"verdict":"green","head":H1});
+    jobs.update_job_at(&car_row, car_row.status, t(NOW), &[])
+        .await
+        .unwrap();
+    let mut run_row = jobs.get_job(&JobId::from_uuid(run)).await.unwrap().unwrap();
+    run_row.metadata["packet"] = json!(car.to_string());
+    run_row.metadata["step"] = json!("review");
+    jobs.update_job_at(&run_row, run_row.status, t(NOW), &[])
+        .await
+        .unwrap();
+    (car, run)
+}
+
+async fn transfer(
+    app: &Router,
+    car: Uuid,
+    run: Uuid,
+    actor: &str,
+    verified: bool,
+) -> (StatusCode, Value) {
+    use boss_core::machine_gate::{self, MachineGate, Mode, Reading, Slots};
+    const TOKEN: &str = "fixture-review-transfer";
+    let gate = MachineGate::new(
+        "jobs",
+        &[],
+        Reading::new(Mode::Report, Slots::new(Some(TOKEN.into()), None, None)),
+    );
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/jobs/{car}/review-transfer"))
+        .header("x-boss-user", caller(actor))
+        .header("content-type", "application/json");
+    if verified {
+        request = request.header(boss_core::machine_token::HEADER, TOKEN);
+    }
+    let response = machine_gate::gated(app.clone(), Arc::new(gate))
+        .oneshot(
+            request
+                .body(Body::from(json!({"review":run}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+    )
+}
+
+#[tokio::test]
+async fn the_station_moves_both_phase_rows_without_spending_the_reservation() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer(jobs.as_ref(), 2450).await;
+    let actor = format!("rule:{RULE}");
+    let (status, body) = release(&app, &caller("emp-david"), car, ask(run)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    for (actor, verified) in [(actor.as_str(), false), ("emp-david", true)] {
+        let (status, body) = transfer(&app, car, run, actor, verified).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let review = review_row(&jobs, car).await;
+    assert_eq!(review.status, StepStatus::Completed);
+    assert_eq!(review.metadata["agent_run"], run.to_string());
+    assert_eq!(review.metadata["hold_sha"], H1);
+    let release = release_row(&jobs, car).await;
+    assert_eq!(release.status, StepStatus::Ready);
+    assert_eq!(release.metadata["hold_sha"], H1);
+    assert_eq!(release.assignee_id, None);
+    for (key, expected) in [
+        ("hold", json!(HOLD)),
+        ("operator_stop", json!(true)),
+        ("releaser", json!("emp-david")),
+    ] {
+        assert!(review.metadata.get(key).is_none(), "{key}");
+        assert_eq!(release.metadata[key], expected);
+    }
+    assert!(release.metadata.get("release").is_none());
+    assert_transfer_ready_age(jobs.as_ref(), &release, review.completed_at.unwrap()).await;
+    let events = jobs.recorded_events().len();
+    let (status, replay) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["receipt"], body["receipt"]);
+    assert_eq!(jobs.recorded_events().len(), events);
+    let mut edited_release = release;
+    edited_release.title.push_str(" after the transfer");
+    jobs.update_step_at(
+        &edited_release,
+        review.completed_at.unwrap() + chrono::TimeDelta::seconds(1),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_transfer_ready_age(jobs.as_ref(), &edited_release, review.completed_at.unwrap()).await;
+}
+
+async fn assert_transfer_ready_age(
+    jobs: &impl JobsRepository,
+    release: &Step,
+    expected: chrono::DateTime<chrono::Utc>,
+) {
+    let queue = jobs
+        .queue_age(&boss_jobs::port::JobScope::All)
+        .await
+        .unwrap();
+    let age = queue.iter().find(|row| row.step_id == release.id).unwrap();
+    assert!(age.exact, "Release must have its own ready timestamp");
+    assert_eq!(age.since.timestamp_micros(), expected.timestamp_micros());
+}
+
+#[tokio::test]
+async fn a_new_head_hold_stop_or_reservation_changes_the_station_judgment() {
+    for patch in [
+        json!({"hold_sha": H2}),
+        json!({"hold": "a new operator hold"}),
+        json!({"operator_stop": {"reason": "new instruction"}}),
+        json!({"releaser": "emp-another"}),
+    ] {
+        let race = Arc::new(std::sync::Mutex::new(None));
+        let (app, jobs) =
+            app_with_race_patch(Some(no_aliases()), race.clone(), patch.clone(), None, None);
+        let (car, run) = pending_transfer(jobs.as_ref(), 2453).await;
+        let review = review_row(&jobs, car).await;
+        let destination = release_row(&jobs, car).await;
+        *race.lock().unwrap() = Some(review.id);
+        let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let after = review_row(&jobs, car).await;
+        assert_eq!(after.status, StepStatus::Active);
+        for (key, value) in patch.as_object().unwrap() {
+            assert_eq!(&after.metadata[key], value);
+        }
+        assert!(after.metadata.get("review_transfer").is_none());
+        assert_eq!(release_row(&jobs, car).await, destination);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_step_writers_cannot_plant_a_transfer_receipt() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer(jobs.as_ref(), 2454).await;
+    let review = review_row(&jobs, car).await;
+    let destination = release_row(&jobs, car).await;
+    let receipt = json!({"review": run, "release_step": destination.id, "head": H1});
+    let evidence = json!({"review_transfer": receipt});
+    let events = jobs.recorded_events().len();
+    for (status, text) in [
+        patch(&app, &review, "emp-david", evidence.clone()).await,
+        complete_if(&app, &review, "emp-david", evidence).await,
+        send(
+            &app,
+            "POST",
+            format!("/api/jobs/{car}/steps/{}/metadata/records", review.id),
+            "emp-david",
+            json!({"key": "review_transfer", "value": receipt, "expected_absence": true}),
+        )
+        .await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("station's transfer door"), "{text}");
+    }
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, destination);
+    assert_eq!(jobs.recorded_events().len(), events);
+}
+
+#[tokio::test]
+async fn an_unwritable_release_keeps_review_and_its_events_untouched() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer(jobs.as_ref(), 2451).await;
+    let review = review_row(&jobs, car).await;
+    let release = release_row(&jobs, car).await;
+    jobs.fault_step_write(&release.id, boss_jobs::in_memory::StepWriteFault::Refused);
+    let events = jobs.recorded_events().len();
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, release);
+    assert_eq!(jobs.recorded_events().len(), events);
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_transfer_app(jobs: Arc<boss_jobs::postgres::PgJobs>) -> Router {
+    let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
+    let mut spec = phased_spec();
+    spec.steps[1].ready_when = "steps.review.done".into();
+    kinds.seed(spec).unwrap();
+    let policy = FakePolicyClient::builder()
+        .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+        .allow(
+            "platform-admin",
+            Action::Update,
+            Resource::step(),
+            Scope::All,
+        )
+        .build();
+    let bus = RecordingEventBus::new();
+    router(JobsApiState {
+        kind_registry: Some(kinds),
+        agents: Some(no_aliases()),
+        ..JobsApiState::minimal(
+            jobs.clone(),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(policy),
+            Arc::new(boss_clock_client::FixedClockClient::new(
+                boss_clock_client::ClockNow {
+                    now: t(NOW),
+                    simulated: false,
+                    epoch_start: None,
+                    epoch_end: None,
+                    paused: false,
+                    restart_in_progress: false,
+                    warp_factor: None,
+                },
+            )),
+        )
+    })
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_commits_the_transfer_once_under_concurrent_redelivery() {
+    let db = boss_testing::TestDb::new().await;
+    let jobs = Arc::new(boss_jobs::postgres::PgJobs::new(db.pool.clone()));
+    let (car, run) = pending_transfer(jobs.as_ref(), 2452).await;
+    let app = postgres_transfer_app(jobs.clone());
+    let actor = format!("rule:{RULE}");
+    let ((status, body), (racing_status, racing_body)) = tokio::join!(
+        transfer(&app, car, run, &actor, true),
+        transfer(&app, car, run, &actor, true)
+    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(racing_status, StatusCode::OK, "{racing_body}");
+    assert_eq!(body, racing_body);
+    let rows = jobs.list_steps(&JobId::from_uuid(car)).await.unwrap();
+    assert_eq!(rows[0].status, StepStatus::Completed);
+    assert_eq!(rows[1].status, StepStatus::Ready);
+    assert_eq!(rows[1].metadata["hold"], HOLD);
+    assert_eq!(rows[1].metadata["operator_stop"], true);
+    assert_eq!(rows[1].metadata["releaser"], "emp-david");
+    assert_eq!(rows[0].metadata["review_transfer"], body["receipt"]);
+    let expected = rows[0].completed_at.unwrap();
+    assert_transfer_ready_age(jobs.as_ref(), &rows[1], expected).await;
+    let mut edited_release = rows[1].clone();
+    edited_release.title.push_str(" after the transfer");
+    jobs.update_step_at(
+        &edited_release,
+        expected + chrono::TimeDelta::seconds(1),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_transfer_ready_age(jobs.as_ref(), &edited_release, expected).await;
+    let ready_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_outbox WHERE kind = 'step.ready.task' AND payload->>'job_id' = $1",
+    ).bind(car.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(ready_events, 1);
+}
+
+#[tokio::test]
+async fn a_review_with_unreadable_resource_claim_does_not_transfer() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer_with_review(
+        jobs.as_ref(),
+        2455,
+        json!({ (boss_jobs::flow_resources::TOKEN_KEY): {} }),
+    )
+    .await;
+    let review = review_row(&jobs, car).await;
+    let destination = release_row(&jobs, car).await;
+    let events = jobs.recorded_events().len();
+
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, destination);
+    assert_eq!(jobs.recorded_events().len(), events);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_keeps_a_billed_review_and_its_allocation_on_conflict() {
+    let db = boss_testing::TestDb::new().await;
+    let jobs = Arc::new(boss_jobs::postgres::PgJobs::new(db.pool.clone()));
+    let (car, run) = pending_transfer(jobs.as_ref(), 2456).await;
+    let mut before = jobs.list_steps(&JobId::from_uuid(car)).await.unwrap();
+    let review = &mut before[0];
+    let step_id = *review.id.inner().as_uuid();
+    let claim = json!({"id": Uuid::new_v4(), "generation": 1, "holder": REVIEWER});
+    review.metadata[boss_jobs::flow_resources::TOKEN_KEY] = claim.clone();
+    sqlx::query("UPDATE steps SET metadata = $2 WHERE id = $1")
+        .bind(step_id)
+        .bind(&review.metadata)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO step_resource_claims (step_id, job_id, generation, holder, active, body)
+         VALUES ($1, $2, 1, $3, true, $4)",
+    )
+    .bind(step_id)
+    .bind(car)
+    .bind(REVIEWER)
+    .bind(&claim)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO step_resource_allocations (step_id, pool, amount) VALUES ($1, 'fixture-vcpu', 1)",
+    )
+    .bind(step_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let app = postgres_transfer_app(jobs.clone());
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        jobs.list_steps(&JobId::from_uuid(car)).await.unwrap(),
+        before
+    );
+    let holdings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM step_resource_claims c
+         JOIN step_resource_allocations a USING (step_id)
+         WHERE c.step_id = $1 AND c.active AND a.pool = 'fixture-vcpu' AND a.amount = 1",
+    )
+    .bind(step_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(holdings, 1);
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, events);
+}
+
 async fn send(
     app: &Router,
     method: &str,

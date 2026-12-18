@@ -609,6 +609,129 @@ fn the_view_follows_the_checkout_from_a_copy_that_stands_alone() {
     assert!(out.contains("is a symlink"), "{out}");
 }
 
+/// Backlog 79c1ca1b (converges 6a64151f and 4f861cb4, each the first after
+/// a merge). The converge's `ensure` and the ops runner's every-minute
+/// verify-tick refresh ONE view, and a merge is the moment both have work
+/// to do in it: git refuses the second with `index.lock: File exists`, and
+/// the whole converge was red over a view that was being made current. The
+/// tick here is stopped inside its checkout, holding the index lock as git
+/// does; the converge must wait for it, not fail.
+#[test]
+fn a_converge_waits_for_the_tick_that_is_moving_the_view() {
+    let (h, _) = verified("two-refreshes");
+    let two = land(&h, "two.txt");
+    let held = h.dir.join("tick-is-inside-checkout");
+    let waits = h.dir.join("converge-waits-for-the-lock");
+    let slow = h.dir.join("slow-git");
+    create_dir(&slow);
+    write_exec(
+        &slow.join("git"),
+        &format!(
+            "#!/bin/sh\nPATH=\"$(cat '{real}')\"; export PATH\ncase \" $* \" in *' checkout '*)\n  : > '{index}'; : > '{held}'\n  n=0; while [ -e '{held}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n  rm -f '{index}' ;;\nesac\nexec git \"$@\"\n",
+            real = h.state.join("real-path").display(),
+            index = h.view().join(".git/index.lock").display(),
+            held = held.display(),
+        ),
+    );
+    let seen = h.dir.join("seen-flock");
+    create_dir(&seen);
+    write_exec(
+        &seen.join("flock"),
+        &format!(
+            "#!/bin/sh\n: > '{}'\nPATH=\"$(cat '{}')\" exec flock \"$@\"\n",
+            waits.display(),
+            h.state.join("real-path").display()
+        ),
+    );
+    let first_on_path = |dir: &Path| {
+        format!(
+            "{}:{}:{}",
+            dir.display(),
+            h.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    };
+    let piped = std::process::Stdio::piped;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(10));
+    let tick = h
+        .command("verify-tick")
+        .env("PATH", first_on_path(&slow))
+        .stdout(piped())
+        .stderr(piped())
+        .spawn()
+        .unwrap();
+    while !held.exists() && std::time::Instant::now() < until {
+        pause();
+    }
+    assert!(held.exists(), "the tick never reached its checkout");
+    let mut converge = h
+        .command("ensure")
+        .env("PATH", first_on_path(&seen))
+        .stdout(piped())
+        .stderr(piped())
+        .spawn()
+        .unwrap();
+    while !waits.exists()
+        && converge.try_wait().unwrap().is_none()
+        && std::time::Instant::now() < until
+    {
+        pause();
+    }
+    std::fs::remove_file(&held).unwrap();
+    let tick = tick.wait_with_output().unwrap();
+    let converge = converge.wait_with_output().unwrap();
+    assert_eq!(tick.status.code(), Some(0), "{}", text(&tick));
+    assert_eq!(converge.status.code(), Some(0), "{}", text(&converge));
+    assert_eq!(git(&h.view(), &["rev-parse", "HEAD"]), two);
+    // The account can read the view's .git, and flock(2) asks only for an
+    // open descriptor: the lock is root's alone, or a probe could hold it.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(h.view().join(".git/boss-refresh.lock"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+/// A lock nobody releases is a view that is not current: bounded, and red.
+/// And the packet carries the reason itself — it said `see the line above`,
+/// a line only the host's journal held (79c1ca1b).
+#[test]
+fn a_view_lock_that_is_never_released_is_named_on_the_packet() {
+    let (h, one) = verified("held-lock");
+    land(&h, "two.txt");
+    let mut holder = Command::new("flock")
+        .arg(h.view().join(".git/boss-refresh.lock"))
+        .args(["sh", "-c", "echo held; read release"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(holder.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert_eq!(line, "held\n");
+    let o = h
+        .command("ensure")
+        .env("PROBE_FETCH_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    let t = tick_with(&h, &[("PROBE_FETCH_TIMEOUT", Path::new("1"))]);
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let summary = read(&h.dir.join("summary.json"));
+    assert!(
+        summary.contains("could not be made current: refresh-view FAILED — another refresh"),
+        "{summary}"
+    );
+    assert_no_marker_over(&h, &t, "refresh-view FAILED — another refresh", &one);
+}
+
 /// `kill -1` reaches every process its caller may signal, so `reap`
 /// measures who it would run as first. With a seam that lands on this
 /// process — or anywhere but the account — nothing is signalled.

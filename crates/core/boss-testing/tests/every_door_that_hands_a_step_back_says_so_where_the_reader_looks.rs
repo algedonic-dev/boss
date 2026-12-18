@@ -54,6 +54,13 @@ const DOORS: &[(&str, usize, Says)] = &[
         1,
         EndsNone("the state a conditional completion expects, not one it writes"),
     ),
+    // `return-claim`, which refuses a record under any key not in
+    // CLAIM_ENDED_RECORDS (`ClaimReturn::valid`).
+    (
+        "crates/core/boss-jobs/src/http/steps.rs",
+        1,
+        Records(&CLAIM_ENDED_RECORDS),
+    ),
     (
         "crates/orchestrators/boss-cli/src/dispatch.rs",
         1,
@@ -81,10 +88,11 @@ const DOORS: &[(&str, usize, Says)] = &[
         1,
         EndsNone("the state a conditional nomination expects, not one it writes"),
     ),
-    // The body, the closed-run release and the dead-run reclaim.
+    // The status PUT's body, for the handlers that still send it. The
+    // closed-run release and the dead-run reclaim send `return-claim`.
     (
         "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_reclaim_abandoned_step.rs",
-        3,
+        1,
         Records(&[RELEASED_ON_RUN_CLOSE, RECLAIMED]),
     ),
     (

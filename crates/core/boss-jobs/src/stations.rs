@@ -1313,12 +1313,13 @@ pub(crate) fn admission_duties_dropped_by(
 /// dry run ask this (backlog f141e0c4).
 ///
 /// WHILE THE DEFAULT IS NOT LIVE IT IMPOSES NO DUTY. It is staged outside
-/// the bundle, and a protocol a station declares may not carry its duties
-/// yet (`test-a-change`, 2026-12-16), so judging a row against an
-/// unpublished default would refuse every ordinary edit of it and of its
-/// station. The rule starts with
-/// the default's own publication, which [`admission_duties_dropped_by`]
-/// refuses until the live protocols carry the duties.
+/// the bundle, and the LIVE version of a protocol a station declares may
+/// not carry its duties yet (the bundle's does, 631e65d8, and goes live by
+/// its own publication), so judging a row against an unpublished default
+/// would refuse every ordinary edit of it and of its station. The rule
+/// starts with the default's own publication, which
+/// [`admission_duties_dropped_by`] refuses until the live protocols carry
+/// the duties.
 pub(crate) fn judge_admission(
     station: &StationSpec,
     active: &[crate::registry::WorkflowSpec],

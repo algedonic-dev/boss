@@ -1789,7 +1789,8 @@ mod tests {
                 .is_some_and(|e| e.contains("3 consecutive") && e.contains(BLIND_KEY)),
             "says what the withdrawal was judged on: {relapse}"
         );
-        assert_eq!(sent[1].1["priority"], "urgent");
+        // The restored number, as the hold sends it (design 67f17da0 D5).
+        assert_eq!(sent[1].1["priority"], 800);
     }
 
     /// Past the window a blink still closes nothing — the close waits for

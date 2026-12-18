@@ -6,7 +6,12 @@ use std::sync::Arc;
 #[path = "retirement.rs"]
 mod retirement;
 
-#[derive(Clone, Serialize, PartialEq, Eq)]
+/// The most of a native body capture keeps. A retained reply read back from
+/// disk is held to the same bound, so a file can never hand a reader more
+/// than the capture that wrote it could have kept (68e53553).
+pub(crate) const NATIVE_BODY_LIMIT: usize = 128 * 1024;
+
+#[derive(Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum Target {
     Secret,
     BrokerPod(String),
@@ -16,22 +21,72 @@ pub enum Target {
 }
 
 /// Private evidence: deliberately no value-bearing Debug implementation.
-#[derive(Clone, Serialize)]
+/// It reads back (68e53553) because the native mutation journal judges a
+/// swap from the reply it retained, never from a verdict written beside it;
+/// an unknown field or an oversize body refuses rather than reads.
+///
+/// `status` and `error` must be present, null or not: serde reads an absent
+/// Option key as None, so a kept 200 whose `error` key was lost read back as
+/// a clean reply although its body may have been cut short (review 0ca84c28
+/// A2). The writer always writes both keys.
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeReply {
     pub target: Target,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub status: Option<u16>,
     pub headers: Vec<(String, Vec<u8>)>,
-    #[serde(serialize_with = "bytes_base64")]
+    #[serde(
+        serialize_with = "bytes_base64",
+        deserialize_with = "bytes_from_base64"
+    )]
     pub body: Vec<u8>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub error: Option<String>,
 }
 fn bytes_base64<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     use base64::Engine;
     serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(value))
 }
+fn bytes_from_base64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
+    use base64::Engine;
+    use serde::Deserialize;
+    let encoded = String::deserialize(deserializer)?;
+    // Refuse on the encoded length first, so an oversize body is never
+    // decoded into memory just to be refused.
+    if encoded.len() > NATIVE_BODY_LIMIT.div_ceil(3) * 4 {
+        return Err(serde::de::Error::custom(
+            "native original body exceeds its bound",
+        ));
+    }
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| serde::de::Error::custom("native original body is not canonical base64"))?;
+    if body.len() > NATIVE_BODY_LIMIT {
+        return Err(serde::de::Error::custom(
+            "native original body exceeds its bound",
+        ));
+    }
+    Ok(body)
+}
 #[async_trait]
 pub trait NativeReads: Send + Sync {
     async fn read(&self, target: Target) -> Result<NativeReply, Refused>;
+}
+/// The one native write the managed cache makes: a compare-and-swap of the
+/// fixed TLS Secret's data at the exact uid and resourceVersion it observed
+/// (68e53553). No namespace, resource, URL or method is the caller's. The
+/// reply comes back whole whatever it says, so a lost or refused swap is
+/// kept as the cluster answered it and judged later, never here.
+#[async_trait]
+pub trait TlsNative: NativeReads {
+    async fn compare_exchange(
+        &self,
+        observed: &SecretData,
+        entries: &[(String, String)],
+    ) -> Result<NativeReply, Refused>;
 }
 
 #[derive(Serialize)]

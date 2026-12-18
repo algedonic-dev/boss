@@ -408,7 +408,8 @@ async fn the_tag_duty_carries_what_the_item_lacked_at_admission() {
     let frame = admit(&repo, job, &station).await;
     let duty = frame_step(&repo, &frame, "check-priority-and-tags").await;
     let finding = &duty.metadata["measured_at_admission"];
-    assert_eq!(finding["priority"], "standard");
+    // The number, as every read serves it (design 67f17da0 D5).
+    assert_eq!(finding["priority"], 200);
     assert_eq!(finding["tag_kinds"]["read"], "judged");
 }
 

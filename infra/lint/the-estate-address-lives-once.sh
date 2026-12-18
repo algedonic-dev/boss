@@ -79,6 +79,7 @@ crates/orchestrators/boss-cli/src/train/forge.rs	the Forgejo adapter's BOSS_TRAI
 crates/orchestrators/boss-cli/src/train/jobs_api.rs	#[cfg(test)] fixture: the transport error a blip classifies
 crates/orchestrators/boss-cli/src/train/mod.rs	the conductor Config's BOSS_TRAIN_FORGE_URL default (the CLI reads env as before)
 crates/orchestrators/boss-cli/src/train/preflight.rs	refusal prose and #[cfg(test)] fixtures for the forge/adapter mismatch
+infra/cluster/factory-seat-pod.yaml	a factory seat's pod template: the kubelet pulls its image; held equal to the dev container's by a_factory_seat_pod_cannot_speak_for_itself.rs (backlog 7bfa8db1)
 infra/cluster/manifests/boss-audit-integrity.yaml	a CronJob's image: the kubelet pulls it; a manifest reads no host file (the registry as a render parameter is a later car)
 infra/cluster/manifests/boss-backup.yaml	CronJob images, as above
 infra/cluster/manifests/boss-break-glass-deposit.yaml	CronJob image

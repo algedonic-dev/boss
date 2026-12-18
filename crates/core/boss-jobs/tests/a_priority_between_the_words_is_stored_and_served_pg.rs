@@ -171,10 +171,10 @@ async fn the_doors_take_a_priority_between_the_words<R: JobsRepository + 'static
         .pointer("/metadata/priority_changes/0")
         .cloned()
         .unwrap_or_default();
-    assert_eq!(record["from"], "standard", "{after}");
+    assert_eq!(record["from"], 200, "{after}");
     assert_eq!(record["to"], json!(500), "{after}");
 
-    // And back onto a legacy number, which is served as its word again.
+    // And onto a number a word migrated to, served as the number too.
     let (status, text) = send(
         &app,
         "PUT",
@@ -183,7 +183,7 @@ async fn the_doors_take_a_priority_between_the_words<R: JobsRepository + 'static
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert_eq!(read(&app, &moved.id).await["priority"], "urgent");
+    assert_eq!(read(&app, &moved.id).await["priority"], 800);
 
     (created.id, moved.id)
 }

@@ -811,22 +811,7 @@ impl KubeSecretStore {
             "{}/api/v1/namespaces/{namespace}/secrets/{name}",
             self.base.trim_end_matches('/')
         );
-        let data: serde_json::Map<String, JsonValue> = entries
-            .iter()
-            .map(|(k, v)| {
-                (
-                    (*k).to_string(),
-                    JsonValue::String(base64::engine::general_purpose::STANDARD.encode(v)),
-                )
-            })
-            .collect();
-        let body = match (version, uid) {
-            (Some(v), Some(uid)) => {
-                json!({ "metadata": { "resourceVersion": v, "uid": uid }, "data": data })
-            }
-            (Some(v), None) => json!({ "metadata": { "resourceVersion": v }, "data": data }),
-            (None, _) => json!({ "data": data }),
-        };
+        let body = secret_merge_patch(entries, version, uid);
         let resp = self
             .client
             .patch(&url)
@@ -849,6 +834,34 @@ impl KubeSecretStore {
             )),
             s => Err(format!("PATCH {url} returned {s}")),
         }
+    }
+}
+
+/// The one definition of a Secret data patch and its uid/resourceVersion
+/// precondition. The broker's rotation sends it, and so does the managed
+/// cache's TLS compare-and-swap, which must keep the exact body it sent
+/// (68e53553): two copies of this shape could drift into a precondition one
+/// of them no longer sends.
+pub(super) fn secret_merge_patch(
+    entries: &[(&str, &str)],
+    version: Option<&str>,
+    uid: Option<&str>,
+) -> JsonValue {
+    let data: serde_json::Map<String, JsonValue> = entries
+        .iter()
+        .map(|(k, v)| {
+            (
+                (*k).to_string(),
+                JsonValue::String(base64::engine::general_purpose::STANDARD.encode(v)),
+            )
+        })
+        .collect();
+    match (version, uid) {
+        (Some(v), Some(uid)) => {
+            json!({ "metadata": { "resourceVersion": v, "uid": uid }, "data": data })
+        }
+        (Some(v), None) => json!({ "metadata": { "resourceVersion": v }, "data": data }),
+        (None, _) => json!({ "data": data }),
     }
 }
 

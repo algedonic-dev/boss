@@ -950,6 +950,7 @@ mod tests {
             department: None,
             models: Vec::new(),
             draws: Vec::new(),
+            subscription_weekly_usage: None,
             capacity_from: None,
             station: None,
             keeper: None,

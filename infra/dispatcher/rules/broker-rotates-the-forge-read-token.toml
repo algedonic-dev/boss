@@ -1,0 +1,78 @@
+# ---------------------------------------------------------------------
+# The credential broker mints and rotates the READ-ONLY forge token every
+# gate clones with (design 6061e46a, question Q1, David 2026-12-16;
+# backlog 9723009a). THIS RULE IS THE CREDENTIAL'S DECLARATION: Subject
+# id `forge-read`, Secret boss-dev/forge-read key `token`, issuer user
+# boss-reader, scope read:repository and nothing wider, proven by reading
+# david/boss.
+#
+# WHY IT EXISTS. The Secret was placed by hand and had no registry row,
+# so nothing said who held the token or when it changed. The tree's own
+# notes (infra/platform/forge-tokens.toml) say that on 2026-08-27 it was
+# overwritten with `boss-gcp`, a write token of a Forgejo site admin, and
+# nothing records that being undone. What it holds today is not known,
+# and is not looked for: a broker-minted value replaces it whatever it
+# was, and then `boss-gcp` can be deleted without stopping the gates.
+#
+# WHY boss-reader AND NOT david (design 0af333ee). david is a site admin,
+# and Forgejo does not narrow a site admin's token to the repositories it
+# collaborates on, so his read:repository token reads every repository on
+# the forge. boss-reader is a READ collaborator on david/boss and nothing
+# else, created and verified by the forge converge every tick
+# (infra/forge/forge-accounts.json).
+#
+# THE SECRET KEEPS ITS NAME, so no mount changes: the consumers are the
+# workloads infra/cluster/forge-read-declaration.toml lists, and every
+# one reads the Secret itself. So `delivery` is left at the
+# handler's default, a mount, and there is no second rule: no host has to
+# record that it holds the new value.
+#
+# THE ORDER THAT KEEPS THE GATES CLONING. The broker installs before it
+# verifies, so a bad token stops new gates until another is minted, and
+# the value it replaced cannot be put back. Design 6061e46a therefore
+# rotates boss-gcp-root-tree-token onto boss-reader FIRST, to prove the
+# account away from the gates, and rotates this one when no train is
+# being gated. The registry row is published before the packet is signed:
+# the handler reads the row before it mints (backlog f9d686ee) and refuses
+# a credential the registry does not hold, so an unpublished row leaves
+# the forge and the Secret as they were and costs the signed packet, which
+# does not fire again: the rotation then needs a new one.
+#
+# LANDING THIS FILE ROTATES NOTHING. It has no schedule. It fires only on
+# the scope step of a rotate-a-credential packet opened on this Subject,
+# and that step is a person's, signed with a passkey.
+#
+# THE OLD TOKEN. The first rotation names none: the old value is not a
+# token of boss-reader, and this handler revokes only in the ledger of
+# the forge_user it names. Its `revoke` step then waits for a person, who
+# deletes `boss-gcp` on the forge and records it there (Q2). Later
+# rotations name this credential's previous instance by its name and
+# numeric id. `spare` is every token another consumer is DECLARED to
+# hold. The one that matters most is boss-gcp-root-tree-token-*, the
+# other token in boss-reader's ledger; each spares the other. Pinned by
+# crates/core/boss-dispatcher/tests/forge_read_token_rule.rs.
+#
+# The cluster converge creates a declared Secret EMPTY only when it is
+# absent, and never touches one that exists (cluster-deploy-lib.sh
+# ensure_declared_secrets), so it leaves today's value alone. The
+# broker's name-scoped grant on it is `credential-broker-forge-read` in
+# infra/cluster/manifests/boss-credential-broker.yaml.
+[[rule]]
+name = "broker-rotates-the-forge-read-token"
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+why = """
+EXTERNAL GLUE, the census class for reactions whose effect lives
+outside the system: the broker speaks to the FORGE's admin API and the
+k8s Secret store, neither of which a Workflow definition can address.
+The rotate-a-credential protocol row declares the ORDER (issue ->
+install -> verify -> revoke); this rule runs that order for ONE
+credential, the token every gate clones with, and its args are that
+credential's declaration. It adds no routing: it advances the very
+packet that fired it and spawns nothing. Design 6061e46a (2026-12-16).
+"""
+on_event = "step.done.credential-rotation"
+when = 'subject_id = "forge-read" AND workflow_kind = "rotate-a-credential"'
+[[rule.do]]
+handler = "credential.rotate.forgejo"
+args = { forge_user = "\"boss-reader\"", secret_namespace = "\"boss-dev\"", secret_name = "\"forge-read\"", secret_key = "\"token\"", scopes = "\"read:repository\"", verify_repo = "\"david/boss\"", spare = "\"boss-gcp,boss-gcp-root-tree-token-*,boss-dev-forge-token-*,forge-host-checkout-token-*,forge-registry-push-token-*\"" }

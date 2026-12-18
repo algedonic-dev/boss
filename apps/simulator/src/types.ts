@@ -13,7 +13,7 @@ export type JobLiveRow = Readonly<{
   kind: string;
   title: string;
   status: string;
-  /** The stored word today; the number once design 67f17da0 D1 lands. */
+  /** The number (design 67f17da0 D1), or the word an older server sends. */
   priority: string | number;
   subject_kind: string;
   subject_id: string;

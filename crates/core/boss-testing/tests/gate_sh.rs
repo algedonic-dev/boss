@@ -1528,18 +1528,25 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         "infra/gate.sh",
         "infra/gate-runner/test-targets.py",
         "crates/core/boss-testing/Cargo.toml",
+        "crates/core/boss-jobs/Cargo.toml",
     ] {
         // mode-bits-ok: interpreters below open these files read-only
         std::fs::copy(root.join(rel), tree.join(rel))
             .expect("carry this tree's gate and target reader into the scratch clone");
     }
-    let groups = "crates/core/boss-testing/tests/groups";
-    for entry in std::fs::read_dir(root.join(groups)).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "rs") {
-            // mode-bits-ok: Rust and the reader open these declarations read-only
-            std::fs::copy(entry.path(), tree.join(groups).join(entry.file_name()))
-                .expect("carry actual group membership into the scratch clone");
+    // Every grouped crate's membership (boss-jobs since backlog 0ce148fc).
+    for groups in [
+        "crates/core/boss-testing/tests/groups",
+        "crates/core/boss-jobs/tests/groups",
+    ] {
+        boss_testing::create_dir(&tree.join(groups));
+        for entry in std::fs::read_dir(root.join(groups)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|ext| ext == "rs") {
+                // mode-bits-ok: Rust and the reader open these declarations read-only
+                std::fs::copy(entry.path(), tree.join(groups).join(entry.file_name()))
+                    .expect("carry actual group membership into the scratch clone");
+            }
         }
     }
     git(

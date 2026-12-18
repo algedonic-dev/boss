@@ -271,8 +271,8 @@ pub fn row_digest(job: &Job) -> (String, usize) {
 /// A priority with a stored word is digested AS that word, however the
 /// row serves it (backlog 9ca42fe5, design 67f17da0 D5, readers first).
 /// The log keeps each digest as it was taken, over a row that spelt the
-/// word, so once the row serves the number the same row would hash to
-/// something else. Measured 2026-12-12 on the one bounded close in the
+/// word, and since 2026-12-13 the row serves the number, so the same row
+/// hashed as served is something else. Measured 2026-12-12 on the one bounded close in the
 /// log, 044b189b: its served row hashes to the recorded 0ff7cca5 (982,886
 /// bytes) with `"standard"` and not with `200` (982,879). The rebuild
 /// would count that close unreproduced at every run, and a translation's

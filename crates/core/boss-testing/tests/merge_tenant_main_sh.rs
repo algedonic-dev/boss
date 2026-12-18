@@ -360,6 +360,16 @@ fn the_plan_names_the_shas_the_resolution_and_the_check_verdict() {
         .nth(1)
         .expect(&out);
     assert!(seeds.contains("seeds/rules.toml"), "{out}");
+    // And what carries it there: a start publishes only into a database
+    // that was never stamped (tenant-launch.sh tenant_publish_wanted), so
+    // a signer told the next start does it waits for rows that never
+    // arrive (backlog f16dabc4 F1).
+    assert!(
+        seeds.contains("This merge publishes nothing")
+            && seeds.contains("publish-tenant request")
+            && !out.contains("at every services-container start"),
+        "{out}"
+    );
     // No credential-bearing URL and no scratch path in what is signed.
     assert!(
         !out.contains("file://") && !out.contains(f.root.to_str().unwrap()),

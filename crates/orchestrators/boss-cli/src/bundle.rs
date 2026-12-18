@@ -745,8 +745,7 @@ async fn raise_parent(
 }
 
 /// The priority door's body for a parent raise: both priorities as the
-/// wire serialises them, a legacy const as its word and any other value
-/// as its NUMBER (note_raise_parent_wire, review accf9cd8 F3: it sent
+/// wire serialises them, the NUMBER (note_raise_parent_wire, review accf9cd8 F3: it sent
 /// `priority::word`, so a 650 went as the string "650", which the door
 /// reads only as a word and refuses). Guarded on the priority this run
 /// read.
@@ -1620,8 +1619,8 @@ mod tests {
         assert_eq!(priority_of(&jobs, PARENT).await, Priority::Urgent);
         let moves = priority_moves(&md(&jobs, PARENT).await);
         assert_eq!(moves.len(), 1, "{moves:?}");
-        assert_eq!(moves[0]["from"], "standard");
-        assert_eq!(moves[0]["to"], "urgent");
+        assert_eq!(moves[0]["from"], 200);
+        assert_eq!(moves[0]["to"], 800);
         let why = moves[0]["why"].as_str().unwrap();
         assert!(why.contains("its most pressing member ee7ef18b"), "{why}");
         // Members keep their own priorities.
@@ -2281,7 +2280,7 @@ mod tests {
         let high = Priority::try_from(650_u16).unwrap();
         let body = raise_ask(Priority::Standard, high, "w");
         assert_eq!(body["priority"], json!(650), "{body}");
-        assert_eq!(body["expected"]["priority"], "standard", "{body}");
+        assert_eq!(body["expected"]["priority"], 200, "{body}");
         let ask: boss_jobs::priority::PriorityAsk =
             serde_json::from_value(body.clone()).expect("the door reads it");
         assert_eq!(ask.priority, high);

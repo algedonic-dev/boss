@@ -446,9 +446,9 @@ pub fn review_step(car: &Value) -> Option<&Value> {
     crate::car::find_step(car, crate::car::REVIEW_SLUG, crate::car::REVIEW)
 }
 
-/// The separate release phase exists only on a car admitted with that
-/// step. Having a review does not make a pending Release step writable.
-pub(crate) fn separate_release_step(car: &Value) -> Option<&Value> {
+/// The Release step declared at admission, regardless of the Review status.
+/// A pending Release step's presence grants no write authority.
+pub fn separate_release_step(car: &Value) -> Option<&Value> {
     steps(car)
         .into_iter()
         .find(|step| step["spec_slug"] == crate::eligibility::RELEASE_STEP)
@@ -462,7 +462,7 @@ fn release_authority_step(car: &Value) -> Option<&Value> {
 /// hold and the release live there and nowhere else (backlog 74515a2c).
 /// `None` for every car whose protocol declares no such step, which is
 /// every car of a version published by 2026-12-16, and for one whose
-/// review is still open: that car is held, judged and boarded on Review.
+/// review is still open: that car's hold remains on Review.
 pub fn release_phase(car: &Value) -> Option<&Value> {
     let reviewed = car["kind"] == "ship-a-change"
         && review_step(car).is_some_and(|review| review["status"] == "completed");
@@ -477,18 +477,22 @@ pub fn recorded_release(car: &Value) -> Option<&Value> {
         .filter(|release| release.is_object())
 }
 
-/// PURE: may a car in its release phase board at `head`? Only on a release
-/// that stands, with nothing braking the step, recorded at that very head
-/// (backlog 74515a2c). Any other car is `Ok` here and judged as before.
+/// PURE: every car declaring a separate Release must complete Review and
+/// have a standing release at `head` (design e35dc601 Q3, backlog 74515a2c).
+/// Cars without a separate Release step keep the legacy boarding judgment.
 ///
 /// NO REPLAY IS ACCEPTED IN ITS PLACE. Today's dock carries a release over
 /// its own replay by rewriting the record on Review; the Release step's
 /// record is written by the release door alone, so such a carry could be
 /// acted on and never recorded.
 pub fn boards_on_its_release(car: &Value, head: &str) -> Result<(), String> {
-    let Some(step) = release_phase(car) else {
+    if car["kind"] != "ship-a-change" || separate_release_step(car).is_none() {
         return Ok(());
-    };
+    }
+    let step = release_phase(car).ok_or_else(|| {
+        "its separate Release requires a completed Review before boarding (backlog 74515a2c)"
+            .to_owned()
+    })?;
     let released = str_at(step, "/metadata/release/sha");
     if !released_at_its_head(&step["metadata"]) {
         return Err(
@@ -497,17 +501,21 @@ pub fn boards_on_its_release(car: &Value, head: &str) -> Result<(), String> {
                 .into(),
         );
     }
-    if head != released {
-        return Err(format!(
-            "released at {}, head is {}: its release step was released at another head, and no \
-             door puts a released car back to review yet (backlog 74515a2c)",
-            short(released),
-            if head.is_empty() {
-                "unread"
-            } else {
-                short(head)
-            },
-        ));
+    let head_is_read = full_head(head);
+    if !head_is_read || head != released {
+        let released = short(released);
+        return Err(if !head_is_read {
+            format!(
+                "released at {released}, head is unread: cannot verify its release against the current \
+                 gated head (backlog 74515a2c)"
+            )
+        } else {
+            format!(
+                "released at {released}, head is {}: its release step was released at another head, \
+                 and no door puts a released car back to review yet (backlog 74515a2c)",
+                short(head),
+            )
+        });
     }
     Ok(())
 }
@@ -2533,18 +2541,13 @@ pub struct Granted {
     pub expect: Value,
 }
 
-async fn judge_separate_release_source(
+/// Require the pinned Release declaration and its materialized row to
+/// agree about both judges that keep release authority independent.
+async fn separate_release_independence(
     reader: &impl ExecutorRecordReader,
     car: &Value,
     step: &Value,
-    run: &Value,
-    review: &str,
 ) -> Result<()> {
-    anyhow::ensure!(
-        car["status"] == "open"
-            && crate::car::aboard(str_at(car, "/kind"), &car["metadata"]).is_none(),
-        "the car must still be open and unboarded to record a separate release"
-    );
     let protocol = pinned_source_protocol(reader, car).await?;
     let release = steps(&protocol)
         .into_iter()
@@ -2564,6 +2567,158 @@ async fn judge_separate_release_source(
             && both_predicates(&step["metadata"][crate::eligibility::WORKFLOW_KEY]),
         "the pinned release step must declare both independence rules"
     );
+    Ok(())
+}
+
+/// Paired write values for the station's Review-to-Release transition.
+/// These are full metadata snapshots for the two rows under the writer's
+/// lock, never standalone PATCH bodies.
+#[derive(Debug)]
+pub struct ReviewTransferWrites {
+    pub review_metadata: Value,
+    pub release_metadata: Value,
+}
+
+/// A transfer judged on the recorded car and dispatched reviewer. The
+/// writer must compare both snapshots under its lock and commit both
+/// steps together. No separate write may move or lift a brake.
+#[derive(Debug)]
+pub struct ReviewTransfer<'a> {
+    car: &'a Value,
+    run: &'a Value,
+    writes: ReviewTransferWrites,
+}
+
+pub mod transfer_write;
+
+impl ReviewTransfer<'_> {
+    /// Revalidate the pinned workflow, car state, both phase rows and
+    /// verdict together, including the head and the reserved actor.
+    pub fn writes_if_current(
+        &self,
+        car: &Value,
+        run: &Value,
+    ) -> Result<&ReviewTransferWrites, String> {
+        if self.car != car || self.run != run {
+            return Err("the car or review verdict changed while preparing the transfer".into());
+        }
+        Ok(&self.writes)
+    }
+}
+
+/// Prepare e35dc601 Q1 on an exact-head RELEASE by the still-dispatched,
+/// eligible reviewer. Transfer carries the live brakes. The separate
+/// release door still decides whether anyone may lift them.
+pub async fn prepare_review_transfer<'a>(
+    reader: &impl ExecutorRecordReader,
+    car: &'a Value,
+    run: &'a Value,
+) -> Result<ReviewTransfer<'a>, String> {
+    prepare_transfer(reader, car, run)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn prepare_transfer<'a>(
+    reader: &impl ExecutorRecordReader,
+    car: &'a Value,
+    run: &'a Value,
+) -> Result<ReviewTransfer<'a>> {
+    let review = held_review(car).context("the car has no open review hold")?;
+    let release = separate_release_step(car).context("the car has no separate release step")?;
+    anyhow::ensure!(
+        car["status"] == "open"
+            && crate::car::is_parked(car)
+            && crate::dock_red::regate_red(&car["metadata"]).is_none(),
+        "the car must still be open on the dock without a red re-gate"
+    );
+    crate::car_fold::refuse_release(car).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        review["spec_slug"] == crate::car::REVIEW_SLUG
+            && review["status"] == "active"
+            && release["status"] == "pending"
+            && release["assignee_id"].is_null(),
+        "the transfer requires active Review and unassigned pending Release"
+    );
+    separate_release_independence(reader, car, release).await?;
+
+    let run_id = str_at(run, "/id");
+    anyhow::ensure!(
+        looks_like_uuid(run_id)
+            && dispatched_reviewer(car) == Some(run_id)
+            && run["metadata"]["packet"] == car["id"]
+            && run["metadata"]["step"] == crate::car::REVIEW_SLUG
+            && car["partition"] == run["partition"],
+        "the transfer requires the dispatched run of this car's review"
+    );
+    let head = hold_sha(car)
+        .filter(|head| full_head(head))
+        .context("the review hold has no full bound head")?;
+    // An unread newer receipt cannot send us back to the initial green.
+    let receipt = match car.pointer("/metadata/regate_receipt") {
+        Some(receipt) if !receipt.is_null() => crate::car::parse_receipt(receipt),
+        _ => crate::car::select_receipt(car),
+    }
+    .context("the car's current gate receipt is unread")?;
+    anyhow::ensure!(
+        receipt["verdict"] == "green" && receipt["head"] == head,
+        "the review hold must be bound to the car's current green head"
+    );
+    let eligibility = read_executor_eligibility(reader, run, car, head).await?;
+    anyhow::ensure!(
+        eligibility.builder.actor.is_some(),
+        "the car's latest editor is unread"
+    );
+    vouches_with_executor(run, car, head, &eligibility).map_err(anyhow::Error::msg)?;
+
+    let mut review_metadata = review["metadata"]
+        .as_object()
+        .context("review metadata is unread")?
+        .clone();
+    let mut release_metadata = release["metadata"]
+        .as_object()
+        .context("release metadata is unread")?
+        .clone();
+    let live_keys = ["hold", crate::car::OPERATOR_STOP, crate::car::RELEASER];
+    anyhow::ensure!(
+        !review_metadata.contains_key(crate::car::RELEASE)
+            && live_keys
+                .into_iter()
+                .chain([crate::car::HOLD_SHA, crate::car::RELEASE, "agent_run"])
+                .all(|key| !release_metadata.contains_key(key)),
+        "one of the phase rows already carries release authority or evidence"
+    );
+    for key in live_keys {
+        if let Some(value) = review_metadata.remove(key) {
+            release_metadata.insert(key.into(), value);
+        }
+    }
+    // Review keeps its historical head and run as the Release judge's
+    // source. Release owns the current binding and live brakes.
+    release_metadata.insert(crate::car::HOLD_SHA.into(), json!(head));
+    Ok(ReviewTransfer {
+        car,
+        run,
+        writes: ReviewTransferWrites {
+            review_metadata: Value::Object(review_metadata),
+            release_metadata: Value::Object(release_metadata),
+        },
+    })
+}
+
+async fn judge_separate_release_source(
+    reader: &impl ExecutorRecordReader,
+    car: &Value,
+    step: &Value,
+    run: &Value,
+    review: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        car["status"] == "open"
+            && crate::car::aboard(str_at(car, "/kind"), &car["metadata"]).is_none(),
+        "the car must still be open and unboarded to record a separate release"
+    );
+    separate_release_independence(reader, car, step).await?;
     let held = crate::stranded::marked(&step["metadata"], "hold").is_some();
     if !held {
         // A second ask is answered as one, not as a step nobody held
@@ -3174,6 +3329,58 @@ mod tests {
         car
     }
 
+    #[test]
+    fn a_phased_car_cannot_board_before_review_completes_even_with_a_release() {
+        let mut car = separate_release_car();
+        car["steps"][1]["metadata"]["hold"] = Value::Null;
+        for release in [
+            Value::Null,
+            json!({"sha": H2, "verdict": RELEASE, "review": REVIEWER}),
+            json!({"sha": H1, "verdict": RELEASE, "review": REVIEWER}),
+        ] {
+            car["steps"][1]["metadata"]["release"] = release;
+            for status in [
+                json!("pending"),
+                json!("ready"),
+                json!("active"),
+                json!("skipped"),
+                Value::Null,
+            ] {
+                car["steps"][0]["status"] = status;
+                let result = boards_on_its_release(&car, H1);
+                assert!(result.is_err(), "{car}: {result:?}");
+            }
+        }
+        car["steps"].as_array_mut().unwrap().remove(0);
+        assert!(boards_on_its_release(&car, H1).is_err());
+    }
+
+    #[test]
+    fn boarding_distinguishes_an_unread_gated_head_from_a_different_head() {
+        let mut car = separate_release_car();
+        car["steps"][1]["metadata"]["hold"] = Value::Null;
+        car["steps"][1]["metadata"]["release"] =
+            json!({"sha": H1, "verdict": RELEASE, "review": REVIEWER});
+
+        assert_eq!(boards_on_its_release(&car, H1), Ok(()));
+        let moved = boards_on_its_release(&car, H2).expect_err("a different head cannot board");
+        assert!(moved.starts_with(&format!(
+            "released at {}, head is {}: its release step was released at another head,",
+            short(H1),
+            short(H2),
+        )));
+        let unread = boards_on_its_release(&car, "").expect_err("an unread head cannot board");
+        assert_eq!(
+            unread,
+            format!(
+                "released at {}, head is unread: cannot verify its release against the current \
+                 gated head (backlog 74515a2c)",
+                short(H1),
+            ),
+        );
+        assert_eq!(boards_on_its_release(&car, &H1[..8]), Err(unread));
+    }
+
     struct SeparateRelease;
 
     #[async_trait::async_trait]
@@ -3217,6 +3424,97 @@ mod tests {
         run["metadata"]["packet"] = json!(CAR);
         run["metadata"]["step"] = json!("review");
         run
+    }
+
+    fn car_awaiting_release_transfer() -> Value {
+        let mut car = separate_release_car();
+        car["metadata"]["regate_receipt"] = json!({"verdict": "green", "head": H1});
+        car["steps"][0]["status"] = json!("active");
+        car["steps"][0]["metadata"]["hold"] = json!("independent review");
+        car["steps"][0]["metadata"]["operator_stop"] = json!(true);
+        car["steps"][0]["metadata"]["releaser"] = json!("emp-david");
+        car["steps"][1]["status"] = json!("pending");
+        car["steps"][1]["assignee_id"] = Value::Null;
+        let target = car["steps"][1]["metadata"].as_object_mut().unwrap();
+        target.remove("hold");
+        target.remove("hold_sha");
+        car
+    }
+
+    #[tokio::test]
+    async fn a_review_transfer_keeps_the_brakes_and_the_original_review() {
+        let car = car_awaiting_release_transfer();
+        let run = separate_release_review();
+        let transfer = prepare_review_transfer(&SeparateRelease, &car, &run)
+            .await
+            .expect("a passing review can hand off its brakes");
+        let writes = transfer.writes_if_current(&car, &run).unwrap();
+        assert_eq!(writes.review_metadata["agent_run"], REVIEWER);
+        assert_eq!(writes.review_metadata["hold_sha"], H1);
+        for key in ["hold", "operator_stop", "releaser"] {
+            assert!(writes.review_metadata.get(key).is_none(), "{key}");
+            assert_eq!(
+                writes.release_metadata[key], car["steps"][0]["metadata"][key],
+                "{key}"
+            );
+        }
+        assert_eq!(writes.release_metadata["hold_sha"], H1);
+        assert!(writes.release_metadata.get("release").is_none());
+        assert!(writes.release_metadata.get("agent_run").is_none());
+
+        let mut changed = car.clone();
+        changed["steps"][0]["metadata"]["releaser"] = json!("emp-new-releaser");
+        assert!(transfer.writes_if_current(&changed, &run).is_err());
+        let mut changed = car.clone();
+        changed["steps"][1]["assignee_id"] = json!("emp-new-releaser");
+        assert!(transfer.writes_if_current(&changed, &run).is_err());
+        let mut changed = car.clone();
+        changed["metadata"]["regate_receipt"]["head"] = json!(H2);
+        assert!(transfer.writes_if_current(&changed, &run).is_err());
+        let mut changed = run.clone();
+        changed["metadata"]["review"]["verdict"] = json!("changes");
+        assert!(transfer.writes_if_current(&car, &changed).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_review_transfer_requires_the_current_independent_dispatched_verdict() {
+        let car = car_awaiting_release_transfer();
+        for (field, value) in [
+            ("reviewed_sha", json!(H2)),
+            ("verdict", json!("changes")),
+            ("car", json!(REVIEWER)),
+        ] {
+            let mut run = separate_release_review();
+            run["metadata"]["review"][field] = value;
+            assert!(
+                prepare_review_transfer(&SeparateRelease, &car, &run)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut run = separate_release_review();
+        run["metadata"]["agent"] = json!("builder@login.example");
+        assert!(
+            prepare_review_transfer(&SeparateRelease, &car, &run)
+                .await
+                .is_err()
+        );
+
+        let run = separate_release_review();
+        let mut moved = car.clone();
+        moved["metadata"]["regate_receipt"]["head"] = json!(H2);
+        assert!(
+            prepare_review_transfer(&SeparateRelease, &moved, &run)
+                .await
+                .is_err()
+        );
+        let mut legacy = car;
+        legacy["steps"].as_array_mut().unwrap().pop();
+        assert!(
+            prepare_review_transfer(&SeparateRelease, &legacy, &run)
+                .await
+                .is_err()
+        );
     }
 
     /// `boss hold` on a car with its own Release step writes Review while
@@ -3264,7 +3562,7 @@ mod tests {
     /// TODAY'S CARS ANSWER AS BEFORE (74515a2c): with no Release step, no
     /// state of the review makes a release phase, boarding asks nothing
     /// new, and an open review's hold is the one a refresh carries. A
-    /// phased car with its review open answers the same.
+    /// phased car also keeps its open Review hold but cannot board yet.
     #[test]
     fn a_car_with_no_release_step_never_enters_a_release_phase() {
         for phased in [false, true] {
@@ -3281,7 +3579,7 @@ mod tests {
                 }
                 car["steps"][0]["status"] = json!(status);
                 assert!(release_phase(&car).is_none(), "{phased} {status}");
-                assert_eq!(boards_on_its_release(&car, H2), Ok(()));
+                assert_eq!(boards_on_its_release(&car, H2).is_ok(), !phased);
                 let open = matches!(status, "ready" | "active");
                 assert_eq!(crate::car::is_parked(&car), open, "{phased} {status}");
                 let carried = crate::car::carried_hold(&car, H2).map(|hold| hold.step_id);

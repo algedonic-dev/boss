@@ -4016,26 +4016,15 @@ async fn dispatch_filing(
                     .and_then(|run| run.get("metadata"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let content = match content_base {
-                    Some(content) => Ok(content.to_string()),
-                    None => crate::tenant_publish::service_on_door(base, "content"),
-                };
-                let pins = match content {
-                    Ok(content) => crate::dispatch_brief::pin_run_originals(
-                        http, &content, actor, run_id, &metadata,
-                    )
-                    .await
-                    .map(|pinned| {
-                        format!(
-                            "{} retained original(s) pinned as evidence of it",
-                            pinned.len()
-                        )
-                    })
-                    .unwrap_or_else(|e| format!("WARNING: {e:#}")),
-                    Err(e) => format!(
-                        "WARNING: its retained originals are NOT pinned: no content door ({e:#})"
-                    ),
-                };
+                let pins = crate::dispatch_brief::reconcile_run_originals(
+                    http,
+                    base,
+                    content_base,
+                    actor,
+                    run_id,
+                    &metadata,
+                )
+                .await;
                 bail!(
                     "native pull's planned run {run_id} already exists ({pins}); reconcile and report that run before pulling again; nothing filed, claim retained"
                 );
@@ -6982,6 +6971,19 @@ async fn native_pull_from(
     declined: &mut std::collections::BTreeSet<String>,
 ) -> Result<Option<Dispatched>> {
     let mut journal = crate::station_pull::Journal::open(base, actor)?;
+    // A caller's own id meeting another pending request: the server is
+    // read about that request, under this lock, before it is refused
+    // (backlog b1b5c0aa). Only a settled one is retired; with no receipt
+    // it is refused below, as before.
+    if let Some(wanted) = request
+        && let Some(kept) = journal.retire_settled_at(http, registered, wanted).await?
+    {
+        eprintln!(
+            "boss station pull: the pending request at {station} had settled, so the journal let \
+             it go; its entry is kept at {}",
+            kept.display()
+        );
+    }
     loop {
         let pending = journal.request_as(station, request)?;
         let request_id = pending.request_id;
@@ -7032,7 +7034,7 @@ async fn native_pull_from(
                                 )),
                                 Err(retention) => cause.context(format!("{retention:#}")),
                             },
-                            Ok(ReceiptRead::Recorded) => cause.context(format!(
+                            Ok(ReceiptRead::Recorded(_)) => cause.context(format!(
                                 "the server holds a receipt for request {request_id}; the next \
                                  pull replays it"
                             )),
@@ -14831,6 +14833,69 @@ pub(crate) mod wire_tests {
                 .iter()
                 .any(|(m, p, _)| m == "POST" && p.ends_with("/claim-next")),
             "nothing is claimed"
+        );
+    }
+
+    /// THE POOL RUNNER'S NEXT REQUEST IS NOT REFUSED FOR EVER (backlog
+    /// b1b5c0aa; review 2c95c371 F3 of car 09a6b7e5). A killed robot left
+    /// its request pending; its claim was handed back, so the step is ready
+    /// and its planned run was never filed. The runner asks under a fresh
+    /// id: the pull reads the old request's receipt, sees the attempt
+    /// ended, retires it, and pulls under the caller's id — the old id is
+    /// never sent to claim-next again.
+    #[tokio::test]
+    async fn a_callers_request_retires_a_settled_pending_request_and_pulls() {
+        let stale = Arc::new(Mutex::new(None::<crate::station_pull::Pending>));
+        let read = stale.clone();
+        let (base, log) = serve(move |method, path, _, body| {
+            let pending = read.lock().unwrap().clone();
+            if let Some(pending) = pending.filter(|_| method == "GET") {
+                if path == format!("/api/stations/claims/{}", pending.request_id) {
+                    return ("200 OK", serde_json::to_string_pretty(&json!({
+                        "version":1,"actor":"claude@algedonic.dev","request_id":pending.request_id,
+                        "station":{"name":"engineering","id":"engineering-row"},
+                        "selected":{"job_id":PACKET,"step_id":"s-build"},
+                        "claimed_step":{"id":"s-build","job_id":PACKET,"spec_slug":"build","status":"active","assignee_id":"claude@algedonic.dev"},
+                    })).unwrap());
+                }
+                if path == format!("/api/jobs/{}", pending.run_id) {
+                    return ("404 Not Found", "job not found".into());
+                }
+            }
+            if method == "GET" && path == format!("/api/jobs/{PACKET}") {
+                return ("200 OK", packet_without_projection().to_string());
+            }
+            native_empty_pull_routes(method, path, body)
+                .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {path}")))
+        })
+        .await;
+        let pending = crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+            .unwrap()
+            .request("engineering")
+            .unwrap();
+        *stale.lock().unwrap() = Some(pending.clone());
+        let wanted = uuid::Uuid::new_v4();
+        let answer = native_pull_as(&base, Some("engineering"), Some(wanted)).await;
+        assert!(matches!(answer, Ok(None)), "{answer:?}");
+        let sent: Vec<_> = log
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .map(|(_, _, body)| body["request_id"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            vec![json!(wanted.to_string())],
+            "the caller's id alone is sent; the settled one is never replayed"
+        );
+        assert!(
+            crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+                .unwrap()
+                .pending_station()
+                .is_none(),
+            "the settled request is retired and the caller's empty pull ended"
         );
     }
 

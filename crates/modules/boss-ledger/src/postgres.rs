@@ -44,7 +44,10 @@ pub const RULE_SET_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_00
 /// read for the fact's kind, the revenue-category Classes for a fact
 /// whose rule credits revenue by category (backlog aa860c6d — the
 /// account is the Class's `gl_account`), then the pure evaluation.
-async fn evaluate_active(
+/// The retire door (`supersede::retire_unpostable`) reads it too: an
+/// error here that is not `Storage` is a verdict on the fact under the
+/// active rules, whatever period it falls in.
+pub(crate) async fn evaluate_active(
     tx: &mut Transaction<'_, Postgres>,
     fact: &FactRef<'_>,
 ) -> Result<(JournalEntryDraft, Uuid), LedgerError> {

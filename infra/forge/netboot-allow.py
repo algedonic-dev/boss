@@ -16,8 +16,35 @@ import time
 import uuid
 
 
+# The whole refresh, one read of it, and the rest between two tries.
+DEADLINE_SECONDS = 40
+READ_SECONDS = 5
+PAUSE_SECONDS = 1
+# curl: 7 refused, 28 timed out, 52 closed with no reply, 56 reset. With
+# the three statuses a proxy answers for an absent server, these say the
+# system of record is away, not what it answered.
+TRANSIENT_CURL = (7, 28, 52, 56)
+TRANSIENT_HTTP = (b"502", b"503", b"504")
+
+
 class Refusal(ValueError):
     """An unreadable or incomplete source is not an empty registry."""
+
+
+class Transient(Refusal):
+    """The system of record did not answer; the same read may yet."""
+
+
+class Tally:
+    """How many reads one refresh took, so a slow source is still seen."""
+
+    def __init__(self):
+        self.reads = self.again = 0
+        self.cause = ""
+
+    def __str__(self):
+        after = f" after {self.cause}" if self.again else ""
+        return f"{self.reads} read(s), {self.again} of them read again{after}"
 
 
 def protected(step, *, authored=False):
@@ -115,12 +142,20 @@ def collect(fetch):
     return sorted(allowed)
 
 
-def http_reader(base, reader, machine_header):
+def http_reader(base, reader, machine_header, before_retry=()):
     """The host adapter keeps status, identity and its whole refusal.
 
     The shell's existing secret-header door supplies @file, never a token
     value. No redirect can forward that credential to another host. Each
     read and the whole refresh are bounded; timeout answers no MACs.
+
+    Returns the fetch and its Tally. A read the system of record did not
+    answer is tried again until the refresh's one deadline: a single
+    5 second curl that met a roll failed the forge's whole converge seven
+    times in ten days (79c1ca1b). An answer, a 4xx or a body that is not
+    JSON included, is never asked for twice. before_retry is run once,
+    ahead of the first retry: netboot.sh stops its listeners with it, so
+    no machine is answered from the older list while this waits.
     """
     if re.fullmatch(r"https?://[^/?#\s@]+(?::[0-9]+)?", base) is None:
         raise Refusal("the system-of-record base is not one http(s) origin")
@@ -132,32 +167,60 @@ def http_reader(base, reader, machine_header):
         raise Refusal("the system-of-record reader is not named audit-readonly")
     if machine_header and (not machine_header.startswith("@") or "\n" in machine_header):
         raise Refusal("the machine header must be the secret-header door's file reference")
-    deadline = time.monotonic() + 40
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    tally = Tally()
 
     def fetch(path):
+        while True:
+            try:
+                return read_once(path)
+            except Transient as error:
+                if not tally.again:
+                    tally.cause = " ".join(str(error).split())
+                    pause_once()
+                if deadline - time.monotonic() <= PAUSE_SECONDS:
+                    raise Refusal(f"{error}; no answer within the {DEADLINE_SECONDS} second bound") from error
+                time.sleep(PAUSE_SECONDS)
+                tally.again += 1
+
+    def pause_once():
+        if not before_retry:
+            return
+        try:
+            subprocess.run(before_retry, check=True, stdout=subprocess.DEVNULL,
+                           timeout=max(0.1, deadline - time.monotonic()))
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Refusal(f"{tally.cause}; not tried again, the listeners could not be stopped: {error}") from error
+
+    def read_once(path):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise Refusal("the complete node-join read exceeded its 40 second bound")
-        argv = ["curl", "-sS", "--noproxy", "*", "--max-time", str(min(5, remaining)),
+            raise Refusal(f"the complete node-join read exceeded its {DEADLINE_SECONDS} second bound")
+        tally.reads += 1
+        argv = ["curl", "-sS", "--noproxy", "*", "--max-time", str(min(READ_SECONDS, remaining)),
                 "--max-filesize", "2097152", "-H", "x-boss-user: " + reader]
         if machine_header:
             argv += ["-H", machine_header]
         argv += ["-w", "\n%{http_code}", base + path]
         try:
-            result = subprocess.run(argv, capture_output=True, timeout=min(6, remaining))
-        except (OSError, subprocess.TimeoutExpired) as error:
+            result = subprocess.run(argv, capture_output=True, timeout=min(READ_SECONDS + 1, remaining))
+        except subprocess.TimeoutExpired as error:
+            raise Transient(f"{path}: the bounded system-of-record read did not end in time") from error
+        except OSError as error:
             raise Refusal(f"{path}: the bounded system-of-record read could not finish: {type(error).__name__}") from error
         if result.returncode:
-            raise Refusal(f"{path}: curl exited {result.returncode}: {result.stderr.decode(errors='replace')}")
+            kind = Transient if result.returncode in TRANSIENT_CURL else Refusal
+            raise kind(f"{path}: curl exited {result.returncode}: {result.stderr.decode(errors='replace')}")
         body, separator, status = result.stdout.rpartition(b"\n")
         if not separator or not re.fullmatch(rb"2[0-9]{2}", status):
-            raise Refusal(f"{path}: HTTP {status.decode(errors='replace')}: {body.decode(errors='replace')}")
+            kind = Transient if status in TRANSIENT_HTTP else Refusal
+            raise kind(f"{path}: HTTP {status.decode(errors='replace')}: {body.decode(errors='replace')}")
         try:
             return json.loads(body)
         except (ValueError, UnicodeError) as error:
             raise Refusal(f"{path}: response was not JSON: {body!r}") from error
 
-    return fetch
+    return fetch, tally
 
 
 def main():
@@ -167,7 +230,10 @@ def main():
     source.add_argument("--fixture", type=Path, help="redirected-host tests only: path-to-JSON read map")
     parser.add_argument("--reader", default="")
     parser.add_argument("--machine-header", default="")
+    parser.add_argument("--before-retry", nargs="+", default=[], metavar="ARGV",
+                        help="last: the command run once before the first retry; if it fails there is none")
     args = parser.parse_args()
+    tally = None
     try:
         if args.fixture:
             mapping = json.loads(args.fixture.read_text())
@@ -177,11 +243,14 @@ def main():
                     raise Refusal(f"fixture does not hold the required read {path}")
                 return mapping[path]
         else:
-            fetch = http_reader(args.base, args.reader, args.machine_header)
+            fetch, tally = http_reader(args.base, args.reader, args.machine_header, args.before_retry)
         macs = collect(fetch)
     except (Refusal, OSError, ValueError, TypeError, KeyError) as error:
-        print(f"netboot: allowlist DOWN — {error}; answering nobody", file=sys.stderr)
+        took = f" ({tally})" if tally else ""
+        print(f"netboot: allowlist DOWN — {error}{took}; answering nobody", file=sys.stderr)
         return 1
+    if tally:
+        print(f"netboot: allowlist read in {tally}", file=sys.stderr)
     print(" ".join(macs))
     return 0
 

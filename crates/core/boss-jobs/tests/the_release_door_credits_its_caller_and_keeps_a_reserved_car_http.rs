@@ -437,34 +437,7 @@ fn app_with_race_patch(
     dock.status = boss_jobs::registry::WorkflowStatus::Active;
     stations.seed(dock).unwrap();
     let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
-    let mut spec = boss_jobs::WorkflowSpec::platform_seed(
-        "ship-a-change",
-        "Ship a change",
-        "test",
-        vec!["custom".into()],
-        vec![
-            boss_jobs::StepSpec {
-                title: "review".into(),
-                kind: "task".into(),
-                ready_when: "true".into(),
-                title_template: boss_jobs::car::REVIEW.into(),
-                ..Default::default()
-            },
-            boss_jobs::StepSpec {
-                title: "release".into(),
-                kind: "task".into(),
-                ready_when: "true".into(),
-                title_template: "release".into(),
-                eligibility: serde_json::from_value(json!([
-                    "not-latest-editor",
-                    "not-the-reviewer"
-                ]))
-                .unwrap(),
-                ..Default::default()
-            },
-        ],
-    );
-    spec.version = 16;
+    let spec = phased_spec();
     kinds.seed(spec).unwrap();
     // The SAME grants for both callers: a refusal below is the judge's,
     // never the policy's.
@@ -532,7 +505,43 @@ fn job(kind: &str, id: Uuid, status: JobStatus, metadata: Value) -> Job {
 /// A held car at H1 and its dispatched reviewer's RELEASE at H1. `mark`
 /// is merged onto the review step (the `releaser` reservation, or
 /// nothing). Returns (car, run).
+fn phased_spec() -> boss_jobs::WorkflowSpec {
+    let mut spec = boss_jobs::WorkflowSpec::platform_seed(
+        "ship-a-change",
+        "Ship a change",
+        "test",
+        vec!["custom".into()],
+        vec![
+            boss_jobs::StepSpec {
+                title: "review".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                title_template: boss_jobs::car::REVIEW.into(),
+                ..Default::default()
+            },
+            boss_jobs::StepSpec {
+                title: "release".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                title_template: "release".into(),
+                eligibility: serde_json::from_value(json!([
+                    "not-latest-editor",
+                    "not-the-reviewer"
+                ]))
+                .unwrap(),
+                ..Default::default()
+            },
+        ],
+    );
+    spec.version = 16;
+    spec
+}
+
 async fn held_car(jobs: &InMemoryJobs, n: u128, mark: Value) -> (Uuid, Uuid) {
+    held_car_at(jobs, n, mark).await
+}
+
+async fn held_car_at(jobs: &impl JobsRepository, n: u128, mark: Value) -> (Uuid, Uuid) {
     let car = Uuid::from_u128(0xca00 + n);
     let run = Uuid::from_u128(0x5ee0 + n);
     let builder = Uuid::from_u128(0xb000 + n);

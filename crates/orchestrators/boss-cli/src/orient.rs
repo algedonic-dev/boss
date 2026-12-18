@@ -586,10 +586,27 @@ async fn unanswered_bundle_members(
 /// the car's re-gate stamp now, and is read here through the one reader
 /// the yard uses too (`boss_jobs::dock_red`); an operator's hold wins the
 /// line when both are true, as it does in the yard.
-fn held_dock_cars(cars: &[Value]) -> Vec<(String, String)> {
+fn held_dock_cars(
+    cars: &[Value],
+    release_phase: &[boss_jobs::yard::DockReleaseRow],
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = cars
         .iter()
-        .filter_map(|c| Some((md_str(c, "branch").to_string(), dock_hold(c)?)))
+        .flat_map(|c| {
+            let hold = dock_hold(c);
+            // A phased car can carry both reasons. During version skew, keep
+            // each fallback until the shared row shows that same reason.
+            let red = hold.as_ref().and_then(|hold| {
+                boss_jobs::car_release::release_phase(c)?;
+                dock_regate_red(c).filter(|red| red != hold)
+            });
+            hold.into_iter().chain(red).filter_map(move |reason| {
+                let shown_on_release = release_phase.iter().any(|row| {
+                    c["id"].as_str() == Some(row.car.id.as_str()) && row.reasons.contains(&reason)
+                });
+                (!shown_on_release).then(|| (md_str(c, "branch").to_string(), reason))
+            })
+        })
         .collect();
     out.sort();
     out
@@ -603,14 +620,13 @@ fn dock_hold(c: &Value) -> Option<String> {
     if c.get("status").and_then(Value::as_str) != Some("open") || !boss_jobs::car::is_parked(c) {
         return None;
     }
-    boss_jobs::car::find_step(c, "review", boss_jobs::car::REVIEW)
-        .and_then(|review| review.get("metadata"))
-        .and_then(|metadata| boss_jobs::stranded::marked(metadata, "hold"))
-        .or_else(|| {
-            c.get("metadata")
-                .and_then(boss_jobs::dock_red::regate_red)
-                .map(|r| r.reason())
-        })
+    boss_jobs::yard::dock_review_hold(c).or_else(|| dock_regate_red(c))
+}
+
+fn dock_regate_red(c: &Value) -> Option<String> {
+    c.get("metadata")
+        .and_then(boss_jobs::dock_red::regate_red)
+        .map(|r| r.reason())
 }
 
 /// How many consecutive boardings must have refused a car before this
@@ -3898,12 +3914,12 @@ pub async fn run(all: bool) -> Result<()> {
     // branches read as orphans or residue instead of as work waiting on a
     // named action. A brake deliberately on is not an alarm — but an
     // invisible brake is.
-    let held = held_dock_cars(&cars);
+    let held = held_dock_cars(&cars, &release_phase);
     if held.is_empty() {
         if release_phase.is_empty() {
             println!("  HELD — none: every car on the dock can board");
         } else {
-            println!("  HELD — no Review-step holds or red re-gates");
+            println!("  HELD — none outside the Release phase");
         }
     } else {
         println!(
@@ -5550,7 +5566,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            held_dock_cars(&cars),
+            held_dock_cars(&cars, &[]),
             vec![(
                 "fix/held".to_string(),
                 "waiting on an operator action".to_string()
@@ -5717,7 +5733,7 @@ mod tests {
         reds["metadata"][boss_jobs::dock_red::BASE_REGATE] =
             json!({ "main": red.main, "head": red.head, boss_jobs::dock_red::RED: red.to_value() });
         let cars = vec![car("fix/free", "open", "ready", json!({})), reds];
-        let held = held_dock_cars(&cars);
+        let held = held_dock_cars(&cars, &[]);
         assert_eq!(
             held,
             vec![("fix/one-step-changed-refusal".to_string(), red.reason())]
@@ -5727,6 +5743,56 @@ mod tests {
             "{}",
             held[0].1
         );
+    }
+
+    #[test]
+    fn a_phased_dock_red_uses_the_shared_release_phase_line() {
+        let branch = "fix/phased";
+        let mut car = car(
+            branch,
+            "open",
+            "completed",
+            json!({ "hold": "old review hold" }),
+        );
+        car["steps"].as_array_mut().unwrap().push(json!({
+            "spec_slug": "release",
+            "status": "active",
+            "metadata": {}
+        }));
+        car["metadata"][boss_jobs::dock_red::BASE_REGATE] = json!({
+            boss_jobs::dock_red::RED: {
+                "gate_run": "48490860-0000-0000-0000-000000000000",
+                "verdict": "failed",
+                "checks": ["test"]
+            }
+        });
+        let red = boss_jobs::dock_red::regate_red(&car["metadata"])
+            .unwrap()
+            .reason();
+        let phase = boss_jobs::yard::DockReleaseRow {
+            car: boss_jobs::yard::DockCar {
+                id: branch.into(),
+                title: branch.into(),
+                branch: Some(branch.into()),
+                parked_since: "2026-12-17".into(),
+                red_trains: 0,
+            },
+            reasons: vec![red.clone()],
+        };
+        let cars = [car];
+        let review = "Review step still held: old review hold".to_string();
+
+        assert_eq!(
+            held_dock_cars(&cars, &[]),
+            vec![(branch.into(), red), (branch.into(), review.clone())]
+        );
+        assert_eq!(
+            held_dock_cars(&cars, std::slice::from_ref(&phase)),
+            vec![(branch.into(), review.clone())]
+        );
+        let mut phase = phase;
+        phase.reasons.push(review);
+        assert!(held_dock_cars(&cars, &[phase]).is_empty());
     }
 
     /// The query string as `(key, value)` pairs — what the server reads,
@@ -6053,7 +6119,7 @@ mod tests {
         for released in [json!({ "hold": false }), json!({ "hold": "" })] {
             let cars = vec![car("fix/released", "open", "ready", released.clone())];
             assert!(
-                held_dock_cars(&cars).is_empty(),
+                held_dock_cars(&cars, &[]).is_empty(),
                 "{released} is a released hold, not a held car"
             );
         }
@@ -6337,7 +6403,7 @@ mod tests {
         let held = json!({ "hold": "x" });
         let boarded = car("fix/boarded", "open", "completed", held.clone());
         let closed = car("fix/closed", "closed", "ready", held.clone());
-        assert!(held_dock_cars(&[boarded, closed]).is_empty());
+        assert!(held_dock_cars(&[boarded, closed], &[]).is_empty());
     }
 
     // ---- SKIPPED REPEATEDLY (94896e74) ---------------------------------

@@ -1544,7 +1544,8 @@ async fn admit_graph_in_tx(
     let job_events = events.as_slice();
     // A packet born naming a run is that run's linked delivery: it
     // takes the run's fence before it writes (backlog ea0b576b).
-    fence_linked_run_in_tx(tx, job.metadata.get(crate::agent_runs::EDGE_KEY)).await?;
+    let link = job.metadata.get(crate::agent_runs::EDGE_KEY);
+    link_run_in_tx(tx, &job.kind, None, link).await?;
     // Birth-by-job subject kinds (`metadata.birth = "job"` in the
     // SubjectKind registry: `workflow`, `custom`) have no domain
     // table — this Job IS the subject's birth record, so its
@@ -1673,26 +1674,56 @@ async fn admit_graph_in_tx(
 /// keeps the order (packet row, then run row) and none can cycle. A value
 /// that is not a run id, or names no row, fences nothing: no run can be
 /// accepted against it.
-async fn fence_linked_run_in_tx(
+///
+/// AND A RECEIPT THAT COMMITTED FIRST REFUSES THE LINK (dd49f300,
+/// `decided_2026_12_16`), judged by
+/// [`crate::agent_runs::evidence_only::admit_delivery_link`] on the run's
+/// evidence terminal, read after the fence. That read needs the snapshot
+/// after the wait as the acceptance's count does, so a writer that links
+/// begins with [`LINK_WRITER_BEGIN`]. It takes no step lock: the fence
+/// already holds the acceptance out, and the step doors refuse any other
+/// completion of that terminal. `before` is the link the packet already carried.
+async fn link_run_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    edge: Option<&serde_json::Value>,
+    packet_kind: &str,
+    before: Option<&serde_json::Value>,
+    link: Option<&serde_json::Value>,
 ) -> Result<(), JobsError> {
-    let Some(run) = edge
-        .and_then(serde_json::Value::as_str)
-        .and_then(|text| uuid::Uuid::parse_str(text).ok())
-    else {
+    use crate::agent_runs::evidence_only::{EVIDENCE_TERMINAL, admit_delivery_link, linked_run};
+
+    let Some(run) = linked_run(link) else {
         return Ok(());
     };
-    sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR SHARE")
-        .bind(run)
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1 FOR SHARE")
+        .bind(*run.inner().as_uuid())
         .fetch_optional(&mut **tx)
         .await
         .map_err(|error| JobsError::Storage(error.to_string()))?;
+    if kind.as_deref() != Some(crate::agent_budget::RUN_KIND) {
+        return Ok(());
+    }
+    let terminal = sqlx::query_as::<_, VersionedStepRow>(&format!(
+        "{VERSIONED_STEP_SELECT} WHERE job_id = $1 AND spec_slug = $2"
+    ))
+    .bind(*run.inner().as_uuid())
+    .bind(EVIDENCE_TERMINAL)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))?
+    .into_iter()
+    .map(|row| row_to_step(row.step))
+    .collect::<Result<Vec<_>, _>>()?;
+    admit_delivery_link(packet_kind, before, link, &terminal).map_err(Box::new)?;
     Ok(())
 }
 
+/// How a transaction that may link a packet to a run begins: named, not
+/// left to the server's default, for the read after the run's fence (see
+/// [`link_run_in_tx`]).
+const LINK_WRITER_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 /// [`JobsRepository::accept_evidence_receipt_at`] inside `tx`, which must
-/// be READ COMMITTED (see [`fence_linked_run_in_tx`]). Any answer but
+/// be READ COMMITTED (see [`link_run_in_tx`]). Any answer but
 /// `Accepted`, and any `Err`, is the caller's to roll back.
 async fn accept_evidence_receipt_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -2078,7 +2109,7 @@ async fn route_return_to_child_in_tx(
         }
     }
 
-    let push_id = uuid::Uuid::new_v5(&pop_id, b"routed-station-frame");
+    let push_id = crate::station_frames::routed_push_id(pop_id);
     if admit_station_frame_in_tx(tx, &popped.job_id, station, push_id, stamp)
         .await?
         .is_none()
@@ -3515,7 +3546,7 @@ impl JobsRepository for PgJobs {
         refuse_before_admission(job, steps, step_events)?;
         let mut tx = self
             .pool
-            .begin()
+            .begin_with(LINK_WRITER_BEGIN)
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         // The statement list is `admit_graph_in_tx`'s, shared with
@@ -3596,7 +3627,7 @@ impl JobsRepository for PgJobs {
         )?;
         let mut tx = self
             .pool
-            .begin()
+            .begin_with(LINK_WRITER_BEGIN)
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         let outcome = guarded_admission_in_tx(&mut tx, request, due_events).await?;
@@ -3737,7 +3768,7 @@ impl JobsRepository for PgJobs {
         let (subj_kind, subj_ref) = subject_parts(&job.subject);
         let mut tx = self
             .pool
-            .begin()
+            .begin_with(LINK_WRITER_BEGIN)
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         let outcome=async {
@@ -3788,8 +3819,9 @@ impl JobsRepository for PgJobs {
         // PATCH do (backlog 27de9e96). Every other save carries the link
         // it read, or none, and stays outside the lock.
         let link = job.metadata.get(crate::agent_runs::EDGE_KEY);
-        if link != before.2.get(crate::agent_runs::EDGE_KEY) {
-            fence_linked_run_in_tx(&mut tx, link).await?;
+        let stood = before.2.get(crate::agent_runs::EDGE_KEY);
+        if link != stood {
+            link_run_in_tx(&mut tx, &before.0, stood, link).await?;
         }
         // `partition` (and its derived `simulated`) and `opened_at`
         // are deliberately absent from the SET list: a Job's origin
@@ -3932,7 +3964,7 @@ impl JobsRepository for PgJobs {
             .map_err(|e| JobsError::Storage(e.into()))?;
         let mut tx = self
             .pool
-            .begin()
+            .begin_with(LINK_WRITER_BEGIN)
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         // Lock the packet BEFORE checking receipts: same-packet retries
@@ -3965,7 +3997,14 @@ impl JobsRepository for PgJobs {
         }
         // A command may write the link too (backlog 27de9e96). Its fence
         // is a job row, so it is taken before the step row below.
-        fence_linked_run_in_tx(&mut tx, command.patch.get(crate::agent_runs::EDGE_KEY)).await?;
+        let edge = crate::agent_runs::EDGE_KEY;
+        link_run_in_tx(
+            &mut tx,
+            &current.kind,
+            current.metadata.get(edge),
+            command.patch.get(edge),
+        )
+        .await?;
         if let Some(expected) = &command.expected_step {
             let step: Option<(String, serde_json::Value)> = sqlx::query_as(
                 "SELECT status, metadata FROM steps WHERE id=$1 AND job_id=$2 FOR UPDATE",
@@ -4073,7 +4112,7 @@ impl JobsRepository for PgJobs {
     ) -> Result<Job, JobsError> {
         let mut tx = self
             .pool
-            .begin()
+            .begin_with(LINK_WRITER_BEGIN)
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         // A merge judged on a read lands only on that read (finding B
@@ -4083,7 +4122,7 @@ impl JobsRepository for PgJobs {
         // to the UPDATE below, so nothing lands between the two. The
         // metadata it found is what the packet budget judges growth
         // against (backlog 4f8783fb).
-        let (found, removals, upserts) = {
+        let (kind, found, removals, upserts) = {
             let row = sqlx::query_as::<_, JobRow>(
                 "SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id, status, priority_number AS priority, opened_on, opened_at, due_on, closed_on, metadata, tags, partition FROM jobs WHERE id = $1 FOR UPDATE",
             )
@@ -4141,11 +4180,12 @@ impl JobsRepository for PgJobs {
                 .filter(|(_, v)| !v.is_null())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            (current.metadata, removals, upserts)
+            (current.kind, current.metadata, removals, upserts)
         };
         // An adoption names a run on a standing packet (`boss dispatch
         // --started`): that link takes the run's fence too (ea0b576b).
-        fence_linked_run_in_tx(&mut tx, upserts.get(crate::agent_runs::EDGE_KEY)).await?;
+        let edge = crate::agent_runs::EDGE_KEY;
+        link_run_in_tx(&mut tx, &kind, found.get(edge), upserts.get(edge)).await?;
         // ONE statement is the atomicity: the merge happens against
         // the row as it stands at write time, never against a copy a
         // caller fetched earlier. The CASE folds a non-object metadata
@@ -4564,6 +4604,68 @@ impl JobsRepository for PgJobs {
                 crate::flow_resources_pg::finish_write(tx, outcome, "evidence receipt").await
             }
         }
+    }
+
+    async fn transfer_car_review_at(
+        &self,
+        request: &crate::car_release::transfer_write::Request<'_>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<serde_json::Value, JobsError> {
+        use crate::car_release::transfer_write::{prepare_commit, replay};
+
+        let storage = |error: sqlx::Error| JobsError::Storage(error.to_string());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(storage)?;
+        let outcome = async {
+            sqlx::query("LOCK TABLE jobs IN ROW EXCLUSIVE MODE")
+                .execute(&mut *tx).await.map_err(storage)?;
+            reserve_step_write(&mut tx).await?;
+            let car = job_locked(&mut tx, &request.car, "FOR UPDATE").await?
+                .ok_or(JobsError::NotFound(request.car))?;
+            let run = job_locked(&mut tx, &request.run, "FOR SHARE").await?;
+            let steps = all_steps_locked(&mut tx, &request.car, "FOR UPDATE").await?;
+            if let Some(receipt) = replay(&steps, request.run)? {
+                return Ok(receipt);
+            }
+            let run = run.ok_or(JobsError::NotFound(request.run))?;
+            let run_steps = all_steps_locked(&mut tx, &request.run, "FOR SHARE").await?;
+            let write = prepare_commit(request, (&car, &steps), (&run, &run_steps), stamp)?;
+            for step in [&write.review, &write.release] {
+                preserve_first_records(&mut tx, &step.id, &step.metadata).await?;
+                let stored = sqlx::query_as::<_, VersionedStepRow>(
+                    "UPDATE steps SET status = $2, metadata = $3, completed_on = $4,
+                            completed_by = $5, completed_at = $6, updated_at = $7,
+                            became_ready_at = COALESCE(became_ready_at, CASE
+                                WHEN $2 = 'ready' THEN $7
+                            END)
+                       WHERE id = $1
+                       RETURNING id, job_id, kind, title, spec_slug, assignee_id, status, sort_order,
+                                 blocked_by, sign_offs_required, assurance_required, sign_offs, fields,
+                                 completed_on, metadata, notes, step_plugin_version, embedded_job,
+                                 completed_by, completed_at, xmin::text::bigint AS row_version",
+                )
+                .bind(*step.id.inner().as_uuid())
+                .bind(step_status_str(step.status))
+                .bind(&step.metadata)
+                .bind(step.completed_on)
+                .bind(step.completed_by.as_ref().map(ToString::to_string))
+                .bind(step.completed_at)
+                .bind(stamp.timestamp)
+                .fetch_one(&mut *tx).await.map_err(storage)?;
+                if row_to_step(stored.step)? != *step {
+                    return Err(JobsError::StepChanged { id: step.id });
+                }
+            }
+            for event in &write.events {
+                crate::packet_budget::admit(event, true).map_err(JobsError::OverBudget)?;
+                boss_events::outbox::record_event_in_tx(&mut tx, event).await.map_err(JobsError::Storage)?;
+            }
+            Ok(write.receipt)
+        }.await;
+        crate::flow_resources_pg::finish_write(tx, outcome, "car review transfer").await
     }
 
     async fn append_step_correction_at(
@@ -7157,6 +7259,7 @@ impl JobsRepository for PgJobs {
         scope: &JobScope,
         since: chrono::NaiveDate,
         through: chrono::NaiveDate,
+        opened_by: Option<&str>,
     ) -> Result<Vec<crate::port::JobFlowDay>, JobsError> {
         // Keep the same row scope as list_jobs and jobs_summary.
         let (owner, owners, accounts) = match scope {
@@ -7175,6 +7278,7 @@ impl JobsRepository for PgJobs {
                 WHERE kind = $1
                   AND ($2::text IS NULL OR partition = $2)
                   AND {scope}
+                  AND ($8::text IS NULL OR metadata -> '{filer_key}' = to_jsonb($8::text))
             ),
             filings AS (
                 SELECT filed AS day, COUNT(*) AS n FROM scoped
@@ -7191,7 +7295,8 @@ impl JobsRepository for PgJobs {
             LEFT JOIN closures ON closures.day = series.day::date
             ORDER BY series.day
             "#,
-            scope = job_scope_sql("", 3)
+            scope = job_scope_sql("", 3),
+            filer_key = crate::opened_by::OPENED_BY_KEY
         ))
         .bind(kind)
         .bind(partition.map(|p| p.as_str()))
@@ -7200,6 +7305,7 @@ impl JobsRepository for PgJobs {
         .bind(accounts)
         .bind(since)
         .bind(through)
+        .bind(opened_by)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| JobsError::Storage(e.to_string()))?;
@@ -8622,7 +8728,7 @@ impl PgJobs {
             if command.is_none() {
                 refuse_before_admission(&t.successor,&t.successor_steps,&request.successor_step_events)?;
             }
-            let mut tx = tokio::time::timeout_at(prepare_until, self.pool.begin())
+            let mut tx = tokio::time::timeout_at(prepare_until, self.pool.begin_with(LINK_WRITER_BEGIN))
                 .await
                 .map_err(|_| expired())?
                 .map_err(|e| JobsError::Storage(e.to_string()))?;

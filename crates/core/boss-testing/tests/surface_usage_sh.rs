@@ -130,6 +130,15 @@ if mode.startswith("packet-") and mode != "packet-rerun-existing":
     OPEN = {"data": [], "total": 0}
 if mode == "packet-rerun-existing":
     OPEN["data"][0]["metadata"]["unit_invocation_id"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SERVED_PRIORITY = {
+    "packet-number-priority-after-ack": 200,
+    "packet-number-priority-foreign-metadata-after-ack": 200,
+    "packet-foreign-priority-number-after-ack": 800,
+    "packet-near-priority-number-after-ack": 100,
+    "packet-foreign-priority-word-after-ack": "urgent",
+    "packet-priority-number-as-text-after-ack": "200",
+    "packet-null-priority-after-ack": None,
+}
 class H(http.server.BaseHTTPRequestHandler):
     packet_reads = 0
     packet_posts = 0
@@ -166,6 +175,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     found = dict(found, metadata=dict(found["metadata"], chore="foreign"))
                 if found and mode == "packet-missing-owner-after-ack":
                     found = {k:v for k,v in found.items() if k != "owner_id"}
+                # The sent word is `standard`. A jobs API serves it as that
+                # word or, since design 67f17da0 D5, as its number.
+                if found and mode in SERVED_PRIORITY:
+                    found = dict(found, priority=SERVED_PRIORITY[mode])
+                if found and mode == "packet-number-priority-foreign-metadata-after-ack":
+                    found = dict(found, metadata=dict(found["metadata"], chore="foreign"))
+                if found and mode == "packet-missing-priority-after-ack":
+                    found = {k:v for k,v in found.items() if k != "priority"}
                 if found and mode == "packet-missing-status-after-ack":
                     found = {k:v for k,v in found.items() if k != "status"}
                 self._reply(200 if found else 404, json.dumps(found or {}).encode())
@@ -215,7 +232,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 stored["status"] = "closed"
             OPEN["data"].append(stored)
             OPEN["total"] = len(OPEN["data"])
-            if mode in ("packet-lost-ack", "packet-unread-after-ack", "packet-mismatch-after-ack", "packet-empty-after-ack", "packet-normalized-owner-after-ack", "packet-normalized-status-after-ack", "packet-normalized-both-after-ack", "packet-foreign-id-after-ack", "packet-foreign-subject-after-ack", "packet-foreign-kind-after-ack", "packet-foreign-metadata-after-ack", "packet-missing-owner-after-ack", "packet-missing-status-after-ack"):
+            if mode in ("packet-lost-ack", "packet-unread-after-ack", "packet-mismatch-after-ack", "packet-empty-after-ack", "packet-normalized-owner-after-ack", "packet-normalized-status-after-ack", "packet-normalized-both-after-ack", "packet-foreign-id-after-ack", "packet-foreign-subject-after-ack", "packet-foreign-kind-after-ack", "packet-foreign-metadata-after-ack", "packet-missing-owner-after-ack", "packet-missing-status-after-ack", "packet-missing-priority-after-ack") or mode in SERVED_PRIORITY:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return
@@ -994,6 +1011,10 @@ fn a_lost_ack_confirms_the_server_resolved_owner_and_protocol_status() {
         "packet-normalized-owner-after-ack",
         "packet-normalized-status-after-ack",
         "packet-normalized-both-after-ack",
+        // The same packet from a jobs API that serves the number: the
+        // wrap converges apart from the API, so it reads both spellings
+        // (backlog 9ca42fe5, gate 439f7c7c).
+        "packet-number-priority-after-ack",
     ] {
         let stub = start_stub(mode, mode);
         let (out, calls) = packet_lifecycle(&stub, true);
@@ -1028,6 +1049,13 @@ fn a_lost_ack_never_confirms_a_foreign_identity_subject_or_metadata() {
         "packet-foreign-metadata-after-ack",
         "packet-missing-owner-after-ack",
         "packet-missing-status-after-ack",
+        "packet-number-priority-foreign-metadata-after-ack",
+        "packet-foreign-priority-number-after-ack",
+        "packet-near-priority-number-after-ack",
+        "packet-foreign-priority-word-after-ack",
+        "packet-priority-number-as-text-after-ack",
+        "packet-null-priority-after-ack",
+        "packet-missing-priority-after-ack",
     ] {
         let stub = start_stub(mode, mode);
         let (out, calls) = packet_lifecycle(&stub, true);
@@ -1049,6 +1077,35 @@ fn a_lost_ack_never_confirms_a_foreign_identity_subject_or_metadata() {
         );
         assert!(!stdout.contains("spawned today's"), "{mode}: {stdout}");
     }
+}
+
+/// The wrap spells its one priority twice, as the word it sends and as
+/// the number a jobs API may serve for it, because it runs where neither
+/// the registry nor the `boss` CLI is installed. The registry decides the
+/// pair (CLAUDE.md 9a): a band moved there fails here, by name, before a
+/// lost create answer makes a chore run without its packet.
+#[test]
+fn the_wraps_priority_number_is_the_registrys_number_for_its_word() {
+    let wrap = std::fs::read_to_string(repo_root().join("infra/boss-maintenance-wrap.sh")).unwrap();
+    let stated = |name: &str| {
+        let found: Vec<&str> = wrap
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .collect();
+        assert_eq!(found.len(), 1, "the wrap states {name} once: {found:?}");
+        found[0].to_string()
+    };
+    let word = stated("PACKET_PRIORITY");
+    let number = stated("PACKET_PRIORITY_NUMBER");
+    let registry = boss_core::priority::on_wire(&serde_json::json!(word))
+        .unwrap_or_else(|| panic!("the wrap files at `{word}`, which is no priority"))
+        .number();
+    assert_eq!(
+        number,
+        registry.to_string(),
+        "infra/boss-maintenance-wrap.sh says `{word}` is served as {number}; \
+         infra/platform/priority-bands/ says {registry}"
+    );
 }
 
 /// Use the real admission handler and the shipped Workflow, not an echo

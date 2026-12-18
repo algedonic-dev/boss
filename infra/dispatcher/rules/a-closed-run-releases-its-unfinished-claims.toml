@@ -33,6 +33,18 @@
 # a car is about to carry. A landed run's leftovers are the sweep's,
 # once its close is fifteen minutes old (`after_hours = 0.25` there).
 #
+# A RUN ENDED ON ACCEPTED EVIDENCE HAS NO SUCH CAR (design a0951d90,
+# backlog ea0b576b). Its receipt commits only when no car or gate names
+# the run, and none may name it afterwards, so there is nothing to wait
+# for. It waited with the landings until version 3: run f104e9ee closed
+# `evidence-recorded` on 2026-12-16 at 22:30:17Z and its step stood active
+# with nobody on it until the 23:00Z sweep. Every ending the protocol
+# declares but `landed` is held here by the test
+# `every_run_ending_without_a_car_returns_its_step_on_the_close`.
+#
+# THE RETURN IS ONE COMMIT (backlog ea0b576b): the handler sends it to
+# `POST .../return-claim`, fenced on the run and the claim it held.
+#
 # WHAT IT LEAVES, each with its reason in the handler
 # (`jobs_reclaim_abandoned_step.rs`, the closed mode):
 #   - a step whose edge names another run: that run's work;
@@ -65,12 +77,14 @@ had closed, and a run that landed had no return at all. The step
 returns to `ready` at its own station, the state the claim took it
 from: assigned to its nominee when the step's standing nomination names
 the actor that held the claim and the run did not end `refused` (item
-740b25b2, 2026-12-03), otherwise unassigned.
+740b25b2, 2026-12-03), otherwise unassigned. A run that ended on
+accepted evidence is returned here too, not by the sweep (backlog
+ea0b576b, 2026-12-17): it has no car to wait for.
 """
-version = 2
+version = 3
 station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
-when = 'kind = "agent-run" AND (outcome = "refused" OR outcome = "died" OR outcome = "unreported")'
+when = 'kind = "agent-run" AND (outcome = "refused" OR outcome = "died" OR outcome = "unreported" OR outcome = "evidence-recorded")'
 [[rule.do]]
 handler = "jobs.reclaim_abandoned_step"
 args = { ended = "\"closed\"", run_kind = "\"agent-run\"", link = "\"agent_run\"", evidence_key = "\"released_on_run_close\"", carry_run = "\"report\"", after_hours = "\"0\"" }

@@ -147,7 +147,7 @@ export type Job = {
   title: string;
   owner_id: string;
   status: JobStatus;
-  /** Today's stored word, or the number the next car serves (design 67f17da0 D1). */
+  /** The number since 2026-12-13, or the word an older server sends (design 67f17da0 D1). */
   priority: Priority;
   opened_on: string;
   opened_at?: string | null;

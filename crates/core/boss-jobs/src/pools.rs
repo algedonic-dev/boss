@@ -186,6 +186,11 @@ pub struct PoolSpec {
     /// (fb2592ae). Empty, as on every row in the tree, no claim reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draws: Vec<String>,
+    /// The last recorded provider-clock reading of a subscription's weekly
+    /// allowance (fb2592ae). This observation is independent of held slots and
+    /// API credit balances. An absent reading leaves weekly use unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_weekly_usage: Option<SubscriptionWeeklyUsage>,
     /// Where this row's capacity number comes from, in a sentence: the
     /// file, registry or observation that decides it, and for an
     /// `unknown` the reader that does not exist yet (T5 of the station
@@ -199,6 +204,16 @@ pub struct PoolSpec {
     pub capacity_from: Option<String>,
     #[serde(default)]
     pub created_at: DateTime<Utc>,
+}
+
+/// The inputs a reader needs to compare used and elapsed shares of a week.
+/// The provider's reset instant anchors the window. Record when the value was
+/// read so later readers can compare those shares for the same instant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionWeeklyUsage {
+    pub used_percent: f64,
+    pub resets_at: DateTime<Utc>,
+    pub read_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +444,27 @@ impl PoolSpec {
                 ));
             }
         }
+        let account_slot = crate::flow_resources::is_account_slot(&self.name)
+            && self.kind == PoolKind::Flow
+            && self.shape == Some(PoolShape::Capacity)
+            && self.unit == "slot";
+        if let Some(reading) = &self.subscription_weekly_usage {
+            if !account_slot {
+                return Err(PoolError::Invalid(
+                    "subscription_weekly_usage belongs to an account slot pool".into(),
+                ));
+            }
+            let until_reset = reading.resets_at - reading.read_at;
+            if !(0.0..=100.0).contains(&reading.used_percent)
+                || until_reset <= chrono::TimeDelta::zero()
+                || until_reset > chrono::TimeDelta::days(7)
+            {
+                return Err(PoolError::Invalid(
+                    "subscription_weekly_usage requires 0 to 100 percent and a read_at within the weekly window before resets_at"
+                        .into(),
+                ));
+            }
+        }
         // A row that names an agent takes that agent's next claim, so one
         // that could not grant it would stop every run of the agent: it is
         // refused here, before it is live (backlog e97cb864). The shape
@@ -441,12 +477,7 @@ impl PoolSpec {
                 }
                 PoolCapacity::Unknown {} => false,
             };
-            if !crate::flow_resources::is_account_slot(&self.name)
-                || self.kind != PoolKind::Flow
-                || self.shape != Some(PoolShape::Capacity)
-                || self.unit != "slot"
-                || !grants
-            {
+            if !account_slot || !grants {
                 return Err(PoolError::Invalid(
                     "only an account:<provider>:<name> flow pool of capacity shape, counted in \
                      slots and configured to at least 1, names the agent that draws it"
@@ -1614,6 +1645,87 @@ mod file_name_tests {
             e.contains("host:w-7.toml") && e.contains("spelled [\"host+w-7\"]"),
             "the colon spelling is refused, naming the one that loads: {e}"
         );
+    }
+}
+
+#[cfg(test)]
+mod subscription_weekly_usage_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn account() -> Value {
+        json!({
+            "name": "account:example:agent", "version": 1, "status": "active",
+            "unit": "slot", "kind": "flow", "shape": "capacity",
+            "capacity": {"state": "configured", "amount": "3"},
+            "draws": ["agent-example"]
+        })
+    }
+
+    fn reading() -> Value {
+        json!({
+            "used_percent": 52.25,
+            "resets_at": "2026-12-21T22:56:00Z",
+            "read_at": "2026-12-17T17:00:00Z"
+        })
+    }
+
+    fn pool(row: &Value) -> PoolSpec {
+        crate::resource_history::pool(&row.to_string()).expect("read pool")
+    }
+
+    #[test]
+    fn subscription_weekly_usage_survives_pool_history_and_wire_read() {
+        let mut row = account();
+        let legacy = pool(&row);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("subscription_weekly_usage")
+                .is_none()
+        );
+        for used_percent in [0.0, 52.25, 100.0] {
+            row["subscription_weekly_usage"] = reading();
+            row["subscription_weekly_usage"]["used_percent"] = json!(used_percent);
+            let spec = pool(&row);
+            assert!(spec.validate().is_ok());
+            assert!(spec.validate_history().is_ok());
+            let wire = serde_json::to_value(&spec).unwrap();
+            assert_eq!(
+                wire["subscription_weekly_usage"],
+                row["subscription_weekly_usage"]
+            );
+            assert_eq!(spec.capacity, legacy.capacity);
+            assert_eq!(spec.draws, legacy.draws);
+        }
+    }
+
+    #[test]
+    fn subscription_weekly_usage_requires_an_account_slot_and_a_valid_reading() {
+        for (key, value) in [
+            ("name", json!("robots:opus")),
+            ("unit", json!("USD")),
+            ("shape", json!("rate")),
+        ] {
+            let mut row = account();
+            row["draws"] = json!([]);
+            row["subscription_weekly_usage"] = reading();
+            row[key] = value;
+            assert!(pool(&row).validate().is_err(), "{row}");
+        }
+        for (key, value) in [
+            ("used_percent", json!(-0.01)),
+            ("used_percent", json!(100.01)),
+            ("read_at", json!("2026-12-21T22:56:00Z")),
+            ("read_at", json!("2026-12-14T22:55:59Z")),
+        ] {
+            let mut row = account();
+            row["subscription_weekly_usage"] = reading();
+            row["subscription_weekly_usage"][key] = value;
+            let spec = pool(&row);
+            assert!(spec.validate().is_err(), "{row}");
+            assert!(spec.validate_history().is_err(), "{row}");
+        }
     }
 }
 

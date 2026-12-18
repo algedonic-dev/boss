@@ -169,6 +169,12 @@ pub enum JobsError {
     /// and the reviewed recovery dependency.
     #[error("{0}")]
     OverBudget(crate::packet_budget::Refusal),
+    /// A car or gate-run would come to name a run that ended on an
+    /// accepted evidence receipt (backlog dd49f300). Judged under the
+    /// run's fence, so a link and a receipt that race never both stand;
+    /// nothing is written.
+    #[error("{0}")]
+    EvidenceLinkRefused(#[from] Box<crate::agent_runs::evidence_only::LinkRefusal>),
 }
 
 /// The nonce `stamp` would spend, if a stamp already on the step spent
@@ -2236,7 +2242,9 @@ pub trait JobsRepository: Send + Sync {
     /// every write that links a packet to a run takes that row first
     /// (backlog ea0b576b), so no link can land between the
     /// count and the receipt. A source that did not answer refuses as
-    /// `DeliveryUnread`; it is never read as no delivery.
+    /// `DeliveryUnread`; it is never read as no delivery. Once the receipt
+    /// stands, every write that would make a car or gate-run name the run
+    /// is refused [`JobsError::EvidenceLinkRefused`].
     ///
     /// The exact request again answers the receipt it was given, however
     /// the parent or the run has moved since. Another request for a run
@@ -2255,6 +2263,21 @@ pub trait JobsRepository: Send + Sync {
         let _ = (request, stamp);
         Err(JobsError::Storage(
             "evidence receipt acceptance is unsupported by this adapter".into(),
+        ))
+    }
+
+    /// Close Review and open Release in one guarded commit. Both phase
+    /// rows, the car's pin/head and the source verdict must still equal
+    /// the snapshots the station judged. The receipt and outbox records
+    /// commit with the pair. Replaying its run returns the same receipt.
+    async fn transfer_car_review_at(
+        &self,
+        request: &crate::car_release::transfer_write::Request<'_>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<serde_json::Value, JobsError> {
+        let _ = (request, stamp);
+        Err(JobsError::Storage(
+            "car review transfer is unsupported by this adapter".into(),
         ))
     }
 
@@ -3395,6 +3418,7 @@ pub trait JobsRepository: Send + Sync {
 
     /// Daily packet inflow and closure for the caller's visible kind and
     /// partition, over an inclusive window. The report retains zero days.
+    /// An `opened_by` filter matches only the exact recorded signer.
     async fn job_daily_flow(
         &self,
         kind: &str,
@@ -3402,6 +3426,7 @@ pub trait JobsRepository: Send + Sync {
         scope: &JobScope,
         since: NaiveDate,
         through: NaiveDate,
+        opened_by: Option<&str>,
     ) -> Result<Vec<JobFlowDay>, JobsError> {
         let filter = JobFilter {
             kind: Some(kind.to_string()),
@@ -3409,7 +3434,10 @@ pub trait JobsRepository: Send + Sync {
             scope: scope.clone(),
             ..Default::default()
         };
-        let (jobs, _) = self.list_jobs(&filter, i64::MAX, 0).await?;
+        let (mut jobs, _) = self.list_jobs(&filter, i64::MAX, 0).await?;
+        if let Some(id) = opened_by {
+            jobs.retain(|job| job.metadata[crate::opened_by::OPENED_BY_KEY].as_str() == Some(id));
+        }
         Ok(job_flow_from_jobs(&jobs, since, through))
     }
 

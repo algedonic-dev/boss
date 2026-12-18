@@ -768,11 +768,11 @@ mod tests {
             car["priority"] = p;
             successor_body(&car).unwrap()["priority"].clone()
         };
-        assert_eq!(with(json!("urgent")), json!("urgent"));
-        assert_eq!(with(json!(800)), json!("urgent"));
+        assert_eq!(with(json!("urgent")), json!(800));
+        assert_eq!(with(json!(800)), json!(800));
         assert_eq!(with(json!(650)), json!(650));
-        assert_eq!(with(Value::Null), json!("standard"));
-        assert_eq!(with(json!("loud")), json!("standard"));
+        assert_eq!(with(Value::Null), json!(200));
+        assert_eq!(with(json!("loud")), json!(200));
     }
 
     /// Car bfa6f7be's shape on 2026-11-20: closed merged, answering the

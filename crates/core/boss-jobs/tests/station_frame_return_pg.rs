@@ -570,6 +570,53 @@ async fn a_new_trust_boundary_blocks_a_previously_ordinary_route() {
     assert_eq!(ledger(&db, job).await, before);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_return_refuses_a_target_moved_to_another_parent() {
+    let db = TestDb::new().await;
+    routing_fixture(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, child) = nested_terminal(&repo).await;
+    let app = app(&db);
+    let before_ledger = ledger(&db, job).await;
+    let before_steps = served_steps(&app, job).await;
+
+    let stations = PgStations::new(db.pool.clone());
+    let stamp = stamp();
+    let mut new_parent = StationSpec::draft(
+        ENCLOSING,
+        ENCLOSING,
+        StationKind::Group,
+        StationPredicate::default(),
+        stamp.timestamp,
+    );
+    new_parent.status = boss_jobs::registry::WorkflowStatus::Active;
+    new_parent.id = Some(ENCLOSING.into());
+    new_parent.mode = Some(StationMode::Standing);
+    stations
+        .publish_declared(new_parent, stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+    let mut target = stations.get_active(ROUTING_TARGET).await.unwrap();
+    target.version += 1;
+    target.parent = Some(ENCLOSING.into());
+    stations
+        .publish_declared(target, stamp.actor(), stamp.timestamp)
+        .await
+        .unwrap();
+
+    // The terminal was already recorded; this re-send settles its return.
+    let (status, body) = complete(&app, job, child.step_ids[2]).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.contains(&format!(
+            "routed station {ROUTING_TARGET} is no longer a child of {ROUTING_PARENT}"
+        )),
+        "{body}"
+    );
+    assert_eq!(ledger(&db, job).await, before_ledger);
+    assert_eq!(served_steps(&app, job).await, before_steps);
+}
+
 /// Design a46cd727 point 1: a `return` row names the outcome the parent
 /// returns. A set holding one is staged and judged by the parent's own
 /// contract, and goes live through the ordinary door now that the frame

@@ -639,7 +639,7 @@ fn a_stamped_claim_still_on_an_inactive_step_holds_the_reservation() {
     for status in ["ready", "completed", "skipped"] {
         let mut doors = stamped_pull_with_no_run(json!({"claim_request": request()}));
         doors.change(&job_path(job()), "/steps/0/status", json!(status));
-        doors.stands("the step still carries the request but is not active");
+        doors.stands("still carries the request but is not active");
     }
 }
 
@@ -816,7 +816,7 @@ fn the_seam_answers_unread_until_every_read_is_in() {
     let mut settle = ServedSettle::default();
     assert!(matches!(
         settle.receipt(OWNER, 7, request(), None),
-        Answer::Unread
+        Answer::Unread(why) if why.contains("was not read")
     ));
     for (path, answer) in Doors::new().answers {
         settle.record(path, answer);

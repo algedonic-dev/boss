@@ -1,0 +1,13 @@
+# account:openai:codex — the slots of one agent account (backlog e97cb864; design
+# 44e1e770 Q1; David 2026-12-01). A claim by agent-codex takes its robot slot
+# here instead of from its robots:<model> pool.
+[[pool]]
+name = "account:openai:codex"
+version = 1
+status = "active"
+unit = "slot"
+kind = "flow"
+shape = "capacity"
+capacity = { state = "configured", amount = 8 }
+draws = ["agent-codex"]
+capacity_from = 'A SET concurrency limit, signed by David when this row is published. 8 is the limit robots:sol already has (David, 2026-12-08). His first split on 2026-12-01 said 4; Codex ran at most 3 at once from 2026-12-08 to 2026-12-15 (evidence on backlog e97cb864).'

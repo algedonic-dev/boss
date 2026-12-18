@@ -29,7 +29,9 @@
 # it at boot (rules::seed — backlog 41ba00cd).
 [[rule]]
 name = "broker-rotates-the-boss-dev-forge-token"
-version = 3
+# v4 (design 6061e46a, backlog 9723009a, 2026-12-16): `spare` learns
+# `forge-read-*`, the read-only token every gate clones with.
+version = 4
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 why = """
 EXTERNAL GLUE, the census class for reactions whose effect lives
@@ -50,4 +52,4 @@ handler = "credential.rotate.forgejo"
 # The revoke ledger belongs to the forge user, not this Secret. Protect
 # every other declared consumer, including root's pending tree token
 # (review 7a693f47 of car 3880faeb, F1).
-args = { forge_user = "\"david\"", secret_namespace = "\"boss-dev\"", secret_name = "\"boss-dev-forge-token\"", secret_key = "\"token\"", scopes = "\"write:repository\"", verify_repo = "\"david/boss\"", spare = "\"boss-gcp,boss-gcp-root-tree-token-*,forge-host-checkout-token-*,forge-registry-push-token-*\"" }
+args = { forge_user = "\"david\"", secret_namespace = "\"boss-dev\"", secret_name = "\"boss-dev-forge-token\"", secret_key = "\"token\"", scopes = "\"write:repository\"", verify_repo = "\"david/boss\"", spare = "\"boss-gcp,forge-read-*,boss-gcp-root-tree-token-*,forge-host-checkout-token-*,forge-registry-push-token-*\"" }

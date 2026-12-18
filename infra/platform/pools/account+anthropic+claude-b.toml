@@ -1,0 +1,13 @@
+# account:anthropic:claude-b — the slots of one agent account (backlog e97cb864; design
+# 44e1e770 Q1; David 2026-12-01). A claim by agent-claude-b takes its robot slot
+# here instead of from its robots:<model> pool.
+[[pool]]
+name = "account:anthropic:claude-b"
+version = 1
+status = "active"
+unit = "slot"
+kind = "flow"
+shape = "capacity"
+capacity = { state = "configured", amount = 3 }
+draws = ["agent-claude-b"]
+capacity_from = 'A SET concurrency limit, signed by David when this row is published. 3 is the split of 2026-12-01; agent-claude-b held 4 or more runs for only 1.5 hours between 2026-12-08 and 2026-12-15 (evidence on backlog e97cb864).'

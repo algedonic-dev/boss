@@ -365,7 +365,7 @@ async fn a_nonauthor_opens_the_one_qualification_of_the_car() {
     assert!(target.contains("if_no_open_subject=true"), "{target}");
     assert_eq!(body["kind"], KIND);
     assert_eq!(body["subject"]["id"], CAR);
-    assert_eq!(body["priority"], "urgent", "the car's own priority");
+    assert_eq!(body["priority"], 800, "the car's own priority");
     assert_eq!(
         body["metadata"],
         json!({ "car": CAR, "built_by": "agent-builder", "merge_ref": ELSEWHERE[..12],
@@ -389,9 +389,9 @@ async fn a_nonauthor_opens_the_one_qualification_of_the_car() {
 #[tokio::test]
 async fn a_qualification_carries_the_cars_served_priority_number() {
     for (served, filed) in [
-        (json!("urgent"), json!("urgent")),
-        (json!(800), json!("urgent")),
-        (json!(900), json!("emergency")),
+        (json!("urgent"), json!(800)),
+        (json!(800), json!(800)),
+        (json!(900), json!(900)),
         (json!(650), json!(650)),
         (json!(null), json!("standard")),
     ] {

@@ -1,0 +1,177 @@
+# The pod template of one factory seat (backlog 7bfa8db1, next_action step
+# 4; designs a9365399 and b1a57de0).
+#
+# WHAT IT IS FOR. A factory seat runs as its own pod in boss-dev (b1a57de0
+# decision 3), so the kubelet, and not the seat, says when it stopped. A
+# launcher reads this template, binds one invocation to it
+# (boss_jobs ...::factory_pod::launch::bind_factory_pod: the name, the
+# label and the three annotations) and creates the pod. The isolated
+# observer then attests what the API server says about that pod.
+#
+# NOTHING READS IT YET, and the converge never applies it: it is not under
+# infra/cluster/manifests/. As of 2026-12-16 no launcher exists. Applied by
+# hand as written it would still start no seat: its one argument names no
+# row of infra/dev/seats.tsv, and factory-loop.sh refuses that before it
+# runs anything. The launcher owes the seat's name there, and the seat's
+# own BOSS_ACTOR and CLI config home, from the same row as the binding's
+# actor. They are left out, so a pod cannot run as one seat and be bound
+# as another by default. The login folder itself is not the launcher's to
+# name: bind_factory_pod adds the one that the binding's agent declares in
+# infra/platform/harnesses/, and refuses an agent that has not exactly one.
+#
+# WHY THE EXECUTOR CANNOT SPEAK FOR ITS OWN POD. The annotations say whose
+# root the pod is and the status says whether it stopped, so nothing in
+# the pod may write either:
+#   * it carries NO Kubernetes API token: automount is off and no volume
+#     projects one. It names no ServiceAccount, so it is `default`, to
+#     which the pin named below finds no grant on a pod.
+#   * its Secrets are the three below, each a credential for the forge or
+#     for the jobs API and none for the cluster
+#     (launch::FACTORY_SEAT_SECRETS; bind_factory_pod refuses any other).
+#   * it shares nothing with its node: no host namespace, no hostPath, no
+#     host port, no capability, no escalation, the runtime's own seccomp
+#     profile. A node's kubelet certificate can write the status of every
+#     pod on that node. bind_factory_pod refuses a template that says less.
+#
+# WHAT IT SEES OF /work (design a58f8eab Q3, emp-david 2026-12-17). The
+# code, the worktrees, the tools and its own login, each mounted by name
+# (launch::FACTORY_SEAT_FOLDERS; bind_factory_pod refuses any other). /work
+# also holds the SSH folders, the placed tokens under home/.config and
+# every agent's login, so it is never mounted whole. A file planted as a
+# symlink to one of those leads nowhere here: the kernel resolves it among
+# this pod's own mounts.
+#
+# WHAT THAT DOES NOT STOP. These folders are the dev pod's own, and the dev
+# pod runs programs from them. The checkout and the tools are read-only
+# here, but its .git is not, because every worktree's index, refs and
+# objects are in it, and a git config or hook written there runs as the dev
+# session at its next git command. So a seat can still act as the dev
+# session. A disk of its own for each seat is the real separation and is
+# not decided. That account may open a shell in a seat's pod and create Jobs in
+# boss-dev, and neither writes a pod's annotations or status. Who holds
+# which grant in boss-dev is pinned, name by name, by
+# crates/core/boss-testing/tests/a_factory_seat_pod_cannot_speak_for_itself.rs.
+#
+# WHAT A SEAT LOSES WITHOUT THE TOKEN. `boss gate` and the worker
+# controller create Jobs with the dev session's token today. A seat in this
+# pod can do neither until that is decided (7bfa8db1 step 4).
+#
+# WHAT IT LOSES WITHOUT THE REST OF /work.
+#   * The loop's log and its sessions' state, under home/.local/state/boss,
+#     are on this container's own disk and end with the pod. The folder on
+#     the volume holds every seat's, so a launcher that wants them kept
+#     points FACTORY_LOG and BOSS_HOOK_STATE into the seat's login.
+#   * home/.claude.json, which Claude Code reads only when
+#     CLAUDE_CONFIG_DIR is unset. With it set the file is in the login.
+#   * Worktrees kept elsewhere on /work, or in the dev pod's /tmp and
+#     /scratch. Git lists them and sees no folder, so `git worktree prune`
+#     run in a seat would drop their records. A seat must not run it.
+#   * The dev container's cargo and bun caches. It starts with empty ones.
+apiVersion: v1
+kind: Pod
+metadata:
+  # Replaced by bind_factory_pod with the invocation's name.
+  name: factory-seat-template
+  namespace: boss-dev
+  labels: {app.kubernetes.io/part-of: boss, boss.dev/purpose: factory-seat}
+spec:
+  # A restarted executor is another root under the same pod UID, so the
+  # observer reads only a pod that never restarts.
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  # /work is ReadWriteOnce, so the pod can only start on the node that
+  # already holds it, and the scheduler does not know that by itself.
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels: {app: boss-dev}
+          topologyKey: kubernetes.io/hostname
+  imagePullSecrets:
+    - {name: forgejo-registry}
+  securityContext:
+    # Root, as the dev container is: each CLI's login under /work/home is
+    # root's alone (0600). It holds no capability.
+    runAsUser: 0
+    runAsGroup: 0
+    fsGroup: 1500
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    # launch::FACTORY_EXECUTOR_CONTAINER: its lifecycle is the root's.
+    - name: executor
+      # The dev container's image, where the seats run today.
+      image: 10.20.0.15:3000/david/boss-ci:rust1.96
+      imagePullPolicy: Always
+      command: ["/work/boss/infra/dev/factory-loop.sh"]
+      # No row of seats.tsv has this name, so the loop refuses to start.
+      args: ["no-seat-chosen"]
+      workingDir: /work/boss
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: ["ALL"]}
+      env:
+        # As infra/dev/dev-session.sh exports them for a seat.
+        - {name: HOME, value: /work/home}
+        - {name: PATH, value: "/work/tools/bin:/work/home/.local/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+        - {name: RUSTUP_HOME, value: /usr/local/rustup}
+        - {name: CARGO_TARGET_DIR, value: /scratch/target}
+        # Not the dev container's, whose config could be written from here.
+        - {name: CARGO_HOME, value: /scratch/cargo}
+        # Git's login to the forge, by the mounted token and not by
+        # /work/.gitconfig, which is not in this pod.
+        - {name: GIT_CONFIG_COUNT, value: "1"}
+        - {name: GIT_CONFIG_KEY_0, value: "credential.http://10.20.0.15:3000.helper"}
+        - {name: GIT_CONFIG_VALUE_0, value: "!f() { echo username=david; echo password=$(cat /etc/boss-train/forge.token); }; f"}
+      # One seat's CLI was measured at 175 to 273 MB resident on
+      # 2026-12-16; its builds run on workers.
+      resources:
+        requests: {cpu: 500m, memory: 1Gi, ephemeral-storage: 4Gi}
+        limits: {cpu: "2", memory: 4Gi}
+      volumeMounts:
+        # FACTORY_SEAT_FOLDERS, and bind_factory_pod adds the seat's login.
+        - {name: work, mountPath: /work/boss, subPath: boss, readOnly: true}
+        - {name: work, mountPath: /work/boss/.git, subPath: boss/.git, readOnly: false}
+        - {name: work, mountPath: /work/boss/.claude/worktrees, subPath: boss/.claude/worktrees, readOnly: false}
+        - {name: work, mountPath: /work/wt, subPath: wt, readOnly: false}
+        - {name: work, mountPath: /work/tools, subPath: tools, readOnly: true}
+        # The agent CLIs: a link in bin leads into lib or share/claude.
+        - {name: work, mountPath: /work/home/.local/bin, subPath: home/.local/bin, readOnly: true}
+        - {name: work, mountPath: /work/home/.local/lib, subPath: home/.local/lib, readOnly: true}
+        - {name: work, mountPath: /work/home/.local/share/claude, subPath: home/.local/share/claude, readOnly: true}
+        - {name: scratch, mountPath: /scratch}
+        - {name: forge-token, mountPath: /etc/forge, readOnly: true}
+        - {name: forge-write-token, mountPath: /etc/boss-train, readOnly: true}
+        - {name: machine-token, mountPath: /etc/boss-doors/machine-token, readOnly: true}
+  volumes:
+    - name: work
+      persistentVolumeClaim: {claimName: boss-dev-work}
+    - name: scratch
+      emptyDir: {}
+    # The forge token every gate clones with. The broker is declared to
+    # mint it, read-only (rule broker-rotates-the-forge-read-token; the
+    # mounts are listed in forge-read-declaration.toml). Until its first
+    # rotation the value is the one a person placed, with no record of what
+    # it may do on the forge. A rotation replaces this one key, so the key
+    # is named: anything else in the Secret stays out of the pod.
+    - name: forge-token
+      secret:
+        secretName: forge-read
+        optional: true
+        defaultMode: 0400
+        items:
+          - {key: token, path: token}
+    # The forge token a seat pushes its branches with, minted by the
+    # broker.
+    - name: forge-write-token
+      secret:
+        secretName: boss-dev-forge-token
+        optional: true
+        defaultMode: 0400
+        items:
+          - {key: token, path: forge.token}
+    # The estate machine token the jobs API's door asks for, minted by the
+    # broker. Whole, because its slots rotate.
+    - name: machine-token
+      secret: {secretName: boss-machine-token, optional: true, defaultMode: 0440}

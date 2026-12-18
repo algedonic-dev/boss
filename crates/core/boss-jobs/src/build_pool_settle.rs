@@ -53,7 +53,9 @@ use chrono::DateTime;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::agent_runs::claim_request::CLAIM_REQUEST_KEY;
+use crate::agent_runs::claim_request::{
+    ClaimRequestMatch, ClaimRequestReadError, judge_claim_request,
+};
 use crate::agent_runs::{EDGE_KEY, SELECTED_BY_KEY};
 use crate::agents::identity::canonical_actor;
 use crate::build_pool_draw::drawn_pool;
@@ -200,41 +202,39 @@ impl ServedSettle {
             return Ok(Judged::Settles(receipt));
         }
 
-        // The original itself proves it was stamped by D1. Older originals
-        // never show whether a missing key represents a release (928cb553 D4).
-        let original_key = &original["claimed_step"]["metadata"][CLAIM_REQUEST_KEY];
-        let key = request.to_string();
-        if original_key.as_str() != Some(&key) {
-            let said = uuid_at(&claimed["metadata"], &format!("/{EDGE_KEY}")).map_or_else(
-                || "the claimed step names no agent-run".into(),
-                |run| format!("run {run} does not cite this request\'s receipt"),
-            );
-            return Err(format!("{said}, and no run of packet {job} cites it; the original has no matching claim request").into());
-        }
-        let metadata = claimed["metadata"]
-            .as_object()
-            .ok_or("the claimed step does not serve its metadata")?;
-        match metadata
-            .get(CLAIM_REQUEST_KEY)
-            .filter(|held| !held.is_null())
-        {
-            Some(held) if held == original_key => {
-                if claimed["status"] != "active" {
-                    return Err("the step still carries the request but is not active".into());
-                }
-                Ok(Judged::ClaimStillHeld)
+        match judge_claim_request(request, &original["claimed_step"], claimed) {
+            Ok(ClaimRequestMatch::OriginalUnstamped) => {
+                let said = uuid_at(&claimed["metadata"], &format!("/{EDGE_KEY}")).map_or_else(
+                    || "the claimed step names no agent-run".into(),
+                    |run| format!("run {run} does not cite this request's receipt"),
+                );
+                Err(format!("{said}, and no run of packet {job} cites it; the original has no matching claim request").into())
             }
-            Some(held)
-                if !held.as_str().is_some_and(|value| {
-                    Uuid::parse_str(value)
-                        .is_ok_and(|id| !id.is_nil() && id != request && id.to_string() == value)
-                }) =>
-            {
+            Ok(ClaimRequestMatch::ThisRequest) => match claimed["status"].as_str() {
+                Some("active") => Ok(Judged::ClaimStillHeld),
+                Some(status) => Err(format!(
+                    "step {step} still carries the request but is not active (status {status})"
+                )
+                .into()),
+                None => Err(format!(
+                    "step {step} still carries the request but has no readable status"
+                )
+                .into()),
+            },
+            Err(ClaimRequestReadError::MissingMetadata) => {
+                Err("the claimed step does not serve its metadata".into())
+            }
+            Err(ClaimRequestReadError::InvalidRequest) => {
                 Err("the claimed step serves an invalid claim request".into())
             }
-            _ => PullReceipt::from_given_back(owner, attempt, &original)
-                .map(Judged::ClaimGivenBack)
-                .map_err(|block| refused(block).into()),
+            // The run search above read the whole history and found no
+            // run citing this original. The runner still needs its own
+            // recorded end before it settles the reservation.
+            Ok(ClaimRequestMatch::AnotherRequest | ClaimRequestMatch::Unstamped) => {
+                PullReceipt::from_given_back(owner, attempt, &original)
+                    .map(Judged::ClaimGivenBack)
+                    .map_err(|block| refused(block).into())
+            }
         }
     }
 
@@ -522,7 +522,9 @@ impl Settle for ServedSettle {
             {
                 Answer::Receipt(receipt)
             }
-            Judged::ClaimGivenBack(_) | Judged::Read(_) | Judged::Unread(_) => Answer::Unread,
+            Judged::ClaimGivenBack(_) => Answer::AwaitingEnd,
+            Judged::Read(path) => Answer::Unread(format!("{path} was not read")),
+            Judged::Unread(why) => Answer::Unread(why),
         }
     }
 }

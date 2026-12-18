@@ -27,6 +27,24 @@ use serde_json::Value;
 /// `GET /api/stations`. A fractional reservation rounds down: part of a
 /// unit is never a robot.
 pub fn reserved_robots(stations: &Value, station: &str, pool: &str) -> Result<usize, String> {
+    let row = active_station(stations, station)?;
+    let allocation = row["allocation"]
+        .as_object()
+        .ok_or_else(|| format!("{station}'s row names no allocation"))?;
+    let Some(amount) = allocation.get(pool) else {
+        return Ok(0);
+    };
+    let units = match amount {
+        Value::String(text) => text.parse::<f64>().ok(),
+        Value::Number(number) => number.as_f64(),
+        _ => None,
+    }
+    .filter(|units| units.is_finite() && *units >= 0.0)
+    .ok_or_else(|| format!("{station}'s reservation of {pool} is not an amount"))?;
+    Ok(units.floor() as usize)
+}
+
+pub(crate) fn active_station<'a>(stations: &'a Value, station: &str) -> Result<&'a Value, String> {
     let rows = stations["data"]
         .as_array()
         .ok_or("the stations read lists no data")?;
@@ -49,20 +67,7 @@ pub fn reserved_robots(stations: &Value, station: &str, pool: &str) -> Result<us
     if row["status"] != "active" {
         return Err(format!("{station}'s row is not active"));
     }
-    let allocation = row["allocation"]
-        .as_object()
-        .ok_or_else(|| format!("{station}'s row names no allocation"))?;
-    let Some(amount) = allocation.get(pool) else {
-        return Ok(0);
-    };
-    let units = match amount {
-        Value::String(text) => text.parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-    .filter(|units| units.is_finite() && *units >= 0.0)
-    .ok_or_else(|| format!("{station}'s reservation of {pool} is not an amount"))?;
-    Ok(units.floor() as usize)
+    Ok(row)
 }
 
 #[cfg(test)]

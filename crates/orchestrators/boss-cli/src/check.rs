@@ -70,6 +70,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use boss_jobs::check_request::{JOB_PREFIX, valid_branch, valid_crate};
 use boss_jobs::stations::StationHostBudget;
 use serde_json::{Value, json};
 
@@ -95,8 +96,6 @@ const RECEIPT_PREFIX: &str = "check-lane: receipt ";
 pub(crate) const RECEIPT_KEY: &str = "check_receipt";
 /// The label every check Job carries, as [`TEMPLATE`] declares it.
 const JOB_APP: &str = "app=check-lane";
-/// A check Job's name is this prefix and a uuid's 32 digits.
-const JOB_PREFIX: &str = "check-lane-";
 /// The Job annotation naming the run its receipt is recorded on.
 const RUN_ANNOTATION: &str = "boss.dev/agent-run";
 /// The Job annotation naming the branch, whole: its label is ground down
@@ -306,33 +305,6 @@ fn dns_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !s.starts_with('-')
         && !s.ends_with('-')
-}
-
-/// PURE: a branch name safe to carry into the Job — git ref characters
-/// only, so it can neither break the YAML it is quoted in nor reach a
-/// shell as anything but one word. Refused, never sanitized: a check of
-/// a different branch than the one asked for is a wrong receipt.
-pub(crate) fn valid_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 200
-        && branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
-        && !branch.starts_with(['-', '/', '.'])
-        && !branch.ends_with(['/', '.'])
-        && !branch.contains("..")
-        && !branch.contains("//")
-        && !branch.ends_with(".lock")
-}
-
-/// PURE: a crate name as cargo spells one.
-pub(crate) fn valid_crate(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && !name.starts_with('-')
 }
 
 /// PURE: the image of the container `name` in a manifest, the first
@@ -2110,6 +2082,41 @@ mod tests {
         ] {
             assert!(!is_job_name(&bad), "{bad:?}");
         }
+    }
+
+    /// What a seat's request becomes (item 7bfa8db1): the very Job `boss
+    /// check` makes from main's definition, told apart by its name, its
+    /// branch, its crates and its run alone; and a Job that outlives the
+    /// time in which its request may still be answered.
+    #[test]
+    fn a_request_names_a_job_of_this_lane_that_outlives_it() {
+        use boss_jobs::check_request::{GOOD_FOR, Request};
+        let request = Request {
+            schema: 1,
+            id: uuid::Uuid::new_v4(),
+            asked_by: "agent-codex".into(),
+            run: uuid::Uuid::new_v4(),
+            branch: "feat/x".into(),
+            head: "14be611b5b7f262e11b19a053c111fd20885add9".into(),
+        };
+        let name = request.job_name();
+        assert!(is_job_name(&name), "`boss check --job {name}` reads it");
+        let run = request.run.to_string();
+        let ask = Ask {
+            branch: &request.branch,
+            crates: &crates(&["boss-jobs"]),
+            run: Some(&run),
+        };
+        let job = render(TEMPLATE, &SCRIPTS, &ask, &lane(), &images()).expect("renders");
+        let job: Value = yaml_serde::from_str(&named(&job, &name).expect("named")).expect("YAML");
+        assert_eq!(job["metadata"]["name"], json!(name));
+        // What the planner holds a Job it finds by name to.
+        assert_eq!(annotation(&job, RUN_ANNOTATION), Some(run.as_str()));
+        assert_eq!(annotation(&job, BRANCH_ANNOTATION), Some("feat/x"));
+        let kept = job["spec"]["ttlSecondsAfterFinished"]
+            .as_i64()
+            .expect("a TTL");
+        assert!(GOOD_FOR.num_seconds() < kept, "{GOOD_FOR} against {kept}s");
     }
 
     /// The rendered Job as the cluster reads it: parsed, never grepped.

@@ -57,8 +57,8 @@
 //!   other event names no protocol as its parent (a clock, an outbox
 //!   dead letter) and draws no edge.
 //! - `jobs.complete_linked_step`: the parent is every live row with a
-//!   step whose slug is among `steps`; the child every kind its `when`
-//!   names.
+//!   step whose slug is among `steps` and whose kind the rule's
+//!   `target_when` admits; the child every kind its `when` names.
 //! - `jobs.complete_step_matching` / `jobs.complete_step_from_record`:
 //!   the parent is the `kind` arg; the child every kind its `when` names.
 //!
@@ -68,9 +68,24 @@
 //! guessed at: a dynamic `jobs.spawn` kind (`metadata.subworkflow`), a
 //! fulfil rule whose `when` names no kind, and the admissions coded in
 //! handlers rather than rules.
+//!
+//! WHAT A LINK CAN REACH IS READ OFF `target_when`, AND NOTHING ELSE
+//! (backlog 6c9e0a57). By step name alone every tenant row with a step
+//! called `publish` was a parent of the rule that completes
+//! publish-a-protocol's, so `publish-a-blog-post` was refused 409 after
+//! its owner had signed, with no door left to it. The link's ORIGIN does
+//! not bound it: the key is plain metadata on an ops-request, which a
+//! person, a script or a coded handler writes as freely as the rule that
+//! files it, and no rule shows those. `target_when` does, because the
+//! handler evaluates it over the linked packet and completes nothing
+//! when it is false, so a kind it excludes is one the rule CANNOT
+//! fulfil. [`kinds_admitted`] reads it, and anything it cannot read
+//! admits every kind, the answer before this one. Narrowing it is an
+//! edge removed, so the rule doors refuse it like any other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use boss_expr::{BinaryOp, Expr, Value as Dsl};
 use serde_json::Value;
 
 use crate::registry::{WorkflowError, WorkflowSpec};
@@ -203,6 +218,54 @@ fn arg<'a>(step: &'a Value, key: &str) -> Option<&'a str> {
     step.get("args")?.get(key)?.as_str()
 }
 
+/// The kinds `predicate` can be true of, read over a packet (`kind` at
+/// its top level); `None` is every kind. SOUND, never exact: a set is
+/// answered only where no packet of another kind can make the predicate
+/// true. So only an equality of `kind` with a string literal names one,
+/// an AND keeps what either side proves, an OR needs both sides to name
+/// theirs, and every other shape (a negation, a helper, another field)
+/// admits every kind.
+fn kinds_admitted(predicate: &Expr) -> Option<BTreeSet<String>> {
+    let Expr::BinaryOp(op, left, right) = predicate else {
+        return None;
+    };
+    match op {
+        BinaryOp::Eq => match (&**left, &**right) {
+            (Expr::Identifier(path), Expr::Literal(Dsl::String(kind)))
+            | (Expr::Literal(Dsl::String(kind)), Expr::Identifier(path))
+                if path.len() == 1 && path[0] == "kind" =>
+            {
+                Some(BTreeSet::from([kind.clone()]))
+            }
+            _ => None,
+        },
+        BinaryOp::And => match (kinds_admitted(left), kinds_admitted(right)) {
+            (Some(l), Some(r)) => Some(l.intersection(&r).cloned().collect()),
+            (l, r) => l.or(r),
+        },
+        BinaryOp::Or => Some(
+            kinds_admitted(left)?
+                .union(&kinds_admitted(right)?)
+                .cloned()
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The kinds a `jobs.complete_linked_step` can complete a step on: its
+/// `target_when`, which the handler refuses a linked packet by. The arg
+/// is itself an expression, so it is read through the DSL's own lexer
+/// (its quotes are escaped, which [`literal`] refuses). Absent, not a
+/// string literal, or a predicate that does not parse: every kind.
+fn linked_kinds(step: &Value) -> Option<BTreeSet<String>> {
+    let Expr::Literal(Dsl::String(predicate)) = boss_expr::parse(arg(step, "target_when")?).ok()?
+    else {
+        return None;
+    };
+    kinds_admitted(&boss_expr::parse(&predicate).ok()?)
+}
+
 /// The protocols a rule's trigger fires from (see the module doc).
 fn trigger_parents(rule: &Value, rows: &[WorkflowSpec]) -> BTreeSet<String> {
     let when = rule.get("when").and_then(Value::as_str).unwrap_or("");
@@ -267,8 +330,10 @@ pub fn edges(rules: &[Value], rows: &[WorkflowSpec]) -> Vec<Edge> {
                         .and_then(literal)
                         .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                         .unwrap_or_default();
+                    let reach = linked_kinds(step);
                     let parents: BTreeSet<String> = rows
                         .iter()
+                        .filter(|r| reach.as_ref().is_none_or(|kinds| kinds.contains(&r.kind)))
                         .filter(|r| r.steps.iter().any(|s| slugs.contains(&s.title)))
                         .map(|r| r.kind.clone())
                         .collect();

@@ -79,7 +79,7 @@ print('fixed-public-trust; hostname-required; session-keylogging-disabled')
 
     def test_private_limit_is_equal_to_the_contract_and_broker_kernel(self):
         contract=module.json.loads(Path(__file__).with_name('private-collector-contract.json').read_bytes())
-        kernel=Path(__file__).resolve().parents[2]/'crates/orchestrators/boss-cli/src/launch_controller/managed_cache/files.rs'
+        kernel=Path(__file__).resolve().parents[2]/'crates/orchestrators/boss-dispatcher-handlers/src/launch_controller/managed_cache/files.rs'
         bound=re.search(r'const CACHE_LIMIT: usize = ([0-9]+) \* ([0-9]+);',kernel.read_text())
         self.assertIsNotNone(bound,'name the broker kernel bound when its representation changes')
         self.assertEqual(module.LIMIT,int(bound.group(1))*int(bound.group(2)))

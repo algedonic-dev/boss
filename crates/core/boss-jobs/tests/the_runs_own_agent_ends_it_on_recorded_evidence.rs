@@ -57,6 +57,18 @@ fn served<J: JobsRepository + 'static>(
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
             .allow(
                 "platform-admin",
+                Action::Create,
+                Resource::job(),
+                Scope::All,
+            )
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::job(),
+                Scope::All,
+            )
+            .allow(
+                "platform-admin",
                 Action::Update,
                 Resource::step(),
                 Scope::All,
@@ -395,6 +407,7 @@ boss_testing::adapters_agree! {
         nobody_but_the_runs_agent_ends_it,
         a_conflict_a_refusal_and_an_unread_source_each_say_so,
         the_ordinary_doors_still_deliver_and_still_refuse_evidence_only,
+        each_job_door_refuses_a_link_to_the_ended_run,
     }
 }
 
@@ -665,6 +678,75 @@ async fn the_ordinary_doors_still_deliver_and_still_refuse_evidence_only<
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains(CONTRACT_REFUSAL), "{body}");
+}
+
+/// The doors that write a car's link each answer 409, and the sentence
+/// names the run, its receipt and the way on (dd49f300,
+/// `decided_2026_12_16`). The store's own cases are in
+/// `an_evidence_receipt_commits_both_steps_or_neither`.
+async fn each_job_door_refuses_a_link_to_the_ended_run<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let row = seedable_platform_workflows()
+        .into_iter()
+        .find(|spec| spec.kind == "ship-a-change")
+        .expect("the bundle ships ship-a-change");
+    f.workflows
+        .publish_authored(row, JobId::new(), stamp().actor(), Utc::now())
+        .await
+        .expect("publish the car's protocol");
+    let scene = f.scene().await;
+    let mut car = packet("ship-a-change", json!({ "branch": "fix/x" }));
+    car.owner_id = AGENT.into();
+    f.jobs.create_job(&car).await.expect("a standing car");
+    let (status, answer) = f.ask_as_agent(&scene).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let terminal = f.step(&scene, EVIDENCE_TERMINAL).await;
+
+    let link = json!({ (EDGE_KEY): scene.run });
+    let mut born = packet("ship-a-change", link.clone());
+    born.owner_id = AGENT.into();
+    let mut whole = car.clone();
+    whole.metadata[EDGE_KEY] = json!(scene.run);
+    let command = json!({
+        "contract_version": 2,
+        "idempotency_key": uuid::Uuid::new_v4(),
+        "expected": { (EDGE_KEY): { "present": false } },
+        "patch": link,
+    });
+    let path = format!("/api/jobs/{}", car.id);
+    for (door, request) in [
+        ("create", TestRequest::post("/api/jobs").json(&json!(born))),
+        ("put", TestRequest::put(path.clone()).json(&json!(whole))),
+        (
+            "merge",
+            TestRequest::new(Method::PATCH, format!("{path}/metadata")).json(&link),
+        ),
+        (
+            "conditional",
+            TestRequest::post(format!("{path}/metadata/conditional")).json(&command),
+        ),
+    ] {
+        let answer = request
+            .header("x-boss-user", signed(AGENT, "platform-admin"))
+            .send(&f.app)
+            .await;
+        let body = answer.body_text();
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{door}: {body}");
+        for said in [
+            scene.run.to_string(),
+            terminal.id.to_string(),
+            sha256_hex(REPORT.as_bytes()),
+            "Dispatch a new run".into(),
+        ] {
+            assert!(body.contains(&said), "{door}: {said:?} in {body}");
+        }
+    }
+    let standing = f.jobs.get_job(&car.id).await.expect("read").expect("it");
+    assert_eq!(standing.metadata, car.metadata, "nothing written");
+    let born = f.jobs.get_job(&born.id).await.expect("read");
+    assert!(born.is_none(), "and nothing admitted");
 }
 
 /// A close the store could not write is said to be half done, and the

@@ -44,7 +44,7 @@ other answered request on the topic is somebody else's, and a
 publish-workflow request with no `for_protocol_publish` (a hand run,
 the Drift tab) has no step to reach.
 """
-version = 3
+version = 4
 station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
 on_event = "jobs.job.closed"
 # `failed` and `indeterminate` are how the ops-request row closes a verb
@@ -54,6 +54,18 @@ on_event = "jobs.job.closed"
 # reads the exit off the execute record. Pinned by boss-dispatcher's
 # an_ops_request_rule_that_hears_an_answer_hears_a_failure.
 when = 'kind = "ops-request" AND (outcome = "answered" OR outcome = "failed" OR outcome = "indeterminate")'
+# WHICH PACKETS IT MAY COMPLETE (backlog 6c9e0a57). The link is plain
+# metadata, so without `target_when` this rule could complete a step
+# named `publish` on a packet of ANY kind, and the passkey judge
+# (boss-jobs publish_passkey.rs) read it so: every tenant row with a
+# `publish` step needed a passkey it declares nowhere, and
+# publish-a-blog-post was refused after its owner had signed. The
+# request is only ever filed for a publish-a-protocol packet. The other
+# two are named because that same reading is today the ONLY thing holding
+# their rows to a passkey-signed publish (workflow-design carries a hold
+# for it, infra/platform/workflow-holds/workflow-design.toml). Dropping
+# one is dropping that passkey: its own reviewed car, never a tidy-up.
+# Pinned by boss-dispatcher's a_shared_step_name_draws_no_passkey_edge.
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { verb = '"publish-workflow"', verdict_pattern = '"^publish-workflow: (?P<kind>[a-z][a-z0-9-]+) v(?P<from_version>[0-9]+) -> v(?P<version>[0-9]+) live at [^ ]+ . confirmed by reading the active row back and comparing it to [^ ]+ [(](?P<read_back>equal)[)]"', link = '"for_protocol_publish"', steps = '"publish"', done_metadata = '"{\"version\": \"{version}\", \"from_version\": \"{from_version}\", \"read_back\": \"{read_back}\"}"', evidence_key = '"published_by"', on_failure = '"annotate-and-alert"' }
+args = { verb = '"publish-workflow"', verdict_pattern = '"^publish-workflow: (?P<kind>[a-z][a-z0-9-]+) v(?P<from_version>[0-9]+) -> v(?P<version>[0-9]+) live at [^ ]+ . confirmed by reading the active row back and comparing it to [^ ]+ [(](?P<read_back>equal)[)]"', link = '"for_protocol_publish"', steps = '"publish"', target_when = '"kind = \"publish-a-protocol\" OR kind = \"workflow-design\" OR kind = \"publish-request\""', done_metadata = '"{\"version\": \"{version}\", \"from_version\": \"{from_version}\", \"read_back\": \"{read_back}\"}"', evidence_key = '"published_by"', on_failure = '"annotate-and-alert"' }

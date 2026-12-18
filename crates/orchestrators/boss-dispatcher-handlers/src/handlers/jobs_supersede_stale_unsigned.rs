@@ -670,10 +670,10 @@ mod tests {
             stale["priority"] = p;
             successor_body(&decl(), &stale, "new-id", &ctx())["priority"].clone()
         };
-        assert_eq!(with(json!("urgent")), json!("urgent"));
-        assert_eq!(with(json!(800)), json!("urgent"));
+        assert_eq!(with(json!("urgent")), json!(800));
+        assert_eq!(with(json!(800)), json!(800));
         assert_eq!(with(json!(650)), json!(650));
-        assert_eq!(with(Json::Null), json!("standard"));
+        assert_eq!(with(Json::Null), json!(200));
     }
 
     #[test]

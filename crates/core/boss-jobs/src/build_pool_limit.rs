@@ -364,7 +364,7 @@ mod tests {
             request: Some(Uuid::from_u128(u128::from(attempt))),
             state: RobotState::Ended {
                 ending: Ending::Limited {
-                    code: 1,
+                    code: Some(1),
                     resets: resets.iter().map(|clause| clause.to_string()).collect(),
                 },
                 at,

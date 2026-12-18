@@ -171,7 +171,7 @@ pub(crate) fn located_failures(text: &str) -> Vec<String> {
             out.push(path);
         }
     }
-    let mut out: Vec<String> = out.iter().map(|p| normalise_path(p)).collect();
+    let mut out: Vec<String> = out.iter().map(|p| normalise_path(p).0).collect();
     out.sort();
     out.dedup();
     out
@@ -258,24 +258,30 @@ fn named_location_path(word: &str) -> Option<String> {
         .then(|| path.to_string())
 }
 
-/// `a/b/../c` → `a/c`, keeping a leading `/`.
-fn normalise_path(path: &str) -> String {
+/// `a/b/../c` → `a/c`, keeping a leading `/`; and whether a `..` had
+/// nothing left to climb, so the path leaves the directory it starts in
+/// and what is returned is only the part after the climb. The one
+/// normalisation of a located path: [`fails_entry_path`] reads it too
+/// (backlog e3356126).
+pub(crate) fn normalise_path(path: &str) -> (String, bool) {
     let mut segs: Vec<&str> = Vec::new();
+    let mut climbs_out = false;
     for seg in path.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                segs.pop();
+                climbs_out |= segs.pop().is_none();
             }
             s => segs.push(s),
         }
     }
     let joined = segs.join("/");
-    if path.starts_with('/') {
+    let path = if path.starts_with('/') {
         format!("/{joined}")
     } else {
         joined
-    }
+    };
+    (path, climbs_out)
 }
 
 /// Every file the verdict locates, across both halves: the gate

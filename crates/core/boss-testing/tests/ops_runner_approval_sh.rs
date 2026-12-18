@@ -195,6 +195,24 @@ if [ -n "$w" ]; then printf '%s' "$code"; exit 0; fi
 exit 0
 "#;
 
+/// A stopped clock, under two names on a case's PATH once it asks for
+/// one ([`Fixture::stop_clock`]): `date` answers the epoch the `clock`
+/// file holds (a `-d` it was given stands), and `sleep <n>` adds `n` to
+/// it and returns at once. So the time the runner reads moves only by
+/// its own waits, never by how long the host took to reach the next
+/// line. A 590 s old stamp was read 629 s
+/// old on a loaded gate, with nothing wrong in the runner (gate-run
+/// e474e05d, backlog e3356126). It lives on this fixture's PATH alone:
+/// the runner has no knob that moves its clock, because that clock
+/// times a passkey approval.
+const STUB_CLOCK: &str = r#"#!/bin/sh
+read -r now < "$STUB_DIR/clock" || exit 1
+if [ "${0##*/}" = sleep ]; then echo $((now + $1)) > "$STUB_DIR/clock"; exit 0; fi
+PATH=${PATH#*:}
+for a in "$@"; do [ "$a" != -d ] || exec date "$@"; done
+exec date -d "@$now" "$@"
+"#;
+
 /// A fixture: the stubbed SoR, a plan verb and a write verb, and the
 /// scripts behind them. `plan-wipe` prints [`PLAN`] and its hash (or
 /// refuses when `PLAN_REFUSE` is set, or renders `PLAN_OVERRIDE`'s
@@ -303,6 +321,15 @@ impl Fixture {
         std::fs::write(self.root.join("reread.json"), job.to_string()).unwrap();
     }
 
+    /// From here on the runner reads `epoch` as the time, moved only by
+    /// its own sleeps ([`STUB_CLOCK`]).
+    fn stop_clock(&self, epoch: i64) {
+        for tool in ["date", "sleep"] {
+            boss_testing::write_exec(&self.root.join("bin").join(tool), STUB_CLOCK);
+        }
+        std::fs::write(self.root.join("clock"), format!("{epoch}\n")).unwrap();
+    }
+
     /// Run the runner once. Returns its output and every write it made,
     /// in order.
     fn run(&self, env: &[(&str, &str)]) -> (String, Vec<Value>) {
@@ -387,18 +414,23 @@ fn shape_of(meta: &Value) -> String {
     boss_core::job::step_shape_hash(APPROVE_TITLE, meta)
 }
 
-/// `secs` ago (negative: in the future), in the shape a live stamp's
-/// `stamped_at` carries: RFC 3339, microseconds, `Z`.
+/// `secs` ago (negative: in the future), as [`iso_at`] spells it.
 fn iso_ago(secs: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
+    iso_at(now - secs)
+}
+
+/// An epoch in the shape a live stamp's `stamped_at` carries: RFC 3339,
+/// microseconds, `Z`.
+fn iso_at(epoch: i64) -> String {
     let out = Command::new("date")
         .args([
             "-u",
             "-d",
-            &format!("@{}", now - secs),
+            &format!("@{epoch}"),
             "+%Y-%m-%dT%H:%M:%S.603230Z",
         ])
         .output()
@@ -2924,7 +2956,9 @@ fn a_rerender_that_names_a_hash_is_judged_on_its_first_attempt() {
 
 /// The window is not widened by a retry: the approval is judged again
 /// before every further attempt, and one that expired during the wait
-/// stops the retries with its own reason, on the record.
+/// stops the retries with its own reason, on the record. Judged on a
+/// stopped clock ([`STUB_CLOCK`]): ten seconds of window is not a bound
+/// on how fast the host must be.
 #[test]
 fn a_rerender_retry_never_outlives_the_approval_window() {
     needs_tools!();
@@ -2932,14 +2966,18 @@ fn a_rerender_retry_never_outlives_the_approval_window() {
     let meta = approve_meta(Some(PLAN));
     let shape = shape_of(&meta);
     // Signed 590 s ago: good for the first attempt, gone after a 12 s wait.
-    f.packet(job(
-        "completed",
-        meta,
-        json!([stamp("platform-admin", "presence", &shape, 590)]),
-        "ready",
-    ));
+    let now = 1_797_500_000;
+    f.stop_clock(now);
+    let mut signed = stamp("platform-admin", "presence", &shape, 0);
+    signed["stamped_at"] = json!(iso_at(now - 590));
+    f.packet(job("completed", meta, json!([signed]), "ready"));
     let (out, writes) = f.run(&[("PLAN_FAIL_TIMES", "1"), ("OPS_RERENDER_BACKOFF_S", "12")]);
-    assert_refused(&f, &out, &writes, &["exit 78", "expires after 600s"]);
+    assert_refused(
+        &f,
+        &out,
+        &writes,
+        &["exit 78", "602s ago", "expires after 600s"],
+    );
     assert_eq!(f.plan_calls(), 1, "no attempt runs after the window: {out}");
     let attempts = rerender_attempts(&execute_completion(&writes, &out));
     assert_eq!(attempts.len(), 1, "{attempts:?}");

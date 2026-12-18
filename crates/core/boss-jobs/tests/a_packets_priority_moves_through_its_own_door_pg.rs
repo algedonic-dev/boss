@@ -52,8 +52,8 @@ async fn priority_contract(jobs: &dyn JobsRepository) {
     assert_eq!(stored.metadata["kept"], true, "no other key moves");
     let list = stored.metadata["priority_changes"].as_array().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["from"], "standard");
-    assert_eq!(list[0]["to"], "urgent");
+    assert_eq!(list[0]["from"], 200);
+    assert_eq!(list[0]["to"], 800);
     assert_eq!(list[0]["by"], stamp().actor().to_string());
     assert_eq!(list[0]["why"], "blocked");
 
@@ -306,8 +306,8 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
     assert_eq!(stored.metadata["bundle"], parent.metadata["bundle"]);
     let list = stored.metadata["priority_changes"].as_array().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["from"], "standard");
-    assert_eq!(list[0]["to"], "urgent");
+    assert_eq!(list[0]["from"], 200);
+    assert_eq!(list[0]["to"], 800);
     assert_eq!(list[0]["by"], stamp().actor().to_string());
     let why = list[0]["why"].as_str().unwrap();
     assert!(

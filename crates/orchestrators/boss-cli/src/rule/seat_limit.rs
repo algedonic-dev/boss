@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use boss_jobs::operating_rules::{
-    SeatLimitWordings, compiled_seat_limit_wordings, resolve_seat_limit_wordings,
+    MAX_TURN_BYTES, SeatLimitWordings, compiled_seat_limit_wordings, resolve_seat_limit_wordings,
 };
 use boss_jobs::rule_lineage::{
     OperatingRule, OperatingRuleLineage, RuntimeRuleError, RuntimeRuleReadError, RuntimeRuleSource,
@@ -16,7 +16,6 @@ use serde::Serialize;
 
 use crate::steps::Wire;
 
-const MAX_TURN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 32 * 1024;
 const MAX_LINEAGE_BYTES: usize = 64 * 1024;
 

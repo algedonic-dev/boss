@@ -1151,7 +1151,7 @@ mod tests {
             ],
             "{sent:?}"
         );
-        assert_eq!(sent[1].1["priority"], "urgent");
+        assert_eq!(sent[1].1["priority"], 800);
         assert_eq!(
             sent[1].1["expected"],
             json!({"priority": "scheduled", "metadata": {"priority_changes": [lowering]}})

@@ -53,6 +53,8 @@ enum State {
         #[serde(deserialize_with = "non_nil_request")]
         request_id: Uuid,
         reserved_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_resend_at: Option<DateTime<Utc>>,
     },
     Empty {
         request_id: Uuid,
@@ -426,6 +428,36 @@ impl PullJournal {
         }
     }
 
+    /// A send is authorized by the reservation commit or the latest
+    /// resend commit, even if the caller crashed before it could launch.
+    pub(crate) fn last_send_at(&self) -> Option<DateTime<Utc>> {
+        match self.state {
+            State::NativePending {
+                reserved_at,
+                last_resend_at,
+                ..
+            } => Some(last_resend_at.unwrap_or(reserved_at)),
+            _ => None,
+        }
+    }
+
+    /// Propose another send of the same pending request. The caller must
+    /// win the journal compare-and-set before launching. The reservation
+    /// and its age belong to the original attempt.
+    pub(crate) fn record_resend(
+        &self,
+        assigned: PoolIdentity<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, Block> {
+        self.verify_owner(assigned)?;
+        let mut next = self.clone();
+        let State::NativePending { last_resend_at, .. } = &mut next.state else {
+            return Err(Block::WrongAttempt);
+        };
+        *last_resend_at = Some(now);
+        Ok(next)
+    }
+
     /// When the next pull may be asked, if the last one ended with
     /// nothing claimed. No claim then counts its robot's slot, and the
     /// process may outlive the receipt. `None` for a pull that claimed.
@@ -466,6 +498,7 @@ impl PullJournal {
             State::NativePending {
                 request_id,
                 reserved_at,
+                ..
             } => PreviousPull::Unread {
                 request_id,
                 reserved_at,
@@ -480,6 +513,7 @@ impl PullJournal {
             state: State::NativePending {
                 request_id,
                 reserved_at: observed.now,
+                last_resend_at: None,
             },
             ..self.clone()
         })

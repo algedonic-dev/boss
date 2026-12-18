@@ -1,5 +1,5 @@
-//! Every job read serves `priority_band` beside the UNCHANGED
-//! `priority` word, and `GET /api/priority-bands` serves the registry.
+//! Every job read serves `priority` as its NUMBER with `priority_band`
+//! beside it, and `GET /api/priority-bands` serves the registry.
 //!
 //! WHY (backlog 9ca42fe5, design 67f17da0 D5, car 2a — readers first,
 //! 2026-12-06). David decided priority is a number and the words are
@@ -9,9 +9,12 @@
 //! it can land without stranding a reader, every reader needs the band
 //! on the wire already. So this car serves the band each stored word
 //! migrates into — computed through the registry
-//! (`boss_core::priority::band_of`), never a table of words — and
-//! changes nothing else: `priority` is the same word it always was, so
-//! no reader that knows only the word sees a change.
+//! (`boss_core::priority::band_of`), never a table of words.
+//!
+//! THE NUMBER (D1/D5, 2026-12-13). That car left `priority` the word it
+//! always was. Every reader has read the number since, so the same reads
+//! now serve it for every value: a packet set by the word `urgent` reads
+//! 800, in band Critical.
 //!
 //! The reads held here are the ones that hand out a packet:
 //! `GET /api/jobs` (whole, picked and the human-required view),
@@ -143,7 +146,7 @@ fn standard() -> Value {
     })
 }
 
-/// Each row: the word it always carried, and the band beside it.
+/// Each row: its priority as the number, and the band beside it.
 fn assert_rows_carry_their_band(rows: &[Value], read: &str) {
     let row = |id: &str| {
         rows.iter()
@@ -152,17 +155,14 @@ fn assert_rows_carry_their_band(rows: &[Value], read: &str) {
             .clone()
     };
     let (urgent, scheduled) = (row(URGENT), row(SCHEDULED));
-    assert_eq!(
-        urgent["priority"], "urgent",
-        "{read}: the word is unchanged"
-    );
+    assert_eq!(urgent["priority"], 800, "{read}: the number itself");
     assert_eq!(urgent["priority_band"], critical(), "{read}");
-    assert_eq!(scheduled["priority"], "scheduled", "{read}");
+    assert_eq!(scheduled["priority"], 100, "{read}");
     assert_eq!(scheduled["priority_band"], standard(), "{read}");
 }
 
 #[tokio::test]
-async fn the_list_serves_each_rows_band_beside_its_word() {
+async fn the_list_serves_each_rows_band_beside_its_number() {
     let app = app().await;
     for query in [
         "status=open",
@@ -178,16 +178,16 @@ async fn the_list_serves_each_rows_band_beside_its_word() {
 }
 
 #[tokio::test]
-async fn the_packet_read_serves_its_band_beside_its_word() {
+async fn the_packet_read_serves_its_band_beside_its_number() {
     let app = app().await;
     let (status, body) = get(&app, &format!("/api/jobs/{URGENT}"), "ceo").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["priority"], "urgent");
+    assert_eq!(body["priority"], 800);
     assert_eq!(body["priority_band"], critical());
 }
 
 #[tokio::test]
-async fn the_live_feed_serves_each_rows_band_beside_its_word() {
+async fn the_live_feed_serves_each_rows_band_beside_its_number() {
     let app = app().await;
     let (status, body) = get(&app, "/api/jobs/live", "ceo").await;
     assert_eq!(status, StatusCode::OK, "{body}");

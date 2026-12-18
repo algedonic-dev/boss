@@ -249,13 +249,29 @@ made in both files, and
 `the_five_duties_are_the_defaults_own_steps_before_the_stations` names
 one that drifts.
 
-A protocol the `gates` station owns is the other way about. The work of
-`test-a-change`, the frame gates admits with, is done by the gate-run
-that tests the change, and that packet already holds the bay, so every
-work step is `fulfilled_by = "gate-run"` and none names `at`: placed
-there, the change would stand in the gates queue beside its own gate.
+A protocol the `gates` station owns is the other way about once the test
+begins. `test-a-change`, the frame gates admits with, opens with the same
+five default duties, which stand at gates
+(`the_five_duties_are_the_defaults_own_steps_before_the_test` holds them
+to the default). From `test` on the work is done by the gate-run that
+tests the change, and that packet already holds the bay, so every such
+step is `fulfilled_by = "gate-run"` and none names `at`: placed there,
+the change would stand in the gates queue beside its own gate.
 `a_change_under_test_is_not_a_second_packet_in_the_gates_queue` holds
-each step to it.
+each step to it. A change the intake returns starts no gate: the step
+whose `intake_return` names the intake's reason is completed with it by
+the station, and the frame leaves `refused` (design 79a93644).
+
+A step of a station's own protocol, the frame a station admits with, may
+wait on two facts more than a packet's own steps can (backlog 4d416279).
+`job.returned.station` (an id) and `job.returned.outcome` are the last
+station to return into that frame, or the return its parent routed there.
+`job.unheld` is true while no open step of the packet carries a `hold`.
+All are absent, so false, in a packet's own protocol.
+A terminal that a parent's `return` route completes names the return it
+waits for: `outcome` markers are completed as soon as they are ready, so
+one that names only the parent's own steps would return the parent while
+its child still stands.
 
 Operations places a step an automation runs where that automation is
 provisioned (the first operations sweep of design c0ae096f, backlog

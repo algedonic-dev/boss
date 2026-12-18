@@ -8,6 +8,10 @@
 //! each is observed WAITING on the acceptance's lock, or the acceptance on
 //! its own, rather than left to a schedule.
 //!
+//! Once the receipt stands, a car or gate-run may not come to name that run
+//! (dd49f300, `decided_2026_12_16`): every writer of the link refuses it,
+//! and a link and a receipt that race never both stand.
+//!
 //! Its one production caller is `POST /api/agent-runs/{id}/evidence-receipt`
 //! (`the_runs_own_agent_ends_it_on_recorded_evidence`).
 
@@ -22,13 +26,14 @@ use boss_jobs::agent_runs::evidence_only::{
     Acceptance, AcceptanceConflict, AcceptanceRequest, EVIDENCE_RESULT, EVIDENCE_TERMINAL,
     PrepareReceiptError, RECEIPT_FIELD, receipt_matches,
 };
+use boss_jobs::conditional_metadata::Command;
 use boss_jobs::events::{JOB_CREATED, STEP_CREATED, step_state_payload};
 use boss_jobs::execution_inputs::sha256_hex;
 use boss_jobs::flow_resources::{RELEASED, RESERVED, held_claim_id};
 use boss_jobs::pools::{InMemoryPools, PgPools, PoolRegistry};
 use boss_jobs::registry::{WorkflowSpec, seedable_platform_workflows};
 use boss_jobs::{
-    Admission, InMemoryJobs, InMemoryWorkflows, JobsRepository, PgJobs, PgWorkflows,
+    Admission, InMemoryJobs, InMemoryWorkflows, JobsError, JobsRepository, PgJobs, PgWorkflows,
     WorkflowRegistry,
 };
 use boss_testing::TestDb;
@@ -206,6 +211,22 @@ impl<J: JobsRepository> Fixture<J> {
         assert_eq!(admission, Admission::Admitted);
     }
 
+    /// Admit a packet, read back as it stands.
+    async fn standing_packet(&self, kind: &str, metadata: Value) -> Job {
+        let packet = packet(kind, metadata);
+        self.admit(&packet, &[]).await;
+        let stored = self.jobs.get_job(&packet.id).await.expect("read");
+        stored.expect("the packet stands")
+    }
+
+    /// `packet` is the row it was, with its birth alone on the record.
+    async fn is_unmoved(&self, packet: &Job, why: &str) {
+        let now = self.jobs.get_job(&packet.id).await.expect("read");
+        assert_eq!(now.as_ref(), Some(packet), "{why}: nothing written");
+        let recorded = self.events(packet.id).await;
+        assert_eq!(recorded.len(), 1, "{why}: nothing recorded: {recorded:?}");
+    }
+
     async fn events(&self, run: JobId) -> Vec<(String, Value)> {
         match &self.db {
             Some(pool) => sqlx::query_as(
@@ -330,6 +351,9 @@ boss_testing::adapters_agree! {
         a_run_that_is_not_ready_for_a_receipt_refuses,
         a_protocol_without_the_terminal_refuses,
         what_building_held_is_released_in_the_same_commit,
+        no_writer_links_a_delivery_to_an_accepted_run,
+        a_link_that_already_stands_saves_as_before,
+        a_run_not_ended_on_evidence_is_linked_as_before,
     }
 }
 
@@ -617,6 +641,228 @@ async fn a_run_that_is_not_ready_for_a_receipt_refuses<J: JobsRepository>(f: &Fi
     );
 }
 
+/// The roads by which a standing packet comes to name a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Road {
+    Patch,
+    Conditional,
+    WholeRow,
+}
+
+const ROADS: [Road; 3] = [Road::Patch, Road::Conditional, Road::WholeRow];
+
+/// Name `run` on `packet`, as it stands, by `road`.
+async fn link_by<J: JobsRepository>(
+    jobs: &J,
+    road: Road,
+    packet: &Job,
+    run: JobId,
+) -> Result<(), JobsError> {
+    let edge = obj(json!({ (EDGE_KEY): run }));
+    match road {
+        Road::Patch => jobs
+            .merge_job_metadata_at(&packet.id, &edge, None, &stamp())
+            .await
+            .map(drop),
+        Road::Conditional => {
+            let stood = packet.metadata.get(EDGE_KEY);
+            let command = Command {
+                contract_version: 2,
+                idempotency_key: uuid::Uuid::new_v4(),
+                expected: serde_json::from_value(json!({
+                    (EDGE_KEY): { "present": stood.is_some(), "value": stood }
+                }))
+                .expect("a guard on the link"),
+                patch: edge,
+                immutable_keys: vec![],
+                guarded_keys: vec![],
+                expected_step: None,
+            };
+            jobs.conditional_job_metadata_at(&packet.id, &command, None, &stamp())
+                .await
+                .map(drop)
+        }
+        Road::WholeRow => {
+            let mut named = packet.clone();
+            named.metadata[EDGE_KEY] = json!(run);
+            jobs.update_job(&named).await
+        }
+    }
+}
+
+/// The refusal names the run, its receipt and the way on.
+fn refused_by_the_receipt<T: std::fmt::Debug>(
+    answer: Result<T, JobsError>,
+    scene: &Scene,
+    terminal: &Step,
+    why: &str,
+) {
+    let said = answer.expect_err(why).to_string();
+    for part in [
+        "evidence link refused:".to_string(),
+        scene.run.to_string(),
+        terminal.id.to_string(),
+        scene.request.report_sha256.clone(),
+        "Dispatch a new run".into(),
+    ] {
+        assert!(said.contains(&part), "{why}: {part:?} in {said}");
+    }
+}
+
+/// A run that ended on an accepted receipt said it delivered nothing, and
+/// its parent step is offered again on that word. No road names it on a
+/// car or a gate-run afterwards, and nothing is written.
+async fn no_writer_links_a_delivery_to_an_accepted_run<J: JobsRepository>(f: &Fixture<J>, _: &str) {
+    let spec = f.publish(shipped_row()).await;
+    let another = f.scene_on(&spec, StepStatus::Active, true).await;
+    let scene = f.scene_on(&spec, StepStatus::Active, true).await;
+    f.accepted(&scene).await;
+    let terminal = f.step(&scene, EVIDENCE_TERMINAL).await;
+
+    // Before its caller has closed the run, and after.
+    for status in [JobStatus::Open, JobStatus::Closed] {
+        let mut run = f.standing(&scene).await.run;
+        run.status = status;
+        f.jobs.update_job(&run).await.expect("settle the run");
+        let before = f.standing(&scene).await;
+        for kind in ["ship-a-change", "gate-run"] {
+            let why = format!("{kind} on a run standing {status:?}");
+            let born = packet(kind, json!({ (EDGE_KEY): scene.run }));
+            refused_by_the_receipt(f.jobs.create_job(&born).await, &scene, &terminal, &why);
+            let mut fenced = packet(kind, json!({ (EDGE_KEY): scene.run }));
+            fenced.subject = Subject::new("custom", format!("fenced-{}", fenced.id));
+            let event = stamp().event(JOB_CREATED, json!(fenced));
+            let answer = f
+                .jobs
+                .create_job_if_no_open_subject_at(&fenced, &[], Utc::now(), &[event], &[])
+                .await;
+            refused_by_the_receipt(answer, &scene, &terminal, &why);
+            for id in [born.id, fenced.id] {
+                let absent = f.jobs.get_job(&id).await.expect("read").is_none();
+                assert!(absent, "{why}: not admitted");
+            }
+
+            // A packet that names no run, and one another run delivered.
+            for metadata in [
+                json!({ "branch": "fix/x" }),
+                json!({ (EDGE_KEY): another.run }),
+            ] {
+                let standing = f.standing_packet(kind, metadata).await;
+                for road in ROADS {
+                    let why = format!("{why}, by {road:?}");
+                    let answer = link_by(&f.jobs, road, &standing, scene.run).await;
+                    refused_by_the_receipt(answer, &scene, &terminal, &why);
+                    f.is_unmoved(&standing, &why).await;
+                }
+            }
+        }
+        assert_eq!(f.standing(&scene).await, before, "the run did not move");
+    }
+
+    // Only a car or a gate-run is a delivery: any other packet may still
+    // say which run it is about.
+    let note = packet("backlog-item", json!({ (EDGE_KEY): scene.run }));
+    f.jobs.create_job(&note).await.expect("an item names it");
+    let note = packet("backlog-item", json!({}));
+    f.jobs.create_job(&note).await.expect("another item");
+    for road in ROADS {
+        let note = f.jobs.get_job(&note.id).await.expect("read").expect("it");
+        link_by(&f.jobs, road, &note, scene.run)
+            .await
+            .unwrap_or_else(|error| panic!("{road:?}: {error}"));
+    }
+}
+
+/// A save or a retry that carries a link which already stands makes no new
+/// one. The receipt counts the links of the run's own partition, so a
+/// simulated car is the fixture for both standing at once.
+async fn a_link_that_already_stands_saves_as_before<J: JobsRepository>(f: &Fixture<J>, _: &str) {
+    let scene = f.scene().await;
+    let mut car = packet("ship-a-change", json!({ (EDGE_KEY): scene.run }));
+    car.partition = boss_core::partition::Partition::Simulated;
+    f.jobs.create_job(&car).await.expect("a simulated car");
+    f.accepted(&scene).await;
+
+    for road in ROADS {
+        link_by(&f.jobs, road, &car, scene.run)
+            .await
+            .unwrap_or_else(|error| panic!("the same link by {road:?}: {error}"));
+    }
+    f.jobs
+        .create_job(&car)
+        .await
+        .expect("the admission re-sent");
+    car.metadata["note"] = json!("kept");
+    f.jobs.update_job(&car).await.expect("a save beside it");
+    let stored = f.jobs.get_job(&car.id).await.expect("read").expect("it");
+    assert_eq!(stored.metadata, car.metadata);
+
+    // Taken away it is gone, and naming the run again is a new link.
+    f.jobs
+        .merge_job_metadata_at(&car.id, &obj(json!({ (EDGE_KEY): null })), None, &stamp())
+        .await
+        .expect("a link may always be taken away");
+    let terminal = f.step(&scene, EVIDENCE_TERMINAL).await;
+    let unlinked = f.jobs.get_job(&car.id).await.expect("read").expect("it");
+    let again = link_by(&f.jobs, Road::Patch, &unlinked, scene.run).await;
+    refused_by_the_receipt(again, &scene, &terminal, "named again");
+}
+
+/// No other run is judged: one that is open, one at each other ending, one
+/// closed with nothing decided, and a run no packet here knows.
+async fn a_run_not_ended_on_evidence_is_linked_as_before<J: JobsRepository>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let spec = f.publish(shipped_row()).await;
+    let endings: Vec<&str> = spec
+        .steps
+        .iter()
+        .filter(|step| step.terminal.is_some() && step.title != EVIDENCE_TERMINAL)
+        .map(|step| step.title.as_str())
+        .collect();
+    assert!(endings.contains(&"landed") && endings.contains(&"refused"));
+    let mut runs = vec![("absent".to_string(), JobId::new())];
+    for ending in [None, Some("no ending")]
+        .into_iter()
+        .chain(endings.into_iter().map(Some))
+    {
+        let scene = f.scene_on(&spec, StepStatus::Active, true).await;
+        if let Some(ending) = ending {
+            for mut step in f.standing(&scene).await.steps {
+                if step.spec_slug.as_deref() == Some(ending) {
+                    step.status = StepStatus::Completed;
+                } else if step.status != StepStatus::Completed {
+                    step.status = StepStatus::Skipped;
+                }
+                f.jobs.update_step(&step).await.expect("end a step");
+            }
+            let mut run = f.standing(&scene).await.run;
+            run.status = JobStatus::Closed;
+            f.jobs.update_job(&run).await.expect("close the run");
+        }
+        runs.push((ending.unwrap_or("open").into(), scene.run));
+    }
+    for (ending, run) in runs {
+        for kind in ["ship-a-change", "gate-run"] {
+            let born = packet(kind, json!({ (EDGE_KEY): run }));
+            f.jobs
+                .create_job(&born)
+                .await
+                .unwrap_or_else(|error| panic!("{kind} born for {ending}: {error}"));
+            for road in ROADS {
+                let standing = packet(kind, json!({ "branch": "fix/x" }));
+                f.admit(&standing, &[]).await;
+                link_by(&f.jobs, road, &standing, run)
+                    .await
+                    .unwrap_or_else(|error| panic!("{kind} for {ending} by {road:?}: {error}"));
+                let now = f.jobs.get_job(&standing.id).await.expect("read");
+                assert_eq!(now.expect("it").metadata[EDGE_KEY], json!(run));
+            }
+        }
+    }
+}
+
 /// A run pinned to agent-run v16 or older, from before the terminal.
 async fn a_protocol_without_the_terminal_refuses<J: JobsRepository>(f: &Fixture<J>, _: &str) {
     let mut older = shipped_row();
@@ -830,34 +1076,78 @@ fn accepting(
     tokio::spawn(async move { jobs.accept_evidence_receipt_at(&request, &stamp()).await })
 }
 
-/// A car admitted for the run while the acceptance holds it waits for the
-/// receipt, so the receipt never counts a delivery it did not see.
+/// A link written while the acceptance holds the run waits for the receipt,
+/// and is then refused by it: by admission and by every road a standing
+/// car comes to name a run.
 #[tokio::test(flavor = "multi_thread")]
-async fn pg_a_link_that_comes_second_waits_for_the_receipt() {
+async fn pg_a_link_that_comes_second_waits_for_the_receipt_and_is_refused() {
     let db = TestDb::new().await;
     let f = on_postgres(&db);
-    let scene = f.scene().await;
-    // Held at its last lock, the acceptance already holds the run's row.
-    let mut hold = db.pool.begin().await.expect("hold");
-    let holder = backend(&mut hold).await;
-    sqlx::query("SELECT id FROM steps WHERE job_id = $1 FOR SHARE")
-        .bind(*scene.run.inner().as_uuid())
-        .execute(&mut *hold)
-        .await
-        .expect("hold the run's steps");
-    let acceptance = accepting(&db, &scene.request);
-    let acceptor = blocked_by(&db.pool, holder, "FOR UPDATE", &acceptance).await;
+    let spec = f.publish(shipped_row()).await;
+    for road in [None].into_iter().chain(ROADS.map(Some)) {
+        let scene = f.scene_on(&spec, StepStatus::Active, true).await;
+        let standing = f
+            .standing_packet("ship-a-change", json!({ "branch": "fix/x" }))
+            .await;
+        // Held at its last lock, the acceptance already holds the run's row.
+        let mut hold = db.pool.begin().await.expect("hold");
+        let holder = backend(&mut hold).await;
+        sqlx::query("SELECT id FROM steps WHERE job_id = $1 FOR SHARE")
+            .bind(*scene.run.inner().as_uuid())
+            .execute(&mut *hold)
+            .await
+            .expect("hold the run's steps");
+        let acceptance = accepting(&db, &scene.request);
+        let acceptor = blocked_by(&db.pool, holder, "FOR UPDATE", &acceptance).await;
 
-    let car = packet("ship-a-change", json!({ (EDGE_KEY): scene.run }));
-    let (car_id, linking) = (car.id, PgJobs::for_fixture(db.pool.clone()));
-    let link = tokio::spawn(async move { linking.create_job(&car).await });
-    blocked_by(&db.pool, acceptor, "FOR SHARE", &link).await;
+        let car = packet("ship-a-change", json!({ (EDGE_KEY): scene.run }));
+        let (car_id, run) = (car.id, scene.run);
+        let (linking, before) = (PgJobs::for_fixture(db.pool.clone()), standing.clone());
+        let link = tokio::spawn(async move {
+            match road {
+                None => linking.create_job(&car).await.map(drop),
+                Some(road) => link_by(&linking, road, &before, run).await,
+            }
+        });
+        blocked_by(&db.pool, acceptor, "FOR SHARE", &link).await;
 
-    hold.rollback().await.expect("release the steps");
-    let answer = acceptance.await.expect("task").expect("answers");
-    assert!(matches!(answer, Acceptance::Accepted(_)), "{answer:?}");
-    link.await.expect("task").expect("the link lands after");
-    assert!(f.jobs.get_job(&car_id).await.expect("read").is_some());
+        hold.rollback().await.expect("release the steps");
+        let answer = acceptance.await.expect("task").expect("answers");
+        assert!(matches!(answer, Acceptance::Accepted(_)), "{answer:?}");
+        let terminal = f.step(&scene, EVIDENCE_TERMINAL).await;
+        let why = format!("second, by {road:?}");
+        refused_by_the_receipt(link.await.expect("task"), &scene, &terminal, &why);
+        assert!(f.jobs.get_job(&car_id).await.expect("read").is_none());
+        f.is_unmoved(&standing, &why).await;
+    }
+}
+
+/// Left to the schedule, one of the two stands and never both.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_link_and_a_receipt_that_race_never_both_stand() {
+    let db = TestDb::new().await;
+    let f = on_postgres(&db);
+    let spec = f.publish(shipped_row()).await;
+    for round in 0..24 {
+        let scene = f.scene_on(&spec, StepStatus::Active, true).await;
+        let car = packet("ship-a-change", json!({ "branch": "fix/x" }));
+        f.admit(&car, &[]).await;
+        let (linking, run) = (PgJobs::for_fixture(db.pool.clone()), scene.run);
+        let road = ROADS[round % ROADS.len()];
+        let link = tokio::spawn(async move { link_by(&linking, road, &car, run).await });
+        let (link, answer) = tokio::join!(link, accepting(&db, &scene.request));
+        let (link, answer) = (link.expect("task"), answer.expect("task").expect("answers"));
+        match answer {
+            Acceptance::Accepted(_) => {
+                let terminal = f.step(&scene, EVIDENCE_TERMINAL).await;
+                refused_by_the_receipt(link, &scene, &terminal, "the receipt stood first");
+            }
+            Acceptance::Refused(PrepareReceiptError::DeliveryConflict) => {
+                link.expect("the link stood first");
+            }
+            other => panic!("round {round}: {other:?}"),
+        }
+    }
 }
 
 /// A link that holds the run's fence first is counted: the acceptance

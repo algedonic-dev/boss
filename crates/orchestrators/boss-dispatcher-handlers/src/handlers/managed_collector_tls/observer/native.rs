@@ -1,4 +1,5 @@
-//! Fixed native GET mechanics. Construction does not install authority.
+//! Fixed native GET mechanics, and the TLS Secret's one compare-and-swap.
+//! Construction does not install authority.
 use super::*;
 use std::sync::Arc;
 
@@ -33,6 +34,50 @@ impl installation::HttpPodReader {
     // The only production caller supplies the fixed cluster origin. The
     // private base seam lets owning tests use a token-free loopback server.
     pub(super) async fn read_at(&self, target: Target, base: &str) -> Result<NativeReply, Refused> {
+        self.request_at(target, base, None).await
+    }
+    /// The TLS Secret's compare-and-swap (68e53553). Every precondition is
+    /// refused before anything is sent: without the exact uid and version a
+    /// merge patch is a blind write, not a swap. The API server reads a
+    /// resourceVersion of "0" as no precondition at all, and a real GET
+    /// never answers it, so it is refused like an empty one (review
+    /// 0ca84c28 A4).
+    pub(super) async fn write_at(
+        &self,
+        observed: &SecretData,
+        entries: &[(String, String)],
+        base: &str,
+    ) -> Result<NativeReply, Refused> {
+        if observed.version.is_empty()
+            || observed.version == "0"
+            || entries.is_empty()
+            || uuid::Uuid::parse_str(&observed.uid)
+                .map_err(|_| Refused)?
+                .is_nil()
+        {
+            return Err(Refused);
+        }
+        let references = entries
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let body = crate::handlers::credential_issuer::secret_merge_patch(
+            &references,
+            Some(&observed.version),
+            Some(&observed.uid),
+        );
+        self.request_at(Target::Secret, base, Some(body)).await
+    }
+    async fn request_at(
+        &self,
+        target: Target,
+        base: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<NativeReply, Refused> {
+        // The Secret is the one object the managed cache ever writes.
+        if body.is_some() && target != Target::Secret {
+            return Err(Refused);
+        }
         let path = target.path()?;
         let mut original = NativeReply {
             target,
@@ -41,12 +86,15 @@ impl installation::HttpPodReader {
             body: Vec::new(),
             error: None,
         };
-        let response = self
-            .client
-            .get(format!("{base}{path}"))
-            .bearer_auth(&self.token)
-            .send()
-            .await;
+        let request = match body {
+            Some(body) => self
+                .client
+                .patch(format!("{base}{path}"))
+                .header("Content-Type", "application/merge-patch+json")
+                .json(&body),
+            None => self.client.get(format!("{base}{path}")),
+        };
+        let response = request.bearer_auth(&self.token).send().await;
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -63,11 +111,15 @@ impl installation::HttpPodReader {
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let remaining = (128_usize * 1024 + 1).saturating_sub(original.body.len());
+                    let remaining = (NATIVE_BODY_LIMIT + 1).saturating_sub(original.body.len());
                     original
                         .body
                         .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                    if original.body.len() > 128 * 1024 {
+                    if original.body.len() > NATIVE_BODY_LIMIT {
+                        // Keep exactly the bound, which is what a reader of
+                        // a retained reply accepts; the error says the rest
+                        // is missing (review 0ca84c28 A1, 68e53553).
+                        original.body.truncate(NATIVE_BODY_LIMIT);
                         original.error =
                             Some("native body exceeded its bound; original is incomplete".into());
                         return Ok(original);
@@ -96,6 +148,20 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 impl NativeReads for installation::HttpPodReader {
     async fn read(&self, target: Target) -> Result<NativeReply, Refused> {
         self.read_at(target, "https://kubernetes.default.svc").await
+    }
+}
+#[async_trait]
+impl TlsNative for installation::HttpPodReader {
+    async fn compare_exchange(
+        &self,
+        observed: &SecretData,
+        entries: &[(String, String)],
+    ) -> Result<NativeReply, Refused> {
+        // The request carries private slot values; no subscriber sees it.
+        use tracing::instrument::WithSubscriber;
+        self.write_at(observed, entries, "https://kubernetes.default.svc")
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await
     }
 }
 pub struct HttpCurrentTrust {

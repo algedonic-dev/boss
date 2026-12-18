@@ -292,6 +292,9 @@ pub trait Observe {
     /// this row's agent draws ([`crate::build_pool_observe::reserved`]):
     /// the most this runner keeps running (b261d5c1).
     fn reserved_robots(&mut self) -> Option<usize>;
+    /// The build station's live `empty_recheck_minutes`, also used to
+    /// space sends of one outstanding request.
+    fn resend_interval(&mut self) -> Result<TimeDelta, String>;
     fn now(&mut self) -> DateTime<Utc>;
 }
 
@@ -328,8 +331,10 @@ pub enum Answer<'a> {
     /// The station's original claimed a step, the step still names that
     /// request and the whole run list has no run citing it (928cb553 D3).
     ClaimStillHeld,
+    /// The claim was returned, but the pass does not follow a known end.
+    AwaitingEnd,
     /// Not read, or not yet definitive. Never taken as absence.
-    Unread,
+    Unread(String),
 }
 
 /// The station's answer for the outstanding pull, read through its own
@@ -381,12 +386,23 @@ impl RobotCommand {
     }
 }
 
-/// A robot the launcher saw exit. `limited` is its CLI saying the
-/// account reached a rate or usage limit.
+/// What an ended robot's output says of its account's rate or usage limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountLimit {
+    /// The output was read and names no limit, or no turn ran.
+    NotNamed,
+    /// The CLI said the account is at its limit.
+    Reached,
+    /// The output could not be read for one, which is not "no limit"
+    /// (item 79a3f319).
+    Unread,
+}
+
+/// A robot the launcher saw exit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RobotExit {
     pub attempt: u64,
-    pub limited: bool,
+    pub limit: AccountLimit,
     pub at: DateTime<Utc>,
 }
 
@@ -407,6 +423,11 @@ pub trait Launch {
     /// robot is no evidence that a returned claim can settle.
     fn known_ended(&mut self, _attempt: u64, _request: Uuid) -> Option<u32> {
         None
+    }
+    /// Evidence for the same end, or why it cannot be confirmed.
+    fn end_evidence(&mut self, attempt: u64, request: Uuid) -> Result<u32, String> {
+        self.known_ended(attempt, request)
+            .ok_or_else(|| "the end of every start is not recorded".into())
     }
     /// Whether a robot for `attempt` is seen running, its leader or
     /// anything it started. One that cannot be told is not seen, so this
@@ -434,13 +455,13 @@ pub enum Tick {
     Settled {
         attempt: u64,
     },
-    /// The outstanding pull, reserved `age` ago, has no definitive receipt
-    /// yet; nothing starts. The age is said and never acted on (design
-    /// cccd9440 D2c).
+    /// Why the pull reserved `age` ago is still outstanding. It keeps
+    /// its reservation until its own receipt settles it (cccd9440 D2c).
     Unsettled {
         attempt: u64,
         request: Uuid,
         age: TimeDelta,
+        reason: String,
     },
     /// The last pull claimed nothing and could be asked again `overdue`
     /// ago, but its robot is seen running. No claim counts that robot's
@@ -479,7 +500,15 @@ pub enum Tick {
     Limited {
         at: DateTime<Utc>,
     },
-    /// A limit was seen and no pool reading since it has been read.
+    /// A robot exited and whether it reached the account's limit could not
+    /// be read. There is no limit to record, so the pool rests only until
+    /// a reading newer than `at`: at worst the next robot meets the limit,
+    /// and that one is recorded.
+    LimitUnread {
+        at: DateTime<Utc>,
+    },
+    /// A limit was seen, or an exit's was unread, and no pool reading since
+    /// it has been read.
     Resting {
         since: DateTime<Utc>,
     },
@@ -522,8 +551,9 @@ struct ObservedEnd {
 
 pub struct Runner {
     row: RunnerRow,
-    /// The latest limit a robot exited on and no pool reading has
-    /// followed yet. Only a newer availability reading clears it.
+    /// The latest exit on a limit, or with its limit unread, that no pool
+    /// reading has followed yet. Only a newer availability reading clears
+    /// it.
     limited_at: Option<DateTime<Utc>>,
     observed_end: Option<ObservedEnd>,
 }
@@ -568,15 +598,22 @@ impl Runner {
         settle: &mut impl Settle,
         launch: &mut impl Launch,
     ) -> Tick {
-        if let Some(at) = launch
-            .exited()
-            .into_iter()
-            .filter(|exit| exit.limited)
-            .map(|exit| exit.at)
-            .max()
-        {
-            self.limited_at = Some(self.limited_at.map_or(at, |seen| seen.max(at)));
+        let exits = launch.exited();
+        let latest = |limit| {
+            exits
+                .iter()
+                .filter(|exit| exit.limit == limit)
+                .map(|exit| exit.at)
+                .max()
+        };
+        let reached = latest(AccountLimit::Reached);
+        let unread = latest(AccountLimit::Unread);
+        self.limited_at = self.limited_at.max(reached).max(unread);
+        if let Some(at) = reached {
             return Tick::Limited { at };
+        }
+        if let Some(at) = unread {
+            return Tick::LimitUnread { at };
         }
 
         let identity = self.row.identity();
@@ -590,15 +627,18 @@ impl Runner {
             (journal.pending_request_id(), journal.reserved_at())
         {
             let attempt = journal.attempt();
-            let unsettled = Tick::Unsettled {
+            let age = observe.now() - reserved_at;
+            let unsettled = |reason| Tick::Unsettled {
                 attempt,
                 request,
-                age: observe.now() - reserved_at,
+                age,
+                reason,
             };
             // A served pass begins before the tick. Keep the first observation
             // so a later pass can clear the reservation (review 2c95c371 F1).
             // A later start or an inconclusive read invalidates that floor.
-            self.observed_end = launch.known_ended(attempt, request).map(|last_start| {
+            let end = launch.end_evidence(attempt, request);
+            self.observed_end = end.as_ref().ok().map(|&last_start| {
                 self.observed_end
                     .filter(|end| {
                         (end.attempt, end.request, end.last_start) == (attempt, request, last_start)
@@ -610,6 +650,13 @@ impl Runner {
                         at: Instant::now(),
                     })
             });
+            let awaiting_end = || {
+                let why = end.as_ref().err().map_or(
+                    "the served reads need to follow the recorded end",
+                    String::as_str,
+                );
+                unsettled(format!("the claim was returned: {why}"))
+            };
             let end_observed_at = self.observed_end.map(|end| end.at);
             let answer = settle.receipt(identity, attempt, request, end_observed_at);
             let receipt = match answer {
@@ -617,35 +664,71 @@ impl Runner {
                     if matches!(receipt.outcome(), PullOutcome::ClaimGivenBack)
                         && end_observed_at.is_none() =>
                 {
-                    return unsettled;
+                    return awaiting_end();
                 }
                 Answer::Receipt(receipt) => receipt,
-                Answer::Unread => return unsettled,
+                Answer::AwaitingEnd => return awaiting_end(),
+                Answer::Unread(why) => return unsettled(why),
                 Answer::NoSelection | Answer::ClaimStillHeld => {
                     if launch.running(attempt) {
-                        return unsettled;
+                        return unsettled("the pull's robot may still be running".into());
                     }
-                    let result = resend(
+                    let claimed = matches!(answer, Answer::ClaimStillHeld);
+                    if let Err(tick) = resend_admission(
                         &self.row,
                         &mut self.limited_at,
                         observe,
-                        launch,
-                        attempt,
-                        request,
-                        matches!(answer, Answer::ClaimStillHeld).then_some(store),
-                    );
-                    if matches!(result, Tick::Resent { .. } | Tick::LaunchFailed { .. }) {
-                        self.observed_end = None;
+                        claimed.then_some(&mut *store),
+                    ) {
+                        return tick;
                     }
-                    return result;
+                    let interval = match observe.resend_interval() {
+                        Ok(interval) if interval > TimeDelta::zero() => interval,
+                        Ok(_) => {
+                            return unsettled(
+                                "the station's resend interval must be positive".into(),
+                            );
+                        }
+                        Err(why) => return unsettled(why),
+                    };
+                    let now = observe.now();
+                    let Some(retry_at) = journal
+                        .last_send_at()
+                        .and_then(|at| at.checked_add_signed(interval))
+                    else {
+                        return unsettled(
+                            "the pull's next resend time cannot be determined".into(),
+                        );
+                    };
+                    if now < retry_at {
+                        return unsettled(format!("the pull may be sent again at {retry_at}"));
+                    }
+                    let next = match journal.record_resend(identity, now) {
+                        Ok(next) => next,
+                        Err(block) => return Tick::Blocked(block),
+                    };
+                    match store.compare_and_set(saved.as_ref(), &next) {
+                        Ok(true) => {}
+                        Ok(false) => return Tick::Raced,
+                        Err(error) => return Tick::StoreUnread(error),
+                    }
+                    self.observed_end = None;
+                    return match launch.launch(&self.robot(attempt, request)) {
+                        Ok(()) => Tick::Resent { attempt, request },
+                        Err(error) => Tick::LaunchFailed {
+                            attempt,
+                            request,
+                            error,
+                        },
+                    };
                 }
             };
             let next = match journal.reconcile(identity, receipt) {
                 Ok(next) => next,
                 // The receipt is for another request, owner or attempt:
                 // the reservation stands until its own receipt reads.
-                Err(Block::WrongRequest | Block::WrongAttempt | Block::WrongOwner) => {
-                    return unsettled;
+                Err(block @ (Block::WrongRequest | Block::WrongAttempt | Block::WrongOwner)) => {
+                    return unsettled(format!("the receipt does not match this pull: {block:?}"));
                 }
                 Err(block) => return Tick::Blocked(block),
             };
@@ -729,24 +812,21 @@ impl Runner {
 /// 3b45cf62 F1, item eb0a3925). When a committed claim is still held
 /// (928cb553 D3), use first-start admission too, counting the saved
 /// reservation as this robot's slot on the feed.
-fn resend(
+fn resend_admission(
     row: &RunnerRow,
     limited_at: &mut Option<DateTime<Utc>>,
     observe: &mut impl Observe,
-    launch: &mut impl Launch,
-    attempt: u64,
-    request: Uuid,
     claimed: Option<&mut impl JournalStore>,
-) -> Tick {
+) -> Result<(), Tick> {
     let observed = observe.pool();
     if let Some(since) = rest(limited_at, observed.as_ref()) {
-        return Tick::Resting { since };
+        return Err(Tick::Resting { since });
     }
     let pool = observed.as_ref().map(ObservedPool::pool);
     if let Some(store) = claimed {
         let feed = observe.feed();
         let Some(max_workers) = observe.reserved_robots() else {
-            return Tick::ReservationUnread;
+            return Err(Tick::ReservationUnread);
         };
         let admission = Admission {
             max_workers,
@@ -757,21 +837,16 @@ fn resend(
                 .and_then(|count| count.checked_sub(1)),
             now: observe.now(),
         };
-        match admission.check(row.identity(), PreviousPull::Reconciled) {
-            Ok(()) => {}
-            Err(Block::Plan(hold)) => return Tick::Held(hold),
-            Err(block) => return Tick::Blocked(block),
-        }
-    } else if let Err(hold) = open_account(row.identity(), pool.as_ref()) {
-        return Tick::Held(hold);
-    }
-    match launch.launch(&row.robot(attempt, request)) {
-        Ok(()) => Tick::Resent { attempt, request },
-        Err(error) => Tick::LaunchFailed {
-            attempt,
-            request,
-            error,
-        },
+        admission
+            .check(row.identity(), PreviousPull::Reconciled)
+            .map_err(|block| match block {
+                Block::Plan(hold) => Tick::Held(hold),
+                block => Tick::Blocked(block),
+            })
+    } else {
+        open_account(row.identity(), pool.as_ref())
+            .map(|_| ())
+            .map_err(Tick::Held)
     }
 }
 

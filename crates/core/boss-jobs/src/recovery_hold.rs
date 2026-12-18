@@ -201,10 +201,10 @@ pub(crate) fn admit_completion(
     match state(metadata, Some(now)) {
         State::NotHeld | State::Elapsed => Ok(()),
         State::Waiting { until } => Err(crate::port::JobsError::RecoveryHold(format!(
-            "the recovery window runs until {until}; completion wrote nothing"
+            "the recovery window runs until {until}; the refused write recorded nothing"
         ))),
         State::Unknown(why) => Err(crate::port::JobsError::RecoveryHold(format!(
-            "the recovery window cannot be established: {why}; completion wrote nothing"
+            "the recovery window cannot be established: {why}; the refused write recorded nothing"
         ))),
     }
 }

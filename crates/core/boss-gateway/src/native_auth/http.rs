@@ -606,7 +606,9 @@ display_name="Fixture app"
         let pending = begin(state.clone()).await;
         let mut operator = serde_json::to_value(browser()).unwrap();
         operator["t"] = json!("operator");
-        operator["ea"] = json!(boss_core::presence::now_epoch());
+        // The clock the door reads: a real second passing after `fixture` put
+        // the elevation ahead of it, which is user tier, and 302 (815e36d8).
+        operator["ea"] = json!((state.now)());
         let operator: Session = serde_json::from_value(operator).unwrap();
         let cookie = format!("{pending}; boss_session={}", operator.encode(KEY));
         assert_eq!(

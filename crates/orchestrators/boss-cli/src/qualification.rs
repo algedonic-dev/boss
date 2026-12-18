@@ -280,9 +280,9 @@ pub(crate) async fn open(
         })),
     );
     // The car's priority as served, word or number, carried on as it reads
-    // and serialised as the door reads it: a legacy const as its word, any
-    // other number as itself (design 67f17da0 D3; review c60157e0 F3: read
-    // as a string, a car served 800 filed its qualification at standard).
+    // and serialised as the door reads it, as its number (design 67f17da0
+    // D3/D5; review c60157e0 F3: read as a string, a car served 800 filed
+    // its qualification at standard).
     // A car with no readable priority keeps the envelope's standard.
     if let Some(p) = boss_core::priority::on_wire(&car["priority"]) {
         body["priority"] = json!(p);

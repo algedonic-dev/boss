@@ -122,6 +122,16 @@ fn read_membership(root: &std::path::Path) -> Output {
 struct ProcessCalls(bool);
 impl<'ast> syn::visit::Visit<'ast> for ProcessCalls {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        // A test that re-runs its own binary for ONE exact test path
+        // (boss_testing::reexec) names that path without the module a
+        // group prefixes it with, so its child runs nothing: two of
+        // boss-jobs' files failed that way when grouped (backlog 0ce148fc,
+        // run b6d2260e).
+        if let syn::Expr::Path(path) = &*call.func
+            && path.path.segments.iter().any(|s| s.ident == "ReExec")
+        {
+            self.0 = true;
+        }
         if let syn::Expr::Path(path) = &*call.func
             && path.path.segments.last().is_some_and(|s| {
                 // Construct this inspected name without spelling a subscriber
@@ -174,22 +184,44 @@ fn every_original_file_has_exactly_one_compiled_owner() {
         String::from_utf8_lossy(&out.stderr)
     );
     let membership: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(!membership["owners"].as_object().unwrap().is_empty());
-    let manifest: toml::Value = toml::from_str(
-        &std::fs::read_to_string(repo_root().join("crates/core/boss-testing/Cargo.toml")).unwrap(),
-    )
-    .unwrap();
-    for target in manifest["test"].as_array().unwrap() {
-        if target.get("required-features").is_some() {
-            let name = target["name"].as_str().unwrap();
-            assert_eq!(
-                membership["owners"][name], name,
-                "feature gates stay on their original target"
-            );
-            assert_eq!(
-                target["required-features"].as_array().unwrap(),
-                &[toml::Value::String("postgres".into())]
-            );
+    // Both grouped crates are read: the reader finds them by their own
+    // `autotests = false`, and a crate that loses it would silently
+    // return to one program per file (backlog 0ce148fc).
+    for package in ["boss-testing", "boss-jobs"] {
+        assert!(
+            membership[package]["groups"]
+                .as_object()
+                .is_some_and(|groups| !groups.is_empty()),
+            "{package} links its plain test files as groups"
+        );
+    }
+    for (package, crate_membership) in membership.as_object().unwrap() {
+        let dir = repo_root().join(crate_membership["dir"].as_str().unwrap());
+        let owners = &crate_membership["owners"];
+        assert!(!owners.as_object().unwrap().is_empty(), "{package}");
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
+        for target in manifest["test"].as_array().unwrap() {
+            if target.get("required-features").is_some() {
+                let name = target["name"].as_str().unwrap();
+                assert_eq!(
+                    owners[name], name,
+                    "{package}: feature gates stay on their original target"
+                );
+                assert_eq!(
+                    target["required-features"].as_array().unwrap(),
+                    &[toml::Value::String("postgres".into())]
+                );
+            }
+        }
+        for (name, owner) in owners.as_object().unwrap() {
+            let file = dir.join("tests").join(format!("{name}.rs"));
+            if owns_process_state(&std::fs::read_to_string(file).unwrap()) {
+                assert_eq!(
+                    owner, name,
+                    "{package}: {name} owns process state and must remain dedicated"
+                );
+            }
         }
     }
     // These callers address an exact unprefixed test name in their own
@@ -199,19 +231,85 @@ fn every_original_file_has_exactly_one_compiled_owner() {
         "the_build_floor_lives_once",
         "integration_packaging",
     ] {
-        assert_eq!(membership["owners"][name], name);
+        assert_eq!(membership["boss-testing"]["owners"][name], name);
     }
-    for (name, owner) in membership["owners"].as_object().unwrap() {
-        let file = repo_root()
-            .join("crates/core/boss-testing/tests")
-            .join(format!("{name}.rs"));
-        if owns_process_state(&std::fs::read_to_string(file).unwrap()) {
-            assert_eq!(
-                owner, name,
-                "{name} owns process state and must remain dedicated"
-            );
-        }
-    }
+}
+
+/// The records `gate.sh` derives for a reader test or a crate pin name a
+/// tests/ file's OWN target (`boss-jobs test:<file> <file>`). Once the
+/// file links into a group cargo has no target of that name, so the map
+/// must answer the group, which the runner then filters to `<file>::`
+/// (backlog 0ce148fc). Every boss-jobs file, through the reader's stdin.
+#[test]
+fn every_jobs_file_maps_to_the_target_that_links_it() {
+    use std::io::Write;
+    let out = read_membership(&repo_root());
+    assert!(out.status.success());
+    let membership: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let owners = membership["boss-jobs"]["owners"].as_object().unwrap();
+    let records: String = owners
+        .keys()
+        .map(|file| format!("boss-jobs test:{file} {file}\n"))
+        .collect();
+    let mut child = Command::new("python3")
+        .arg(repo_root().join(READER))
+        .current_dir(repo_root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Written from a thread of its own: the records and their answer are
+    // each near a pipe's buffer, and a full stdout pipe would stop the
+    // reader taking more stdin.
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(records.as_bytes()));
+    let mapped = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(mapped.status.success());
+    let lines: Vec<String> = String::from_utf8(mapped.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let want: Vec<String> = owners
+        .iter()
+        .map(|(file, owner)| format!("boss-jobs test:{} {file}", owner.as_str().unwrap()))
+        .collect();
+    assert_eq!(lines, want);
+    assert!(
+        lines.iter().any(|l| l.contains("test:group_")),
+        "some boss-jobs file maps into a group"
+    );
+}
+
+/// boss-jobs' plain (not `postgres`) test programs stay few (backlog
+/// 0ce148fc). One program per file made a boss-jobs source edit relink
+/// 285 of them, about 80% of a check lane's compile (run b6d2260e); the
+/// grouping left 42 — four groups and 38 files that cannot join one yet
+/// (each named with its reason in boss-jobs' Cargo.toml). A new plain
+/// file joins a group, so this bound moves only with a reason written
+/// beside the target it adds.
+#[test]
+fn the_jobs_plain_test_programs_stay_few() {
+    let manifest: toml::Value = toml::from_str(
+        &std::fs::read_to_string(repo_root().join("crates/core/boss-jobs/Cargo.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["package"]["autotests"].as_bool(),
+        Some(false),
+        "boss-jobs compiles only the targets it names"
+    );
+    let plain = manifest["test"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|target| target.get("required-features").is_none())
+        .count();
+    assert!(
+        plain <= 42,
+        "{plain} plain boss-jobs test programs exceed the bound of 42: put a new file in a tests/groups/<area>.rs"
+    );
 }
 
 #[test]

@@ -243,11 +243,12 @@ impl JobsAutoPark {
     /// A green's park intent is written between the frame's two answers
     /// ([`Self::bring_intent`]): once `test` is completed no launch can
     /// restamp it, so no overtaken green writes on the car. Intent the car
-    /// cannot take, and a green that brings a car none, are refused BEFORE
-    /// `test` is completed, for the same reason: the frame is still there
-    /// for the next launch. A bare green moved no car before this station
-    /// stood either, and returned here it would reach the dock without the
-    /// hold its item owes. A train's gate states no intent and needs none.
+    /// cannot take, intent for a packet that is no car, and a green that
+    /// brings a car none, are refused BEFORE `test` is completed, for the
+    /// same reason: the frame is still there for the next launch. A bare
+    /// green moved no car before this station stood either, and returned
+    /// here it would reach the dock without the hold its item owes. A
+    /// train's gate states no intent and needs none.
     async fn answer_frame(
         &self,
         run: &Value,
@@ -287,7 +288,8 @@ impl JobsAutoPark {
                     return self.frame_refused(gate_run, why, rule).await;
                 }
                 Brings::Intent(green) if answer.title == testing_frame::TEST => {
-                    let refused = unproven_refusal(Some(&packet), green.inputs)
+                    let refused = not_a_car(&packet)
+                        .or_else(|| unproven_refusal(Some(&packet), green.inputs))
                         .or_else(|| hold_write(&packet, green.inputs, None).err());
                     if let Some(why) = refused {
                         tracing::error!(rule = %rule, gate_run = %gate_run, "{why}");
@@ -446,12 +448,19 @@ impl JobsAutoPark {
     ///
     /// The editor goes first, as on a car this green finishes: a car that
     /// carries a receipt and no list is read as green before the rule.
+    ///
+    /// Only on a car, asked again here: `test` is completed at the step
+    /// door too, by a hand that never asked ([`not_a_car`]).
     async fn bring_intent(
         &self,
         car: &Value,
         green: &ParkingGreen<'_>,
         rule: &str,
     ) -> Result<(), HandlerError> {
+        if let Some(why) = not_a_car(car) {
+            tracing::error!(rule = %rule, gate_run = %green.gate_run, "{why}");
+            return Err(HandlerError::Permanent(why));
+        }
         let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
         let url = format!("{}/api/jobs/{id}", self.base());
         self.record_editor(car, &green.editor, rule).await?;
@@ -1455,6 +1464,22 @@ fn unproven_refusal(existing: Option<&Value>, inputs: &AutoParkInputs) -> Option
         format!(
             "auto-park: no car parked for {}: {why}\n\nThis green stays on its gate-run.",
             inputs.branch
+        )
+    })
+}
+
+/// PURE: why a green's park intent may NOT be written on the packet its
+/// Testing frame stands on: only a car keeps a receipt, a proof, editors
+/// and an item answer (backlog a6e43a56). `None` for a car.
+fn not_a_car(packet: &Value) -> Option<String> {
+    (packet["kind"] != CAR_KIND).then(|| {
+        format!(
+            "auto-park: packet {} is a {}, not a {CAR_KIND}, so this green's park intent was \
+             not written on it and its Testing frame still waits. At `test`: gate it again \
+             without the --park-* flags. At `judged`, where no launch can take the frame: \
+             answer that step by hand from the gate-run\n\nThis green stays on its gate-run.",
+            packet["id"].as_str().unwrap_or("(no id)"),
+            packet["kind"].as_str().unwrap_or("packet of no kind"),
         )
     })
 }
@@ -3554,6 +3579,56 @@ mod tests {
         assert!(legacy.patch.get("bundle_leaves").is_none());
     }
 
+    /// THE TRANSITION TO ALL ANSWERED (review fe7a7ddc on car 82cea0a5).
+    /// A car parked with `member` left is re-gated with both members
+    /// answered; the gate now stamps `park_bundle_leaves: []` for that
+    /// complete declaration, and the refresh must clear the displaced
+    /// leave rather than merge around it. The control: a legacy receipt
+    /// that says nothing about members leaves the car's leaves alone.
+    #[test]
+    fn a_regate_answering_every_member_clears_the_displaced_leave() {
+        let member = "ee7ef18b-92a5-40de-b0f9-75b75937992a";
+        let answered = "f82a6534-de44-4394-9ef8-0ba80fd59e7d";
+        let car = json!({ "metadata": {
+            car::ALSO_ANSWERS: [answered],
+            "bundle_leaves": [{ "member": member, "reason": "needs separate proof" }],
+        }});
+
+        let all_answered = gate_run(json!({
+            "park_summary": "s",
+            car::PARK_ALSO_ANSWERS: [answered, member],
+            "park_bundle_leaves": [],
+        }));
+        let all_answered = auto_park_inputs(&all_answered, &green_step_meta()).expect("parks");
+        let refreshed = refresh_patch(&car, &all_answered, "new green");
+        assert_eq!(
+            refreshed.patch["bundle_leaves"],
+            json!([]),
+            "{}",
+            refreshed.patch
+        );
+        assert_eq!(
+            refreshed.patch[car::ALSO_ANSWERS],
+            json!([answered, member]),
+            "{}",
+            refreshed.patch
+        );
+
+        let legacy = gate_run(json!({"park_summary": "s"}));
+        let legacy = auto_park_inputs(&legacy, &green_step_meta()).expect("parks");
+        let legacy = refresh_patch(&car, &legacy, "new green");
+        assert!(
+            legacy.patch.get("bundle_leaves").is_none(),
+            "{}",
+            legacy.patch
+        );
+        assert!(
+            legacy.patch.get(car::ALSO_ANSWERS).is_none(),
+            "{}",
+            legacy.patch
+        );
+    }
+
     /// IDEMPOTENT, AND NOTHING WRITTEN WHEN NOTHING WAS SAID. A re-gate
     /// restating the same edge writes nothing (the value was ref-checked
     /// when it was first stored), and a gate with no `--park-after` must
@@ -4184,6 +4259,99 @@ mod park_routes_its_item_tests {
     const ITEM: &str = "5942f205-0f0e-4a51-9a31-2f8f3b0b7a11";
     const CAR_ID: &str = "9442139b-1616-4b8d-8a7a-d1e34ff96486";
 
+    /// REVIEW d97889ce on car 82cea0a5, the blocking finding. `boss gate`
+    /// now stamps `park_bundle_leaves: []` on every car that names an
+    /// additional answer and leaves no member, so an ORDINARY car closing
+    /// two unbundled items carries the empty list. The reader before
+    /// d02adad5 judged any leaves key against the primary item and refused
+    /// "must have an approved bundle before declaring bundle leaves" even
+    /// for the empty list: a permanent park refusal after a green. The
+    /// reader the writer ships beside must park that car and record the
+    /// empty list, which is the statement that no member was left.
+    #[tokio::test]
+    async fn an_ordinary_two_item_cars_empty_leave_list_parks() {
+        use axum::{
+            Json, Router,
+            extract::Request,
+            http::{Method, StatusCode},
+            response::IntoResponse,
+        };
+
+        const RUN: &str = "7c2d1e3f-4a5b-4c6d-9e7f-8091a2b3c4d5";
+        const OTHER: &str = "8d3e2f4a-5b6c-4d7e-af80-91a2b3c4d5e6";
+
+        let patch = Arc::new(std::sync::Mutex::new(None));
+        let observed = patch.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let observed = observed.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                if method == Method::GET {
+                    let body = match path.as_str() {
+                        "/api/jobs" => json!({"total": 1, "data": [{
+                            "id": CAR_ID, "kind": "ship-a-change", "status": "open",
+                            "metadata": {"branch": "fix/x"},
+                            "steps": [
+                                {"spec_slug": "gate", "title": car::GATE, "status": "completed"},
+                                {"spec_slug": "review", "title": car::REVIEW, "status": "ready"},
+                            ],
+                        }]}),
+                        _ if path == format!("/api/jobs/{RUN}") => json!({"id": RUN, "metadata": {
+                            "branch": "fix/x", "sha": "deadbeef",
+                            "park_summary": "s", "park_excludes": "e",
+                            "park_test": "t", "park_verified": "v",
+                            "park_probe": "echo ok", "park_expect": "ok",
+                            "park_backlog_item": ITEM,
+                            "park_also_answers": [OTHER],
+                            "park_bundle_leaves": [],
+                        }}),
+                        _ if path == format!("/api/jobs/{ITEM}") => {
+                            json!({"id": ITEM, "metadata": {}, "steps": []})
+                        }
+                        _ if path == format!("/api/jobs/{OTHER}") => {
+                            json!({"id": OTHER, "metadata": {}, "steps": []})
+                        }
+                        _ => return StatusCode::NOT_FOUND.into_response(),
+                    };
+                    return Json(body).into_response();
+                }
+                if method == Method::PATCH && path == format!("/api/jobs/{CAR_ID}/metadata") {
+                    let bytes = axum::body::to_bytes(request.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    *observed.lock().unwrap() =
+                        Some(serde_json::from_slice::<Value>(&bytes).unwrap());
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h = JobsAutoPark::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = InvocationContext {
+            rule_name: "jobs.auto-park".into(),
+            triggering_event_id: "evt-green".into(),
+            triggering_topic: "step.done.gate-verdict".into(),
+            event_timestamp: None,
+            event_payload: json!({
+                "job_id": RUN, "step_id": "verdict", "kind": "gate-verdict",
+                "metadata": {
+                    "verdict": "green",
+                    "receipt": r#"{"verdict":"green","head":"deadbeef","mode":"full"}"#,
+                },
+            }),
+        };
+        let result = h.invoke(&[], &ctx).await;
+        server.abort();
+        result.expect("an ordinary two-item car with an empty leave list parks");
+        let patch = patch.lock().unwrap().take().expect("park refresh");
+        assert_eq!(patch.get("bundle_leaves"), Some(&json!([])), "{patch}");
+    }
+
     #[tokio::test]
     async fn a_green_refresh_applies_bundle_leaves_from_their_closing_parent() {
         use axum::{
@@ -4538,6 +4706,128 @@ mod park_routes_its_item_tests {
             );
             server.abort();
         }
+    }
+
+    /// REVIEW 2fb1cc7e on car 82cea0a5: a leave for a member of a bundle
+    /// parent the car closes as an ADDITIONAL answer. `boss gate` judges
+    /// it against that parent and accepts it; auto-park judged every leave
+    /// against the primary item alone, so the same green failed to park
+    /// with "must have an approved bundle". Both doors now judge each
+    /// closing parent with the leaves its bundle holds, and a leave no
+    /// closing parent holds is refused, naming the member.
+    #[tokio::test]
+    async fn a_secondary_bundle_parents_leave_parks_as_the_gate_judged_it() {
+        use axum::{
+            Json, Router,
+            extract::Request,
+            http::{Method, StatusCode},
+            response::IntoResponse,
+        };
+
+        const RUN: &str = "6b1c0d2e-3f4a-4b5c-8d6e-7f8091a2b3c4";
+        const PRIMARY: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        const PARENT: &str = "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
+        const ANSWERED: &str = "2c3d4e5f-6a7b-4c8d-ae9f-1a2b3c4d5e6f";
+        const LEFT: &str = "3d4e5f6a-7b8c-4d9e-bf0a-2b3c4d5e6f70";
+        const STRAY: &str = "4e5f6a7b-8c9d-4eaf-80b1-3c4d5e6f7081";
+
+        async fn park_with(left: &'static [&'static str]) -> (Result<(), String>, Vec<String>) {
+            let reads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = reads.clone();
+            let app = Router::new().fallback(move |request: Request| {
+                let seen = seen.clone();
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_string();
+                    if method == Method::GET {
+                        seen.lock().unwrap().push(path.clone());
+                    }
+                    if method == Method::GET && path == format!("/api/jobs/{RUN}") {
+                        return Json(json!({"id": RUN, "metadata": {
+                            "branch": "fix/x", "sha": "deadbeef",
+                            "park_summary": "s", "park_excludes": "e",
+                            "park_test": "t", "park_verified": "v",
+                            "park_probe": "echo ok", "park_expect": "ok",
+                            "park_backlog_item": PRIMARY,
+                            "park_also_answers": [PARENT, ANSWERED],
+                            "park_bundle_leaves": left.iter().map(|member| json!({"member": member, "reason": "left on purpose"})).collect::<Vec<_>>(),
+                        }}))
+                        .into_response();
+                    }
+                    if method == Method::GET && path == format!("/api/jobs/{PRIMARY}") {
+                        return Json(json!({"id": PRIMARY, "kind": "backlog-item",
+                            "status": "open", "metadata": {}}))
+                        .into_response();
+                    }
+                    if method == Method::GET && path == format!("/api/jobs/{PARENT}") {
+                        return Json(json!({"id": PARENT, "kind": "backlog-item",
+                            "status": "open",
+                            "metadata": {"bundle": {"members": [ANSWERED, LEFT]}}}))
+                        .into_response();
+                    }
+                    if method == Method::GET && path == format!("/api/jobs/{ANSWERED}") {
+                        return Json(json!({"id": ANSWERED, "kind": "backlog-item",
+                            "status": "open", "metadata": {"bundled_into": PARENT}}))
+                        .into_response();
+                    }
+                    if method == Method::GET && path == "/api/jobs" {
+                        return Json(json!({"total": 0, "data": []})).into_response();
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let h = JobsAutoPark::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                Arc::new(boss_core::platform_owner::Fixed("emp-owner".into())),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let ctx = InvocationContext {
+                rule_name: "jobs.auto-park".into(),
+                triggering_event_id: "evt-green".into(),
+                triggering_topic: "step.done.gate-verdict".into(),
+                event_timestamp: None,
+                event_payload: json!({
+                    "job_id": RUN, "step_id": "verdict", "kind": "gate-verdict",
+                    "metadata": {
+                        "verdict": "green",
+                        "receipt": r#"{"verdict":"green","head":"deadbeef","mode":"full"}"#,
+                    },
+                }),
+            };
+            let out = h
+                .invoke(&[], &ctx)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            server.abort();
+            let reads = reads.lock().unwrap().clone();
+            (out, reads)
+        }
+
+        // The leave the gate accepted: its parent is a secondary answer.
+        let (out, reads) = park_with(&[LEFT]).await;
+        if let Err(why) = &out {
+            assert!(
+                !why.contains("bundle"),
+                "auto-park must judge the leave as the gate did, against the parent whose \
+                 bundle holds it: {why}"
+            );
+        }
+        assert!(
+            reads.contains(&format!("/api/jobs/{PARENT}")),
+            "the secondary bundle parent is read and judged: {reads:?}"
+        );
+
+        // A leave no closing parent holds is refused beside a complete
+        // declaration, and the refusal
+        // names the member, as the gate's does.
+        let (out, _) = park_with(&[LEFT, STRAY]).await;
+        let why = out.expect_err("a leave of a non-member must not park");
+        assert!(
+            why.contains(STRAY),
+            "the refusal names the stray member: {why}"
+        );
     }
 
     /// THE WRITE. Parking a car that names an un-triaged item completes

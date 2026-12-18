@@ -47,6 +47,7 @@ pub mod car_supersede;
 pub mod car_unland;
 pub mod changes_alarm_retirement;
 pub mod channels;
+pub mod check_request;
 pub mod claims_console;
 mod company_outcome;
 pub use company_outcome::{

@@ -1555,6 +1555,8 @@ fn pair_steps(spec: &WorkflowSpec, steps: &[Step]) -> Vec<Option<usize>> {
 
 /// Build the predicate-evaluation payload for a Job's current state:
 /// `{ subject, job: { metadata }, steps: { <slug>: { done, metadata } } }`.
+/// `job` is what the caller says the packet carries: a station frame's
+/// steps read more of it than the packet's own ([`frame_view`]).
 /// `steps` is keyed by each `StepSpec.title` slug and read through
 /// `pairing`, so the value under a slug is that slug's step — see
 /// [`pair_steps`] for why reading it positionally was a defect.
@@ -1568,7 +1570,7 @@ fn build_context(
     steps: &[Step],
     pairing: &[Option<usize>],
     subject: &Subject,
-    job_metadata: &serde_json::Value,
+    job: &serde_json::Value,
 ) -> serde_json::Value {
     let mut steps_obj = serde_json::Map::new();
     for (i, spec_step) in spec.steps.iter().enumerate() {
@@ -1585,7 +1587,7 @@ fn build_context(
     }
     serde_json::json!({
         "subject": serde_json::to_value(subject).unwrap_or(serde_json::Value::Null),
-        "job": { "metadata": job_metadata },
+        "job": job,
         "steps": serde_json::Value::Object(steps_obj),
     })
 }
@@ -1709,7 +1711,47 @@ pub fn reevaluate(
         );
     }
 
-    advance(spec, steps, &pairing, subject, job_metadata)
+    advance(spec, steps, &pairing, subject, &packet_view(job_metadata))
+}
+
+/// What a packet's own steps read of it: its metadata.
+fn packet_view(job_metadata: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "metadata": job_metadata })
+}
+
+/// WHAT A STATION FRAME'S STEPS READ OF THEIR PACKET (backlog 4d416279):
+/// its metadata, and two facts the record already holds, so no step has
+/// to be completed by anyone to repeat them.
+///
+/// - `job.returned.station` and `job.returned.outcome`: the last station
+///   to return into this frame, or the return that was routed here
+///   ([`crate::station_frames::StationFrame::last_return`]). A parent's
+///   terminal needs it. A marker is completed as soon as it is ready, so
+///   one that waited only on the parent's own steps would return the
+///   parent while its child stood open; a station's route completes a
+///   terminal only when its `ready_when` holds.
+/// - `job.unheld`: no open step of the packet carries a `hold`, as a held
+///   car's `review` does. A released hold is written
+///   `false` and reads as none ([`crate::stranded::marked`]).
+///
+/// An absent fact is false, so each is named for the side that lets a
+/// packet go: read where it is not given, it holds. It is not given to
+/// the packet's OWN protocol, nor to a frame's steps while its admission
+/// makes them, before the frame's first readiness pass.
+fn frame_view(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    steps: &[Step],
+) -> serde_json::Value {
+    let unheld = !steps.iter().any(|step| {
+        !matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
+            && crate::stranded::marked(&step.metadata, "hold").is_some()
+    });
+    serde_json::json!({
+        "metadata": job.metadata,
+        "returned": frame.last_return,
+        "unheld": unheld,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1773,7 +1815,8 @@ pub fn reevaluate_station_frame(
     if let Some(index) = pairing.iter().position(Option::is_none) {
         return Err(FrameReadinessError::StepIdentity(admitted.step_ids[index]));
     }
-    Ok(advance(spec, steps, &pairing, &job.subject, &job.metadata))
+    let view = frame_view(job, frame, steps);
+    Ok(advance(spec, steps, &pairing, &job.subject, &view))
 }
 
 /// The engine's own fixpoint, with no report of the shape it ran over:
@@ -1785,11 +1828,11 @@ fn advance(
     steps: &mut [Step],
     pairing: &[Option<usize>],
     subject: &Subject,
-    job_metadata: &serde_json::Value,
+    job: &serde_json::Value,
 ) -> Vec<usize> {
     let mut changed = Vec::new();
     loop {
-        let ctx = build_context(spec, steps, pairing, subject, job_metadata);
+        let ctx = build_context(spec, steps, pairing, subject, job);
         let mut moved = false;
         for (i, spec_step) in spec.steps.iter().enumerate() {
             let Some(j) = pairing.get(i).copied().flatten() else {
@@ -1842,18 +1885,24 @@ pub fn moves_owed(
 ) -> Vec<OwedMove> {
     let pairing = pair_steps(spec, steps);
     let mut judged = steps.to_vec();
-    advance(spec, &mut judged, &pairing, subject, job_metadata)
-        .into_iter()
-        .map(|step| OwedMove {
-            step,
-            to: judged[step].status,
-            ready_when: pairing
-                .iter()
-                .position(|p| *p == Some(step))
-                .map(|i| spec.steps[i].ready_when.clone())
-                .unwrap_or_default(),
-        })
-        .collect()
+    advance(
+        spec,
+        &mut judged,
+        &pairing,
+        subject,
+        &packet_view(job_metadata),
+    )
+    .into_iter()
+    .map(|step| OwedMove {
+        step,
+        to: judged[step].status,
+        ready_when: pairing
+            .iter()
+            .position(|p| *p == Some(step))
+            .map(|i| spec.steps[i].ready_when.clone())
+            .unwrap_or_default(),
+    })
+    .collect()
 }
 
 /// What a packet's protocol says about ONE of its steps, read against
@@ -1894,7 +1943,7 @@ pub fn read_step(
     else {
         return ProtocolReading::Unpaired;
     };
-    let ctx = build_context(spec, steps, &pairing, subject, job_metadata);
+    let ctx = build_context(spec, steps, &pairing, subject, &packet_view(job_metadata));
     let ready_when = spec_step.ready_when.clone();
     match eval_ready_when(&ready_when, &ctx) {
         Some(true) => ProtocolReading::Holds { ready_when },
@@ -7246,6 +7295,7 @@ mod tests {
                 step_ids: frame_steps.iter().map(|step| step.id).collect(),
             },
             returned: None,
+            last_return: None,
         };
         other_steps[0].status = StepStatus::Completed;
         other_steps[0].metadata = serde_json::json!({ "outcome": "rejected" });
@@ -7279,6 +7329,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A packet is held by an OPEN step that says so (backlog 4d416279):
+    /// a released hold is written `false`, and a finished step holds
+    /// nothing.
+    #[test]
+    fn a_frame_reads_a_hold_only_from_an_open_step() {
+        let (job, _, frame, mut steps) = frame_fixture();
+        let unheld = |steps: &[Step]| frame_view(&job, &frame, steps)["unheld"] == true;
+        assert!(unheld(&steps));
+        steps[1].metadata = serde_json::json!({ "hold": "waits for its review" });
+        assert!(!unheld(&steps));
+        steps[1].status = StepStatus::Completed;
+        assert!(unheld(&steps));
+        steps[1].status = StepStatus::Ready;
+        steps[1].metadata = serde_json::json!({ "hold": false });
+        assert!(unheld(&steps));
     }
 
     #[test]

@@ -202,19 +202,7 @@ async fn earlier_giver(
     fact: &ProjectedFact,
 ) -> Result<Option<Uuid>, LedgerError> {
     for rule in rules.giving(&fact.fact_kind) {
-        let path: Vec<String> = rule
-            .source_id_path
-            .split('/')
-            .skip(1)
-            .map(|key| key.replace("~1", "/").replace("~0", "~"))
-            .collect();
-        // A top-level key is asked for by `->>`, which the log's
-        // expression indexes answer (job_id, id); `#>>` reads every event
-        // of the kind, 134,147 for step.done.task on 2026-12-16.
-        let (at, key) = match path.as_slice() {
-            [key] => ("payload->>$2[1]", std::slice::from_ref(key)),
-            keys => ("payload #>> $2", keys),
-        };
+        let (at, key) = rule.source_id_sql();
         let rows: Vec<LoggedRow> = sqlx::query_as(&format!(
             "SELECT event_id, timestamp, source, kind, payload FROM audit_log \
              WHERE kind = $1 AND {at} = $3 \
@@ -222,7 +210,7 @@ async fn earlier_giver(
              ORDER BY id"
         ))
         .bind(&rule.event_kind)
-        .bind(key)
+        .bind(key.as_slice())
         .bind(&fact.source_id)
         .bind(event_id)
         .fetch_all(&mut **tx)

@@ -4,6 +4,6 @@
     "email": "boss-reader@forge.invalid",
     "repo": "david/boss",
     "permission": "read",
-    "holds": "the forge token root on boss-gcp fetches its own tree with (rule broker-rotates-the-boss-gcp-root-tree-token)"
+    "holds": "the forge token root on boss-gcp fetches its own tree with (rule broker-rotates-the-boss-gcp-root-tree-token), and the token every gate clones with, Secret boss-dev/forge-read (rule broker-rotates-the-forge-read-token)"
   }
 ]

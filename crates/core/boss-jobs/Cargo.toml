@@ -3,6 +3,12 @@ name = "boss-jobs"
 description = "Job coordination primitive — universal cross-team work tracking"
 version.workspace = true
 edition.workspace = true
+# Cargo compiles only the test targets named below (backlog 0ce148fc). One
+# program per tests/ file made every boss-jobs source edit relink 285 of
+# them — about 80% of a check lane's compile, measured on run b6d2260e —
+# so the plain files link as four area groups (tests/groups/), and
+# infra/gate-runner/test-targets.py refuses a file no target owns.
+autotests = false
 
 [[bin]]
 name = "boss-jobs-api"
@@ -59,6 +65,10 @@ name = "a_claim_ends_held_for_resources"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_close_refused_for_good_asks_for_no_resend"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_cars_builder_cannot_claim_its_review"
 required-features = ["postgres"]
 
@@ -99,9 +109,6 @@ required-features = ["postgres"]
 [[test]]
 name = "a_per_step_claim_records_the_station_its_step_is_queued_at"
 required-features = ["postgres"]
-
-[[test]]
-name = "claims_console_http"
 
 [[test]]
 name = "flow_resource_claims"
@@ -535,6 +542,10 @@ name = "a_release_lifts_only_the_hold_it_read_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_returned_claim_is_one_fenced_commit_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_legacy_alias_reservation_is_corrected_once_pg"
 required-features = ["postgres"]
 
@@ -743,6 +754,10 @@ name = "a_rebuild_replays_the_retired_move_correction_kinds_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_log_of_priority_words_rebuilds_to_the_served_numbers_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "the_health_reads_the_schema_ledger_pg"
 required-features = ["postgres"]
 
@@ -797,3 +812,153 @@ required-features = ["postgres"]
 [[test]]
 name = "the_runs_own_agent_ends_it_on_recorded_evidence"
 required-features = ["postgres"]
+
+# THE GROUPS (backlog 0ce148fc). Each file stays a module of its own, so a
+# test's name gains its file as a prefix (`a_x::its_test`) and nothing
+# else changes; the set of names before and after is the car's evidence.
+# Measured on run b6d2260e: 255 plain files built as one program in 30 s
+# and ran in 80 s at two test threads, against 299 s to relink only 95 of
+# them after a source edit. Every file behind `postgres` above keeps its
+# own target for now, as boss-testing's do.
+[[test]]
+name = "group_doors"
+path = "tests/groups/doors.rs"
+
+[[test]]
+name = "group_packets"
+path = "tests/groups/packets.rs"
+
+[[test]]
+name = "group_protocols"
+path = "tests/groups/protocols.rs"
+
+[[test]]
+name = "group_stations"
+path = "tests/groups/stations.rs"
+
+# Declared pins keep their own program: the gate runs a pin's whole
+# binary, and test-targets.py refuses a group mixing pins with tests.
+[[test]]
+name = "platform_bundle_pools"
+
+[[test]]
+name = "request_latency_shutdown"
+
+[[test]]
+name = "the_claims_history_fixtures_never_take_the_production_budget"
+
+[[test]]
+name = "the_jobs_binary_owns_its_role_refresh"
+
+# Process state: these set environment variables every test in their
+# process reads (integration_packaging.rs holds such a file dedicated).
+[[test]]
+name = "a_sim_header_alone_opens_no_door"
+
+[[test]]
+name = "the_cluster_key_set_follows_no_ambient_proxy"
+
+# Failed inside a group on run b6d2260e. The snapshot test re-runs its own
+# binary for one exact test path (boss_testing::reexec), which a group's
+# module prefix changes. The tenant walk builds a reqwest client that reads
+# the ambient proxy, which the_cluster_key_set_follows_no_ambient_proxy
+# sets process-wide — a likely cause, not yet shown, so it stays apart.
+[[test]]
+name = "a_flow_snapshot_does_not_reenter_its_lock"
+
+[[test]]
+name = "the_tenant_walk_writes_step_metadata_through_the_merge_door"
+
+# Each declares modules (`mod`, `#[path]`) or inner attributes (`#![`) of
+# its own, or names `crate::`, which a group would resolve against the
+# group rather than the file. The grouping measured on run b6d2260e left
+# them out, so moving one into a group is a later car's, not this one's.
+[[test]]
+name = "a_completion_that_changes_nothing_it_was_judged_on_still_completes"
+
+[[test]]
+name = "a_forged_presence_header_cannot_complete_a_presence_required_step"
+
+[[test]]
+name = "a_forged_presence_header_writes_no_presence_stamp"
+
+[[test]]
+name = "a_genuine_ticket_for_another_step_or_person_is_not_presence"
+
+[[test]]
+name = "a_genuine_ticket_still_stamps_presence_and_completes"
+
+[[test]]
+name = "a_guarded_admission_is_one_jobs_transaction"
+
+[[test]]
+name = "a_jobs_api_without_the_key_grants_presence_to_nothing"
+
+[[test]]
+name = "a_lost_gate_handback_sent_twice_is_one_item"
+
+[[test]]
+name = "a_presence_ticket_cannot_complete_a_step_while_the_same_put_retitles_it"
+
+[[test]]
+name = "a_presence_ticket_cannot_complete_a_step_while_the_same_put_rewrites_its_plan"
+
+[[test]]
+name = "a_presence_ticket_cannot_skip_the_step_it_was_minted_for"
+
+[[test]]
+name = "a_presence_ticket_stamps_its_step_once"
+
+[[test]]
+name = "a_ticket_signed_with_another_key_is_refused"
+
+[[test]]
+name = "an_expired_ticket_is_refused"
+
+[[test]]
+name = "an_unverifiable_presence_header_is_refused_even_where_a_session_would_do"
+
+[[test]]
+name = "browser_qualification_boundary"
+
+[[test]]
+name = "estate_comparison_http"
+
+[[test]]
+name = "first_step_record_http"
+
+[[test]]
+name = "only_the_signer_writes_an_ops_request_decision"
+
+[[test]]
+name = "platform_bundle_prepare_a_deposit_key"
+
+[[test]]
+name = "platform_step_plugins_bundle"
+
+[[test]]
+name = "re_sending_a_ticket_to_the_sign_off_door_does_not_re_stamp"
+
+[[test]]
+name = "station_boot_log"
+
+[[test]]
+name = "station_boot_quarantine"
+
+[[test]]
+name = "step_claim_cas"
+
+[[test]]
+name = "the_agent_role_door_says_what_it_would_judge_and_keeps_the_storage_error_in_the_log"
+
+[[test]]
+name = "the_evidence_only_completion_is_refused_at_the_door"
+
+[[test]]
+name = "the_login_door_mounts_the_agent_role_word_the_pod_mounts"
+
+[[test]]
+name = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http"
+
+[[test]]
+name = "yard_status_http"

@@ -11,7 +11,7 @@ use boss_jobs::build_pool_runner::{
 use boss_jobs::build_pool_settle::{Served, ServedSettle};
 use boss_jobs::build_pool_store::FileJournalStore;
 use boss_jobs::station_feed::FeedReading;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -169,6 +169,9 @@ impl Observe for Seen<'_> {
     }
     fn reserved_robots(&mut self) -> Option<usize> {
         self.read(reserved)
+    }
+    fn resend_interval(&mut self) -> Result<TimeDelta, String> {
+        boss_jobs::build_pool_observe::resend_interval(&self.world.stations())
     }
     fn now(&mut self) -> DateTime<Utc> {
         now()

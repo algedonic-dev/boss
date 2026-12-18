@@ -14,9 +14,28 @@
 #                                               NAMED
 #   refused {reason}  — the gate judged nothing about the change and said
 #                       why (a disk floor, a lint that could not answer,
-#                       a stalled drive): an outcome of its own, never a
+#                       a stalled drive), or the intake returned it before
+#                       any gate started: an outcome of its own, never a
 #                       red, so the parent strikes no car for it
 #   lost    {reason}  — the environment died before it said anything
+#
+# IT EXTENDS THE DEFAULT ADMISSION PROTOCOL (design 187ab077 D1 and D4,
+# backlog 631e65d8), as marshal-a-car does: the first five steps are the
+# default's duties, by the default's own titles, kinds, fields and order
+# (infra/platform/station-protocols/default-station-admission.toml), and
+# the test follows. `test` waits for an intake that admitted the change,
+# so a change that should not be tested takes no bay, and `boss gate`
+# refuses to launch one whose intake is unfinished
+# (boss_jobs::testing_frame::waits_on_intake).
+#
+# WHO SAYS WHY (design 79a93644 Q1, David 2026-12-16). `unjudged` is the
+# one producer of `return_output.reason`, and normally the gate-run fills
+# it. A change the intake returned has no gate-run, so its
+# `intake_return` names where the reason was recorded, and the station's
+# own return machinery copies it, with who decided and when
+# (boss_jobs::station_returns::intake_answer). Only before a gate starts:
+# once one has, its result is the only reason there is. The reason of an
+# ADMITTED change stays on the frame.
 #
 # `failed` IS NOT ALWAYS `red` (review 5ac22fdd F1). gate-run records
 # beside the word whether the change or the equipment failed
@@ -64,7 +83,9 @@
 # gate-run and both come back with the same four words, so neither this
 # protocol nor its contract names a lane.
 #
-# EVERY WORK STEP IS A HAND-OFF, NEVER A PLACE. Each is fulfilled by the
+# FROM `test` ON, EVERY WORK STEP IS A HAND-OFF, NEVER A PLACE. The duties
+# before it are this station's own work, so each names `at` = gates' id:
+# no gate-run stands yet to count beside them. The rest are fulfilled by the
 # gate-run the runner executes, which is the machine's work order and the
 # one packet that takes a bay. A step that stood here by `at`, or through
 # its owner, would put the car in the gates queue beside its own gate-run
@@ -97,6 +118,12 @@
 # only while that stamp, the branch and the tested commit agree
 # (boss_jobs::testing_frame).
 #
+# A LOST GATE IS LAUNCHED ONCE MORE BY THE CONDUCTOR, as a car's own gate
+# is (boss_jobs::lost_gate). `lost` is answered and returned like every
+# other outcome; when the parent sends the change back here, the relaunch
+# takes the new frame's `test` step once its intake opens it, and a second
+# loss on the commit is handed to an agent. A change sent elsewhere is not gated again.
+#
 # A pop is refused while a value this station returned stands edited on
 # the packet, so a green never stands beside a red's checks (d3893154).
 #
@@ -104,11 +131,9 @@
 # row admits nothing on deploy, and gate-run, its runner and receipts,
 # and ship-a-change's own `gate` step are what test every car and train,
 # unchanged. Still to build, in order:
-#   1. the machine relaunch of a lost gate, which takes over only a car's
-#      own `gate` step;
-#   2. Engineering's routing of the four outcomes, then a ship-a-change
+#   1. Engineering's routing of the four outcomes, then a ship-a-change
 #      version that goes to the station instead of its `gate` step;
-#   3. gate-run's own owner, engineering today, and the assembled-train
+#   2. gate-run's own owner, engineering today, and the assembled-train
 #      lane with forge CI.
 #
 # `reason` IS ADMISSION'S NAME TOO (marshal-a-car's `refused`), so a packet
@@ -137,8 +162,87 @@ label = "Test a change"
 category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
-description = "The Testing station's admission protocol: a gate-run tests the change, and the frame returns green with its receipt, verdict and tested commit, red naming the checks the change failed, or refused or lost with the reason nothing was judged, for the parent station to route."
+description = "The Testing station's admission protocol: a gate-run tests the change, and the frame returns green with its receipt, verdict and tested commit, red naming the checks the change failed, or refused or lost with the reason nothing was judged, for the parent station to route. The default admission duties run first, and a change they stop returns refused with their reason before any gate starts."
 metadata = { owner = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "green", required_fields = ["return_output.receipt", "return_output.verdict", "return_output.sha"] }, { outcome = "red", required_fields = ["return_output.receipt", "return_output.verdict", "return_output.failed-checks"] }, { outcome = "refused", required_fields = ["return_output.reason"] }, { outcome = "lost", required_fields = ["return_output.reason"] }] }, packet_outputs = [{ step = "test", field = "verdict", packet_field = "return_output.verdict" }, { step = "judged", field = "receipt", packet_field = "return_output.receipt" }, { step = "judged", field = "sha", packet_field = "return_output.sha" }, { step = "name-failures", field = "failed_checks", packet_field = "return_output.failed-checks" }, { step = "unjudged", field = "reason", packet_field = "return_output.reason" }] }
+
+# Duty 1 of the default.
+[[workflow.step]]
+title = "belongs-here"
+kind = "task"
+ready_when = "true"
+title_template = "Decide whether the packet belongs here"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Decide whether Testing tests this packet: a single change or an assembled train, naming in `metadata.branch` a branch that is pushed and not yet on main. Record `disposition`, and in `reason` what decided it; for not-here, name the station whose work it is (`boss-api GET /api/stations`)." }
+fields = [
+  { name = "disposition", field_type = "here|not-here", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
+
+# Duty 2. It names the match and folds nothing.
+[[workflow.step]]
+title = "find-duplicate"
+kind = "task"
+ready_when = 'steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "here"'
+title_template = "Check for a matching open packet"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Compare this change with every open car and train, paging until the rows you hold equal `.total`: a duplicate carries the same branch, or the same change under another name. A repeat visit of this packet is not one. Record `disposition`, and in `evidence` the total you read and the near matches you ruled out; for duplicate, the id of the packet it matches. The older packet is the one that stays." }
+fields = [
+  { name = "disposition", field_type = "unique|duplicate", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+# Duty 3. BOSS writes its finding on this step, by this step's title. The
+# tag kinds are declared for backlog items, so for a car or a train the
+# finding holds its priority and says the tags were not judged.
+[[workflow.step]]
+title = "check-priority-and-tags"
+kind = "task"
+ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "unique"'
+title_template = "Check priority and required tags"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority and, for a kind that declares tag kinds, those it lacks (`absent`) or carries with an unknown value (`unregistered`). A kind that declares none reads `not-declared-for-kind`, which is no lack. It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+fields = [
+  { name = "disposition", field_type = "present|missing", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+# Duty 4. Testing assembles nothing: the conductor builds a train from the
+# cars at the dock, and a train arrives here already assembled.
+[[workflow.step]]
+title = "consider-bundle"
+kind = "task"
+ready_when = 'steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "present"'
+title_template = "Check for related ready packets to bundle"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Record `disposition`: bundle for an assembled train, single for a change tested alone. In `evidence` name the cars the train carries, or any open change this one can only pass beside. Testing tests what arrives and assembles nothing itself." }
+fields = [
+  { name = "disposition", field_type = "single|bundle", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+# Duty 5. A change a duty stopped is returned whichever word is recorded
+# here, as the default's own outcomes read it.
+[[workflow.step]]
+title = "record-return"
+kind = "task"
+ready_when = '''
+(steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "not-here")
+OR (steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "duplicate")
+OR (steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "missing")
+OR steps.consider-bundle.done
+'''
+title_template = "Record the admission or return reason"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Record `admit` when every duty before this one passed, and the change waits for its gate. Record `return` when one of them stopped it. In `reason` name the duty that decided it and what it found: for a return, BOSS copies this text to the packet as why it was refused." }
+fields = [
+  { name = "disposition", field_type = "admit|return", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
 
 # The verdict words are gate-run's own, less `withdrawn`, held equal to
 # its enum by
@@ -151,7 +255,7 @@ metadata = { owner = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", department = "it", 
 [[workflow.step]]
 title = "test"
 kind = "task"
-ready_when = "true"
+ready_when = 'steps.record-return.done AND steps.consider-bundle.done AND steps.record-return.metadata.disposition = "admit"'
 title_template = "Tested by its gate"
 authority_role = "platform-admin"
 metadata_defaults = { fulfilled_by = "gate-run", procedure = "Answered by the gate-run that tests this change, never by hand. `verdict` is that gate-run's own word, and `equipment_fault` and `product_defect` are the facts it recorded beside it, each copied when it is there. A withdrawn run judged nothing and does not complete this step; the next run does." }
@@ -164,7 +268,7 @@ fields = [
 # A gate that judged leaves its receipt and the commit it tested, green
 # or red alike. It judged when it is green with no failure fact beside
 # it, or failed with a product defect; `unjudged` below is every other
-# way `test` can be done, so one of the two always opens.
+# way `test` can be done, so one of the two always opens once it is.
 [[workflow.step]]
 title = "judged"
 kind = "task"
@@ -190,13 +294,17 @@ fields = [
   { name = "failed_checks", field_type = "non-empty-string", required = true },
 ]
 
+# The one producer of the packet's `reason`: see WHO SAYS WHY above.
 [[workflow.step]]
 title = "unjudged"
 kind = "task"
-ready_when = 'steps.test.done AND (steps.test.metadata.verdict = "refused" OR steps.test.metadata.verdict = "lost" OR (steps.test.metadata.verdict = "failed" AND NOT (steps.test.metadata.product_defect.entries >= 0)) OR (steps.test.metadata.verdict = "green" AND (steps.test.metadata.product_defect.entries >= 0 OR steps.test.metadata.equipment_fault.kind > "")))'
+ready_when = '''
+(steps.record-return.done AND (NOT steps.consider-bundle.done OR steps.record-return.metadata.disposition = "return"))
+OR (steps.test.done AND (steps.test.metadata.verdict = "refused" OR steps.test.metadata.verdict = "lost" OR (steps.test.metadata.verdict = "failed" AND NOT (steps.test.metadata.product_defect.entries >= 0)) OR (steps.test.metadata.verdict = "green" AND (steps.test.metadata.product_defect.entries >= 0 OR steps.test.metadata.equipment_fault.kind > ""))))
+'''
 title_template = "Say why it was not judged"
 authority_role = "platform-admin"
-metadata_defaults = { fulfilled_by = "gate-run", procedure = "`reason` is why the gate judged nothing about this change: the `why` of the equipment fault it recorded, which for a refusal quotes its `refused_because`, or that a green's record holds a failure beside it." }
+metadata_defaults = { fulfilled_by = "gate-run", intake_return = { step = "record-return", field = "reason" }, procedure = "`reason` is why the gate judged nothing about this change: for one the intake returned, the reason `record-return` recorded, copied by the station; otherwise the `why` of the equipment fault it recorded, which for a refusal quotes its `refused_because`, or that a green's record holds a failure beside it." }
 fields = [
   { name = "reason", field_type = "non-empty-string", required = true },
 ]
@@ -220,8 +328,8 @@ terminal = { outcome = "red" }
 [[workflow.step]]
 title = "refused"
 kind = "outcome"
-ready_when = 'steps.unjudged.done AND steps.test.done AND steps.test.metadata.verdict != "lost"'
-title_template = "The gate judged nothing about the change"
+ready_when = 'steps.unjudged.done AND NOT (steps.test.done AND steps.test.metadata.verdict = "lost")'
+title_template = "Nothing was judged about the change"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "refused" }
 

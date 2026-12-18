@@ -19,9 +19,10 @@
 /// so the Needs-You board and My Day would have read as failed whole the
 /// day it landed; `departments/department.ts` refused the row; and
 /// `receiving.ts` and `it/tree/station-floor.ts` read a number as none.
-/// Every reader here now takes the number or a stored word, a word reads
-/// as the number it migrates to (D6), and so today's wire ranks, counts
-/// and prints exactly as it did.
+/// Every reader here now takes the number or a stored word, and a word
+/// reads as the number it migrates to (D6). Since 2026-12-13 every read
+/// serves the number, so the four old words print as `Critical 900`,
+/// `Critical 800`, `Standard 200` and `Standard 100`.
 ///
 /// THE REGISTRY LIVES TWICE. The web cannot reach the Rust reader, so the
 /// stored words in drain order (`PRIORITY_WORDS`), the number each
@@ -37,11 +38,11 @@ export const PRIORITY_MAX = 1000;
 
 export const PRIORITY_WORDS = ['emergency', 'urgent', 'standard', 'scheduled'] as const;
 
-/// A priority word as a packet stores it today.
+/// A priority word as a packet was served before 2026-12-13.
 export type PriorityWord = (typeof PRIORITY_WORDS)[number];
 
-/// A priority as a read serves it: the stored word today, the number
-/// once the next car lands (D1).
+/// A priority as a read serves it: the number (D1), or the word an older
+/// server sends during a roll.
 export type Priority = PriorityWord | number;
 
 /// The number each stored word migrates to (D6), in `PRIORITY_WORDS` order.
@@ -102,9 +103,9 @@ export function escalates(p: unknown): boolean {
   return priorityBand(p)?.escalates === true;
 }
 
-/// Is `p` the ordinary priority a surface does not call out? On today's
-/// wire, the standard word alone, with `scheduled` below it still shown;
-/// for a number, its band is Standard.
+/// Is `p` the ordinary priority a surface does not call out? For the
+/// number every read serves, its band is Standard, so a scheduled chore
+/// at 100 is not called out; for a word, the standard word alone.
 export function isStandard(p: unknown): boolean {
   return typeof p === 'number' ? priorityBand(p)?.name === 'standard' : p === 'standard';
 }

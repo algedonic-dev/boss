@@ -107,12 +107,15 @@ read_declared() {
     D_MAC_LIST=()
 }
 
+# read_allowed [<command that stops the listeners>...]: the live paths hand
+# it one, run once before a read is tried again (79c1ca1b).
 read_allowed() {
     local error_file header="" rc=0
     local -a argv=(python3 -I "$HERE/netboot-allow.py")
     D_MACS=""
     D_MAC_LIST=()
     ALLOW_DOWN_REASON=""
+    ALLOW_READS=""
     if [ -n "${NETBOOT_JOIN_SOURCE:-}" ]; then
         argv+=(--fixture "$NETBOOT_JOIN_SOURCE")
     else
@@ -128,6 +131,7 @@ read_allowed() {
         . "$HERE/../lib/secret-header.sh"
         machine_token_header header "$BOSS_JOBS_URL/api/workflows/join-a-node" || header=""
         argv+=(--base "$BOSS_JOBS_URL" --reader "$(sor_reader_header 'automation:netboot-allow')" --machine-header "$header")
+        [ "$#" -eq 0 ] || argv+=(--before-retry "$@")
     fi
     if ! error_file="$(mktemp)"; then
         ALLOW_DOWN_REASON='down: cannot retain the allowlist read diagnostic; answering nobody'
@@ -139,6 +143,8 @@ read_allowed() {
     if [ "$rc" -ne 0 ]; then
         D_MACS=""
         ALLOW_DOWN_REASON="down: $(cat "$error_file")"
+    else
+        ALLOW_READS="$(sed -n 's/^netboot: \(allowlist read in .*\)$/, \1/p' "$error_file")"
     fi
     rm -f -- "$error_file"
     [ -z "$D_MACS" ] || read -r -a D_MAC_LIST <<<"$D_MACS"
@@ -452,6 +458,16 @@ pause_listeners() {
     done
 }
 
+# One stop for both, the command read_allowed takes. Every path after the
+# read starts the two again, on whichever list it then installs.
+stop_listeners_argv() {
+    local u
+    STOP_LISTENERS=("$systemctl" stop)
+    for u in $NETBOOT_DAEMONS; do
+        STOP_LISTENERS+=("forge-netboot-$u.service")
+    done
+}
+
 listener_start_order() {
     # BindsTo stops DHCP when HTTP restarts. Start in the reverse of the
     # safe stop order, or the last restart takes down the first listener.
@@ -493,7 +509,8 @@ ensure_locked() {
     fi
 
     local dhcp_changed=0 http_changed=0 base f u server_sha
-    read_allowed
+    stop_listeners_argv
+    read_allowed "${STOP_LISTENERS[@]}"
     base="http://$addr:$NETBOOT_HTTP_PORT"
     install -d -m 0755 -- "$root/tftp"
     for f in ipxe.efi undionly.kpxe; do
@@ -571,7 +588,7 @@ allow_summary() {
         echo "$ME: $ALLOW_DOWN_REASON — answering nobody;$states" >&2
         return 1
     fi
-    run_summary_field netboot "serving Talos $D_VERSION schematic ${D_SCHEMATIC:0:12} at $base/boot.ipxe, answering ${#D_MAC_LIST[@]} protected packet MAC(s);$states"
+    run_summary_field netboot "serving Talos $D_VERSION schematic ${D_SCHEMATIC:0:12} at $base/boot.ipxe, answering ${#D_MAC_LIST[@]} protected packet MAC(s)$ALLOW_READS;$states"
     echo "$ME: serving Talos $D_VERSION at $base/boot.ipxe to ${#D_MAC_LIST[@]} protected packet MAC(s): ${D_MACS:-none} —$states"
 }
 
@@ -583,7 +600,8 @@ allow_locked() {
         || netboot_down 'ensure has not installed the verified image server and daemons'
     grep -Fx "NETBOOT_PREFIX=$(served_prefix)" "$root/serve.env" >/dev/null \
         || netboot_down 'the installed image generation differs from this refresh; waiting for converge'
-    read_allowed
+    stop_listeners_argv
+    read_allowed "${STOP_LISTENERS[@]}"
     put dhcp_changed place_text "$root/dnsmasq.conf" 0644 "$(render_dnsmasq "$addr" "$root/tftp" "$base/boot.ipxe")
 "
     put http_changed place_text "$root/boot.ipxe" 0644 "$(render_ipxe "$base")

@@ -122,10 +122,19 @@ class ArtifactContract(unittest.TestCase):
             controller = importlib.util.module_from_spec(loader)
             sys.modules[loader.name] = controller
             loader.loader.exec_module(controller)
-            native = json.loads((source / "infra/dev/tests/fixtures/defaulted-dev-job.json").read_text())
-            self.assertTrue(controller.native_job_matches(native))
-            native["spec"]["activeDeadlineSeconds"] = 999999
-            self.assertFalse(controller.native_job_matches(native))
+            # Each declaration form with its own bootstrap, and neither with
+            # the other's (a6d995ae, review 7fe93840).
+            forms = [json.loads((source / "infra/dev/tests/fixtures" / name).read_text())
+                     for name in ("defaulted-dev-job.json", "defaulted-dev-job-shared-tmp.json")]
+            command = lambda job: job["spec"]["template"]["spec"]["initContainers"][0]["command"]
+            for native, other in (forms, forms[::-1]):
+                self.assertTrue(controller.native_job_matches(native))
+                crossed = json.loads(json.dumps(native))
+                command(crossed)[2] = command(other)[2]
+                self.assertFalse(controller.native_job_matches(crossed))
+                late = json.loads(json.dumps(native))
+                late["spec"]["activeDeadlineSeconds"] = 999999
+                self.assertFalse(controller.native_job_matches(late))
 
     def test_existing_generation_refuses_a_linked_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

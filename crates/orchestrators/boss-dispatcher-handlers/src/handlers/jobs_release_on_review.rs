@@ -11,6 +11,11 @@
 //! person, and every check the release rests on is a read of the record.
 //! So the record's own verdict now moves the car.
 //!
+//! When the pinned protocol declares a separate Release, the passing
+//! verdict asks the transfer door instead (design e35dc601 Q1). Review
+//! closes and Release inherits the brakes in one commit. A reservation
+//! or operator stop still holds the car after the transfer.
+//!
 //! THE DOOR DECIDES, NEVER THIS HANDLER. Fired on `jobs.job.updated` of an
 //! agent-run whose `review` names a car (`boss review` writes it through
 //! the job merge door), this handler asks `POST /api/jobs/{car}/release`
@@ -567,54 +572,66 @@ impl JobsReleaseOnReview {
         };
         let car_id = str_at(car, "/id");
         let review = str_at(run, "/id");
+        let transfer = car_release::separate_release_step(car).is_some();
+        if transfer
+            && (str_at(run, "/metadata/review/verdict") != car_release::RELEASE
+                || str_at(step, "/status") != "active")
+        {
+            // CHANGES stays with the repair rule. A verdict cannot close
+            // a Review until its own dispatched claim is active.
+            return Ok(());
+        }
         if let Some(why) = not_the_dispatched_reviewer(car, review) {
             return self.record_refusal(ctx, car, step, review, &why).await;
         }
-        // The verdict must postdate the hold it would lift (review
-        // 3af8f7e2 N2), read off the car's own history.
         let base = self.jobs_base.trim_end_matches('/');
-        let events_url = format!("{base}/api/jobs/{car_id}/events?limit={EVENTS_LIMIT}");
-        let resp = self
-            .client
-            .get(&events_url)
-            .header("x-boss-user", dispatcher_reader_header())
-            .header("x-sim-origin", sim_origin_value())
-            .send()
-            .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {events_url}: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let said = format!(
-                "the car's history could not be read (GET {events_url} returned {status}: \
-                 {text}), so the release rule cannot tell the verdict came after the hold"
-            );
-            if refuses_for_good(status) {
-                return Err(self.record_permanent(ctx, car, step, review, said).await);
+        let (door, body) = if transfer {
+            // Transferring a stop conserves it and cannot release the car.
+            ("review-transfer", json!({ "review": review }))
+        } else {
+            // The verdict must postdate the hold it would lift (review
+            // 3af8f7e2 N2), read off the car's own history.
+            let events_url = format!("{base}/api/jobs/{car_id}/events?limit={EVENTS_LIMIT}");
+            let resp = self
+                .client
+                .get(&events_url)
+                .header("x-boss-user", dispatcher_reader_header())
+                .header("x-sim-origin", sim_origin_value())
+                .send()
+                .await
+                .map_err(|e| HandlerError::Downstream(format!("GET {events_url}: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let said = format!(
+                    "the car's history could not be read (GET {events_url} returned {status}: \
+                     {text}), so the release rule cannot tell the verdict came after the hold"
+                );
+                if refuses_for_good(status) {
+                    return Err(self.record_permanent(ctx, car, step, review, said).await);
+                }
+                return Err(HandlerError::Downstream(said));
             }
-            return Err(HandlerError::Downstream(said));
-        }
-        let events: Json = resp
-            .json()
-            .await
-            .map_err(|e| HandlerError::Downstream(format!("GET {events_url} is not JSON: {e}")))?;
-        if let Some(why) = not_after_the_hold(car, run, &events, step) {
-            return self.record_refusal(ctx, car, step, review, &why).await;
-        }
+            let events: Json = resp.json().await.map_err(|e| {
+                HandlerError::Downstream(format!("GET {events_url} is not JSON: {e}"))
+            })?;
+            if let Some(why) = not_after_the_hold(car, run, &events, step) {
+                return self.record_refusal(ctx, car, step, review, &why).await;
+            }
+            (
+                "release",
+                json!({ "review": review, "hold": car_release::JudgedHold::of(car) }),
+            )
+        };
         let run = review;
-
-        // The ask names the hold this firing judged, as it read the car
-        // (review 792b871a N1): the door lifts that hold or nothing, so a
-        // hold rewritten since this read — a person's `boss hold` keeps
-        // `hold_sha` — is refused rather than lifted on this verdict.
-        let url = format!("{base}/api/jobs/{car_id}/release");
+        let url = format!("{base}/api/jobs/{car_id}/{door}");
         let resp = self
             .client
             .post(&url)
             .header("content-type", "application/json")
             .header("x-boss-user", dispatcher_actor_header(&ctx.rule_name))
             .header("x-sim-origin", sim_origin_value())
-            .json(&json!({ "review": run, "hold": car_release::JudgedHold::of(car) }))
+            .json(&body)
             .send()
             .await
             .map_err(|e| HandlerError::Downstream(format!("POST {url}: {e}")))?;
@@ -622,7 +639,7 @@ impl JobsReleaseOnReview {
         let text = resp.text().await.unwrap_or_default();
         if status.is_success() {
             tracing::info!(rule = %ctx.rule_name, car = car_id, review = run,
-                "jobs.release_on_review: released the car on its reviewer's verdict");
+                door, "jobs.release_on_review: applied the reviewer verdict");
             return Ok(());
         }
         if status == reqwest::StatusCode::CONFLICT {
@@ -637,13 +654,12 @@ impl JobsReleaseOnReview {
             };
             let Some(step) = held_review(&now) else {
                 tracing::info!(rule = %ctx.rule_name, car = car_id, review = run,
-                    "jobs.release_on_review: the door refused, and nothing holds the car now \
-                     (a racing firing released it); nothing to record");
+                    "jobs.release_on_review: the door refused after Review stopped carrying its hold");
                 return Ok(());
             };
             return self.record_refusal(ctx, &now, step, run, &text).await;
         }
-        let said = format!("the release door answered {status}: {text}");
+        let said = format!("the {door} door answered {status}: {text}");
         if refuses_for_good(status) {
             return Err(self.record_permanent(ctx, car, step, run, said).await);
         }
@@ -920,6 +936,11 @@ mod tests {
                         }
                         return axum::Json((*history).clone()).into_response();
                     }
+                    if method == Method::POST && uri.path() == format!("{car_path}/review-transfer")
+                    {
+                        return axum::Json(json!({"receipt": {"review": parsed["review"]}}))
+                            .into_response();
+                    }
                     if method == Method::POST && uri.path() == format!("{car_path}/release") {
                         if let Some(status) = door {
                             return (status, "the door answered so").into_response();
@@ -991,6 +1012,8 @@ mod tests {
     }
 
     const POST_RELEASE: &str = "POST /api/jobs/c0ffee00-0000-4000-8000-000000000000/release";
+    const POST_TRANSFER: &str =
+        "POST /api/jobs/c0ffee00-0000-4000-8000-000000000000/review-transfer";
     const PATCH_REVIEW: &str = "PATCH /api/jobs/c0ffee00-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000003/metadata";
 
     async fn fire(api: &Api, payload: Json) -> Result<(), HandlerError> {
@@ -1010,6 +1033,29 @@ mod tests {
     }
 
     const GET_CAR: &str = "GET /api/jobs/c0ffee00-0000-4000-8000-000000000000";
+
+    #[tokio::test]
+    async fn a_phased_passing_review_asks_to_transfer_even_with_a_stop() {
+        for verdict in ["release", "changes"] {
+            let mut car = held_car(json!({"operator_stop": true}));
+            car["steps"].as_array_mut().unwrap().push(json!({
+                "spec_slug": "release", "status": "pending"
+            }));
+            let run = run(REVIEWER, H1, verdict);
+            let api = api(car, run.clone(), None).await;
+            fire(&api, run).await.unwrap();
+            if verdict == "release" {
+                assert_eq!(api.requests(), vec![GET_CAR, POST_TRANSFER]);
+                assert_eq!(
+                    api.sent(POST_TRANSFER),
+                    vec![(json!({"review": REVIEWER}), format!("rule:{RULE}"))]
+                );
+            } else {
+                assert_eq!(api.requests(), vec![GET_CAR]);
+            }
+            assert_eq!(api.review_md()["operator_stop"], true);
+        }
+    }
     const GET_REVIEWER: &str = "GET /api/jobs/5eed5eed-0000-4000-8000-000000000000";
 
     /// The refusal the door gave, as recorded on the review step.

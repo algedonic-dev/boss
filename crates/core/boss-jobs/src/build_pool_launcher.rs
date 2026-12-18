@@ -36,13 +36,42 @@
 //! stops this launcher, across a restart too, until it is shown on the
 //! account's served record ([`crate::build_pool_limit`]).
 //!
-//! WHAT IT DOES NOT DO. It signals nothing and bounds nothing: a robot
-//! that never ends is reported running. A process the CLI moved into
-//! another process group is not seen, as `boss dispatch --launch` does
-//! not see one (dispatch_launch.rs, NOT DONE HERE). After a pod is
-//! replaced, nor is a process that closed the lock it inherited and
-//! outlived both the shell and its command. A robot runs as the
-//! launcher's own Unix account and could write these files itself.
+//! DEADLINE ([`Deadline`]). The runner supplies its configured bound and
+//! grace in seconds (the factory loop's `FACTORY_TURN_TIMEOUT` and its
+//! `timeout --kill-after=60`), and the start records both. On release the
+//! shell starts a deadline watcher in its process group, covering the pull
+//! and the turn together. The watcher travels with the robot across a
+//! launcher restart. It stays while the shell or its commands keep its
+//! pipe open: a line written to the pipe does not end the watch, only the
+//! last writer closing it (review 1a5eb039 F3). Of the signals sent to
+//! the group, KILL, 32 and 33 end the watcher and the deadline with it,
+//! and STOP suspends it; it ignores every other one that would (review
+//! 4c21d97f A3). 32 and 33 are glibc's own, and its shell cannot ignore
+//! them for itself (review 4c392ab6 F1). At the deadline it marks the
+//! start [`TIMED_OUT`], tells its group to stop (TERM), and stops it
+//! (KILL) once the grace is out or every writer has closed the pipe.
+//!
+//! A process that leaves the group is outside the deadline's reach. If it
+//! kept the robot's lock its start reads alive until it ends, whether the
+//! turn was killed or wrote its exit status (A1); if it did not, its start
+//! reads ended while it runs (F1). Node v20 and Bun 1.3, which the two
+//! CLIs run on, were measured on 2026-12-17 closing an inherited
+//! descriptor in every command they spawn, so a CLI's tool command in a
+//! session of its own is the second kind: the grace is the CLI's chance to
+//! stop it, and nothing here sees it if the CLI does not.
+//! Pod replacement also relies on live processes retaining the inherited
+//! lock. A robot runs as the launcher's own Unix account and could write
+//! these files itself.
+//!
+//! A LIMIT THAT CANNOT BE READ. A killed turn's output is still read for
+//! the account's limit (review 1a5eb039 F2). Past [`MAX_TURN_BYTES`] it is
+//! not, and that is never "no limit": a turn its deadline stopped ends
+//! timed out with the limit unread (review 4c21d97f A2), one that exited
+//! by itself ends [`Ending::LimitUnread`], and the runner is told
+//! [`AccountLimit::Unread`] of both. One killed any other way stays
+//! unknown and holds its attempt. A robot still alive is asked the same
+//! before another starts: what it has printed is the account's limit
+//! whatever still holds its lock (review 4c392ab6 F3).
 //!
 //! INERT. A launcher is opened only for a [`Runner`], which the runner
 //! file's `switch` column alone makes, and every row ships `off`. The
@@ -51,7 +80,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -64,8 +94,8 @@ use uuid::Uuid;
 
 use crate::build_pool_limit::Recorded;
 use crate::build_pool_plan::PoolIdentity;
-use crate::build_pool_runner::{Cli, Launch, RobotCommand, RobotExit, Runner};
-use crate::operating_rules::{ProviderLimitPattern, SeatLimitWordings};
+use crate::build_pool_runner::{AccountLimit, Cli, Launch, RobotCommand, RobotExit, Runner};
+use crate::operating_rules::{MAX_TURN_BYTES, ProviderLimitPattern, SeatLimitWordings};
 
 const LEDGER: &str = "ledger.json";
 const LOCK: &str = "ledger.lock";
@@ -83,23 +113,50 @@ const BRIEF: &str = "brief";
 const PULL_EXIT: &str = "pull.exit";
 const TURN_OUT: &str = "turn.out";
 const TURN_EXIT: &str = "turn.exit";
+/// The bound the watcher stopped the robot at, written before it did.
+const TIMED_OUT: &str = "timed-out";
 
 /// What releases [`WRAPPER`].
 const RELEASE: &[u8] = b"go\n";
 
-/// The robot's leader: wait for the release, pull, then run the turn on
-/// the brief. `$1` is the start's directory, `$2` how many words the pull
-/// is; the pull's and the turn's words follow. Each status is one line
-/// written whole, and a status that cannot be written runs nothing more.
-/// A pull that answered with no brief runs no turn (an empty station
-/// exits 0 and prints nothing), as infra/dev/factory-loop.sh does. It is
-/// given the locked [`ALIVE`] as its error output, the one way to hand it
-/// on without unsafe code, and moves it where both commands inherit it.
+/// The robot's leader waits for release, starts the deadline watcher,
+/// pulls, then runs the turn. It is given the locked [`ALIVE`] as its
+/// error output, the one way to hand it on without unsafe code, and
+/// moves it where the commands inherit it. The watcher's pipe writer
+/// is inherited too, so losing the leader alone does not disarm it.
+/// `$1` names the start's directory, `$2` is the pull's word count, `$3`
+/// the bound and `$4` the grace, in seconds. The pull's and the turn's
+/// words follow. `closed` answers whether every writer closed its pipe
+/// within `$1` seconds, reading past any line written to it. The watcher
+/// ignores every signal that would end or stop it and can be ignored, the
+/// real-time ones (34 to 64) included. KILL and STOP cannot be, and bash
+/// cannot ignore 32 and 33: `trap` takes them and glibc keeps them.
 const WRAPPER: &str = r#"exec 9>&2 2>/dev/null
 IFS= read -r go && [ "$go" = go ] || exit 0
 exec </dev/null
-dir=$1 words=$2
-shift 2
+dir=$1 words=$2 seconds=$3 grace=$4
+shift 4
+exec 8> >(
+    trap '' HUP INT QUIT ILL TRAP ABRT BUS FPE USR1 SEGV USR2 PIPE ALRM TERM \
+        STKFLT TSTP TTIN TTOU XCPU XFSZ VTALRM PROF IO PWR SYS {34..64}
+    closed() {
+        local end=$((SECONDS + $1)) left=$1 line
+        while [ "$left" -gt 0 ]; do
+            IFS= read -r -t "$left" line
+            case $? in
+            0) left=$((end - SECONDS)) ;;
+            1) return 0 ;;
+            *) return 1 ;;
+            esac
+        done
+        return 1
+    }
+    closed "$seconds" && exit 0
+    printf '%s\n' "$seconds" >"$dir/timed-out"
+    kill -TERM -- 0
+    closed "$grace"
+    kill -KILL -- 0
+) || exit 1
 "${@:1:words}" >"$dir/brief" 2>"$dir/pull.err"
 code=$?
 printf '%s\n' "$code" >"$dir/pull.exit" || exit 1
@@ -108,6 +165,20 @@ printf '%s\n' "$code" >"$dir/pull.exit" || exit 1
 code=$?
 printf '%s\n' "$code" >"$dir/turn.exit"
 "#;
+
+/// How long a robot may run, and how long it is given to stop once told.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Deadline {
+    /// The pull and the turn together, in seconds (the factory loop's
+    /// `FACTORY_TURN_TIMEOUT`).
+    pub seconds: NonZeroU64,
+    /// From TERM to KILL, in seconds (the factory loop's `timeout
+    /// --kill-after=60`): the CLI's chance to stop its own commands.
+    pub grace: u64,
+}
+
+/// The longest [`Deadline`] part the watcher's shell is trusted to keep.
+pub const MAX_DEADLINE_SECONDS: u64 = u32::MAX as u64;
 
 /// Whose robots the ledger holds.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -137,6 +208,10 @@ struct Start {
     /// Names only: a value may be a secret.
     env_names: Vec<String>,
     at: DateTime<Utc>,
+    /// The bound its watcher was given (review 1a5eb039 F4). `None` on a
+    /// start recorded before the launcher wrote one.
+    #[serde(default)]
+    deadline: Option<Deadline>,
 }
 
 /// The process that leads a robot, told apart from a later one under the
@@ -163,14 +238,63 @@ pub enum Ending {
     /// The pull exited `code`, so no turn was started.
     PullFailed { code: i32 },
     /// The CLI said the account is at its limit. `resets` are the reset
-    /// clauses it printed, as it printed them.
-    Limited { code: i32, resets: Vec<String> },
-    /// The turn exited `code` with no limit named, or (`None`) the robot
-    /// is gone and left no exit status: it was killed.
+    /// clauses it printed, as it printed them. `code` is `None` when the
+    /// turn was killed and wrote no exit status.
+    Limited {
+        code: Option<i32>,
+        resets: Vec<String>,
+    },
+    /// The deadline of `seconds` stopped it, and its output named no
+    /// limit, or was too long to read for one: `limit_unread` says so.
+    TimedOut {
+        seconds: u64,
+        /// Why it is not known whether the account reached its limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_unread: Option<String>,
+    },
+    /// The turn exited `code` after printing more than is read for the
+    /// account's limit: `why` says so. It has ended, and whether the
+    /// account reached its limit is not known.
+    LimitUnread { code: i32, why: String },
+    /// The turn exited `code` with no limit named, or (`None`) its
+    /// recorded process is gone without an exit status, a limit or its
+    /// deadline's mark. The launcher may have stopped between recording
+    /// that process and releasing it.
     Crashed { code: Option<i32> },
-    /// The launcher stopped before it released the robot, which then ran
-    /// nothing.
+    /// No process was recorded, so the launcher never released the robot.
     NeverReleased,
+}
+
+impl Ending {
+    /// What it says of the account's limit, for the runner. No arm is a
+    /// default: an ending added later must say.
+    fn limit(&self) -> AccountLimit {
+        match self {
+            Self::Limited { .. } => AccountLimit::Reached,
+            Self::LimitUnread { .. }
+            | Self::TimedOut {
+                limit_unread: Some(_),
+                ..
+            } => AccountLimit::Unread,
+            Self::Finished
+            | Self::NoBrief
+            | Self::PullFailed { .. }
+            | Self::TimedOut {
+                limit_unread: None, ..
+            }
+            | Self::Crashed { .. }
+            | Self::NeverReleased => AccountLimit::NotNamed,
+        }
+    }
+}
+
+/// What a turn's output says of the account's limit.
+enum TurnLimit {
+    /// It names the limit, with the reset clauses it printed.
+    Reached(Vec<String>),
+    NotNamed,
+    /// It is past [`MAX_TURN_BYTES`], so it was not read: why, in words.
+    Oversized(String),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -188,9 +312,9 @@ pub enum RobotState {
         ending: Ending,
         at: DateTime<Utc>,
     },
-    /// Its leader cannot be seen running, and something it started can:
-    /// its lock is held, or its process group is not empty. It ends when
-    /// that does.
+    /// Its leader wrote its exit status or cannot be seen running, and
+    /// something it started can: its lock is held, or its process group is
+    /// not empty. It ends when that does.
     Alive {
         why: String,
     },
@@ -237,6 +361,7 @@ pub struct RobotLauncher {
     /// Where a robot's two commands run.
     checkout: PathBuf,
     limits: ProviderLimitPattern,
+    deadline: Deadline,
     /// The robots this process started, held to be reaped.
     children: Vec<Child>,
     /// Exits seen and not yet handed to [`Launch::exited`].
@@ -266,13 +391,24 @@ impl RobotLauncher {
 
     /// `runner`'s launcher over the ledger [`RobotLauncher::create`]
     /// started in `dir`. `checkout` is where its robots run, and
-    /// `wordings` the limit rule the caller read.
+    /// `wordings` the limit rule the caller read. `deadline` is the
+    /// caller's configured bound for a new robot.
     pub fn open(
         dir: &Path,
         runner: &Runner,
         checkout: &Path,
         wordings: SeatLimitWordings,
+        deadline: Deadline,
     ) -> Result<Self, String> {
+        // bash refuses a `read -t` past its own range, and the watcher
+        // would end at once and stop nothing (review 1a5eb039 F5).
+        if deadline.seconds.get() > MAX_DEADLINE_SECONDS || deadline.grace > MAX_DEADLINE_SECONDS {
+            return Err(format!(
+                "a deadline of {} s with {} s of grace is no bound: a robot's watcher keeps at \
+                 most {MAX_DEADLINE_SECONDS} s of each",
+                deadline.seconds, deadline.grace
+            ));
+        }
         let launcher = Self {
             dir: dir.into(),
             owner: Owner::of(runner.row().identity()),
@@ -281,6 +417,7 @@ impl RobotLauncher {
                 Cli::Codex => wordings.codex,
                 Cli::Claude => wordings.claude,
             },
+            deadline,
             children: Vec::new(),
             exits: Vec::new(),
             told: BTreeSet::new(),
@@ -350,16 +487,15 @@ impl RobotLauncher {
                 request: request.map(|start| start.request),
                 state,
             };
-            if let RobotState::Ended { at, .. } = robot.state {
-                let limited = robot.limited().is_some();
+            if let RobotState::Ended { ending, at } = &robot.state {
                 if self.told.insert((attempt, start)) {
                     self.exits.push(RobotExit {
                         attempt,
-                        limited,
-                        at,
+                        limit: ending.limit(),
+                        at: *at,
                     });
                 }
-                if !limited {
+                if robot.limited().is_none() {
                     self.retire(attempt, start)?;
                 }
             }
@@ -373,6 +509,14 @@ impl RobotLauncher {
             return Ok(RobotState::Ended { ending, at });
         }
         let ending = match self.written(dir)? {
+            // A command the turn left behind may hold the lock still, and
+            // its attempt must not start again beside it. The exit status
+            // keeps until the lock is let go (review 4c21d97f A1).
+            Some(_) if !let_go(dir)? => {
+                return Ok(RobotState::Alive {
+                    why: "it wrote its exit status, and its robot's lock is still held".into(),
+                });
+            }
             Some(ending) => ending,
             None => match read::<Process>(dir, PROCESS)? {
                 None => Ending::NeverReleased,
@@ -382,7 +526,10 @@ impl RobotLauncher {
                     Life::Lost(why) => return Ok(RobotState::Lost { why }),
                     // It may have written its exit and gone since the
                     // read above.
-                    Life::Gone => self.written(dir)?.unwrap_or(Ending::Crashed { code: None }),
+                    Life::Gone => match self.written(dir)? {
+                        Some(ending) => ending,
+                        None => self.killed(dir)?,
+                    },
                 },
             },
         };
@@ -399,7 +546,7 @@ impl RobotLauncher {
 
     /// The ending the robot's own exit statuses say, once they do.
     fn written(&self, dir: &Path) -> Result<Option<Ending>, String> {
-        let Some(pull) = exit_code(&dir.join(PULL_EXIT))? else {
+        let Some(pull) = number(&dir.join(PULL_EXIT))? else {
             return Ok(None);
         };
         if pull != 0 {
@@ -413,19 +560,101 @@ impl RobotLauncher {
         if printed == 0 {
             return Ok(Some(Ending::NoBrief));
         }
-        let Some(code) = exit_code(&dir.join(TURN_EXIT))? else {
+        let Some(code) = number(&dir.join(TURN_EXIT))? else {
             return Ok(None);
         };
-        // Unread output is not "no limit": the robot stays unknown, and
-        // its attempt held, until the output reads.
         let output = dir.join(TURN_OUT);
-        let (limited, resets) = File::open(&output)
-            .and_then(|file| self.limits.evidence(BufReader::new(file), code != 0))
+        let said = self
+            .turn_limit(dir, code != 0)?
+            .ok_or_else(|| format!("{} is missing beside its exit status", output.display()))?;
+        Ok(Some(match said {
+            TurnLimit::Reached(resets) => Ending::Limited {
+                code: Some(code),
+                resets,
+            },
+            // Unread output is not "no limit", so the ending says which.
+            // The turn is over all the same, and its attempt may go on.
+            TurnLimit::Oversized(why) => Ending::LimitUnread { code, why },
+            TurnLimit::NotNamed if code == 0 => Ending::Finished,
+            TurnLimit::NotNamed => Ending::Crashed { code: Some(code) },
+        }))
+    }
+
+    /// The ending of a robot gone without the exit status of the command
+    /// it was on: killed, by its deadline or otherwise. A limit its turn
+    /// printed is the account's whether or not the turn lived to exit
+    /// (review 1a5eb039 F2), as the factory loop reads a turn its timeout
+    /// killed. Output too long to read never reads shorter, so it does not
+    /// hold a start the deadline is known to have stopped: that ending says
+    /// the limit is unread (review 4c21d97f A2).
+    fn killed(&self, dir: &Path) -> Result<Ending, String> {
+        let said = self.turn_limit(dir, true)?;
+        let timed_out = number(&dir.join(TIMED_OUT))?;
+        Ok(match (said, timed_out) {
+            (Some(TurnLimit::Reached(resets)), _) => Ending::Limited { code: None, resets },
+            (Some(TurnLimit::Oversized(why)), None) => return Err(why),
+            (Some(TurnLimit::Oversized(why)), Some(seconds)) => Ending::TimedOut {
+                seconds,
+                limit_unread: Some(why),
+            },
+            (_, Some(seconds)) => Ending::TimedOut {
+                seconds,
+                limit_unread: None,
+            },
+            (_, None) => Ending::Crashed { code: None },
+        })
+    }
+
+    /// What a robot still alive already says of the account's limit: what
+    /// it would end on, were nothing of it left. A CLI that outlived its
+    /// leader is read as a killed one, so its last lines may name a limit
+    /// it does not have; that lasts until it ends, which its deadline
+    /// bounds while it stays in the group.
+    fn limit_so_far(&self, dir: &Path) -> Result<AccountLimit, String> {
+        let ending = match self.written(dir)? {
+            Some(ending) => ending,
+            None => self.killed(dir)?,
+        };
+        Ok(ending.limit())
+    }
+
+    /// What the turn's output says of the account's limit; `None` when the
+    /// turn never started, so wrote none. Output that cannot be read is an
+    /// error, never "no limit".
+    fn turn_limit(&self, dir: &Path, turn_failed: bool) -> Result<Option<TurnLimit>, String> {
+        let output = dir.join(TURN_OUT);
+        let file = match File::open(&output) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed("opening", &output, &error)),
+        };
+        let oversized = || {
+            TurnLimit::Oversized(format!(
+                "{TURN_OUT} exceeds the limit classifier's input bound of {MAX_TURN_BYTES} \
+                 bytes, so whether it names the account's limit could not be read"
+            ))
+        };
+        if file
+            .metadata()
+            .map_err(|error| failed("reading", &output, &error))?
+            .len()
+            > MAX_TURN_BYTES
+        {
+            return Ok(Some(oversized()));
+        }
+        // Bound the read even if the file grows after the size check.
+        // The extra byte lets an output exactly at the bound pass.
+        let mut input = file.take(MAX_TURN_BYTES + 1);
+        let (limited, resets) = self
+            .limits
+            .evidence(BufReader::new(&mut input), turn_failed)
             .map_err(|error| failed("reading", &output, &error))?;
-        Ok(Some(match (limited, code) {
-            (true, code) => Ending::Limited { code, resets },
-            (false, 0) => Ending::Finished,
-            (false, code) => Ending::Crashed { code: Some(code) },
+        Ok(Some(if input.limit() == 0 {
+            oversized()
+        } else if limited {
+            TurnLimit::Reached(resets)
+        } else {
+            TurnLimit::NotNamed
         }))
     }
 
@@ -438,7 +667,7 @@ impl RobotLauncher {
 
     /// Read the active and retired starts under one ledger lock. An end in
     /// the retired directory says nothing about a later start that may live.
-    fn all_ended(&mut self, attempt: u64, request: Uuid) -> Result<Option<u32>, String> {
+    fn all_ended(&mut self, attempt: u64, request: Uuid) -> Result<u32, String> {
         let _lock = Lock::take(&self.dir, false)?;
         let mut last = None;
         for robot in self
@@ -446,11 +675,27 @@ impl RobotLauncher {
             .into_iter()
             .filter(|robot| robot.attempt == attempt)
         {
+            if robot.request != Some(request) {
+                let why = if robot.request.is_some() {
+                    "names another request"
+                } else {
+                    "has no readable start.json"
+                };
+                return Err(format!("robot start {} {why}", robot.start));
+            }
             match robot.state {
-                RobotState::Ended { .. } if robot.request == Some(request) => {
-                    last = last.max(Some(robot.start));
+                RobotState::Ended { .. } => last = last.max(Some(robot.start)),
+                RobotState::Running(_) => {
+                    return Err(format!("robot start {} is running", robot.start));
                 }
-                _ => return Ok(None),
+                RobotState::Alive { why }
+                | RobotState::Lost { why }
+                | RobotState::Unknown { why } => {
+                    return Err(format!(
+                        "robot start {} has no recorded end: {why}",
+                        robot.start
+                    ));
+                }
             }
         }
         let retired = self.dir.join(ENDED);
@@ -459,18 +704,19 @@ impl RobotLauncher {
                 continue;
             }
             let dir = retired.join(name(attempt, start));
-            let recorded: Option<Start> = read(&dir, START)?;
-            let ending: Option<Ended> = read(&dir, ENDING)?;
-            match (recorded, ending) {
-                (Some(recorded), Some(_))
-                    if recorded.attempt == attempt && recorded.request == request =>
-                {
-                    last = last.max(Some(start));
-                }
-                _ => return Ok(None),
+            let recorded: Start = read(&dir, START)?
+                .ok_or_else(|| format!("retired robot start {start} has no start.json"))?;
+            if recorded.attempt != attempt || recorded.request != request {
+                return Err(format!(
+                    "retired robot start {start} names another attempt or request"
+                ));
             }
+            if read::<Ended>(&dir, ENDING)?.is_none() {
+                return Err(format!("retired robot start {start} has no recorded end"));
+            }
+            last = last.max(Some(start));
         }
-        Ok(last)
+        last.ok_or_else(|| "the launcher has no recorded start for this attempt".into())
     }
 
     /// Why `robot` may not start, or which start of its attempt it is.
@@ -492,6 +738,33 @@ impl RobotLauncher {
                     "{} reached its limit in attempt {} (seen {at}), and that is not recorded yet",
                     self.owner.account, seen.attempt
                 ));
+            }
+            // A robot whose turn met the limit and that something it left
+            // keeps alive is not ended yet, so it cannot be recorded; the
+            // account is at its limit all the same, whether the turn
+            // exited or was killed (review 4c392ab6 F3). One that cannot
+            // be read for a limit does not say there is none.
+            if let RobotState::Alive { why } = &seen.state {
+                let dir = self.dir.join(ROBOTS).join(name(seen.attempt, seen.start));
+                let unread = match self.limit_so_far(&dir) {
+                    Ok(AccountLimit::NotNamed) => None,
+                    Ok(AccountLimit::Reached) => {
+                        return Err(format!(
+                            "{} reached its limit in attempt {}, and that robot is still alive: \
+                             {why}",
+                            self.owner.account, seen.attempt
+                        ));
+                    }
+                    Ok(AccountLimit::Unread) => Some("its output is too long to read".into()),
+                    Err(error) => Some(error),
+                };
+                if let Some(unread) = unread {
+                    return Err(format!(
+                        "whether {} is at its limit cannot be told from attempt {}'s robot \
+                         ({unread}), and that robot is still alive: {why}",
+                        self.owner.account, seen.attempt
+                    ));
+                }
             }
             if seen.attempt != robot.attempt && seen.request != Some(robot.request) {
                 continue;
@@ -569,6 +842,7 @@ impl Launch for RobotLauncher {
                 run: robot.run.clone(),
                 env_names: environment.iter().map(|(name, _)| name.clone()).collect(),
                 at: boss_clock_client::wall_now(),
+                deadline: Some(self.deadline),
             },
         )?;
         let alive = hold(&dir)?;
@@ -576,6 +850,8 @@ impl Launch for RobotLauncher {
             .args(["-c", WRAPPER, "boss-pool-robot"])
             .arg(&dir)
             .arg(robot.pull.len().to_string())
+            .arg(self.deadline.seconds.get().to_string())
+            .arg(self.deadline.grace.to_string())
             .args(&robot.pull)
             .args(&robot.run)
             .env_clear()
@@ -624,7 +900,11 @@ impl Launch for RobotLauncher {
     }
 
     fn known_ended(&mut self, attempt: u64, request: Uuid) -> Option<u32> {
-        self.all_ended(attempt, request).ok().flatten()
+        self.end_evidence(attempt, request).ok()
+    }
+
+    fn end_evidence(&mut self, attempt: u64, request: Uuid) -> Result<u32, String> {
+        self.all_ended(attempt, request)
     }
 
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String> {
@@ -686,20 +966,17 @@ fn look(dir: &Path, recorded: &Process) -> Result<Life, String> {
         });
     }
     if pid_namespace != recorded.pid_namespace {
-        if let_go(dir)? {
-            return Ok(Life::Gone);
-        }
-        return Ok(Life::Alive(format!(
-            "pid {} was started in another pid namespace, and its robot's lock is still held",
-            recorded.pid
-        )));
+        return held(
+            dir,
+            format!("pid {} was started in another pid namespace", recorded.pid),
+        );
     }
     // The control: where this process cannot see itself, a pid it cannot
     // see is not an absent one.
     stat(std::process::id())?.ok_or("/proc does not show this process to itself")?;
     if let Some(leader) = stat(recorded.pid)? {
         if leader.start_ticks != recorded.start_ticks {
-            return Ok(Life::Gone);
+            return held(dir, format!("pid {} is another process now", recorded.pid));
         }
         if leader.alive {
             return Ok(Life::Running);
@@ -721,7 +998,20 @@ fn look(dir: &Path, recorded: &Process) -> Result<Life, String> {
             )));
         }
     }
-    Ok(Life::Gone)
+    held(
+        dir,
+        format!("pid {} and its process group are gone", recorded.pid),
+    )
+}
+
+/// Gone, unless something that left the robot's process group still holds
+/// its lock: a command in a session of its own, which no deadline reaches
+/// and whose attempt must not start again beside it (review 1a5eb039 F1).
+fn held(dir: &Path, gone: String) -> Result<Life, String> {
+    Ok(match let_go(dir)? {
+        true => Life::Gone,
+        false => Life::Alive(format!("{gone}, and its robot's lock is still held")),
+    })
 }
 
 /// The process under `pid`, which the caller has not reaped.
@@ -785,8 +1075,12 @@ fn gone(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
-/// A status the wrapper wrote, once its line is whole.
-fn exit_code(path: &Path) -> Result<Option<i32>, String> {
+/// A number the wrapper wrote, once its line is whole.
+fn number<T>(path: &Path) -> Result<Option<T>, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -915,8 +1209,9 @@ mod tests {
             let mut child = Command::new("/bin/bash")
                 .args(["-c", WRAPPER, "boss-pool-robot"])
                 .arg(dir.path())
-                .args(["2", "printf", "brief", "cat"])
+                .args(["2", "60", "60", "printf", "brief", "cat"])
                 .stdin(Stdio::piped())
+                .process_group(0)
                 .spawn()
                 .unwrap();
             child.stdin.take().unwrap().write_all(input).unwrap();

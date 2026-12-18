@@ -70,7 +70,7 @@
 //! default it is told to keep, not a bound: the actor header is asserted
 //! and nothing authenticates it. Only a separate uid (or a container)
 //! closes that, and this verb has neither. Design 21062f95 chose the
-//! container (2026-10-10): [`crate::launch_job`] is that Job's contract,
+//! container (2026-10-10): [`boss_dispatcher_handlers::launch_job`] owns that Job's contract,
 //! and nothing here creates it yet.
 //!
 //! STOPPING THE VERB IS AN ENDING TOO (review e9514316, B5). The process
@@ -179,8 +179,8 @@ pub(crate) struct Plan {
     /// The harness's argv[0], resolved once to an absolute path — a
     /// later PATH entry can then never be what runs.
     pub executable: PathBuf,
-    pub cluster: Option<crate::launch_cluster::Bindings>,
-    pub snapshot: Option<crate::launch_controller::Snapshot>,
+    pub cluster: Option<boss_dispatcher_handlers::launch_installation::Bindings>,
+    pub snapshot: Option<boss_dispatcher_handlers::launch_controller::Snapshot>,
     pub bundle: Vec<u8>,
     pub members: Vec<u8>,
 }

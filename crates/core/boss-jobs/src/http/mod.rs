@@ -560,6 +560,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // the one door `boss release --review` and the yard's Release
         // control share (backlog ed8e5c85, `car_release`).
         .route("/api/jobs/{id}/release", post(release_car::<R, B>))
+        .route(
+            "/api/jobs/{id}/review-transfer",
+            post(release::transfer_review::<R, B>),
+        )
         // One legacy alias reservation, corrected once on the founder's
         // approval of exactly that (c3e83668). See http/reservation.rs.
         .route(
@@ -753,6 +757,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         .route(
             "/api/jobs/{id}/steps/{step_id}/nominate-if-unassigned",
             post(nominate_if_unassigned::<R, B>),
+        )
+        .route(
+            "/api/jobs/{id}/steps/{step_id}/return-claim",
+            post(return_claim::<R, B>),
         )
         .route(
             "/api/jobs/{id}/steps/{step_id}/version",

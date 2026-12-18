@@ -9,11 +9,13 @@
 //! lock ([`tie_expectation`]).
 //!
 //! THE KEY LIVES AND DIES WITH THE RUN EDGE ([`super::EDGE_KEY`]). The
-//! server takes the edge off a step in two places, and both ask here:
+//! server takes the edge off a step in three places, and each asks here:
 //!
 //! - the claim ([`claimed_under`], for the claim route's event, the
 //!   in-memory adapter and the Postgres CAS alike);
-//! - the metadata merge every release goes through ([`merge_patch`]).
+//! - the metadata merge a release goes through ([`merge_patch`]);
+//! - the return of an ended run's claim, which merges and frees in one
+//!   write ([`crate::step_release::ClaimReturn`], [`merge_patch`] too).
 //!
 //! No writer names the key: it is one of
 //! [`crate::step_metadata_write::PROTOCOL_KEYS`]. A release written by a
@@ -29,6 +31,87 @@ use super::EDGE_KEY;
 /// was claimed under. Absent on a claim made by name, and on every claim
 /// made before design 928cb553.
 pub const CLAIM_REQUEST_KEY: &str = "claim_request";
+
+/// What the two step records prove about a station request's claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClaimRequestMatch {
+    /// The original does not prove that the server stamped this request.
+    OriginalUnstamped,
+    /// The step still carries this request. Its caller judges the status.
+    ThisRequest,
+    /// The step carries another canonical request.
+    AnotherRequest,
+    /// The stamped original's request is absent from a readable step.
+    /// Each caller still needs its own evidence before retiring the claim.
+    Unstamped,
+}
+
+/// The served step cannot say whose request it holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClaimRequestReadError {
+    MissingMetadata,
+    InvalidRequest,
+}
+
+/// Compare the exact stamp on the server's original with the current step
+/// (backlog b1b5c0aa). A missing stamp on an older or mismatched original
+/// says nothing about a release. A malformed current stamp says nothing
+/// about who holds the claim.
+pub fn judge_claim_request(
+    request: uuid::Uuid,
+    original_step: &Value,
+    current_step: &Value,
+) -> Result<ClaimRequestMatch, ClaimRequestReadError> {
+    use ClaimRequestMatch::*;
+
+    if canonical_uuid(&original_step["metadata"][CLAIM_REQUEST_KEY]) != Some(request) {
+        return Ok(OriginalUnstamped);
+    }
+    let metadata = current_step["metadata"]
+        .as_object()
+        .ok_or(ClaimRequestReadError::MissingMetadata)?;
+    match metadata.get(CLAIM_REQUEST_KEY) {
+        None | Some(Value::Null) => Ok(Unstamped),
+        Some(value) => match canonical_uuid(value) {
+            Some(held) if held == request => Ok(ThisRequest),
+            Some(_) => Ok(AnotherRequest),
+            None => Err(ClaimRequestReadError::InvalidRequest),
+        },
+    }
+}
+
+/// A journal looking at an active, now unstamped step needs a changed
+/// named holder or a valid tied run distinct from both this pull's
+/// planned run and the run the original claim found there.
+pub fn another_named_claim(
+    planned_run: uuid::Uuid,
+    original_step: &Value,
+    current_step: &Value,
+) -> bool {
+    let previous_run = original_step["metadata"]
+        .get(EDGE_KEY)
+        .filter(|value| !value.is_null());
+    let different_run = canonical_uuid(&current_step["metadata"][EDGE_KEY]).is_some_and(|run| {
+        run != planned_run
+            && previous_run
+                .is_none_or(|previous| canonical_uuid(previous).is_some_and(|id| id != run))
+    });
+    let different_holder = original_step["assignee_id"]
+        .as_str()
+        .filter(|holder| !holder.is_empty())
+        .is_some_and(|was| {
+            current_step["assignee_id"]
+                .as_str()
+                .is_some_and(|now| !now.is_empty() && now != was)
+        });
+    different_run || different_holder
+}
+
+fn canonical_uuid(value: &Value) -> Option<uuid::Uuid> {
+    let written = value.as_str()?;
+    let id = uuid::Uuid::parse_str(written).ok()?;
+    (!id.is_nil() && id.to_string() == written).then_some(id)
+}
 
 /// Whether a claim made by NAME leaves the key on a step that carries
 /// it: only the holder's idempotent re-claim of a step it holds ACTIVE
@@ -177,6 +260,72 @@ mod tests {
 
     fn patch(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_claim_judgment_needs_the_own_original_and_a_readable_current_stamp() {
+        use ClaimRequestMatch::*;
+        use ClaimRequestReadError::*;
+
+        let stamped = |request: Value| json!({"metadata": {"claim_request": request}});
+        let own = stamped(json!(R1));
+        let other = stamped(json!(R2));
+        let no_metadata = json!({});
+        assert_eq!(judge_claim_request(R1, &own, &own), Ok(ThisRequest));
+        assert_eq!(judge_claim_request(R1, &own, &other), Ok(AnotherRequest));
+        assert_eq!(
+            judge_claim_request(R1, &other, &no_metadata),
+            Ok(OriginalUnstamped)
+        );
+        assert_eq!(
+            judge_claim_request(R1, &no_metadata, &other),
+            Ok(OriginalUnstamped)
+        );
+        assert_eq!(
+            judge_claim_request(R1, &own, &no_metadata),
+            Err(MissingMetadata)
+        );
+        for absent in [json!({"metadata": {}}), stamped(Value::Null)] {
+            assert_eq!(judge_claim_request(R1, &own, &absent), Ok(Unstamped));
+        }
+        for bad in [
+            json!(uuid::Uuid::nil()),
+            json!(37),
+            json!("6AB9FC67-E4E6-4D11-A99B-C14568EA46E4"),
+        ] {
+            assert_eq!(
+                judge_claim_request(R1, &own, &stamped(bad)),
+                Err(InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_claim_requires_a_different_holder_or_a_different_valid_run() {
+        let step = |assignee: &str, run: Value| json!({"assignee_id": assignee, "metadata": {"agent_run": run}});
+        let own = step("agent-one", json!(R2));
+        for run in [
+            Value::Null,
+            json!("unread"),
+            json!(uuid::Uuid::nil()),
+            json!(R1),
+            json!(R2),
+        ] {
+            assert!(!another_named_claim(R1, &own, &step("agent-one", run)));
+        }
+        let different = step("agent-one", json!(uuid::Uuid::from_u128(3)));
+        assert!(another_named_claim(R1, &own, &different));
+        assert!(!another_named_claim(
+            R1,
+            &step("agent-one", json!("unread")),
+            &different
+        ));
+        assert!(another_named_claim(
+            R1,
+            &own,
+            &step("agent-two", Value::Null)
+        ));
+        assert!(!another_named_claim(R1, &own, &step("", Value::Null)));
     }
 
     #[test]

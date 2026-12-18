@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use boss_core::job::JobId;
 use serde_json::json;
 
-use super::super::launch::bind_factory_pod;
+use super::super::launch::{SeatLogin, bind_factory_pod};
 use super::super::launch_record::{LaunchRecord, LaunchRefusal, launcher_of};
 use super::*;
 use crate::root_invocation::observer::{ObserverGrant, accept_attestation, may_follow};
@@ -39,10 +39,17 @@ fn pod(root: &ExpectedFactoryPod, state: Value) -> Value {
         "spec": {
             "restartPolicy": "Never",
             "automountServiceAccountToken": false,
-            "containers": [{"name": "executor", "image": "seat"}]
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{"name": "executor", "image": "seat", "securityContext": {
+                "allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}
+            }}]
         }
     });
-    let mut pod = bind_factory_pod(&template, &root.binding).unwrap();
+    let login = SeatLogin {
+        actor: &root.binding.actor.to_string(),
+        home: ".login",
+    };
+    let mut pod = bind_factory_pod(&template, &root.binding, &[login]).unwrap();
     pod["metadata"]["uid"] = json!(root.pod_uid.to_string());
     pod["status"] = json!({"containerStatuses": [
         {"name": "executor", "restartCount": 0, "state": state},

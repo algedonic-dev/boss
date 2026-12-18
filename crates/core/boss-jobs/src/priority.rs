@@ -219,8 +219,9 @@ pub fn record(
     why: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> Value {
-    // The values as the wire serialises them: a legacy const's word, any
-    // other value's number (car 2b-2b-2b).
+    // The values as the wire serialises them: the number (design
+    // 67f17da0 D5). A record made before 2026-12-13 holds the word, and
+    // its readers read either.
     json!({
         "from": from,
         "to": to,
@@ -271,7 +272,7 @@ mod tests {
         );
         assert_eq!(
             r,
-            json!({"from": "standard", "to": "urgent", "by": "agent-claude",
+            json!({"from": 200, "to": 800, "by": "agent-claude",
                    "why": "the SoR is dark", "at": "2026-10-18T15:40:00+00:00"})
         );
     }
@@ -285,7 +286,7 @@ mod tests {
     fn a_number_between_the_consts_is_recorded_and_spelt_as_its_number() {
         let high = Priority::try_from(650).expect("in range");
         let r = record(Priority::Standard, high, "agent-claude-b", "w", at());
-        assert_eq!((&r["from"], &r["to"]), (&json!("standard"), &json!(650)));
+        assert_eq!((&r["from"], &r["to"]), (&json!(200), &json!(650)));
         assert_eq!(word(high), "650");
         let member = boss_core::job::JobId::new();
         assert!(parent_why(&member, high).contains("moved to 650:"));
@@ -313,8 +314,12 @@ mod tests {
             serde_json::from_value(json!({"priority": "emergency", "why": "w"})).unwrap();
         assert_eq!(ask.priority, Priority::Emergency);
         assert!(
-            serde_json::from_value::<PriorityAsk>(json!({"priority": "high", "why": "w"})).is_err()
+            serde_json::from_value::<PriorityAsk>(json!({"priority": "loud", "why": "w"})).is_err()
         );
+        // A band's name reads as its default (design 67f17da0 D4).
+        let ask: PriorityAsk =
+            serde_json::from_value(json!({"priority": "high", "why": "w"})).unwrap();
+        assert_eq!(ask.priority.number(), 500);
         assert!(serde_json::from_value::<PriorityAsk>(json!({"priority": "urgent"})).is_err());
         assert_eq!(word(Priority::Urgent), "urgent");
     }

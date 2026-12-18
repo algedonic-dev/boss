@@ -1,15 +1,20 @@
 """The allowlist consumes protected packet data, never asserted actor ids."""
+import contextlib
 import copy
 import importlib.util
 import http.server
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 import uuid
 
 MODULE = Path(__file__).with_name("netboot-allow.py")
@@ -170,11 +175,120 @@ class NetbootAllow(unittest.TestCase):
                     thread.join()
         return result, requests
 
+    def reader(self, script, *, deadline=20, read=5, before_retry=()):
+        """Drive http_reader at a server that answers `script` in order.
+
+        An entry is a status, "hang" (longer than one read's bound),
+        "drop" (the connection closes with no reply) or (200, body).
+        Returns the answer or the Refusal, the tally, the requests served
+        and the seconds it took.
+        """
+        self.module.DEADLINE_SECONDS, self.module.READ_SECONDS = deadline, read
+        self.module.PAUSE_SECONDS = 0.1
+        script, served, done = list(script), [], threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                served.append(self.path)
+                answer = script.pop(0) if len(script) > 1 else script[0]
+                if answer == "hang":
+                    done.wait(read + 5)
+                    return
+                if answer == "drop":
+                    return
+                status, body = answer if isinstance(answer, tuple) else (answer, b'{"held": true}')
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.handle_error = lambda *args: None
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            started = time.monotonic()
+            try:
+                fetch, tally = self.module.http_reader(
+                    f"http://127.0.0.1:{server.server_port}",
+                    json.dumps({"id": "fixture-netboot", "role": "audit-readonly"}), "", before_retry)
+                try:
+                    answer = fetch("/api/workflows/join-a-node")
+                except self.module.Refusal as error:
+                    answer = error
+                took = time.monotonic() - started
+            finally:
+                done.set()
+                server.shutdown()
+                thread.join()
+        return answer, tally, served, took
+
+    def test_a_transient_failure_is_read_again_inside_the_deadline(self):
+        # 79c1ca1b: one read that met a rolling system of record failed
+        # the forge's whole converge, seven times in ten days.
+        for fault in (502, 503, 504, "hang", "drop"):
+            with self.subTest(fault=fault):
+                answer, tally, served, _ = self.reader([fault, 200], read=1)
+                self.assertEqual(answer, {"held": True})
+                self.assertEqual(len(served), 2)
+                self.assertIn("2 read(s), 1 of them read again after", str(tally))
+                self.assertIn("/api/workflows/join-a-node", str(tally))
+
+    def test_a_real_refusal_is_never_read_again(self):
+        for fault in (301, 400, 401, 403, 404, 409, 429, 500, (200, b"not json")):
+            with self.subTest(fault=fault):
+                answer, _, served, _ = self.reader([fault, 200])
+                self.assertIsInstance(answer, self.module.Refusal)
+                self.assertEqual(len(served), 1, "a refusal is an answer")
+
+    def test_a_dark_source_is_refused_when_the_deadline_ends(self):
+        for fault in (503, "hang"):
+            with self.subTest(fault=fault):
+                answer, tally, served, took = self.reader([fault], deadline=2, read=1)
+                self.assertIsInstance(answer, self.module.Refusal)
+                self.assertIn("within the 2 second bound", str(answer))
+                self.assertGreater(len(served), 1)
+                self.assertLess(took, 4, "the deadline bounds the retries too")
+
+    def test_the_listeners_stop_once_before_the_first_retry(self):
+        with tempfile.TemporaryDirectory(prefix="netboot-pause-test-") as scratch:
+            log = Path(scratch) / "pause.log"
+            pause = ["sh", "-c", 'echo paused >> "$0"', str(log)]
+            answer, _, served, _ = self.reader([200], before_retry=pause)
+            self.assertEqual(answer, {"held": True})
+            self.assertFalse(log.exists(), "a first read that answers pauses nothing")
+            answer, _, served, _ = self.reader([503, 503, 200], before_retry=pause)
+            self.assertEqual(answer, {"held": True})
+            self.assertEqual(len(served), 3)
+            self.assertEqual(log.read_text(), "paused\n")
+            # Listeners that will not stop still answer the older list:
+            # refuse now, so the empty list lands as early as it ever did.
+            answer, _, served, _ = self.reader([503, 200], before_retry=["false"])
+            self.assertIsInstance(answer, self.module.Refusal)
+            self.assertEqual(len(served), 1)
+
+    def test_a_source_that_refuses_connections_prints_no_mac_and_fails(self):
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))  # bound, never listening
+            self.module.DEADLINE_SECONDS, self.module.PAUSE_SECONDS = 1, 0.1
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["netboot-allow.py", "--base", f"http://127.0.0.1:{held.getsockname()[1]}",
+                    "--reader", json.dumps({"id": "fixture-netboot", "role": "audit-readonly"})]
+            with unittest.mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = self.module.main()
+        self.assertEqual(status, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("allowlist DOWN", err.getvalue())
+        self.assertRegex(err.getvalue(), r"[0-9]+ read\(s\), [0-9]+ of them read again after")
+
     def test_cli_presents_both_headers_and_reads_full_packets_after_the_list(self):
         result, requests = self.cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "02:aa:bb:cc:dd:01\n")
         self.assertEqual(len(requests), 3)
+        self.assertIn("netboot: allowlist read in 3 read(s), 0 of them read again\n", result.stderr)
 
     def test_cli_keeps_a_403_as_a_refusal_and_never_prints_partial_macs(self):
         result, requests = self.cli(denied=True)

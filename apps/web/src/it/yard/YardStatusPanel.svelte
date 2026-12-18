@@ -341,7 +341,7 @@
          quiet is exactly how it went unread. -->
     <div class="ys-section" id="held-cars">HELD CARS</div>
     {#if s.held_cars.length === 0}
-      <p class="ys-quiet">{s.release_phase?.length ? 'No review holds or red re-gates' : 'none held'}</p>
+      <p class="ys-quiet">{s.release_phase?.length ? 'None outside the Release phase' : 'none held'}</p>
     {:else}
       {@const ready = releasableHeld(s.held_cars)}
       {@const owedSummary = heldCarOwedSummary(s.held_cars)}

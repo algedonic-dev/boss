@@ -481,8 +481,13 @@ pub(crate) fn auto_cancel_reason(
 /// …` and `<check>: panicked at …`, infra/gate-runner/run.sh `detail`).
 /// Every other rung — a test with no panic line, a `+ N more` cap, a
 /// playwright or error-line quote — locates nothing, and neither does a
-/// location outside the repository (an absolute path). None is "the
-/// record does not say", never "nowhere".
+/// location outside the repository (an absolute path, or one that climbs
+/// out of it). None is "the record does not say", never "nowhere".
+///
+/// The path comes back as the tree spells it ([`normalise_path`]): a
+/// grouped test panics at `tests/groups/../x.rs`, and read as written
+/// that matched no file of the tree, so its red struck every car aboard
+/// (train 5d852766, backlog e3356126).
 pub(crate) fn fails_entry_path(entry: &str) -> Option<String> {
     let loc = entry
         .split_once("panicked at ")?
@@ -493,8 +498,13 @@ pub(crate) fn fails_entry_path(entry: &str) -> Option<String> {
     let mut parts = loc.rsplitn(3, ':');
     let (col, line, path) = (parts.next()?, parts.next()?, parts.next()?);
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (numeric(col) && numeric(line) && !path.is_empty() && !path.starts_with('/'))
-        .then(|| path.to_string())
+    let (repo_path, climbs_out) = normalise_path(path);
+    (numeric(col)
+        && numeric(line)
+        && !repo_path.is_empty()
+        && !path.starts_with('/')
+        && !climbs_out)
+        .then_some(repo_path)
 }
 
 /// Does a red train's failure lie OUTSIDE its consist? Some(the failing
@@ -1733,6 +1743,41 @@ mod tests {
         );
     }
 
+    /// Gate-run e474e05d's one `fails` line (2026-12-17, train 5d852766):
+    /// a file a grouped test target pulls in by `#[path = "../x.rs"]`
+    /// panics under `tests/groups/../x.rs`, which no tree holds. Read as
+    /// written it matched nothing, the red read as unproven, and all
+    /// three cars aboard were struck for a file none of them changed
+    /// (backlog e3356126).
+    const LIVE_E474: &str = "test: ops_runner_approval_sh::a_rerender_retry_never_outlives_the_approval_window - \
+         panicked at crates/core/boss-testing/tests/groups/../ops_runner_approval_sh.rs:566:9: \
+         the refusal names \"exit 78\": verb wipe requires a passkey approval, and it was signed \
+         at 2026-12-17T08:39:32Z, 629s ago, and an approval expires after 600s (design 17835005 \
+         q4: single-use and time-boxed). File the request again an... (+429 char(s); the Job log \
+         replay has the full text)";
+    const LIVE_E474_PATH: &str = "crates/core/boss-testing/tests/ops_runner_approval_sh.rs";
+
+    #[test]
+    fn a_grouped_tests_red_is_judged_on_the_file_the_tree_holds() {
+        assert_eq!(fails_entry_path(LIVE_E474).as_deref(), Some(LIVE_E474_PATH));
+        let judge = |consist: &[&str]| {
+            red_outside_consist(
+                &strs(&[LIVE_E474]),
+                None,
+                &strs(consist),
+                &strs(&[LIVE_E474_PATH]),
+                &located_failures(LIVE_E474),
+            )
+        };
+        // No car changed it: outside, so nobody is struck.
+        assert_eq!(
+            judge(&["crates/orchestrators/boss-cli/src/gate.rs"]),
+            Some(strs(&[LIVE_E474_PATH]))
+        );
+        // A car that did change it is still held to it.
+        assert_eq!(judge(&[LIVE_E474_PATH]), None);
+    }
+
     #[test]
     fn a_fails_line_without_a_located_panic_locates_nothing() {
         for entry in [
@@ -1745,6 +1790,11 @@ mod tests {
             // compare against a diff.
             "test: t - panicked at /rustc/abc/library/core/src/option.rs:2:3: none",
             "test: t - panicked at crates/a.rs: no line number",
+            // One that climbs out of it is no repo path either, even when
+            // what follows the climb is a path the tree holds.
+            "test: t - panicked at ../crates/a.rs:1:1: out",
+            "test: t - panicked at crates/../../crates/a.rs:1:1: out and back",
+            "test: t - panicked at crates/..:1:1: the root itself",
         ] {
             assert_eq!(fails_entry_path(entry), None, "{entry}");
         }

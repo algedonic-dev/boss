@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::super::cycle::{
     AttestationDoor, CycleOutcome, ExpectedFactoryPod, FactoryPodObserver, Filing, LastFiling,
 };
-use super::super::launch::{bind_factory_pod, factory_pod_name};
+use super::super::launch::{SeatLogin, bind_factory_pod, factory_pod_name};
 use super::*;
 use crate::root_invocation::observer::Attestation;
 use crate::root_invocation::{Lifecycle, RootBinding};
@@ -57,10 +57,17 @@ fn pod() -> Value {
         "spec": {
             "restartPolicy": "Never",
             "automountServiceAccountToken": false,
-            "containers": [{"name": "executor", "image": "seat"}]
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{"name": "executor", "image": "seat", "securityContext": {
+                "allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}
+            }}]
         }
     });
-    let mut pod = bind_factory_pod(&template, &launched().binding).unwrap();
+    let login = SeatLogin {
+        actor: "agent-codex",
+        home: ".codex",
+    };
+    let mut pod = bind_factory_pod(&template, &launched().binding, &[login]).unwrap();
     pod["metadata"]["uid"] = json!(launched().pod_uid.to_string());
     pod["metadata"]["namespace"] = json!(NAMESPACE);
     pod["status"] = json!({"containerStatuses": [{

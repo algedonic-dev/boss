@@ -55,3 +55,69 @@ fn without_an_account_row_every_claim_resolves_as_the_class_rule_alone() {
         }
     }
 }
+
+/// SEATED IN ENGINEERING, BOTH STATIONS STILL DRAW (backlog e97cb864;
+/// David 2026-12-01). On the rows the tree ships, each agent's claim at
+/// build and at review takes its OWN account's slot, down to the last one.
+/// Codex's and Claude A's pools are Engineering's whole, so their slot
+/// reads reserved; Claude B's stays at the root, so its slot is borrowed.
+#[test]
+fn every_agent_draws_its_own_account_at_build_and_review() {
+    use super::{Capacity, Demand, line_levels, plan};
+    use crate::pools::PoolCapacity;
+    let pools = crate::pools::load_pools(crate::pools::platform_pools_path()).unwrap();
+    let stations =
+        crate::seed_loader::load_stations(crate::station_seed::platform_stations_path()).unwrap();
+    let bill: ResourceBill = serde_json::from_value(json!({"model":"from-run"})).unwrap();
+    let amount = |n: u64| crate::resources::Quantity::from(n).amount().unwrap();
+    for (agent, class, seated) in [
+        ("agent-codex", "sol", true),
+        ("agent-claude", "opus", true),
+        ("agent-claude-b", "opus", false),
+    ] {
+        let drawn = resolve_claim(&bill, None, Some(Claimant { agent, class }), &pools).unwrap();
+        let own = drawn.account_pool.expect("an account row names the agent");
+        let pool = pools.iter().find(|p| p.name == own).unwrap();
+        let PoolCapacity::Configured { amount: whole } = &pool.capacity else {
+            panic!("{own} configures its slots")
+        };
+        let whole = whole.amount().unwrap();
+        let holders: Vec<&str> = stations
+            .iter()
+            .filter(|s| s.allocation.contains_key(&own))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(
+            holders,
+            if seated { vec!["engineering"] } else { vec![] },
+            "{own}"
+        );
+        for at in ["build", "review"] {
+            let station = stations.iter().find(|s| s.name == at).unwrap();
+            let mut held = amount(0);
+            // Every slot in turn, each claim beside all the ones before it.
+            while held < whole {
+                let draws = [(Some(at.to_string()), held.clone())];
+                let demand = Demand {
+                    pool: own.clone(),
+                    version: pool.version,
+                    amount: amount(1),
+                    capacity: Capacity::Known(whole.clone()),
+                    held: held.clone(),
+                    stock: false,
+                    share: None,
+                    levels: line_levels(&stations, station.id.as_deref(), &own, &whole, &draws)
+                        .unwrap(),
+                };
+                let slot = plan(&[demand]).expect("a free slot is drawn").remove(0);
+                let split = if seated { (1, 0) } else { (0, 1) };
+                assert_eq!(
+                    (slot.reserved, slot.borrowed),
+                    (Some(amount(split.0)), Some(amount(split.1))),
+                    "{agent} at {at}"
+                );
+                held = held.checked_add(&amount(1)).unwrap();
+            }
+        }
+    }
+}

@@ -1567,6 +1567,7 @@ pub(super) struct JobsDailyFlowQuery {
     partition: Option<String>,
     days: Option<i64>,
     through: Option<chrono::NaiveDate>,
+    opened_by: Option<String>,
 }
 
 /// What one kind took in and closed on each of `days` UTC days ending
@@ -1574,6 +1575,10 @@ pub(super) struct JobsDailyFlowQuery {
 /// scope the list takes its rows under (backlog eaa23544: on 2026-11-26
 /// the backlog took about 50 filings a day and no surface put the day's
 /// closures beside them).
+///
+/// When supplied, `opened_by` narrows both counts to packets whose
+/// admission recorded that exact signer. The counts describe only the
+/// packets visible to the caller.
 ///
 /// POLICY ANSWERS BEFORE THE QUERY IS JUDGED, which is why the query
 /// arrives as a `Result`: as a plain extractor a missing `kind` was a
@@ -1610,6 +1615,12 @@ pub(super) async fn jobs_daily_flow<R: JobsRepository + 'static, B: EventBus + '
         )
             .into_response();
     }
+    if q.opened_by
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return (StatusCode::BAD_REQUEST, "opened_by needs a nonblank signer").into_response();
+    }
     let through = q
         .through
         .unwrap_or_else(|| boss_clock_client::wall_now().date_naive());
@@ -1622,7 +1633,14 @@ pub(super) async fn jobs_daily_flow<R: JobsRepository + 'static, B: EventBus + '
     };
     match state
         .jobs
-        .job_daily_flow(&q.kind, partition, &scope, since, through)
+        .job_daily_flow(
+            &q.kind,
+            partition,
+            &scope,
+            since,
+            through,
+            q.opened_by.as_deref(),
+        )
         .await
     {
         Ok(days) => Json(crate::port::JobFlowReport {
@@ -1827,7 +1845,10 @@ pub(super) fn persist_error_response(e: impl std::fmt::Display) -> Response {
     if msg.starts_with(crate::packet_budget::REFUSAL_PREFIX) {
         return (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response();
     }
-    if msg.starts_with("immutable metadata refused:") || msg.starts_with("recovery hold refused:") {
+    if msg.starts_with("immutable metadata refused:")
+        || msg.starts_with("recovery hold refused:")
+        || msg.starts_with(crate::agent_runs::evidence_only::LINK_REFUSAL_PREFIX)
+    {
         (StatusCode::CONFLICT, msg).into_response()
     } else if msg.contains("job edge") && msg.contains("unresolvable") {
         (StatusCode::BAD_REQUEST, edge_guidance(msg)).into_response()
@@ -4391,6 +4412,7 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                     "job {job_id} was set {status:?}, but {left}; send the same request \
                      again — a re-send skips it",
                     status = job.status,
+                    left = left.why,
                 ),
             )
                 .into_response();
@@ -4534,7 +4556,7 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
-                    "a priority body is {{priority: emergency|urgent|standard|scheduled, why, expected?: {{priority, metadata}}}}: {e}"
+                    "a priority body is {{priority: a number 0..=1000 or a band's name, why, expected?: {{priority, metadata}}}}: {e}"
                 ),
             )
                 .into_response();

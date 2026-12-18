@@ -35,6 +35,11 @@
 //! - a later hand re-gate of a sha the machine already relaunched is the
 //!   agent's, and its loss is declined rather than relaunched again.
 //!
+//! AT THE TESTING STATION the same bounds hold (backlog 4d416279). A loss
+//! there is an outcome: the frame returns `lost` and the parent may send
+//! the change back. The relaunch waits for that ([`CarStanding::Testing`])
+//! and takes the new frame; a change that was not sent back is declined.
+//!
 //! NEVER RELAUNCH when the branch moved or is gone, a newer gate-run
 //! exists for the branch, the sha already landed, a car already vouches
 //! green for the head, or the car was withdrawn. Train gates are not
@@ -44,6 +49,8 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+
+use crate::testing_frame::{AfterLoss, after_loss};
 
 /// The key a machine relaunch carries, naming the lost gate-run it
 /// replaces. The one fact that makes "once per (branch, sha)" readable
@@ -177,6 +184,8 @@ pub enum CarStanding {
     Open,
     /// An open car already carries a current green for this head.
     VouchesForHead { car: String },
+    /// The lost gate tested an open car at the Testing station.
+    Testing(AfterLoss),
     /// The branch's car landed.
     Landed,
     /// Every car for the branch is closed and none landed: retired,
@@ -184,9 +193,10 @@ pub enum CarStanding {
     Withdrawn,
 }
 
-/// PURE: where the car for `branch` stands, from every car (any status)
-/// whose `metadata.branch` is that branch. The vouch is the caller's.
-pub fn car_standing(cars: &[Value], branch: &str) -> CarStanding {
+/// PURE: where the car for `branch` stands after gate-run `lost`, from
+/// every car (any status) whose `metadata.branch` is that branch. The
+/// vouch is the caller's.
+pub fn car_standing(cars: &[Value], branch: &str, lost: &str) -> CarStanding {
     let mine: Vec<&Value> = cars
         .iter()
         .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
@@ -196,7 +206,10 @@ pub fn car_standing(cars: &[Value], branch: &str) -> CarStanding {
     } else if mine.iter().any(|c| crate::car::is_landed(c)) {
         CarStanding::Landed
     } else if mine.iter().any(|c| crate::car::is_open(c)) {
-        CarStanding::Open
+        mine.iter()
+            .filter(|c| crate::car::is_open(c))
+            .find_map(|c| after_loss(c, lost))
+            .map_or(CarStanding::Open, CarStanding::Testing)
     } else {
         CarStanding::Withdrawn
     }
@@ -554,7 +567,7 @@ pub fn answer(facts: &Facts<'_>) -> Option<Answer> {
                 "car {car} already carries a current green for {short}"
             )));
         }
-        CarStanding::NoCar | CarStanding::Open => {}
+        CarStanding::NoCar | CarStanding::Open | CarStanding::Testing(_) => {}
     }
     // THE SECOND LOSS on this (branch, sha): this run is the machine's
     // relaunch, and it was lost too. One try was the whole budget.
@@ -581,6 +594,22 @@ pub fn answer(facts: &Facts<'_>) -> Option<Answer> {
              re-gate's owner's",
             id(spent)
         )));
+    }
+    // Asked after both bounds above: a second loss is handed back whatever
+    // its frame does next.
+    match &facts.car {
+        CarStanding::Testing(AfterLoss::Gone(why)) => {
+            return Some(Answer::Decline(format!(
+                "the Testing frame {branch}@{short} was lost on does not wait for a gate: {why}"
+            )));
+        }
+        CarStanding::Testing(AfterLoss::Unanswered(why)) => {
+            return Some(Answer::Hold(format!(
+                "the Testing frame {branch}@{short} was lost on has not returned: {why}; \
+                 the gate is launched again on the frame the parent sends the change back with"
+            )));
+        }
+        _ => {}
     }
     // UNKNOWN never parks: a relaunch carries the park intent, so it
     // waits until the content check reads. Held only here, at the one
@@ -948,6 +977,66 @@ mod tests {
             ..facts(&run, &[])
         };
         assert!(matches!(answer(&f), Some(Answer::Relaunch { .. })));
+    }
+
+    /// A CAR AT THE TESTING STATION (backlog 4d416279): launched again
+    /// only where a frame waits for it, held until the loss has returned,
+    /// and bounded by the one try and the newer gate like any other.
+    #[test]
+    fn a_gate_lost_at_the_testing_station_keeps_the_same_bounds() {
+        let test = |order: i64, status: &str, by: Value| {
+            json!({"spec_slug": "test", "sort_order": order, "status": status,
+                   "metadata": {"fulfilled_by": "gate-run", "gate_run": by}})
+        };
+        let car = |steps: Value| {
+            let cars = [
+                json!({"status": "open", "metadata": {"branch": "fix/a-thing"},
+                               "steps": steps}),
+            ];
+            car_standing(&cars, "fix/a-thing", LOST)
+        };
+        let waits = || {
+            car(json!([
+                test(5, "completed", json!(LOST)),
+                test(9, "ready", json!(null))
+            ]))
+        };
+        let owed = || car(json!([test(5, "ready", json!(LOST))]));
+        let taken = || {
+            car(json!([
+                test(5, "completed", json!(LOST)),
+                test(9, "ready", json!("x"))
+            ]))
+        };
+        let run = lost_run();
+        let ask = |run: &Value, others: &[Value], car: CarStanding| {
+            answer(&Facts {
+                car,
+                ..facts(run, others)
+            })
+        };
+        let Some(Answer::Relaunch { sha, marks, .. }) = ask(&run, &[], waits()) else {
+            panic!("the frame waits");
+        };
+        assert_eq!((sha.as_str(), &marks[RELAUNCH_OF]), (SHA, &json!(LOST)));
+        assert!(matches!(ask(&run, &[], owed()), Some(Answer::Hold(_))));
+        assert!(declined(ask(&run, &[], taken())).contains("gate-run x holds it"));
+
+        // One live gate for the head, and one machine try for it.
+        let newer = [other("newer", 5, json!({}))];
+        assert!(declined(ask(&run, &newer, waits())).contains("a newer gate-run"));
+        let spent = [other("spent", 60, json!({RELAUNCH_OF: "before"}))];
+        assert!(declined(ask(&run, &spent, waits())).contains("one relaunch"));
+        let second = with_md(lost_run(), RELAUNCH_OF, json!("first-run"));
+        for standing in [waits(), owed(), taken()] {
+            let handed = ask(&second, &[], standing);
+            assert!(matches!(handed, Some(Answer::FileFailure { .. })));
+        }
+
+        // The control: a car whose own `gate` step the run held.
+        let own = json!([{"spec_slug": "gate", "status": "ready",
+                          "metadata": {"fulfilled_by": "gate-run", "gate_run": LOST}}]);
+        assert_eq!(car(own), CarStanding::Open);
     }
 
     /// Only a NEWER gate-run speaks for the branch; an older plain one
@@ -1343,20 +1432,21 @@ mod tests {
             }
             json!({"status": status, "metadata": m})
         };
-        assert_eq!(car_standing(&[], "fix/a-thing"), CarStanding::NoCar);
+        assert_eq!(car_standing(&[], "fix/a-thing", LOST), CarStanding::NoCar);
         let elsewhere = json!({"status": "open", "metadata": {"branch": "fix/other"}});
         assert_eq!(
-            car_standing(&[elsewhere], "fix/a-thing"),
+            car_standing(&[elsewhere], "fix/a-thing", LOST),
             CarStanding::NoCar
         );
         assert_eq!(
-            car_standing(&[car("open", json!({}))], "fix/a-thing"),
+            car_standing(&[car("open", json!({}))], "fix/a-thing", LOST),
             CarStanding::Open
         );
         assert_eq!(
             car_standing(
                 &[car("closed", json!({"abandoned": "true"}))],
-                "fix/a-thing"
+                "fix/a-thing",
+                LOST
             ),
             CarStanding::Withdrawn
         );
@@ -1364,7 +1454,8 @@ mod tests {
         assert_eq!(
             car_standing(
                 &[car("closed", json!({})), car("open", json!({}))],
-                "fix/a-thing"
+                "fix/a-thing",
+                LOST
             ),
             CarStanding::Open
         );

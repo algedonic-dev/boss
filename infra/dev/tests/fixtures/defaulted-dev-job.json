@@ -103,7 +103,7 @@
                             },
                             {
                                 "name": "TMPDIR",
-                                "value": "/workspace/tmp"
+                                "value": "/tmp"
                             },
                             {
                                 "name": "PATH",
@@ -159,7 +159,8 @@
                             },
                             {
                                 "mountPath": "/tmp",
-                                "name": "worker-tmp"
+                                "name": "workspace",
+                                "subPath": "tmp"
                             }
                         ],
                         "workingDir": "/workspace/source"
@@ -271,7 +272,7 @@
                         "command": [
                             "/bin/bash",
                             "-c",
-                            "set -euo pipefail\nexport HOME=/workspace/bootstrap GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\nmkdir -p /workspace/bootstrap /workspace/home /workspace/cargo /workspace/target /workspace/cache /workspace/tmp /workspace/bin\ngit -c core.hooksPath=/dev/null init -q /workspace/source\ncd /workspace/source\ngit -c http.followRedirects=false -c core.hooksPath=/dev/null -c credential.helper= -c 'credential.helper=!f() { printf \"username=x-access-token\\npassword=\"; cat /bootstrap-forge/token; printf \"\\n\"; }; f' fetch --no-tags -- \"$2\" \"$1\"\ntest \"$(git rev-parse FETCH_HEAD)\" = \"$1\"\ngit -c core.hooksPath=/dev/null checkout -q --detach \"$1\"\ngit config --local core.hooksPath /dev/null\ngit config --local --unset-all credential.helper || test \"$?\" = 5\ntest \"$(git rev-parse HEAD)\" = \"$1\"\nln -s /workspace/source/infra/dev/wt-cargo /workspace/bin/wt-cargo\nln -s /workspace/source/infra/dev/wt-web /workspace/bin/wt-web\n",
+                            "set -euo pipefail\nexport HOME=/workspace/bootstrap GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null\nmkdir -p /workspace/bootstrap /workspace/home /workspace/cargo /workspace/target /workspace/cache /workspace/tmp /workspace/bin /workspace/source\nchmod g-s /workspace/bootstrap /workspace/home /workspace/cargo /workspace/target /workspace/cache /workspace/tmp /workspace/bin /workspace/source\nchmod 00700 /workspace/tmp\ngit -c core.hooksPath=/dev/null init -q /workspace/source\ncd /workspace/source\nforge_fetch() { git -c http.followRedirects=false -c core.hooksPath=/dev/null -c credential.helper= -c 'credential.helper=!f() { printf \"username=x-access-token\\npassword=\"; cat /bootstrap-forge/token; printf \"\\n\"; }; f' fetch --no-tags -- \"$forge\" \"$@\"; }\nforge=$2\nforge_fetch \"$1\"\ntest \"$(git rev-parse FETCH_HEAD)\" = \"$1\"\nforge_fetch +refs/heads/main:refs/remotes/origin/main\ngit rev-parse --verify --quiet refs/remotes/origin/main >/dev/null\ngit -c core.hooksPath=/dev/null checkout -q --detach \"$1\"\ngit config --local core.hooksPath /dev/null\ngit config --local --unset-all credential.helper || test \"$?\" = 5\ntest \"$(git rev-parse HEAD)\" = \"$1\"\nln -s /workspace/source/infra/dev/wt-cargo /workspace/bin/wt-cargo\nln -s /workspace/source/infra/dev/wt-web /workspace/bin/wt-web\n",
                             "bootstrap",
                             "970f548816c085879f128f310802ee7624fa19ec",
                             "http://10.20.0.15:3000/david/boss.git"
@@ -363,12 +364,6 @@
                             "sizeLimit": "1Gi"
                         },
                         "name": "pg-tmp"
-                    },
-                    {
-                        "emptyDir": {
-                            "sizeLimit": "2Gi"
-                        },
-                        "name": "worker-tmp"
                     }
                 ]
             }

@@ -629,7 +629,7 @@ impl Handler for JobsRunCarProbes {
         // status alone, re-sent to the completed `execute`: the step PUT
         // writes nothing to a completed step, and on an open packet runs
         // the readiness pass and the declared-terminal close it missed.
-        // A re-send that cannot settle answers 5xx, and this firing
+        // A re-send that cannot settle is refused, and this firing
         // retries and then dead-letters under its rule's name — a
         // request that cannot close is loud here, never a quiet hold on
         // its car.

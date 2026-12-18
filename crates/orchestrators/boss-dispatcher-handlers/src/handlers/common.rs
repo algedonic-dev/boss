@@ -1361,6 +1361,42 @@ fn served_priority(v: &Value) -> Option<String> {
     boss_core::priority::on_wire(v).map(|p| p.number().to_string())
 }
 
+// A RULE'S `priorities` NAMES BANDS (backlog 9ca42fe5, design 67f17da0
+// D3; review 6108c1ac A4, 2026-12-17). The urgent item, urgent pin and
+// idle actor watches matched a packet's priority spelt as a word against
+// their rule's `urgent,emergency`, so a packet stored at 750 or 850 —
+// Critical by the registry, set by a typed number — was read by none of
+// them. Each declared word now stands for the band it names or migrates
+// into, and a packet is watched when its NUMBER falls in one of them:
+// `urgent,emergency` and `critical` are one scope. The rows keep their
+// words until the writers car moves every word to a band name (D4).
+
+/// The band a rule's declared priority names: a band's own name, or a
+/// word of the old enum, read as the band it migrates into (D6). `None`
+/// for any other text, or when the tree's registry does not validate —
+/// a declaration nothing can read, which the watch refuses by name.
+pub(crate) fn declared_band(word: &str) -> Option<&'static str> {
+    let bands = boss_core::priority::bands().ok()?;
+    bands
+        .band(word)
+        .or_else(|| bands.band_of(bands.migrate(word)?).ok())
+        .map(|b| b.name.as_str())
+}
+
+/// Is the priority a read serves (`row["priority"]`, word or number) in
+/// a band `declared` names? Unreadable, or in no declared band, it is
+/// not.
+pub(crate) fn in_declared_bands(served: &Value, declared: &BTreeSet<String>) -> bool {
+    let Some(band) =
+        boss_core::priority::on_wire(served).and_then(|p| boss_core::priority::band_of(p).ok())
+    else {
+        return false;
+    };
+    declared
+        .iter()
+        .any(|d| declared_band(d) == Some(band.name.as_str()))
+}
+
 fn filed_text(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
 }
@@ -2814,7 +2850,7 @@ mod tests {
         );
         assert_eq!(
             body["expected"],
-            json!({"priority": "urgent", "metadata": {
+            json!({"priority": 800, "metadata": {
                 RECOVERED_AT: "2026-11-17T21:00:00+00:00", "held_days": 7,
                 "hold_ended": null, "priority_changes": null}})
         );
@@ -2852,7 +2888,7 @@ mod tests {
     fn the_hold_restores_only_its_own_lowering_when_it_stops() {
         let relapsed = with_note(&lowered(held_urgent()), &relapse_patch());
         let body = hold_priority_move(&relapsed).expect("restored on relapse");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], 800);
         assert_eq!(body["expected"]["priority"], "scheduled");
         assert_eq!(
             body["expected"]["metadata"]["priority_changes"],
@@ -2864,7 +2900,7 @@ mod tests {
             &Value::Object(hold_end_note("x", "`build` is active")),
         );
         let body = hold_priority_move(&ended).expect("restored when work took it");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], 800);
         assert!(
             body["why"].as_str().unwrap().contains("work took"),
             "{body}"

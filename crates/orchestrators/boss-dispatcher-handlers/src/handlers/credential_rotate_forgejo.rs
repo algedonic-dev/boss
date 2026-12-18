@@ -60,6 +60,12 @@
 //!     unrecoverable (Forgejo returns the sha1 exactly once), so
 //!     delete the orphan by its ledger id and mint again.
 //!
+//! Both plans that mint read the credential's registry row first, before
+//! the orphan is deleted (backlog f9d686ee): an id the registry does not
+//! hold is refused with the forge and the Secret as they were, and a
+//! registry that does not answer is retried the same way. A firing that
+//! mints nothing does not read it.
+//!
 //! Order is the protocol: issue, install, verify, THEN revoke — the
 //! destructive call runs last and only after the new credential is
 //! proven working, exactly as the workflow's own description demands.
@@ -786,6 +792,66 @@ impl CredentialRotateForgejo {
         .await
     }
 
+    /// The credential's registry row must exist before anything is
+    /// minted: the rotation door answers 404 for an id it does not hold,
+    /// and until backlog f9d686ee that was first met recording the mint,
+    /// with a live token already on the forge that nothing declares.
+    /// Only the registry's own 404 is absence, and it is permanent. Any
+    /// other answer, a 200 that is not this row among them, says nothing
+    /// about the row and is retried. `orphan` is the token an earlier
+    /// firing of this packet left on the forge, which a refusal names.
+    async fn require_registry_row(
+        &self,
+        credential_id: &str,
+        token_name: &str,
+        orphan: Option<i64>,
+    ) -> Result<(), HandlerError> {
+        let url = format!("{}/api/credentials/{credential_id}", self.jobs());
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-boss-user", dispatcher_reader_header())
+            .header("x-sim-origin", super::common::sim_origin_value())
+            .send()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("GET {url}: {e}")))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let left = orphan.map_or_else(String::new, |id| {
+                format!(
+                    " An earlier firing of this packet left {token_name} (id {id}) on the forge, \
+                     its value lost; it is still there, to be deleted by its id."
+                )
+            });
+            return Err(HandlerError::Permanent(format!(
+                "credential {credential_id} has no registry row (GET {url} answered 404): its \
+                 rotation events would have nowhere to land, so nothing is minted, installed or \
+                 revoked.{left} Declare the row first: a [[credential]] block with this id in \
+                 the tenant directory's seeds/credentials.toml, landed by `boss tenant publish`. \
+                 This packet's signed scope will not fire again, so publishing the row does not \
+                 resume it: set job metadata abandoned = \"true\" to close this packet, then open \
+                 a new rotate-a-credential packet"
+            )));
+        }
+        if !status.is_success() {
+            return Err(HandlerError::Downstream(format!(
+                "GET {url} returned {status}; nothing is minted until the registry answers"
+            )));
+        }
+        let body: JsonValue = resp
+            .json()
+            .await
+            .map_err(|e| HandlerError::Downstream(format!("{url}: {e}")))?;
+        let row = super::common::row_or_refuse(body, &format!("GET {url}"))
+            .map_err(HandlerError::Downstream)?;
+        if row.get("id").and_then(JsonValue::as_str) != Some(credential_id) {
+            return Err(HandlerError::Downstream(format!(
+                "GET {url} answered some other credential's row; nothing is minted"
+            )));
+        }
+        Ok(())
+    }
+
     /// Land one rotation phase on the log through the registry's
     /// rotation door. The door injects `credential_id` from the path,
     /// records the `credential.<phase>` event, and on the install
@@ -1052,8 +1118,14 @@ impl Handler for CredentialRotateForgejo {
                 (token_id, value)
             }
             RotationPlan::ReplaceStale { .. } | RotationPlan::MintFresh => {
-                let replaced_orphan = matches!(plan, RotationPlan::ReplaceStale { .. });
-                if let RotationPlan::ReplaceStale { orphan_id } = plan {
+                let orphan = match plan {
+                    RotationPlan::ReplaceStale { orphan_id } => Some(orphan_id),
+                    _ => None,
+                };
+                let replaced_orphan = orphan.is_some();
+                self.require_registry_row(credential_id, &token_name, orphan)
+                    .await?;
+                if let Some(orphan_id) = orphan {
                     // Orphan from a died attempt; its value is gone
                     // for good, so retire it — by the id its ledger row
                     // carries — before re-minting.
@@ -1372,7 +1444,9 @@ impl Handler for CredentialRotateForgejo {
 mod tests {
     use super::*;
     use crate::handlers::credential_issuer::MintedToken;
-    use crate::handlers::credential_subject::stub::{About, PASTED, assert_unechoed, steerings};
+    use crate::handlers::credential_subject::stub::{
+        About, ELSEWHERE, PASTED, assert_unechoed, steerings,
+    };
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -1617,9 +1691,18 @@ mod tests {
         steps: Arc<Mutex<Vec<(String, String, JsonValue)>>>,
         fail_once: Arc<Mutex<Vec<String>>>,
         about: About,
+        registry: RegistryAnswer,
     }
 
+    /// What `GET /api/credentials/{id}` answers. `None` is the bare row of
+    /// the id asked for; a 404 also refuses that id at the rotation door,
+    /// as the registry does.
+    type RegistryAnswer = Arc<Mutex<Option<(u16, JsonValue)>>>;
+
     impl StubApi {
+        fn registry_answers(&self, status: u16, body: JsonValue) {
+            *self.registry.lock().unwrap() = Some((status, body));
+        }
         fn status(&self, slug: &str) -> String {
             self.steps
                 .lock()
@@ -1734,7 +1817,19 @@ mod tests {
         let (rot, fail_rot) = (rotations.clone(), fail_once.clone());
         let (jp, jm_patch) = (job_patches.clone(), job_meta.clone());
         let fail_patch = fail_once.clone();
+        let registry: RegistryAnswer = Default::default();
+        let (registry_get, registry_rot) = (registry.clone(), registry.clone());
         let jobs = Router::new()
+            .route(
+                "/api/credentials/{id}",
+                get(move |Path(id): Path<String>| {
+                    let answer = registry_get.lock().unwrap().clone();
+                    async move {
+                        let (status, body) = answer.unwrap_or((200, json!({ "id": id })));
+                        (StatusCode::from_u16(status).unwrap(), Json(body))
+                    }
+                }),
+            )
             .route(
                 "/api/jobs/{id}",
                 get(move |Path(id): Path<String>| {
@@ -1838,8 +1933,12 @@ mod tests {
                     move |Path((id, phase)): Path<(String, String)>,
                           Json(body): Json<JsonValue>| {
                         let (rot, fail) = (rot.clone(), fail_rot.clone());
+                        let undeclared = matches!(*registry_rot.lock().unwrap(), Some((404, _)));
                         async move {
                             let key = format!("{id}/{phase}");
+                            if undeclared {
+                                return (StatusCode::NOT_FOUND, "no credential").into_response();
+                            }
                             if take_failure(&fail, &key) {
                                 return (StatusCode::SERVICE_UNAVAILABLE, "blip").into_response();
                             }
@@ -1861,6 +1960,7 @@ mod tests {
             steps,
             fail_once,
             about,
+            registry,
         }
     }
 
@@ -2328,6 +2428,123 @@ mod tests {
             "the refusal comes BEFORE any side effect"
         );
         assert!(rotations.lock().unwrap().is_empty());
+    }
+
+    /// Backlog f9d686ee. The registry was first met when the mint was
+    /// recorded, so a rotation of an id it does not hold left a live token
+    /// nothing declares. The row is read first now: with none, or with no
+    /// readable answer, the forge and the Secret are left as they were.
+    /// Absence is refused for good; every other bad answer is retried.
+    /// Both plans that mint are held to it, and the one that replaces an
+    /// earlier firing's orphan deletes nothing either.
+    #[tokio::test]
+    async fn no_registry_row_or_no_readable_answer_touches_nothing_on_the_forge() {
+        let name = "boss-dev-forge-token-7ee101aa";
+        for (status, body, for_good) in [
+            (404, json!("no credential"), true),
+            (403, json!(null), false),
+            (500, json!("storage"), false),
+            (503, json!("blip"), false),
+            (200, json!(null), false),
+            (
+                200,
+                json!({ "data": {"id": "boss-dev-forge-token"} }),
+                false,
+            ),
+            (200, json!({ "id": ELSEWHERE }), false),
+        ] {
+            for orphan in [false, true] {
+                let why = format!("{status} {body}, orphan {orphan}");
+                let mut ledger = vec![tok(7, "the-old-write-token", "deadbeef")];
+                if orphan {
+                    ledger.push(tok(55, name, "51gone55"));
+                }
+                let issuer = FakeIssuer::with_tokens(ledger.clone());
+                let secrets = Arc::new(FakeSecrets::default());
+                let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+                api.registry_answers(status, body.clone());
+                let h =
+                    CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets.clone());
+                let err = h
+                    .invoke(
+                        &rotation_args(),
+                        &scope_done_ctx(Some("the-old-write-token")),
+                    )
+                    .await
+                    .expect_err(&why);
+                assert!(issuer.minted.lock().unwrap().is_empty(), "{why}: minted");
+                assert!(issuer.deleted.lock().unwrap().is_empty(), "{why}: deleted");
+                assert_eq!(*issuer.tokens.lock().unwrap(), ledger, "{why}");
+                assert!(secrets.map.lock().unwrap().is_empty(), "{why}");
+                assert!(api.rotations.lock().unwrap().is_empty(), "{why}");
+                assert!(api.captured.lock().unwrap().is_empty(), "{why}");
+                assert_eq!(err.is_permanent(), for_good, "{why}: {err}");
+                assert!(err.to_string().contains("boss-dev-forge-token"), "{err}");
+                // A refusal for good says the signed packet is spent and
+                // what follows it; a retried one must not (f16dabc4 F2).
+                for spent in [
+                    "will not fire again",
+                    "abandoned = \"true\"",
+                    "new rotate-a-credential packet",
+                ] {
+                    assert_eq!(
+                        err.to_string().contains(spent),
+                        for_good,
+                        "{why}: `{spent}`: {err}"
+                    );
+                }
+                // What an earlier firing left on the forge is named.
+                assert_eq!(
+                    err.to_string().contains(&format!("{name} (id 55)")),
+                    for_good && orphan,
+                    "{why}: {err}"
+                );
+            }
+        }
+    }
+
+    /// The retry after an unreadable registry mints once, as if the first
+    /// firing had not happened.
+    #[tokio::test]
+    async fn a_registry_that_answers_on_the_retry_lets_the_rotation_finish_once() {
+        let issuer = FakeIssuer::with_tokens(vec![]);
+        let secrets = Arc::new(FakeSecrets::default());
+        let api = stub_api(scoped(scope_metadata(None))).await;
+        api.registry_answers(503, json!("blip"));
+        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets);
+        h.invoke(&rotation_args(), &scope_done_ctx(None))
+            .await
+            .expect_err("the registry is dark");
+        *api.registry.lock().unwrap() = None;
+        h.invoke(&rotation_args(), &scope_done_ctx(None))
+            .await
+            .expect("the registry answers");
+        assert_eq!(issuer.minted.lock().unwrap().len(), 1);
+        assert!(issuer.deleted.lock().unwrap().is_empty());
+        assert_eq!(api.status("verify"), "completed");
+    }
+
+    /// A rotation whose token an earlier firing installed mints nothing, so
+    /// it does not wait on the registry read: it finishes as it did before
+    /// f9d686ee, the old token's revoke included.
+    #[tokio::test]
+    async fn a_resumed_rotation_that_mints_nothing_does_not_read_the_registry() {
+        let issuer = FakeIssuer::with_tokens(vec![tok(7, "the-old-write-token", "deadbeef")]);
+        let secrets = Arc::new(FakeSecrets::default());
+        let api = stub_api(scoped(scope_metadata(Some("the-old-write-token")))).await;
+        api.fail_once("boss-dev-forge-token/installed");
+        let h = CredentialRotateForgejo::new(api.url.clone(), issuer.clone(), secrets);
+        let ctx = scope_done_ctx(Some("the-old-write-token"));
+        h.invoke(&rotation_args(), &ctx)
+            .await
+            .expect_err("dies after the Secret write");
+        api.registry_answers(503, json!("blip"));
+        h.invoke(&rotation_args(), &ctx)
+            .await
+            .expect("the resume converges");
+        assert_eq!(issuer.minted.lock().unwrap().len(), 1, "no second mint");
+        assert_eq!(*issuer.deleted.lock().unwrap(), vec![7]);
+        assert_eq!(api.status("revoke"), "completed");
     }
 
     /// Backlog fb38a691. This handler read the scope step's `credential`

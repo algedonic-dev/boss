@@ -980,6 +980,74 @@ async fn metadata_custody_requires_the_actual_selected_installation_owner() {
     drop(retained_owner);
     bound.serving_owner().await.unwrap();
 }
+/// Ported from the saved ref feat/verify-managed-issuer-publication at
+/// 4409719770 (68e53553 S4), without its installed_inputs and quiescence,
+/// which are not on main. The launch records are read through the directory
+/// the held installation handed back, never by a path: a directory put in
+/// its place afterwards is not read, and the reader keeps the installation
+/// held for as long as it lives.
+#[tokio::test]
+async fn installed_metadata_reader_holds_selected_custody_and_original_descriptor() {
+    use crate::launch_controller::managed_cache::scope::{self, BrokerRecords};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:installed-metadata").await;
+    let owner = bound.serving_owner().await.unwrap();
+    let foreign = serving_owner_fixture().await;
+    assert!(
+        scope::FileRecords::from_installation(&bound, foreign)
+            .await
+            .is_err(),
+        "another installation's owner opens no launch records here"
+    );
+    let records = scope::FileRecords::from_installation(&bound, owner.clone())
+        .await
+        .unwrap();
+    let (mut record, _, _, _, request) = scope::tests::fixture();
+    assert!(
+        records.read(request.run).await.is_err(),
+        "metadata custody cannot invent issuer installation"
+    );
+    let metadata_root = root.join("managed-metadata");
+    let uid = std::fs::metadata(&root).unwrap().uid();
+    record.store_root = root.join("existing-qualified-cache");
+    record.owner = uid;
+    let installation = serde_json::json!({"schema":1,"bindings":record.installed,"store_root":root.join("existing-qualified-cache"),"owner":uid});
+    for (name, value) in [
+        ("installation.json".to_owned(), installation),
+        (
+            format!("{}.json", request.run),
+            serde_json::to_value(&record).unwrap(),
+        ),
+    ] {
+        let path = metadata_root.join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        // mode-bits-ok: a private record of the fixture, never an executable.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let read = records.read(request.run).await.unwrap();
+    assert_eq!(read.prepared.run, request.run.to_string());
+    assert_eq!(read.installed, record.installed);
+    assert_eq!(read.store_root, root.join("existing-qualified-cache"));
+    // An empty private directory put where the records were is never read:
+    // the reader keeps the descriptor it was handed.
+    let moved = root.join("moved-private-metadata");
+    std::fs::rename(&metadata_root, &moved).unwrap();
+    // mode-bits-ok: deliberate synthetic directory replacement.
+    std::fs::create_dir(&metadata_root).unwrap();
+    // mode-bits-ok: this is a private fixture directory, never an executable.
+    std::fs::set_permissions(&metadata_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        records.read(request.run).await.unwrap().prepared.run,
+        request.run.to_string()
+    );
+    drop(owner);
+    assert!(
+        bound.serving_owner().await.is_err(),
+        "a live reader of the launch records still holds the installation"
+    );
+    drop(records);
+    bound.serving_owner().await.unwrap();
+}
 #[tokio::test]
 async fn missing_current_custody_never_falls_back_to_the_genesis_owner() {
     let (bound, _, _, _, root, request, _) = file_fixture("birth:missing-head").await;

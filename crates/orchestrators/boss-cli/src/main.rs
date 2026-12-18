@@ -58,7 +58,7 @@ mod executor_share;
 mod experiment;
 mod factory;
 mod file_early;
-mod file_lock;
+use boss_dispatcher_handlers::file_lock;
 mod flag;
 mod freshness;
 mod gate;
@@ -78,10 +78,8 @@ mod job_aged_triage;
 mod job_externalise;
 mod kept_probe;
 mod launch;
-mod launch_binding;
 mod launch_cluster;
-mod launch_controller;
-mod launch_job;
+mod launch_metadata;
 mod ledger;
 mod machine_http;
 mod memory_index;
@@ -116,6 +114,7 @@ mod recovery;
 mod repair;
 mod reporting_to;
 mod rerail;
+mod reservation;
 mod review_verdict;
 mod roster;
 mod rule;
@@ -394,7 +393,8 @@ enum Commands {
                 "manifest", "rebase", "hold", "force_regate", "stale_base_anyway", "park_file",
                 "namespace", "park_summary", "park_excludes", "park_test", "park_verified",
                 "park_backlog_item", "park_partial_item", "park_no_item", "park_design",
-                "park_after", "park_also_answers", "park_probe", "park_probe_file",
+                "park_after", "park_also_answers", "park_bundle_leaves", "park_probe",
+                "park_probe_file",
                 "park_expect", "park_expect_file", "park_proof_event", "park_waits_on",
                 "park_waits_on_seen", "park_waits_on_owner", "park_waits_on_max_wait_hours",
             ]
@@ -566,6 +566,17 @@ enum Commands {
         /// naming a different item, because a car could name only one.
         #[arg(long, value_name = "ITEM")]
         park_also_answers: Vec<String>,
+        /// Auto-park: a member of the bundle this car's item heads that
+        /// the car deliberately LEAVES OPEN, and why, as
+        /// '<full member id>|<reason>' — repeatable, one member each
+        /// (design 8d6eff86 D1, backlog 3347506e). A car closing a bundle
+        /// parent accounts for every member exactly once: on
+        /// --park-also-answers (closed with it) or here (left open, with
+        /// the reason recorded on the car as `bundle_leaves`). A leave
+        /// closes nothing, and one naming no member of a parent this car
+        /// closes is refused.
+        #[arg(long, value_name = "MEMBER|REASON")]
+        park_bundle_leaves: Vec<String>,
         /// Auto-park: the probe that proves this change in production,
         /// written now by the builder who knows what it does. Recorded
         /// on the car as `proof_probe` and RUN — by `boss prove <car>
@@ -952,8 +963,10 @@ enum Commands {
         /// the receipt or refusal that carries it (design cccd9440;
         /// backlog 06d3a8f2). Refused: a nil, malformed or non-canonical
         /// id; an id other than the request the local pull journal still
-        /// holds pending; and, by the server, an id already recorded for
-        /// another station or actor. The same id again replays its pull.
+        /// holds pending, unless the server shows that one settled, when
+        /// its entry is kept as evidence and this pull goes on; and, by
+        /// the server, an id already recorded for another station or
+        /// actor. The same id again replays its pull.
         #[arg(long, requires = "station", value_parser = parse_request_id)]
         request: Option<uuid::Uuid>,
         /// When there is no room (the exit 75), wait for room instead of
@@ -1558,6 +1571,8 @@ enum Commands {
     Receipt(receipt::Cmd),
     #[command(flatten)]
     Repair(repair::Cmd),
+    #[command(flatten)]
+    Reservation(reservation::Cmd),
     #[command(flatten)]
     Running(running::Cmd),
     #[command(flatten)]
@@ -3608,6 +3623,7 @@ async fn main() -> Result<()> {
             park_design,
             park_after,
             park_also_answers,
+            park_bundle_leaves,
             park_probe,
             park_probe_file,
             park_expect,
@@ -3649,6 +3665,7 @@ async fn main() -> Result<()> {
                 design: park_design,
                 boards_after: park_after,
                 also_answers: park_also_answers,
+                bundle_leaves: park_bundle_leaves,
                 probe: crate::prose::opt_text_or_file(
                     "--park-probe",
                     "--park-probe-file",
@@ -3771,6 +3788,7 @@ async fn main() -> Result<()> {
         Commands::Merged(cmd) => merged::dispatch(cmd),
         Commands::Receipt(cmd) => receipt::dispatch(cmd).await,
         Commands::Repair(cmd) => repair::dispatch(cmd).await,
+        Commands::Reservation(cmd) => reservation::dispatch(cmd).await,
         Commands::Running(cmd) => running::dispatch(cmd).await,
         Commands::Steps(cmd) => steps::dispatch(cmd).await,
         Commands::Tenant(cmd) => tenant::dispatch(cmd).await,
@@ -3851,6 +3869,29 @@ async fn cmd_emit(kind: String, payload: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reservation_correction_requires_an_explicit_approval() {
+        let car = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let approval = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let apply = ["boss", "reservation", "apply", car];
+        assert!(Cli::try_parse_from(apply).is_err());
+        assert!(Cli::try_parse_from(apply.into_iter().chain(["--approval", approval])).is_ok());
+        let request = [
+            "boss",
+            "reservation",
+            "request",
+            car,
+            "--new-releaser",
+            "agent-fixture",
+            "--expires-at",
+            "2099-01-01T00:00:00Z",
+            "--why",
+            "The fixture car has a legacy reservation",
+        ];
+        assert!(Cli::try_parse_from(request).is_ok());
+        assert!(Cli::try_parse_from(request.into_iter().chain(["--approval", approval])).is_err());
+    }
+
     #[test]
     fn channels_executor_share_is_a_distinct_read_mode() {
         let args = ["boss", "channels", "--executor-share"];

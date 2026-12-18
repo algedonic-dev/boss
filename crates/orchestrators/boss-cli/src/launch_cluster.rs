@@ -1,8 +1,13 @@
 //! Native Kubernetes adapter and private durable controller journal.
 //! No effect is performed by parsing a row; launch selection must resolve
 //! a published generation, activation and issuer-owned login first.
-use crate::launch_controller::{Effect, Journal, Native, Transport};
 use async_trait::async_trait;
+use boss_dispatcher_handlers::launch_controller::{
+    self, Effect, Journal, Native, Transport,
+    journal::{FileJournal, durable_file},
+};
+use boss_dispatcher_handlers::launch_installation::{Bindings, credential_matches};
+use boss_dispatcher_handlers::launch_job;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -236,30 +241,6 @@ mod replay_tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bindings {
-    pub schema: u64,
-    pub generation: String,
-    pub harness: String,
-    pub harness_sha256: String,
-    pub image: String,
-    pub image_platform: String,
-    pub binary: String,
-    pub binary_version: String,
-    pub argv_help_sha256: String,
-    pub helper_sha256: String,
-    pub kubectl_sha256: String,
-    pub credential: String,
-    pub issuer: String,
-    pub principal: String,
-    pub scopes: Vec<String>,
-    pub storage_generation: String,
-    pub login_file: String,
-    pub secret: String,
-    pub renewal_owner: String,
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
@@ -297,7 +278,7 @@ pub(crate) async fn resolve(
         &protected_bytes(&generation.join(format!("agent-controller-{}.json", harness.id)))
             .map_err(anyhow::Error::msg)?,
     )?;
-    let actual = crate::launch_controller::hash(&std::fs::read(
+    let actual = launch_controller::hash(&std::fs::read(
         repo.join(crate::harness::DIR)
             .join(format!("{}.toml", harness.id)),
     )?);
@@ -308,8 +289,8 @@ pub(crate) async fn resolve(
         || binding.generation.len() != 40
         || !binding.generation.bytes().all(|b| b.is_ascii_hexdigit())
         || binding.image_platform != "linux/amd64"
-        || !crate::launch_job::is_pinned(&binding.image)
-        || !crate::launch_job::is_name(&binding.secret)
+        || !launch_job::is_pinned(&binding.image)
+        || !launch_job::is_name(&binding.secret)
         || !binding.binary.starts_with("/usr/local/bin/")
         || Path::new(&binding.binary)
             .file_name()
@@ -386,7 +367,7 @@ pub(crate) async fn resolve(
         );
     }
     let kubectl = control_kubectl(&binding);
-    if crate::launch_controller::hash(&protected_bytes(&kubectl).map_err(anyhow::Error::msg)?)
+    if launch_controller::hash(&protected_bytes(&kubectl).map_err(anyhow::Error::msg)?)
         != binding.kubectl_sha256
     {
         bail!("published native transport binary differs from its verified generation");
@@ -409,32 +390,10 @@ pub(crate) async fn resolve(
         ],
     )
     .await?;
-    if crate::launch_controller::hash(&helper) != binding.helper_sha256 {
+    if launch_controller::hash(&helper) != binding.helper_sha256 {
         bail!("published image helper witness differs from the landed source generation");
     }
     Ok(binding)
-}
-
-/// One registry/install predicate for launcher and private broker metadata.
-/// Parsing the typed row happens before this judgement; no value is read.
-pub(crate) fn credential_matches(
-    row: &boss_jobs::credentials::CredentialRow,
-    binding: &Bindings,
-) -> bool {
-    let expected_storage = format!("Secret boss-dev/{}/{}", binding.secret, binding.login_file);
-    row.id == binding.credential
-        && row.issuer == binding.issuer
-        && row.principal == binding.principal
-        && row.scopes == json!(binding.scopes)
-        && row.storage_location == expected_storage
-        && row.consumers.as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|c| c["kind"] == "harness" && c["location"] == binding.harness)
-        })
-        && row.rotated_at.map(|t| t.to_rfc3339()).as_deref()
-            == Some(binding.storage_generation.as_str())
-        && !crate::launch_job::DEV_POD_SECRETS.contains(&binding.secret.as_str())
 }
 
 fn is_digest(s: &str) -> bool {
@@ -480,7 +439,7 @@ async fn git_bytes(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
 
 pub(crate) async fn snapshot(
     repo: &Path,
-) -> anyhow::Result<(crate::launch_controller::Snapshot, Vec<u8>, Vec<u8>)> {
+) -> anyhow::Result<(launch_controller::Snapshot, Vec<u8>, Vec<u8>)> {
     use anyhow::{Context, bail};
     if !git_bytes(repo, &["status", "--porcelain", "--untracked-files=all"])
         .await?
@@ -532,13 +491,13 @@ pub(crate) async fn snapshot(
     {
         bail!("source changed while its immutable bundle was prepared");
     }
-    let snapshot = crate::launch_controller::Snapshot {
+    let snapshot = launch_controller::Snapshot {
         commit,
         main,
         tree,
-        sha256: crate::launch_controller::hash(&bundle),
+        sha256: launch_controller::hash(&bundle),
         bytes: bundle.len() as u64,
-        members_sha256: crate::launch_controller::hash(&members),
+        members_sha256: launch_controller::hash(&members),
         members_bytes: members.len() as u64,
     };
     Ok((snapshot, bundle, members))
@@ -557,8 +516,8 @@ pub(crate) async fn launch_at(
     plan: &crate::dispatch_launch::Plan,
     request: &crate::dispatch_launch::Request,
 ) -> anyhow::Result<Value> {
-    use crate::launch_controller::{Journal, Prepared};
     use anyhow::{Context, bail};
+    use launch_controller::{Journal, Prepared};
     let binding = plan
         .cluster
         .as_ref()
@@ -660,7 +619,7 @@ pub(crate) async fn launch_at(
     }
     let step = building["id"].as_str().context("building has no id")?;
     let expectation = json!({"schema":2,"minutes":15,"observer":observer,"actor":prepared.actor,
-        "prompt_sha256":crate::launch_controller::hash(&prepared.prompt),"snapshot_sha256":prepared.snapshot.sha256});
+        "prompt_sha256":launch_controller::hash(&prepared.prompt),"snapshot_sha256":prepared.snapshot.sha256});
     let handed = plan
         .harness
         .argv
@@ -689,7 +648,7 @@ pub(crate) async fn launch_at(
     .await?;
     let intent = json!({"schema":1,"backend":"cluster","status":"starting","harness":binding.harness,"generation":binding.generation,
         "actor":prepared.actor,"launched_by":observer,"declared_model":settings.model,"observed_model":null,"snapshot":prepared.snapshot,
-        "prompt_sha256":crate::launch_controller::hash(&prepared.prompt),"bound_seconds":prepared.bound.as_secs(),"dir":request.dir});
+        "prompt_sha256":launch_controller::hash(&prepared.prompt),"bound_seconds":prepared.bound.as_secs(),"dir":request.dir});
     api(
         reqwest::Method::PATCH,
         format!("/api/jobs/{run}/metadata"),
@@ -747,7 +706,7 @@ pub(crate) async fn launch_at(
         KubeTransport::new(control_kubectl(binding), captures).map_err(anyhow::Error::msg)?;
     let mut stops = crate::dispatch_launch::Stops::listen()?;
     let outcome = tokio::select! {
-        outcome=crate::launch_controller::run(&prepared,&mut transport,&mut journal)=>outcome,
+        outcome=launch_controller::run(&prepared,&mut transport,&mut journal)=>outcome,
         signal=stops.next()=>Err(format!("launcher interrupted by {signal}; independent cluster deadline and durable recovery remain")),
     };
     // A cancelled controller future never claims stop. Recovery uses only
@@ -763,13 +722,8 @@ pub(crate) async fn launch_at(
                 });
             let stopped = match original {
                 Ok(created) => {
-                    crate::launch_controller::stop_known(
-                        &prepared,
-                        &created,
-                        &mut transport,
-                        &mut journal,
-                    )
-                    .await
+                    launch_controller::stop_known(&prepared, &created, &mut transport, &mut journal)
+                        .await
                 }
                 Err(why) => Err(format!("no complete durable creation identity: {why}")),
             };
@@ -790,11 +744,11 @@ pub(crate) async fn launch_at(
         ("stdout", "stdout_file"),
         ("stderr", "stderr_file"),
     ] {
-        if let Some(path) = journal.files.last.get(kind) {
+        if let Some(path) = journal.files.latest(kind) {
             ending[key] = json!(path);
         }
     }
-    if let Some(path) = journal.files.last.get("transcript") {
+    if let Some(path) = journal.files.latest("transcript") {
         match std::fs::read_to_string(path).map_err(|e|e.to_string()).and_then(|text| {
             let model=crate::transcript_usage::read_models(&text).recorded().ok_or("native transcript has no billed model")?;
             let usage=crate::transcript_usage::sum_usage(&text).map(|u|json!({"input":u.input,"cache_read":u.cache_read,"cache_write":u.cache_write,"output":u.output,"turns":u.turns}));
@@ -908,7 +862,7 @@ impl Journal for ObserverJournal {
             let observer = self.observer.clone();
             let run = self.run.clone();
             let receipt = value.clone();
-            let root = self.files.root.clone();
+            let root = self.files.root().to_path_buf();
             self.pending.push(tokio::spawn(async move {
                 let delivery = async {
                     let call = |method: reqwest::Method, body: Option<Value>| async {
@@ -1061,7 +1015,7 @@ pub(crate) async fn recover_recorded(original: String, replay_only: bool) -> any
     if !directory.is_absolute() {
         bail!("original artifact locator is not absolute");
     }
-    let prepared: crate::launch_controller::Prepared = serde_json::from_slice(
+    let prepared: launch_controller::Prepared = serde_json::from_slice(
         &protected_bytes(&directory.join("prepared_inputs.json")).map_err(anyhow::Error::msg)?,
     )?;
     let binding: Bindings = serde_json::from_slice(
@@ -1168,7 +1122,7 @@ pub(crate) async fn recover_recorded(original: String, replay_only: bool) -> any
     if prepared.run != original || prepared.image != binding.image {
         bail!("durable inputs do not bind the original run/image");
     }
-    if crate::launch_controller::hash(
+    if launch_controller::hash(
         &protected_bytes(&control_kubectl(&binding)).map_err(anyhow::Error::msg)?,
     ) != binding.kubectl_sha256
     {
@@ -1186,7 +1140,7 @@ pub(crate) async fn recover_recorded(original: String, replay_only: bool) -> any
         .map_err(anyhow::Error::msg)?;
     let mut transport =
         KubeTransport::new(control_kubectl(&binding), root.clone()).map_err(anyhow::Error::msg)?;
-    let receipt = crate::launch_controller::recover(
+    let receipt = launch_controller::recover(
         &prepared,
         &created,
         &workspace,
@@ -1217,84 +1171,6 @@ pub(crate) async fn recover_recorded(original: String, replay_only: bool) -> any
         root.display()
     );
     Ok(())
-}
-
-pub(crate) struct FileJournal {
-    root: PathBuf,
-    sequence: u64,
-    last: std::collections::BTreeMap<String, PathBuf>,
-}
-
-impl FileJournal {
-    pub(crate) async fn create(root: &Path) -> Result<Self, String> {
-        let mut builder = tokio::fs::DirBuilder::new();
-        // mode-bits-ok: a new controller-owned private durable run journal
-        builder.mode(0o700);
-        builder.create(root).await.map_err(|e| e.to_string())?;
-        Ok(Self {
-            root: root.to_path_buf(),
-            sequence: 0,
-            last: std::collections::BTreeMap::new(),
-        })
-    }
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-    async fn original(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or("journal sequence overflow")?;
-        let path = self.root.join(format!("{:08}-{name}", self.sequence));
-        durable_file(&path, bytes).await?;
-        self.last.insert(name.into(), path);
-        Ok(())
-    }
-}
-
-async fn durable_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut options = tokio::fs::OpenOptions::new();
-    // mode-bits-ok: exact original evidence private to the controller
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options.open(path).await.map_err(|e| e.to_string())?;
-    file.write_all(bytes).await.map_err(|e| e.to_string())?;
-    file.sync_all().await.map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::File::open(parent)
-            .await
-            .map_err(|e| e.to_string())?
-            .sync_all()
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[async_trait]
-impl Journal for FileJournal {
-    async fn append(&mut self, kind: &str, bytes: &[u8]) -> Result<(), String> {
-        if !kind
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return Err("invalid journal kind".into());
-        }
-        self.original(kind, bytes).await
-    }
-    async fn record(&mut self, key: &str, value: &Value) -> Result<(), String> {
-        if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err("invalid monotonic journal key".into());
-        }
-        let path = self.root.join(format!("{key}.json"));
-        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        if path.exists() {
-            if tokio::fs::read(&path).await.map_err(|e| e.to_string())? == bytes {
-                return Ok(());
-            }
-            return Err(format!("journal refuses to replace {key}"));
-        }
-        durable_file(&path, &bytes).await
-    }
 }
 
 /// This adapter takes only the already-verified published control binary
@@ -1503,7 +1379,7 @@ impl Transport for KubeTransport {
             .checked_add(1)
             .ok_or("native capture sequence overflow")?;
         let prefix = self.captures.join(format!("native-{:08}", self.sequence));
-        durable_file(&prefix.with_extension("request.json"),&serde_json::to_vec(&json!({"argv":args,"input_sha256":crate::launch_controller::hash(&input),"input_bytes":input.len()})).map_err(|e|e.to_string())?).await?;
+        durable_file(&prefix.with_extension("request.json"),&serde_json::to_vec(&json!({"argv":args,"input_sha256":launch_controller::hash(&input),"input_bytes":input.len()})).map_err(|e|e.to_string())?).await?;
         durable_file(&prefix.with_extension("request-body"), &input).await?;
         let mut command = tokio::process::Command::new(&self.executable);
         command

@@ -876,6 +876,8 @@ pub(crate) async fn into_gate(
 /// ([`testing_frame::launch`]), and the verdict completes the frame, not
 /// the car's own `gate` step. `None` when the branch has no car at the
 /// station, which is every car until Engineering's routes are published.
+/// One whose intake is unfinished is an error and never `None`: the caller
+/// would go on to the car's own gate.
 async fn into_testing_frame(
     door: &dyn crate::car_retire::Door,
     cars: &[Value],
@@ -887,7 +889,10 @@ async fn into_testing_frame(
     let at_testing: Vec<&Value> = cars
         .iter()
         .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
-        .filter(|c| testing_frame::open_test_step(c).is_some())
+        .filter(|c| {
+            testing_frame::open_test_step(c).is_some()
+                || testing_frame::waits_on_intake(c).is_some()
+        })
         .collect();
     let found = match at_testing.as_slice() {
         [] => return Ok(None),
@@ -922,6 +927,49 @@ async fn into_testing_frame(
         );
     }
     Ok(Some(id.to_string()))
+}
+
+/// PURE: the refusal `boss gate` gives before it files or submits a
+/// gate-run, when a car on `branch` stands at the Testing station with its
+/// intake unfinished (design 79a93644: the intake ends before a gate
+/// starts). The move above refuses the same car, but only after the
+/// gate-run is submitted, and there an error is a warning.
+pub(crate) fn intake_refusal(cars: &[Value], branch: &str) -> Option<String> {
+    cars.iter()
+        .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
+        .find_map(testing_frame::waits_on_intake)
+        .map(|why| {
+            format!(
+                "boss gate: REFUSED — {why}. Complete the frame's open admission step and gate \
+                 {branch} again if it is admitted"
+            )
+        })
+}
+
+/// THE SAME LAUNCH, BY THE CONDUCTOR, OF A GATE LOST THERE: `car` waits at
+/// a frame its parent pushed after the loss
+/// ([`testing_frame::waiting_after_loss`]). The edge goes first
+/// ([`testing_frame::open_edge`]); the stamp is judged on the step as it
+/// was read, so a launch made since keeps it. Returns the car.
+pub(crate) async fn relaunch_into_frame(
+    door: &dyn crate::car_retire::Door,
+    car: &Value,
+    branch: &str,
+    relaunch: &str,
+    head: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
+    let edge = testing_frame::open_edge(car)
+        .ok_or_else(|| anyhow::anyhow!("the car's Testing frame has no open `test` step"))?;
+    door.send(
+        reqwest::Method::PATCH,
+        &format!("/api/jobs/{relaunch}/metadata"),
+        Some(edge),
+    )
+    .await?;
+    into_testing_frame(door, std::slice::from_ref(car), branch, relaunch, head, now)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no car on {branch} waits at the Testing station"))
 }
 
 /// A MACHINE RELAUNCH HOLDS THE GATE ITS LOST RUN HELD (backlog 37111b65
@@ -1578,6 +1626,66 @@ mod tests {
             assert!(edge.contains(&format!("\"step\":\"{held}\"")), "{edge}");
             assert_eq!(edge.contains("answers"), held == "t", "{edge}");
         }
+    }
+
+    /// NO GATE STARTS BEFORE THE INTAKE ENDS (79a93644, 631e65d8). `boss
+    /// gate` refuses on the cars it read, and a launch that got past that
+    /// read writes nothing: it never falls back to the car's own `gate`
+    /// step, which is ready here to be taken.
+    #[tokio::test]
+    async fn a_car_whose_testing_intake_is_unfinished_is_not_launched() {
+        let car = |test: &str, refused: &str| {
+            json!({"id": "car", "kind": "ship-a-change", "status": "open",
+            "metadata": {"branch": "feat/tested"},
+            "steps": [
+                {"id": "b", "spec_slug": "build", "status": "completed", "sort_order": 1},
+                {"id": "g", "spec_slug": "gate", "status": "ready", "sort_order": 2},
+                {"id": "t", "spec_slug": "test", "status": test, "sort_order": 9,
+                 "metadata": {"fulfilled_by": "gate-run"}},
+                {"id": "r", "spec_slug": "refused", "status": refused, "sort_order": 14},
+            ]})
+        };
+        for (test, refused) in [("pending", "pending"), ("skipped", "ready")] {
+            let waiting = car(test, refused);
+            let why = intake_refusal(std::slice::from_ref(&waiting), "feat/tested")
+                .expect("the gate is refused");
+            assert!(why.contains("Testing station"), "{why}");
+            assert_eq!(
+                intake_refusal(std::slice::from_ref(&waiting), "feat/other"),
+                None
+            );
+            let door = OneCar(waiting.clone().into(), Default::default());
+            let now = chrono::Utc::now();
+            let moved = into_gate(
+                &door,
+                "feat/tested",
+                "run",
+                "c90876d3",
+                "t",
+                None,
+                None,
+                now,
+            );
+            let why = moved.await.expect_err("nothing is launched").to_string();
+            assert!(why.contains("no gate starts for it"), "{why}");
+            assert_eq!(*door.0.lock().unwrap(), waiting, "{test}: nothing stamped");
+            assert!(door.1.lock().unwrap().is_empty(), "{test}: nothing written");
+        }
+        for (test, refused) in [("ready", "pending"), ("skipped", "completed")] {
+            assert_eq!(intake_refusal(&[car(test, refused)], "feat/tested"), None);
+        }
+    }
+
+    /// The refusal is given before the launch writes anything: ahead of
+    /// the reused packet's stamp and of the submission.
+    #[test]
+    fn the_gate_verb_refuses_an_unfinished_intake_before_its_first_write() {
+        let src = include_str!("gate.rs");
+        let at = |text: &str| src.find(text).unwrap_or_else(|| panic!("{text}"));
+        let refused = at("crate::car::intake_refusal(&open_cars, branch)");
+        assert!(at("let open_cars = all_open_cars(&http).await?;") < refused);
+        assert!(refused < at("Some(launching_patch(at))"));
+        assert!(refused < at("let receipt = reservation::submit(&http, &intent"));
     }
 
     #[test]

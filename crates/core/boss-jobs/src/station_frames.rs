@@ -274,12 +274,32 @@ pub struct RecordedReturn {
     pub returned: FramePopped,
 }
 
+/// The return a frame's steps may wait on (backlog 4d416279), read by
+/// their `ready_when` as `job.returned.station`, the id of the station
+/// that returned, and `job.returned.outcome`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LastReturn {
+    pub station: String,
+    pub outcome: String,
+}
+
+/// The push a parent's live route makes when the frame `pop` returned.
+/// Derived from the pop, so every retry is the same admission, and a
+/// replay can tell a routed arrival from any other.
+pub(crate) fn routed_push_id(pop: Uuid) -> Uuid {
+    Uuid::new_v5(&pop, b"routed-station-frame")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StationFrame {
     pub id: Uuid,
     pub pushed_at: DateTime<Utc>,
     pub admitted: FramePushed,
     pub returned: Option<RecordedReturn>,
+    /// The last station to return INTO this frame, or, before any has, the
+    /// return its parent routed here. `None` for a frame admitted by a
+    /// hand-off: an older return on the packet did not send it.
+    pub last_return: Option<LastReturn>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -301,6 +321,7 @@ pub fn replay(job_id: JobId, events: &[Event]) -> Result<Vec<StationFrame>, Repl
     let mut stack = Vec::<usize>::new();
     let mut event_ids = HashSet::new();
     let mut admitted_steps = HashSet::new();
+    let mut last: Option<(Uuid, LastReturn)> = None;
 
     for event in events {
         let bad_event = match event.kind.as_str() {
@@ -340,6 +361,10 @@ pub fn replay(job_id: JobId, events: &[Event]) -> Result<Vec<StationFrame>, Repl
                 pushed_at: event.timestamp,
                 admitted: pushed,
                 returned: None,
+                last_return: last
+                    .as_ref()
+                    .filter(|(pop, _)| routed_push_id(*pop) == event.id)
+                    .map(|(_, sent_by)| sent_by.clone()),
             });
         } else {
             let popped = FramePopped::deserialize(&event.payload).map_err(|_| bad_event)?;
@@ -354,11 +379,19 @@ pub fn replay(job_id: JobId, events: &[Event]) -> Result<Vec<StationFrame>, Repl
             if popped.outcome.trim().is_empty() {
                 return Err(ReplayError::InvalidPop(event.id));
             }
+            let returned = LastReturn {
+                station: frame.admitted.station.clone(),
+                outcome: popped.outcome.clone(),
+            };
             frame.returned = Some(RecordedReturn {
                 event_id: event.id,
                 at: event.timestamp,
                 returned: popped,
             });
+            if let Some(parent) = stack.last().and_then(|index| history.get_mut(*index)) {
+                parent.last_return = Some(returned.clone());
+            }
+            last = Some((event.id, returned));
         }
     }
     Ok(history)
@@ -753,6 +786,7 @@ mod tests {
             pushed_at: at,
             admitted: plan.frame,
             returned: None,
+            last_return: None,
         };
         let opened_admitted = (StepStatus::Ready, StepStatus::Skipped);
         let opened_returned = (StepStatus::Skipped, StepStatus::Ready);
@@ -830,7 +864,8 @@ mod tests {
             steps[2].metadata[MEASURED_AT_ADMISSION],
             json!({
                 "at": "1970-01-01T00:00:00Z",
-                "priority": "urgent",
+                // The number, as every read serves it (design 67f17da0 D5).
+                "priority": 800,
                 "tag_kinds": {
                     "read": "judged",
                     "authority": "infra/platform/admission-tag-kinds.toml",
@@ -876,8 +911,8 @@ mod tests {
     }
 
     /// A station's own protocol gets the finding where it carries the
-    /// duty, and a protocol that carries no such duty (test-a-change,
-    /// 2026-12-16) is admitted exactly as before.
+    /// duty, and a protocol that carries no such duty is admitted exactly
+    /// as before.
     #[test]
     fn a_declared_protocol_gets_the_finding_only_on_the_duty_it_carries() {
         let (station, mut protocol, mut job) = admission_fixture();
@@ -1148,6 +1183,51 @@ mod tests {
             let alone = push(job, Uuid::new_v4(), "child");
             let returned = pop(job, &alone, None);
             assert_eq!(judge(job, &[alone.0, returned], &[]), None);
+        }
+
+        /// What each frame's steps may wait on (backlog 4d416279).
+        #[test]
+        fn a_frame_knows_who_returned_into_it_or_whose_return_was_routed_to_it() {
+            let sent = |station: &str| {
+                Some(LastReturn {
+                    station: station.into(),
+                    outcome: "refused".into(),
+                })
+            };
+            let job = JobId::new();
+            let parent = push(job, Uuid::new_v4(), "parent");
+            let first = push(job, Uuid::new_v4(), "first");
+            let first_pop = pop(job, &first, None);
+            let routed = push(job, routed_push_id(first_pop.id), "second");
+            let grandchild = push(job, Uuid::new_v4(), "grandchild");
+            let grandchild_pop = pop(job, &grandchild, None);
+            let second_pop = pop(job, &routed, None);
+            // Handed here by a step after that return, which did not send it.
+            let handed = push(job, Uuid::new_v4(), "third");
+            let events = [
+                parent.0,
+                first.0,
+                first_pop,
+                routed.0,
+                grandchild.0,
+                grandchild_pop,
+                second_pop,
+                handed.0,
+            ];
+            let known = |upto: usize| -> Vec<Option<LastReturn>> {
+                let frames = replay(job, &events[..upto]).unwrap();
+                frames.into_iter().map(|frame| frame.last_return).collect()
+            };
+            assert_eq!(known(2), [None, None], "nothing has returned");
+            assert_eq!(known(4), [sent("first"), None, sent("first")]);
+            assert_eq!(
+                known(6),
+                [sent("first"), None, sent("grandchild"), None],
+                "a return is its own parent's, and no station's above it"
+            );
+            let all = known(8);
+            assert_eq!(all[0], sent("second"));
+            assert_eq!(all[4], None);
         }
     }
 }

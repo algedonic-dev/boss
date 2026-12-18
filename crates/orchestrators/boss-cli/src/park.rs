@@ -900,6 +900,58 @@ pub(crate) async fn refresh_in_place(
     Ok(())
 }
 
+/// The bundle members an `existing` car deliberately leaves open, as its
+/// `bundle_leaves` records them (`{member, reason}`, written by auto-park
+/// from the gate's `--park-bundle-leaves`; design 8d6eff86 D1, backlog
+/// 3347506e). This verb writes no leave, so a car it files carries none;
+/// a car it finishes or refreshes keeps the ones it has, and the closure
+/// judgement counts each as accounted for. An entry it cannot read — no
+/// canonical full member id, no reason, not a list — is refused naming
+/// the car's own `bundle_leaves` entry, never dropped: before reviews
+/// 2bfe7425/cc4fa964 F2 it became an empty member, and the refusal named
+/// `--park-bundle-leaves`, a flag this verb is never given.
+fn park_car_leaves(existing: Option<&Value>) -> Result<Vec<(String, String)>, String> {
+    use boss_jobs::item_bundle::BUNDLE_LEAVES;
+    let Some(recorded) = existing
+        .and_then(|car| car.get("metadata"))
+        .and_then(|md| md.get(BUNDLE_LEAVES))
+        .filter(|leaves| !leaves.is_null())
+    else {
+        return Ok(Vec::new());
+    };
+    let car = existing
+        .and_then(|car| car.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("this car");
+    let Some(entries) = recorded.as_array() else {
+        return Err(format!(
+            "boss park: REFUSED — car {car}'s {BUNDLE_LEAVES} is {recorded}, not a list of \
+             {{member, reason}}; the record is malformed, so this park cannot judge which \
+             bundle members the car leaves open (design 8d6eff86 D1)."
+        ));
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(at, leave)| {
+            let text = |k: &str| leave.get(k).and_then(Value::as_str).map(str::trim);
+            let member = text("member").filter(|m| {
+                uuid::Uuid::try_parse(m).is_ok_and(|id| id.hyphenated().to_string() == *m)
+            });
+            let reason = text("reason").filter(|r| !r.is_empty());
+            match (member, reason) {
+                (Some(member), Some(reason)) => Ok((member.to_string(), reason.to_string())),
+                _ => Err(format!(
+                    "boss park: REFUSED — car {car}'s {BUNDLE_LEAVES}[{at}] is {leave}, which \
+                     needs a full member id and a non-empty reason; the record is malformed, \
+                     so this park cannot judge which bundle members the car leaves open \
+                     (design 8d6eff86 D1)."
+                )),
+            }
+        })
+        .collect()
+}
+
 /// The items the car a park leaves at the dock CLOSES on merge, each once
 /// with the words that name it, and every item it names, closing or not
 /// (backlog 1674441a, review a1f77195 N1). With no car yet, the car this
@@ -1142,7 +1194,8 @@ pub(crate) async fn run(
         .map(|(words, id)| (words.clone(), id.as_str()))
         .collect();
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
-    if let Some(why) = crate::gate::park_bundle_closure_refusal(&closes, &named, &read) {
+    let leaves = park_car_leaves(existing).map_err(anyhow::Error::msg)?;
+    if let Some(why) = crate::gate::park_bundle_closure_refusal(&closes, &named, &leaves, &read) {
         bail!("{why}");
     }
     let proof = proof_for_park(gate_run, branch, existing, &requested_proof)?;
@@ -2878,8 +2931,52 @@ mod tests {
                 .map(|(words, id)| (words.clone(), id.as_str()))
                 .collect();
             let named: Vec<&str> = named.iter().map(String::as_str).collect();
-            crate::gate::park_bundle_closure_refusal(&closes, &named, &read)
+            match park_car_leaves(car) {
+                Ok(leaves) => {
+                    crate::gate::park_bundle_closure_refusal(&closes, &named, &leaves, &read)
+                }
+                Err(why) => Some(why),
+            }
         };
+
+        // 3347506e: a docked car carrying P, A, and B as a recorded leave
+        // (`bundle_leaves`, as auto-park writes it) strands nothing.
+        let leaving = json!({ "id": CAR, "metadata": {
+            "backlog_item": P, "also_answers": [A],
+            "bundle_leaves": [{ "member": B, "reason": "kept for its own car" }] } });
+        assert_eq!(judge(Some(P), Some(&leaving)), None);
+        // A leave entry with no reason is refused, not dropped.
+        let blank = json!({ "id": CAR, "metadata": {
+            "backlog_item": P, "also_answers": [A],
+            "bundle_leaves": [{ "member": B, "reason": "" }] } });
+        assert!(judge(Some(P), Some(&blank)).is_some());
+        // Reviews 2bfe7425/cc4fa964 F2: a malformed entry is refused
+        // naming the car's own record and its index, never the gate flag
+        // `--park-bundle-leaves` this verb is not given, nor an empty id.
+        for (case, recorded) in [
+            (
+                "a member that is no string",
+                json!([{ "member": 1, "reason": "r" }]),
+            ),
+            (
+                "a short member id",
+                json!([{ "member": "a4710bb8", "reason": "r" }]),
+            ),
+            ("no reason", json!([{ "member": B }])),
+            ("not a list", json!({ "member": B, "reason": "r" })),
+        ] {
+            let car = json!({ "id": CAR, "metadata": {
+                "backlog_item": P, "also_answers": [A], "bundle_leaves": recorded } });
+            let why = judge(Some(P), Some(&car)).expect(case);
+            assert!(
+                why.contains(&format!("car {CAR}'s bundle_leaves")),
+                "{case}: {why}"
+            );
+            assert!(!why.contains("--park-bundle-leaves"), "{case}: {why}");
+            if case != "not a list" {
+                assert!(why.contains("bundle_leaves[0]"), "{case}: {why}");
+            }
+        }
 
         // N1: the early car carries P; the park names no item.
         let early = json!({ "id": CAR, "metadata": { "backlog_item": P } });
@@ -2951,7 +3048,7 @@ mod tests {
             .find("park_closing_items(backlog_item.as_deref(), existing)")
             .expect("the items that car will close");
         let closure = run
-            .find("crate::gate::park_bundle_closure_refusal(&closes, &named, &read)")
+            .find("crate::gate::park_bundle_closure_refusal(&closes, &named, &leaves, &read)")
             .expect("the bundle closure is judged");
         let refresh = run
             .find("if let Some(car) = parked_car {")

@@ -3947,10 +3947,13 @@ async fn the_tree_read_serves_the_real_hosts_from_the_estate_registry() {
     // claim borrows from the root) beside its share of each build node it
     // reserves (w-4 since step 6 of its scratch sequence, backlog a4f981e4),
     // and the 3 of utility host w-2 it holds only to hand whole to the
-    // check lane (checks v2, engineering v12; backlog 9161d217).
+    // check lane (checks v2, engineering v12; backlog 9161d217). Codex's
+    // and Claude A's account pools are its own since v13 (backlog e97cb864).
     assert_eq!(
         held,
         vec![
+            "account:anthropic:claude-a",
+            "account:openai:codex",
             "host:w-1",
             "host:w-2",
             "host:w-4",

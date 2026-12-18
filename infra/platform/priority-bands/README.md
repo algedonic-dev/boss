@@ -11,8 +11,12 @@ without a bump, naming the field.
 
 ## What reads it today
 
-As of 2026-12-11 (backlog 9ca42fe5, the writers car), a packet's
-priority is a NUMBER, set and stored as one. `job::Priority` is a u16
+As of 2026-12-13 (backlog 9ca42fe5), a packet's priority is a NUMBER,
+set, stored and SERVED as one: every read gives `priority` as an integer
+0..=1000 with `priority_band` beside it on a job read, and every event
+recorded from here carries that integer. Events before it spell one of
+the four old words, which still reads as the number it migrated to, so
+the log rebuilds to the same rows. `job::Priority` is a u16
 (car 2b-2b-2a); `jobs.priority_number` holds it and every read selects it
 (car 2b-2b-2c), and since the writers car every write names it, so a
 number between the old words — a High 500, a Critical 750 — is admitted
@@ -20,12 +24,17 @@ at the create, the job PUT and the priority door, stored, and served as
 itself with `priority_band` beside it. The TEXT `jobs.priority` column
 stays only because it is NOT NULL behind a CHECK of the four old words:
 it holds the old word at or below the number
-(`boss_jobs::priority::stored_word`), which nothing reads, until the
-car that drops it. `boss job priority` takes a number 0..=1000, a band's
-name (which sets its `default`: `high` sets 500) or, until the car that
-refuses them (D4), an old word; it and the bundle parent raise send the
-priority as the wire serialises it, a number for any value between the
-words (note_raise_parent_wire).
+(`boss_jobs::priority::stored_word`), which only `boss-views` still reads
+(a saved view shows and filters on that word; review 6108c1ac A2), until
+the car that drops it. `boss job priority` takes a number 0..=1000, a
+band's name (which sets its `default`: `high` sets 500) or, until the car
+that refuses them (D4), an old word; it and the bundle parent raise send
+the priority as the wire serialises it, the number
+(note_raise_parent_wire). As of 2026-12-17 the wire itself reads the same
+three — so the create, the job PUT and the priority door take `critical`
+or `high` from a string writer, as the band's default — and refuses any
+other text naming the bands; a value read from a name is stored and
+recorded as its number, so no event spells a band.
 
 What orders by the number: the station queue's discipline and the
 bundle raise (car b1a0a277), the CLI's drain order — NEEDS YOU, MY WORK,
@@ -63,9 +72,10 @@ as the Rust region does (backlog cff9ba35). What reads the directory:
 - every job read (`GET /api/jobs`, `GET /api/jobs/{id}` and the reads
   that hand out its `JobDetail`, `GET /api/jobs/live`), which serves
   `priority_band` — the band the number falls in, with its label and
-  three flags — beside `priority` (an old word for the four numbers the
-  old words migrated to, the number otherwise);
-- `boss job priority`, which reads a band's name as its `default`;
+  three flags — beside `priority`, the number itself;
+- `boss job priority`, and since 2026-12-17 the jobs API wire
+  (`job::Priority`'s `Deserialize`), which read a band's name as its
+  `default`;
 - `GET /api/priority-bands`, the rows with each band's ceiling, under
   the workflow read;
 - `boss-platform-workflow-seed`, which publishes the directory into the
@@ -121,12 +131,16 @@ as the Rust region does (backlog cff9ba35). What reads the directory:
   test pins each one.
 
 The rest of the plan (D7) is owed on backlog 9ca42fe5, as of
-2026-12-11:
+2026-12-13:
 
 - the string writers that say `urgent` (handlers and scripts) move to
-  band names or numbers, then the doors refuse the old words (D4), and
-  `priority` is served as the number for every value;
-- the variant-named consts are deleted, and the TEXT `jobs.priority`
+  band names or numbers — the wire reads both as of 2026-12-17 — then
+  the doors refuse the old words (D4);
+- the variant-named consts are deleted, keeping the word each number was
+  recorded under (`boss_core::priority::word`), which a bounded close's
+  digest is reproduced with;
+- `boss-views` reads the TEXT `jobs.priority` column, so a view still
+  shows and filters on the old word; it moves to the number, and the TEXT
   column and its trigger are dropped once every image a deploy can roll
   back to writes `priority_number` itself;
 - car 3, the 2026-10-31 sweep's items move to High, each by the

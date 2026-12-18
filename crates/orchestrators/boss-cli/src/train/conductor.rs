@@ -3219,7 +3219,7 @@ impl Conductor {
             .collect();
         let car = match crate::gate::vouching_car(&branch, &sha, &open) {
             Some(v) => lg::CarStanding::VouchesForHead { car: v.car },
-            None => lg::car_standing(&cars, &branch),
+            None => lg::car_standing(&cars, &branch, rid),
         };
         let facts = lg::Facts {
             lost: run,
@@ -3350,6 +3350,14 @@ impl Conductor {
         sha: &str,
         now: DateTime<Utc>,
     ) -> String {
+        // A change at the Testing station is tested on its frame, never on
+        // the car's own `gate` step (backlog 4d416279).
+        if let Some(car) = boss_jobs::testing_frame::waiting_after_loss(cars, lost) {
+            return match crate::car::relaunch_into_frame(self, car, branch, new, sha, now).await {
+                Ok(id) => format!("; holds car {}'s Testing frame", id8(&id)),
+                Err(e) => format!("; holds no Testing frame ({e:#})"),
+            };
+        }
         let taken = crate::car::relaunch_into_gate(self, cars, branch, lost, new, sha, now).await;
         let (car, said) = match taken {
             Ok(None) => return String::new(),
@@ -8021,15 +8029,29 @@ impl Conductor {
             if let Some(reason) = boss_jobs::stranded::marked(metadata, "hold") {
                 bail!("not merging: collected car {id} is held: {reason}");
             }
-            // Its own Release step is the other place a car is braked
-            // (backlog 74515a2c). Nothing lands on it after its release,
-            // so this refuses only a car collected without one.
-            if let Some(step) = boss_jobs::car_release::release_phase(&car) {
-                let released = step
-                    .pointer("/metadata/release/sha")
-                    .and_then(Value::as_str);
-                boss_jobs::car_release::boards_on_its_release(&car, released.unwrap_or_default())
+            // The car's Release must stand on both the head assembled
+            // into this train and the head the forge serves now (design
+            // e35dc601 Q3). The release itself is evidence of neither head.
+            if boss_jobs::car_release::separate_release_step(&car).is_some() {
+                let boarded = boarded_head(&car);
+                boss_jobs::car_release::boards_on_its_release(&car, boarded.unwrap_or_default())
                     .map_err(|why| anyhow!("not merging: collected car {id}: {why}"))?;
+                if car.pointer("/metadata/train").and_then(Value::as_str) != Some(job_id(train)?) {
+                    bail!("not merging: collected car {id} has no boarding stamp for this train");
+                }
+                let branch = car
+                    .pointer("/metadata/branch")
+                    .and_then(Value::as_str)
+                    .filter(|branch| !branch.trim().is_empty())
+                    .with_context(|| format!("not merging: collected car {id} branch unread"))?;
+                let head = self.forge.branch_head(branch).await
+                    .with_context(|| format!("not merging: collected car {id} forge head unread"))?
+                    .with_context(|| format!("not merging: collected car {id} branch {branch} is missing on the forge"))?;
+                if Some(head.as_str()) != boarded {
+                    bail!(
+                        "not merging: collected car {id} now has head {head}, different from its boarded head"
+                    );
+                }
             }
         }
         Ok(())
@@ -11820,6 +11842,16 @@ mod tests {
 
     /// The same pass, with the gates hold the API answers.
     async fn lost_pass_under(clone: &str, sha: &str, hold: Option<Value>) -> (Vec<Value>, usize) {
+        lost_pass_over(clone, sha, hold, Vec::new()).await
+    }
+
+    /// The same pass again, with the branch's cars the API answers.
+    async fn lost_pass_over(
+        clone: &str,
+        sha: &str,
+        hold: Option<Value>,
+        cars: Vec<Value>,
+    ) -> (Vec<Value>, usize) {
         use axum::{
             Json, Router,
             extract::RawQuery,
@@ -11838,8 +11870,13 @@ mod tests {
             .route(
                 "/api/jobs",
                 get(move |RawQuery(q): RawQuery| {
-                    let held = q.is_some_and(|q| q.contains("kind=station-hold"));
-                    let rows: Vec<Value> = hold.clone().filter(|_| held).into_iter().collect();
+                    let asks = |kind: &str| q.as_deref().is_some_and(|q| q.contains(kind));
+                    let rows: Vec<Value> = if asks("kind=ship-a-change") {
+                        cars.clone()
+                    } else {
+                        let held = asks("kind=station-hold");
+                        hold.clone().filter(|_| held).into_iter().collect()
+                    };
                     async move { Json(json!({"total":rows.len(),"data":rows})) }
                 })
                 .post(move || {
@@ -11960,6 +11997,165 @@ mod tests {
                 .contains("could not be read"),
             "{refusal}"
         );
+    }
+
+    /// A `test-a-change` frame's `test` step, as the API answers it.
+    fn testing_step(order: i64, status: &str, gate_run: Value) -> Value {
+        json!({"id": format!("test-{order}"), "spec_slug": "test", "sort_order": order,
+               "status": status,
+               "metadata": {"fulfilled_by": "gate-run", "gate_run": gate_run}})
+    }
+
+    /// A GATE LOST AT THE TESTING STATION (backlog 4d416279), through the
+    /// conductor's own pass: attempted where a frame waits for it, held
+    /// while the loss is still on its way back, and declined where the
+    /// change was not sent back or another launch has it.
+    #[tokio::test]
+    async fn a_gate_lost_at_the_testing_station_is_relaunched_only_on_a_frame_that_waits() {
+        use boss_jobs::lost_gate as lg;
+        let (_g, clone) = clone_fixture("lost-testing-relaunch");
+        git_ok(&clone, &["checkout", "-q", "-b", "fix/tested", "main"]);
+        std::fs::write(clone.join("tested.rs"), "fn under_test() {}\n").expect("write");
+        git_ok(&clone, &["add", "-A"]);
+        git_ok(&clone, &["commit", "-qm", "work main lacks"]);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse");
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        git_ok(&clone, &["checkout", "-q", "main"]);
+        let clone = clone.display().to_string();
+        let pass = |steps: Vec<Value>, hold: Option<Value>| {
+            let car = json!({"id": "car", "kind": "ship-a-change", "status": "open",
+                "metadata": {"branch": "fix/lost-census"}, "steps": steps});
+            lost_pass_over(&clone, &sha, hold, vec![car])
+        };
+        let lost = |status: &str| testing_step(5, status, json!("lost-original"));
+        let returned = json!({"id": "out", "spec_slug": "lost", "kind": "outcome",
+                              "sort_order": 6, "status": "completed", "metadata": {}});
+
+        // The fixture's manifest is absent, so an attempt stops unfiled.
+        let again = vec![
+            lost("completed"),
+            returned.clone(),
+            testing_step(9, "ready", Value::Null),
+        ];
+        let (written, _) = pass(again.clone(), None).await;
+        assert_eq!(
+            written[0][lg::STAMP]["action"],
+            lg::ATTEMPTING,
+            "{written:?}"
+        );
+        let (written, posts) = pass(again, Some(the_hold())).await;
+        assert_eq!(posts, 0, "{written:?}");
+        let refused = &written.last().unwrap()[lg::REFUSALS]["last"][0]["cause"];
+        assert!(
+            refused.as_str().unwrap().contains("held: "),
+            "the gates hold stops it: {refused}"
+        );
+
+        let (written, posts) = pass(vec![lost("ready")], None).await;
+        assert_eq!((posts, written.len()), (0, 1), "{written:?}");
+        assert_eq!(written[0][lg::REFUSALS]["count"], 1, "{written:?}");
+
+        let overtaken = vec![lost("completed"), testing_step(9, "ready", json!("newer"))];
+        for (steps, says) in [
+            (vec![lost("completed"), returned], "not sent back"),
+            (overtaken, "gate-run newer holds it"),
+        ] {
+            let (written, posts) = pass(steps, None).await;
+            assert_eq!((posts, written.len()), (0, 1), "{written:?}");
+            let stamp = &written[0][lg::STAMP];
+            assert_eq!(stamp["action"], lg::DECLINED, "{stamp}");
+            assert!(stamp["reason"].as_str().unwrap().contains(says), "{stamp}");
+        }
+    }
+
+    /// THE RELAUNCH TAKES THE FRAME, NOT THE CAR'S GATE: its edge first,
+    /// then the stamp, judged on the step reading unheld. A launch made
+    /// since keeps the step, and the line says so.
+    #[tokio::test]
+    async fn a_relaunch_stamps_the_waiting_testing_frame_after_its_edge() {
+        use axum::{
+            Json, Router,
+            extract::Path as At,
+            http::{HeaderMap, StatusCode},
+            routing::patch,
+        };
+        use std::sync::{Arc, Mutex};
+        const HEAD: &str = "c90876d34a8d0f1e2d3c4b5a69788796a5b4c3d2";
+        for moved in [false, true] {
+            let wrote = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+            let (runs, steps) = (wrote.clone(), wrote.clone());
+            let app = Router::new()
+                .route(
+                    "/api/jobs/{id}/metadata",
+                    patch(move |At(id): At<String>, Json(body): Json<Value>| {
+                        runs.lock().unwrap().push((id, body));
+                        async { StatusCode::NO_CONTENT }
+                    }),
+                )
+                .route(
+                    "/api/jobs/{id}/steps/{step}/metadata",
+                    patch(
+                        move |At((_, step)): At<(String, String)>,
+                              headers: HeaderMap,
+                              Json(body): Json<Value>| {
+                            let expect = headers
+                                .get(boss_jobs::step_metadata_write::EXPECT_HEADER)
+                                .expect("a judged write")
+                                .to_str()
+                                .unwrap();
+                            let expect: Value = serde_json::from_str(expect).unwrap();
+                            assert_eq!(expect, json!({"gate_run": null, "gated_head": null}));
+                            steps.lock().unwrap().push((step, body));
+                            async move {
+                                if moved {
+                                    (StatusCode::CONFLICT, Json(json!({"code": "step_changed"})))
+                                } else {
+                                    (StatusCode::OK, Json(json!({})))
+                                }
+                            }
+                        },
+                    ),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let c = gate_place_conductor(format!("http://{address}"));
+            let gate = json!({"id": "gate", "spec_slug": "gate", "sort_order": 3,
+                "status": "ready", "metadata": {"fulfilled_by": "gate-run"}});
+            let cars = [
+                json!({"id": "car", "kind": "ship-a-change", "status": "open",
+                "metadata": {"branch": "fix/tested"},
+                "steps": [gate, testing_step(5, "completed", json!("lost-original")),
+                          testing_step(9, "ready", Value::Null)]}),
+            ];
+            let said = c
+                .relaunch_holds_the_gate(
+                    &cars,
+                    "fix/tested",
+                    "lost-original",
+                    "relaunch",
+                    HEAD,
+                    Utc::now(),
+                )
+                .await;
+            server.abort();
+            assert_eq!(said.contains("holds no Testing frame"), moved, "{said}");
+            assert_eq!(said.contains("holds car car's"), !moved, "{said}");
+            let wrote = wrote.lock().unwrap().clone();
+            assert_eq!(wrote[0].0, "relaunch", "the edge is first: {wrote:?}");
+            assert_eq!(
+                wrote[0].1["fulfils"],
+                json!({"job": "car", "step": "test-9", "answers": "test"})
+            );
+            assert!(wrote[1..].iter().all(|(at, _)| at == "test-9"), "{wrote:?}");
+            assert_eq!(wrote[1].1["gate_run"], "relaunch");
+            assert_eq!(wrote[1].1["gated_head"], HEAD);
+        }
     }
 
     /// Backlog 531093d2: the ancestry read's `?` returned before anything
@@ -21798,6 +21994,76 @@ mod tests {
     /// The merge's last look reads the Release step too: a car past its
     /// review with no standing release there is not merged.
     #[tokio::test]
+    async fn a_phased_car_whose_review_reopened_cannot_pass_the_merge_recheck() {
+        const H: &str = "1111111111111111111111111111111111111111";
+        const MOVED: &str = "2222222222222222222222222222222222222222";
+        let (_guard, clone) = clone_fixture("merge-open-phased-review");
+        let sor = Sor::default();
+        let mut conductor = dock_conductor(&clone);
+        conductor.cfg.jobs = sor.serve().await;
+        conductor.forge = forge_at(H);
+        let train = json!({"id":"t1", "metadata":{"boarded_jobs":["car-phased"]}});
+        let mut car = parked_at_review("car-phased", "feat/phased", json!({}));
+        car["metadata"]["train"] = json!("t1");
+        car["metadata"]["boarded_head"] = json!(H);
+        car["steps"].as_array_mut().unwrap().push(json!({
+            "id": "car-phased-rel", "spec_slug": "release", "status": "completed",
+            "metadata": {"hold_sha": H, "release": {"sha": H, "review": "r", "verdict": "release"}}
+        }));
+        car["steps"][0]["status"] = json!("completed");
+        sor.put(car.clone());
+        conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap();
+        conductor.forge = forge_at(MOVED);
+        let changed = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(
+            changed
+                .to_string()
+                .contains("different from its boarded head")
+        );
+        conductor.forge = dock_conductor(&clone).forge;
+        let unread = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(unread.to_string().contains("forge head unread"));
+        conductor.forge = forge_at(H);
+        let mut unbound = car.clone();
+        unbound["metadata"]["boarded_head"] = Value::Null;
+        sor.put(unbound.clone());
+        assert!(
+            conductor
+                .ensure_collected_cars_unheld(&train)
+                .await
+                .is_err()
+        );
+        unbound["metadata"]["boarded_head"] = json!(H);
+        unbound["metadata"]["train"] = json!("another-train");
+        sor.put(unbound);
+        let other_train = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(
+            other_train
+                .to_string()
+                .contains("no boarding stamp for this train")
+        );
+        car["steps"][0]["status"] = json!("ready");
+        sor.put(car);
+        let reopened = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(reopened.to_string().contains("requires a completed Review"));
+    }
+
+    #[tokio::test]
     async fn a_collected_phased_car_with_no_standing_release_is_not_merged() {
         const H1: &str = "1111111111111111111111111111111111111111";
         let (_guard, clone) = clone_fixture("merge-phased-release");
@@ -21805,6 +22071,7 @@ mod tests {
         let mut conductor = dock_conductor(&clone);
         conductor.cfg.jobs = sor.serve().await;
         let release = json!({"sha": H1, "review": "r", "verdict": "release"});
+        conductor.forge = forge_at(H1);
         for (md, merges) in [
             (json!({"hold_sha": H1, "release": release}), true),
             (
@@ -21819,11 +22086,13 @@ mod tests {
         ] {
             let mut car = parked_at_review("car-phased", "feat/phased", json!({}));
             car["steps"][0]["status"] = json!("completed");
+            car["metadata"]["train"] = json!("t1");
+            car["metadata"]["boarded_head"] = json!(H1);
             car["steps"].as_array_mut().unwrap().push(json!({
                 "id": "car-phased-rel", "spec_slug": "release", "title": "release",
                 "status": "active", "metadata": md}));
             sor.put(car);
-            let train = json!({"metadata": {"boarded_jobs": ["car-phased"]}});
+            let train = json!({"id":"t1", "metadata": {"boarded_jobs": ["car-phased"]}});
             let judged = conductor.ensure_collected_cars_unheld(&train).await;
             assert_eq!(judged.is_ok(), merges, "{md}: {judged:?}");
         }

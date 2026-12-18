@@ -2263,7 +2263,7 @@ mod tests {
             .iter()
             .find(|(p, _)| p == "PUT /api/jobs/al-1/priority")
             .unwrap_or_else(|| panic!("restored: {sent:?}"));
-        assert_eq!(restored.1["priority"], "urgent");
+        assert_eq!(restored.1["priority"], 800);
         assert!(
             sent.iter()
                 .all(|(p, _)| p != "PATCH /api/jobs/al-1/metadata"),

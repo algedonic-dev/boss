@@ -487,11 +487,21 @@ if [ -n "$LEDGER" ] && ledger_is_ours; then
     case "${dropped_on_disk:-x}" in *[!0-9]*) dropped_on_disk=0 ;; esac
 fi
 
+# The one priority the wrap files at, and the number the registry gives
+# that word (infra/platform/priority-bands/, design 67f17da0). It sends
+# the word, which every jobs API reads. A read serves the word or, once
+# the API serves priorities as numbers, the number, and the wrap
+# converges apart from the API, so the readback below takes both
+# (backlog 9ca42fe5: gate 439f7c7c read an admitted packet as another's).
+# Neither the registry nor the CLI is installed everywhere this runs, so
+# surface_usage_sh.rs pins the pair to the registry.
+PACKET_PRIORITY=standard
+PACKET_PRIORITY_NUMBER=200
 build_packet() {  # $1 = carry | hold, $2 = why the rows are held back
     jq -nR --arg kind "$KIND" --arg host "$HOST" --arg title "$LABEL — $(date +%F)" \
         --arg mode "$1" --arg because "${2:-}" --arg unmovable "$unmovable" \
         --argjson disk "$dropped_on_disk" --argjson unreadable "$unreadable" \
-        --argjson cap "$UNRECORDED_CAP" \
+        --argjson cap "$UNRECORDED_CAP" --arg priority "$PACKET_PRIORITY" \
         --argjson requests "$OPS_REQUESTS" --argjson request_info "$OPS_REQUESTS_INFO" --arg trigger "$TRIGGER" '
         # A line that is not a JSON object, is too long to be a row the
         # wrap wrote, or holds a NUL (a byte or \u0000) rides as its raw
@@ -515,7 +525,7 @@ build_packet() {  # $1 = carry | hold, $2 = why the rows are held back
             subject: {subject_kind: "custom", id: ("infra/" + $kind)},
             title: $title,
             owner_id: "emp-bootstrap-admin",
-            priority: "standard",
+            priority: $priority,
             status: "open",
             metadata: ({chore: $kind}
                 + (if $host == "" then {} else {host: $host} end)
@@ -601,7 +611,8 @@ if [ -n "$packet_id" ]; then
             2>"$curl_err") || read_rc=$?
         if [ "$read_rc" -eq 0 ] && [ "$read_status" = 200 ] \
             && jq_doc_file "$readback" \
-            && jq -e --arg owner "$admission_owner" --slurpfile sent "$payload" '
+            && jq -e --arg owner "$admission_owner" --slurpfile sent "$payload" \
+                --argjson priority_number "$PACKET_PRIORITY_NUMBER" '
                 . as $actual
                 | ($actual.owner_id | type == "string" and length > 0)
                   and ($actual.status | IN("draft", "open", "closed", "cancelled"))
@@ -613,6 +624,8 @@ if [ -n "$packet_id" ]; then
                   # to the protocol. Every caller-controlled field stays
                   # exact, including any owner not sent as that sentinel.
                   elif .key == "status" or (.key == "owner_id" and .value == $owner) then true
+                  # One priority, spelled either way (PACKET_PRIORITY).
+                  elif .key == "priority" then $actual.priority | IN($field.value, $priority_number)
                   else $actual[$field.key] == $field.value end))' "$readback" >/dev/null; then
             rc=0
             break

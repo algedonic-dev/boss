@@ -207,6 +207,14 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "marshal-a-car/form analyst $2.00 medium",
         "marshal-a-car/route-data analyst $2.00 medium",
         "marshal-a-car/refuse analyst $2.00 medium",
+        // Testing's copy of the same duties (631e65d8): a car or a train
+        // is compared with the open ones on its branch, so all five are
+        // reads of a few rows.
+        "test-a-change/belongs-here analyst $1.00 low",
+        "test-a-change/find-duplicate analyst $1.00 low",
+        "test-a-change/check-priority-and-tags analyst $1.00 low",
+        "test-a-change/consider-bundle analyst $1.00 low",
+        "test-a-change/record-return analyst $1.00 low",
     ]
     .into_iter()
     .map(str::to_string)

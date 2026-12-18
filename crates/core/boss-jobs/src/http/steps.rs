@@ -1237,6 +1237,7 @@ pub(super) struct AutomaticNomination {
 pub(super) enum StepWriteCondition {
     Completion(crate::conditional_completion::CompletionRequest),
     Nomination(serde_json::Value),
+    Return(crate::step_release::ClaimReturn),
 }
 
 /// Returns whether this write judged a review, so the metadata door can
@@ -1402,6 +1403,41 @@ pub(super) async fn nominate_if_unassigned<R: JobsRepository + 'static, B: Event
     .await
 }
 
+/// `POST /api/jobs/{id}/steps/{step_id}/return-claim` — GIVE BACK THE STEP
+/// AN ENDED RUN HELD, in one commit ([`crate::step_release::ClaimReturn`];
+/// backlog ea0b576b, design a0951d90). 204 when it went back; 200 with the
+/// record that stands when this run's claim went back before, nothing
+/// written; 409 `step_changed` when the step is another claim. It takes no
+/// authority the two writes it replaces did not: the step PUT's policy,
+/// scope and every refusal judge it.
+pub(super) async fn return_claim<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path(ids): Path<(String, String)>,
+    CurrentUser(user): CurrentUser,
+    headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
+    Json(returned): Json<crate::step_release::ClaimReturn>,
+) -> Response {
+    if !returned.valid() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "invalid claim return").into_response();
+    }
+    let body = serde_json::json!({
+        "status": "ready",
+        "assignee_id": returned.assignee_id,
+        (crate::flow_resources::EXIT_CLAIM_KEY): returned.resource_claim_id,
+    });
+    update_step_with_condition(
+        state,
+        ids,
+        user,
+        headers,
+        body,
+        Some(StepWriteCondition::Return(returned)),
+        caller.map(|axum::Extension(value)| value),
+    )
+    .await
+}
+
 pub(super) async fn get_step_version<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path((id, step_id_str)): Path<(String, String)>,
@@ -1448,10 +1484,11 @@ pub(super) async fn update_step_with_condition<
     condition: Option<StepWriteCondition>,
     caller: Option<crate::field_writer::CredentialedCaller>,
 ) -> Response {
-    let (condition, nomination) = match condition {
-        Some(StepWriteCondition::Completion(request)) => (Some(request), None),
-        Some(StepWriteCondition::Nomination(record)) => (None, Some(record)),
-        None => (None, None),
+    let (condition, nomination, returned) = match condition {
+        Some(StepWriteCondition::Completion(request)) => (Some(request), None, None),
+        Some(StepWriteCondition::Nomination(record)) => (None, Some(record), None),
+        Some(StepWriteCondition::Return(returned)) => (None, None, Some(returned)),
+        None => (None, None, None),
     };
     let (id, step_id_str) = ids;
     // The job segment is the id the page was opened with, so a short one
@@ -1652,6 +1689,36 @@ pub(super) async fn update_step_with_condition<
             .into_response();
     }
 
+    // Judged on the row the version compare freezes through the write, so
+    // a claim, a hand or a second return that lands after this line is
+    // refused there (backlog ea0b576b).
+    if let Some(returned) = &returned {
+        match returned.judge(old.status == StepStatus::Active, &old.metadata) {
+            crate::step_release::ReturnJudged::Held => {}
+            crate::step_release::ReturnJudged::AlreadyReturned(record) => {
+                return Json(serde_json::json!({
+                    "outcome": "already_returned", "record": record,
+                }))
+                .into_response();
+            }
+            crate::step_release::ReturnJudged::Moved => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": crate::step_metadata_write::STEP_CHANGED_ERROR,
+                        "code": crate::step_metadata_write::STEP_CHANGED_CODE,
+                        "step_id": step_id.to_string(),
+                        "hint": format!(
+                            "nothing was written; the step is not the claim run {} held",
+                            returned.run
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     if let Some(refusal) = assignment_refusal() {
         return refusal;
     }
@@ -1826,7 +1893,7 @@ pub(super) async fn update_step_with_condition<
             NOMINATION_REQUESTED.to_string(),
             record,
         )])),
-        _ => None,
+        _ => returned.map(|returned| returned.metadata()),
     };
     if let Some(mut evidence) = evidence {
         // Evidence is a metadata write too. Judge the same original
@@ -1859,6 +1926,10 @@ pub(super) async fn update_step_with_condition<
         {
             return refusal;
         }
+        // The station request goes with the run edge here as it does in the
+        // merge door, so a returned step names no pull (backlog ea0b576b).
+        let evidence =
+            crate::agent_runs::claim_request::merge_patch(&old.metadata, &evidence, None, None);
         let mut metadata = old.metadata.as_object().cloned().unwrap_or_default();
         for (key, value) in evidence {
             if value.is_null() {
@@ -3740,11 +3811,6 @@ pub(super) fn contract_refusal(job: &Job, why: &anyhow::Error) -> Response {
         .into_response()
 }
 
-/// The answer to a step write whose close did not land: a 500 NAMING
-/// THE PACKET and saying which half committed. The step row is already
-/// written, so the caller must not read this as "nothing happened" —
-/// nor, as the 204 it replaced let them, as "the packet closed"
-/// (backlog 29a7ea09).
 /// A STATION FRAME RETURNS ON ITS TERMINAL (backlog 074cb7c8, design
 /// ac03ddee D4). A frame's steps are appended after the packet's own
 /// protocol, so the packet's terminal lookup never sees them and their
@@ -3886,21 +3952,44 @@ fn frame_not_returned(
         .into_response()
 }
 
+/// The answer to a step write whose packet could not be closed: the step
+/// is recorded, and what would close the packet, said once. The caller
+/// must not read it as "nothing happened" — nor, as the 204 it replaced
+/// let them, as "the packet closed" (backlog 29a7ea09).
+///
+/// The re-send is asked for only where a re-send can settle it (backlog
+/// 0637287a). Every refusal but the 413 used to be a 500 carrying that
+/// advice, and a recovery hold or an immutable record judges the same row
+/// the same way each time, so a caller that retries a 5xx retried an
+/// answer that could not change. Those are a 409 naming what would change
+/// it, as the job door answers them (`persist_error_response`).
 fn close_not_written(job_id: &boss_core::job::JobId, e: &crate::port::JobsError) -> Response {
+    use crate::port::JobsError;
     tracing::error!(job_id = %job_id, error = %e, "step written, but its job close failed");
-    // A close the event bound refused (backlog 4f8783fb) is a packet too
-    // large to close. The 413 response names the reviewed migration
-    // needed to externalise existing values.
-    let (status, retry) = match e {
-        crate::port::JobsError::OverBudget(_) => (StatusCode::PAYLOAD_TOO_LARGE, ""),
-        _ => (
+    let (status, next) = match e {
+        // A close the event bound refused (backlog 4f8783fb) is a packet
+        // too large to close. The 413 response names the reviewed
+        // migration needed to externalise existing values.
+        JobsError::OverBudget(_) => (StatusCode::PAYLOAD_TOO_LARGE, ""),
+        JobsError::RecoveryHold(_) => (
+            StatusCode::CONFLICT,
+            "; a re-send is refused the same way until the hold lifts — its window ends, or \
+             the packet's recovered_at and held_days are corrected — and closes the packet then",
+        ),
+        JobsError::ImmutableMetadata(_) => (
+            StatusCode::CONFLICT,
+            "; a re-send is refused the same way until the packet's metadata, or the protocol \
+             version it is pinned to, admits the close",
+        ),
+        JobsError::Storage(_) | JobsError::JobChanged { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "; send the same request again — a re-send settles it",
         ),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, ""),
     };
     (
         status,
-        format!("the step was written, but closing job {job_id} failed: {e}{retry}"),
+        format!("the step is recorded, but closing job {job_id} failed: {e}{next}"),
     )
         .into_response()
 }
@@ -3968,6 +4057,13 @@ async fn review_reservation_expectation<R: JobsRepository + 'static, B: EventBus
     let Some(job) = job.filter(|job| carries_release_authority(old, job)) else {
         return Ok(None);
     };
+    if patch.contains_key(crate::car_release::transfer_write::RECEIPT) {
+        return Err((
+            StatusCode::CONFLICT,
+            "a Review transfer receipt is written only by the station's transfer door",
+        )
+            .into_response());
+    }
     // A correction's record is what spends its approval, so no other
     // write may plant, change or remove one (c3e83668).
     let correction = crate::car::RELEASER_CORRECTION;
@@ -4512,6 +4608,13 @@ pub(super) async fn record_step_metadata<R: JobsRepository + 'static, B: EventBu
         Ok(_) => return step_not_found(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    if carries_release_authority(&old, &job) && key == crate::car_release::transfer_write::RECEIPT {
+        return (
+            StatusCode::CONFLICT,
+            "a Review transfer receipt is written only by the station's transfer door",
+        )
+            .into_response();
+    }
     // The release writer must be able to clear the hold and operator stop
     // with its evidence under the same lock. A first record is immutable,
     // on today's review step as on a separate one.
@@ -7562,7 +7665,7 @@ async fn skip_open_step<R: JobsRepository + 'static, B: EventBus + 'static>(
     job_id: &boss_core::job::JobId,
     read: (Step, crate::port::StepVersion),
     terminal_stamp: &boss_core::publisher::EventStamp,
-) -> Result<(), String> {
+) -> Result<(), LeftOpen> {
     const ATTEMPTS: usize = 3;
     let (mut s, mut version) = read;
     for _ in 0..ATTEMPTS {
@@ -7615,11 +7718,9 @@ async fn skip_open_step<R: JobsRepository + 'static, B: EventBus + 'static>(
                 }
             }
             Err(e) => {
-                return Err(left_open(
-                    job_id,
-                    &s,
-                    &format!("the skip write failed ({e})"),
-                ));
+                let held = matches!(e, crate::port::JobsError::RecoveryHold(_));
+                let left = left_open(job_id, &s, &format!("the skip write failed ({e})"));
+                return Err(LeftOpen { held, ..left });
             }
         }
     }
@@ -7630,11 +7731,22 @@ async fn skip_open_step<R: JobsRepository + 'static, B: EventBus + 'static>(
     ))
 }
 
+/// What a packet's end left open, in words that name each step, and
+/// whether a recovery hold refused a skip. The hold refuses a re-send
+/// too, so the close says when it lifts instead (backlog 0637287a).
+pub(super) struct LeftOpen {
+    pub(super) why: String,
+    held: bool,
+}
+
 /// Why [`skip_open_step`] left `step` open, in words that name it —
 /// logged here, and returned for the refusal that names it to the caller.
-fn left_open(job_id: &boss_core::job::JobId, step: &Step, why: &str) -> String {
+fn left_open(job_id: &boss_core::job::JobId, step: &Step, why: &str) -> LeftOpen {
     tracing::error!(job_id = %job_id, step_id = %step.id, why, "a packet's end could not skip its open step");
-    format!("step {} ({}) was left open: {why}", step.id, step.title)
+    LeftOpen {
+        why: format!("step {} ({}) was left open: {why}", step.id, step.title),
+        held: false,
+    }
 }
 
 /// Skip every still-open step of a packet that is ending, through
@@ -7648,17 +7760,22 @@ pub(super) async fn skip_open_steps<R: JobsRepository + 'static, B: EventBus + '
     job_id: &boss_core::job::JobId,
     steps: Vec<(Step, crate::port::StepVersion)>,
     terminal_stamp: &boss_core::publisher::EventStamp,
-) -> Result<(), String> {
+) -> Result<(), LeftOpen> {
     let mut left = Vec::new();
+    let mut held = false;
     for read in steps {
-        if let Err(why) = skip_open_step(state, job_id, read, terminal_stamp).await {
-            left.push(why);
+        if let Err(one) = skip_open_step(state, job_id, read, terminal_stamp).await {
+            held |= one.held;
+            left.push(one.why);
         }
     }
     if left.is_empty() {
         Ok(())
     } else {
-        Err(left.join("; "))
+        Err(LeftOpen {
+            why: left.join("; "),
+            held,
+        })
     }
 }
 
@@ -8006,14 +8123,17 @@ async fn close_job_on_terminal<R: JobsRepository + 'static, B: EventBus + 'stati
     })?;
     // A step the skip left open stops the close the same way (backlog
     // 0887d2a9): the skip used to log and return, and the close below
-    // went ahead around the step it named.
+    // went ahead around the step it named. What to do about it is the
+    // caller's to say, once ([`close_not_written`]).
     skip_open_steps(state, job_id, steps, &terminal_stamp)
         .await
         .map_err(|left| {
-            crate::port::JobsError::Storage(format!(
-                "{left}, so it was not closed; send the same request again — a re-send \
-                 skips it and closes the packet"
-            ))
+            let why = format!("{}, so it was not closed", left.why);
+            if left.held {
+                crate::port::JobsError::RecoveryHold(why)
+            } else {
+                crate::port::JobsError::Storage(why)
+            }
         })?;
 
     let old_status = job.status;
@@ -8145,6 +8265,35 @@ pub(super) async fn reevaluate_and_persist<R: JobsRepository + 'static, B: Event
     if let Err(e) = reevaluate_reported(state, job, actor).await {
         tracing::warn!(job_id = %job.id, error = %e, "re-eval: the readiness pass did not complete");
     }
+    if let Err(e) = reevaluate_open_frames(state, job, actor).await {
+        tracing::warn!(job_id = %job.id, error = %e, "re-eval: the station frames' readiness pass did not complete");
+    }
+}
+
+/// THE SAME WRITE WAKES THE PACKET'S STATION FRAMES (backlog 4d416279). A
+/// frame's step can wait on the packet's metadata or on another of its
+/// steps' hold, and a write to either completes no step, so only this pass
+/// sees it: until 2026-12-17 such a step waited for the next completion on
+/// the packet, whatever that was.
+async fn reevaluate_open_frames<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), String> {
+    let Some(reg) = &state.kind_registry else {
+        return Ok(());
+    };
+    let pinned = match reg.get_version(&job.kind, job.workflow_version).await {
+        Ok(spec) => Some(spec),
+        Err(crate::registry::WorkflowError::NotFound(_)) => None,
+        Err(e) => {
+            return Err(format!(
+                "pinned Workflow {} v{} not resolvable: {e}",
+                job.kind, job.workflow_version
+            ));
+        }
+    };
+    reevaluate_station_frames(state, job, pinned.as_ref(), actor).await
 }
 
 /// [`reevaluate_and_persist`], answering whether the pass COMPLETED.
@@ -8315,13 +8464,79 @@ async fn reevaluate_station_frames<R: JobsRepository + 'static, B: EventBus + 's
                     frame.id, admitted.workflow_kind, admitted.workflow_version
                 )
             })?;
-        settle_passes(state, job, actor, &stamp, |steps| {
+        let judge = |steps: &mut [Step]| {
             crate::registry::reevaluate_station_frame(job, frame, &spec, steps)
                 .map_err(|e| format!("station frame {}: {e}", frame.id))
-        })
-        .await?;
+        };
+        settle_passes(state, job, actor, &stamp, judge).await?;
+        if answer_for_the_intake(state, job, frame, &spec, &stamp).await? {
+            settle_passes(state, job, actor, &stamp, judge).await?;
+        }
     }
     Ok(())
+}
+
+/// Complete the step a frame's intake answers, when one is owed
+/// ([`crate::station_returns::intake_answer`], design 79a93644), and say
+/// whether it did. The terminal that readies is completed by the rule
+/// that completes every marker, which returns the frame.
+///
+/// Signed as the caller, whose write ended the intake or re-sent the one
+/// that did; who decided is on the step. Judged against the row version
+/// read, so a second writer completes nothing: it reads the step done.
+async fn answer_for_the_intake<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &crate::registry::WorkflowSpec,
+    stamp: &boss_core::publisher::EventStamp,
+) -> Result<bool, String> {
+    const PASSES: usize = 3;
+    for _ in 0..PASSES {
+        let (mut steps, versions): (Vec<Step>, Vec<crate::port::StepVersion>) = state
+            .jobs
+            .list_steps_versioned(&job.id)
+            .await
+            .map_err(|e| format!("reading the steps failed: {e}"))?
+            .into_iter()
+            .unzip();
+        let Some((at, answer)) = crate::station_returns::intake_answer(frame, spec, &steps)
+            .map_err(|e| format!("station frame {}: {e}", frame.id))?
+        else {
+            return Ok(false);
+        };
+        let step = &mut steps[at];
+        match step.metadata.as_object_mut() {
+            Some(metadata) => metadata.extend(answer),
+            None => step.metadata = serde_json::Value::Object(answer),
+        }
+        step.status = StepStatus::Completed;
+        step.completed_on = Some(stamp.timestamp.date_naive());
+        step.completed_at = Some(stamp.timestamp);
+        step.completed_by = Some(stamp.actor().clone());
+        let mut facts = vec![stamp.event(events::STEP_UPDATED, events::step_state_payload(step))];
+        facts.extend(events::step_completion_markers(
+            stamp,
+            Some(job),
+            step,
+            None,
+        ));
+        match state
+            .jobs
+            .update_step_if_unchanged_at(step, versions[at], stamp.timestamp, &facts)
+            .await
+        {
+            Ok(()) => return Ok(true),
+            Err(crate::port::JobsError::StepChanged { .. }) => {}
+            Err(e) => {
+                return Err(format!(
+                    "completing step {} with the intake's reason failed: {e}",
+                    step.id
+                ));
+            }
+        }
+    }
+    Err("the step the intake answers kept changing; the packet is not returned yet".into())
 }
 
 /// One re-evaluation over the steps as read now: `judge` moves the rows
@@ -8449,57 +8664,12 @@ pub(super) async fn build_step_ready_event<R: JobsRepository + 'static, B: Event
     step: &Step,
     actor: &boss_core::actor::ActorId,
 ) -> boss_core::event::Event {
-    let subject_kind = boss_core::primitives::Subject::kind(&job.subject).to_string();
-    let subject_id = boss_core::primitives::Subject::id(&job.subject).to_string();
     let stamp = state
         .publisher
         .stamp_with_actor(actor.clone())
         .await
         .with_partition(job.partition);
-    stamp.event(
-        &format!("step.ready.{}", step.kind),
-        serde_json::json!({
-            "job_id": step.job_id.to_string(),
-            "step_id": step.id.to_string(),
-            "kind": step.kind,
-            "subject_kind": subject_kind,
-            "subject_id": subject_id,
-            // `workflow_kind` and `spec_slug` are hoisted to the
-            // payload root, and BOTH always present, exactly as
-            // `step.done.<kind>` hoists them and for the same reason:
-            // the dispatcher expr binder resolves flat top-level
-            // identifiers only, and an absent identifier is a
-            // PredicateFailed → Retry → dead-letter storm, not a quiet
-            // false.
-            //
-            // They are WHICH packet and WHICH step of it. The shared
-            // `step.ready.task` topic carries every task step on the
-            // board, so without these a "when this kind's step X
-            // becomes ready" rule had no `when` it could write and had
-            // to fetch the Job in a handler — which is what
-            // `ops.file_tag_release` and `maintenance.chore.file_reds`
-            // were written to do (backlog 4d53fae2, left by the
-            // builder of 89c95245).
-            //
-            // `workflow_kind` is "" only when the parent Job could not
-            // be read, like the subject fields above; `spec_slug` is
-            // "" for a step that has none (ad-hoc, or materialized
-            // before the column existed).
-            "workflow_kind": job.kind,
-            "spec_slug": step.spec_slug.clone().unwrap_or_default(),
-            // The packet's TITLE, hoisted for the same reason (backlog
-            // 77ac4f30, 2026-11-18): a rule that files work ABOUT the
-            // packet — a design-doc's `fold` filing its fold build —
-            // names it in words a person reads, and the binder cannot
-            // fetch the Job to find them. Always present; the Job is.
-            "job_title": job.title,
-            // A step assigned BEFORE it became ready notifies its
-            // assignee, not the role's on-call member — the handler
-            // prefers a named assignee when the payload carries one.
-            "assignee_id": step.assignee_id,
-            "metadata": step.metadata,
-        }),
-    )
+    events::step_ready_marker(&stamp, job, step)
 }
 
 #[cfg(test)]

@@ -166,7 +166,7 @@ async fn conditional_priority_moves_require_the_observed_priority_and_metadata()
         StatusCode::OK,
         "a matching observation may move: {body}"
     );
-    assert_eq!(read(&app, &id).await["priority"], "scheduled");
+    assert_eq!(read(&app, &id).await["priority"], 100);
     let after = app.jobs.recorded_events().len();
     assert_eq!(after, before + 1, "one retained state event");
     let (status, body) = set(&app, ADMIN, &id, ask).await;
@@ -222,7 +222,7 @@ async fn conditional_priority_restoration_never_overwrites_a_newer_move_back_to_
         StatusCode::CONFLICT,
         "the priority returned, but its history changed: {body}"
     );
-    assert_eq!(read(&app, &id).await["priority"], "scheduled");
+    assert_eq!(read(&app, &id).await["priority"], 100);
     assert_eq!(changes(&read(&app, &id).await).len(), 3);
     assert_eq!(app.jobs.recorded_events().len(), before);
 }
@@ -288,18 +288,15 @@ async fn the_move_lands_reads_back_and_records_who_and_why() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changed"], true, "{body}");
-    assert_eq!(body["from"], "standard", "{body}");
-    assert_eq!(body["priority"], "urgent", "{body}");
+    assert_eq!(body["from"], 200, "{body}");
+    assert_eq!(body["priority"], 800, "{body}");
 
     let job = read(&app, &id).await;
-    assert_eq!(
-        job["priority"], "urgent",
-        "the packet holds the move: {job}"
-    );
+    assert_eq!(job["priority"], 800, "the packet holds the move: {job}");
     let list = changes(&job);
     assert_eq!(list.len(), 1, "{job}");
-    assert_eq!(list[0]["from"], "standard");
-    assert_eq!(list[0]["to"], "urgent");
+    assert_eq!(list[0]["from"], 200);
+    assert_eq!(list[0]["to"], 800);
     assert_eq!(list[0]["by"], "emp-bootstrap-admin");
     assert_eq!(list[0]["why"], "the conductor is blocked on it");
     assert!(list[0]["at"].as_str().is_some_and(|s| !s.is_empty()));
@@ -310,7 +307,7 @@ async fn the_move_lands_reads_back_and_records_who_and_why() {
     let written: Vec<_> = events[events_before..].iter().collect();
     assert_eq!(written.len(), 1, "one state event: {written:?}");
     assert_eq!(written[0].kind, "jobs.job.updated");
-    assert_eq!(written[0].payload["priority"], "urgent");
+    assert_eq!(written[0].payload["priority"], 800);
     assert_eq!(written[0].payload["_actor"], "emp-bootstrap-admin");
 
     // A second move appends; the first record stays as it was.
@@ -325,8 +322,8 @@ async fn the_move_lands_reads_back_and_records_who_and_why() {
     let list = changes(&read(&app, &id).await);
     assert_eq!(list.len(), 2);
     assert_eq!(
-        (list[1]["from"].as_str(), list[1]["to"].as_str()),
-        (Some("urgent"), Some("emergency"))
+        (list[1]["from"].as_u64(), list[1]["to"].as_u64()),
+        (Some(800), Some(900))
     );
 }
 
@@ -359,14 +356,58 @@ async fn a_move_without_a_reason_or_with_an_unknown_word_is_refused() {
     for body in [
         json!({"priority": "urgent", "why": "   "}),
         json!({"priority": "urgent"}),
-        json!({"priority": "high", "why": "w"}),
+        json!({"priority": "loud", "why": "w"}),
     ] {
         let (status, said) = set(&app, ADMIN, &id, body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {said}");
     }
     let job = read(&app, &id).await;
-    assert_eq!(job["priority"], "standard");
+    assert_eq!(job["priority"], 200);
     assert!(changes(&job).is_empty());
+}
+
+/// Design 67f17da0 D4, readers before writers (backlog 9ca42fe5,
+/// 2026-12-17): the door takes a band's NAME and moves the packet to
+/// that band's default, as `boss job priority` already did, so a string
+/// writer can say `high` or `critical` before any door refuses the old
+/// words. The create door reads the same wire.
+#[tokio::test]
+async fn a_band_name_moves_the_packet_to_its_default() {
+    let app = app();
+    let id = open(&app).await;
+    let (status, said) = set(&app, ADMIN, &id, json!({"priority": "high", "why": "w"})).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let job = read(&app, &id).await;
+    assert_eq!(job["priority"], 500, "{job}");
+    assert_eq!(job["priority_band"]["name"], "high", "{job}");
+    let (status, said) = set(
+        &app,
+        ADMIN,
+        &id,
+        json!({"priority": "critical", "why": "w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(read(&app, &id).await["priority"], 800);
+    assert_eq!(changes(&read(&app, &id).await).len(), 2);
+
+    let (status, job) = send(
+        &app,
+        ADMIN,
+        "POST",
+        "/api/jobs",
+        json!({
+            "kind": KIND,
+            "subject": {"subject_kind": "custom", "id": "feat/y"},
+            "title": "t", "owner_id": "emp-bootstrap-admin",
+            "status": "open", "priority": "high",
+            "metadata": {}, "tags": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "job create: {job}");
+    let created = job["id"].as_str().expect("job id");
+    assert_eq!(read(&app, created).await["priority"], 500);
 }
 
 #[tokio::test]
@@ -386,7 +427,7 @@ async fn a_finished_packets_priority_does_not_move() {
         "names the status: {said}"
     );
     let job = read(&app, &id).await;
-    assert_eq!(job["priority"], "standard");
+    assert_eq!(job["priority"], 200);
     assert!(changes(&job).is_empty());
 }
 
@@ -396,7 +437,7 @@ async fn a_caller_who_may_not_update_the_job_is_refused() {
     let id = open(&app).await;
     let (status, said) = set(&app, READER, &id, json!({"priority": "urgent", "why": "w"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
-    assert_eq!(read(&app, &id).await["priority"], "standard");
+    assert_eq!(read(&app, &id).await["priority"], 200);
 }
 
 #[tokio::test]
@@ -486,13 +527,13 @@ async fn a_raised_member_raises_its_waiting_parent_and_says_so() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["priority"], "urgent", "{body}");
+    assert_eq!(body["priority"], 800, "{body}");
     assert_eq!(body["parent"]["id"], parent, "{body}");
-    assert_eq!(body["parent"]["from"], "standard", "{body}");
-    assert_eq!(body["parent"]["priority"], "urgent", "{body}");
+    assert_eq!(body["parent"]["from"], 200, "{body}");
+    assert_eq!(body["parent"]["priority"], 800, "{body}");
 
     let stored = read(&app, &parent).await;
-    assert_eq!(stored["priority"], "urgent", "{stored}");
+    assert_eq!(stored["priority"], 800, "{stored}");
     let list = changes(&stored);
     assert_eq!(list.len(), 1, "{stored}");
     assert_eq!(list[0]["by"], "emp-bootstrap-admin");
@@ -547,8 +588,8 @@ async fn a_member_raise_the_caller_may_not_make_on_the_parent_is_refused_whole()
         said.to_string().contains(&parent),
         "the refusal names the parent: {said}"
     );
-    assert_eq!(read(&app, &member).await["priority"], "standard");
-    assert_eq!(read(&app, &parent).await["priority"], "standard");
+    assert_eq!(read(&app, &member).await["priority"], 200);
+    assert_eq!(read(&app, &parent).await["priority"], 200);
     assert_eq!(
         app.jobs.recorded_events().len(),
         events_before,
@@ -575,5 +616,5 @@ async fn a_member_raise_the_caller_may_not_make_on_the_parent_is_refused_whole()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{said}");
-    assert_eq!(read(&app, &parent).await["priority"], "emergency");
+    assert_eq!(read(&app, &parent).await["priority"], 900);
 }

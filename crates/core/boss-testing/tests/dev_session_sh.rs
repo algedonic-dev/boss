@@ -1404,14 +1404,246 @@ fn seats() -> Vec<(String, String, String)> {
 
 /// A CLI stub that answers its login check (`codex login status`,
 /// `claude auth status`) with `rc`, recording the login home it was
-/// asked in.
+/// asked in: the variable that CLI reads, empty for its own default.
 fn login_stub(f: &Fixture, cli: &str, rc: i32) {
+    let var = login_home_var(cli);
     write_exec(
         &Path::new(&f.home()).join(".local/bin").join(cli),
         &format!(
-            "#!/usr/bin/env bash\necho \"{cli} $* config=${{CLAUDE_CONFIG_DIR:-}}\" >> \"$STUB_LOG\"\nexit {rc}\n"
+            "#!/usr/bin/env bash\necho \"{cli} $* config=${{{var}:-}}\" >> \"$STUB_LOG\"\nexit {rc}\n"
         ),
     );
+}
+
+fn login_home_var(cli: &str) -> &'static str {
+    match cli {
+        "codex" => "CODEX_HOME",
+        "claude" => "CLAUDE_CONFIG_DIR",
+        other => panic!("no login home is known for {other}"),
+    }
+}
+
+/// The login home a started seat was given, under `$HOME`: where its
+/// login was asked AND what its session carries, which must agree. None
+/// is the CLI's own default, with neither variable set.
+fn seat_login_home(f: &Fixture, seat: &str, cli: &str, said: &str) -> Option<String> {
+    let log = f.log();
+    let lines: Vec<&str> = log.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("ATTACHED ") && l.contains(&format!(" -s {seat} ")))
+        .unwrap_or_else(|| panic!("{seat} is started: {said}\n{log}"));
+    let under_home = |dir: &str| {
+        dir.strip_prefix(&format!("{}/", f.home()))
+            .unwrap_or_else(|| panic!("{seat}: {dir} is under the fixture home"))
+            .to_string()
+    };
+    let carried: Vec<String> = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+        .iter()
+        .filter_map(|var| {
+            let (_, rest) = lines[at].split_once(&format!(" -e {var}="))?;
+            assert_eq!(*var, login_home_var(cli), "{seat}: {}", lines[at]);
+            Some(under_home(rest.split(' ').next().unwrap_or_default()))
+        })
+        .collect();
+    assert!(carried.len() < 2, "{seat}: one home: {}", lines[at]);
+    let asked = lines[..at]
+        .iter()
+        .rev()
+        .find_map(|l| {
+            l.strip_prefix(&format!("{cli} "))
+                .and_then(|l| l.split_once(" config="))
+                .map(|(_, dir)| dir)
+        })
+        .unwrap_or_else(|| panic!("{seat}: its login is asked before it starts: {log}"));
+    let asked = (!asked.is_empty()).then(|| under_home(asked));
+    let carried = carried.into_iter().next();
+    assert_eq!(asked, carried, "{seat}: asked in the home it runs in");
+    carried
+}
+
+/// Every seat the tree ships and the login home it starts in, None being
+/// the CLI's own default (`$HOME/.codex`, `$HOME/.claude`). A home is an
+/// ACCOUNT, so a change to seats.tsv or to a harness's `home_default`
+/// that moves one is written here too.
+const SEAT_HOMES: [(&str, Option<&str>); 3] = [
+    ("codex-factory", None),
+    ("claude-b-factory", Some(".claude-b")),
+    ("conductor", None),
+];
+
+#[test]
+fn every_shipped_seat_starts_in_its_own_login_home() {
+    // A hand-run --boot inherits its caller's login home; no seat's login
+    // is asked there.
+    for ambient in [
+        vec![],
+        vec![
+            ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+            ("CODEX_HOME", "/elsewhere"),
+        ],
+    ] {
+        let f = Fixture::new("seat-homes", &["codex", "claude"]);
+        let (rc, out) = boot(&f, &ambient);
+        assert_eq!(rc, 0, "{out}");
+        let homes: Vec<(String, Option<String>)> = seats()
+            .into_iter()
+            .map(|(seat, cli, _)| {
+                let home = seat_login_home(&f, &seat, &cli, &out);
+                (seat, home)
+            })
+            .collect();
+        let pinned: Vec<(String, Option<String>)> = SEAT_HOMES
+            .iter()
+            .map(|(seat, home)| (seat.to_string(), home.map(str::to_string)))
+            .collect();
+        assert_eq!(homes, pinned, "{out}");
+    }
+}
+
+/// THE CASE (landed review d5a3f1ca F1, item 37e71bb1): the home followed
+/// the literal twin name `claude-b`, so Claude B's seat with no twin, or
+/// a renamed one, passed its login check in the first account's home and
+/// ran there while signing as agent-claude-b. The home is the seat's
+/// AGENT's, under its id or an alias, whatever the twin says.
+#[test]
+fn a_seats_login_home_follows_its_agent_and_never_its_twin() {
+    for (cli, actor, twin, home) in [
+        ("claude", "claude-b@algedonic.dev", "-", Some(".claude-b")),
+        (
+            "claude",
+            "claude-b@algedonic.dev",
+            "claude-b-tui",
+            Some(".claude-b"),
+        ),
+        ("claude", "agent-claude-b", "-", Some(".claude-b")),
+        ("claude", "agent-claude-b", "claude-b", Some(".claude-b")),
+        ("claude", "claude@algedonic.dev", "dev-tui", None),
+        ("codex", "codex@algedonic.dev", "-", None),
+    ] {
+        let f = Fixture::new("seat-home-by-agent", &["codex", "claude"]);
+        let rows = f.root.join("seats.tsv");
+        std::fs::write(
+            &rows,
+            format!("a-seat {cli} {actor} infra/dev/factory-drain.md 60 {twin} -\n"),
+        )
+        .expect("seat row");
+        let (rc, out) = boot(&f, &[("BOSS_DEV_SEATS", rows.to_str().unwrap())]);
+        assert_eq!(rc, 0, "{out}");
+        assert_eq!(
+            seat_login_home(&f, "a-seat", cli, &out).as_deref(),
+            home,
+            "{cli} {actor} twin {twin}: {out}\n{}",
+            f.log()
+        );
+    }
+}
+
+/// An agent whose login home is not declared exactly once, for the CLI
+/// its seat runs, does not start: the CLI's default is another account's
+/// login, so it is never the fallback. The line names the agent, and no
+/// login is asked anywhere.
+#[test]
+fn a_seat_whose_agents_login_home_is_unknown_does_not_start() {
+    let declared = |actor: &str, home: &str| {
+        format!("actor = \"{actor}\"\n\n[transcript]\nhome_env = \"CLAUDE_CONFIG_DIR\"\n{home}\n")
+    };
+    let good = declared("agent-claude-b", "home_default = \".claude-b\"");
+    for (label, cli, files) in [
+        ("none", "claude", vec![]),
+        (
+            "another-agents",
+            "claude",
+            vec![declared("agent-claude", "home_default = \".claude\"")],
+        ),
+        ("twice", "claude", vec![good.clone(), good.clone()]),
+        ("no-home", "claude", vec![declared("agent-claude-b", "")]),
+        (
+            "home-outside-transcript",
+            "claude",
+            vec![declared(
+                "agent-claude-b",
+                "[other]\nhome_default = \".claude-b\"",
+            )],
+        ),
+        (
+            "climbing",
+            "claude",
+            vec![declared("agent-claude-b", "home_default = \"../other\"")],
+        ),
+        ("another-cli", "codex", vec![good.clone()]),
+    ] {
+        let f = Fixture::new(&format!("seat-home-{label}"), &["codex", "claude"]);
+        let harnesses = f.root.join("harnesses");
+        create_dir(&harnesses);
+        for (i, body) in files.iter().enumerate() {
+            std::fs::write(harnesses.join(format!("h{i}.toml")), body).expect("harness");
+        }
+        let rows = f.root.join("seats.tsv");
+        std::fs::write(
+            &rows,
+            format!("a-seat {cli} claude-b@algedonic.dev infra/dev/factory-drain.md 60 - -\n"),
+        )
+        .expect("seat row");
+        let (rc, out) = boot(
+            &f,
+            &[
+                ("BOSS_DEV_SEATS", rows.to_str().unwrap()),
+                ("BOSS_DEV_HARNESSES", harnesses.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(rc, 0, "{label}: {out}");
+        assert!(
+            out.contains("seat a-seat: not started")
+                && out.contains("no one login home for agent-claude-b"),
+            "{label}: {out}"
+        );
+        let log = f.log();
+        assert!(!log.contains("new-session"), "{label}: {log}");
+        assert!(!log.contains(" status config="), "{label}: {log}");
+    }
+}
+
+/// Option 6 with the registry dark starts unsigned, as it always has: its
+/// row names the agent by id, which needs no registry to find its home.
+/// A row naming it by alias cannot be resolved there, so it does not
+/// start; a loop already running is still joined, never created.
+#[test]
+fn option_six_needs_its_agents_home_and_still_joins_a_running_loop() {
+    for (actor, running, starts) in [
+        ("agent-codex", "", "-A -s codex-factory"),
+        ("codex@algedonic.dev", "", "-A -s shell"),
+        ("codex@algedonic.dev", "codex-factory", ""),
+    ] {
+        let f = Fixture::new("opt6-dark", &["codex"]);
+        let rows = f.root.join("seats.tsv");
+        std::fs::write(
+            &rows,
+            format!("codex-factory codex {actor} infra/dev/factory-drain.md 60 codex -\n"),
+        )
+        .expect("seat row");
+        let env = [
+            ("BOSS_DEV_SEATS", rows.to_str().unwrap()),
+            ("STUB_API_DOWN", "1"),
+        ];
+        let (rc, out) = f.run(running, "6\n4\n", &env);
+        assert_eq!(rc, 0, "{out}");
+        let log = f.log();
+        if starts.is_empty() {
+            assert!(
+                log.contains("tmux attach-session -t =codex-factory"),
+                "{out}\n{log}"
+            );
+            assert!(!log.contains("new-session"), "{log}");
+        } else {
+            assert!(f.attached().contains(starts), "{actor}: {out}\n{log}");
+        }
+        assert_eq!(
+            out.contains("no one login home for codex@algedonic.dev"),
+            starts.contains("shell"),
+            "{actor}: {out}"
+        );
+    }
 }
 
 /// The same coordinator row may select either reviewed adapter. No

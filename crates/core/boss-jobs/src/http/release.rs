@@ -36,6 +36,7 @@ use axum::extract::Path;
 use boss_core::actor::{ActorId, ExecutorKind};
 
 use crate::car_release::{self, ExecutorRecordReader, ReleaseAsk};
+use crate::port::JobsError;
 
 /// The rule's reads, answered from this process's own stores. These
 /// are the same rows `GET /api/workflows/{kind}/versions/{v}` and `GET
@@ -718,6 +719,147 @@ pub(super) async fn release_car<R: JobsRepository + 'static, B: EventBus + 'stat
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     release_response(car_id, &after, &granted)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewTransferAsk {
+    review: uuid::Uuid,
+}
+
+/// The station machine's hand-off. Its authenticated caller cannot use
+/// this door to release the car or to spend a person's reservation.
+pub(super) async fn transfer_review<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    Path(id): Path<String>,
+    CurrentUser(user): CurrentUser,
+    proof: Option<axum::Extension<boss_core::machine_gate::VerifiedEstate>>,
+    Json(ask): Json<ReviewTransferAsk>,
+) -> Response {
+    use crate::car_release::transfer_write::{self, Request};
+
+    let Some(actor) = user
+        .ambient_actor()
+        .filter(|a| transfer_write::station_actor(&a.to_string()))
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            "only the station's review verdict rule transfers Review",
+        )
+            .into_response();
+    };
+    if proof.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            "the review transfer needs a verified machine credential",
+        )
+            .into_response();
+    }
+    let read_scope = match job_read_scope(&state, &user).await {
+        Ok(scope) => scope,
+        Err(refusal) => return refusal,
+    };
+    let car = match readable_path_job(&state, &user, &read_scope, &id).await {
+        Ok(job) if job.kind == "ship-a-change" => job,
+        Ok(_) => return packet_not_found(),
+        Err(refusal) => return refusal,
+    };
+    let steps = match state.jobs.list_steps(&car.id).await {
+        Ok(steps) => steps,
+        Err(error) => return transfer_error(error),
+    };
+    let (review, release) = match transfer_write::phase_steps(&steps) {
+        Ok(pair) => pair,
+        Err(error) => return transfer_error(error),
+    };
+    let write_scope = match state
+        .policy
+        .ask(&user, boss_policy_client::controls::UPDATE_STEP)
+        .await
+    {
+        Ok(boss_policy_client::Decision::Allow { scope }) => scope,
+        Ok(boss_policy_client::Decision::Deny { reason }) => {
+            return (StatusCode::FORBIDDEN, reason).into_response();
+        }
+        Err(error) => return error.into_response(),
+    };
+    if ![review, release]
+        .into_iter()
+        .all(|step| step_writable_reported(&state, &user, &write_scope, Some(&car), step))
+    {
+        return packet_not_found();
+    }
+    let run_id = boss_core::job::JobId::from_uuid(ask.review);
+    match transfer_write::replay(&steps, run_id) {
+        Ok(Some(receipt)) => return Json(serde_json::json!({"receipt": receipt})).into_response(),
+        Ok(None) => {}
+        Err(error) => return transfer_error(error),
+    }
+    let run = match readable_job(&state, &user, &read_scope, &run_id).await {
+        Ok(job) => job,
+        Err(refusal) => return refusal,
+    };
+    let run_steps = match state.jobs.list_steps(&run_id).await {
+        Ok(steps) => steps,
+        Err(error) => return transfer_error(error),
+    };
+    let car_snapshot = match transfer_write::packet(&car, &steps) {
+        Ok(value) => value,
+        Err(error) => return transfer_error(error),
+    };
+    let run_snapshot = match transfer_write::packet(&run, &run_steps) {
+        Ok(value) => value,
+        Err(error) => return transfer_error(error),
+    };
+    let reader = StoreReader {
+        state: &state,
+        history_scope: None,
+    };
+    let judgement =
+        match car_release::prepare_review_transfer(&reader, &car_snapshot, &run_snapshot).await {
+            Ok(judgement) => judgement,
+            Err(why) => return refused(why),
+        };
+    let Some(registry) = &state.kind_registry else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the pinned workflow cannot be read",
+        )
+            .into_response();
+    };
+    let protocol = match registry.get_version(&car.kind, car.workflow_version).await {
+        Ok(protocol) => protocol,
+        Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+    };
+    let request = Request {
+        car: car.id,
+        run: run.id,
+        judgement: &judgement,
+        protocol: &protocol,
+        types: &state.step_registry,
+    };
+    let stamp = state
+        .publisher
+        .stamp_with_actor(actor)
+        .await
+        .with_partition(car.partition);
+    match state.jobs.transfer_car_review_at(&request, &stamp).await {
+        Ok(receipt) => Json(serde_json::json!({"receipt": receipt})).into_response(),
+        Err(error) => transfer_error(error),
+    }
+}
+
+fn transfer_error(error: JobsError) -> Response {
+    match &error {
+        JobsError::NotFound(_) => packet_not_found(),
+        JobsError::StepChanged { .. }
+        | JobsError::JobChanged { .. }
+        | JobsError::SelectionConflict(_) => refused(error.to_string()),
+        JobsError::OverBudget(_) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, error.to_string()).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 fn release_response(

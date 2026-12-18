@@ -1027,12 +1027,12 @@ async fn the_read_carries_what_outranks_regular_order_oldest_first() {
     let board = v["outranks"].as_array().expect("an answered board");
     let titles: Vec<&str> = board.iter().filter_map(|o| o["title"].as_str()).collect();
     assert_eq!(titles, ["item 1", "item 2"], "{v}");
-    assert_eq!(board[0]["priority"], "urgent");
+    assert_eq!(board[0]["priority"], 800);
     assert_eq!(board[0]["kind"], "backlog-item");
     assert_eq!(board[0]["age_minutes"], 27 * 60);
     assert_eq!(board[0]["at"]["slug"], "build");
     assert_eq!(board[0]["stations"], json!(["q.platform-admin.task"]));
-    assert_eq!(board[1]["priority"], "emergency");
+    assert_eq!(board[1]["priority"], 900);
     assert_eq!(board[1]["at"]["slug"], "triage");
 }
 
@@ -1080,7 +1080,7 @@ async fn the_read_carries_a_critical_number_and_not_a_high_one() {
     let titles: Vec<&str> = board.iter().filter_map(|o| o["title"].as_str()).collect();
     assert_eq!(titles, ["item 1", "item 3"], "{v}");
     assert_eq!(board[0]["priority"], 750);
-    assert_eq!(board[1]["priority"], "urgent");
+    assert_eq!(board[1]["priority"], 800);
 }
 
 #[tokio::test]

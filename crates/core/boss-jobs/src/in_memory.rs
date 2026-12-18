@@ -1177,9 +1177,12 @@ impl InMemoryJobs {
             .get_version(&job.kind, job.workflow_version)
             .await
             .map_err(|error| {
-                JobsError::ImmutableMetadata(format!(
-                    "pinned metadata declaration unavailable: {error}"
-                ))
+                let why = format!("pinned metadata declaration unavailable: {error}");
+                // A read that failed judged nothing, as in the Pg adapter.
+                match error {
+                    crate::registry::WorkflowError::Storage(_) => JobsError::Storage(why),
+                    _ => JobsError::ImmutableMetadata(why),
+                }
             })?;
         if !spec.status.was_published() {
             return Err(JobsError::ImmutableMetadata(
@@ -1812,12 +1815,12 @@ fn admit_locked(
     let key = job_key(&job.id);
     // The job row decides for the whole graph BEFORE new birth checks:
     // an existing id takes no step or event and keeps its old instant.
-    let vacant = match state.jobs.entry(key.clone()) {
-        std::collections::hash_map::Entry::Occupied(_) => return Ok(Admission::AlreadyAdmitted),
-        std::collections::hash_map::Entry::Vacant(vacant) => vacant,
-    };
+    if state.jobs.contains_key(&key) {
+        return Ok(Admission::AlreadyAdmitted);
+    }
     let (admitted, events) =
         crate::port::admission_birth(job, stamped, now, job_events, step_events)?;
+    link_run_locked(state, &admitted.kind, None, &admitted.metadata)?;
     // Both birth normalization and the complete qualification check
     // precede the envelope: a refused row must not leave a partial graph.
     for step in stamped {
@@ -1825,7 +1828,7 @@ fn admit_locked(
             crate::qualified_slice::admit_creation(&step.metadata)?;
         }
     }
-    vacant.insert(admitted);
+    state.jobs.insert(key.clone(), admitted);
     state.job_created_at.insert(key, now);
     recorded.extend(events);
     for (step, event) in stamped.iter().zip(step_events) {
@@ -1834,6 +1837,33 @@ fn admit_locked(
         }
     }
     Ok(Admission::Admitted)
+}
+
+/// The Pg adapter's link judgement, under the state lock every write here
+/// already holds: a car or gate-run that comes to name a run ended on an
+/// accepted evidence receipt is refused (backlog dd49f300).
+fn link_run_locked(
+    state: &State,
+    packet_kind: &str,
+    before: Option<&serde_json::Value>,
+    after: &serde_json::Value,
+) -> Result<(), JobsError> {
+    use crate::agent_runs::{EDGE_KEY, evidence_only};
+
+    let link = after.get(EDGE_KEY);
+    let stood = before.and_then(|metadata| metadata.get(EDGE_KEY));
+    let Some(run) = evidence_only::linked_run(link) else {
+        return Ok(());
+    };
+    if state
+        .jobs
+        .get(&job_key(&run))
+        .is_some_and(|run| run.kind == crate::agent_budget::RUN_KIND)
+    {
+        evidence_only::admit_delivery_link(packet_kind, stood, link, state.steps.values())
+            .map_err(Box::new)?;
+    }
+    Ok(())
 }
 
 /// The decided `due` step written over its row, as one step write.
@@ -2953,6 +2983,12 @@ impl JobsRepository for InMemoryJobs {
             // (backlog 4f8783fb).
             crate::packet_budget::admit_whole_row(events, job.status != read, &existing.metadata)
                 .map_err(JobsError::OverBudget)?;
+            link_run_locked(
+                &state,
+                &existing.kind,
+                Some(&existing.metadata),
+                &job.metadata,
+            )?;
             // Mirror the Pg adapter: the partition and the admission
             // instant are decided at admission and immutable — an
             // update carries no authority over either. The storage
@@ -3141,6 +3177,12 @@ impl JobsRepository for InMemoryJobs {
             .map_err(JobsError::ImmutableMetadata)?;
         }
         let job = command.apply(current)?;
+        link_run_locked(
+            &state,
+            &current.kind,
+            Some(&current.metadata),
+            &job.metadata,
+        )?;
         if let Some((kind, version, schema)) = declaration {
             if current.kind != kind || current.workflow_version != version {
                 return Err(JobsError::JobChanged { id: *id });
@@ -3194,7 +3236,7 @@ impl JobsRepository for InMemoryJobs {
         let declaration = self.metadata_declaration(id).await?;
         let (merged, event) = {
             let mut state = self.inner.lock().expect("poisoned");
-            let Some(job) = state.jobs.get_mut(&job_key(id)) else {
+            let Some(job) = state.jobs.get(&job_key(id)) else {
                 return Err(JobsError::NotFound(*id));
             };
             let effective = crate::rescope::effective_patch(&job.kind, &job.metadata, patch);
@@ -3250,13 +3292,14 @@ impl JobsRepository for InMemoryJobs {
                 metadata: serde_json::Value::Object(md),
                 ..job.clone()
             };
+            link_run_locked(&state, &job.kind, Some(&job.metadata), &merged.metadata)?;
             let event = stamp.event(
                 crate::events::JOB_UPDATED,
                 serde_json::to_value(&merged).unwrap_or_default(),
             );
             crate::packet_budget::admit_against(&event, &job.metadata)
                 .map_err(JobsError::OverBudget)?;
-            *job = merged.clone();
+            state.jobs.insert(job_key(id), merged.clone());
             (merged, event)
         };
         self.record_all(&[event]);
@@ -3666,6 +3709,70 @@ impl JobsRepository for InMemoryJobs {
             }
         }
         Ok(Acceptance::Accepted(receipt))
+    }
+
+    async fn transfer_car_review_at(
+        &self,
+        request: &crate::car_release::transfer_write::Request<'_>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<serde_json::Value, JobsError> {
+        use crate::car_release::transfer_write::{prepare_commit, replay};
+
+        let unavailable = || JobsError::Storage("job state unavailable".into());
+        let mut state = self.inner.lock().map_err(|_| unavailable())?;
+        let load_steps = |id| {
+            state
+                .steps
+                .values()
+                .filter(|step| step.job_id == id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let car = state
+            .jobs
+            .get(&job_key(&request.car))
+            .ok_or(JobsError::NotFound(request.car))?;
+        let steps = load_steps(request.car);
+        if let Some(receipt) = replay(&steps, request.run)? {
+            return Ok(receipt);
+        }
+        let run = state
+            .jobs
+            .get(&job_key(&request.run))
+            .ok_or(JobsError::NotFound(request.run))?;
+        let run_steps = load_steps(request.run);
+        let write = prepare_commit(request, (car, &steps), (run, &run_steps), stamp)?;
+        for step in [&write.review, &write.release] {
+            let key = step_key(&step.id);
+            if state.step_write_faults.contains_key(&key) {
+                return Err(JobsError::Storage(format!("step {} unwritable", step.id)));
+            }
+            crate::first_record::preserve(
+                state
+                    .first_records
+                    .iter()
+                    .filter(|((id, _), _)| id == &key)
+                    .map(|(_, record)| record),
+                &step.metadata,
+            )?;
+        }
+        for event in &write.events {
+            crate::packet_budget::admit(event, true).map_err(JobsError::OverBudget)?;
+        }
+        let mut recorded = self.recorded.lock().map_err(|_| unavailable())?;
+        for step in [write.review, write.release] {
+            let key = step_key(&step.id);
+            if step.status == StepStatus::Ready {
+                state
+                    .step_ready_at
+                    .entry(key.clone())
+                    .or_insert(stamp.timestamp);
+            }
+            state.steps.insert(key.clone(), step);
+            touch_step(&mut state, key, stamp.timestamp);
+        }
+        recorded.extend(write.events);
+        Ok(write.receipt)
     }
 
     async fn append_step_correction_at(

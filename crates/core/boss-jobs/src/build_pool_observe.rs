@@ -29,13 +29,13 @@
 //! never as a pool with room; an unread reservation is no target, so no
 //! decision ([`crate::build_pool_runner::Tick::ReservationUnread`]).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
 use crate::build_pool_draw::drawn_pool;
 use crate::build_pool_limit;
 use crate::build_pool_plan::{Decision, Pool, PoolIdentity, PreviousPull, decide};
-use crate::build_pool_reservation::reserved_robots;
+use crate::build_pool_reservation::{active_station, reserved_robots};
 use crate::build_pool_runner::{ObservedPool, RunnerRow};
 use crate::role_standby::Availability;
 use crate::station_feed::FeedReading;
@@ -117,6 +117,16 @@ pub fn plan(row: &RunnerRow, reads: &Reads<'_>) -> Plan {
 pub fn reserved(row: &RunnerRow, reads: &Reads<'_>) -> Result<usize, String> {
     let pool = drawn_pool(reads.agents, reads.capacity, &row.agent)?;
     reserved_robots(reads.stations, STATION, &pool)
+}
+
+/// The build station's live Empty recheck interval also spaces sends
+/// of an outstanding request. An unread or undeclared interval holds.
+pub fn resend_interval(stations: &Value) -> Result<TimeDelta, String> {
+    active_station(stations, STATION)?["empty_recheck_minutes"]
+        .as_i64()
+        .filter(|minutes| (1..=i64::from(i32::MAX)).contains(minutes))
+        .map(TimeDelta::minutes)
+        .ok_or_else(|| format!("{STATION}'s row has no valid empty_recheck_minutes"))
 }
 
 /// The row's pool as the record serves it: the owner the registry

@@ -428,7 +428,7 @@ fn contains_desired(native: &Value, desired: &Value) -> bool {
                 }
             }
         }
-        let mut value = crate::launch_binding::normalized_job_v1(&value).ok()?;
+        let mut value = boss_dispatcher_handlers::launch_binding::normalized_job_v1(&value).ok()?;
         value.as_object_mut()?.remove("status");
         let metadata = value["metadata"].as_object_mut()?;
         for key in [

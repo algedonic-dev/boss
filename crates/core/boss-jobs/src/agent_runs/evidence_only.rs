@@ -470,6 +470,72 @@ pub(crate) fn decide_acceptance(
     })
 }
 
+/// The run `edge` names, when it is a run id.
+pub(crate) fn linked_run(edge: Option<&Value>) -> Option<JobId> {
+    let id = Uuid::parse_str(edge?.as_str()?).ok()?;
+    Some(JobId::from_uuid(id))
+}
+
+/// Why a car or gate-run may not come to name a run: the run ended on an
+/// accepted evidence receipt. Both the run and the receipt are named, and
+/// so is the way on (dd49f300, `decided_2026_12_16`).
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "{LINK_REFUSAL_PREFIX} a {packet_kind} may not name run {run} as its `{EDGE_KEY}`. That run \
+     ended {EVIDENCE_TERMINAL}: the evidence receipt accepted on its step {step} (report sha256 \
+     {report_sha256}) says it delivered no car or gate, and that stands. Nothing was written. \
+     Dispatch a new run for this work and link to that one"
+)]
+pub struct LinkRefusal {
+    pub packet_kind: String,
+    pub run: JobId,
+    pub step: StepId,
+    pub report_sha256: String,
+}
+
+/// What every [`LinkRefusal`] starts with: the job doors answer it 409.
+pub const LINK_REFUSAL_PREFIX: &str = "evidence link refused:";
+
+/// Judge a `packet_kind` packet whose [`EDGE_KEY`] goes from `before` to
+/// `link` against the steps of the run it comes to name. Both adapters ask
+/// here, under the lock the acceptance commits its receipt under.
+///
+/// Only a car or a gate-run is a delivery, the two kinds
+/// [`DeliveryCounts`] reads. A link that already stood is no new one, so a
+/// save that carries it is never refused. A run ended any other way, or
+/// not ended, is linked as before.
+pub(crate) fn admit_delivery_link<'a>(
+    packet_kind: &str,
+    before: Option<&Value>,
+    link: Option<&Value>,
+    run_steps: impl IntoIterator<Item = &'a Step>,
+) -> Result<(), LinkRefusal> {
+    let Some(run) = linked_run(link).filter(|run| linked_run(before) != Some(*run)) else {
+        return Ok(());
+    };
+    if ![crate::regions::CAR_KIND, crate::regions::GATE_RUN_KIND].contains(&packet_kind) {
+        return Ok(());
+    }
+    let accepted = run_steps.into_iter().find(|step| {
+        step.job_id == run
+            && step.spec_slug.as_deref() == Some(EVIDENCE_TERMINAL)
+            && step.status == StepStatus::Completed
+            && recorded(&step.metadata[RECEIPT_FIELD])
+    });
+    match accepted {
+        None => Ok(()),
+        Some(step) => Err(LinkRefusal {
+            packet_kind: packet_kind.into(),
+            run,
+            step: step.id,
+            report_sha256: step.metadata[RECEIPT_FIELD]["report_sha256"]
+                .as_str()
+                .unwrap_or("not readable")
+                .into(),
+        }),
+    }
+}
+
 fn completed_step(
     run: &Job,
     before: &Step,
@@ -714,6 +780,52 @@ mod tests {
             steps.push(terminal);
         }
         (run, steps, parent, source)
+    }
+
+    /// The judgement itself: what is an accepted receipt, what is a new
+    /// link, and which packets are deliveries.
+    #[test]
+    fn only_a_new_delivery_link_to_an_accepted_receipt_is_refused() {
+        let (run, mut steps, parent, _) = records();
+        let link = json!(run.id);
+        let other = json!(parent.id);
+        let judge = |kind: &str, before: Option<&Value>, link: &Value, steps: &[Step]| {
+            admit_delivery_link(kind, before, Some(link), steps)
+        };
+        let car = crate::regions::CAR_KIND;
+        assert_eq!(judge(car, None, &link, &steps), Ok(()), "undecided");
+        steps[3].status = StepStatus::Completed;
+        assert_eq!(judge(car, None, &link, &steps), Ok(()), "no receipt on it");
+        steps[3].metadata = json!({ (RECEIPT_FIELD): { "report_sha256": "abc" } });
+        steps[3].status = StepStatus::Skipped;
+        assert_eq!(judge(car, None, &link, &steps), Ok(()), "not accepted");
+
+        steps[3].status = StepStatus::Completed;
+        let upper = json!(run.id.to_string().to_uppercase());
+        for kind in [car, crate::regions::GATE_RUN_KIND] {
+            for (before, named) in [
+                (None, &link),
+                (Some(&other), &link),
+                (Some(&Value::Null), &link),
+                (None, &upper),
+            ] {
+                let refused = judge(kind, before, named, &steps).expect_err(kind);
+                assert_eq!(
+                    refused,
+                    LinkRefusal {
+                        packet_kind: kind.into(),
+                        run: run.id,
+                        step: steps[3].id,
+                        report_sha256: "abc".into(),
+                    }
+                );
+                assert!(refused.to_string().starts_with(LINK_REFUSAL_PREFIX));
+            }
+            assert_eq!(judge(kind, Some(&link), &link, &steps), Ok(()), "it stood");
+            assert_eq!(judge(kind, None, &other, &steps), Ok(()), "another run");
+            assert_eq!(judge(kind, None, &json!("not a run"), &steps), Ok(()));
+        }
+        assert_eq!(judge("backlog-item", None, &link, &steps), Ok(()));
     }
 
     #[test]

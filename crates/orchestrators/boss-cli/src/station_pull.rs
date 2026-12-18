@@ -56,12 +56,15 @@ pub(crate) fn names_puller(found: Option<&str>, actor: &str, registered: Option<
 }
 
 /// What the receipt door says the store holds for one request.
-#[derive(Debug)]
+// No `Debug` outside tests: `Recorded` would print the original.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum ReceiptRead {
     /// The door's own 404, naming this request: nothing committed under it.
     None,
     /// A stored original for this request and actor: a claim to replay.
-    Recorded,
+    /// It is handed back, exactly as the door served it, so a settled
+    /// attempt can be judged from it (backlog b1b5c0aa).
+    Recorded(SelectionReceipt),
     /// The station's Empty original for this request and actor: the pull
     /// found nothing ready, claimed nothing, and its request is ended
     /// (design ecc45bb1 Q1, item 2ae53ee2). Replaying it claims nothing.
@@ -102,7 +105,7 @@ pub(crate) async fn receipt_at(
     if receipt.is_empty_pull() {
         return Ok(ReceiptRead::Empty);
     }
-    Ok(ReceiptRead::Recorded)
+    Ok(ReceiptRead::Recorded(receipt))
 }
 
 // No `Debug` outside tests: it would print the original `receipt_json` holds.
@@ -172,8 +175,14 @@ impl Journal {
             .write(true)
             .mode(0o600)
             .open(root.join(format!("{key}.lock")))?;
+        // Review note 5524ff59 F3: the pending view takes this lock
+        // SHARED for its read, so a pull it blocks is told so, not only
+        // that another pull may own the request.
         lock.try_lock().map_err(|error| {
-            anyhow::anyhow!("another station pull may own {actor}'s pending request: {error}")
+            anyhow::anyhow!(
+                "another station pull, or a `boss station pending` read, holds {actor}'s pull \
+                 journal now ({error}); nothing claimed — pull again when it ends"
+            )
         })?;
         let path = root.join(format!("{key}.json"));
         let pending: Option<Pending> = match std::fs::read(&path) {
@@ -204,6 +213,15 @@ impl Journal {
     }
 
     fn save(&mut self, pending: Option<Pending>) -> Result<()> {
+        self.land(&self.path, &serde_json::to_vec(&pending)?)?;
+        self.pending = pending;
+        Ok(())
+    }
+
+    /// `bytes`, whole and synced, in a file of their own beside the
+    /// journal. Nothing reads that name, so a kill here leaves no record
+    /// half written under the name a later pull looks for.
+    fn stage(&self, bytes: &[u8]) -> Result<std::path::PathBuf> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let temporary = self
@@ -214,16 +232,44 @@ impl Journal {
             .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(&pending)?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &self.path)?;
-        let parent = self
-            .path
+        Ok(temporary)
+    }
+
+    /// Put `bytes` at `path`, beside the journal: a reader finds them
+    /// whole or does not find them, whenever this process is killed.
+    fn land(&self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        std::fs::rename(self.stage(bytes)?, path)?;
+        Self::sync_parent(path)
+    }
+
+    fn sync_parent(path: &std::path::Path) -> Result<()> {
+        let parent = path
             .parent()
             .context("station pull journal has no parent")?;
         std::fs::File::open(parent)?.sync_all()?;
-        self.pending = pending;
         Ok(())
+    }
+
+    /// Keep `bytes` as the evidence `path` names by their digest. The same
+    /// bytes kept twice are one file. A CUT-SHORT COPY IS WRITTEN AGAIN
+    /// WHOLE (review 4977f03e F4): before 2026-12-17 the file was created
+    /// under its final name and then written, so a kill between the two
+    /// left only the beginning of these bytes there, and every later pull
+    /// was refused over it. One may still stand from an older build. Any
+    /// other bytes are refused and left as they are.
+    fn keep(&self, path: &std::path::Path, bytes: &[u8], differs: &str) -> Result<()> {
+        match std::fs::read(path) {
+            Ok(kept) if kept == bytes => {
+                std::fs::File::open(path)?.sync_all()?;
+                Self::sync_parent(path)
+            }
+            Ok(kept) if !bytes.starts_with(&kept) => bail!("{differs}; pending request retained"),
+            Ok(_) => self.land(path, bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.land(path, bytes),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// A pull under a minted id, as every caller made before 06d3a8f2;
@@ -238,8 +284,10 @@ impl Journal {
     /// exact id (design cccd9440), so `wanted` becomes the new request's
     /// id instead of a minted one. A pending request is the one the
     /// server may already have committed, and only a replay of its own id
-    /// can settle it: a caller's other id never replaces it. The nil id
-    /// names no request at all.
+    /// can settle it: a caller's other id never replaces it — the pull
+    /// first asks [`Journal::retire_settled_at`], which lets go only of a
+    /// request the server shows settled. The nil id names no request at
+    /// all.
     pub(crate) fn request_as(
         &mut self,
         station: &str,
@@ -311,31 +359,12 @@ impl Journal {
 
     pub(crate) fn refused(&mut self, refusal: &RecordedRefusal) -> Result<()> {
         use sha2::{Digest, Sha256};
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let digest = hex::encode(Sha256::digest(refusal.original.as_bytes()));
+        let original = refusal.original.as_bytes();
+        let digest = hex::encode(Sha256::digest(original));
         let path = self
             .path
             .with_extension(format!("{}.{digest}.refused.json", refusal.request_id));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                file.write_all(refusal.original.as_bytes())?;
-                file.sync_all()?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::read(&path)? != refusal.original.as_bytes() {
-                    bail!("retained native refusal differs; pending request retained");
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        std::fs::File::open(&path)?.sync_all()?;
-        std::fs::File::open(path.parent().context("refusal record has no parent")?)?.sync_all()?;
+        self.keep(&path, original, "retained native refusal differs")?;
         self.save(None)
     }
 
@@ -357,6 +386,169 @@ impl Journal {
 
     pub(crate) fn handed(&mut self) -> Result<()> {
         self.save(None)
+    }
+
+    /// A SETTLED REQUEST LETS GO OF THE JOURNAL (backlog b1b5c0aa;
+    /// review 2c95c371 F3 of car 09a6b7e5). A caller asking under its own
+    /// id met a pending request it did not make — a killed robot's, whose
+    /// claim has since been handed back — and [`Journal::request_as`]
+    /// refused it, so the pool runner resent every tick and started
+    /// nothing. Before that refusal the server is READ about the pending
+    /// request, never asked again: a claim-next under the old id with no
+    /// receipt behind it would make a fresh selection under that id.
+    ///
+    /// Retired only when the receipt door holds the request's own
+    /// original and the attempt is observed ended — the Empty original
+    /// of a pull that claimed nothing, or a claimed one the ordinary
+    /// lifecycle's reads ([`attempt_ended_at`]) call ended: its planned
+    /// run absent or closed, its selected step no longer held by this
+    /// request's claim. A missing run is trusted only because of who could
+    /// file it. The run id is minted here when the request opens, never
+    /// the caller's and never the server's; no claim-next carries it; and
+    /// the run create sends it only from `dispatch_to` under this
+    /// journal's lock — which this method holds across the reads and the
+    /// retirement, so no live pull can file it in between.
+    ///
+    /// The door's own "none held" returns `Ok(None)` with the entry
+    /// untouched, and the caller's request is refused exactly as before:
+    /// an original still in flight can commit after one read (design
+    /// 73e6ed27). Anything else that is not a settled attempt keeps the
+    /// entry and says why. A retired entry's bytes are kept first, beside
+    /// the journal, and their path is the answer.
+    pub(crate) async fn retire_settled_at(
+        &mut self,
+        http: &crate::machine_http::MachineClient,
+        registered: Option<&str>,
+        wanted: uuid::Uuid,
+    ) -> Result<Option<std::path::PathBuf>> {
+        self.retire_settled_with_content(http, registered, wanted, None)
+            .await
+    }
+
+    async fn retire_settled_with_content(
+        &mut self,
+        http: &crate::machine_http::MachineClient,
+        registered: Option<&str>,
+        wanted: uuid::Uuid,
+        content_base: Option<&str>,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let Some(pending) = self.pending.clone() else {
+            return Ok(None);
+        };
+        if pending.request_id == wanted {
+            return Ok(None);
+        }
+        let kept = |why: String| {
+            anyhow::anyhow!(
+                "pending station pull {} at {} is not the caller's request {wanted}, and {why}; \
+                 it is kept, and nothing claimed",
+                pending.request_id,
+                pending.station
+            )
+        };
+        let read = receipt_at(
+            http,
+            &self.base,
+            &self.actor,
+            registered,
+            pending.request_id,
+        )
+        .await
+        .map_err(|door| {
+            kept(format!(
+                "the receipt door could not say whether it settled: {door:#}"
+            ))
+        })?;
+        let mut closed_run_metadata = None;
+        match read {
+            ReceiptRead::None => return Ok(None),
+            ReceiptRead::Empty if pending.receipt_json.is_some() => {
+                return Err(kept(
+                    "the server holds an empty original for a request that recorded a claim".into(),
+                ));
+            }
+            ReceiptRead::Empty => {}
+            ReceiptRead::Recorded(original) => {
+                if !matches_request(
+                    &original,
+                    pending.request_id,
+                    &pending.station,
+                    &self.actor,
+                    registered,
+                ) {
+                    return Err(kept(
+                        "the stored original belongs to another request, station or actor".into(),
+                    ));
+                }
+                if pending
+                    .receipt_json
+                    .as_deref()
+                    .is_some_and(|recorded| recorded != original.json())
+                {
+                    return Err(kept(
+                        "the stored original differs from the bytes this journal recorded".into(),
+                    ));
+                }
+                match read_attempt_end(http, &self.base, &self.actor, &pending, &original, |run| {
+                    closed_run_metadata = Some(run["metadata"].clone());
+                })
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(kept(
+                            "its claim or its planned run is still live; their own lifecycle \
+                             ends it"
+                                .into(),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(kept(format!(
+                            "whether its attempt ended could not be read: {error:#}"
+                        )));
+                    }
+                }
+            }
+        }
+        let evidence = self.keep_bytes(pending.request_id)?;
+        if let Some(metadata) = closed_run_metadata {
+            // This retirement skips the ordinary dispatch retry. Recover
+            // the same pins from the closed run we found under this lock
+            // before clearing the journal (review 4977f03e F5).
+            let run = pending.run_id.to_string();
+            let pins = if metadata.is_object() {
+                crate::dispatch_brief::reconcile_run_originals(
+                    http,
+                    &self.base,
+                    content_base,
+                    &self.actor,
+                    &run,
+                    &metadata,
+                )
+                .await
+            } else {
+                "WARNING: its retained originals are NOT pinned: the committed run has no metadata object".to_owned()
+            };
+            eprintln!("boss station pull: closed planned run {run} ({pins})");
+        }
+        self.save(None)?;
+        Ok(Some(evidence))
+    }
+
+    /// Copy the journal file's own bytes, as they stand under the lock,
+    /// beside it before the entry is cleared, named for the request and
+    /// the bytes' digest. The same bytes kept twice are one file; other
+    /// bytes under the same name are refused, and the entry stays.
+    fn keep_bytes(&self, request: uuid::Uuid) -> Result<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(&self.path)
+            .with_context(|| format!("reading {} to keep it", self.path.display()))?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let path = self
+            .path
+            .with_extension(format!("{request}.{digest}.retired.json"));
+        self.keep(&path, &bytes, "a kept journal entry differs")?;
+        Ok(path)
     }
 }
 
@@ -494,6 +686,20 @@ pub(crate) async fn attempt_ended_at(
     pending: &Pending,
     receipt: &SelectionReceipt,
 ) -> Result<bool> {
+    read_attempt_end(http, base, actor, pending, receipt, |_| {}).await
+}
+
+/// Observe the closed run from the same signed read used to judge the
+/// attempt. A caller uses that snapshot only after the source step also
+/// confirms the attempt has ended.
+async fn read_attempt_end(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    pending: &Pending,
+    receipt: &SelectionReceipt,
+    observe_closed_run: impl FnOnce(&serde_json::Value),
+) -> Result<bool> {
     async fn get(
         http: &crate::machine_http::MachineClient,
         base: &str,
@@ -525,6 +731,7 @@ pub(crate) async fn attempt_ended_at(
             if run["status"] != "closed" {
                 return Ok(false);
             }
+            observe_closed_run(run);
         }
         Ok(None) => bail!("planned run read answered no record; pending request retained"),
     }
@@ -544,10 +751,36 @@ pub(crate) async fn attempt_ended_at(
         .into_iter()
         .find(|step| step["id"] == step_id)
         .context("selected source step is unavailable; pending request retained")?;
-    Ok(matches!(
-        step["status"].as_str(),
-        Some("ready" | "completed" | "skipped")
-    ))
+    match step["status"].as_str() {
+        Some("ready" | "completed" | "skipped") => Ok(true),
+        Some("active") => taken_by_another(pending, receipt, step),
+        _ => Ok(false),
+    }
+}
+
+/// An active step can be held by another request or a named claim
+/// (review 4977f03e F1). The journal has no full run search, so an absent
+/// current stamp alone does not show who took the step.
+fn taken_by_another(
+    pending: &Pending,
+    original: &SelectionReceipt,
+    step: &serde_json::Value,
+) -> Result<bool> {
+    use boss_jobs::agent_runs::claim_request::{
+        ClaimRequestMatch, ClaimRequestReadError, another_named_claim, judge_claim_request,
+    };
+    let claimed = &original["claimed_step"];
+    match judge_claim_request(pending.request_id, claimed, step) {
+        Ok(ClaimRequestMatch::ThisRequest | ClaimRequestMatch::OriginalUnstamped) => Ok(false),
+        Ok(ClaimRequestMatch::AnotherRequest) => Ok(true),
+        Ok(ClaimRequestMatch::Unstamped) => Ok(another_named_claim(pending.run_id, claimed, step)),
+        Err(ClaimRequestReadError::MissingMetadata) => {
+            bail!("selected source step serves no metadata; pending request retained")
+        }
+        Err(ClaimRequestReadError::InvalidRequest) => {
+            bail!("selected source step names an invalid claim request; request retained")
+        }
+    }
 }
 
 // ---- THE PENDING VIEW (backlog b1b5c0aa, design 73e6ed27) ----
@@ -1287,7 +1520,7 @@ mod tests {
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ORIGINAL).await;
         let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
         assert!(served.await.unwrap().is_some());
-        assert!(matches!(read, Ok(ReceiptRead::Recorded)), "{read:?}");
+        assert!(matches!(read, Ok(ReceiptRead::Recorded(_))), "{read:?}");
     }
 
     #[tokio::test]
@@ -1414,7 +1647,7 @@ mod tests {
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ALIAS_ORIGINAL).await;
         let read = receipt_at(&http, &base, alias, Some("agent-claude"), request_id()).await;
         assert!(served.await.unwrap().is_some());
-        assert!(matches!(read, Ok(ReceiptRead::Recorded)), "{read:?}");
+        assert!(matches!(read, Ok(ReceiptRead::Recorded(_))), "{read:?}");
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ALIAS_ORIGINAL).await;
         let read = receipt_at(&http, &base, alias, None, request_id()).await;
         assert!(served.await.unwrap().is_some());
@@ -2139,6 +2372,860 @@ mod tests {
             0,
             "the view created something under {}",
             parent.display()
+        );
+    }
+
+    // ---- A SETTLED REQUEST LETS GO (backlog b1b5c0aa, review 2c95c371 F3) ----
+
+    #[tokio::test]
+    async fn retiring_a_settled_pull_pins_its_closed_runs_originals() {
+        use serde_json::{Value, json};
+
+        for status in ["open", "closed"] {
+            let content = crate::attach::tests::store().await;
+            let http = crate::sor_client::machine_client().unwrap();
+            let packet = uuid::Uuid::new_v4().to_string();
+            let brief = crate::dispatch_brief::retain_text_at(
+                &http,
+                &content,
+                "agent-codex",
+                &packet,
+                "brief",
+            )
+            .await
+            .unwrap();
+            let file_id = brief["file_id"].as_str().unwrap().to_owned();
+            let (retired, _, pending, _, journal) =
+                settling_with_content(true, Some(&content), move |pending, method, path| {
+                    if method == "GET" && path == format!("/api/jobs/{}", pending.run_id) {
+                        return Some((
+                            200,
+                            json!({
+                                "id": pending.run_id, "kind": "agent-run", "status": status,
+                                "metadata": {"brief": brief}
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    handed_back(pending, method, path)
+                })
+                .await;
+            let rows: Vec<Value> = http
+                .get(format!(
+                    "{content}/api/files?target_kind=job&target_id={packet}"
+                ))
+                .header("x-boss-user", crate::identity::header("agent-codex"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let original = rows.iter().find(|row| row["id"] == file_id).unwrap();
+            if status == "closed" {
+                assert!(retired.unwrap().is_some());
+                assert!(journal.pending_station().is_none());
+                assert_eq!(original["pin"]["packet"], json!(pending.run_id));
+                assert_eq!(original["pin"]["key"], "brief");
+            } else {
+                assert!(retired.is_err());
+                assert_eq!(journal.pending_station(), Some("build"));
+                assert!(original["pin"].is_null());
+            }
+        }
+    }
+
+    /// Every request a stub was sent, as `METHOD path`.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    #[tokio::test]
+    async fn a_pin_policy_refusal_keeps_the_settled_pulls_archive() {
+        use serde_json::json;
+
+        let file = uuid::Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let content = format!("http://{}", listener.local_addr().unwrap());
+        let pin_calls = serve_on(listener, move |method, path| {
+            if method == "POST" && path == format!("/api/files/{file}/pin") {
+                (403, "test policy denied this pin".into())
+            } else {
+                (418, format!("unexpected {method} {path}"))
+            }
+        });
+        let (retired, reads, _, before, journal) =
+            settling_with_content(true, Some(&content), move |pending, method, path| {
+                if method == "GET" && path == format!("/api/jobs/{}", pending.run_id) {
+                    return Some((
+                        200,
+                        json!({
+                            "id": pending.run_id, "kind": "agent-run", "status": "closed",
+                            "metadata": {"brief": {
+                                "kind": "attachment", "file_id": file, "sha256": sha("brief"),
+                                "size_bytes": 5, "encoding": "utf-8"
+                            }}
+                        })
+                        .to_string(),
+                    ));
+                }
+                handed_back(pending, method, path)
+            })
+            .await;
+        let archive = retired.unwrap().expect("the settled request retires");
+        assert_eq!(std::fs::read(archive).unwrap(), before);
+        assert!(journal.pending_station().is_none());
+        assert!(reads.iter().all(|call| call.starts_with("GET ")));
+        assert_eq!(
+            *pin_calls.lock().unwrap(),
+            [format!("POST /api/files/{file}/pin")]
+        );
+    }
+
+    /// A jobs API on `listener` answering `route(method, path)`, logging
+    /// every request it is sent.
+    fn serve_on(
+        listener: tokio::net::TcpListener,
+        route: impl Fn(&str, &str) -> (u16, String) + Clone + Send + Sync + 'static,
+    ) -> Seen {
+        let seen = Seen::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let line = format!("{} {}", request.method(), request.uri().path());
+            let (status, body) = route(request.method().as_str(), request.uri().path());
+            log.lock().unwrap().push(line);
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        seen
+    }
+
+    /// The source packet the original selected, its step at `status`.
+    fn source_at(status: &str) -> String {
+        serde_json::json!({"id": "packet-1", "kind": "backlog-item",
+                           "steps": [{"id": "step-1", "status": status}]})
+        .to_string()
+    }
+
+    /// The journal's files beside its own two, under one actor's key.
+    fn kept_beside(base: &str, actor: &str) -> Vec<String> {
+        let key = journal_key(base, actor);
+        files_of(&journal_root().unwrap(), &key)
+            .into_keys()
+            .filter(|name| *name != format!("{key}.json") && *name != format!("{key}.lock"))
+            .collect()
+    }
+
+    /// One pending pull at `build` for `agent-codex`, the doors answering
+    /// `answers` of it, and a caller's other request id: what the
+    /// retirement did, what was sent, the journal's bytes before, and the
+    /// journal still held.
+    type Settlement = (
+        Result<Option<std::path::PathBuf>>,
+        Vec<String>,
+        Pending,
+        Vec<u8>,
+        Journal,
+    );
+
+    async fn settling(
+        recorded: bool,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Settlement {
+        settling_with_content(recorded, None, answers).await
+    }
+
+    async fn settling_with_content(
+        recorded: bool,
+        content_base: Option<&str>,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Settlement {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let pending = journal.request("build").unwrap();
+        if recorded {
+            journal
+                .remember(&original_for(&pending, "build", "agent-codex"))
+                .unwrap();
+        }
+        let before = std::fs::read(&journal.path).unwrap();
+        let answers = std::sync::Arc::new(answers);
+        let (route_pending, route_base) = (pending.clone(), base.clone());
+        let seen = serve_on(listener, move |method, path| {
+            // THE LOCK IS HELD WHILE THE SERVER IS READ: no second pull
+            // can open this journal, so none can create the planned run
+            // between the read that found it absent and the retirement.
+            if path == format!("/api/jobs/{}", route_pending.run_id)
+                && Journal::open(&route_base, "agent-codex").is_ok()
+            {
+                return (
+                    500,
+                    "the planned run was read with the journal's lock free".into(),
+                );
+            }
+            answers(&route_pending, method, path)
+                .unwrap_or_else(|| (418, format!("unstubbed {method} {path}")))
+        });
+        let http = crate::sor_client::machine_client().unwrap();
+        let retired = journal
+            .retire_settled_with_content(&http, None, uuid::Uuid::new_v4(), content_base)
+            .await;
+        let sent = seen.lock().unwrap().clone();
+        (retired, sent, pending, before, journal)
+    }
+
+    /// The doors of a pull whose claim was handed back: its original
+    /// stored, its planned run never filed, its step ready again.
+    fn handed_back(pending: &Pending, method: &str, path: &str) -> Option<(u16, String)> {
+        (method == "GET").then_some(())?;
+        if path == format!("/api/stations/claims/{}", pending.request_id) {
+            return Some((200, original_for(pending, "build", "agent-codex")));
+        }
+        if path == format!("/api/jobs/{}", pending.run_id) {
+            return Some((404, String::from_utf8(NOT_FOUND.to_vec()).unwrap()));
+        }
+        (path == "/api/jobs/packet-1").then(|| (200, source_at("ready")))
+    }
+
+    /// The request another pull holds the step under, and the run tied to
+    /// it.
+    const OTHER_REQUEST: &str = "5f0c8f0e-9a53-4f0a-8f5e-0d1c7f5f9a11";
+    const OTHER_RUN: &str = "c2b7d0de-3a0b-4c86-9d1e-7a52c1b0e922";
+
+    /// The source packet, its step active for `holder` with `metadata`.
+    fn held_by(holder: &str, metadata: serde_json::Value) -> String {
+        serde_json::json!({"id": "packet-1", "kind": "backlog-item",
+                           "steps": [{"id": "step-1", "status": "active",
+                                      "assignee_id": holder, "metadata": metadata}]})
+        .to_string()
+    }
+
+    /// The doors of a claim the server stamped with its request (design
+    /// 928cb553 D1), its planned run never filed, its packet now `source`.
+    fn stamped(
+        pending: &Pending,
+        method: &str,
+        path: &str,
+        source: String,
+    ) -> Option<(u16, String)> {
+        if path == format!("/api/stations/claims/{}", pending.request_id) {
+            let mut original: serde_json::Value =
+                serde_json::from_str(&original_for(pending, "build", "agent-codex")).unwrap();
+            original["claimed_step"]["metadata"] =
+                serde_json::json!({"claim_request": pending.request_id});
+            return Some((200, original.to_string()));
+        }
+        (path == "/api/jobs/packet-1")
+            .then_some((200, source))
+            .or_else(|| handed_back(pending, method, path))
+    }
+
+    /// A CLAIM HANDED BACK AND TAKEN BY SOMEONE ELSE IS SETTLED FOR THIS
+    /// REQUEST (review 4977f03e F1). The step is active again, but for
+    /// another claim, and the pull used to call it still live, so the pool
+    /// runner, which reads the same record as given back, was refused every
+    /// tick until the other attempt ended. The other claim is a pull under
+    /// its own request, or one made by name, which carries no request and
+    /// is told by its holder or by the run tied to it.
+    #[tokio::test]
+    async fn a_returned_claim_someone_else_has_taken_lets_go() {
+        type Held = fn() -> String;
+        let cases: [(&str, Held); 4] = [
+            ("another seat's pull", || {
+                held_by(
+                    "agent-claude-b",
+                    serde_json::json!({"claim_request": OTHER_REQUEST}),
+                )
+            }),
+            ("this seat's later pull", || {
+                held_by(
+                    "agent-codex",
+                    serde_json::json!({"claim_request": OTHER_REQUEST}),
+                )
+            }),
+            ("another seat's claim by name", || {
+                held_by("agent-claude-b", serde_json::json!({}))
+            }),
+            ("this seat's claim by name, its run tied", || {
+                held_by("agent-codex", serde_json::json!({"agent_run": OTHER_RUN}))
+            }),
+        ];
+        for (case, source) in cases {
+            let (retired, sent, _, before, journal) =
+                settling(false, move |pending, method, path| {
+                    stamped(pending, method, path, source())
+                })
+                .await;
+            let kept = retired
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"))
+                .unwrap_or_else(|| panic!("{case}: the request is retired"));
+            assert_eq!(std::fs::read(kept).unwrap(), before, "{case}");
+            assert!(journal.pending_station().is_none(), "{case}");
+            assert!(
+                sent.iter().all(|line| line.starts_with("GET ")),
+                "{case}: the other claim is only read: {sent:?}"
+            );
+        }
+    }
+
+    /// The caller's own request, sent again, is a replay and not another
+    /// request (review 4977f03e F3): the pool runner sends a claim still
+    /// held under its saved id, so nothing is read or judged about it.
+    #[tokio::test]
+    async fn the_callers_own_pending_request_is_not_judged() {
+        let base = format!("http://journal-own-{}.invalid", uuid::Uuid::new_v4());
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let pending = journal.request("build").unwrap();
+        let http = crate::sor_client::machine_client().unwrap();
+        let retired = journal
+            .retire_settled_at(&http, None, pending.request_id)
+            .await;
+        assert!(
+            matches!(retired, Ok(None)),
+            "no door is asked, so an address that answers nothing is no error: {retired:?}"
+        );
+        let replayed = journal
+            .request_as("build", Some(pending.request_id))
+            .unwrap();
+        assert_eq!(replayed.run_id, pending.run_id, "the same request goes on");
+        journal.handed().unwrap();
+    }
+
+    /// The doors of a request the station recorded as an empty pull.
+    fn recorded_empty(pending: &Pending, _: &str, path: &str) -> Option<(u16, String)> {
+        (path == format!("/api/stations/claims/{}", pending.request_id)).then(|| {
+            let original = serde_json::json!({
+                "version": 2, "event_id": "0b9d2a61-6f0e-4c39-9d8e-2a52a0c2d0b1",
+                "request_id": pending.request_id, "actor": "agent-codex",
+                "station": {"name": "build"}, "outcome": "empty",
+                "check_at": "2026-12-14T02:00:00Z",
+            });
+            (200, original.to_string())
+        })
+    }
+
+    /// An empty original for a request that recorded a claim contradicts
+    /// it, and a contradiction is kept to be read (review 4977f03e F3).
+    #[tokio::test]
+    async fn an_empty_original_against_a_recorded_claim_is_kept() {
+        let (retired, _, pending, before, mut journal) = settling(true, recorded_empty).await;
+        let said = format!("{:#}", retired.unwrap_err());
+        assert!(
+            said.contains("empty original for a request that recorded a claim"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(&journal.path).unwrap(), before);
+        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        journal.handed().unwrap();
+    }
+
+    /// Where a journal's present bytes are kept when its request settles.
+    fn evidence_of(journal: &Journal, request: uuid::Uuid) -> std::path::PathBuf {
+        let digest = boss_core::evidence::sha256_hex(&std::fs::read(&journal.path).unwrap());
+        journal
+            .path
+            .with_extension(format!("{request}.{digest}.retired.json"))
+    }
+
+    /// A journal at `build` whose server says its request settled.
+    async fn settled_at_the_server() -> (crate::machine_http::MachineClient, Journal, Pending) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let pending = journal.request("build").unwrap();
+        let of = pending.clone();
+        serve_on(listener, move |method, path| {
+            handed_back(&of, method, path)
+                .unwrap_or_else(|| (418, format!("unstubbed {method} {path}")))
+        });
+        (
+            crate::sor_client::machine_client().unwrap(),
+            journal,
+            pending,
+        )
+    }
+
+    /// A SHORT EVIDENCE FILE DOES NOT BLOCK EVERY LATER PULL (review
+    /// 4977f03e F4). The evidence was created under its final name and
+    /// then written, so a kill between the two left it empty or cut short,
+    /// and each later pull read that as other evidence and was refused
+    /// until a person removed the file. A cut-short copy holds nothing the
+    /// whole bytes lack, so it is written again whole.
+    #[tokio::test]
+    async fn an_evidence_file_cut_short_by_a_kill_is_written_whole() {
+        for kept_bytes in [0, 10] {
+            let (http, mut journal, pending) = settled_at_the_server().await;
+            let before = std::fs::read(&journal.path).unwrap();
+            let evidence = evidence_of(&journal, pending.request_id);
+            std::fs::write(&evidence, &before[..kept_bytes]).unwrap();
+            let retired = journal
+                .retire_settled_at(&http, None, uuid::Uuid::new_v4())
+                .await;
+            assert_eq!(
+                retired.unwrap_or_else(|error| panic!("{kept_bytes} bytes: {error:#}")),
+                Some(evidence.clone())
+            );
+            assert_eq!(std::fs::read(&evidence).unwrap(), before);
+            assert!(journal.pending_station().is_none());
+        }
+    }
+
+    /// A kill after the evidence and before the clear leaves the same
+    /// bytes, which the next pull finds and keeps; OTHER bytes under that
+    /// name are not this entry's and are never written over (review
+    /// 4977f03e F3).
+    #[tokio::test]
+    async fn kept_evidence_is_reused_when_the_same_and_refused_when_it_differs() {
+        let (http, mut journal, pending) = settled_at_the_server().await;
+        let before = std::fs::read(&journal.path).unwrap();
+        let evidence = evidence_of(&journal, pending.request_id);
+        std::fs::write(&evidence, "other evidence").unwrap();
+        let refused = journal
+            .retire_settled_at(&http, None, uuid::Uuid::new_v4())
+            .await;
+        let said = format!("{:#}", refused.unwrap_err());
+        assert!(said.contains("differs"), "{said}");
+        assert_eq!(std::fs::read(&evidence).unwrap(), b"other evidence");
+        assert_eq!(std::fs::read(&journal.path).unwrap(), before);
+
+        std::fs::write(&evidence, &before).unwrap();
+        let retired = journal
+            .retire_settled_at(&http, None, uuid::Uuid::new_v4())
+            .await;
+        assert_eq!(retired.unwrap(), Some(evidence.clone()));
+        assert_eq!(std::fs::read(&evidence).unwrap(), before);
+    }
+
+    /// A kill while the evidence is being written leaves nothing under the
+    /// name a later pull looks for (review 4977f03e F4): the bytes go to a
+    /// file of their own first, and the next pull goes on past it.
+    #[tokio::test]
+    async fn a_kill_while_evidence_is_written_leaves_no_short_file() {
+        let (http, mut journal, pending) = settled_at_the_server().await;
+        let before = std::fs::read(&journal.path).unwrap();
+        let evidence = evidence_of(&journal, pending.request_id);
+        let staged = journal.stage(&before).unwrap();
+        assert!(staged != evidence && !evidence.exists(), "killed here");
+        assert_eq!(
+            staged.parent(),
+            evidence.parent(),
+            "one directory, so the rename is one act"
+        );
+        let retired = journal
+            .retire_settled_at(&http, None, uuid::Uuid::new_v4())
+            .await;
+        assert_eq!(retired.unwrap(), Some(evidence.clone()));
+        assert_eq!(std::fs::read(&evidence).unwrap(), before);
+    }
+
+    /// The refusal record is kept the same way, with the same repair.
+    #[test]
+    fn a_refusal_record_cut_short_by_a_kill_is_written_whole() {
+        let base = format!("http://journal-refused-{}.invalid", uuid::Uuid::new_v4());
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let refusal = RecordedRefusal {
+            original: r#"{"outcome":"resource-refused"}"#.into(),
+            request_id: journal.request("build").unwrap().request_id,
+        };
+        let digest = boss_core::evidence::sha256_hex(refusal.original.as_bytes());
+        let record = journal
+            .path
+            .with_extension(format!("{}.{digest}.refused.json", refusal.request_id));
+        std::fs::write(&record, "other evidence").unwrap();
+        let said = format!("{:#}", journal.refused(&refusal).unwrap_err());
+        assert!(said.contains("differs"), "{said}");
+        assert_eq!(journal.pending_station(), Some("build"));
+
+        std::fs::write(&record, "").unwrap();
+        journal.refused(&refusal).unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), refusal.original.as_bytes());
+        assert!(journal.pending_station().is_none());
+    }
+
+    /// A SETTLED REQUEST LETS GO OF THE JOURNAL, AND ITS BYTES ARE KEPT
+    /// (backlog b1b5c0aa; review 2c95c371 F3 of car 09a6b7e5). A killed
+    /// robot's claim settles as returned; the pool runner asks again under
+    /// a fresh request id, and the journal used to refuse it for ever
+    /// because the old request was pending. The receipt door holds the old
+    /// request's original, the ordinary lifecycle's reads say the attempt
+    /// ended, so the entry is retired and the caller's request goes on.
+    /// Only GETs are sent: the old id is never replayed through
+    /// claim-next, which on a request with no receipt would select afresh.
+    #[tokio::test]
+    async fn a_settled_request_lets_go_of_the_journal_and_keeps_its_bytes() {
+        for recorded in [false, true] {
+            let (retired, sent, pending, before, mut journal) =
+                settling(recorded, handed_back).await;
+            let kept = retired.unwrap().expect("a settled request is retired");
+            assert_eq!(
+                std::fs::read(&kept).unwrap(),
+                before,
+                "the journal's own bytes are kept as evidence (recorded {recorded})"
+            );
+            assert!(
+                kept.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(&pending.request_id.to_string()),
+                "the evidence names the request it retired: {}",
+                kept.display()
+            );
+            assert!(journal.pending_station().is_none(), "the entry is retired");
+            assert_eq!(
+                sent,
+                vec![
+                    format!("GET /api/stations/claims/{}", pending.request_id),
+                    format!("GET /api/jobs/{}", pending.run_id),
+                    "GET /api/jobs/packet-1".to_string(),
+                ],
+                "the retirement only reads, and never replays the old id"
+            );
+            let wanted = uuid::Uuid::new_v4();
+            assert_eq!(
+                journal
+                    .request_as("build", Some(wanted))
+                    .unwrap()
+                    .request_id,
+                wanted,
+                "the caller's request goes on"
+            );
+            journal.handed().unwrap();
+        }
+    }
+
+    /// A closed planned run is the run's own lifecycle ended: retired too.
+    #[tokio::test]
+    async fn a_settled_request_whose_planned_run_closed_lets_go() {
+        let (retired, _, _, _, journal) = settling(true, |pending, method, path| {
+            if path == format!("/api/jobs/{}", pending.run_id) {
+                let run = serde_json::json!({"id": pending.run_id, "kind": "agent-run",
+                                             "status": "closed"});
+                return Some((200, run.to_string()));
+            }
+            (path == "/api/jobs/packet-1")
+                .then(|| (200, source_at("completed")))
+                .or_else(|| handed_back(pending, method, path))
+        })
+        .await;
+        assert!(retired.unwrap().is_some());
+        assert!(journal.pending_station().is_none());
+    }
+
+    /// The station recorded the old request as an empty pull: nothing was
+    /// claimed, and the request ended as a 204 would have ended it.
+    #[tokio::test]
+    async fn a_request_the_station_recorded_empty_lets_go() {
+        let (retired, sent, pending, before, journal) = settling(false, recorded_empty).await;
+        let kept = retired
+            .unwrap()
+            .expect("an empty original ends its request");
+        assert_eq!(std::fs::read(kept).unwrap(), before);
+        assert!(journal.pending_station().is_none());
+        assert_eq!(
+            sent,
+            vec![format!("GET /api/stations/claims/{}", pending.request_id)]
+        );
+    }
+
+    /// NO RECEIPT IS STILL A REFUSAL, EXACTLY AS BEFORE. The door's own
+    /// 404 says nothing committed under the old request at the moment of
+    /// the read, and an original still in flight can commit after it
+    /// (design 73e6ed27): the entry stays, its bytes untouched, nothing is
+    /// kept beside it, and the caller's other id is refused in the words
+    /// it always was.
+    #[tokio::test]
+    async fn a_request_the_server_holds_no_receipt_for_is_still_refused() {
+        let (retired, sent, pending, before, mut journal) = settling(false, |pending, _, path| {
+            (path == format!("/api/stations/claims/{}", pending.request_id))
+                .then(|| (404, none_held(pending)))
+        })
+        .await;
+        assert!(matches!(retired, Ok(None)), "{retired:?}");
+        assert_eq!(
+            sent,
+            vec![format!("GET /api/stations/claims/{}", pending.request_id)],
+            "one read of the receipt door, and nothing else"
+        );
+        assert_eq!(std::fs::read(&journal.path).unwrap(), before);
+        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        let wanted = uuid::Uuid::new_v4();
+        let refused = format!(
+            "{:#}",
+            journal.request_as("build", Some(wanted)).unwrap_err()
+        );
+        assert!(
+            refused.contains(&format!(
+                "pending station pull {} at build is not the caller's request {wanted}",
+                pending.request_id
+            )),
+            "{refused}"
+        );
+        journal.handed().unwrap();
+    }
+
+    /// Anything short of a settled attempt keeps the entry, its bytes and
+    /// nothing beside it, and says why: a claim still held, a planned run
+    /// still open, a door that cannot be read in its own words, an original
+    /// from another station, or one differing from the bytes recorded.
+    #[tokio::test]
+    async fn a_request_not_shown_settled_is_kept() {
+        type Doors = fn(&Pending, &str, &str) -> Option<(u16, String)>;
+        let cases: [(&str, bool, Doors, &str); 14] = [
+            (
+                "its claim is still held",
+                false,
+                |pending, method, path| {
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (200, source_at("active")))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "still live",
+            ),
+            (
+                "its planned run is open",
+                true,
+                |pending, method, path| {
+                    (path == format!("/api/jobs/{}", pending.run_id))
+                        .then(|| (200, run_for(pending, serde_json::json!(null))))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "still live",
+            ),
+            (
+                "the door answers a bare 404",
+                false,
+                |pending, method, path| {
+                    (path.starts_with("/api/stations/claims/"))
+                        .then(|| (404, String::new()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "could not say",
+            ),
+            (
+                "the original was asked at another station",
+                false,
+                |pending, method, path| {
+                    (path.starts_with("/api/stations/claims/"))
+                        .then(|| (200, original_for(pending, "engineering", "agent-codex")))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "another request, station or actor",
+            ),
+            (
+                "the original differs from the bytes recorded",
+                true,
+                |pending, method, path| {
+                    (path.starts_with("/api/stations/claims/"))
+                        .then(|| {
+                            let mut original: serde_json::Value = serde_json::from_str(
+                                &original_for(pending, "build", "agent-codex"),
+                            )
+                            .unwrap();
+                            original["check_at"] = serde_json::json!("2026-12-16T00:00:00Z");
+                            (200, original.to_string())
+                        })
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "differs from the bytes",
+            ),
+            // A read that failed is not an ended attempt (review 4977f03e
+            // F2): each of the two reads, and an answer without the step.
+            (
+                "the planned run could not be read",
+                false,
+                |pending, method, path| {
+                    (path == format!("/api/jobs/{}", pending.run_id))
+                        .then(|| (500, "storage error".into()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "could not be read",
+            ),
+            (
+                "the source packet could not be read",
+                false,
+                |pending, method, path| {
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (500, "storage error".into()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "could not be read",
+            ),
+            (
+                "the source packet serves no such step",
+                false,
+                |pending, method, path| {
+                    let other = serde_json::json!({"id": "packet-1", "kind": "backlog-item",
+                                                   "steps": [{"id": "step-2", "status": "ready"}]});
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (200, other.to_string()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "could not be read",
+            ),
+            // Who holds the step is judged only on what the two records
+            // say outright (F1): the same request, an original that never
+            // named one, a step that names nobody else, and a claim
+            // request that is none all keep the entry.
+            (
+                "the step is still held under this request",
+                false,
+                |pending, method, path| {
+                    let own = serde_json::json!({"claim_request": pending.request_id,
+                                                 "agent_run": OTHER_RUN});
+                    stamped(pending, method, path, held_by("agent-claude-b", own))
+                },
+                "still live",
+            ),
+            (
+                "the original was never stamped with its request",
+                false,
+                |pending, method, path| {
+                    let other = serde_json::json!({"claim_request": OTHER_REQUEST});
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (200, held_by("agent-claude-b", other)))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "still live",
+            ),
+            (
+                "the step names no request and nobody but this pull's holder and runs",
+                false,
+                |pending, method, path| {
+                    let own = serde_json::json!({"agent_run": pending.run_id});
+                    stamped(pending, method, path, held_by("agent-codex", own))
+                },
+                "still live",
+            ),
+            (
+                "the step names no request and the same holder with an unreadable run edge",
+                false,
+                |pending, method, path| {
+                    let unread = serde_json::json!({"agent_run": "not a run id"});
+                    stamped(pending, method, path, held_by("agent-codex", unread))
+                },
+                "still live",
+            ),
+            (
+                "the step names a claim request that is none",
+                false,
+                |pending, method, path| {
+                    let nil = serde_json::json!({"claim_request": uuid::Uuid::nil(),
+                                                 "agent_run": OTHER_RUN});
+                    stamped(pending, method, path, held_by("agent-claude-b", nil))
+                },
+                "could not be read",
+            ),
+            (
+                "the step is served without its metadata",
+                false,
+                |pending, method, path| {
+                    stamped(
+                        pending,
+                        method,
+                        path,
+                        held_by("agent-claude-b", serde_json::json!(null)),
+                    )
+                },
+                "could not be read",
+            ),
+        ];
+        for (case, recorded, doors, says) in cases {
+            let (retired, sent, pending, before, mut journal) = settling(recorded, doors).await;
+            let said = format!("{:#}", retired.unwrap_err());
+            assert!(
+                said.contains(says)
+                    && said.contains(&pending.request_id.to_string())
+                    && said.contains("nothing claimed"),
+                "{case}: {said}"
+            );
+            assert!(
+                sent.iter().all(|line| line.starts_with("GET ")),
+                "{case}: {sent:?}"
+            );
+            assert_eq!(
+                std::fs::read(&journal.path).unwrap(),
+                before,
+                "{case}: the entry is kept as it was"
+            );
+            assert_eq!(journal.pending_station(), Some("build"), "{case}");
+            assert!(
+                kept_beside(&pending.base, "agent-codex").is_empty(),
+                "{case}: nothing is retired, so nothing is kept beside it"
+            );
+            journal.handed().unwrap();
+        }
+    }
+
+    /// THE PLANNED RUN ID IS MINTED HERE, AND ONLY HERE. The design says
+    /// a missing run and a ready step are not enough on their own: a run
+    /// still to be created could appear after the read. The retirement
+    /// leans on this: the run id is minted by the journal when the request
+    /// opens — never the caller's id, never an answer from the server —
+    /// and is sent to the server by nothing but the run create
+    /// (`dispatch_to`, under this journal's lock) and the run read. No
+    /// claim-next carries it, so only the lock's holder can file the run,
+    /// and the lock is held across the retirement (asserted inside
+    /// [`settling`] at the moment the run is read).
+    #[tokio::test]
+    async fn the_planned_run_id_is_minted_by_the_journal_alone() {
+        let (base, served) = crate::sor_client::stub::one_response("204 No Content", "").await;
+        let wanted = uuid::Uuid::new_v4();
+        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let pending = journal.request_as("build", Some(wanted)).unwrap();
+        assert!(
+            pending.run_id != wanted
+                && pending.run_id != pending.request_id
+                && pending.run_id.get_version() == Some(uuid::Version::Random),
+            "the run id is the journal's own fresh mint: {pending:?}"
+        );
+        assert_eq!(
+            journal.request_as("build", Some(wanted)).unwrap().run_id,
+            pending.run_id,
+            "and the request's replay keeps it"
+        );
+        assert!(
+            Journal::open(&base, "agent-codex").is_err(),
+            "while one journal is open, no second pull can hold it"
+        );
+        let http = crate::sor_client::machine_client().unwrap();
+        let answer = claim_next_at(
+            &http,
+            &base,
+            "build",
+            "agent-codex",
+            None,
+            pending.request_id,
+        )
+        .await;
+        assert!(matches!(answer, Ok(None)), "{answer:?}");
+        let sent = served.await.unwrap().unwrap();
+        assert!(
+            sent.contains(&pending.request_id.to_string())
+                && !sent.contains(&pending.run_id.to_string()),
+            "claim-next carries the request id and never the planned run's: {sent}"
+        );
+        journal.handed().unwrap();
+    }
+
+    /// Review note 5524ff59 F3: a pull refused by the lock a pending view
+    /// holds was told another station pull may own the request. The view
+    /// takes the lock shared for a moment; the refusal names both holders.
+    #[test]
+    fn a_pull_refused_by_the_pending_views_lock_is_told_so() {
+        let base = format!("http://journal-shared-{}.invalid", uuid::Uuid::new_v4());
+        drop(Journal::open(&base, "agent-codex").unwrap());
+        let lock = std::fs::File::open(
+            journal_root()
+                .unwrap()
+                .join(format!("{}.lock", journal_key(&base, "agent-codex"))),
+        )
+        .unwrap();
+        lock.try_lock_shared().unwrap();
+        let refused = Journal::open(&base, "agent-codex").map(|_| ());
+        let _ = lock.unlock();
+        let said = format!("{:#}", refused.unwrap_err());
+        assert!(
+            said.contains("boss station pending") && said.contains("nothing claimed"),
+            "{said}"
         );
     }
 }

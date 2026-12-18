@@ -11,12 +11,12 @@ use std::time::Instant;
 
 type Log = Rc<RefCell<Vec<String>>>;
 
-use boss_jobs::build_pool_launcher::RobotLauncher;
+use boss_jobs::build_pool_launcher::{Deadline, RobotLauncher};
 use boss_jobs::build_pool_plan::{Hold, PoolIdentity};
 use boss_jobs::build_pool_runner::{
-    Answer, Cli, JournalStore, Launch, NotOn, Observe, ObservedPool, ROBOT_INHERITS, RUNNERS_FILE,
-    RobotCommand, RobotExit, RowError, Runner, RunnerRow, Settle, StoreError, Switch, Tick,
-    parse_rows,
+    AccountLimit, Answer, Cli, JournalStore, Launch, NotOn, Observe, ObservedPool, ROBOT_INHERITS,
+    RUNNERS_FILE, RobotCommand, RobotExit, RowError, Runner, RunnerRow, Settle, StoreError, Switch,
+    Tick, parse_rows,
 };
 use boss_jobs::build_pool_settle::{Served, ServedSettle};
 use boss_jobs::build_pool_store::FileJournalStore;
@@ -99,6 +99,7 @@ struct Seen {
     feed: Option<FeedReading>,
     /// The build station's reservation in the pool, as its row was read.
     reserved: Option<usize>,
+    resend_interval: Result<TimeDelta, String>,
     at: DateTime<Utc>,
 }
 
@@ -117,6 +118,7 @@ impl Seen {
             }),
             feed: Some(feed()),
             reserved: Some(2),
+            resend_interval: Ok(TimeDelta::minutes(5)),
             at: now(),
         }
     }
@@ -131,6 +133,9 @@ impl Observe for Seen {
     }
     fn reserved_robots(&mut self) -> Option<usize> {
         self.reserved
+    }
+    fn resend_interval(&mut self) -> Result<TimeDelta, String> {
+        self.resend_interval.clone()
     }
     fn now(&mut self) -> DateTime<Utc> {
         self.at
@@ -243,11 +248,13 @@ impl Settle for Door {
             Some((selection, claim)) => {
                 match PullReceipt::from_native(owner, attempt, selection, *claim) {
                     Ok(receipt) => Answer::Receipt(receipt),
-                    Err(_) => Answer::Unread,
+                    Err(block) => {
+                        Answer::Unread(format!("the fixture receipt is invalid: {block:?}"))
+                    }
                 }
             }
             None if self.none_selected => Answer::NoSelection,
-            None => Answer::Unread,
+            None => Answer::Unread("the fixture receipt door was not read".into()),
         }
     }
 }
@@ -297,13 +304,60 @@ fn unclaimed(request: Uuid, agent: &str, at: DateTime<Utc>) -> [SelectionReceipt
     [empty, refused].map(|receipt| SelectionReceipt::from_value(receipt).unwrap())
 }
 
-/// A pull still unread at the instant it was reserved.
-fn unsettled(attempt: u64, request: Uuid) -> Tick {
-    Tick::Unsettled {
-        attempt,
-        request,
-        age: TimeDelta::zero(),
+#[track_caller]
+fn assert_unsettled(tick: Tick, attempt: u64, request: Uuid, age: TimeDelta) {
+    assert!(
+        matches!(&tick, Tick::Unsettled { attempt: actual_attempt, request: actual_request, age: actual_age, reason }
+        if (*actual_attempt, *actual_request, *actual_age) == (attempt, request, age) && !reason.is_empty()),
+        "{tick:?}"
+    );
+}
+
+#[test]
+fn failed_sends_keep_the_request_and_wait_between_attempts_even_after_restart() {
+    const INSTANCE: &str = "http://jobs.example.invalid";
+    let row = row(Cli::Codex, Switch::On);
+    let mut seen = Seen::free(&row, 0, 6);
+    seen.resend_interval = Ok(TimeDelta::minutes(3));
+    let dir = tempfile::tempdir().unwrap();
+    FileJournalStore::create(dir.path(), INSTANCE).unwrap();
+    let reopen = || FileJournalStore::new(dir.path(), INSTANCE, row.identity());
+    let mut store = reopen();
+    let mut door = Door::default();
+    let mut launcher = Launcher {
+        refuse: true,
+        ..Launcher::default()
+    };
+    let Tick::LaunchFailed {
+        attempt, request, ..
+    } = runner(&row).tick(&mut seen, &mut store, &mut door, &mut launcher)
+    else {
+        panic!("the journal was committed before the first launch failed");
+    };
+    door.none_selected = true;
+    for minute in [1, 3, 4, 6] {
+        seen.at = now() + TimeDelta::minutes(minute);
+        store = reopen();
+        let tick = runner(&row).tick(&mut seen, &mut store, &mut door, &mut launcher);
+        match minute {
+            1 | 4 => assert!(
+                matches!(&tick, Tick::Unsettled { reason, .. }
+                if reason.contains("may be sent again at")),
+                "{tick:?}"
+            ),
+            _ => assert!(matches!(tick, Tick::LaunchFailed { .. }), "{tick:?}"),
+        }
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.attempt(), attempt);
+        assert_eq!(saved.pending_request_id(), Some(request));
+        assert_eq!(saved.reserved_at(), Some(now()));
     }
+
+    door.answer = Some(claimed(request, &row.agent));
+    assert_eq!(
+        runner(&row).tick(&mut seen, &mut store, &mut door, &mut launcher),
+        Tick::Settled { attempt },
+    );
 }
 
 fn env<'c>(robot: &'c RobotCommand, name: &str) -> Option<&'c str> {
@@ -560,18 +614,22 @@ fn an_unsettled_pull_starts_nothing_until_its_receipt_settles_it() {
         panic!("first tick starts");
     };
 
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::zero(),
     );
     assert_eq!(launcher.started.len(), 1);
     assert_eq!(door.asked, vec![request]);
 
     // A receipt for another request settles nothing.
     door.answer = Some(claimed(Uuid::from_u128(599), &row.agent));
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::zero(),
     );
 
     door.answer = Some(claimed(request, &row.agent));
@@ -770,13 +828,32 @@ fn a_pull_never_sent_is_resent_under_its_saved_request() {
 
     // An unread receipt door is no absence: nothing is re-sent.
     launcher.refuse = false;
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::zero(),
     );
     assert!(launcher.started.is_empty());
 
     door.none_selected = true;
+    seen.at = now() + TimeDelta::minutes(5);
+    seen.resend_interval = Err("fixture station interval is unread".into());
+    let tick = runner.tick(&mut seen, &mut store, &mut door, &mut launcher);
+    assert!(
+        matches!(&tick, Tick::Unsettled { reason, .. }
+        if reason == "fixture station interval is unread"),
+        "{tick:?}"
+    );
+    seen.resend_interval = Ok(TimeDelta::minutes(5));
+    store.lose_the_race = true;
+    assert_eq!(
+        runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
+        Tick::Raced
+    );
+    assert!(launcher.started.is_empty());
+    assert_eq!(store.saved, saved);
+    store.lose_the_race = false;
     assert_eq!(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
         Tick::Resent {
@@ -790,13 +867,17 @@ fn a_pull_never_sent_is_resent_under_its_saved_request() {
     assert_eq!(robot.attempt, 1);
     assert_eq!(robot.request, request);
     assert_eq!(robot.pull.last(), Some(&request.to_string()));
-    // The re-send reserves nothing new: the journal is the one committed.
-    assert_eq!(store.saved, saved);
+    // The re-send records its time on the same reservation.
+    let saved = store.saved.as_ref().unwrap();
+    assert_eq!(saved.pending_request_id(), Some(request));
+    assert_eq!(saved.reserved_at(), Some(now()));
 
     // Its robot is running, so the next tick waits on it, not re-sends.
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::minutes(5),
     );
     assert_eq!(launcher.started.len(), 1);
 
@@ -827,13 +908,16 @@ fn a_restarted_runner_resends_the_pull_its_predecessor_never_sent() {
     door.none_selected = true;
     let mut launcher = Launcher::default();
     launcher.running.insert(1);
-    assert_eq!(
+    assert_unsettled(
         runner(&row).tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::zero(),
     );
     assert!(launcher.started.is_empty());
 
     launcher.running.clear();
+    seen.at = now() + TimeDelta::minutes(5);
     assert_eq!(
         runner(&row).tick(&mut seen, &mut store, &mut door, &mut launcher),
         Tick::Resent {
@@ -864,7 +948,7 @@ fn a_resting_pool_resends_nothing() {
     launcher.refuse = false;
     launcher.exits.push(RobotExit {
         attempt: 0,
-        limited: true,
+        limit: AccountLimit::Reached,
         at: limited_at,
     });
     assert_eq!(
@@ -879,6 +963,7 @@ fn a_resting_pool_resends_nothing() {
     assert!(launcher.started.is_empty());
 
     seen.pool.as_mut().unwrap().read_at = limited_at + TimeDelta::minutes(1);
+    seen.at = limited_at + TimeDelta::minutes(1);
     let tick = runner.tick(&mut seen, &mut store, &mut door, &mut launcher);
     assert!(matches!(tick, Tick::Resent { attempt: 1, .. }), "{tick:?}");
 }
@@ -935,6 +1020,7 @@ fn a_pull_is_not_resent_on_an_account_that_cannot_take_it() {
         // Its own reservation may already fill the pool, so a resend asks
         // nothing of the count: the account alone is what opened.
         let mut seen = Seen::free(&row, 6, 6);
+        seen.at = now() + TimeDelta::minutes(5);
         assert_eq!(
             runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
             Tick::Resent {
@@ -962,7 +1048,7 @@ fn a_newer_reading_that_still_rests_the_account_resends_nothing() {
     launcher.running.clear();
     launcher.exits.push(RobotExit {
         attempt: 1,
-        limited: true,
+        limit: AccountLimit::Reached,
         at: limited_at,
     });
     assert_eq!(
@@ -993,7 +1079,7 @@ fn a_robot_on_its_accounts_limit_rests_the_pool_until_a_newer_reading() {
     let mut launcher = Launcher {
         exits: vec![RobotExit {
             attempt: 7,
-            limited: true,
+            limit: AccountLimit::Reached,
             at: limited_at,
         }],
         ..Default::default()
@@ -1025,6 +1111,49 @@ fn a_robot_on_its_accounts_limit_rests_the_pool_until_a_newer_reading() {
     assert!(matches!(tick, Tick::Started { .. }), "{tick:?}");
 }
 
+/// An exit whose output could not be read for the account's limit is not
+/// one without a limit (item 79a3f319): the pool starts nothing until a
+/// newer reading. A limit read in the same pass is still the one told, and
+/// the rest runs from the later of the two.
+#[test]
+fn a_robot_whose_limit_is_unread_rests_the_pool_until_a_newer_reading() {
+    let unread_at = now() + TimeDelta::minutes(5);
+    let reached_at = now() + TimeDelta::minutes(4);
+    let exit = |attempt, limit, at| RobotExit { attempt, limit, at };
+    let unread = exit(7, AccountLimit::Unread, unread_at);
+    for (exits, told) in [
+        (vec![unread], Tick::LimitUnread { at: unread_at }),
+        (
+            vec![exit(6, AccountLimit::Reached, reached_at), unread],
+            Tick::Limited { at: reached_at },
+        ),
+    ] {
+        let row = row(Cli::Codex, Switch::On);
+        let mut runner = runner(&row);
+        let mut seen = Seen::free(&row, 1, 6);
+        let mut store = Store::default();
+        let mut door = Door::default();
+        let mut launcher = Launcher {
+            exits,
+            ..Default::default()
+        };
+        assert_eq!(
+            runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
+            told
+        );
+        seen.pool.as_mut().unwrap().read_at = reached_at + TimeDelta::seconds(30);
+        assert_eq!(
+            runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
+            Tick::Resting { since: unread_at }
+        );
+        assert!(launcher.started.is_empty());
+
+        seen.pool.as_mut().unwrap().read_at = unread_at + TimeDelta::minutes(1);
+        let tick = runner.tick(&mut seen, &mut store, &mut door, &mut launcher);
+        assert!(matches!(tick, Tick::Started { .. }), "{tick:?}");
+    }
+}
+
 /// ecc45bb1 Q1 through the seam production reads (item 2ae53ee2): an empty
 /// station ends the pull on its own Empty original, so the next tick waits
 /// for the time the station wrote instead of starting a second robot.
@@ -1042,10 +1171,11 @@ fn an_empty_pull_settles_through_the_served_doors_and_is_not_resent() {
         panic!("a free slot starts a robot");
     };
     launcher.running.clear();
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut unread, &mut launcher),
-        unsettled(attempt, request),
-        "a pass that read nothing is no answer"
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
 
     let check_at = now() + TimeDelta::minutes(5);
@@ -1082,6 +1212,7 @@ fn an_empty_pull_settles_through_the_served_doors_and_is_not_resent() {
 #[derive(Default)]
 struct ClaimDoor {
     held: bool,
+    step_status: Option<&'static str>,
     unread_tail: bool,
     pass: Option<ServedSettle>,
 }
@@ -1115,7 +1246,7 @@ impl Settle for ClaimDoor {
             (
                 format!("/api/jobs/{job}"),
                 json!({
-                    "id": job, "steps": [{"id": step, "status": "active", "metadata":
+                    "id": job, "steps": [{"id": step, "status": self.step_status.unwrap_or("active"), "metadata":
                         if self.held { json!({"claim_request": request}) } else { json!({}) } }]
                 }),
             ),
@@ -1137,6 +1268,35 @@ impl Settle for ClaimDoor {
 }
 
 #[test]
+fn terminal_stamped_steps_report_why_the_reservation_stands() {
+    for status in ["completed", "skipped"] {
+        let row = row(Cli::Codex, Switch::On);
+        let mut runner = runner(&row);
+        let mut seen = Seen::free(&row, 0, 6);
+        let mut store = Store::default();
+        let mut launcher = Launcher::default();
+        let mut door = ClaimDoor {
+            held: true,
+            step_status: Some(status),
+            ..ClaimDoor::default()
+        };
+        assert!(matches!(
+            runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
+            Tick::Started { .. }
+        ));
+        let prior = store.saved.clone();
+        launcher.running.clear();
+        let tick = runner.tick(&mut seen, &mut store, &mut door, &mut launcher);
+        assert!(
+            matches!(&tick, Tick::Unsettled { reason, .. } if reason.contains(status)),
+            "{tick:?}"
+        );
+        assert_eq!(store.saved, prior);
+        assert_eq!(launcher.started.len(), 1);
+    }
+}
+
+#[test]
 fn a_claim_without_a_run_resends_its_saved_request_only_when_it_can_start() {
     let row = row(Cli::Codex, Switch::On);
     let mut runner = runner(&row);
@@ -1152,10 +1312,11 @@ fn a_claim_without_a_run_resends_its_saved_request_only_when_it_can_start() {
     else {
         panic!("a free slot starts a robot");
     };
-    let saved = store.saved.clone();
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
 
     launcher.running.clear();
@@ -1180,15 +1341,20 @@ fn a_claim_without_a_run_resends_its_saved_request_only_when_it_can_start() {
     let mut last_place = feed();
     (last_place.count, last_place.depth, last_place.room) = (Some(5), Some(5), Some(1));
     seen.feed = Some(last_place);
+    seen.at = now() + TimeDelta::minutes(5);
     assert_eq!(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
         Tick::Resent { attempt, request }
     );
-    assert_eq!(store.saved, saved);
+    let saved = store.saved.as_ref().unwrap();
+    assert_eq!(saved.pending_request_id(), Some(request));
+    assert_eq!(saved.reserved_at(), Some(now()));
     assert_eq!(launcher.started[0], launcher.started[1]);
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::minutes(5),
     );
     assert_eq!(launcher.started.len(), 2);
 }
@@ -1207,39 +1373,50 @@ fn a_given_back_claim_frees_its_slot_only_from_whole_reads_after_a_known_end() {
         panic!("a free slot starts a robot");
     };
     let prior = store.saved.clone();
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
     launcher.running.clear();
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
 
     door.pass = Some(ServedSettle::default());
     launcher.ended.insert((attempt, request));
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
     launcher.unread = Some("fixture ledger unavailable".into());
     door.pass = Some(ServedSettle::default());
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
     launcher.unread = None;
     door.pass = Some(ServedSettle::default());
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request),
-        "an unread ledger clears the prior observation"
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
     door.unread_tail = true;
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-        unsettled(attempt, request)
+        attempt,
+        request,
+        TimeDelta::zero(),
     );
     assert_eq!(store.saved, prior);
     assert_eq!(launcher.started.len(), 1);
@@ -1281,6 +1458,9 @@ fn two_pools_never_both_take_the_feeds_last_place() {
         }
         fn reserved_robots(&mut self) -> Option<usize> {
             self.seen.reserved_robots()
+        }
+        fn resend_interval(&mut self) -> Result<TimeDelta, String> {
+            self.seen.resend_interval()
         }
         fn now(&mut self) -> DateTime<Utc> {
             self.seen.now()
@@ -1365,13 +1545,11 @@ fn an_unsettled_pull_says_its_request_and_age_and_never_ends_on_them() {
         door.answer = Some(claimed(Uuid::from_u128(599), &row.agent));
         for none_selected in [false, true] {
             door.none_selected = none_selected;
-            assert_eq!(
+            assert_unsettled(
                 runner.tick(&mut seen, &mut store, &mut door, &mut launcher),
-                Tick::Unsettled {
-                    attempt,
-                    request,
-                    age
-                }
+                attempt,
+                request,
+                age,
             );
             door.answer = None;
         }
@@ -1476,6 +1654,10 @@ impl Host {
             &runner(row),
             root.path(),
             wordings,
+            Deadline {
+                seconds: std::num::NonZeroU64::new(60).unwrap(),
+                grace: 60,
+            },
         )
         .unwrap()
     }
@@ -1550,8 +1732,43 @@ impl Launch for Host {
     fn known_ended(&mut self, attempt: u64, request: Uuid) -> Option<u32> {
         self.launcher.known_ended(attempt, request)
     }
+    fn end_evidence(&mut self, attempt: u64, request: Uuid) -> Result<u32, String> {
+        self.launcher.end_evidence(attempt, request)
+    }
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String> {
         self.launcher.seen_running(attempt)
+    }
+}
+
+#[test]
+fn a_returned_claim_reports_a_lost_robot_or_missing_start_record() {
+    for missing_start in [false, true] {
+        let row = row(Cli::Codex, Switch::On);
+        let mut runner = runner(&row);
+        let mut seen = Seen::free(&row, 0, 6);
+        let mut store = Store::default();
+        let mut door = ClaimDoor::default();
+        let mut host = Host::new(&row);
+        let Tick::Started { attempt, request } =
+            runner.tick(&mut seen, &mut store, &mut door, &mut host)
+        else {
+            panic!("a free slot starts a fixture pull");
+        };
+        let expected = if missing_start {
+            host.finish_pull(attempt, request);
+            std::fs::remove_file(host.root.path().join("ledger/ended/1-1/start.json")).unwrap();
+            "start.json"
+        } else {
+            host.restart(attempt);
+            "another boot"
+        };
+        let prior = store.saved.clone();
+        let tick = runner.tick(&mut seen, &mut store, &mut door, &mut host);
+        assert!(
+            matches!(&tick, Tick::Unsettled { reason, .. } if reason.contains(expected)),
+            "{tick:?}"
+        );
+        assert_eq!(store.saved, prior);
     }
 }
 
@@ -1574,22 +1791,26 @@ fn a_pass_started_before_each_tick_can_settle_an_ended_returned_claim() {
         let Tick::Started { attempt, request } = tick(&mut host, ServedSettle::default()) else {
             panic!("a free slot starts a fixture pull");
         };
-        assert_eq!(
+        assert_unsettled(
             tick(&mut host, ServedSettle::default()),
-            unsettled(attempt, request)
+            attempt,
+            request,
+            TimeDelta::zero(),
         );
         host.finish_pull(attempt, request);
         // This tick's pass began before the runner first knew of the end.
-        assert_eq!(
+        assert_unsettled(
             tick(&mut host, ServedSettle::default()),
-            unsettled(attempt, request)
+            attempt,
+            request,
+            TimeDelta::zero(),
         );
         if later_start {
             let pass = ServedSettle::default();
             // A later start and end can both happen between observations.
             host.launch(&row.robot(attempt, request)).unwrap();
             host.finish_pull(attempt, request);
-            assert_eq!(tick(&mut host, pass), unsettled(attempt, request));
+            assert_unsettled(tick(&mut host, pass), attempt, request, TimeDelta::zero());
         }
         assert_eq!(
             tick(&mut host, ServedSettle::default()),
@@ -1623,9 +1844,11 @@ fn a_restarted_host_holds_no_pull_that_claimed_nothing() {
         // A claim no run accounts for: the robot may be working on it.
         let (claim, _) = claimed(request, &row.agent);
         door.answer = Some((claim, None));
-        assert_eq!(
+        assert_unsettled(
             runner.tick(&mut seen, &mut store, &mut door, &mut host),
-            unsettled(1, request)
+            1,
+            request,
+            TimeDelta::zero(),
         );
 
         door.answer = Some((unclaimed(request, &row.agent, now())[which].clone(), None));
@@ -1663,17 +1886,10 @@ fn a_pull_whose_host_restarted_is_sent_again_and_ends_only_on_a_receipt() {
         };
         host.restart(1);
         let mut runner = runner(&row);
-        let saved = store.saved.clone();
-
         // However long ago, an unread door is no absence.
         seen.at = now() + TimeDelta::days(30);
-        let waiting = Tick::Unsettled {
-            attempt: 1,
-            request,
-            age: TimeDelta::days(30),
-        };
         let tick = runner.tick(&mut seen, &mut store, &mut door, &mut host);
-        assert_eq!(tick, waiting, "{which}");
+        assert_unsettled(tick, 1, request, TimeDelta::days(30));
 
         door.none_selected = true;
         let tick = runner.tick(&mut seen, &mut store, &mut door, &mut host);
@@ -1682,10 +1898,12 @@ fn a_pull_whose_host_restarted_is_sent_again_and_ends_only_on_a_receipt() {
             request,
         };
         assert_eq!(tick, resent, "{which}");
-        assert_eq!(store.saved, saved, "{which}: the reservation stands");
+        let saved = store.saved.clone();
+        assert_eq!(saved.as_ref().unwrap().pending_request_id(), Some(request));
+        assert_eq!(saved.as_ref().unwrap().reserved_at(), Some(now()));
         // Its second robot runs, so it is not sent a third time.
         let tick = runner.tick(&mut seen, &mut store, &mut door, &mut host);
-        assert_eq!(tick, waiting, "{which}");
+        assert_unsettled(tick, 1, request, TimeDelta::days(30));
         assert_eq!(store.saved, saved, "{which}: the reservation stands");
 
         let [empty, refused] = unclaimed(request, &row.agent, now());
@@ -1718,9 +1936,11 @@ fn a_robot_something_still_holds_the_lock_of_is_waited_for() {
     host.elsewhere(1);
     let mut runner = runner(&row);
     door.none_selected = true;
-    assert_eq!(
+    assert_unsettled(
         runner.tick(&mut seen, &mut store, &mut door, &mut host),
-        unsettled(1, request)
+        1,
+        request,
+        TimeDelta::zero(),
     );
 
     let [empty, _] = unclaimed(request, &row.agent, now());

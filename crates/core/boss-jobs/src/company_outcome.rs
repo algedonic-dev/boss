@@ -114,10 +114,11 @@ pub struct OutcomeShareSnapshot<'a> {
     /// Reviewed ACTIVE outcome slugs in highest-to-lowest order.
     pub rank: &'a [&'a str],
     /// Paused outcome slugs: a build tagged with one takes no outcome
-    /// share (backlog 4cefcaad). It is neither ranked nor unknown.
+    /// ranking (backlog 4cefcaad). The caller may include eligible paused
+    /// builds in its existing upkeep order.
     pub paused: &'a [&'a str],
-    /// Eligible builds classified as outcome work. The caller orders
-    /// emergencies and upkeep separately.
+    /// Eligible builds with outcome tags, including paused tags. The
+    /// caller supplies emergencies and upkeep separately.
     pub builds: &'a [OutcomeBuild<'a>],
 }
 
@@ -135,6 +136,7 @@ pub enum OutcomeShareChoice {
 
 /// Select one offer without making a claim or changing capacity. Supply the
 /// first eligible emergency and upkeep step in their existing queue orders.
+/// A loan offers only the supplied upkeep step; a pause never reorders upkeep.
 /// Pass no snapshot when ranking or eligibility evidence is stale or incomplete.
 pub fn choose_outcome_share(
     first_emergency: Option<StepId>,
@@ -155,6 +157,9 @@ pub fn choose_outcome_share(
     use boss_core::priority::{is_emergency, is_urgent};
     let mut best = None;
     for build in snapshot.builds {
+        if build.outcome == UPKEEP || is_emergency(build.priority) {
+            return OutcomeShareChoice::Unavailable;
+        }
         if snapshot.paused.contains(&build.outcome) {
             continue;
         }
@@ -165,9 +170,6 @@ pub fn choose_outcome_share(
         else {
             return OutcomeShareChoice::Unavailable;
         };
-        if build.outcome == UPKEEP || is_emergency(build.priority) {
-            return OutcomeShareChoice::Unavailable;
-        }
         let order = (
             rank,
             !is_urgent(build.priority),
@@ -278,6 +280,39 @@ mod tests {
         );
         assert_eq!(
             choose_outcome_share(None, Some(snapshot), Some(upkeep)),
+            OutcomeShareChoice::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_paused_emergency_in_the_ranked_snapshot_cannot_authorize_an_upkeep_loan() {
+        let candidates = [candidate(1, "paused", Priority::Emergency, 0)];
+        let snapshot = OutcomeShareSnapshot {
+            rank: &["top"],
+            paused: &["paused"],
+            builds: &candidates,
+        };
+        let upkeep = step_id(6);
+        assert_eq!(
+            choose_outcome_share(None, Some(snapshot), Some(upkeep)),
+            OutcomeShareChoice::Unavailable
+        );
+        assert_eq!(
+            choose_outcome_share(Some(candidates[0].step), Some(snapshot), Some(upkeep)),
+            OutcomeShareChoice::Emergency(candidates[0].step)
+        );
+    }
+
+    #[test]
+    fn upkeep_in_the_ranked_snapshot_cannot_be_hidden_by_the_paused_list() {
+        let candidates = [candidate(1, UPKEEP, Priority::Standard, 0)];
+        let snapshot = OutcomeShareSnapshot {
+            rank: &["top"],
+            paused: &[UPKEEP],
+            builds: &candidates,
+        };
+        assert_eq!(
+            choose_outcome_share(None, Some(snapshot), Some(step_id(6))),
             OutcomeShareChoice::Unavailable
         );
     }

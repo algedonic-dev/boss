@@ -25,6 +25,8 @@ const MAX_EXAMPLES_PER_PATTERN: usize = 16;
 /// The last lines of a failed turn in which a limit is looked for.
 const TAIL_LINES: usize = 20;
 const MAX_RESET_LINE: usize = 4096;
+/// Maximum recorded turn output the factory limit readers will classify.
+pub const MAX_TURN_BYTES: u64 = 64 * 1024 * 1024;
 
 // Every authored pattern faces the same negative controls, including rows
 // published before this check. These diagnostics signal unrelated failures.

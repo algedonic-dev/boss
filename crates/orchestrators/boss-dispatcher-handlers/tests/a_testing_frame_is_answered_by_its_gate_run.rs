@@ -37,6 +37,28 @@ const BRANCH: &str = "feat/a-change-under-test";
 const H1: &str = "c90876d34a8d0f1e2d3c4b5a69788796a5b4c3d2";
 const H2: &str = "0f1e2d3c4b5a69788796a5b4c3d2c90876d34a8d";
 const RULE: &str = "auto-park-on-gate-green";
+/// The admission duties a frame runs before its `test` step.
+const DUTIES: usize = 5;
+/// Who answers them here.
+const ANALYST: &str = r#"{"id":"emp-analyst","role":"platform-admin","access_tier":"operator","territory_account_ids":[],"direct_report_ids":[],"department":"platform"}"#;
+
+/// The five duties as a change that passes them all answers them.
+fn admitted() -> Vec<(&'static str, Value)> {
+    let found = |disposition: &str| json!({"disposition": disposition, "evidence": "read"});
+    vec![
+        (
+            "belongs-here",
+            json!({"disposition": "here", "reason": "a pushed branch"}),
+        ),
+        ("find-duplicate", found("unique")),
+        ("check-priority-and-tags", found("present")),
+        ("consider-bundle", found("single")),
+        (
+            "record-return",
+            json!({"disposition": "admit", "reason": "every duty passed"}),
+        ),
+    ]
+}
 
 fn stamp() -> EventStamp {
     EventStamp::new("jobs", ActorId::Human("emp-cto".into()))
@@ -150,7 +172,50 @@ impl Floor {
         car.id
     }
 
+    /// Admitted, and through the intake to its `test` step.
     async fn admit(&self, car: JobId) {
+        self.push_frame(car).await;
+        self.intake(car, &admitted()).await;
+    }
+
+    /// Answer the frame's duties through the step doors, in order: each
+    /// must be ready when its turn comes.
+    async fn intake(&self, car: JobId, answers: &[(&str, Value)]) {
+        for (duty, fields) in answers {
+            let step = self.newest(car, duty).await;
+            assert_eq!(step.status, StepStatus::Ready, "{duty}");
+            self.complete(car, step.id, Some(fields)).await;
+        }
+    }
+
+    /// The step doors as an analyst uses them: evidence, then status.
+    async fn complete(&self, car: JobId, step: StepId, fields: Option<&Value>) {
+        let path = format!("{}/api/jobs/{car}/steps/{step}", self.base);
+        let http = reqwest::Client::new();
+        let done = json!({"status": "completed"});
+        let writes = [
+            fields.map(|f| http.patch(format!("{path}/metadata")).json(f)),
+            Some(http.put(&path).json(&done)),
+        ];
+        for write in writes.into_iter().flatten() {
+            let answer = write.header("x-boss-user", ANALYST).send().await.unwrap();
+            let status = answer.status();
+            let said = answer.text().await.unwrap();
+            assert!(status.is_success(), "{status}: {said}");
+        }
+    }
+
+    /// The newest step of the packet with this name.
+    async fn newest(&self, car: JobId, slug: &str) -> Step {
+        let steps = self.repo.list_steps(&car).await.unwrap();
+        steps
+            .into_iter()
+            .filter(|s| s.spec_slug.as_deref() == Some(slug))
+            .max_by_key(|s| s.sort_order)
+            .unwrap_or_else(|| panic!("a `{slug}` step"))
+    }
+
+    async fn push_frame(&self, car: JobId) {
         self.repo
             .admit_station_frame_at(&car, &self.gates, Uuid::new_v4(), &stamp())
             .await
@@ -281,6 +346,24 @@ impl Floor {
         found.unwrap_or_else(|| panic!("a `{slug}` step")).clone()
     }
 
+    /// The newest frame's `test` step completed green by another hand than
+    /// this delivery's, with its stamp kept: `judged` is what waits.
+    async fn test_already_completed(&self, car: JobId) {
+        let steps = self.repo.list_steps(&car).await.unwrap();
+        let newest = |slug: &str| {
+            let mut own = steps
+                .iter()
+                .filter(|s| s.spec_slug.as_deref() == Some(slug));
+            own.next_back().expect("the visit's own step").clone()
+        };
+        let (mut test, mut judged) = (newest("test"), newest("judged"));
+        test.status = StepStatus::Completed;
+        test.metadata["verdict"] = json!("green");
+        judged.status = StepStatus::Ready;
+        self.repo.update_step(&test).await.unwrap();
+        self.repo.update_step(&judged).await.unwrap();
+    }
+
     async fn refusal(&self, run: JobId) -> Option<String> {
         let run = self.repo.get_job(&run).await.unwrap().unwrap();
         let why = run.metadata.pointer("/testing_frame_refused/why")?;
@@ -370,7 +453,10 @@ async fn a_run_that_judged_nothing_strikes_nothing_and_a_withdrawn_one_waits() {
     .await;
     f.deliver(withdrawn).await.unwrap();
     assert_eq!(f.refusal(withdrawn).await, None);
-    assert_eq!(f.frame(car).await[0], ("test".into(), StepStatus::Ready));
+    assert_eq!(
+        f.frame(car).await[DUTIES],
+        ("test".into(), StepStatus::Ready)
+    );
 
     for (visit, (verdict, receipt, outcome)) in [
         (
@@ -403,6 +489,53 @@ async fn a_run_that_judged_nothing_strikes_nothing_and_a_withdrawn_one_waits() {
     }
 }
 
+/// A LOST GATE IS LAUNCHED AGAIN ON THE FRAME THE CHANGE COMES BACK TO.
+/// `lost` is an outcome, so the frame that met it is answered and returns;
+/// the conductor's one relaunch waits for that and takes the next frame,
+/// which its green then answers. A relaunch a newer launch overtook
+/// answers nothing, and its edge says so rather than letting the branch
+/// scan finish the car's own `gate` step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_gates_relaunch_answers_the_frame_its_change_came_back_to() {
+    use testing_frame::{AfterLoss, after_loss};
+    let f = floor().await;
+    let car = f.car_under_test().await;
+    let lost = f.launch(car, BRANCH, H1).await;
+    let left = |served: &Value| after_loss(served, &lost.to_string()).expect("its frame");
+    let owed = |served: &Value| matches!(left(served), AfterLoss::Unanswered(_));
+    f.record(lost, "lost", &json!("node bounced")).await;
+    assert!(owed(&f.served(car).await), "not answered yet");
+    f.deliver(lost).await.unwrap();
+    assert!(owed(&f.served(car).await), "answered, not returned");
+    f.settle(car).await.unwrap();
+    assert_eq!(f.outcomes(car).await, ["lost"]);
+    let stands = f.served(car).await;
+    assert!(matches!(left(&stands), AfterLoss::Gone(_)), "not sent back");
+
+    // What the parent's route pushes with the pop.
+    f.admit(car).await;
+    let back = f.served(car).await;
+    assert_eq!(left(&back), AfterLoss::Waiting);
+    let edge = testing_frame::open_edge(&back).expect("a frame waits");
+    let relaunch = f.launch(car, BRANCH, H1).await;
+    let held = f.served(car).await;
+    assert!(matches!(left(&held), AfterLoss::Gone(_)), "taken");
+    let run = f.repo.get_job(&relaunch).await.unwrap().unwrap();
+    assert_eq!(run.metadata["fulfils"], edge["fulfils"]);
+
+    // Overtaken by a launch at a newer head.
+    let newer = f.launch(car, BRANCH, H2).await;
+    f.record(relaunch, "green", &green(H1)).await;
+    f.deliver(relaunch).await.unwrap();
+    let why = f.refusal(relaunch).await.expect("on its record");
+    assert!(why.contains("is held by gate-run"), "{why}");
+    f.record(newer, "green", &green(H2)).await;
+    f.deliver(newer).await.unwrap();
+    f.settle(car).await.unwrap();
+    assert_eq!(f.outcomes(car).await, ["lost", "green"]);
+    assert_eq!(f.step(car, "gate").await["status"], "pending");
+}
+
 /// ONLY THIS CHANGE, AT ITS PRESENT HEAD. A verdict whose gate-run was
 /// overtaken, tested another commit or gated another branch completes no
 /// step, and its gate-run says why.
@@ -429,13 +562,136 @@ async fn a_verdict_that_is_not_the_changes_own_answers_nothing() {
     assert!(why.contains("carries branch"), "{why}");
 
     let frame = f.frame(car).await;
-    assert_eq!(frame[0], ("test".into(), StepStatus::Ready));
+    assert_eq!(frame[DUTIES], ("test".into(), StepStatus::Ready));
     assert!(f.outcomes(car).await.is_empty());
     let cars: (i64,) = sqlx::query_as("SELECT count(*) FROM jobs WHERE kind = 'ship-a-change'")
         .fetch_one(&f.db.pool)
         .await
         .unwrap();
     assert_eq!(cars.0, 1, "no green filed a second car");
+}
+
+/// A CHANGE THE INTAKE STOPS GOES BACK WITHOUT A GATE (design 79a93644,
+/// David 2026-12-16; backlog 631e65d8). Whichever duty stops it, the
+/// reason that duty's recorder wrote is the packet's, with who decided it
+/// on the step it was copied to, and the parent routes the same `refused`
+/// it always did. No gate starts at any point of it, and the repair is
+/// tested on its next visit with nothing left of the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
+    let f = floor().await;
+    let found = |disposition: &str| json!({"disposition": disposition, "evidence": "read"});
+    let elsewhere = json!({"disposition": "not-here", "reason": "no branch"});
+    let mut visits = 0;
+    let car = f.car_under_test().await;
+    let first = f.launch(car, BRANCH, H1).await;
+    f.record(first, "lost", &json!("node bounced")).await;
+    f.deliver(first).await.unwrap();
+    f.settle(car).await.unwrap();
+
+    for (stopped, answer, word) in [
+        (Some(0), elsewhere, "return"),
+        (Some(1), found("duplicate"), "return"),
+        (Some(2), found("missing"), "return"),
+        // Returned though every duty before it passed.
+        (None, json!({}), "return"),
+        // The duty that stopped it decides, whichever word follows.
+        (Some(1), found("duplicate"), "admit"),
+    ] {
+        visits += 1;
+        let why = format!("visit {visits}: not tested here");
+        f.push_frame(car).await;
+        let launch = async |when: &str| {
+            let served = f.served(car).await;
+            let said = testing_frame::launch(&served, "run", H1, Utc::now());
+            said.expect_err(when)
+        };
+        launch("before any duty").await;
+        let mut answers = admitted();
+        answers.pop();
+        if let Some(at) = stopped {
+            answers.truncate(at + 1);
+            answers[at].1 = answer;
+        }
+        f.intake(car, &answers).await;
+        launch("before the decision is recorded").await;
+        let decided = json!({"disposition": word, "reason": why});
+        f.intake(car, &[("record-return", decided)]).await;
+
+        let intake = f.newest(car, "record-return").await;
+        let copied = f.newest(car, "unjudged").await;
+        assert_eq!(copied.status, StepStatus::Completed);
+        assert_eq!(copied.metadata["reason"], why);
+        assert_eq!(
+            copied.metadata["intake_return"],
+            json!({"step": "record-return", "step_id": intake.id,
+                   "decided_by": intake.completed_by, "decided_at": intake.completed_at})
+        );
+        assert!(
+            intake
+                .completed_by
+                .unwrap()
+                .to_string()
+                .contains("emp-analyst")
+        );
+        assert_eq!(f.newest(car, "test").await.status, StepStatus::Skipped);
+        launch("before the frame closes").await;
+
+        // A re-sent completion copies nothing twice.
+        f.complete(car, intake.id, None).await;
+        let done: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM event_outbox
+              WHERE kind = 'jobs.step.completed' AND payload->>'step_id' = $1",
+        )
+        .bind(copied.id.to_string())
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(done.0, 1, "its completion is recorded once");
+
+        f.settle(car).await.unwrap();
+        assert_eq!(f.outcomes(car).await.len(), visits + 1);
+        assert_eq!(f.outcomes(car).await.last().unwrap(), "refused");
+        assert_eq!(f.held(car).await, json!({"reason": why}));
+        // The return delivered again returns nothing again.
+        let stands = f.served(car).await;
+        let terminal = f.newest(car, "refused").await;
+        f.complete(car, terminal.id, None).await;
+        assert_eq!(f.served(car).await["metadata"], stands["metadata"]);
+        assert_eq!(f.outcomes(car).await.len(), visits + 1);
+    }
+
+    f.admit(car).await;
+    let run = f.launch(car, BRANCH, H2).await;
+    f.record(run, "green", &green(H2)).await;
+    f.deliver(run).await.unwrap();
+    f.settle(car).await.unwrap();
+    assert_eq!(f.outcomes(car).await.last().unwrap(), "green");
+    let held = f.held(car).await;
+    assert_eq!(held.get("reason"), None, "{held}");
+    assert_eq!(held["verdict"], "green");
+}
+
+/// ONCE A GATE HAS STARTED ONLY ITS RESULT SAYS WHY. The intake admitted
+/// the change, its reason stays on the frame, and a lost gate returns the
+/// gate's own words.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admitted_changes_intake_reason_never_reaches_the_packet() {
+    let f = floor().await;
+    let car = f.car_under_test().await;
+    let unjudged = f.newest(car, "unjudged").await;
+    assert_eq!(unjudged.status, StepStatus::Pending);
+    let run = f.launch(car, BRANCH, H1).await;
+    f.record(run, "lost", &json!("node bounced")).await;
+    f.deliver(run).await.unwrap();
+    let answered = f.newest(car, "unjudged").await;
+    assert_eq!(
+        answered.metadata.get("intake_return"),
+        unjudged.metadata.get("intake_return")
+    );
+    assert_ne!(answered.metadata["reason"], "every duty passed");
+    f.settle(car).await.unwrap();
+    assert_eq!(f.outcomes(car).await, ["lost"]);
 }
 
 /// A verdict interrupted after its first step goes on from there.
@@ -507,19 +763,7 @@ async fn a_green_brings_its_park_intent_to_the_car_before_the_frame_returns() {
     let run = f.launch_with(car, BRANCH, H2, intent).await;
     f.record(run, "green", &green(H2)).await;
     // The first delivery died once the verdict stood on the frame.
-    let steps = f.repo.list_steps(&car).await.unwrap();
-    let newest = |slug: &str| {
-        let mut own = steps
-            .iter()
-            .filter(|s| s.spec_slug.as_deref() == Some(slug));
-        own.next_back().expect("the visit's own step").clone()
-    };
-    let (mut test, mut judged) = (newest("test"), newest("judged"));
-    test.status = StepStatus::Completed;
-    test.metadata["verdict"] = json!("green");
-    judged.status = StepStatus::Ready;
-    f.repo.update_step(&test).await.unwrap();
-    f.repo.update_step(&judged).await.unwrap();
+    f.test_already_completed(car).await;
     f.deliver(run).await.unwrap();
 
     assert_eq!(f.outcomes(car).await, ["red"], "the frame has not returned");
@@ -556,7 +800,10 @@ async fn intent_the_car_cannot_take_leaves_the_frame_at_test() {
     f.record(run, "green", &green(H1)).await;
     let why = f.deliver(run).await.expect_err("it names no proof");
     assert!(matches!(why, HandlerError::Permanent(_)), "{why}");
-    assert_eq!(f.frame(car).await[0], ("test".into(), StepStatus::Ready));
+    assert_eq!(
+        f.frame(car).await[DUTIES],
+        ("test".into(), StepStatus::Ready)
+    );
 
     // A bare green, which would have left the car with no hold or proof.
     let bare = f
@@ -566,7 +813,10 @@ async fn intent_the_car_cannot_take_leaves_the_frame_at_test() {
     f.deliver(bare).await.unwrap();
     let why = f.refusal(bare).await.expect("refused on the record");
     assert!(why.contains("without park intent"), "{why}");
-    assert_eq!(f.frame(car).await[0], ("test".into(), StepStatus::Ready));
+    assert_eq!(
+        f.frame(car).await[DUTIES],
+        ("test".into(), StepStatus::Ready)
+    );
 
     let unholdable = f.launch_with(car, BRANCH, H1, json!({"hold": HOLD})).await;
     f.record(unholdable, "green", &green(H1)).await;
@@ -579,13 +829,72 @@ async fn intent_the_car_cannot_take_leaves_the_frame_at_test() {
     f.repo.update_step(&review).await.unwrap();
     let why = f.deliver(unholdable).await.expect_err("nowhere to hold it");
     assert!(why.to_string().contains("no open review step"), "{why}");
-    assert_eq!(f.frame(car).await[0], ("test".into(), StepStatus::Ready));
+    assert_eq!(
+        f.frame(car).await[DUTIES],
+        ("test".into(), StepStatus::Ready)
+    );
     let md = f.served(car).await["metadata"].clone();
     assert_eq!(md.get("regate_receipt"), None, "nothing was written");
 
+    // The next launch's green, delivered once and uninterrupted, answers
+    // the frame and brings its intent in the same delivery.
     let next = f.launch(car, BRANCH, H1).await;
     f.record(next, "green", &green(H1)).await;
     f.deliver(next).await.unwrap();
+    let md = f.served(car).await["metadata"].clone();
+    assert_eq!(md["regate_receipt"], green(H1).to_string());
+    assert_eq!(md["proof_probe"], "echo landed");
     f.settle(car).await.unwrap();
     assert_eq!(f.outcomes(car).await, ["green"]);
+}
+
+/// PARK INTENT IS A CAR'S (backlog a6e43a56). A green that states it for a
+/// frame standing on any other packet is refused as intent a car cannot
+/// take is, at `test`: the packet keeps no receipt, proof, editor or item
+/// answer of a car's, and a bare gate still answers its frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn park_intent_is_refused_on_a_packet_that_is_no_car() {
+    let f = floor().await;
+    let train = f.under_test("pr-train").await;
+    let intent = json!({"park_backlog_item": ITEM});
+    let run = f.launch_with(train, BRANCH, H1, intent).await;
+    f.record(run, "green", &green(H1)).await;
+    let stands = f.served(train).await;
+    let why = f.deliver(run).await.expect_err("a train parks nothing");
+    assert!(matches!(why, HandlerError::Permanent(_)), "{why}");
+    assert!(why.to_string().contains("is a pr-train"), "{why}");
+    // By name: what a frame runs before `test` is its protocol's to say.
+    let waits = ("test".to_string(), StepStatus::Ready);
+    let frame = f.frame(train).await;
+    assert!(frame.contains(&waits), "{frame:?}");
+    let after = f.served(train).await;
+    assert_eq!(after["metadata"], stands["metadata"], "nothing was written");
+    assert_eq!(after["steps"], stands["steps"], "nothing was written");
+
+    let bare = json!({"park_summary": null});
+    let next = f.launch_with(train, BRANCH, H1, bare).await;
+    f.record(next, "green", &green(H1)).await;
+    f.deliver(next).await.unwrap();
+    f.settle(train).await.unwrap();
+    assert_eq!(f.outcomes(train).await, ["green"]);
+}
+
+/// AND IT IS REFUSED WHOEVER COMPLETED `test`. The step door takes that
+/// answer from any hand, and the green delivered after it meets only
+/// `judged` (review 95b832d6, F2).
+#[tokio::test(flavor = "multi_thread")]
+async fn park_intent_is_refused_on_no_car_once_another_hand_completed_test() {
+    let f = floor().await;
+    let train = f.under_test("pr-train").await;
+    let intent = json!({"park_backlog_item": ITEM});
+    let run = f.launch_with(train, BRANCH, H1, intent).await;
+    f.record(run, "green", &green(H1)).await;
+    f.test_already_completed(train).await;
+    let stands = f.served(train).await;
+    let why = f.deliver(run).await.expect_err("a train parks nothing");
+    assert!(matches!(why, HandlerError::Permanent(_)), "{why}");
+    assert!(why.to_string().contains("is a pr-train"), "{why}");
+    let after = f.served(train).await;
+    assert_eq!(after["metadata"], stands["metadata"], "nothing was written");
+    assert_eq!(after["steps"], stands["steps"], "nothing was written");
 }

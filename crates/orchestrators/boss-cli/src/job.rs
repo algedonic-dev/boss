@@ -1691,9 +1691,10 @@ pub(crate) async fn move_judged(
 }
 
 /// What `boss job priority` sets (design 67f17da0 D4): a word the jobs
-/// API reads (the type's own deserializer), else a number 0..=1000 or a
-/// band's name through the registry, which sets the band's default — so
-/// `high` sets 500 (backlog 9ca42fe5, the writers car). Legacy words are
+/// API reads (the type's own deserializer, which since 2026-12-17 takes
+/// a band's name as its default too), else a number 0..=1000 through the
+/// registry — so `high` sets 500 either way (backlog 9ca42fe5, the
+/// writers car). Legacy words are
 /// still taken until the car that refuses them (D4, car 2b-2b-3).
 /// Anything else is refused naming the bands, never guessed.
 pub(crate) fn parse_priority(word: &str) -> Result<boss_core::job::Priority> {
@@ -1722,8 +1723,7 @@ pub(crate) fn parse_priority(word: &str) -> Result<boss_core::job::Priority> {
 }
 
 /// The body `PUT /api/jobs/{id}/priority` takes: the priority as the wire
-/// serialises it — a legacy const as its word, any other value as its
-/// NUMBER. It sent `priority::word`, a string, and the door reads a
+/// serialises it, its NUMBER. It sent `priority::word`, a string, and the door reads a
 /// string only as a word, so a High 650 was refused (note_raise_parent_wire,
 /// review accf9cd8 F3).
 pub(crate) fn priority_ask(p: boss_core::job::Priority, why: &str) -> Value {
@@ -1980,7 +1980,7 @@ pub(crate) mod tests {
         assert_eq!(ask["priority"], serde_json::json!(650), "{ask}");
         assert_eq!(boss_core::priority::on_wire(&ask["priority"]), Some(high));
         let ask = super::priority_ask(Priority::Urgent, "w");
-        assert_eq!(ask["priority"], "urgent", "{ask}");
+        assert_eq!(ask["priority"], 800, "{ask}");
     }
 
     /// eb26059d: the verb's report is judged on the packet READ BACK. A

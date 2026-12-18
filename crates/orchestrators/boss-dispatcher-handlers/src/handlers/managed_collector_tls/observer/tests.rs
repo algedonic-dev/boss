@@ -555,6 +555,348 @@ async fn native_http_retains_raw_body_status_and_headers_without_following_redir
     }
 }
 
+// 68e53553, the native mutation journal's first piece, ported from the saved
+// ref feat/verify-managed-issuer-publication at 4409719770. The journal sends
+// the TLS Secret's compare-and-swap and must keep what the cluster answered,
+// whatever it answered: a 409 is the swap losing, anything else is judged
+// later from these bytes. So the adapter hands back the whole reply, never a
+// verdict, and the precondition it sends is exactly the observed uid and
+// resourceVersion.
+#[tokio::test]
+async fn fixed_tls_cas_preserves_the_complete_native_reply_and_exact_precondition() {
+    use axum::{Router, response::IntoResponse};
+    use base64::Engine;
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: Default::default(),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    for status in [200_u16, 302, 403, 409] {
+        let counted = calls.clone();
+        let expected_uid = observed.uid.clone();
+        let app = Router::new().fallback(move |request: axum::extract::Request| {
+            let expected_uid = expected_uid.clone();
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(request.method(), axum::http::Method::PATCH);
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/v1/namespaces/boss/secrets/boss-managed-cache-server-tls"
+                );
+                assert_eq!(
+                    request.headers()["authorization"],
+                    "Bearer synthetic-tls-writer"
+                );
+                assert_eq!(
+                    request.headers()["content-type"],
+                    "application/merge-patch+json"
+                );
+                let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value["metadata"]["uid"], expected_uid);
+                assert_eq!(value["metadata"]["resourceVersion"], "opaque:original-rv");
+                assert_eq!(value["metadata"].as_object().unwrap().len(), 2);
+                assert_eq!(
+                    value["data"]["tls.next"],
+                    base64::engine::general_purpose::STANDARD.encode("synthetic-private-slot")
+                );
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("location", "/must-not-follow"), ("x-original", "whole")],
+                    vec![0, 255, 1, 2, 10],
+                )
+                    .into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+        let reader = installation::HttpPodReader::with_timeout(
+            reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+            "synthetic-tls-writer".into(),
+            TEST_WAIT,
+        )
+        .unwrap();
+        let entries = [("tls.next".to_owned(), "synthetic-private-slot".to_owned())];
+        let reply = reader.write_at(&observed, &entries, &base).await.unwrap();
+        assert!(reply.target == Target::Secret);
+        assert_eq!(reply.status, Some(status), "{:?}", reply.error);
+        assert_eq!(reply.body, vec![0, 255, 1, 2, 10]);
+        assert!(reply.error.is_none());
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-original" && value == b"whole")
+        );
+        // Each precondition is refused on its own, before anything is sent:
+        // a swap without the exact uid and version is no compare-and-swap.
+        let with = |uid: &str, version: &str| SecretData {
+            uid: uid.into(),
+            version: version.into(),
+            data: Default::default(),
+        };
+        for (case, invalid, entries) in [
+            ("empty uid", with("", &observed.version), &entries[..]),
+            (
+                "nil uid",
+                with(&uuid::Uuid::nil().to_string(), &observed.version),
+                &entries[..],
+            ),
+            (
+                "unparsed uid",
+                with("not-a-uid", &observed.version),
+                &entries[..],
+            ),
+            ("empty version", with(&observed.uid, ""), &entries[..]),
+            // Review 0ca84c28 A4: the API server reads resourceVersion "0"
+            // as no precondition at all, so the version half of the swap
+            // would be lost. A real GET never answers 0.
+            ("version zero", with(&observed.uid, "0"), &entries[..]),
+            (
+                "no entries",
+                with(&observed.uid, &observed.version),
+                &[][..],
+            ),
+        ] {
+            assert!(
+                reader.write_at(&invalid, entries, &base).await.is_err(),
+                "{case} must refuse before any HTTP dispatch"
+            );
+        }
+        server.abort();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+// A lost reply is an outcome the journal has to keep, not an error that
+// erases it: the swap may have landed. The adapter answers Ok with no status
+// and the transport's own error, causes included (backlog edca7e41).
+#[tokio::test]
+async fn a_lost_tls_cas_reply_is_kept_as_an_unknown_outcome_with_its_cause() {
+    let (dark, error) = a_dead_address();
+    let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+    let reader = installation::HttpPodReader::with_timeout(
+        reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+        "synthetic-tls-writer".into(),
+        TEST_WAIT,
+    )
+    .unwrap();
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: Default::default(),
+    };
+    let reply = reader
+        .write_at(
+            &observed,
+            &[("tls.next".into(), "synthetic-private-slot".into())],
+            &format!("http://{}", dark.addr),
+        )
+        .await
+        .expect("a lost reply is an outcome, not a refusal");
+    assert!(reply.target == Target::Secret);
+    assert_eq!(reply.status, None);
+    assert!(reply.body.is_empty());
+    let carried = reply.error.expect("the transport error is kept");
+    assert!(
+        carried.contains(&error),
+        "the kept error must name its cause {error:?}: {carried}"
+    );
+}
+
+// The journal reads its retained replies back from disk, so a reply must
+// read back byte for byte, and a retained file can never hand the reader a
+// body larger than the one capture would have kept, nor a field the writer
+// never wrote.
+#[test]
+fn a_retained_native_reply_reads_back_exactly_within_its_bound() {
+    use base64::Engine;
+    let reply = NativeReply {
+        target: Target::BrokerPod("boss-managed-cache-0".into()),
+        status: Some(409),
+        headers: vec![("x-original".into(), vec![0, 255, 10])],
+        body: vec![0, 255, 1, 2, 10],
+        error: Some("synthetic transport cause".into()),
+    };
+    let bytes = serde_json::to_vec(&reply).unwrap();
+    let read: NativeReply = serde_json::from_slice(&bytes).unwrap();
+    assert!(read.target == reply.target);
+    assert_eq!(read.status, reply.status);
+    assert_eq!(read.headers, reply.headers);
+    assert_eq!(read.body, reply.body);
+    assert_eq!(read.error, reply.error);
+    assert_eq!(serde_json::to_vec(&read).unwrap(), bytes);
+
+    let with_body = |body: Value| {
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["body"] = body;
+        serde_json::from_value::<NativeReply>(value)
+    };
+    let encode = |len: usize| {
+        Value::String(base64::engine::general_purpose::STANDARD.encode(vec![7_u8; len]))
+    };
+    assert_eq!(
+        with_body(encode(NATIVE_BODY_LIMIT)).unwrap().body.len(),
+        NATIVE_BODY_LIMIT
+    );
+    assert!(with_body(encode(NATIVE_BODY_LIMIT + 1)).is_err());
+    assert!(with_body(Value::String("not base64!".into())).is_err());
+    let mut unknown: Value = serde_json::from_slice(&bytes).unwrap();
+    unknown["verdict"] = json!("written");
+    assert!(serde_json::from_value::<NativeReply>(unknown).is_err());
+}
+
+// Review 0ca84c28 A1: a reply that overflowed its bound was kept at one
+// byte past the bound, and the reader refuses anything past it, so the
+// journal would hold a 200 for a swap that may have landed and could never
+// read it again after a restart. The capture keeps exactly the bound and
+// its error says the rest is missing; the kept reply reads back with it.
+#[tokio::test]
+async fn an_overflowed_tls_swap_reply_reads_back_and_still_says_it_is_incomplete() {
+    use axum::{Router, response::IntoResponse};
+    let app = Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::OK,
+            vec![b'7'; NATIVE_BODY_LIMIT + 5000],
+        )
+            .into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+    let reader = installation::HttpPodReader::with_timeout(
+        reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+        "synthetic-tls-writer".into(),
+        TEST_WAIT,
+    )
+    .unwrap();
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: Default::default(),
+    };
+    let reply = reader
+        .write_at(
+            &observed,
+            &[("tls.next".into(), "synthetic-private-slot".into())],
+            &base,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(reply.status, Some(200), "{:?}", reply.error);
+    assert_eq!(reply.body.len(), NATIVE_BODY_LIMIT);
+    let error = reply
+        .error
+        .clone()
+        .expect("an overflowed body says it is incomplete");
+    assert!(error.contains("incomplete"), "{error}");
+    let read: NativeReply = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap())
+        .expect("the reply the capture kept reads back");
+    assert_eq!(read.status, Some(200));
+    assert_eq!(read.body, reply.body);
+    assert_eq!(read.error, Some(error));
+}
+
+// Review 0ca84c28 A2: serde reads an absent Option key as None, so a kept
+// reply whose `error` key was lost read back as a clean 200 although its
+// body may have been cut short. The writer always writes every key, null
+// included, so a reply missing one is damaged and refuses; it never reads
+// as a cleaner answer than the one that was kept.
+#[test]
+fn a_retained_reply_missing_any_key_refuses_rather_than_reading_cleaner() {
+    let reply = NativeReply {
+        target: Target::Secret,
+        status: Some(200),
+        headers: Vec::new(),
+        body: vec![1, 2, 3],
+        error: Some("native body exceeded its bound; original is incomplete".into()),
+    };
+    let whole = serde_json::to_value(&reply).unwrap();
+    assert!(serde_json::from_value::<NativeReply>(whole.clone()).is_ok());
+    for key in ["error", "status", "target", "headers", "body"] {
+        let mut damaged = whole.clone();
+        damaged.as_object_mut().unwrap().remove(key);
+        assert!(
+            serde_json::from_value::<NativeReply>(damaged).is_err(),
+            "a kept reply missing `{key}` must refuse"
+        );
+    }
+    // Null is the writer's own spelling of no status and no error, and
+    // still reads: a lost reply is an outcome the journal keeps.
+    let lost = NativeReply {
+        target: Target::Secret,
+        status: None,
+        headers: Vec::new(),
+        body: Vec::new(),
+        error: None,
+    };
+    let read: NativeReply = serde_json::from_slice(&serde_json::to_vec(&lost).unwrap()).unwrap();
+    assert_eq!((read.status, read.error), (None, None));
+}
+
+// Review 0ca84c28 A3: the production swap carries private slot values and
+// the bearer token, and nothing pinned its log silencer: removing the
+// NoSubscriber wrapper left every test green. Its fixed https origin was
+// unpinned too. This drives compare_exchange itself, with only the
+// client's name resolution pointed at a loopback port nothing listens on,
+// under the shared TRACE capture (boss_testing::log_capture, the one
+// thread-scoped install the tree allows). The control is write_at to the
+// same port under the same capture, which the HTTP stack does log to.
+#[test]
+fn the_production_swap_logs_nothing_and_goes_only_to_the_fixed_cluster_origin() {
+    let (dark, _) = a_dead_address();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .resolve("kubernetes.default.svc", dark.addr)
+        .timeout(TEST_WAIT)
+        .build()
+        .unwrap();
+    let reader = installation::HttpPodReader {
+        client,
+        token: "synthetic-tls-writer".into(),
+    };
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: Default::default(),
+    };
+    let entries = [("tls.next".to_owned(), "synthetic-private-slot".to_owned())];
+    let (reply, silenced) = boss_testing::log_capture::capture(tracing::Level::TRACE, || {
+        runtime.block_on(reader.compare_exchange(&observed, &entries))
+    });
+    let reply = reply.expect("a lost reply is an outcome, not a refusal");
+    assert!(silenced.is_empty(), "the swap logged:\n{silenced}");
+    assert_eq!(reply.status, None);
+    let error = reply.error.unwrap_or_default();
+    assert!(
+        error.contains(
+            "https://kubernetes.default.svc/api/v1/namespaces/boss/secrets/boss-managed-cache-server-tls"
+        ),
+        "the swap goes only to the fixed cluster origin: {error}"
+    );
+    let (_, control) = boss_testing::log_capture::capture(tracing::Level::TRACE, || {
+        runtime.block_on(reader.write_at(&observed, &entries, &format!("http://{}", dark.addr)))
+    });
+    assert!(
+        !control.is_empty(),
+        "control: the capture saw nothing of an unsilenced request"
+    );
+}
+
 struct CorruptNative {
     inner: Arc<dyn NativeReads>,
     fault: usize,
@@ -1182,7 +1524,9 @@ async fn fixed_native_paths_refuse_traversal_and_conserve_bounded_incomplete_ori
     ] {
         let original = reader.read_at(target, &base).await.unwrap();
         assert_eq!(original.status, Some(200), "{:?}", original.error);
-        assert_eq!(original.body.len(), 128 * 1024 + 1);
+        // Kept to the bound itself, so the reply reads back (review
+        // 0ca84c28 A1); the error is what says it is incomplete.
+        assert_eq!(original.body.len(), NATIVE_BODY_LIMIT);
         assert!(original.error.as_ref().unwrap().contains("incomplete"));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);

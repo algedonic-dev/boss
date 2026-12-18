@@ -714,51 +714,32 @@ fn the_seed_refuses_an_admission_extension_missing_default_duties() {
     let legacy = run_seed(&format!("{other_workflows}\n{marshal}\n{testing}"));
     assert!(legacy.contains("connecting to Postgres"), "{legacy}");
 
+    // Both declared extensions ship the duties (631e65d8), so the bundle
+    // carries the default as it stands.
+    let complete = run_seed(&format!(
+        "{other_workflows}\n{marshal}\n{testing}\n{staged}"
+    ));
+    assert!(complete.contains("connecting to Postgres"), "{complete}");
+
+    // Testing's without two of them, and only Testing's is named.
+    let testing = testing
+        .replace("find-duplicate", "find-twin")
+        .replace("record-return", "record-answer");
     let incomplete = run_seed(&format!(
         "{other_workflows}\n{marshal}\n{testing}\n{staged}"
     ));
     assert!(
         incomplete.contains("station admission protocol lint failed before any publish")
-            // admission's own protocol ships the duties (631e65d8), so the
-            // rule holds the row as it stands in the bundle.
             && !incomplete.contains("[admission]")
             && !incomplete.contains("marshal-a-car")
             && incomplete.contains("[gates]")
             && incomplete.contains("test-a-change")
-            && incomplete.contains("belongs-here")
+            && incomplete.contains("find-duplicate")
             && incomplete.contains("record-return")
+            && !incomplete.contains("belongs-here")
             && !incomplete.contains("connecting to Postgres"),
         "{incomplete}"
     );
-
-    let default: toml::Value = toml::from_str(&staged).expect("parse the staged default");
-    let with_duties = |source: &str, first: &str| {
-        let mut extension: toml::Value =
-            toml::from_str(source).expect("parse the declared workflow");
-        let duties = default["workflow"][0]["step"]
-            .as_array()
-            .expect("the default declares steps")
-            .iter()
-            .filter(|step| step.get("terminal").is_none())
-            .cloned();
-        let steps = extension["workflow"][0]["step"]
-            .as_array_mut()
-            .expect("the extension declares steps");
-        let entry = steps
-            .iter_mut()
-            .find(|step| step["title"].as_str() == Some(first))
-            .expect("the extension starts at its first work step");
-        // Attach the copied steps to the fixture's existing outcome paths
-        // so the workflow lint sees one reachable graph.
-        entry["ready_when"] = toml::Value::String("steps.record-return.done".into());
-        steps.extend(duties);
-        toml::to_string(&extension).expect("serialize the fixture extension")
-    };
-    let testing = with_duties(&testing, "test");
-    let complete = run_seed(&format!(
-        "{other_workflows}\n{marshal}\n{testing}\n{staged}"
-    ));
-    assert!(complete.contains("connecting to Postgres"), "{complete}");
 }
 
 /// Backlog d0cf2cdc: the seed asks the publish door's question of every

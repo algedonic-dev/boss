@@ -74,8 +74,8 @@ use serde_json::{Map, Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Recovery};
 use super::common::{
-    api_client, empty_roster_refusal, get_json, hold_window, jobs_where_slim, open_jobs_of_kind,
-    owner_for_filing, rows_or_refuse, with_lane,
+    api_client, declared_band, empty_roster_refusal, get_json, hold_window, in_declared_bands,
+    jobs_where_slim, open_jobs_of_kind, owner_for_filing, rows_or_refuse, with_lane,
 };
 use super::jobs_agent_step_overdue::agent_identities;
 use super::jobs_changes_return_the_build::text;
@@ -180,12 +180,10 @@ fn config(args: &[(String, Value)]) -> Result<Config, String> {
         }
     };
     let priorities = words("priorities")?;
-    if let Some(bad) = priorities
-        .iter()
-        .find(|p| serde_json::from_value::<boss_core::job::Priority>(json!(p)).is_err())
-    {
+    if let Some(bad) = priorities.iter().find(|p| declared_band(p).is_none()) {
         return Err(format!(
-            "`priorities` names `{bad}`, which is not a job priority, so it would match no packet"
+            "`priorities` names `{bad}`, which is neither a priority band nor a word one \
+             absorbs, so it would match no packet"
         ));
     }
     let bound = match arg(args, "pinned_hours") {
@@ -274,13 +272,14 @@ fn holder(assignee: &str) -> &str {
 
 /// Is `row` a packet this watch reads: open, real, of a watched priority,
 /// and not one of its own alarms? The priority is read as served, word or
-/// number, and matched spelt as the declaration spells it (design 67f17da0
-/// D3; review c60157e0 F1: read as a string, an urgent packet served 800
-/// was not watched).
+/// number (design 67f17da0 D3; review c60157e0 F1: read as a string, an
+/// urgent packet served 800 was not watched), and matched by the BAND its
+/// number falls in, so a Critical packet typed 750 is watched like an
+/// urgent one (review 6108c1ac A4, `common::in_declared_bands`).
 fn watched(row: &Json, c: &Config) -> bool {
     text(row, "/status") == "open"
         && text(row, "/partition") == "real"
-        && boss_core::priority::spelt(&row["priority"]).is_some_and(|p| c.priorities.contains(&p))
+        && in_declared_bands(&row["priority"], &c.priorities)
         && row.pointer(&format!("/metadata/{STATION_KEY}")).is_none()
 }
 
@@ -819,6 +818,37 @@ mod tests {
             judged(pinned_item(), &[], "2026-11-29T09:00:00Z")
         );
         assert!(!judged(pinned_item(), &[], "2026-11-29T09:00:00Z").is_empty());
+    }
+
+    /// The declaration names a BAND (backlog 9ca42fe5, design 67f17da0
+    /// D3; review 6108c1ac A4, 2026-12-17): `urgent,emergency` is the
+    /// Critical band they both migrate to, so a packet typed anywhere in
+    /// it — 750, 850 — is watched and judged a pin like 800. Matched as
+    /// words, a Critical packet stored at 750 could stand unstarted on an
+    /// agent with no alarm. The band's own name declares the same scope.
+    #[test]
+    fn a_priority_anywhere_in_the_critical_band_is_watched() {
+        let served = |p: Json| {
+            let mut row = pinned_item();
+            row["priority"] = p;
+            row
+        };
+        for declared in ["urgent,emergency", "critical"] {
+            let mut a = args();
+            a.retain(|(k, _)| k != "priorities");
+            a.push(("priorities".into(), Value::String(declared.into())));
+            let c = config(&a).expect("the declaration reads");
+            for p in [json!(700), json!(750), json!(850), json!(1000)] {
+                assert!(watched(&served(p.clone()), &c), "{declared}: {p}");
+            }
+            for p in [json!(699), json!(500), json!(200), json!("standard")] {
+                assert!(!watched(&served(p.clone()), &c), "{declared}: {p}");
+            }
+        }
+        assert_eq!(
+            judged(served(json!(750)), &[], "2026-11-29T09:00:00Z"),
+            judged(served(json!(800)), &[], "2026-11-29T09:00:00Z")
+        );
     }
 
     /// THE SHIPPED ROW is the one both readers take, and it opens the two

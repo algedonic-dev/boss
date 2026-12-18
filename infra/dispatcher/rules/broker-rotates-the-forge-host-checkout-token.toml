@@ -62,10 +62,12 @@ fired it and spawns nothing. Design 1c90d183 (2026-09-26).
 # v3 (design db018094, backlog ca356c79, 2026-10-10): `spare` learns
 # `boss-gcp-root-tree-token-*`, the read-only token root on boss-gcp
 # fetches its tree with — another token of the same forge user.
-version = 4
+# v5 (design 6061e46a, backlog 9723009a, 2026-12-16): `spare` learns
+# `forge-read-*`, the read-only token every gate clones with.
+version = 5
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.credential-rotation"
 when = 'subject_id = "forge-host-checkout-token"'
 [[rule.do]]
 handler = "credential.rotate.forgejo"
-args = { forge_user = "\"david\"", secret_namespace = "\"boss\"", secret_name = "\"forge-host-checkout-token\"", secret_key = "\"token\"", scopes = "\"write:repository\"", verify_repo = "\"david/boss\"", delivery = "\"off-host\"", spare = "\"boss-gcp,boss-gcp-root-tree-token-*,boss-dev-forge-token-*,forge-registry-push-token-*\"" }
+args = { forge_user = "\"david\"", secret_namespace = "\"boss\"", secret_name = "\"forge-host-checkout-token\"", secret_key = "\"token\"", scopes = "\"write:repository\"", verify_repo = "\"david/boss\"", delivery = "\"off-host\"", spare = "\"boss-gcp,forge-read-*,boss-gcp-root-tree-token-*,boss-dev-forge-token-*,forge-registry-push-token-*\"" }

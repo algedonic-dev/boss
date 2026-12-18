@@ -1,6 +1,45 @@
 //! The passkey-bound backend remedy never treats a signal as its effect.
 use boss_testing::repo_root;
 
+#[cfg(feature = "postgres")]
+const FIXTURE_SLEEP: &str = "SELECT pg_sleep(30)";
+
+#[cfg(feature = "postgres")]
+fn fixture_sleep_is_executing(
+    query: Option<&str>,
+    state: Option<&str>,
+    wait_event: Option<&str>,
+) -> bool {
+    query == Some(FIXTURE_SLEEP) && state == Some("active") && wait_event == Some("PgSleep")
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn fixture_observation_waits_for_sleep_execution() {
+    let sleep = Some(FIXTURE_SLEEP);
+    assert!(!fixture_sleep_is_executing(sleep, Some("active"), None));
+    assert!(!fixture_sleep_is_executing(
+        sleep,
+        Some("active"),
+        Some("Lock")
+    ));
+    assert!(!fixture_sleep_is_executing(
+        sleep,
+        Some("idle"),
+        Some("PgSleep")
+    ));
+    assert!(!fixture_sleep_is_executing(
+        Some("SELECT pg_backend_pid()"),
+        Some("active"),
+        Some("PgSleep")
+    ));
+    assert!(fixture_sleep_is_executing(
+        sleep,
+        Some("active"),
+        Some("PgSleep")
+    ));
+}
+
 #[test]
 fn the_orphan_backend_plan_preserves_identity_and_refuses_an_unproven_effect() {
     let status = std::process::Command::new("python3")
@@ -15,6 +54,7 @@ fn the_orphan_backend_plan_preserves_identity_and_refuses_an_unproven_effect() {
 #[tokio::test]
 async fn the_fixed_sql_refuses_a_changed_session_and_reads_an_isolated_termination() {
     use serde_json::Value;
+    use sqlx::Executor;
     let db = boss_testing::TestDb::new().await;
     let mut client = db.pool.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -22,15 +62,17 @@ async fn the_fixed_sql_refuses_a_changed_session_and_reads_an_isolated_terminati
         .await
         .unwrap();
     let client_task = tokio::spawn(async move {
-        sqlx::query("SELECT pg_sleep(30)")
-            .execute(&mut *client)
-            .await
+        // The simple query protocol reports one start for this statement.
+        client.execute(FIXTURE_SLEEP).await
     });
     let backend: Value = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let value: Value = sqlx::query_scalar("SELECT jsonb_build_object('pid',pid,'backend_start',backend_start,'query_start',query_start,'client_addr',client_addr,'client_port',client_port,'state',state,'backend_type',backend_type,'database',datname) FROM pg_stat_activity WHERE pid=$1")
+            let (value, query, wait_event): (Value, Option<String>, Option<String>) = sqlx::query_as("SELECT jsonb_build_object('pid',pid,'backend_start',backend_start,'query_start',query_start,'client_addr',client_addr,'client_port',client_port,'state',state,'backend_type',backend_type,'database',datname), query, wait_event FROM pg_stat_activity WHERE pid=$1")
                 .bind(pid).fetch_one(&db.pool).await.unwrap();
-            if value["state"] == "active" { break value; }
+            // PostgreSQL reads the live wait event separately from the activity snapshot.
+            if fixture_sleep_is_executing(query.as_deref(), value["state"].as_str(), wait_event.as_deref()) {
+                break value;
+            }
             tokio::task::yield_now().await;
         }
     }).await.unwrap();

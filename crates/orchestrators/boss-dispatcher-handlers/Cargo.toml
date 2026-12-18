@@ -8,6 +8,9 @@ edition.workspace = true
 name = "boss-dispatcher"
 path = "src/bin/boss_dispatcher.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 boss-dispatcher = { path = "../../core/boss-dispatcher" }
 boss-core = { path = "../../core/boss-core" }
@@ -31,6 +34,10 @@ base64 = "0.22"
 chrono = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
+hex = "0.4"
+# Private collection serves only an already-handshaken TLS stream.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 rand = "0.10"
 openssl = "0.10"
 rustix = { version = "1", features = ["fs"] }
@@ -43,9 +50,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rsa = { version = "0.9", features = ["sha2", "getrandom"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.11"
 sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio", "postgres", "chrono", "json"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -58,6 +67,7 @@ uuid = { workspace = true }
 boss-jobs = { path = "../../core/boss-jobs", features = ["test-support"] }
 boss-testing = { path = "../../core/boss-testing", features = ["postgres"] }
 http-body-util = "0.1"
+rustix = { version = "1", features = ["process"] }
 # `test-util`: a silent service waited out on a stopped clock (2fee79e8).
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }

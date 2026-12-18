@@ -132,6 +132,28 @@ impl ProjectionRule {
                 .all(|(pointer, expected)| payload.pointer(pointer) == Some(expected)),
         }
     }
+
+    /// How `audit_log` is asked for the events whose source id this rule
+    /// reads: the SQL expression, written against the key array bound at
+    /// `$2`, and that array. A top-level key is asked for by `->>`, which
+    /// the log's expression indexes answer (job_id, id); `#>>` reads every
+    /// event of the kind, 134,147 for step.done.task on 2026-12-16. One
+    /// spelling for the two doors that look for another event giving the
+    /// same fact: post-from-log (63e667c6) and retire (4e87172f).
+    pub(crate) fn source_id_sql(&self) -> (&'static str, Vec<String>) {
+        let keys: Vec<String> = self
+            .source_id_path
+            .split('/')
+            .skip(1)
+            .map(|key| key.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let at = if keys.len() == 1 {
+            "payload->>$2[1]"
+        } else {
+            "payload #>> $2"
+        };
+        (at, keys)
+    }
 }
 
 /// What a batch did: how many rows it received, how many it inserted,

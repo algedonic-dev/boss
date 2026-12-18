@@ -312,6 +312,26 @@ pub(crate) const ALWAYS: [&str; 2] = [
     "crates/core/boss-jobs/src/probe.rs",
 ];
 
+// The launch implementation remains covered after moving out of the
+// crate the module closure traces (68e53553). It keeps the CLI rule
+// for exempting only edits within inline test bodies.
+const LAUNCH_FILES: [&str; 8] = [
+    "crates/orchestrators/boss-cli/src/launch_metadata.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/file_lock.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_binding.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_controller.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_environment.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_installation.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_job.rs",
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_metadata.rs",
+];
+const LAUNCH_CONTROLLER_SRC: &str =
+    "crates/orchestrators/boss-dispatcher-handlers/src/launch_controller/";
+
+fn launch_source(path: &str) -> bool {
+    LAUNCH_FILES.contains(&path) || path.starts_with(LAUNCH_CONTROLLER_SRC)
+}
+
 /// Covered whatever names them, by DIRECTORY: every file under one, on
 /// either side of the change, so a file added or deleted there holds too.
 ///
@@ -1037,7 +1057,7 @@ fn exempt(path: &str, sides: &[&Side]) -> bool {
     fn text<'a>(side: Option<&&'a Side>, path: &str) -> Option<&'a str> {
         side.and_then(|s| s.get(path)).map(String::as_str)
     }
-    let candidate = if !path.starts_with(CLI_SRC) {
+    let candidate = if !path.starts_with(CLI_SRC) && !launch_source(path) {
         is_test_path(path) || is_doc(path)
     } else {
         path.ends_with(".rs")
@@ -1422,7 +1442,7 @@ pub(crate) fn touched(changed: &[String], sides: &[&Side]) -> Judgement {
         .collect();
     let paths: Vec<String> = changed
         .iter()
-        .filter(|p| covers.contains(*p))
+        .filter(|p| covers.contains(*p) || launch_source(p))
         .cloned()
         .collect();
     if paths.is_empty() {
@@ -1557,6 +1577,8 @@ fn side_at(repo: &Path, rev: &str) -> Result<Side, String> {
     let mut args = vec!["ls-tree", "-r", "-z", "--name-only", rev, "--"];
     args.extend(CANDIDATES);
     args.push(CLI_SRC);
+    args.extend(LAUNCH_FILES);
+    args.push(LAUNCH_CONTROLLER_SRC);
     let listed = git(repo, &args)?;
     let paths: Vec<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
     let blobs = cat_batch(repo, rev, &paths)?;
@@ -2298,17 +2320,14 @@ mod tests {
             dock(&phased(at_h1.clone()), "", never, unasked),
             Dock::Hold { .. }
         ));
-        // A release on the review is no release of such a car, and before
-        // its review completes the car is judged as any car is.
+        // A release on Review cannot satisfy the separate Release step.
         let mut on_review = phased(json!({}));
         on_review["steps"][0] = review("completed", released(H1));
         hold(dock(&on_review, H1, never, unasked));
         on_review["steps"][0]["status"] = json!("ready");
         on_review["steps"][1]["status"] = json!("pending");
-        assert_eq!(
-            dock(&on_review, H1, || Judgement::Clear, unasked),
-            Dock::Board
-        );
+        let (why, _) = hold(dock(&on_review, H1, never, unasked));
+        assert!(why.contains("requires a completed Review"), "{why}");
     }
 
     /// The refresh doors leave a hold that stands on the Release step to
@@ -3849,7 +3868,7 @@ mod tests {
         }
         let root = boss_testing::repo_root();
         let mut tree = Side::new();
-        for dir in CANDIDATES.iter().chain([&CLI_SRC]) {
+        for dir in CANDIDATES.iter().chain([&CLI_SRC, &LAUNCH_CONTROLLER_SRC]) {
             walk(&root, &root.join(dir), &mut tree);
         }
         tree
@@ -4854,7 +4873,6 @@ mod tests {
         );
         for rel in [
             "convert_cohort/tests.rs",
-            "launch_controller/managed_cache/scope/tests.rs",
             "recovery/reprint/tests.rs",
             "roster/tests.rs",
             "steps/tests/retire.rs",
@@ -4889,6 +4907,28 @@ mod tests {
         ] {
             assert!(exempt(path, &[&tree, &tree]), "{path}");
         }
+    }
+
+    #[test]
+    fn moved_launch_sources_keep_their_review_hold() {
+        let live = real_tree();
+        let root = boss_testing::repo_root();
+        let scope_tests = format!("{LAUNCH_CONTROLLER_SRC}managed_cache/scope/tests.rs");
+        for path in LAUNCH_FILES.into_iter().chain([scope_tests.as_str()]) {
+            assert!(root.join(path).is_file(), "{path} moved");
+            assert!(!exempt(path, &[&live, &live]), "{path}");
+            assert_eq!(touched(&paths(&[path]), &[&live]), touches(&[path], &[]));
+        }
+        let path = "crates/orchestrators/boss-dispatcher-handlers/src/launch_controller.rs";
+        let old = Side::from([(
+            path.to_string(),
+            "fn launch() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n".to_string(),
+        )]);
+        let new = Side::from([(
+            path.to_string(),
+            "fn launch() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = 1; }\n}\n".to_string(),
+        )]);
+        assert!(exempt(path, &[&old, &new]));
     }
 
     /// NO CRATE COMPILES A DOC INTO ITS CODE — the premise of the docs

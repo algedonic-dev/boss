@@ -22,6 +22,12 @@
 //! and a loss are outcomes the station returns. A withdrawn run is none
 //! of them: the step keeps waiting and the next launch takes it.
 //!
+//! A LOSS IS ANSWERED, THEN LAUNCHED AGAIN. The frame returns `lost` and
+//! the parent routes it; when it sends the change back here, the pop
+//! pushes the new frame in the same transaction. The conductor's one
+//! relaunch of the lost gate ([`crate::lost_gate`]) takes that frame's
+//! `test` step. [`after_loss`] says whether there is one.
+//!
 //! WHO MAY READ WHAT CAME BACK. A parent routes on the frame's OUTCOME
 //! and a strike is counted from it, never from `return_output.verdict`:
 //! that is the gate-run's own word, and a refused change can carry
@@ -35,12 +41,16 @@ use crate::failure_facts::{EQUIPMENT_FAULT, PRODUCT_DEFECT};
 use crate::fulfils::{self, Fulfils};
 use crate::{flake, gate_answers, gate_reservation};
 
-/// The frame's first step, the one a launch stamps and an edge names.
+/// The frame's first step after its intake, the one a launch stamps and an
+/// edge names.
 pub const TEST: &str = "test";
 
 /// The step after it on a run that judged the change: a green's last
 /// before the frame returns.
 pub const JUDGED: &str = "judged";
+
+/// The outcome a change its intake returned leaves by.
+const REFUSED: &str = "refused";
 
 /// The step key carrying the head the launch gated, as on a car's `gate`.
 const GATED_HEAD: &str = "gated_head";
@@ -90,6 +100,44 @@ pub fn open_test_step(packet: &Value) -> Option<&Value> {
         .find(|step| is_test_step(step) && !already_done(step))
 }
 
+/// PURE: why no gate may start for this packet, when its newest Testing
+/// frame has not finished its intake (design 79a93644; backlog 631e65d8).
+/// `None` for a packet that never stood at the station, whose gate is its
+/// own as before, and for a frame whose `test` the intake opened.
+///
+/// A CHANGE THE INTAKE RETURNED STILL WAITS until its frame closes. Its
+/// `test` is skipped by then, so it reads as no open frame at all, and a
+/// launch in that moment would gate it on the car's own step.
+pub fn waits_on_intake(packet: &Value) -> Option<String> {
+    if !is_open(packet) {
+        return None;
+    }
+    let order = |step: &Value| step["sort_order"].as_i64();
+    let own = steps(packet);
+    let test = own
+        .iter()
+        .filter(|step| is_test_step(step))
+        .max_by_key(|step| order(step))?;
+    let why = match text(test, "/status") {
+        Some("pending") => "its admission duties are not finished",
+        Some("skipped")
+            if own
+                .iter()
+                .filter(|step| text(step, "/spec_slug") == Some(REFUSED))
+                .filter(|step| order(step) > order(test))
+                .min_by_key(|step| order(step))
+                .is_some_and(|step| !already_done(step)) =>
+        {
+            "its admission duties returned it, and its frame has not closed"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "packet {} stands at the Testing station and {why}, so no gate starts for it",
+        text(packet, "/id").unwrap_or("(no id)")
+    ))
+}
+
 /// The one write a launch makes on the frame: the stamp, landing only
 /// while the step still reads as it was judged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +149,8 @@ pub struct Launch {
 
 /// PURE: what launching `gate_run` at `head` writes on the packet's open
 /// `test` step, or `None` when it has none. No claim: the step stays
-/// ready, and the gate-run is the packet that takes a machine.
+/// ready, and the gate-run is the packet that takes a machine. `Err` while
+/// the frame [`waits_on_intake`].
 ///
 /// A RESTAMP TAKES OFF WHAT AN EARLIER RUN WROTE. That run's fields can
 /// have landed and its completion been refused, and a green beside the
@@ -112,6 +161,9 @@ pub fn launch(
     head: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<Launch>, String> {
+    if let Some(why) = waits_on_intake(packet) {
+        return Err(why);
+    }
     let Some(step) = open_test_step(packet) else {
         return Ok(None);
     };
@@ -134,6 +186,69 @@ pub fn launch(
     }))
 }
 
+/// What the loss of `gate_run` left of the Testing frame it was launched
+/// on, for the conductor, which may launch a lost gate once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterLoss {
+    /// The loss was answered and the parent sent the change back: a later
+    /// frame's `test` step stands open, and no launch has taken it.
+    Waiting,
+    /// The frame still owes its answer or its return, and a launch now
+    /// would take the step from the loss that is about to complete it; or
+    /// the change came back and its new frame's intake is unfinished.
+    Unanswered(String),
+    /// Nothing here waits for this gate again.
+    Gone(String),
+}
+
+/// PURE: where `packet` stands after `gate_run` was lost on it. `None`
+/// when no Testing frame of it was ever stamped with that run, which is
+/// every gate launched on a car's own `gate` step.
+pub fn after_loss(packet: &Value, gate_run: &str) -> Option<AfterLoss> {
+    let holder = |step: &Value| text(step, &format!("/metadata/{GATE_RUN}")).map(str::to_string);
+    let order = |step: &Value| step["sort_order"].as_i64();
+    let held = steps(packet)
+        .iter()
+        .filter(|step| is_test_step(step) && holder(step).as_deref() == Some(gate_run))
+        .max_by_key(|step| order(step))?;
+    if !is_open(packet) {
+        return Some(AfterLoss::Gone("its packet is closed".into()));
+    }
+    if !already_done(held) {
+        return Some(AfterLoss::Unanswered(format!(
+            "its `{TEST}` step still waits for the loss to be recorded on it"
+        )));
+    }
+    if let Some(why) = waits_on_intake(packet) {
+        return Some(AfterLoss::Unanswered(why));
+    }
+    if let Some(open) = open_test_step(packet) {
+        return Some(match holder(open) {
+            None => AfterLoss::Waiting,
+            Some(other) => AfterLoss::Gone(format!("gate-run {other} holds it now")),
+        });
+    }
+    // A frame pops with its terminal, and what the parent's route pushes
+    // is pushed with the pop, so a finished terminal and no open `test`
+    // step is a change the parent did not send back here.
+    let popped = steps(packet).iter().any(|step| {
+        order(step) > order(held)
+            && text(step, "/kind") == Some("outcome")
+            && text(step, "/status") == Some("completed")
+    });
+    Some(if popped {
+        AfterLoss::Gone("it returned, and the change was not sent back to be tested".into())
+    } else {
+        AfterLoss::Unanswered("it has recorded the loss and not returned yet".into())
+    })
+}
+
+/// The car among `cars` that a machine relaunch of `lost` is launched on.
+pub fn waiting_after_loss<'a>(cars: &'a [Value], lost: &str) -> Option<&'a Value> {
+    cars.iter()
+        .find(|car| after_loss(car, lost) == Some(AfterLoss::Waiting))
+}
+
 /// PURE: the edge a launch records on its gate-run, read back off the
 /// packet as [`crate::car::gate_edge`] is, so a stamp that lost to a
 /// newer launch writes none.
@@ -142,9 +257,19 @@ pub fn edge_patch(packet: &Value, gate_run: &str) -> Option<Value> {
     if text(step, &format!("/metadata/{GATE_RUN}")) != Some(gate_run) {
         return None;
     }
+    open_edge(packet)
+}
+
+/// PURE: the edge to the packet's open `test` step, whoever holds it.
+///
+/// A machine relaunch records it BEFORE its stamp. A run with no edge is
+/// read by the branch scan, whose green would finish the car's own `gate`
+/// step past the station; a run whose stamp then lost is refused by
+/// [`next_answer`], and says why.
+pub fn open_edge(packet: &Value) -> Option<Value> {
     let edge = Fulfils {
         job: text(packet, "/id")?.to_string(),
-        step: text(step, "/id")?.to_string(),
+        step: text(open_test_step(packet)?, "/id")?.to_string(),
     };
     let mut patch = edge.patch();
     patch[fulfils::KEY][ANSWERS] = json!(TEST);
@@ -399,6 +524,54 @@ mod tests {
         assert_eq!(select_receipt(&car), Some(own));
     }
 
+    /// The answered frame is never launched on again. What a relaunch
+    /// takes is the frame the parent pushed after it, while no launch has.
+    #[test]
+    fn a_lost_gate_is_launched_again_only_on_a_frame_that_waits() {
+        let lost = |car: &Value| after_loss(car, "old");
+        let gone = |car: &Value, says: &str| match lost(car) {
+            Some(AfterLoss::Gone(why)) if why.contains(says) => {}
+            other => panic!("{says}: {other:?}"),
+        };
+        let waits = twice_tested(json!({}));
+        assert_eq!(lost(&waits), Some(AfterLoss::Waiting));
+        let cars = [json!({"id": "other"}), waits.clone()];
+        assert_eq!(waiting_after_loss(&cars, "old"), Some(&waits));
+        assert_eq!(waiting_after_loss(&cars, "run"), None);
+
+        // Another launch took the new frame, or the packet closed.
+        gone(&held(), "gate-run run holds it");
+        let mut closed = waits.clone();
+        closed["status"] = json!("closed");
+        gone(&closed, "closed");
+
+        // The loss is not on the frame yet, or the frame has not returned.
+        let owed = |car: &Value| matches!(lost(car), Some(AfterLoss::Unanswered(_)));
+        let mut one = waits.clone();
+        one["steps"].as_array_mut().unwrap().truncate(4);
+        assert!(owed(&one), "answered, its terminal still to come");
+        let mut unanswered = one.clone();
+        unanswered["steps"][0]["status"] = json!("ready");
+        assert!(owed(&unanswered));
+
+        // Sent back, and its new frame's intake has not admitted it.
+        let mut intake = waits.clone();
+        intake["steps"][4]["status"] = json!("pending");
+        assert!(owed(&intake), "{:?}", lost(&intake));
+        assert_eq!(waiting_after_loss(&[intake], "old"), None);
+
+        // Returned, and sent elsewhere.
+        let mut end = step("o1", "lost", 9, "completed", json!({}));
+        end["kind"] = json!("outcome");
+        one["steps"].as_array_mut().unwrap().push(end);
+        gone(&one, "not sent back");
+
+        // A gate launched on a car's own `gate` step is not this module's.
+        let own = json!({"id": "car", "status": "open", "steps": [
+            step("g", "gate", 3, "ready", json!({GATE_RUN: "old"}))]});
+        assert_eq!(lost(&own), None);
+    }
+
     #[test]
     fn a_packet_with_no_open_frame_takes_no_launch() {
         let mut car = held();
@@ -411,6 +584,51 @@ mod tests {
         let car = json!({"id": "car", "status": "open", "metadata": {},
             "steps": [step("g", "gate", 3, "ready", json!({}))]});
         assert_eq!(launch(&car, "run", HEAD, Utc::now()), Ok(None));
+    }
+
+    /// NO GATE STARTS BEFORE THE INTAKE ENDS (79a93644), and a frame the
+    /// intake returned holds its packet until it closes. A frame pinned to
+    /// a version with no intake opens at `test`, and is launched as it was.
+    #[test]
+    fn a_frame_whose_intake_is_unfinished_takes_no_launch() {
+        let at = |test: &str, refused: &str| {
+            let mut car = held();
+            car["steps"][4]["status"] = json!(test);
+            let outcome = |order: i64, status: &str| {
+                json!({"id": format!("r{order}"), "spec_slug": REFUSED, "sort_order": order,
+                       "status": status, "metadata": {}})
+            };
+            let steps = car["steps"].as_array_mut().unwrap();
+            steps.push(outcome(11, "skipped"));
+            steps.push(outcome(19, refused));
+            car
+        };
+        let refusal = |car: &Value| launch(car, "run", HEAD, Utc::now()).expect_err("refused");
+        let why = refusal(&at("pending", "pending"));
+        assert!(why.contains("packet car"), "{why}");
+        assert!(why.contains("duties are not finished"), "{why}");
+        for open in ["pending", "ready"] {
+            let why = refusal(&at("skipped", open));
+            assert!(why.contains("has not closed"), "{open}: {why}");
+        }
+
+        // The frame closed: the packet has no open frame, as before.
+        for closed in ["completed", "skipped"] {
+            let car = at("skipped", closed);
+            assert_eq!(waits_on_intake(&car), None, "{closed}");
+            assert_eq!(launch(&car, "run", HEAD, Utc::now()), Ok(None));
+        }
+        assert!(
+            launch(&at("ready", "pending"), "run", HEAD, Utc::now())
+                .unwrap()
+                .is_some()
+        );
+        let mut done = at("pending", "pending");
+        done["status"] = json!("closed");
+        assert_eq!(waits_on_intake(&done), None);
+        let car = json!({"id": "car", "status": "open", "metadata": {},
+            "steps": [step("g", "gate", 3, "pending", json!({}))]});
+        assert_eq!(waits_on_intake(&car), None, "a car's own gate");
     }
 
     /// Every gate-run in flight when this lands carries an edge to a

@@ -135,8 +135,17 @@ async fn daily_flow_matches_the_scoped_list_fold() {
             3 => packet.partition = Partition::Shadow,
             _ => {}
         }
+        packet.metadata = match n {
+            0..=3 => serde_json::json!({"opened_by": "agent-brewing"}),
+            _ => serde_json::Value::Null,
+        };
         repo.create_job(&packet).await.expect("create");
     }
+    let old_packet = job(PACKETS.len(), PACKETS[0]);
+    repo.create_job(&old_packet).await.expect("legacy packet");
+    let mut old_packet = job(PACKETS.len() + 1, PACKETS[0]);
+    old_packet.metadata = serde_json::json!({"opened_by": ["agent-brewing"]});
+    repo.create_job(&old_packet).await.expect("malformed filer");
     let scopes = [
         JobScope::All,
         JobScope::None,
@@ -153,12 +162,21 @@ async fn daily_flow_matches_the_scoped_list_fold() {
                 ..Default::default()
             };
             let (jobs, _) = repo.list_jobs(&filter, 100, 0).await.expect("list");
-            let expected = boss_jobs::port::job_flow_from_jobs(&jobs, since, through);
-            let actual = repo
-                .job_daily_flow("brew-day", partition, &scope, since, through)
-                .await
-                .expect("daily flow");
-            assert_eq!(actual, expected, "{scope:?} {partition:?}");
+            for opened_by in [None, Some("agent-brewing"), Some("agent-brew")] {
+                let matching: Vec<_> = jobs
+                    .iter()
+                    .filter(|job| {
+                        opened_by.is_none_or(|id| job.metadata["opened_by"].as_str() == Some(id))
+                    })
+                    .cloned()
+                    .collect();
+                let expected = boss_jobs::port::job_flow_from_jobs(&matching, since, through);
+                let actual = repo
+                    .job_daily_flow("brew-day", partition, &scope, since, through, opened_by)
+                    .await
+                    .expect("daily flow");
+                assert_eq!(actual, expected, "{scope:?} {partition:?} {opened_by:?}");
+            }
         }
     }
     let own = repo
@@ -168,6 +186,7 @@ async fn daily_flow_matches_the_scoped_list_fold() {
             &JobScope::OwnerIs("emp-a".into()),
             since,
             through,
+            Some("agent-brewing"),
         )
         .await
         .expect("daily flow");

@@ -13,9 +13,11 @@ def load(name, path):
     return module
 
 class DeclarationTests(unittest.TestCase):
-    def test_native_defaulted_job_matches_owning_factory(self):
+    def fixture(self, name):
+        return json.loads((HERE / "tests/fixtures" / name).read_text())
+
+    def holds(self, job):
         reader = load("declaration", HERE / "dev-declaration.py")
-        job = json.loads((HERE / "tests/fixtures/defaulted-dev-job.json").read_text())
         self.assertTrue(reader.recognized(job))
         for change in (
             lambda j: j["metadata"].update(namespace="boss"),
@@ -34,6 +36,27 @@ class DeclarationTests(unittest.TestCase):
                 change(forged)
                 self.assertFalse(reader.recognized(forged))
         self.assertFalse(reader.recognized({"metadata":{"labels":job["metadata"]["labels"]}}))
+
+    def test_native_defaulted_job_matches_owning_factory(self):
+        # The private-TMP form (a6d995ae), under the bootstrap that sets
+        # its mode.
+        self.holds(self.fixture("defaulted-dev-job.json"))
+
+    def test_a_job_launched_before_the_private_tmp_is_still_declared(self):
+        # The API-defaulted Job as it was read before a6d995ae, whole:
+        # emptyDir /tmp and the 3b1b901a bootstrap, which sets no mode.
+        self.holds(self.fixture("defaulted-dev-job-shared-tmp.json"))
+
+    def test_neither_form_is_declared_under_the_other_forms_bootstrap(self):
+        # Review 7fe93840 on car 909a8593: the private-TMP fixture carried
+        # the 3b1b901a bootstrap and was recognised.
+        reader = load("declaration", HERE / "dev-declaration.py")
+        bootstrap = lambda job: job["spec"]["template"]["spec"]["initContainers"][0]["command"]
+        private, shared = self.fixture("defaulted-dev-job.json"), self.fixture("defaulted-dev-job-shared-tmp.json")
+        bootstrap(private)[2], bootstrap(shared)[2] = bootstrap(shared)[2], bootstrap(private)[2]
+        self.assertFalse(reader.recognized(private), "a private TMP whose bootstrap never sets its mode")
+        self.assertFalse(reader.recognized(shared))
+
 
 if __name__ == "__main__":
     unittest.main()

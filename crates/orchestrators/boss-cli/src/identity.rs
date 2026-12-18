@@ -49,12 +49,12 @@ use anyhow::{Result, bail};
 use serde_json::json;
 
 /// The env var that names the caller.
-pub(crate) const ACTOR_ENV: &str = "BOSS_ACTOR";
+pub(crate) use boss_dispatcher_handlers::launch_environment::ACTOR_ENV;
 
 /// Override for the actor file's location; `$HOME/.config/boss/actor`
 /// when unset. Exists so a test can point at a scratch file without
 /// touching `$HOME`.
-pub(crate) const ACTOR_FILE_ENV: &str = "BOSS_ACTOR_FILE";
+pub(crate) use boss_dispatcher_handlers::launch_environment::ACTOR_FILE_ENV;
 
 /// The conductor's own identity — the id its verbs sign with when
 /// nothing overrides it, and the value its unit sets explicitly.

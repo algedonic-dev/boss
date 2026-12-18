@@ -95,12 +95,13 @@
 # pod roll brings back the conductor's loop and Claude B's as well as
 # Codex's; on 2026-11-17 the factory stood idle 7.5 h (item 5627a4e1)
 # with only Codex supervised. A seat starts exactly as `--detached`
-# starts an option: through join(), so its identity, config and login
-# home are the menu's, a running seat is never joined, and a seat whose
+# starts an option: through join(), so its identity and config are the
+# menu's, a running seat is never joined, and a seat whose
 # `twin` (the interactive session on the same agent) is running is
 # refused. Before it starts, the seat's CLI must be installed and say it
 # is logged in — its own answer (`codex login status`, `claude auth
-# status`, measured exiting 1 with no login on Claude Code 2.1.326) — so
+# status`, measured exiting 1 with no login on Claude Code 2.1.326),
+# asked in the login home of the agent the seat signs as (seat_home) — so
 # a seat that cannot run a turn is named in the log rather than looping
 # on a refusal. It exits 0 whatever each seat did: the boot reads the
 # lines, and no seat's refusal stops another's start. Option 6 is the
@@ -243,8 +244,9 @@ seat_rename_peer() {
   esac
 }
 
-# The interactive session a seat stands for — its identity, config and
-# login home are that session's — or the name itself.
+# The interactive session a seat stands for — its git author and config
+# are that session's — or the name itself. Never its login home: that is
+# the seat's agent's (seat_home).
 twin_of() {
   local twin
   twin=$(seat_field "$1" 6) || twin=-
@@ -429,8 +431,8 @@ place_config() {
 # copied, its memory (projects), skills and plugins LINKED so both
 # accounts work from one record. Never a credential: the login is the
 # person's own act, `/login` on first launch, and it lives only here.
-claude_b_home() {
-  local a=$HOME/.claude b=$HOME/.claude-b part
+second_claude_home() {
+  local a=$HOME/.claude b=$1 part
   mkdir -p "$b" || return 0
   [ -e "$b/settings.json" ] || { [ -f "$a/settings.json" ] && cp "$a/settings.json" "$b/settings.json"; }
   for part in projects skills plugins; do
@@ -438,10 +440,63 @@ claude_b_home() {
   done
 }
 
+# A SEAT'S LOGIN HOME IS ITS AGENT'S (landed review d5a3f1ca F1, item
+# 37e71bb1). It followed the literal twin name `claude-b`, so Claude B's
+# seat with no twin, or a renamed one, would have run on the first
+# account's login while signing as agent-claude-b. The harness that signs
+# as the agent already declares its home (infra/platform/harnesses/,
+# `[transcript]` home_env and home_default; BOSS_DEV_HARNESSES is the
+# fixture seam), so it is read there and spelled nowhere here.
+#
+# Prints `<VAR>=<dir>` for a home that is not the CLI's own default, and
+# nothing for one that is: the variable then stays unset, because naming
+# the default is not the same thing (Claude Code looks for .claude.json
+# in the directory the variable names, and under $HOME without it). Not
+# exactly one usable declaration for this agent and this CLI is a
+# refusal, with the reason printed. The agent is the registry's id for
+# the row's actor (agent_identity left it first in `identity_names`), or
+# the actor as written when no registry was read.
+harnesses=${BOSS_DEV_HARNESSES:-$here/../platform/harnesses}
+seat_home() {
+  local seat=$1 agent='' file line section actor env dir want default found=0 home=''
+  local pair='^([a-z_]+) *= *"([^"]*)" *(#.*)?$'
+  case $(seat_field "$seat" 2) in
+    claude) want=CLAUDE_CONFIG_DIR default=.claude ;;
+    codex) want=CODEX_HOME default=.codex ;;
+    *) want='' default='' ;;
+  esac
+  agent=$(jq -r '.[0] // empty' <<<"$identity_names" 2>/dev/null)
+  agent=${agent:-$(seat_field "$seat" 3)}
+  for file in "$harnesses"/*.toml; do
+    [ -r "$file" ] || continue
+    section='' actor='' env='' dir=''
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in '['*) section=${line%%]*}] && continue ;; esac
+      [[ $line =~ $pair ]] || continue
+      case $section${BASH_REMATCH[1]} in
+        actor) actor=${BASH_REMATCH[2]} ;;
+        '[transcript]home_env') env=${BASH_REMATCH[2]} ;;
+        '[transcript]home_default') dir=${BASH_REMATCH[2]} ;;
+      esac
+    done <"$file"
+    [ -n "$agent" ] && [ "$actor" = "$agent" ] || continue
+    found=$((found + 1))
+    # One directory under $HOME, for the variable this seat's CLI reads.
+    case $dir in '' | . | .. | */*) continue ;; esac
+    [ -n "$want" ] && [ "$env" = "$want" ] && home=$dir
+  done
+  if [ "$found" -ne 1 ] || [ -z "$home" ]; then
+    echo "no one login home for ${agent:-a seat with no actor} on ${want:-an unknown CLI} in $harnesses ($found declare that agent) - \`$seat\` does not start, because the CLI's default login may be another account's."
+    return 1
+  fi
+  [ "$home" = "$default" ] || echo "$want=$HOME/$home"
+}
+
 # Join or create session $1 running the rest of argv. Returns only when
-# its CLI is missing and was not installed.
+# its CLI is missing and was not installed, or what it would sign or log
+# in as is refused.
 join() {
-  local name=$1 cli mode=check identity=0 flag declared=''
+  local name=$1 cli mode=check identity=0 flag declared='' login=''
   local identity_names='[]'
   shift
   local -a flags=() cmd=("$@")
@@ -469,8 +524,11 @@ join() {
       ;;
     claude-b)
       agent_identity claude-b@algedonic.dev 'Claude (engineering, account B)' "$mode" "${declared:-claude-b@algedonic.dev}" || identity=$?
-      [ "$mode" = check ] && claude_b_home
-      flags+=(-e "CLAUDE_CONFIG_DIR=$HOME/.claude-b")
+      # The interactive session's own; a seat's is seat_home's, below.
+      if ! seat_field "$name" 1 >/dev/null; then
+        [ "$mode" = check ] && second_claude_home "$HOME/.claude-b"
+        flags+=(-e "CLAUDE_CONFIG_DIR=$HOME/.claude-b")
+      fi
       ;;
     gemini)
       agent_identity gemini@algedonic.dev 'Gemini (engineering)' "$mode" || identity=$?
@@ -496,6 +554,27 @@ join() {
         return 77
       fi
     done
+  fi
+  if seat_field "$name" 1 >/dev/null; then
+    if login=$(seat_home "$name"); then
+      # --boot starts no seat its CLI says is not logged in, asked in the
+      # home it would run in; 76 is boot_seat()'s to read.
+      if [ "$detached" = boot ] && ! logged_in "$cli" "$login"; then
+        echo "login home ${login#*=}"
+        return 76
+      fi
+      if [ -n "$login" ]; then
+        flags+=(-e "$login")
+        [ "$mode" = check ] && [ "$cli" = claude ] && second_claude_home "${login#*=}"
+      fi
+    elif [ "$mode" = unsigned ]; then
+      # It runs already, in the home it was created with: join it, and
+      # never create it here if it is gone by now.
+      exec tmux attach-session -t "=$name"
+    else
+      echo "$login"
+      return 1
+    fi
   fi
   if [ -n "$detached" ]; then
     exec tmux new-session -d -P -F '#{session_name} #{pane_pid}' -s "$name" -c "$root/boss" "${flags[@]}" "${cmd[@]}"
@@ -564,21 +643,19 @@ start_claude_b() {
   join_twin claude-b claude-b-factory claude
 }
 
-# Whether a CLI says it is logged in, in the seat's own login home.
-logged_in() {
-  local seat=$1 cli=$2
-  case $cli in
+# Whether CLI $1 says it is logged in, in login home $2 (seat_home's
+# `<VAR>=<dir>`, empty for the CLI's default). The caller's own home is
+# dropped first: --boot run by hand from Claude B's session would ask
+# about Claude B's login for every seat.
+logged_in() (
+  unset CLAUDE_CONFIG_DIR CODEX_HOME
+  [ -z "$2" ] || export "${2?}"
+  case $1 in
     codex) timeout -k 5 30 codex login status >/dev/null 2>&1 ;;
-    claude)
-      if [ "$(twin_of "$seat")" = claude-b ]; then
-        CLAUDE_CONFIG_DIR=$HOME/.claude-b timeout -k 5 30 claude auth status >/dev/null 2>&1
-      else
-        timeout -k 5 30 claude auth status >/dev/null 2>&1
-      fi
-      ;;
+    claude) timeout -k 5 30 claude auth status >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
-}
+)
 
 # --boot's bound on waiting for the agents registry (backlog 4be9ef95):
 # whole seconds from the first pass, and the pause between passes.
@@ -615,10 +692,6 @@ boot_seat() {
     echo "seat $seat: not started - $cli is not installed on this pod. Install it with: $(install_hint "$cli")"
     return 0
   fi
-  if ! logged_in "$seat" "$cli"; then
-    echo "seat $seat: not started - $cli is not logged in for this seat; log in once in its interactive session ($(twin_of "$seat")) and the next boot starts it"
-    return 0
-  fi
   out=$( (start_seat "$seat") </dev/null 2>&1)
   rc=$?
   case $rc in
@@ -637,6 +710,9 @@ boot_seat() {
       [ "$pass" -gt 1 ] ||
         echo "seat $seat: waiting - identity unconfirmed: ${out//$'\n'/ | } The boot reads the registry again for up to ${boot_identity_wait}s before it names this seat not started."
       return 75
+      ;;
+    76)
+      echo "seat $seat: not started - $cli is not logged in for this seat; log in once in its interactive session ($(twin_of "$seat")) and the next boot starts it (${out//$'\n'/ | })"
       ;;
     77)
       echo "seat $seat: not started - identity unconfirmed (a seat never starts with an empty BOSS_ACTOR): ${out//$'\n'/ | } The next dev-session.sh --boot starts this seat once the registry holds its alias."

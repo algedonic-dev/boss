@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Read grouped integration membership from the Rust module declarations Cargo compiles."""
+"""Read grouped integration membership from the Rust module declarations Cargo compiles.
+
+A crate opts in by declaring `autotests = false` in its own [package]:
+from then on Cargo compiles only the targets its manifest names, so a
+tests/*.rs file no target owns would silently never run. Every such
+crate is read here, by that declaration, never from a list typed beside
+it: boss-testing since 79c6422c, boss-jobs since backlog 0ce148fc (one
+test program per file relinked 285 programs on every boss-jobs source
+edit, about 80% of a check lane's compile).
+"""
 import json
 from pathlib import Path
 import re
@@ -8,18 +17,7 @@ import sys
 import tomllib
 
 
-def membership(root):
-    crate = root / "crates/core/boss-testing"
-    manifest = crate / "Cargo.toml"
-    if not manifest.exists():
-        return {}
-    doc = tomllib.loads(manifest.read_text())
-    if doc.get("package", {}).get("autotests", True):
-        return {}
-    if list((crate / "tests").glob("*/main.rs")):
-        raise ValueError("directory integration targets need an explicit packaging decision")
-    owners = {}
-    groups = {}
+def tree_wide_pin_pattern():
     # The marker is defined by the gate, not copied into this reader.
     # Use its own ERE through grep, including any future POSIX classes.
     gate = Path(__file__).resolve().parents[1] / "gate.sh"
@@ -28,10 +26,18 @@ def membership(root):
                 if line.startswith(prefix) and line.endswith("'")]
     if len(patterns) != 1:
         raise ValueError("unread canonical tree-wide file marker")
+    return patterns[0]
+
+
+def crate_membership(crate, doc):
+    if list((crate / "tests").glob("*/main.rs")):
+        raise ValueError(f"directory integration targets need an explicit packaging decision: {crate}")
+    owners = {}
+    groups = {}
     sources = sorted((crate / "tests").glob("*.rs"))
     pins = set()
     if sources:
-        result = subprocess.run(["grep", "-lE", "--", patterns[0], *map(str, sources)], capture_output=True, text=True)
+        result = subprocess.run(["grep", "-lE", "--", tree_wide_pin_pattern(), *map(str, sources)], capture_output=True, text=True)
         if result.returncode not in (0, 1):
             raise ValueError("cannot read declared integration pins: " + result.stderr)
         pins = set(result.stdout.splitlines())
@@ -76,10 +82,24 @@ def membership(root):
             owners[member.stem] = name
     files = {p.stem for p in (crate / "tests").glob("*.rs")}
     if files != set(owners):
-        raise ValueError(f"integration source coverage differs: missing={sorted(files-set(owners))}, extra={sorted(set(owners)-files)}; add each missing path/mod pair in alphabetical Rust module order to tests/groups/<area>.rs, or declare a dedicated [[test]] target when it owns process state")
+        raise ValueError(f"integration source coverage differs in {crate}: missing={sorted(files-set(owners))}, extra={sorted(set(owners)-files)}; add each missing path/mod pair in alphabetical Rust module order to tests/groups/<area>.rs, or declare a dedicated [[test]] target when it owns process state")
     if group_paths != set((crate / "tests/groups").glob("*.rs")):
-        raise ValueError("integration group file has no Cargo target")
+        raise ValueError(f"integration group file has no Cargo target: {crate}")
     return {"owners": owners, "groups": groups}
+
+
+def membership(root):
+    """Every `autotests = false` crate's membership, keyed by package name,
+    with the crate's directory relative to <root>."""
+    mapped = {}
+    for manifest in sorted(root.glob("crates/*/*/Cargo.toml")):
+        doc = tomllib.loads(manifest.read_text())
+        package = doc.get("package", {})
+        if package.get("autotests", True):
+            continue
+        mapped[package["name"]] = crate_membership(manifest.parent, doc)
+        mapped[package["name"]]["dir"] = str(manifest.parent.relative_to(root))
+    return mapped
 
 
 def main():
@@ -91,8 +111,8 @@ def main():
         if not line.strip():
             continue
         crate, selector, name = line.split()
-        if crate == "boss-testing" and selector.startswith("test:") and mapped:
-            selector = "test:" + mapped["owners"][name]
+        if crate in mapped and selector.startswith("test:"):
+            selector = "test:" + mapped[crate]["owners"][name]
         print(crate, selector, name)
 
 

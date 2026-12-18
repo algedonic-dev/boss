@@ -1507,7 +1507,8 @@ reader_tests() { # <changed path>... (every changed path when none)
     done | sort -u)
     printf '%s\n' "$out" | awk 'NF && $1 != "run"'
     # The run rows go through the integration-target map, which names
-    # the grouped boss-testing binary a tests/ file links into.
+    # the grouped binary a tests/ file links into, in any crate that
+    # declares autotests = false (boss-testing, boss-jobs; 0ce148fc).
     runs=$(printf '%s\n' "$out" | sed -n 's/^run //p')
     [ -n "$runs" ] || return 0
     runs=$(printf '%s\n' "$runs" | python3 infra/gate-runner/test-targets.py) || return 1
@@ -2306,7 +2307,7 @@ src_pin_records() { # <marker ERE> <src dir>...
 # car that adds a `kill -TERM` without the helper (gate c879eef5) — reads
 # no single file the map could attribute, and src/ was the only place
 # this scan looked. It runs through the integration-target map, so a
-# file grouped into a boss-testing binary runs as that binary filtered
+# file grouped into a crate's group binary runs as that binary filtered
 # to its module (`run_declared_pins`).
 CRATE_PIN_TEST_PATTERN='^[[:space:]]*// crate pin( —|$)'
 CRATE_PIN_FILE_PATTERN='^//! crate pin( —|$)'
@@ -2506,11 +2507,12 @@ run_pin_build() {
         ${TREE_WIDE[@]+"${TREE_WIDE[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"} ${READERS[@]+"${READERS[@]}"}
 }
 
-# <grouping> says how a tests/ file grouped into a larger boss-testing
-# binary runs. `whole` runs the binary: test-targets.py refuses a group
-# that mixes tree-wide pins with other tests, so a pin group is all
-# pins. `module` selects native test names rooted at `<file>::`, because a crate pin or a
-# reader shares its group with tests nobody declared — some of them
+# <grouping> says how a tests/ file grouped into a larger binary of its
+# crate (boss-testing's or boss-jobs') runs. `whole` runs the binary:
+# test-targets.py refuses a group that mixes tree-wide pins with other
+# tests, so a pin group is all pins. `module` selects native test names
+# rooted at `<file>::`, because a crate pin or a reader shares its
+# group with tests nobody declared — some of them
 # slow, any of them free to need what this host does not have.
 #
 # PIN_LISTING, when set, is the build these run from; unset, they build:

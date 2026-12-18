@@ -18,7 +18,7 @@
 //! script and the bytes.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -1244,6 +1244,100 @@ fn allow_refresh_retires_applied_macs_and_a_dark_source_clears_the_last_answer()
     assert!(!ipxe_boots(&read(&ipxe), FX_MAC_B));
     let summary = read(&f.dir.join("summary.json"));
     assert!(summary.contains("down"), "{summary}");
+}
+
+/// Backlog 79c1ca1b. A read that fails while the system of record rolls is
+/// read again inside the refresh's 40 s — and from the first failure until
+/// an answer is installed, BOTH LISTENERS ARE STOPPED. Without the stop the
+/// last allowlist would go on answering for the length of the retries, up
+/// to 35 s longer than the one read it replaced; here the MAC was revoked
+/// while the system of record was away, and nothing may answer it.
+#[test]
+fn a_read_that_is_tried_again_stops_the_old_answer_first() {
+    for verb in ["allow", "ensure"] {
+        let f = Forge::new(&format!("netboot-retry-{verb}"), |dir| {
+            declaration_for(dir, FX_MAC_A)
+        });
+        let o = f.ensure();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(dnsmasq_answers(
+            &read(&f.dir.join("netboot/dnsmasq.conf")),
+            FX_MAC_A
+        ));
+        std::fs::remove_file(f.dir.join("systemctl.log")).unwrap();
+
+        write_join_fixture(&f.dir, &[FX_MAC_B]);
+        let answers: serde_json::Value =
+            serde_json::from_str(&read(&f.dir.join("joins.json"))).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        write_file(
+            &f.dir.join("sor.env"),
+            &format!(
+                "BOSS_FORGE_HOST={FX_ADDR}\nBOSS_JOBS_URL=http://{}\n",
+                listener.local_addr().unwrap()
+            ),
+        );
+        let log = f.dir.join("systemctl.log");
+        let server = std::thread::spawn(move || {
+            let mut at_request = Vec::new();
+            // Four reads: the 503, the same path again, the list, the join.
+            for n in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut lines = BufReader::new(s.try_clone().unwrap());
+                lines.read_line(&mut line).unwrap();
+                let mut header = String::new();
+                while lines.read_line(&mut header).unwrap() > 2 {
+                    header.clear();
+                }
+                at_request.push(std::fs::read_to_string(&log).unwrap_or_default());
+                let path = line.split(' ').nth(1).unwrap();
+                let (status, body) = match n {
+                    0 => ("503 Service Unavailable", "rolling".to_string()),
+                    _ => ("200 OK", answers[path].to_string()),
+                };
+                write!(s, "HTTP/1.0 {status}\r\n\r\n{body}").unwrap();
+            }
+            at_request
+        });
+        let o = f
+            .command(verb)
+            .env_remove("NETBOOT_JOIN_SOURCE")
+            .env("BOSS_MACHINE_TOKEN_DIR", f.dir.join("no-token"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{verb}: {}", text(&o));
+        let at_request = server.join().unwrap();
+        assert!(
+            !at_request[0].contains("stop "),
+            "{verb}: a first read pauses nothing: {}",
+            at_request[0]
+        );
+        for unit in ["forge-netboot-dhcp.service", "forge-netboot-http.service"] {
+            assert!(
+                at_request[1]
+                    .lines()
+                    .any(|l| l.starts_with("stop ") && l.contains(unit)),
+                "{verb}: {unit} still answers the older list during a retry: {}",
+                at_request[1]
+            );
+            assert!(
+                f.systemctl().contains(&format!("restart {unit}")),
+                "{verb}: {unit} comes back on the new list: {}",
+                f.systemctl()
+            );
+        }
+        let conf = read(&f.dir.join("netboot/dnsmasq.conf"));
+        assert!(!dnsmasq_answers(&conf, FX_MAC_A), "{verb}: {conf}");
+        assert!(dnsmasq_answers(&conf, FX_MAC_B), "{verb}: {conf}");
+        // A slow system of record stays visible on a run that succeeded.
+        let summary = read(&f.dir.join("summary.json"));
+        assert!(
+            summary.contains("allowlist read in 4 read(s), 1 of them read again after"),
+            "{verb}: {summary}"
+        );
+        assert!(summary.contains("HTTP 503"), "{verb}: {summary}");
+    }
 }
 
 #[test]

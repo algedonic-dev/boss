@@ -307,6 +307,109 @@ pub fn plan_packet_outputs(
     }))
 }
 
+/// The key on a protocol step, in its `metadata_defaults`, naming the
+/// intake step and field its own required field is copied from when the
+/// intake returned the packet before the station's work began:
+/// `{step, field}`. The field has the same name on both.
+pub const INTAKE_RETURN: &str = "intake_return";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntakeReturn {
+    step: String,
+    field: String,
+}
+
+/// PURE: THE STATION SAYS WHY ITS INTAKE RETURNED A PACKET (design
+/// 79a93644 Q1, David 2026-12-16; backlog 631e65d8). A station's own
+/// machine fills the step a refusal's reason is read from, and a packet
+/// its admission duties stopped never reached that machine. This answers
+/// that step, where the pinned row declares [`INTAKE_RETURN`], with what
+/// the intake recorded, so the packet's reason keeps its one producer.
+///
+/// The answer is the step's index in `steps` and the metadata it is
+/// completed with: the field, and under [`INTAKE_RETURN`] the step it was
+/// copied from, who completed that one and when. `None` when no step is
+/// owed one, which is what a second call reads.
+///
+/// ONLY BEFORE THE STATION'S WORK BEGINS. The protocol's `ready_when`
+/// opens the step, and a frame the same machine has been launched on, or
+/// has answered a step of, is refused here as well: from then on only its
+/// own result supplies the reason. A version that declares nothing is
+/// never answered, so an admitted frame keeps the rules it is pinned to.
+pub(crate) fn intake_answer(
+    frame: &StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+) -> Result<Option<(usize, Map<String, Value>)>, String> {
+    let rows: Vec<(&StepSpec, usize)> = frame
+        .admitted
+        .step_ids
+        .iter()
+        .zip(&spec.steps)
+        .filter_map(|(id, expected)| Some((expected, steps.iter().position(|s| s.id == *id)?)))
+        .collect();
+    for (expected, at) in &rows {
+        let Some(declared) = expected.metadata_defaults.get(INTAKE_RETURN) else {
+            continue;
+        };
+        if steps[*at].status != StepStatus::Ready {
+            continue;
+        }
+        let from: IntakeReturn = serde_json::from_value(declared.clone())
+            .map_err(|why| format!("step `{}`: invalid {INTAKE_RETURN}: {why}", expected.title))?;
+        let Some((_, intake)) = rows.iter().find(|(s, _)| s.title == from.step) else {
+            return Err(format!(
+                "step `{}`: {INTAKE_RETURN} names no step `{}`",
+                expected.title, from.step
+            ));
+        };
+        let intake = &steps[*intake];
+        let machine = expected.metadata_defaults.get("fulfilled_by");
+        let began = rows.iter().any(|(s, i)| {
+            let step = &steps[*i];
+            s.metadata_defaults.get("fulfilled_by") == machine
+                && (step.status == StepStatus::Completed
+                    || step
+                        .metadata
+                        .get(crate::car::GATE_RUN)
+                        .is_some_and(|run| !run.is_null()))
+        });
+        if intake.status != StepStatus::Completed || began {
+            continue;
+        }
+        // A field typed `string` may be recorded blank, and the packet
+        // still goes back: what it says then is that nobody said why.
+        let said = intake
+            .metadata
+            .get(&from.field)
+            .and_then(Value::as_str)
+            .filter(|said| !said.trim().is_empty())
+            .map_or_else(
+                || {
+                    format!(
+                        "`{}` returned this and recorded no {}",
+                        from.step, from.field
+                    )
+                },
+                str::to_string,
+            );
+        let mut answer = Map::new();
+        answer.insert(from.field, said.into());
+        answer.insert(
+            INTAKE_RETURN.into(),
+            serde_json::json!({
+                "step": from.step,
+                "step_id": intake.id,
+                "decided_by": intake.completed_by,
+                "decided_at": intake.completed_at,
+            }),
+        );
+        return Ok(Some((*at, answer)));
+    }
+    Ok(None)
+}
+
 /// The last return of `station` and every return after it, in the order
 /// they popped, which is the log's and not the order of admission. Empty
 /// before the station's first return.
@@ -847,6 +950,76 @@ mod tests {
     use crate::registry::{StepSpec, Terminal};
     use crate::station_frames::{FramePushed, RecordedReturn};
 
+    /// A REASON IS COPIED ONLY WHERE THE PINNED ROW SAYS, AND ONLY BEFORE
+    /// THE STATION'S WORK BEGAN (79a93644, 631e65d8), over test-a-change
+    /// as it ships. Each refusal below is this function's own, not the
+    /// protocol's `ready_when`: the step is READY in every one.
+    #[test]
+    fn the_intake_answers_only_a_declared_step_before_the_gate_starts() {
+        let spec = crate::seed_loader::load_workflows(crate::registry::platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .find(|spec| spec.kind == "test-a-change")
+            .expect("it ships");
+        let job = JobId::new();
+        let mut steps: Vec<Step> = (0_i32..)
+            .zip(&spec.steps)
+            .map(|(order, s)| Step::new(job, &s.kind, &s.title, order))
+            .collect();
+        let frame = StationFrame {
+            id: Uuid::from_u128(7),
+            pushed_at: DateTime::UNIX_EPOCH,
+            admitted: FramePushed {
+                job_id: job,
+                station: "gates".into(),
+                workflow_kind: spec.kind.clone(),
+                workflow_version: spec.version,
+                step_ids: steps.iter().map(|s| s.id).collect(),
+            },
+            returned: None,
+            last_return: None,
+        };
+        let at = |title: &str| spec.steps.iter().position(|s| s.title == title).unwrap();
+        let (intake, test, unjudged) = (at("record-return"), at("test"), at("unjudged"));
+        steps[intake].status = StepStatus::Completed;
+        steps[intake].metadata = json!({"disposition": "return", "reason": "a twin"});
+        steps[unjudged].status = StepStatus::Ready;
+        let said = |spec: &WorkflowSpec, steps: &[Step]| {
+            intake_answer(&frame, spec, steps)
+                .unwrap()
+                .map(|(step, answer)| (step, answer["reason"].clone()))
+        };
+        assert_eq!(said(&spec, &steps), Some((unjudged, json!("a twin"))));
+
+        let mut blank = steps.clone();
+        blank[intake].metadata["reason"] = json!(" ");
+        let (_, why) = said(&spec, &blank).expect("the packet still goes back");
+        assert_eq!(why, "`record-return` returned this and recorded no reason");
+
+        let mut stamped = steps.clone();
+        stamped[test].metadata = json!({crate::car::GATE_RUN: "run"});
+        assert_eq!(said(&spec, &stamped), None, "a gate holds the test");
+        let mut answered = steps.clone();
+        answered[test].status = StepStatus::Completed;
+        assert_eq!(said(&spec, &answered), None, "a gate answered it");
+        let mut undecided = steps.clone();
+        undecided[intake].status = StepStatus::Active;
+        assert_eq!(said(&spec, &undecided), None, "nothing is recorded yet");
+        let mut done = steps.clone();
+        done[unjudged].status = StepStatus::Completed;
+        assert_eq!(said(&spec, &done), None, "answered once");
+
+        // The version live before this one declares no copy.
+        let mut undeclared = spec.clone();
+        let defaults = undeclared.steps[unjudged].metadata_defaults.as_object_mut();
+        defaults.unwrap().remove(INTAKE_RETURN);
+        assert_eq!(said(&undeclared, &steps), None);
+        let mut astray = spec.clone();
+        astray.steps[unjudged].metadata_defaults[INTAKE_RETURN]["step"] = json!("nowhere");
+        let why = intake_answer(&frame, &astray, &steps).expect_err("it names no step");
+        assert!(why.contains("`nowhere`"), "{why}");
+    }
+
     /// Clause 4's record names the outcome, every missing field, the frame
     /// and its station; a retry refused for the SAME wait keeps the
     /// instant it began, and a different wait starts again.
@@ -968,6 +1141,7 @@ mod tests {
                 step_ids: vec![prepare.id, finish.id],
             },
             returned: None,
+            last_return: None,
         };
         (job, vec![frame], spec, vec![prepare, finish])
     }

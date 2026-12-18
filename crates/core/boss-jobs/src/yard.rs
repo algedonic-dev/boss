@@ -598,6 +598,18 @@ pub struct DockReleaseRow {
     pub reasons: Vec<String>,
 }
 
+/// The Review hold still stands when a phased car has not transferred it.
+/// Keep its dock wording shared with the CLI's fallback for older servers.
+pub fn dock_review_hold(car: &Value) -> Option<String> {
+    let metadata = &crate::car_release::review_step(car)?["metadata"];
+    let why = stranded::marked(metadata, "hold")?;
+    Some(if crate::car_release::release_phase(car).is_some() {
+        format!("Review step still held: {why}")
+    } else {
+        why
+    })
+}
+
 /// The dock can show a phased car that matches the station's packet
 /// clauses even after its Review step stops matching the queue.
 pub(crate) fn dock_release_row_for(
@@ -619,24 +631,63 @@ fn dock_release_row(job: &Job, steps: &[Step]) -> Option<DockReleaseRow> {
     car["steps"] = serde_json::to_value(steps).ok()?;
     let phase = crate::car_release::release_phase(&car).filter(|_| crate::car::is_parked(&car))?;
     let metadata = &phase["metadata"];
-    let reason = if let Some(why) = stranded::marked(metadata, "hold") {
-        format!("Release step held: {why}")
-    } else {
+    let mut reasons = Vec::new();
+    // Authority can still be on Review after the separate Release phase opens.
+    if let Some(why) = dock_review_hold(&car) {
+        reasons.push(why);
+    }
+    if let Some(review) = crate::car_release::review_step(&car) {
+        let review_md = &review["metadata"];
+        if crate::car::has_operator_stop(review_md) {
+            let why = meta_str(review_md, crate::car::OPERATOR_STOP)
+                .map(str::trim)
+                .filter(|why| !why.is_empty());
+            reasons.push(match why {
+                Some(why) => format!("Review step still stopped by an operator: {why}"),
+                None => "Review step still stopped by an operator".into(),
+            });
+        }
+        if let Some(reservation) = review_md.get(crate::car::RELEASER) {
+            let by = reservation
+                .as_str()
+                .map(str::trim)
+                .filter(|by| !by.is_empty());
+            reasons.push(match by {
+                Some(by) => format!("Review step still reserved for {by}"),
+                None => "Review step still carries an unread release reservation".into(),
+            });
+        }
+    }
+    if let Some(why) = stranded::marked(metadata, "hold") {
+        reasons.push(format!("Release step held: {why}"));
+    }
+    if crate::car::has_operator_stop(metadata) {
+        let why = stranded::marked(metadata, crate::car::OPERATOR_STOP)
+            .unwrap_or_else(|| "no reason recorded".into());
+        reasons.push(format!("Release step stopped by an operator: {why}"));
+    }
+    if reasons.is_empty() {
         let receipt = crate::car::select_receipt(&car);
         let head = receipt
             .as_ref()
             .and_then(|receipt| receipt["head"].as_str())
             .unwrap_or_default();
-        let reason = crate::car_release::boards_on_its_release(&car, head).err()?;
-        if crate::car::has_operator_stop(metadata) {
-            format!("Release step stopped by an operator: {reason}")
-        } else {
-            reason
-        }
-    };
+        reasons.push(
+            match crate::car_release::boards_on_its_release(&car, head) {
+                Ok(()) => format!(
+                    "Released at gated head {}",
+                    &head[..head.floor_char_boundary(8)]
+                ),
+                Err(reason) => reason,
+            },
+        );
+    }
+    if let Some(red) = crate::dock_red::regate_red(&job.metadata) {
+        reasons.push(red.reason());
+    }
     Some(DockReleaseRow {
         car: dock_car(job),
-        reasons: vec![reason],
+        reasons,
     })
 }
 
@@ -3408,7 +3459,7 @@ pub struct YardStatus {
     pub trains: Vec<TrainStatus>,
     /// Parked cars ready to board.
     pub dock: Vec<DockCar>,
-    /// Release-step holds and recorded releases at a different gated head.
+    /// Release-phase cars and their recorded release, holds or re-gates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub release_phase: Vec<DockReleaseRow>,
     /// The boarding predicate, from the live cadence rows.
@@ -6002,10 +6053,112 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_keeps_a_phased_car_released_at_its_gated_head() {
+        let head = "1111111111111111111111111111111111111111";
+        let (mut job, mut steps) = car("fix/phased", review(json!({})));
+        steps[0].status = StepStatus::Completed;
+        let mut release = Step::new(job.id, "task", "Release", 1);
+        release.spec_slug = Some("release".into());
+        release.status = StepStatus::Completed;
+        release.metadata = json!({
+            "hold_sha": head,
+            "release": {"sha": head, "verdict": "release", "review": "review-run"}
+        });
+        steps.push(release);
+        job.metadata["regate_receipt"] = json!({"head": head});
+
+        let row = dock_release_row(&job, &steps).expect("released car still stands on the dock");
+        assert_eq!(row.car.branch.as_deref(), Some("fix/phased"));
+        assert_eq!(row.reasons, ["Released at gated head 11111111"]);
+    }
+
+    #[test]
+    fn the_dock_shows_review_brakes_that_a_phased_car_still_carries() {
+        let head = "1111111111111111111111111111111111111111";
+        let (mut job, mut steps) = car("fix/phased", review(json!({"hold": "left on review"})));
+        steps[0].status = StepStatus::Completed;
+        let mut release = Step::new(job.id, "task", "Release", 1);
+        release.spec_slug = Some("release".into());
+        release.status = StepStatus::Completed;
+        release.metadata = json!({
+            "hold_sha": head,
+            "release": {"sha": head, "verdict": "release", "review": "review-run"}
+        });
+        steps.push(release);
+        job.metadata["regate_receipt"] = json!({"head": head});
+        job.metadata[crate::dock_red::BASE_REGATE] = json!({
+            crate::dock_red::RED: {
+                "gate_run": "e77c4e30-349a-4dc5-844f-8117fe63b12d",
+                "verdict": "failed",
+                "checks": ["test"]
+            }
+        });
+        let red = crate::dock_red::regate_red(&job.metadata).unwrap().reason();
+        assert_eq!(
+            dock_release_row(&job, &steps).unwrap().reasons,
+            [
+                String::from("Review step still held: left on review"),
+                red.clone()
+            ]
+        );
+
+        steps[0].metadata = json!({"operator_stop": true, "releaser": "emp-review-owner"});
+        assert_eq!(
+            dock_release_row(&job, &steps).unwrap().reasons,
+            [
+                String::from("Review step still stopped by an operator"),
+                String::from("Review step still reserved for emp-review-owner"),
+                red.clone(),
+            ]
+        );
+
+        steps[0].metadata = json!({"hold": false, "releaser": null});
+        assert_eq!(
+            dock_release_row(&job, &steps).unwrap().reasons,
+            [
+                String::from("Review step still carries an unread release reservation"),
+                red
+            ]
+        );
+    }
+
+    #[test]
+    fn the_dock_shows_a_phased_car_red_regate_and_recorded_stop_reason() {
+        let (mut job, mut steps) = car("fix/phased", review(json!({})));
+        steps[0].status = StepStatus::Completed;
+        let mut release = Step::new(job.id, "task", "Release", 1);
+        release.spec_slug = Some("release".into());
+        release.status = StepStatus::Active;
+        release.metadata = json!({
+            "hold": "wait for release",
+            "operator_stop": "wait for the inspection"
+        });
+        steps.push(release);
+        job.metadata[crate::dock_red::BASE_REGATE] = json!({
+            crate::dock_red::RED: {
+                "gate_run": "e77c4e30-349a-4dc5-844f-8117fe63b12d",
+                "verdict": "failed",
+                "checks": ["test"]
+            }
+        });
+        let red = crate::dock_red::regate_red(&job.metadata).unwrap();
+
+        let row = dock_release_row(&job, &steps).unwrap();
+        assert_eq!(
+            row.reasons,
+            [
+                "Release step held: wait for release".to_string(),
+                "Release step stopped by an operator: wait for the inspection".to_string(),
+                red.reason(),
+            ]
+        );
+    }
+
+    #[test]
     fn the_dock_shows_the_release_step_hold_and_a_release_at_another_head() {
         let old = "1111111111111111111111111111111111111111";
         let current = "2222222222222222222222222222222222222222";
-        let (mut job, mut steps) = car("fix/phased", review(json!({"hold": "old review hold"})));
+        let (mut job, mut steps) = car("fix/phased", review(json!({})));
         steps[0].status = StepStatus::Completed;
         let mut release = Step::new(job.id, "task", "Release", 1);
         release.spec_slug = Some("release".into());
@@ -6029,13 +6182,34 @@ mod tests {
         assert!(moved.reasons[0].starts_with("released at 11111111, head is 22222222:"));
 
         job.metadata["regate_receipt"] = json!({"head": old});
-        assert!(dock_release_row(&job, &steps).is_none());
+        let released = dock_release_row(&job, &steps).unwrap();
+        assert_eq!(released.reasons, ["Released at gated head 11111111"]);
         steps[1].metadata = json!({"hold": true});
         job.metadata["train"] = json!("train1");
         assert!(dock_release_row(&job, &steps).is_none());
         job.metadata["train"] = Value::Null;
         steps[0].status = StepStatus::Ready;
         assert!(dock_release_row(&job, &steps).is_none());
+    }
+
+    #[test]
+    fn the_dock_shows_both_a_release_step_hold_and_an_operator_stop() {
+        let (job, mut steps) = car("fix/phased", review(json!({})));
+        steps[0].status = StepStatus::Completed;
+        let mut release = Step::new(job.id, "task", "Release", 1);
+        release.spec_slug = Some("release".into());
+        release.status = StepStatus::Active;
+        release.metadata = json!({"hold": "wait for release", "operator_stop": true});
+        steps.push(release);
+
+        let both = dock_release_row(&job, &steps).unwrap();
+        assert_eq!(both.reasons.len(), 2);
+        assert_eq!(both.reasons[0], "Release step held: wait for release");
+        assert!(both.reasons[1].starts_with("Release step stopped by an operator:"));
+
+        steps[1].metadata = json!({"operator_stop": true});
+        let stopped = dock_release_row(&job, &steps).unwrap();
+        assert_eq!(stopped.reasons, both.reasons[1..]);
     }
 
     #[test]

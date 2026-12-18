@@ -983,7 +983,8 @@ class ControllerContract(unittest.TestCase):
         self.assertTrue(worker["securityContext"]["runAsNonRoot"])
         self.assertFalse(worker["securityContext"]["allowPrivilegeEscalation"])
         self.assertEqual(worker["securityContext"]["capabilities"]["drop"], ["ALL"])
-        self.assertEqual([m["name"] for m in worker["volumeMounts"]], ["workspace", "worker-tmp"])
+        self.assertEqual(worker["volumeMounts"], [{"name": "workspace", "mountPath": "/workspace"},
+                                                  {"name": "workspace", "mountPath": "/tmp", "subPath": "tmp"}])
         self.assertEqual(next(e["value"] for e in worker["env"] if e["name"] == "PATH"), "/workspace/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin")
         self.assertEqual(pod["initContainers"][0]["name"], "published-bootstrap")
         self.assertNotIn("BOSS_ACTOR", {e["name"] for e in worker["env"]})
@@ -1078,6 +1079,149 @@ class ControllerContract(unittest.TestCase):
             scratch.mkdir()
             os.chmod(scratch, 0o755)
             self.assertEqual(os.stat(scratch).st_mode & 0o7777, 0o755, "a test's 0755 directory reads 0755")
+            # Backlog a6d995ae (2026-11-10): the directory the worker
+            # mounts as its /tmp is the bootstrap's own, private by an
+            # explicit mode rather than by whatever umask the runtime has.
+            worker = self.spec()["spec"]["template"]["spec"]["containers"][0]
+            private = next(m["subPath"] for m in worker["volumeMounts"] if m["mountPath"] == "/tmp")
+            made = os.stat(workspace / private)
+            self.assertEqual((made.st_uid, made.st_mode & 0o7777), (os.getuid(), 0o700),
+                             "the worker's /tmp must be owned by the bootstrap's uid and private")
+
+    def test_the_worker_tmpdir_has_an_ancestry_the_diagnostic_journal_admits(self):
+        # Backlog a6d995ae (2026-11-10): the diagnostic journal refuses a
+        # directory any ancestor of which another account could replace
+        # (boss-cli train/diagnostic_journal.rs, private_directory): group-
+        # or other-writable, unless root-owned AND sticky. Every volume
+        # root in this Pod is the kubelet's: root-owned, made group-
+        # writable and setgid by fsGroup, never sticky — /workspace read
+        # 2775 and /tmp 2777 in a live worker — so a TMPDIR under any of
+        # them failed 37 boss-cli tests in every worker (run 902c2d55)
+        # while the gate, whose /tmp is the image's 1777, was green. The
+        # worker's TMPDIR is therefore a subPath mount of a directory the
+        # bootstrap made, with only the image's own root above it.
+        pod = self.spec()["spec"]["template"]["spec"]
+        worker = pod["containers"][0]
+        tmpdir = next(e["value"] for e in worker["env"] if e["name"] == "TMPDIR")
+        mounts = {m["mountPath"]: m for m in worker["volumeMounts"]}
+        self.assertIn(tmpdir, mounts, "TMPDIR %s sits under a volume root the journal refuses" % tmpdir)
+        self.assertEqual((mounts[tmpdir]["name"], mounts[tmpdir].get("subPath")), ("workspace", "tmp"),
+                         "a whole volume is a kubelet root; TMPDIR must be the bootstrap's own directory")
+        from pathlib import PurePosixPath
+        under = [str(a) for a in PurePosixPath(tmpdir).parents if str(a) in mounts]
+        self.assertEqual(under, [], "TMPDIR has a volume root above it")
+        # The init container makes that directory through the same volume.
+        init = pod["initContainers"][0]
+        self.assertIn({"name": "workspace", "mountPath": "/workspace"}, init["volumeMounts"])
+
+    def shared_tmp_spec(self):
+        # The declaration the factory made before backlog a6d995ae, written
+        # out here so it is not the code under test describing itself: the
+        # whole worker-tmp emptyDir at /tmp, TMPDIR under the volume root,
+        # and a bootstrap that sets no mode (12369ed7, digest d2291037).
+        job = self.spec()
+        pod = job["spec"]["template"]["spec"]
+        command = pod["initContainers"][0]["command"]
+        command[2] = command[2].replace("chmod 00700 /workspace/tmp\n", "")
+        self.assertEqual(hashlib.sha256(command[2].encode()).hexdigest(),
+                         "d2291037c05b8824c9434cb5ca9f03899f12245172fa1751e802f0cd6401c067")
+        worker = pod["containers"][0]
+        worker["volumeMounts"] = [{"name": "workspace", "mountPath": "/workspace"},
+                                  {"name": "worker-tmp", "mountPath": "/tmp"}]
+        next(e for e in worker["env"] if e["name"] == "TMPDIR")["value"] = "/workspace/tmp"
+        pod["volumes"].append({"name": "worker-tmp", "emptyDir": {"sizeLimit": "2Gi"}})
+        return job
+
+    def test_a_private_tmp_declaration_needs_a_bootstrap_that_sets_its_mode(self):
+        from unittest.mock import patch
+        # Review 7fe93840 on car 909a8593: the mounts were judged against
+        # the new form and the bootstrap against every digest ever
+        # admitted, so a Job whose /tmp is /workspace/tmp was recognised
+        # under a bootstrap that never made that directory private.
+        private, shared = self.spec(), self.shared_tmp_spec()
+        command = lambda job: job["spec"]["template"]["spec"]["initContainers"][0]["command"]
+        self.assertIsNone(self.mod.worker_error(private))
+        self.assertTrue(self.mod.native_job_matches(private))
+        for earlier in (command(shared)[2], self.native_shared_tmp_bootstrap()):
+            self.assertIn(hashlib.sha256(earlier.encode()).hexdigest(), self.mod.ADMITTED_WORKER_BOOTSTRAPS)
+            forged = copy.deepcopy(private)
+            command(forged)[2] = earlier
+            self.assertIsNotNone(self.mod.worker_error(forged))
+            self.assertFalse(self.mod.native_job_matches(forged))
+            # A recorded intent of that shape vouches for nothing either.
+            self.assertFalse(self.mod.native_job_matches(forged, copy.deepcopy(forged)))
+        # Naming the mode is not setting it, and an unadmitted text that
+        # does set it is still unadmitted.
+        for text in ("# chmod 00700 /workspace/tmp", "echo chmod 00700 /workspace/tmp", "chmod 00700 /workspace/tmp.d"):
+            named = command(shared)[2] + text + "\n"
+            forged = copy.deepcopy(private)
+            command(forged)[2] = named
+            with patch.object(self.mod, "ADMITTED_WORKER_BOOTSTRAPS", frozenset({hashlib.sha256(named.encode()).hexdigest()})):
+                self.assertIsNotNone(self.mod.worker_error(forged), text)
+        forged = copy.deepcopy(private)
+        command(forged)[2] += "true\n"
+        self.assertIsNotNone(self.mod.worker_error(forged))
+        self.assertFalse(self.mod.native_job_matches(forged))
+        for text in (None, 7, [self.mod.PRIVATE_TMP_MODE]):
+            command(forged)[2] = text
+            self.assertIsNotNone(self.mod.worker_error(forged))
+            self.assertFalse(self.mod.native_job_matches(forged))
+
+    def native_shared_tmp_bootstrap(self):
+        native = json.loads((Path(__file__).parent / "tests/fixtures/defaulted-dev-job-shared-tmp.json").read_text())
+        return native["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
+
+    def test_a_shared_tmp_declaration_is_recognised_whole_or_not_at_all(self):
+        # The earlier form is what a worker the previous controller
+        # launched still carries (07df587a), and it keeps every limit it
+        # had: no field of one form is admitted in the other.
+        shared = self.shared_tmp_spec()
+        worker = lambda job: job["spec"]["template"]["spec"]["containers"][0]
+        self.assertIsNone(self.mod.worker_error(shared))
+        self.assertTrue(self.mod.native_job_matches(shared))
+        self.assertTrue(self.mod.native_job_matches(shared, copy.deepcopy(shared)))
+        self.assertFalse(self.mod.native_job_matches(shared, self.spec()))
+        self.assertFalse(self.mod.native_job_matches(self.spec(), copy.deepcopy(shared)))
+        for base, other in ((shared, self.spec()), (self.spec(), shared)):
+            theirs = other["spec"]["template"]["spec"]
+            for take in (
+                lambda p: worker(p).update(volumeMounts=worker(other)["volumeMounts"]),
+                lambda p: worker(p).update(env=worker(other)["env"]),
+                lambda p: p["spec"]["template"]["spec"].update(volumes=theirs["volumes"]),
+                lambda p: p["spec"]["template"]["spec"]["initContainers"][0]["command"].__setitem__(
+                    2, theirs["initContainers"][0]["command"][2]),
+            ):
+                hybrid = copy.deepcopy(base)
+                take(hybrid)
+                self.assertNotEqual(hybrid, base)
+                self.assertIsNotNone(self.mod.worker_error(hybrid))
+                self.assertFalse(self.mod.native_job_matches(hybrid))
+        for widen in (
+            lambda p: p.update(hostPID=True),
+            lambda p: p.update(automountServiceAccountToken=True),
+            lambda p: p["containers"][0]["volumeMounts"].append({"name": "forge-read", "mountPath": "/etc/forge"}),
+            lambda p: p["containers"][0]["env"].append({"name": "UNDECLARED", "value": "fake"}),
+            lambda p: p["volumes"].append({"name": "control", "hostPath": {"path": "/work"}}),
+            lambda p: p["volumes"][-1].update(hostPath={"path": "/work"}),
+            lambda p: p["volumes"][-1].update(emptyDir={"sizeLimit": "20Gi"}),
+            lambda p: p["containers"][0]["securityContext"].update(allowPrivilegeEscalation=True),
+            lambda p: p["initContainers"][0]["volumeMounts"].append({"name": "worker-tmp", "mountPath": "/control"}),
+        ):
+            changed = copy.deepcopy(shared)
+            widen(changed["spec"]["template"]["spec"])
+            self.assertIsNotNone(self.mod.worker_error(changed), changed)
+            self.assertFalse(self.mod.native_job_matches(changed))
+
+    def test_the_factory_launches_the_private_form_only(self):
+        # The earlier form is recognised, never made: no argument a launch
+        # passes selects it, and an admitted bootstrap decides its own form.
+        private, shared = self.spec(), self.shared_tmp_spec()
+        remade = lambda job: self.mod.worker_job(
+            job["metadata"]["name"], "a" * 40, "registry.invalid/build@sha256:" + "b" * 64, "http://forge.invalid/owner/repo.git",
+            admitted_bootstrap=job["spec"]["template"]["spec"]["initContainers"][0]["command"][2])
+        self.assertEqual(remade(private), private)
+        self.assertEqual(remade(shared), shared)
+        self.assertNotIn("worker-tmp", json.dumps(private))
 
     def test_admission_defaults_do_not_invalidate_the_declared_boundary(self):
         job = self.spec()

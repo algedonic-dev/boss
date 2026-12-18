@@ -328,12 +328,15 @@ pub fn band_of(p: Priority) -> Result<&'static Band, LegacyBandError> {
 // stored is an edit here, and `priority-is-read-through-its-reader`
 // refuses a Rust line that compares one anywhere else.
 
-/// The word a packet stores for `p` today: the enum's own wire spelling
-/// (`the_stored_word_is_the_wire_spelling_and_reads_back` pins the two
-/// equal), as the `jobs.priority` column holds it — or `None` for a
-/// number between the four consts, which no stored word names (car
-/// 2b-2b-2b). Prose that wants a priority spelt either way uses its
-/// `Display`.
+/// The word `p`'s number was recorded under: as the log spells it in
+/// every event before the number was served (2026-12-13), and as the
+/// `jobs.priority` column still holds it — or `None` for a number between
+/// the four consts, which no word names (car 2b-2b-2b). Nothing serves
+/// it. It outlives the consts all the same: a bounded close recorded the
+/// sha256 of a row that spelt it, and
+/// `boss_jobs::packet_budget::row_digest` reproduces that through here
+/// (`each_recorded_word_is_spelt_for_its_number_and_reads_back`). Prose
+/// that wants a priority spelt either way uses its `Display`.
 pub fn word(p: Priority) -> Option<&'static str> {
     legacy_word(p).map(|w| match w {
         LegacyWord::Emergency => "emergency",
@@ -343,12 +346,13 @@ pub fn word(p: Priority) -> Option<&'static str> {
     })
 }
 
-/// The four words a packet stores today (car 2b-2b-2a), with the closed
-/// enum's own serde derive — so what is written and read, and the
-/// message that refuses anything else, are byte-for-byte what they were.
-/// `job::Priority`'s serde and Debug go through it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// The four words of the closed enum. `job::Priority`'s Debug goes
+/// through it, and [`word`] spells each; its `Serialize` writes the
+/// number and names no word (design 67f17da0 D5, 2026-12-13). Its own
+/// `Deserialize` derive read the wire until the wire took a band's name
+/// as well (D4, 2026-12-17), and went then: the wire reads a word through
+/// [`of_word`], so a word and its refusal have one spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LegacyWord {
     Emergency,
     Urgent,
@@ -367,10 +371,10 @@ impl From<LegacyWord> for Priority {
     }
 }
 
-/// The legacy word a priority is stored and served as, or `None` for a
-/// number between the four consts. It ended in `unreachable!` while the
-/// consts were the only constructors, which `Serialize` and `Debug`
-/// would have reached on the first value between them (backlog
+/// The legacy word of a priority, or `None` for a number between the
+/// four consts. It ended in `unreachable!` while the consts were the
+/// only constructors, which `Serialize` (then) and `Debug` would have
+/// reached on the first value between them (backlog
 /// 15137b61); car 2b-2b-2b, which builds such values, answers `None`.
 pub(crate) fn legacy_word(p: Priority) -> Option<LegacyWord> {
     LEGACY_WORDS.into_iter().find(|&w| Priority::from(w) == p)
@@ -390,9 +394,9 @@ pub fn of_word(s: &str) -> Option<Priority> {
     LEGACY.into_iter().find(|&p| word(p) == Some(s))
 }
 
-/// A packet's priority as a read serves it (`row["priority"]`): a stored
-/// word, or a number 0..=MAX (car 2b-2b-2b, readers first: the car that
-/// serves the number finds every reader of this one reading it). `None`
+/// A packet's priority as a read serves it (`row["priority"]`): a number
+/// 0..=MAX, or the word a read served and the log recorded before
+/// 2026-12-13 (car 2b-2b-2b, readers first). `None`
 /// when the row carries none or carries something that is neither. Each
 /// caller says what `None` means for it, as it did when it kept its own
 /// table.
@@ -419,10 +423,23 @@ pub fn spelt(v: &serde_json::Value) -> Option<String> {
     on_wire(v).map(|p| p.to_string())
 }
 
-/// How the wire's priority is read (`job::Priority`'s `Deserialize`): a
-/// stored word, through [`LegacyWord`]'s derive so any other text is
-/// refused with the closed enum's own message, or an integer 0..=MAX
-/// (car 2b-2b-2b). A number out of range is refused naming it.
+/// How the wire's priority is read (`job::Priority`'s `Deserialize`): an
+/// integer 0..=MAX (car 2b-2b-2b), a band's NAME, which reads as that
+/// band's `default` (D4, 2026-12-17), or a stored word. A number out of
+/// range is refused naming it; any other text is refused naming the
+/// bands and the words.
+///
+/// THE WIRE READS A BAND NAME (design 67f17da0 D4, readers before
+/// writers; backlog 9ca42fe5, 2026-12-17). `boss job priority` took
+/// `high` through [`Bands::setting`] since the writers car, but sent the
+/// number, because the wire read only the number and the four words: a
+/// string writer — a handler's JSON, a script's `--data` — saying
+/// `critical` or `high` was refused 422 at the create and the priority
+/// door. The car that moves those writers to band names needs every
+/// image a deploy can roll back to reading them first, so this reads
+/// them and refuses nothing it read before. The log never holds a name:
+/// a read value serialises as its number, so a replay stays a function
+/// of the log, not of a band's current default.
 pub(crate) struct WireVisitor;
 
 impl serde::de::Visitor<'_> for WireVisitor {
@@ -431,13 +448,28 @@ impl serde::de::Visitor<'_> for WireVisitor {
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "a priority: a number 0..={MAX} or one of `emergency`, `urgent`, `standard`, `scheduled`"
+            "a priority: a number 0..={MAX}, a band's name or one of `emergency`, `urgent`, `standard`, `scheduled`"
         )
     }
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Priority, E> {
-        use serde::de::IntoDeserializer;
-        LegacyWord::deserialize(s.into_deserializer()).map(Priority::from)
+        if let Some(p) = of_word(s) {
+            return Ok(p);
+        }
+        let bands = bands().map_err(E::custom)?;
+        if let Some(band) = bands.band(s) {
+            return Priority::try_from(band.default).map_err(E::custom);
+        }
+        let names = bands
+            .all()
+            .iter()
+            .rev()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(E::custom(format_args!(
+            "unknown priority `{s}`: expected a number 0..={MAX}, a band ({names}) or one of `emergency`, `urgent`, `standard`, `scheduled`"
+        )))
     }
 
     fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Priority, E> {
@@ -576,8 +608,8 @@ impl Bands {
 
     /// The number a packet carrying the closed enum migrates to — the
     /// bridge the car that lands the number moves every packet through.
-    /// The word is the enum's own wire spelling, so this table and the
-    /// stored TEXT cannot disagree about a name. A number between the
+    /// The word is [`word`]'s, the stored TEXT's own spelling, so this
+    /// table and the column cannot disagree about a name. A number between the
     /// consts is no legacy word, and is refused naming it.
     pub fn of_legacy(&self, p: Priority) -> Result<u16, PriorityError> {
         word(p)
@@ -909,33 +941,74 @@ mod tests {
         assert_eq!(Priority::Scheduled.number(), 100);
     }
 
-    /// Car 2b-2b-2a: the number is in the type, but what a packet stores
-    /// and serves is unchanged — serde reads and writes exactly the four
-    /// words, refuses anything else with the same message the closed
-    /// enum gave, and Debug still names the word's variant (the live
-    /// page's change signature prints it).
+    /// Design 67f17da0 D1/D5 (2026-12-13): every priority is SERVED as
+    /// its number, the four a word migrated to included. The word is
+    /// still read, because the log and an older caller spell it, any
+    /// other text is refused with the closed enum's own message, and
+    /// Debug and Display still name the word, so no log line or prose
+    /// changed with the wire.
     #[test]
-    fn the_number_in_the_type_keeps_the_wire_and_debug_unchanged() {
+    fn every_priority_is_served_as_its_number_and_a_word_still_reads() {
         for (p, w, d) in [
             (Priority::Emergency, "emergency", "Emergency"),
             (Priority::Urgent, "urgent", "Urgent"),
             (Priority::Standard, "standard", "Standard"),
             (Priority::Scheduled, "scheduled", "Scheduled"),
         ] {
-            assert_eq!(
-                serde_json::to_value(p).expect("serialises"),
-                serde_json::json!(w)
-            );
-            let back: Priority = serde_json::from_value(serde_json::json!(w)).expect("reads back");
-            assert_eq!(back, p);
+            let wire = serde_json::to_value(p).expect("serialises");
+            assert_eq!(wire, serde_json::json!(p.number()), "{w}");
+            for spelt in [wire, serde_json::json!(w)] {
+                let back: Priority = serde_json::from_value(spelt).expect("reads back");
+                assert_eq!(back, p);
+            }
             assert_eq!(format!("{p:?}"), d);
+            assert_eq!(p.to_string(), w);
         }
-        let refused = serde_json::from_value::<Priority>(serde_json::json!("high"))
-            .expect_err("a word that is not one of the four is refused");
+        // Every number in the range, so no value is served another way.
+        for n in 0..=MAX {
+            let p = Priority::try_from(n).expect("in range");
+            assert_eq!(serde_json::to_value(p).expect("serialises"), n);
+        }
+        let refused = serde_json::from_value::<Priority>(serde_json::json!("loud"))
+            .expect_err("a word that is neither a band nor one of the four is refused");
         assert_eq!(
             refused.to_string(),
-            "unknown variant `high`, expected one of `emergency`, `urgent`, `standard`, `scheduled`"
+            "unknown priority `loud`: expected a number 0..=1000, a band (critical, high, standard) or one of `emergency`, `urgent`, `standard`, `scheduled`"
         );
+    }
+
+    /// D4, readers before writers (2026-12-17): the wire reads a band's
+    /// NAME as the band's default, as `boss job priority` already did,
+    /// so a string writer — a handler's JSON, a script's `--data` — can
+    /// say `critical` or `high` before any door refuses the old words.
+    /// Until then those still read, and `standard`, a band's name and an
+    /// old word, reads 200 either way. A name is exact, as a stored word
+    /// is: no case folding, no trimming.
+    #[test]
+    fn the_wire_reads_a_band_name_as_its_default() {
+        use serde_json::json;
+        let read = serde_json::from_value::<Priority>;
+        for band in tree().all() {
+            let p = read(json!(band.name)).expect("a band's name reads");
+            assert_eq!(p.number(), band.default, "{}", band.name);
+        }
+        assert_eq!(read(json!("high")).expect("high").number(), 500);
+        assert_eq!(read(json!("critical")).expect("critical"), Priority::Urgent);
+        assert_eq!(
+            read(json!("standard")).expect("standard"),
+            Priority::Standard
+        );
+        for (word, p) in [
+            ("emergency", Priority::Emergency),
+            ("urgent", Priority::Urgent),
+            ("scheduled", Priority::Scheduled),
+        ] {
+            assert_eq!(read(json!(word)).expect("an old word reads"), p);
+        }
+        for bad in ["High", " high", "high ", "loud", ""] {
+            let err = read(json!(bad)).expect_err("refused").to_string();
+            assert!(err.contains("critical, high, standard"), "{bad:?}: {err}");
+        }
     }
 
     /// Car 2b-2b-2a: the in-band questions are answered from the number,
@@ -1054,9 +1127,9 @@ mod tests {
             .expect("the README's key table has an outranks_standard row");
         assert!(row.contains("top board"), "README row: {row}");
         assert!(readme.contains("## What reads it today"), "README");
-        // Dated, and re-dated by the car that rewrites it (the writers
-        // car, backlog 9ca42fe5, 2026-12-11).
-        assert!(readme.contains("As of 2026-12-11"), "README is dated");
+        // Dated, and re-dated by the car that rewrites it (the car that
+        // serves the number, backlog 9ca42fe5, 2026-12-13).
+        assert!(readme.contains("As of 2026-12-13"), "README is dated");
         let source = include_str!("priority.rs");
         let lines: Vec<&str> = source.lines().collect();
         let at = lines
@@ -1108,16 +1181,24 @@ mod tests {
         assert_eq!(&read, tree());
     }
 
-    /// Car 2b-1 (readers first): the word a packet stores is spelt and
-    /// read back HERE, and it is the enum's own wire spelling, so the
-    /// column, the wire and this reader cannot disagree about a name.
+    /// The word each migrated number was recorded under is spelt and read
+    /// back HERE. The words are typed out, because nothing serialises one
+    /// any longer (design 67f17da0 D5, 2026-12-13) and the log still
+    /// needs them: `boss_jobs::packet_budget::row_digest` spells a row's
+    /// priority through [`word`] to reproduce the sha256 a bounded close
+    /// recorded, so a car that deletes the consts keeps this mapping.
     #[test]
-    fn the_stored_word_is_the_wire_spelling_and_reads_back() {
-        for p in LEGACY {
-            let wire = serde_json::to_value(p).expect("a priority serialises");
-            assert_eq!(wire.as_str(), word(p), "{p:?}");
-            assert_eq!(word(p).and_then(of_word), Some(p), "{p:?}");
-            assert_eq!(on_wire(&wire), Some(p), "{p:?}");
+    fn each_recorded_word_is_spelt_for_its_number_and_reads_back() {
+        for (n, w) in [
+            (900, "emergency"),
+            (800, "urgent"),
+            (200, "standard"),
+            (100, "scheduled"),
+        ] {
+            let p = Priority::try_from(n).expect("in range");
+            assert_eq!(word(p), Some(w), "{n}");
+            assert_eq!(of_word(w), Some(p), "{w}");
+            assert_eq!(on_wire(&serde_json::json!(w)), Some(p), "{w}");
         }
         for not in ["", "Urgent", " urgent", "high", "critical"] {
             assert_eq!(of_word(not), None, "{not:?}");

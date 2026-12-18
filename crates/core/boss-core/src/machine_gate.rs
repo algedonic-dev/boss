@@ -1257,7 +1257,7 @@ pub const UNGATED: &[Ungated] = &[
     },
     Ungated {
         service: None,
-        file: "crates/orchestrators/boss-cli/src/launch_controller/managed_cache/collection/tls.rs",
+        file: "crates/orchestrators/boss-dispatcher-handlers/src/launch_controller/managed_cache/collection/tls.rs",
         why: "the dedicated private collector channel of accepted design \
           001fe8d0-d3d8-4ac2-bad3-87eb8395024c, not an estate machine door. Its entry \
           accepts only a handshaken TLS stream; the fixed collection route verifies \
@@ -4491,7 +4491,7 @@ mod tests {
     #[test]
     fn the_private_collector_uses_its_own_bound_identity_not_a_machine_token() {
         let collector = UNGATED.iter().find(|entry| {
-            entry.file == "crates/orchestrators/boss-cli/src/launch_controller/managed_cache/collection/tls.rs"
+            entry.file == "crates/orchestrators/boss-dispatcher-handlers/src/launch_controller/managed_cache/collection/tls.rs"
         });
         let collector = collector
             .expect("the private collector requires its explicit authentication classification");

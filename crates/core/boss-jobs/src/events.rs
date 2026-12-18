@@ -32,7 +32,10 @@ pub const STATION_FRAME_POPPED: &str = "jobs.job.station_frame_popped";
 /// b96df4f8). A state event, but a DELTA, not a row: the close's own
 /// fields — `status`, `closed_on`, and `merged`, the metadata keys the
 /// close owns — beside `row_sha256` / `row_bytes`, the digest and size
-/// of the whole post-close row the [`JOB_UPDATED`] would have carried.
+/// of the whole post-close row ([`crate::packet_budget::row_digest`]):
+/// the row the [`JOB_UPDATED`] would have carried, except that a
+/// priority with a legacy word is digested as that word (`"standard"`
+/// for 200), the spelling rows had when the first digests were taken.
 /// The rebuild applies the delta to the row the log already built and
 /// goes on either way: a result that does not hash to `row_sha256` is
 /// warned by name and counted in the rebuild report's
@@ -182,6 +185,10 @@ pub const STATION_DRAFT_SAVED: &str = "jobs.station.draft_saved";
 /// A parent routing declaration was saved as an immutable draft. The
 /// event preserves the declaration and its author without activating it.
 pub const STATION_ROUTING_DRAFT_SAVED: &str = "jobs.station.routing_draft_saved";
+/// A factory seat revision was saved as an immutable draft (37e71bb1).
+/// Payload `document` is the whole revision. No seat reads a draft, and
+/// the recorded revisions in `factory_seat_revisions` do not include it.
+pub const FACTORY_SEAT_DRAFT_SAVED: &str = "jobs.factory_seat.draft_saved";
 /// A validated parent routing publication was held for its protected destinations.
 /// Payload names the exact draft event and the authoritative destination markers.
 pub const STATION_ROUTING_PUBLICATION_HELD: &str = "jobs.station.routing_publication_held";
@@ -454,6 +461,60 @@ pub fn step_completion_markers(
         ));
     }
     markers
+}
+
+/// Build the shared ready event for a step the pinned protocol promoted.
+pub(crate) fn step_ready_marker(
+    stamp: &boss_core::publisher::EventStamp,
+    job: &boss_core::job::Job,
+    step: &boss_core::job::Step,
+) -> boss_core::event::Event {
+    let subject_kind = boss_core::primitives::Subject::kind(&job.subject).to_string();
+    let subject_id = boss_core::primitives::Subject::id(&job.subject).to_string();
+    stamp.event(
+        &format!("step.ready.{}", step.kind),
+        serde_json::json!({
+            "job_id": step.job_id.to_string(),
+            "step_id": step.id.to_string(),
+            "kind": step.kind,
+            "subject_kind": subject_kind,
+            "subject_id": subject_id,
+            // `workflow_kind` and `spec_slug` are hoisted to the
+            // payload root, and BOTH always present, exactly as
+            // `step.done.<kind>` hoists them and for the same reason:
+            // the dispatcher expr binder resolves flat top-level
+            // identifiers only, and an absent identifier is a
+            // PredicateFailed → Retry → dead-letter storm, not a quiet
+            // false.
+            //
+            // They are WHICH packet and WHICH step of it. The shared
+            // `step.ready.task` topic carries every task step on the
+            // board, so without these a "when this kind's step X
+            // becomes ready" rule had no `when` it could write and had
+            // to fetch the Job in a handler — which is what
+            // `ops.file_tag_release` and `maintenance.chore.file_reds`
+            // were written to do (backlog 4d53fae2, left by the
+            // builder of 89c95245).
+            //
+            // `workflow_kind` is "" only when the parent Job could not
+            // be read, like the subject fields above; `spec_slug` is
+            // "" for a step that has none (ad-hoc, or materialized
+            // before the column existed).
+            "workflow_kind": job.kind,
+            "spec_slug": step.spec_slug.clone().unwrap_or_default(),
+            // The packet's TITLE, hoisted for the same reason (backlog
+            // 77ac4f30, 2026-11-18): a rule that files work ABOUT the
+            // packet — a design-doc's `fold` filing its fold build —
+            // names it in words a person reads, and the binder cannot
+            // fetch the Job to find them. Always present; the Job is.
+            "job_title": job.title,
+            // A step assigned BEFORE it became ready notifies its
+            // assignee, not the role's on-call member — the handler
+            // prefers a named assignee when the payload carries one.
+            "assignee_id": step.assignee_id,
+            "metadata": step.metadata,
+        }),
+    )
 }
 
 pub fn step_state_payload(step: &boss_core::job::Step) -> serde_json::Value {

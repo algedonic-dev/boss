@@ -1,4 +1,6 @@
 // Membership is the module declaration itself; the gate reads these same paths.
+#[path = "../a_factory_seat_pod_cannot_speak_for_itself.rs"]
+mod a_factory_seat_pod_cannot_speak_for_itself;
 #[path = "../a_killed_sender_leaves_no_header_behind.rs"]
 mod a_killed_sender_leaves_no_header_behind;
 #[path = "../a_lint_read_of_the_record_is_signed.rs"]
@@ -35,5 +37,7 @@ mod the_agent_role_word_is_not_enforce_until_the_rows_are_read_back;
 mod the_anonymous_identity_is_spelled_once;
 #[path = "../the_factory_observer_reads_only_seat_pods.rs"]
 mod the_factory_observer_reads_only_seat_pods;
+#[path = "../the_gates_read_token_names_every_mount.rs"]
+mod the_gates_read_token_names_every_mount;
 #[path = "../the_observer_grant_door_waits_for_its_ingress.rs"]
 mod the_observer_grant_door_waits_for_its_ingress;

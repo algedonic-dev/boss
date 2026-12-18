@@ -407,6 +407,12 @@ pub fn router_with(
             "/api/ledger/financial-facts/{id}/supersede",
             axum::routing::post(supersede_fact_handler),
         )
+        // The supersede door for a fact with no row: the log projects
+        // it and the rules can never post it (backlog 4e87172f).
+        .route(
+            "/api/ledger/financial-facts/retire-unpostable",
+            axum::routing::post(retire_unpostable_handler),
+        )
         .route(
             "/api/ledger/bank-settlements",
             get(list_bank_settlements).post(create_bank_settlement),

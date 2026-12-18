@@ -7,8 +7,8 @@
 # WHY IT EXISTS (backlog 01d3a701, David asked for the pair 2026-09-22).
 # Two tenant branches were built, merged, conflict-resolved and verified
 # PASS by `boss tenant check`, and the only way to land the merge on
-# tenant main — what seed-tenant.sh reads at every services-container
-# start — was a human typing `git push`. The pod door refused it,
+# tenant main — what publish-tenant puts into the live registries —
+# was a human typing `git push`. The pod door refused it,
 # correctly, as a merge without review. The merge is mechanical once a
 # check decides it; the APPROVAL is the human's. So this is design
 # 17835005's shape (David, 2026-09-21: "a rendered plan hash, signed
@@ -237,7 +237,10 @@ render() {
     printf '%s\n' "$check"
     echo
     echo "== what reaches the live registries =="
-    echo "seed-tenant.sh publishes tenant.toml and seeds/ from $REF at every services-container start:"
+    # A start publishes only into a database never stamped (tenant-launch.sh
+    # tenant_publish_wanted); until backlog f16dabc4 this promised every start.
+    echo "This merge publishes nothing, and an instance that has published once does not publish $REF when it starts."
+    echo "These changes to tenant.toml and seeds/ reach its live registries through an approved publish-tenant request:"
     diffstat_of -- tenant.toml seeds
     echo
     echo "== other files =="

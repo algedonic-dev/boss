@@ -214,7 +214,7 @@ view_git() {
 # Prints one line saying what it did; returns 0 when the view's HEAD is
 # the converged checkout's.
 refresh_view() {
-    local runas want have got err owner_uid
+    local runas want err owner_uid
     umask 022
     runas="$(source_runas)" || { say "refresh-view FAILED — cannot read who owns $SRC"; return 1; }
     # shellcheck disable=SC2086
@@ -236,6 +236,25 @@ refresh_view() {
         || { say "refresh-view REFUSED — $VIEW is owned by uid ${owner_uid:-unknown}, not this uid ($(id -u))"; return 1; }
     chmod 0755 -- "$VIEW" 2>/dev/null || true
 
+    # ONE REFRESH AT A TIME (79c1ca1b). The converge's `ensure` and the
+    # runner's every-minute verify-tick both follow the checkout here, and
+    # a merge is when both have work: the second git met the first one's
+    # index.lock and the converge was red. The wait has the fetch's own
+    # bound. The lock is root's alone, 0600: the account reads this .git,
+    # and flock(2) asks only for an open descriptor. No child keeps it.
+    local lock="$VIEW/.git/boss-refresh.lock" rc=0
+    (umask 077 && : >>"$lock") 2>/dev/null && exec 9>>"$lock" \
+        || { say "refresh-view FAILED — could not open $lock"; return 1; }
+    flock -w "${PROBE_FETCH_TIMEOUT:-300}" 9 \
+        || { say "refresh-view FAILED — another refresh held $lock for ${PROBE_FETCH_TIMEOUT:-300} s"; return 1; }
+    move_view "$runas" "$want" 9>&- || rc=$?
+    exec 9>&-
+    return "$rc"
+}
+
+# refresh_view's second half, under its lock.
+move_view() { # <the words that run as the checkout's owner> <its HEAD>
+    local runas="$1" want="$2" have got err
     # `none` for a view just made: a word no commit name can equal.
     have="$(view_git rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null || echo none)"
     if [ "$have" = "$want" ]; then
@@ -636,10 +655,12 @@ ensure() {
     # facts, and the line below says which one stops probes: STOPPED is
     # what a tick decides — the view made current, then the verify — and
     # those two run here exactly as a tick runs them.
-    local view_ok=1
+    local view_ok=1 view_line
     prepare || prep_why="$WHY"
     for r in "${NOT_REPAIRED[@]}"; do prep_why="${prep_why:+$prep_why; }$r"; done
-    refresh_view || view_ok=0
+    umask 022
+    view_line="$(refresh_view)" || view_ok=0
+    [ -z "$view_line" ] || printf '%s\n' "$view_line"
     if [ "$view_ok" -eq 1 ] && verify_now; then
         verified=1
         run_summary_field probe_account_id "uid=$V_UID gid=$V_GID groups=$V_GROUPS shell=$V_SHELL"
@@ -650,7 +671,7 @@ ensure() {
             run_summary_note "$ME: NOT REPAIRED — $prep_why"
         fi
     else
-        [ "$view_ok" -eq 1 ] || WHY="the probe's view at $VIEW could not be made current (see the line above)"
+        [ "$view_ok" -eq 1 ] || WHY="the probe's view at $VIEW could not be made current: $(printf '%s' "${view_line#"$ME: "}" | tr '\n' ' ' | cut -c1-400)"
         # The converge's own cause leads: it is usually why verify failed.
         [ -z "$prep_why" ] || WHY="$prep_why (and the account does not verify: $WHY)"
         echo "$ME: NOT VERIFIED — $WHY" >&2

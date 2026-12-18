@@ -786,6 +786,65 @@ pub(super) async fn supersede_fact_handler(
     .into_response()
 }
 
+// --- retire a fact that has no row ----------------------------------------
+
+/// `POST /api/ledger/financial-facts/retire-unpostable` (backlog
+/// 4e87172f): retire a fact the log projects when no row holds it and
+/// the active rules can never post it, on the supersede door's Update
+/// grant. The judgement and the write are
+/// [`crate::supersede::retire_unpostable`]'s. Behavior:
+///   - 200 with the fact id and the rules' refusal when it retired.
+///   - 409 when a retired row already holds the key (nothing changed),
+///     when a live row holds it (the supersede door's), when the rules
+///     post it, and when their refusal does not prove "never": no rule
+///     published yet, a category or account to declare, or an integer
+///     amount anywhere in the fact (reviews ba72b5a9, f719f092).
+///   - 404 when the log holds no such event; 422 when the event projects
+///     no fact with that key, an earlier event projects it, or a later
+///     one projects it with an amount; 400 on an empty or overlong reason.
+///   - 500 when a read failed: no verdict, nothing written.
+pub(super) async fn retire_unpostable_handler(
+    State(state): State<Arc<LedgerApiState>>,
+    LedgerUpdate(user): LedgerUpdate,
+    Json(body): Json<crate::supersede::RetireUnpostableRequest>,
+) -> Response {
+    use crate::supersede::{RetireOutcome, RetireRefusal};
+    let stamp = super::event_stamp(&state, &user).await;
+    match crate::supersede::retire_unpostable(&state.pool, &body, &stamp).await {
+        Ok(RetireOutcome::Retired {
+            fact_id,
+            cannot_post,
+        }) => Json(serde_json::json!({
+            "fact_id": fact_id,
+            "cannot_post": cannot_post,
+        }))
+        .into_response(),
+        Ok(RetireOutcome::AlreadyRetired { fact_id, reason }) => (
+            StatusCode::CONFLICT,
+            format!("fact {fact_id} already superseded: {reason}"),
+        )
+            .into_response(),
+        Ok(RetireOutcome::Refused(refusal)) => {
+            let status = match refusal {
+                RetireRefusal::EmptyReason | RetireRefusal::ReasonTooLong { .. } => {
+                    StatusCode::BAD_REQUEST
+                }
+                RetireRefusal::NoSuchEvent => StatusCode::NOT_FOUND,
+                RetireRefusal::NotProjected
+                | RetireRefusal::NotFirstEvent { .. }
+                | RetireRefusal::FundedLater { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+                RetireRefusal::RowExists { .. }
+                | RetireRefusal::CanPost
+                | RetireRefusal::NoPostingRule { .. }
+                | RetireRefusal::NotProvenUnpostable { .. }
+                | RetireRefusal::AmountElsewhere { .. } => StatusCode::CONFLICT,
+            };
+            (status, refusal.to_string()).into_response()
+        }
+        Err(e) => ledger_err(e),
+    }
+}
+
 // --- cost-basis sum (read) ------------------------------------------------
 
 /// Body for `POST /api/ledger/financial-facts/sum`. Read-only

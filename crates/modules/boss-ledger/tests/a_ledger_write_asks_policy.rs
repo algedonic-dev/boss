@@ -105,7 +105,7 @@ fn registry_doors() -> Vec<(Method, &'static str, Resource)> {
 
 /// How many write routes the router serves, at equality: a door added
 /// or removed is a change to this car's sweep that someone must read.
-const WRITE_ROUTES: usize = 30;
+const WRITE_ROUTES: usize = 31;
 
 /// The router's body, from `pub fn router_with(` to its closing brace —
 /// the one function that holds every route since it took both ports,
@@ -127,9 +127,13 @@ fn router_fn() -> &'static str {
 
 /// The doors that change a row already on the books — settle, sweep,
 /// pay, remit, supersede — and so ask Update. Every other door of this
-/// car's ADDS a row and asks Create.
+/// car's ADDS a row and asks Create. The retire door adds a row and asks
+/// Update all the same: it is the supersede door for a fact the log
+/// projects and no row holds, on the supersede door's grant (backlog
+/// 4e87172f, design fcd30538 Q1).
 const UPDATE_DOORS: &[&str] = &[
     "/api/ledger/financial-facts/{id}/supersede",
+    "/api/ledger/financial-facts/retire-unpostable",
     "/api/ledger/bank-settlements/{id}/settle",
     "/api/ledger/bank-settlements/sweep",
     "/api/ledger/tax-filings/{id}/remit",

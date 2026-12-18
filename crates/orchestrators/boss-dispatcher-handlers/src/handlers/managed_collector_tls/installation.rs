@@ -377,14 +377,8 @@ impl FileBoundStore {
     /// The private directory the owner keeps its launch records in, handed
     /// back with the owner so a reader of it holds the installation. A
     /// matching UUID or a copied installation is not enough: the owner's held
-    /// lock must be this installation's own file.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "68e53553 S4: the launch records open this directory once launch_controller moves into this crate"
-        )
-    )]
+    /// lock must be this installation's own file. Its one reader is
+    /// `scope::FileRecords::from_installation` (68e53553 S4).
     pub(crate) async fn metadata_directory(
         &self,
         custody: ServingOwner,

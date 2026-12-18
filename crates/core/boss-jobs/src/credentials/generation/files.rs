@@ -96,7 +96,7 @@ impl super::ClockFact {
     }
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1120,10 +1120,9 @@ mod tests {
                         .unwrap()
                         == closure
                 );
-                assert_eq!(
-                    store.read().unwrap().admissions[&permit].authentication_original["token"],
-                    "synthetic-old-original"
-                );
+                let kept = &store.read().unwrap().admissions[&permit].authentication_original;
+                assert_eq!(kept["token_sha256"], hash(b"synthetic-old-original"));
+                assert!(kept.get("token").is_none());
             }
         }
     }
@@ -1744,5 +1743,207 @@ mod tests {
         let closure = authority.closure().await.unwrap();
         closure.validate_bound(&authority.policy()).unwrap();
         assert_eq!(closure.completed_admissions.len(), 2);
+    }
+
+    /// Every file of one broker directory, by name, read as the store reads.
+    fn kept_files(root: &File) -> Vec<(String, String)> {
+        let owner = root.metadata().unwrap().uid();
+        let mut files = Vec::new();
+        let mut directory = rustix::fs::Dir::read_from(root).unwrap();
+        while let Some(entry) = directory.read() {
+            let name = entry.unwrap().file_name().to_str().unwrap().to_owned();
+            if !matches!(name.as_str(), "." | "..") {
+                let bytes = read(root, &name, owner).unwrap();
+                files.push((name, String::from_utf8(bytes).unwrap()));
+            }
+        }
+        files
+    }
+
+    /// David, 2026-12-16 (68e53553): a raw service-account token is never kept,
+    /// only its fingerprint. Every change retains one more whole snapshot, so
+    /// the claim is judged on every file the directory holds after a full
+    /// collection and a successor's recovery, not on the current state alone.
+    #[tokio::test]
+    async fn a_raw_service_account_token_never_reaches_the_broker_directory() {
+        use crate::credentials::generation::GenerationAuthority;
+        let (retained, authority, _, launch, token) =
+            collector_launch("generation-token-fingerprint").await;
+        let reader = Uuid::new_v4();
+        authority
+            .admit(
+                launch,
+                reader,
+                json!({"invocation":reader,"token":token,"plan":{"workspace":"original"}}),
+            )
+            .await
+            .unwrap();
+        let kept = retained.read().unwrap().admissions[&reader]
+            .authentication_original
+            .clone();
+        assert_eq!(
+            kept["original"],
+            json!({"invocation":reader,"token_sha256":hash(token.as_bytes()),
+                "plan":{"workspace":"original"}}),
+            "the token becomes its fingerprint and nothing else is lost"
+        );
+        authority.begin(launch, reader, reader).await.unwrap();
+        authority
+            .finish(reader, json!({"invocation":reader,"body_finished":true}))
+            .await
+            .unwrap();
+        drop(authority);
+        let root = retained.root.try_clone().unwrap();
+        retained.recover_closed().unwrap();
+        let files = kept_files(&root);
+
+        let signature = token.rsplit('.').next().unwrap();
+        assert!(signature.len() > 40, "a real signature is searched for");
+        assert!(
+            files.iter().all(|(_, text)| !text.contains(signature)),
+            "a file keeps the raw token: {:?}",
+            files
+                .iter()
+                .filter(|(_, text)| text.contains(signature))
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        );
+        let fingerprint = hash(token.as_bytes());
+        let snapshots = files
+            .iter()
+            .filter(|(name, text)| name.starts_with("snapshot-") && text.contains(&fingerprint))
+            .count();
+        assert_eq!(snapshots, 4, "admitted, begun, finished and closed");
+    }
+
+    /// The caller hands the authority its whole original. A token restated
+    /// where no one looks for it is refused before anything is written, and so
+    /// is a fingerprint the caller computed for itself.
+    #[tokio::test]
+    async fn an_original_that_restates_its_token_elsewhere_is_refused_unwritten() {
+        use crate::credentials::{broker_stage::tests as signed, generation::GenerationAuthority};
+        use base64::Engine;
+        let (retained, authority, _, launch, token) =
+            collector_launch("generation-token-restated").await;
+        let signature = token.rsplit('.').next().unwrap().to_owned();
+        let before = kept_files(&retained.root);
+        for (case, extra) in [
+            (
+                "a header",
+                json!({"authorization":format!("Bearer {token}")}),
+            ),
+            ("a nested list", json!([{"deep":[token]}])),
+            ("the signature alone", json!({"part":signature})),
+            ("a field name", json!({(token.clone()):true})),
+            ("a token that is no text", json!({"token":[token]})),
+            ("a claimed fingerprint", json!({"token_sha256":"0"})),
+        ] {
+            let permit = Uuid::new_v4();
+            assert_eq!(
+                authority
+                    .admit(
+                        launch,
+                        permit,
+                        json!({"invocation":permit,"token":token,"before":extra})
+                    )
+                    .await,
+                Err(Refused),
+                "{case}"
+            );
+            assert!(
+                kept_files(&retained.root) == before,
+                "{case} wrote something"
+            );
+        }
+        // Verification trims, so padding is accepted there. Kept as given it
+        // hid the signature from the search and gave a fingerprint no other
+        // reader of the token would compute (review 381bee12 F1). The signature
+        // alone is restated, so only the padding rule can refuse these.
+        for (case, padded) in [
+            ("a trailing newline", format!("{token}\n")),
+            ("a trailing space", format!("{token} ")),
+            ("a leading newline", format!("\n{token}")),
+            ("a leading tab", format!("\t{token}")),
+            ("padding on both sides", format!(" {token}\r\n")),
+        ] {
+            for (shape, extra) in [
+                ("alone", json!({"pod":"original"})),
+                ("beside its signature", json!({"part":signature})),
+                (
+                    "beside its header",
+                    json!({"authorization":format!("Bearer {token}")}),
+                ),
+            ] {
+                let permit = Uuid::new_v4();
+                assert_eq!(
+                    authority
+                        .admit(
+                            launch,
+                            permit,
+                            json!({"invocation":permit,"token":padded,"before":extra})
+                        )
+                        .await,
+                    Err(Refused),
+                    "{case}, {shape}"
+                );
+                assert!(
+                    kept_files(&retained.root) == before,
+                    "{case}, {shape}, wrote something"
+                );
+            }
+        }
+        // Another service-account token under any other name is a raw token too
+        // (review 381bee12 F2).
+        let now = super::super::ClockFact::authentication_wall()
+            .unwrap()
+            .unix_seconds;
+        let other = signed::stranger().sign(&signed::claims_at(now));
+        for (case, extra) in [
+            (
+                "another token in a header",
+                json!({"authorization":format!("Bearer {other}")}),
+            ),
+            ("another token in a nested list", json!([{"deep":[other]}])),
+            ("another token as a field name", json!({(other.clone()):1})),
+            (
+                "another token glued to a word",
+                json!(format!("jwt_{other}")),
+            ),
+            (
+                "another token in text",
+                json!(format!("{{\"t\":\"{other}\"}}")),
+            ),
+        ] {
+            let permit = Uuid::new_v4();
+            assert_eq!(
+                authority
+                    .admit(
+                        launch,
+                        permit,
+                        json!({"invocation":permit,"token":token,"before":extra})
+                    )
+                    .await,
+                Err(Refused),
+                "{case}"
+            );
+            assert!(
+                kept_files(&retained.root) == before,
+                "{case} wrote something"
+            );
+        }
+        // What an observation of the cluster holds: dotted names, and a JSON
+        // body in base64, which opens as a token does and has no dots.
+        let permit = Uuid::new_v4();
+        authority
+            .admit(
+                launch,
+                permit,
+                json!({"invocation":permit,"token":token,"before":{"pod":"original",
+                    "host":"registry.boss.svc.cluster.local:5000","note":"it opens eyJ...",
+                    "body_base64":base64::engine::general_purpose::STANDARD
+                        .encode(br#"{"metadata":{"uid":"original"}}"#)}}),
+            )
+            .await
+            .expect("the same original without the restated token is admitted");
     }
 }

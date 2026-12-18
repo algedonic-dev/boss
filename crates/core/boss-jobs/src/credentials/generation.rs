@@ -196,6 +196,8 @@ pub struct Deletion {
 #[serde(deny_unknown_fields)]
 struct Admission {
     launch: Uuid,
+    /// What the caller authenticated with, its raw token replaced by
+    /// `token_sha256` (`fingerprint_tokens`).
     authentication_original: Value,
     authorization_invocation: Uuid,
     reader: Option<Uuid>,
@@ -355,6 +357,83 @@ impl Closure {
         }
         Ok(())
     }
+}
+/// The authentication original as the broker may keep it: each `token` field
+/// becomes `token_sha256`, and everything beside it stays. A raw
+/// service-account token is never kept, only its fingerprint (David,
+/// 2026-12-16, 68e53553; review d7de930e F3). Every change retains one more
+/// whole snapshot and nothing prunes them, so a token admitted once would
+/// otherwise stay on disk in each.
+///
+/// Refused rather than guessed at: a token that is not text, one with
+/// whitespace around it, a fingerprint the caller states itself, an original
+/// that repeats the token, or the signature that makes it usable, anywhere
+/// else, and one that holds any other signed token under another name. An empty
+/// signature is found in every text, so a token without one is refused too.
+fn fingerprint_tokens(mut original: Value) -> Result<Value, Refused> {
+    let mut tokens = Vec::new();
+    take_tokens(&mut original, &mut tokens)?;
+    if holds_text(&original, &|text| {
+        is_jws_shaped(text)
+            || tokens
+                .iter()
+                .any(|token| text.contains(token.rsplit('.').next().unwrap_or(token)))
+    }) {
+        return Err(Refused);
+    }
+    Ok(original)
+}
+fn take_tokens(value: &mut Value, tokens: &mut Vec<String>) -> Result<(), Refused> {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| take_tokens(item, tokens)),
+        Value::Object(fields) => {
+            if fields.contains_key("token_sha256") {
+                return Err(Refused);
+            }
+            match fields.remove("token") {
+                None => {}
+                // Verification trims, so a padded token is accepted there, but
+                // neither its fingerprint nor the search for its signature
+                // would be the issued token's (review 381bee12 F1).
+                Some(Value::String(token)) if token.trim() == token => {
+                    fields.insert("token_sha256".into(), files::hash(token.as_bytes()).into());
+                    tokens.push(token);
+                }
+                Some(_) => return Err(Refused),
+            }
+            fields
+                .values_mut()
+                .try_for_each(|field| take_tokens(field, tokens))
+        }
+        _ => Ok(()),
+    }
+}
+/// Whether `is` holds of any text in `value`, a field's name included.
+fn holds_text(value: &Value, is: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(known) => is(known),
+        Value::Array(items) => items.iter().any(|item| holds_text(item, is)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, field)| is(name) || holds_text(field, is)),
+        _ => false,
+    }
+}
+/// A compact JWS anywhere in `text`: three base64url parts joined by dots, the
+/// first opening with `eyJ`, base64url of `{"`, as every token Kubernetes
+/// issues does (review 381bee12 F2). The opening alone is no token: a JSON body
+/// in base64 has it too, and an original keeps those. Not
+/// `credential_shape`, which also refuses the hashes an original is made of.
+fn is_jws_shaped(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .any(|word| {
+            word.match_indices("eyJ").any(|(at, _)| {
+                let mut parts = word[at..].split('.');
+                (0..3).all(|_| parts.next().is_some_and(|part| !part.is_empty()))
+            })
+        })
 }
 impl Generation {
     /// Marks that this already admitted group has reached its native effect
@@ -796,6 +875,7 @@ impl Generation {
         {
             return Err(Refused);
         }
+        let authentication_original = fingerprint_tokens(authentication_original)?;
         self.accepted_policy = Some(policy);
         self.last_authentication_clock = Some(clock);
         self.admissions.insert(
@@ -988,6 +1068,35 @@ pub(super) mod tests {
         let decoded: Closure = serde_json::from_value(legacy.clone()).unwrap();
         decoded.validate_bound(&policy()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+    }
+
+    #[test]
+    fn an_authentication_original_keeps_a_fingerprint_and_never_a_token() {
+        let kept = fingerprint_tokens(json!({"original":{"token":"a.b.sig","expires":600,
+            "before":[{"token":"c.d.other"},null]}}));
+        let expected = json!({"original":{"token_sha256":files::hash(b"a.b.sig"),"expires":600,
+            "before":[{"token_sha256":files::hash(b"c.d.other")},null]}});
+        assert_eq!(kept, Ok(expected));
+        let plain = json!({"invocation":"one","path":"token","host":"a.b.c","cut":"eyJ...",
+            "body_base64":"eyJhIjoxfQ=="});
+        assert_eq!(fingerprint_tokens(plain.clone()), Ok(plain));
+        for refused in [
+            json!({"token":""}),
+            json!({"token":"a.b."}),
+            json!({"token":null}),
+            json!({"token":{"raw":"a.b.sig"}}),
+            json!({"token":"a.b.sig","deep":[{"sig":1}]}),
+            json!({"token":"a.b.sig\n"}),
+            json!({"token":" a.b.sig"}),
+            json!({"authorization":"Bearer eyJh.b.sig"}),
+            json!([{"eyJh.b.sig":1}]),
+        ] {
+            assert_eq!(
+                fingerprint_tokens(refused.clone()),
+                Err(Refused),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

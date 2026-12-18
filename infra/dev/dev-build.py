@@ -169,14 +169,43 @@ def security_matches(actual, expected):
     return type(actual) is type(expected) and actual == expected
 
 
-def worker_environment():
+def worker_environment(private=True):
     return [{"name": k, "value": v} for k, v in (
         ("HOME", "/workspace/home"), ("CARGO_HOME", "/workspace/cargo"),
         ("CARGO_TARGET_DIR", "/workspace/target"), ("RUSTUP_HOME", "/usr/local/rustup"),
-        ("CARGO_BUILD_JOBS", "4"), ("TMPDIR", "/workspace/tmp"),
+        ("CARGO_BUILD_JOBS", "4"), ("TMPDIR", "/tmp" if private else "/workspace/tmp"),
         ("PATH", "/workspace/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"),
         ("BUN_INSTALL_CACHE_DIR", "/workspace/home/bun-cache"),
         ("WT_TARGET_ROOT", "/workspace/cache"), ("WT_SEED", "/workspace/no-seed"))]
+
+
+# THE WORKER'S /tmp HAS TWO FORMS, AND THE BOOTSTRAP DECIDES WHICH (review
+# 7fe93840 on car 909a8593, 2026-11-30). The private form mounts the
+# bootstrap's own /workspace/tmp as /tmp, never a volume root (backlog
+# a6d995ae; the reason is at the bootstrap in worker_job), so it is safe
+# only under a bootstrap that sets that directory's mode: one whose text
+# carries this line, as a whole line. Every other admitted bootstrap
+# launched the earlier form, an emptyDir at /tmp and a TMPDIR under the
+# volume root, and a Job under one is recognised in that form alone. The
+# mounts, environment and volumes follow from the text, so neither form can
+# be declared under the other's bootstrap; what makes a text trustworthy is
+# still its digest in ADMITTED_WORKER_BOOTSTRAPS. Nothing launches the
+# earlier form: it may go with the last digest that does not carry the line.
+PRIVATE_TMP_MODE = "chmod 00700 /workspace/tmp"
+
+
+def private_tmp(bootstrap):
+    return isinstance(bootstrap, str) and PRIVATE_TMP_MODE in bootstrap.split("\n")
+
+
+def worker_mounts(private=True):
+    return [{"name": "workspace", "mountPath": "/workspace"},
+            {"name": "workspace", "mountPath": "/tmp", "subPath": "tmp"} if private
+            else {"name": "worker-tmp", "mountPath": "/tmp"}]
+
+
+def worker_tmp_volumes(private=True):
+    return [] if private else [{"name": "worker-tmp", "emptyDir": {"sizeLimit": "2Gi"}}]
 
 
 def postgres_container(image):
@@ -230,6 +259,8 @@ ADMITTED_WORKER_BOOTSTRAPS = frozenset({
     "3b1b901a9352a960602e7cbf9d2860f405e205a7ba0f5e049a9c8a26d1033194",
     # Backlog 12369ed7 (2026-10-22): the trunk fetch and the g-s clear.
     "d2291037c05b8824c9434cb5ca9f03899f12245172fa1751e802f0cd6401c067",
+    # Backlog a6d995ae (2026-11-10): the worker's /tmp made private, 00700.
+    "26dbace7cb909619c381d25e65e0e6e3dd4af6b4847b712323811aa11d272588",
 })
 
 
@@ -352,10 +383,27 @@ def worker_job(name, head, image, forge_url, postgres_image=None, admitted_boots
     #     here: runAsGroup is already the fsGroup, so a new file's group is
     #     1500 either way. It is cleared on the directories this bootstrap
     #     makes, before anything is made inside them.
+    #   - A /tmp WITH NO VOLUME ROOT ABOVE IT (backlog a6d995ae,
+    #     2026-11-10). Every volume root here is the kubelet's: root-owned,
+    #     made group-writable and setgid by fsGroup, never sticky — a live
+    #     worker read /workspace 2775 and its emptyDir /tmp 2777 — and no
+    #     uid this Pod runs as may chmod one. The diagnostic journal
+    #     refuses exactly such an ancestor (boss-cli
+    #     train/diagnostic_journal.rs, private_directory: another account
+    #     could replace it), so with TMPDIR at /workspace/tmp, 37 boss-cli
+    #     train tests failed in every worker (run 902c2d55) while the gate,
+    #     whose /tmp is the image's 1777, was green. The worker mounts
+    #     /workspace/tmp, which this bootstrap makes and owns, as /tmp
+    #     (subPath) and TMPDIR names it, so /tmp's only ancestor is the
+    #     image's /. Its mode is set here rather than left to the runtime's
+    #     umask; five digits, because GNU chmod keeps a directory's setgid
+    #     under four. The consist worker made the same move for the same
+    #     reason (infra/consist-worker/private-tmp.sh).
     bootstrap = r'''set -euo pipefail
 export HOME=/workspace/bootstrap GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 mkdir -p /workspace/bootstrap /workspace/home /workspace/cargo /workspace/target /workspace/cache /workspace/tmp /workspace/bin /workspace/source
 chmod g-s /workspace/bootstrap /workspace/home /workspace/cargo /workspace/target /workspace/cache /workspace/tmp /workspace/bin /workspace/source
+chmod 00700 /workspace/tmp
 git -c core.hooksPath=/dev/null init -q /workspace/source
 cd /workspace/source
 forge_fetch() { git -c http.followRedirects=false -c core.hooksPath=/dev/null -c credential.helper= -c 'credential.helper=!f() { printf "username=x-access-token\npassword="; cat /bootstrap-forge/token; printf "\n"; }; f' fetch --no-tags -- "$forge" "$@"; }
@@ -377,14 +425,14 @@ ln -s /workspace/source/infra/dev/wt-web /workspace/bin/wt-web
         if not isinstance(admitted_bootstrap, str) or hashlib.sha256(admitted_bootstrap.encode()).hexdigest() not in ADMITTED_WORKER_BOOTSTRAPS:
             raise ValueError("worker bootstrap is not one this controller admits")
         bootstrap = admitted_bootstrap
+    private = private_tmp(bootstrap)
     worker = {"name": "worker", "image": image, "imagePullPolicy": "IfNotPresent",
               "command": ["/bin/sleep", "infinity"], "workingDir": "/workspace/source",
               "securityContext": security(),
-              "env": worker_environment(),
+              "env": worker_environment(private),
               "resources": {"requests": {"cpu": "2", "memory": "4Gi"},
                             "limits": {"cpu": "4", "memory": "16Gi"}},
-              "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"},
-                               {"name": "worker-tmp", "mountPath": "/tmp"}]}
+              "volumeMounts": worker_mounts(private)}
     init = {"name": "published-bootstrap", "image": image, "imagePullPolicy": "IfNotPresent",
             "command": ["/bin/bash", "-c", bootstrap, "bootstrap", head, forge_url],
             "securityContext": security(),
@@ -406,8 +454,7 @@ ln -s /workspace/source/infra/dev/wt-web /workspace/bin/wt-web
            "containers": [worker, postgres_container(postgres_image)], "initContainers": [init],
            "volumes": [{"name": "workspace", "persistentVolumeClaim": {"claimName": name}},
                        {"name": "forge-read", "secret": {"secretName": "forge-read", "defaultMode": 0o440}},
-                       *postgres_volumes(),
-                       {"name": "worker-tmp", "emptyDir": {"sizeLimit": "2Gi"}}],
+                       *postgres_volumes(), *worker_tmp_volumes(private)],
            "imagePullSecrets": [{"name": "forgejo-registry"}]}
     return {"apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"name": name, "namespace": "boss-dev", "labels": labels},
@@ -478,18 +525,22 @@ def worker_error(job):
             return "worker security context changed"
         if worker.get("command") != ["/bin/sleep", "infinity"] or worker.get("args") or worker.get("workingDir") != "/workspace/source":
             return "worker startup changed"
-        if worker["volumeMounts"] != [{"name": "workspace", "mountPath": "/workspace"}, {"name": "worker-tmp", "mountPath": "/tmp"}]:
+        command = pod["initContainers"][0].get("command", [])
+        if len(command) != 6:
+            return "bootstrap is not the fixed init"
+        private = private_tmp(command[2])
+        if worker["volumeMounts"] != worker_mounts(private):
             return "worker mount crosses control boundary"
-        if worker["env"] != worker_environment():
+        if worker["env"] != worker_environment(private):
             return "worker inherits undeclared environment"
         if any("valueFrom" in e for e in worker["env"]) or worker.get("envFrom"):
             return "worker environment reads another resource"
         volumes = pod["volumes"]
-        if len(volumes) != 7 or volumes[0] != {"name": "workspace", "persistentVolumeClaim": {"claimName": job["metadata"]["name"]}}:
+        if len(volumes) != 6 + len(worker_tmp_volumes(private)) or volumes[0] != {"name": "workspace", "persistentVolumeClaim": {"claimName": job["metadata"]["name"]}}:
             return "worker storage is not private"
         if volumes[1] != {"name": "forge-read", "secret": {"secretName": "forge-read", "defaultMode": 0o440}}:
             return "bootstrap credential changed"
-        if volumes[2:6] != postgres_volumes() or volumes[6] != {"name": "worker-tmp", "emptyDir": {"sizeLimit": "2Gi"}}:
+        if volumes[2:] != postgres_volumes() + worker_tmp_volumes(private):
             return "test database mounts changed"
         postgres = pod["containers"][1]
         if postgres.get("command"):
@@ -497,9 +548,6 @@ def worker_error(job):
         if not declared_matches(postgres, postgres_container(postgres["image"])):
             return "test database carries unexpected authority"
         init = pod["initContainers"][0]
-        command = init.get("command", [])
-        if len(command) != 6:
-            return "bootstrap is not the fixed init"
         expected = worker_job(job["metadata"]["name"], command[4], worker["image"], command[5], postgres["image"], command[2])
         expected_init = expected["spec"]["template"]["spec"]["initContainers"][0]
         if not declared_matches(init, expected_init) or init.get("envFrom") or init.get("args"):

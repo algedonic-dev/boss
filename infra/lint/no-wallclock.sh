@@ -403,6 +403,17 @@ HANDLER_CLOCK_ALLOWED=(
   # the fresh native invocation window. Private originals only, never a packet
   # or audit stamp. A replayed firing cannot prove the endpoint is serving NOW.
   "$HANDLERS_SRC/handlers/managed_collector_tls/observer/evidence.rs"
+  # The source-only launch broker moved here from boss-cli (68e53553).
+  # The private collection operation rejects a caller whose signed grant
+  # has expired before or during the metadata reads.
+  "$HANDLERS_SRC/launch_controller/managed_cache/collection.rs"
+  # IPC admission checks the caller against the token's actual lifetime.
+  "$HANDLERS_SRC/launch_controller/managed_cache/ipc.rs"
+  # Scope resolution may finish after its caller's signed grant expires.
+  "$HANDLERS_SRC/launch_controller/managed_cache/scope.rs"
+  # The issuer checks real token expiry. The private cache records when
+  # the actual provider refresh began and returned.
+  "$HANDLERS_SRC/launch_controller/managed_cache/verification.rs"
 )
 handler_allow_used=""
 

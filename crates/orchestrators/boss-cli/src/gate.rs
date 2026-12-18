@@ -1907,6 +1907,14 @@ pub struct ParkIntent {
     /// closes `backlog_item` (backlog a994f533). Rides BESIDE an item
     /// answer, never as one.
     pub also_answers: Vec<String>,
+    /// Each bundle member this car deliberately LEAVES open, with why —
+    /// `--park-bundle-leaves '<member>|<reason>'`, repeatable (design
+    /// 8d6eff86 D1, backlog 3347506e). Stamped as
+    /// [`boss_jobs::item_bundle::PARK_BUNDLE_LEAVES`], a list of
+    /// `{member, reason}`, which the auto-park handler writes onto the
+    /// car as `bundle_leaves`; the closure judgement counts a left member
+    /// as accounted for. A leave closes nothing.
+    pub bundle_leaves: Vec<String>,
     pub probe: Option<String>,
     pub expect: Option<String>,
     pub proof_event: Option<String>,
@@ -1965,6 +1973,9 @@ pub use boss_jobs::car::{
     PARK_ALSO_ANSWERS, PARK_BACKLOG_ITEM, PARK_BOARDS_AFTER, PARK_EXCLUDES, PARK_SUMMARY,
     PARK_TEST, PARK_VERIFIED,
 };
+/// The gate-run key `--park-bundle-leaves` stamps; auto-park copies it to
+/// the car's `bundle_leaves` (design 8d6eff86 D1, backlog 3347506e).
+pub use boss_jobs::item_bundle::PARK_BUNDLE_LEAVES;
 
 impl ParkIntent {
     /// True when no `--park-*` flag was given: a plain gate.
@@ -1979,6 +1990,7 @@ impl ParkIntent {
             && self.design.is_none()
             && self.boards_after.is_none()
             && self.also_answers.is_empty()
+            && self.bundle_leaves.is_empty()
             && self.probe.is_none()
             && self.expect.is_none()
             && self.proof_event.is_none()
@@ -2524,7 +2536,61 @@ impl ParkIntent {
                  car's id, or drop the flag."
             );
         }
-        self.require_also_answers_fit()
+        self.require_also_answers_fit()?;
+        self.require_bundle_leaves_fit()
+    }
+
+    /// `--park-bundle-leaves` (design 8d6eff86 D1, backlog 3347506e), each
+    /// '<full member id>|<reason>'. Refused here rather than an hour later
+    /// on a dispatcher run: auto-park re-checks every leave with
+    /// `checked_park_coverage`, which reads only a canonical full id and a
+    /// reason of 1–`WHY_MAX_CHARS` characters. Beside `--park-no-item` a
+    /// leave has no parent to belong to.
+    fn require_bundle_leaves_fit(&self) -> Result<()> {
+        if self.bundle_leaves.is_empty() {
+            return Ok(());
+        }
+        if self.no_item.is_some() {
+            anyhow::bail!(
+                "--park-bundle-leaves beside --park-no-item: a leave is a member of the bundle \
+                 this car's item heads, and --park-no-item names no item. Name the bundle's \
+                 parent with --park-backlog-item."
+            );
+        }
+        let max = boss_jobs::item_bundle::WHY_MAX_CHARS;
+        for (raw, (member, reason)) in self.bundle_leaves.iter().zip(self.leave_entries()) {
+            let full = uuid::Uuid::try_parse(&member)
+                .ok()
+                .filter(|id| id.hyphenated().to_string() == member);
+            if full.is_none() {
+                anyhow::bail!(
+                    "--park-bundle-leaves '{raw}' names no full member id: write \
+                     '<full member id>|<reason>'. Auto-park reads only a canonical full id, so \
+                     a short one would be refused on green, an hour from now."
+                );
+            }
+            if reason.is_empty() || reason.chars().count() > max {
+                anyhow::bail!(
+                    "--park-bundle-leaves '{raw}' needs a reason of 1–{max} characters after \
+                     the '|': why this member stays open is the record the next triage reads \
+                     (design 8d6eff86 D2)."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `--park-bundle-leaves` read as `(member, reason)`, each trimmed, in
+    /// the order given; the first '|' divides them, so a reason may hold
+    /// one. An entry with no '|' reads as a member with no reason.
+    pub fn leave_entries(&self) -> Vec<(String, String)> {
+        self.bundle_leaves
+            .iter()
+            .map(|leave| {
+                let (member, reason) = leave.split_once('|').unwrap_or((leave.as_str(), ""));
+                (member.trim().to_string(), reason.trim().to_string())
+            })
+            .collect()
     }
 
     /// `--park-also-answers` beside the item answer (a994f533). Three
@@ -2710,6 +2776,22 @@ impl ParkIntent {
         if !self.also_answers.is_empty() {
             m.insert(PARK_ALSO_ANSWERS.to_string(), json!(self.also_answers));
         }
+        // A gate that declares the car's members states its leaves too,
+        // an empty list when it leaves none: auto-park copies the leaves
+        // only when this key is stamped, so omitting it let a re-gate
+        // answering every member keep a displaced leave on the car (review
+        // fe7a7ddc on 82cea0a5). No member declared stamps no key, and a
+        // legacy receipt keeps what the car holds.
+        if !self.bundle_leaves.is_empty() || !self.also_answers.is_empty() {
+            // The shape auto-park copies to the car's `bundle_leaves` and
+            // `checked_park_coverage` reads: exactly `member` and `reason`.
+            let leaves: Vec<Value> = self
+                .leave_entries()
+                .into_iter()
+                .map(|(member, reason)| json!({ "member": member, "reason": reason }))
+                .collect();
+            m.insert(PARK_BUNDLE_LEAVES.to_string(), Value::Array(leaves));
+        }
         Value::Object(m)
     }
 
@@ -2733,6 +2815,7 @@ impl ParkIntent {
             PARK_PROOF_EVENT: Value::Null,
             PARK_WAITS_ON: Value::Null,
             PARK_ALSO_ANSWERS: Value::Null,
+            PARK_BUNDLE_LEAVES: Value::Null,
         })
     }
 }
@@ -2827,7 +2910,12 @@ pub fn bundle_closure_refusal(
         .into_iter()
         .map(|(_, id)| id.trim())
         .collect();
-    let findings = bundle_closure_findings(&park.closing_items(design), &named, read);
+    let findings = bundle_closure_findings(
+        &park.closing_items(design),
+        &named,
+        &park.leave_entries(),
+        read,
+    );
     (!findings.is_empty()).then(|| {
         format!(
             "boss gate: REFUSED — this car would close a bundle parent without each member, \
@@ -2836,9 +2924,11 @@ pub fn bundle_closure_refusal(
              (backlog 1674441a: bundle 2ac825b9 left a4710bb8 that way). Name each member this \
              car answers on --park-also-answers beside the parent, and the arrival rule closes \
              it on merge; a member already closed another way rides there too, and the car \
-             records that it answers it. This gate records no leave, so a car that does not \
-             answer every member names the parent with --park-partial-item instead: the \
-             parent and its members stay open for the car that does.",
+             records that it answers it. A member this car deliberately leaves open rides \
+             --park-bundle-leaves '<member>|<reason>' instead (design 8d6eff86 D1): it stays \
+             open with its reason on the car. A car that answers none of them names the parent \
+             with --park-partial-item: the parent and its members stay open for the car that \
+             does.",
             bullets(&findings)
         )
     })
@@ -2855,9 +2945,10 @@ pub fn bundle_closure_refusal(
 pub fn park_bundle_closure_refusal(
     closes: &[(String, &str)],
     named: &[&str],
+    leaves: &[(String, String)],
     read: &std::collections::BTreeMap<String, Value>,
 ) -> Option<String> {
-    let findings = bundle_closure_findings(closes, named, read);
+    let findings = bundle_closure_findings(closes, named, leaves, read);
     (!findings.is_empty()).then(|| {
         format!(
             "boss park: REFUSED — this car would close a bundle parent without each member, \
@@ -2883,16 +2974,23 @@ fn bullets(lines: &[String]) -> String {
 
 /// The pure judgement both doors share: for each item the car closes
 /// (`closes`, with the words that named it), what strands a member.
-/// `named` is every item the car names, closing or not; `read` is the
-/// metadata of each packet read, keyed by its full id.
+/// `named` is every item the car names, closing or not; `leaves` the
+/// members the car deliberately leaves open, `(member, reason)` (design
+/// 8d6eff86 D1, backlog 3347506e); `read` is the metadata of each packet
+/// read, keyed by its full id. Each leave goes to the parent whose bundle
+/// holds it, judged there by `checked_park_coverage` (exactly once, a
+/// reason, a member); one that no closing parent holds is a finding.
 fn bundle_closure_findings(
     closes: &[(String, &str)],
     named: &[&str],
+    leaves: &[(String, String)],
     read: &std::collections::BTreeMap<String, Value>,
 ) -> Vec<String> {
-    use boss_jobs::item_bundle::{BUNDLE, bundled_into, checked_park_coverage, members};
+    use boss_jobs::item_bundle::{BUNDLE, bundled_into, closing_parent_coverage, members};
     let same = |a: &str, b: &str| a == b || (a.len() >= 8 && b.starts_with(a));
     let mut findings = Vec::new();
+    let mut placed = vec![false; leaves.len()];
+    let close_ids: Vec<&str> = closes.iter().map(|(_, id)| *id).collect();
     for (words, id) in closes {
         let Some(md) = read.get(*id) else {
             findings.push(format!(
@@ -2902,18 +3000,14 @@ fn bundle_closure_findings(
             continue;
         };
         if md.get(BUNDLE).is_some() {
-            let answers: Vec<&str> = closes
-                .iter()
-                .map(|(_, other)| *other)
-                .filter(|other| other != id)
-                .collect();
-            if let Err(why) = checked_park_coverage(id, md, Some(&json!(answers)), None) {
+            let held = members(md).unwrap_or_default();
+            if let Err(why) = closing_parent_coverage(id, md, &close_ids, leaves, &mut placed) {
                 let listed = md[BUNDLE]["members"].as_array().map_or(0, Vec::len);
-                let held = members(md).unwrap_or_default();
                 let missing: Vec<&str> = held
                     .iter()
                     .copied()
                     .filter(|m| !closes.iter().any(|(_, c)| c == m))
+                    .filter(|m| !leaves.iter().any(|(left, _)| left == m))
                     .collect();
                 findings.push(if held.len() == listed && !missing.is_empty() {
                     format!(
@@ -2921,6 +3015,10 @@ fn bundle_closure_findings(
                          ({})",
                         missing.join(", ")
                     )
+                } else if held.len() == listed {
+                    // Every member is named, but not as the record allows:
+                    // twice, or left without a reason.
+                    format!("{words} closes bundle parent {id}: {why}")
                 } else {
                     format!(
                         "{words} closes bundle parent {id}, whose record cannot be judged: {why}"
@@ -2935,6 +3033,17 @@ fn bundle_closure_findings(
             findings.push(format!(
                 "{words} is a member of bundle {parent} and still waits on it; close it on the \
                  parent's car: --park-backlog-item {parent} with {id} on --park-also-answers"
+            ));
+        }
+    }
+    // A leave no closing parent holds records a reason against nothing
+    // (D1: the gate "refuses a leave naming a non-member").
+    for ((member, _), placed) in leaves.iter().zip(placed) {
+        if !placed {
+            findings.push(format!(
+                "--park-bundle-leaves {member}: not a member of any bundle parent this car \
+                 closes. A leave names a member of the parent the car closes; this car closes \
+                 none whose bundle holds it."
             ));
         }
     }
@@ -6057,6 +6166,13 @@ pub async fn run(
              `boss gate {branch} --wait`, which attaches."
         );
         return Ok(());
+    }
+
+    // NOR IS A CHANGE WHOSE TESTING INTAKE IS UNFINISHED (79a93644), judged
+    // on the cars read above, whose failed read already refused. After the
+    // attach returns: it is about launching a gate, not following one.
+    if let Some(why) = crate::car::intake_refusal(&open_cars, branch) {
+        bail!("{why}");
     }
 
     // A REUSED PACKET IS STAMPED ALIVE BEFORE ITS LAUNCH (review of car
@@ -9332,6 +9448,7 @@ mod tests {
             design: Some("0524fc95".into()),
             boards_after: Some("a1b2c3d4".into()),
             also_answers: vec!["5994de6d".into()],
+            bundle_leaves: vec!["a4710bb8-0000-4000-8000-000000000002|kept open".into()],
             probe: Some("true".into()),
             expect: Some("x".into()),
             proof_event: Some("a red train".into()),
@@ -10847,8 +10964,12 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             why.contains("--park-partial-item"),
             "names the other arm: {why}"
         );
-        // Review 61b4080b finding 5: no act the gate cannot record.
-        assert!(!why.contains("leave reason"), "no leave advert: {why}");
+        // Review 61b4080b finding 5 asked for no act the gate cannot
+        // record; since 3347506e it records a leave, so the door is named.
+        assert!(
+            why.contains("--park-bundle-leaves"),
+            "names the leave door: {why}"
+        );
 
         // Two members, one answered: the other is named, the answered not.
         let two = json!({ BUNDLE: record(&ids(&[A, B]), "one change", "claude-b", "t") });
@@ -10873,6 +10994,161 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(bundle_closure_refusal(&car(&[A]), None, &read(&unread)).is_some());
         let no_list = json!({ BUNDLE: { "why": "x" } });
         assert!(bundle_closure_refusal(&car(&[]), None, &read(&no_list)).is_some());
+    }
+
+    /// THE LEAVE DOOR (design 8d6eff86 D1, backlog 3347506e). A car that
+    /// closes a bundle's parent accounts for every member exactly once:
+    /// on `--park-also-answers`, closed with it, or on
+    /// `--park-bundle-leaves '<member>|<reason>'`, left open with its
+    /// reason. Until this car the gate passed no leaves to
+    /// `checked_park_coverage`, so a declared leave was refused as an
+    /// unanswered member. The leave rides to the car through the gate-run
+    /// stamp `park_bundle_leaves`, which auto-park already copies onto the
+    /// car as `bundle_leaves` (jobs_auto_park.rs).
+    #[test]
+    fn a_member_left_with_a_reason_lets_its_parent_close() {
+        use boss_jobs::item_bundle::{BUNDLE, PARK_BUNDLE_LEAVES, record};
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const B: &str = "a4710bb8-0000-4000-8000-000000000002";
+        const WHY: &str = "superseded: the parent's diff already covers it";
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let parent = json!({ BUNDLE: record(&ids(&[A, B]), "one change", "claude-b", "t") });
+        let read: std::collections::BTreeMap<String, Value> =
+            [(P.to_string(), parent), (A.to_string(), json!({}))]
+                .into_iter()
+                .collect();
+        let car = |answers: &[&str], leaves: &[&str]| ParkIntent {
+            backlog_item: Some(P.into()),
+            also_answers: ids(answers),
+            bundle_leaves: ids(leaves),
+            ..Default::default()
+        };
+        let left = format!("{B}|{WHY}");
+
+        // A answered, B left with a reason: every member accounted for.
+        let whole = car(&[A], &[&left]);
+        assert_eq!(bundle_closure_refusal(&whole, None, &read), None);
+        assert!(whole.require_item_answer().is_ok());
+        // The leave reaches the gate-run as the list auto-park copies.
+        let patch = whole.metadata_patch();
+        assert_eq!(
+            patch[PARK_BUNDLE_LEAVES],
+            json!([{ "member": B, "reason": WHY }]),
+            "{patch}"
+        );
+        assert!(ParkIntent::clear_patch()[PARK_BUNDLE_LEAVES].is_null());
+        assert!(!whole.is_empty());
+
+        // Leaving B does not answer A: A is still named.
+        let why = bundle_closure_refusal(&car(&[], &[&left]), None, &read).expect("A stranded");
+        assert!(why.contains(A) && !why.contains(&format!("({B}")), "{why}");
+
+        // A member both answered and left is declared twice.
+        assert!(bundle_closure_refusal(&car(&[A, B], &[&left]), None, &read).is_some());
+    }
+
+    /// A FRESH DECLARATION REPLACES THE LEAVES (review fe7a7ddc on car
+    /// 82cea0a5, 2026-12-07). A car parked with B left, re-gated with A
+    /// and B both on `--park-also-answers` and no leave, stamped no
+    /// `park_bundle_leaves` at all; auto-park copies leaves only when the
+    /// key is stamped, so the refresh kept the old leave and the car
+    /// named B as answered AND left, which `boss park` then refuses. A
+    /// gate that declares the car's members says its leaves too: an
+    /// empty list when it leaves none. A gate that declares no member
+    /// stamps no key, so a legacy receipt keeps what the car holds.
+    #[test]
+    fn a_complete_answer_set_stamps_an_empty_leave_list() {
+        use boss_jobs::item_bundle::PARK_BUNDLE_LEAVES;
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const B: &str = "a4710bb8-0000-4000-8000-000000000002";
+        let all_answered = ParkIntent {
+            backlog_item: Some(P.into()),
+            also_answers: vec![A.to_string(), B.to_string()],
+            ..Default::default()
+        };
+        let patch = all_answered.metadata_patch();
+        assert_eq!(patch[PARK_BUNDLE_LEAVES], json!([]), "{patch}");
+
+        // No member declared: no replacement statement, no key.
+        let legacy = ParkIntent {
+            backlog_item: Some(P.into()),
+            ..Default::default()
+        };
+        let patch = legacy.metadata_patch();
+        assert!(patch.get(PARK_BUNDLE_LEAVES).is_none(), "{patch}");
+    }
+
+    /// A leave names a member of a parent THIS car closes (D1: "refuses a
+    /// leave naming a non-member"). One naming an outsider, or beside a
+    /// car that closes no parent (`--park-partial-item`), would record a
+    /// reason against nothing.
+    #[test]
+    fn a_leave_naming_no_member_of_a_closing_parent_is_refused() {
+        use boss_jobs::item_bundle::{BUNDLE, record};
+        const P: &str = "2ac825b9-ea3b-4dea-919d-3124e748f970";
+        const A: &str = "a4710bb8-0000-4000-8000-000000000001";
+        const X: &str = "c0ffee00-0000-4000-8000-000000000009";
+        let parent = json!({ BUNDLE: record(&[A.to_string()], "one change", "claude-b", "t") });
+        let read: std::collections::BTreeMap<String, Value> =
+            [(P.to_string(), parent)].into_iter().collect();
+        let outsider = ParkIntent {
+            backlog_item: Some(P.into()),
+            also_answers: vec![A.into()],
+            bundle_leaves: vec![format!("{X}|not ours")],
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&outsider, None, &read).expect("X is no member");
+        assert!(
+            why.contains(X) && why.contains("--park-bundle-leaves"),
+            "{why}"
+        );
+        let piece = ParkIntent {
+            partial_item: Some(P.into()),
+            bundle_leaves: vec![format!("{A}|later")],
+            ..Default::default()
+        };
+        let why = bundle_closure_refusal(&piece, None, &read).expect("P is not closed");
+        assert!(why.contains(A), "{why}");
+    }
+
+    /// Each leave is one full member id and a reason, both present: the
+    /// auto-park check (`checked_park_coverage`) refuses a short id and a
+    /// blank reason an hour later on a dispatcher run, so the gate
+    /// refuses them before a slot is spent.
+    #[test]
+    fn a_bundle_leave_needs_a_full_member_id_and_a_reason() {
+        const B: &str = "a4710bb8-0000-4000-8000-000000000002";
+        let with = |leave: &str| ParkIntent {
+            backlog_item: Some("2ac825b9-ea3b-4dea-919d-3124e748f970".into()),
+            bundle_leaves: vec![leave.into()],
+            ..Default::default()
+        };
+        assert!(
+            with(&format!("{B}|kept for its own car"))
+                .require_item_answer()
+                .is_ok()
+        );
+        for bad in [
+            B.to_string(),
+            format!("{B}|"),
+            format!("{B}|  "),
+            "a4710bb8|short id".to_string(),
+            "|no member".to_string(),
+        ] {
+            let err = with(&bad)
+                .require_item_answer()
+                .expect_err(&bad)
+                .to_string();
+            assert!(err.contains("--park-bundle-leaves"), "{bad}: {err}");
+        }
+        let none = ParkIntent {
+            no_item: Some("x".into()),
+            bundle_leaves: vec![format!("{B}|why")],
+            ..Default::default()
+        };
+        assert!(none.require_item_answer().is_err(), "beside --park-no-item");
     }
 
     /// REVIEW 61b4080b FINDING 1: every item the car CLOSES is judged, not
@@ -11020,18 +11296,19 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let bundle = json!({ BUNDLE: record(&[A.to_string()], "one change", "claude-b", "t") });
         let closes = [(format!("--backlog-item {P}"), P)];
         let read = |md: Value| [(P.to_string(), md)].into_iter().collect();
-        let why = park_bundle_closure_refusal(&closes, &[P], &read(bundle)).expect("A is stranded");
+        let why =
+            park_bundle_closure_refusal(&closes, &[P], &[], &read(bundle)).expect("A is stranded");
         assert!(why.starts_with("boss park: REFUSED"), "{why}");
         assert!(why.contains(A), "{why}");
         assert!(why.contains(&format!("--backlog-item {P}")), "{why}");
         assert!(why.contains("boss gate"), "points at the gate: {why}");
         assert!(why.contains("--park-partial-item"), "{why}");
         assert_eq!(
-            park_bundle_closure_refusal(&closes, &[P], &read(json!({}))),
+            park_bundle_closure_refusal(&closes, &[P], &[], &read(json!({}))),
             None
         );
         assert!(
-            park_bundle_closure_refusal(&closes, &[P], &Default::default()).is_some(),
+            park_bundle_closure_refusal(&closes, &[P], &[], &Default::default()).is_some(),
             "unread"
         );
     }

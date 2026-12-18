@@ -140,7 +140,11 @@ fn packet(n: usize, kind: &str, owner: &str, status: JobStatus) -> Job {
         opened_at: (n == 0).then(|| "2026-09-20T00:00:01Z".parse().expect("admission stamp")),
         closed_on: (status == JobStatus::Closed)
             .then(|| NaiveDate::from_ymd_opt(2026, 9, 21).expect("day")),
-        metadata: Value::Null,
+        metadata: match n {
+            0 | 3 => serde_json::json!({"opened_by": "agent-brewing"}),
+            2 => serde_json::json!({"opened_by": "agent-brewing-alt"}),
+            _ => Value::Null,
+        },
         ..Job::new(
             kind,
             Subject::new("asset", "FV-1"),
@@ -247,6 +251,29 @@ async fn daily_flow_counts_only_visible_jobs_across_open_and_close_dates() {
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn daily_flow_can_count_one_recorded_filer_within_the_callers_scope() {
+    let app = app().await;
+    let path = "/api/jobs/daily-flow?kind=brew-day&through=2026-09-21&days=2&partition=real";
+    let filtered = format!("{path}&opened_by=agent-brewing");
+    let own = json(&app, &filtered, &brewer()).await;
+    assert_eq!(
+        own["days"],
+        serde_json::json!([
+            {"day":"2026-09-20","filed":1,"closed":0},
+            {"day":"2026-09-21","filed":0,"closed":0}
+        ])
+    );
+    let all = json(&app, &filtered, &operator()).await;
+    assert_eq!(all["days"][0]["filed"], 2);
+    let absent = json(&app, &format!("{path}&opened_by=emp-brewer"), &brewer()).await;
+    assert_eq!(absent["days"][0]["filed"], 0);
+    let (denied, _) = send(&app, &filtered, &guest()).await;
+    assert_eq!(denied, StatusCode::FORBIDDEN);
+    let (blank, _) = send(&app, &format!("{path}&opened_by=%20"), &operator()).await;
+    assert_eq!(blank, StatusCode::BAD_REQUEST);
 }
 
 /// Policy answers before the query is judged: a caller who may read no

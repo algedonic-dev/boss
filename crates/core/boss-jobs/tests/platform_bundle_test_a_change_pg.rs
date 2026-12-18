@@ -42,6 +42,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const KIND: &str = "test-a-change";
+/// The default admission duties the protocol runs before its `test`.
+const DUTIES: usize = 5;
 const RECEIPT: &str = r#"{"head":"c90876d34a8d","mode":"auto","verdict":"green"}"#;
 const SHA: &str = "c90876d34a8d0f1e2d3c4b5a69788796a5b4c3d2";
 
@@ -265,10 +267,49 @@ fn the_protocol_takes_every_verdict_a_gate_can_leave_but_a_withdrawal() {
     assert_eq!(words(KIND, "test"), gate);
 }
 
-/// A change in its testing frame never stands in the gates queue beside
-/// the gate-run that tests it: the gate-run is the one packet there, and
-/// the one that takes a place. Every work step says so, so none can be
-/// added that resolves to the station through the protocol's owner.
+/// THE DUTIES ARE THE DEFAULT'S, NOT NAMESAKES (631e65d8, design 187ab077
+/// D1), as marshal-a-car's are: what each asks and when it runs, held
+/// equal so the two files cannot drift apart (CLAUDE.md §9a).
+#[test]
+fn the_five_duties_are_the_defaults_own_steps_before_the_test() {
+    let default = load_workflows(
+        boss_testing::repo_root()
+            .join("infra/platform/station-protocols/default-station-admission.toml"),
+    )
+    .expect("the staged default parses")
+    .remove(0);
+    let asked = |spec: &WorkflowSpec| -> Vec<Value> {
+        spec.steps
+            .iter()
+            .take(DUTIES)
+            .map(|s| json!([s.title, s.kind, s.ready_when, s.fields]))
+            .collect()
+    };
+    let duties = default.steps.iter().filter(|s| s.terminal.is_none());
+    assert_eq!(duties.count(), DUTIES);
+    assert_eq!(asked(&protocol(KIND)), asked(&default));
+}
+
+/// The intake is the station's own work and stands in its queue: no
+/// gate-run exists yet to stand beside.
+#[test]
+fn every_duty_stands_at_the_gates_station() {
+    let station = gates();
+    for duty in protocol(KIND).steps.iter().take(DUTIES) {
+        assert_eq!(
+            duty.metadata_defaults["at"].as_str(),
+            station.id.as_deref(),
+            "`{}`",
+            duty.title
+        );
+        assert!(duty.metadata_defaults.get("fulfilled_by").is_none());
+    }
+}
+
+/// A change under test never stands in the gates queue beside the
+/// gate-run that tests it: the gate-run is the one packet there, and the
+/// one that takes a place. Every work step after the duties says so, so
+/// none can be added that resolves to the station through the owner.
 #[test]
 fn a_change_under_test_is_not_a_second_packet_in_the_gates_queue() {
     let station = gates();
@@ -279,7 +320,8 @@ fn a_change_under_test_is_not_a_second_packet_in_the_gates_queue() {
     let protocol = protocol(KIND);
     let job = JobId::new();
     let mut judged = 0;
-    for spec in protocol.steps.iter().filter(|s| s.terminal.is_none()) {
+    let work = protocol.steps.iter().filter(|s| s.terminal.is_none());
+    for spec in work.skip(DUTIES) {
         assert_eq!(
             spec.metadata_defaults["fulfilled_by"], "gate-run",
             "`{}` is answered by the gate-run",
@@ -776,6 +818,24 @@ fn red_receipt(checks: &[&str], fails: &[&str], stall_s: u64) -> String {
     .to_string()
 }
 
+/// The duties as a change that passes them all answers them.
+fn admitted() -> [(&'static str, Value); DUTIES] {
+    let found = |disposition: &str| json!({"disposition": disposition, "evidence": "read"});
+    [
+        (
+            "belongs-here",
+            json!({"disposition": "here", "reason": "a pushed branch"}),
+        ),
+        ("find-duplicate", found("unique")),
+        ("check-priority-and-tags", found("present")),
+        ("consider-bundle", found("single")),
+        (
+            "record-return",
+            json!({"disposition": "admit", "reason": "every duty passed"}),
+        ),
+    ]
+}
+
 /// Drive a frame from one gate-run to its outcome, or say where it stood.
 async fn tested(
     repo: &PgJobs,
@@ -784,7 +844,8 @@ async fn tested(
     gate_run: &Value,
 ) -> Result<String, String> {
     let row = protocol(KIND);
-    let answers = answers(gate_run);
+    let mut answers = answers(gate_run);
+    answers.extend(admitted());
     for _ in 0..=row.steps.len() {
         let packet = repo.get_job(&job).await.unwrap().unwrap();
         let mut pinned = row.clone();
