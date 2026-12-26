@@ -35,6 +35,7 @@ use super::*;
 use axum::extract::Path;
 use boss_core::actor::{ActorId, ExecutorKind};
 
+use crate::car_release::review_history_row;
 use crate::car_release::{self, ExecutorRecordReader, ReleaseAsk};
 use crate::port::JobsError;
 
@@ -69,29 +70,6 @@ async fn review_history_rows<R: JobsRepository>(
         .filter(|job| car_release::review_history_member(&job.metadata, car))
         .collect();
     Ok(super::yard::rows_with_steps(jobs, rows).await?)
-}
-
-fn review_history_row(job: &Job, steps: &[Step]) -> serde_json::Value {
-    let metadata = [
-        "packet",
-        "step",
-        "agent",
-        crate::opened_by::OPENED_BY_KEY,
-        car_release::REVIEW_KEY,
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        job.metadata
-            .get(key)
-            .map(|value| (key.into(), value.clone()))
-    })
-    .collect::<serde_json::Map<_, _>>();
-    let building = steps
-        .iter()
-        .find(|step| step.spec_slug.as_deref() == Some(car_release::BUILDING_SLUG))
-        .map(|step| serde_json::json!({"id": step.id, "spec_slug": car_release::BUILDING_SLUG}));
-    serde_json::json!({"id": job.id, "kind": job.kind, "metadata": metadata,
-        "steps": building.into_iter().collect::<Vec<_>>() })
 }
 
 /// Read the reviewer seats excluded from a separately declared release step.
@@ -339,14 +317,14 @@ pub(super) async fn with_release_decisions<R: JobsRepository + 'static, B: Event
         let Ok(car) = packet_value(state, job).await else {
             continue;
         };
-        let run = match car_release::dispatched_reviewer(&car).and_then(parse_job_id) {
+        let run = match car_release::reviewer_of_record(&car).and_then(parse_job_id) {
             None => Err("its review step names no reviewer run".to_string()),
             Some(run_id) => match readable_job(state, user, &scope, &run_id).await {
                 Ok(job) => packet_value(state, job).await,
                 Err(_) => Err("the reviewer's run could not be read".to_string()),
             },
         };
-        let decision = car_release::decision_for(
+        let mut decision = car_release::decision_for(
             &reader,
             &car,
             run.as_ref().map_err(Clone::clone),
@@ -354,13 +332,138 @@ pub(super) async fn with_release_decisions<R: JobsRepository + 'static, B: Event
             &crate::car::stamp(boss_clock_client::wall_now()),
         )
         .await;
-        held.owed = run
-            .as_ref()
-            .ok()
-            .and_then(|run| crate::yard::held_car_owed(&car, run));
+        // What the car is owed reads its reviewer of RECORD, which is the
+        // run above whenever the step names one, and else the run a step
+        // release freed it from (6618b3c6: car 0966b9e0 read no repair).
+        let of_record = match car_release::dispatched_reviewer(&car) {
+            Some(_) => run.ok(),
+            None => reviewer_of_record_as_read(state, user, &scope, &car).await,
+        };
+        let standing = standing_run_as_read(state, user, &scope, &car, of_record.as_ref()).await;
+        held.owed = crate::yard::held_car_owed(&car, standing.as_ref());
+        // The door refuses on the run the step names, so the row says
+        // whose verdict that run hid (backlog 44e257f0).
+        if let (Some(ended), Some(standing), Some(refusal)) =
+            (&of_record, &standing, &mut decision.refusal)
+            && ended["id"] != standing["id"]
+        {
+            refusal.push(' ');
+            refusal.push_str(&car_release::hidden_verdict_note(ended, standing));
+        }
         held.release = Some(decision);
     }
     status
+}
+
+/// The run whose verdict stands on `car`'s review, given its reviewer of
+/// record as read: that run, unless it ended without a verdict, and then
+/// the newest run of the car's review that carries one
+/// ([`car_release::newest_verdict_run`], backlog 44e257f0), or that run
+/// again when none does. `readable` is asked of every run in the history,
+/// because a part of it cannot say which verdict is newest.
+pub(super) async fn standing_review_run<R: JobsRepository>(
+    jobs: &R,
+    car: &serde_json::Value,
+    of_record: &serde_json::Value,
+    readable: impl Fn(&Job, &[Step]) -> bool,
+) -> anyhow::Result<serde_json::Value> {
+    if !car_release::ended_without_verdict(of_record) {
+        return Ok(of_record.clone());
+    }
+    let car_id = car["id"].as_str().unwrap_or_default();
+    let runs = review_history_rows(jobs, car_id)
+        .await?
+        .into_iter()
+        .map(|(job, steps)| {
+            anyhow::ensure!(
+                readable(&job, &steps),
+                "the caller cannot read the whole review history of this car"
+            );
+            Ok(serde_json::to_value(JobDetail::new(job, steps))?)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(car_release::newest_verdict_run(car_id, &runs)
+        .unwrap_or(of_record)
+        .clone())
+}
+
+/// [`standing_review_run`] under this caller's scope; `None` when the
+/// reviewer of record or the history could not be read.
+async fn standing_run_as_read<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    car: &serde_json::Value,
+    of_record: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    standing_review_run(state.jobs.as_ref(), car, of_record?, |job, steps| {
+        packet_readable_reported(state, user, scope, job, steps)
+    })
+    .await
+    .ok()
+}
+
+/// The car's reviewer of record ([`car_release::reviewer_of_record`]) read
+/// under the caller's scope, `None` when it names none or is not readable.
+async fn reviewer_of_record_as_read<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    car: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let run_id = car_release::reviewer_of_record(car).and_then(parse_job_id)?;
+    let job = readable_job(state, user, scope, &run_id).await.ok()?;
+    packet_value(state, job).await.ok()
+}
+
+/// [`crate::yard::held_car_owed`] for a held `car`, on the run whose
+/// verdict stands ([`standing_review_run`]) read under the caller's scope.
+/// A run named and not readable is passed as unread, which the judgement
+/// answers with nothing rather than a first review.
+pub(super) async fn held_car_owed_as_read<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &boss_policy_client::Scope,
+    car: &serde_json::Value,
+) -> Option<crate::yard::HeldCarOwed> {
+    let of_record = reviewer_of_record_as_read(state, user, scope, car).await;
+    let standing = standing_run_as_read(state, user, scope, car, of_record.as_ref()).await;
+    crate::yard::held_car_owed(car, standing.as_ref())
+}
+
+/// The yard's held-car rows with only what each is OWED filled
+/// ([`held_car_owed_as_read`]), for the map's dock count (backlog
+/// 8493ca22): the dock said "21 cars cannot board (21 on an operator's
+/// hold)" while 15 of them were owed a re-review and 3 a repair. Lighter
+/// than [`with_release_decisions`], which also asks the release door.
+/// A car this caller cannot read keeps its row unjudged.
+pub(super) async fn with_owed<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    status: &mut crate::yard::YardStatus,
+) {
+    if status.held_cars.is_empty() {
+        return;
+    }
+    let Ok(scope) = job_read_scope(state, user).await else {
+        return;
+    };
+    for held in status
+        .held_cars
+        .iter_mut()
+        .filter(|h| h.kind == crate::yard::CarHoldKind::Operator)
+    {
+        let Some(car_id) = parse_job_id(&held.car.id) else {
+            continue;
+        };
+        let Ok(job) = readable_job(state, user, &scope, &car_id).await else {
+            continue;
+        };
+        let Ok(car) = packet_value(state, job).await else {
+            continue;
+        };
+        held.owed = held_car_owed_as_read(state, user, &scope, &car).await;
+    }
 }
 
 /// The car's open review step when it names a releaser: the only steps
@@ -411,7 +514,7 @@ async fn reserved_release<'a, R: JobsRepository + 'static, B: EventBus + 'static
     if !is_person(&releaser) {
         return None;
     }
-    let run = match car_release::dispatched_reviewer(&car).and_then(parse_job_id) {
+    let run = match car_release::reviewer_of_record(&car).and_then(parse_job_id) {
         None => Err("its review step names no reviewer run".to_string()),
         Some(id) => match readable_job(state, user, scope, &id).await {
             Ok(run) => packet_value(state, run).await,
@@ -791,7 +894,7 @@ pub(super) async fn transfer_review<R: JobsRepository + 'static, B: EventBus + '
     }
     let run_id = boss_core::job::JobId::from_uuid(ask.review);
     match transfer_write::replay(&steps, run_id) {
-        Ok(Some(receipt)) => return Json(serde_json::json!({"receipt": receipt})).into_response(),
+        Ok(Some(receipt)) => return settled(&state, &car, &actor, receipt).await,
         Ok(None) => {}
         Err(error) => return transfer_error(error),
     }
@@ -831,21 +934,66 @@ pub(super) async fn transfer_review<R: JobsRepository + 'static, B: EventBus + '
         Ok(protocol) => protocol,
         Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
     };
+    let history_readable = |job: &Job, steps: &[Step]| {
+        packet_readable_reported(&state, &user, &read_scope, job, steps)
+    };
     let request = Request {
         car: car.id,
         run: run.id,
         judgement: &judgement,
         protocol: &protocol,
         types: &state.step_registry,
+        history_readable: &history_readable,
     };
     let stamp = state
         .publisher
-        .stamp_with_actor(actor)
+        .stamp_with_actor(actor.clone())
         .await
         .with_partition(car.partition);
     match state.jobs.transfer_car_review_at(&request, &stamp).await {
-        Ok(receipt) => Json(serde_json::json!({"receipt": receipt})).into_response(),
+        Ok(receipt) => settled(&state, &car, &actor, receipt).await,
         Err(error) => transfer_error(error),
+    }
+}
+
+/// What the transfer owes the packet once its two rows have landed: the
+/// readiness pass and the station frames' pass, the two every ordinary
+/// step write runs ([`super::steps::reevaluate_reported`],
+/// [`super::steps::reevaluate_open_frames`]).
+///
+/// WHY (F7 of review 047a657c, backlog 74515a2c). The transfer completes
+/// Review, and its store write promotes Release alone: another step the
+/// pinned protocol readies on that completion stayed pending, and a frame
+/// step waiting on it stayed unwoken, until some later write on the
+/// packet happened to run either pass. A replayed receipt settles too, as
+/// a re-sent step write does (backlog 17bf6f3e): a pass the first answer
+/// lost runs again, and over a settled packet it writes nothing.
+///
+/// A pass that does not complete is answered 500 NAMING THE TRANSFER AS
+/// LANDED, never 200: the rows are written and only the pass is owed.
+async fn settled<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    car: &Job,
+    actor: &ActorId,
+    receipt: serde_json::Value,
+) -> Response {
+    let passes = async {
+        super::steps::reevaluate_reported(state, car, actor).await?;
+        super::steps::reevaluate_open_frames(state, car, actor).await
+    };
+    match passes.await {
+        Ok(()) => Json(serde_json::json!({"receipt": receipt})).into_response(),
+        Err(why) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "the review transfer of car {} LANDED (Review completed, Release ready, \
+                 receipt {receipt}), but the readiness pass after it did not complete: {why}. \
+                 The same transfer sent again replays its receipt and runs the pass again; so \
+                 does any later step write on the car",
+                car.id
+            ),
+        )
+            .into_response(),
     }
 }
 

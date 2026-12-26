@@ -319,6 +319,26 @@ case $kind in
     ;;
 esac
 
+# Read only the billing column again (acbbf67f). The seat and its actor
+# were bound at startup, so a row with a different identity cannot set
+# the running seat's choice. Older rows ask for login by default.
+declared_claude_billing() {
+  awk -v seat="$seat_name" -v actor="$seat_actor" '
+    { sub(/[[:space:]]*#.*/, "") }
+    $1 == seat {
+      matches++
+      if ($2 == "claude" && $3 == actor && NF <= 8) {
+        if (NF < 8 || $8 == "login") mode = "login"
+        if ($8 == "credits") mode = "credits"
+      }
+    }
+    END {
+      if (matches != 1 || mode == "") exit 1
+      print mode
+    }
+  ' "$seats" 2>/dev/null
+}
+
 cli=${FACTORY_CLI:-$kind}
 prompt_file=${FACTORY_PROMPT_FILE:-$seat_prompt}
 log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
@@ -337,6 +357,8 @@ turn_timeout=${FACTORY_TURN_TIMEOUT:-7200}
 sleep_cmd=${FACTORY_SLEEP:-sleep}
 max_turns=${FACTORY_MAX_TURNS:-0}
 session=${FACTORY_CODEX_SESSION:-}
+billing_pause_packet=''
+billing_pause_subject="factory-billing-pause:$seat_name:$actor"
 log_max=${FACTORY_LOG_MAX_BYTES:-10485760}
 log_keep=${FACTORY_LOG_KEEP:-5}
 
@@ -552,12 +574,90 @@ own_session() {
   fi
 }
 
+# A cold pause belongs to the seat supervisor. It has no CLI session id
+# and never uses another conversation's packet, even for the same actor.
+# The exact marker lets a new supervisor adopt the record after a restart.
+find_billing_pause_session() {
+  local registry owner filter body
+  registry=$(boss-api GET /api/agents) || return 1
+  jq_doc_text "$registry" || return 1
+  owner=$(jq -er --arg actor "$actor" '
+    [.data[] | select(.id == $actor or ((.aliases // []) | index($actor)) != null)]
+    | select(length == 1) | .[0].id | strings | select(length > 0)
+  ' <<<"$registry") || return 1
+  filter=$(jq -rn --arg actor "$actor" --arg seat "$seat_name" \
+    '{actor:$actor, billing_pause_seat:$seat} | tojson | @uri') || return 1
+  body=$(boss-api GET "/api/jobs?kind=work-session&status=open&limit=2&metadata=$filter") || return 1
+  jq_doc_text "$body" || return 1
+  jq -er --arg actor "$actor" --arg owner "$owner" --arg seat "$seat_name" --arg subject "$billing_pause_subject" '
+    select((.data | type) == "array" and .total == (.data | length) and .total <= 1
+      and all(.data[]; .kind == "work-session" and .status == "open"
+        and .metadata.actor == $actor and .metadata.billing_pause_seat == $seat
+        and (.metadata.opened_by == $owner or .metadata.opened_by == $actor)
+        and .subject.id == $subject
+        and .metadata.session_id == null
+        and (.id | strings | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))))
+    | .data[0].id // ""
+  ' <<<"$body"
+}
+
+ensure_billing_pause_session() {
+  local id policy host answer
+  resolve_signer && [ "$signer" = "$actor" ] || return 1
+  id=$(find_billing_pause_session) || return 1
+  if [ -n "$id" ]; then
+    billing_pause_packet=$id
+    return 0
+  fi
+  # An empty match alone does not identify the system of record.
+  policy=$(boss-api GET /api/workflows/work-session) || return 1
+  jq_doc_text "$policy" && jq -e '.kind == "work-session" and .status == "active"' \
+    >/dev/null <<<"$policy" || return 1
+  host=$(hostname) || return 1
+  jq -n --arg actor "$actor" --arg host "$host" --arg seat "$seat_name" \
+    --arg subject "$billing_pause_subject" \
+    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{kind:"work-session", status:"open", priority:"standard", tags:[],
+      title:("Billing pause: " + $seat + " on " + $host),
+      subject:{subject_kind:"custom", id:$subject}, owner_id:"",
+      metadata:{actor:$actor, host:$host, started_at:$at, billing_pause_seat:$seat}}' \
+    >"$log.billing-session.json" || return 1
+  # The admission fence holds across overlapping supervisors, even if
+  # both read the subject as free.
+  if ! answer=$(boss-api POST '/api/jobs?if_no_open_subject=true' "$log.billing-session.json"); then
+    say "billing pause session NOT filed for $seat_name: ${answer:0:600}"
+    return 1
+  fi
+  if ! jq_doc_text "$answer" || ! id=$(jq -er '
+      select(.admission == "if-no-open-subject") | .id | strings
+      | select(test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))
+    ' <<<"$answer") || [ "$(find_billing_pause_session)" != "$id" ]; then
+    say "billing pause session for $seat_name could not be confirmed after admission"
+    return 1
+  fi
+  billing_pause_packet=$id
+}
+
+end_billing_pause_session() {
+  local id out
+  [ -n "$billing_pause_packet" ] || return 0
+  id=$billing_pause_packet
+  billing_pause_packet=''
+  if ! resolve_signer || [ "$signer" != "$actor" ] || \
+     [ "$(find_billing_pause_session)" != "$id" ]; then
+    say "billing pause session $id could not be confirmed for closing - left to the clock"
+  elif ! out=$(boss step complete "$id" --step active --field ended=clean 2>&1); then
+    say "billing pause session $id left to the clock: ${out##*$'\n'}"
+  fi
+}
+
 # The end of a claude seat's conversation ends its packet: session-end.sh
 # with the seat's mark taken off, the one end that hook does not keep
 # open. Best-effort, like every write here; a packet this cannot end is
 # ended by the six-hour clock.
 end_session() {
   local why=$1 packet
+  end_billing_pause_session
   [ "$kind" = claude ] && [ -n "$session" ] || return 0
   packet=$(tr -d '[:space:]' <"$BOSS_HOOK_STATE/$session/packet" 2>/dev/null)
   [ -n "$packet" ] || return 0
@@ -598,7 +698,15 @@ note_restart() {
 # to instead (backlog 2d79f0f3; see the header).
 heartbeat() {
   local phase=$1 failed_reason=${2:-} resets_at=${3:-} sid now
-  if ! sid=$(open_session) || [ -z "$sid" ]; then
+  sid=''
+  if [ "$phase" = billing ] && [ -z "$session" ]; then
+    if ensure_billing_pause_session; then
+      sid=$billing_pause_packet
+    fi
+  else
+    sid=$(open_session) || sid=''
+  fi
+  if [ -z "$sid" ]; then
     say "heartbeat ($phase) NOT written: no open work-session for $actor could be read"
     return 0
   fi
@@ -614,12 +722,17 @@ heartbeat() {
   # so does an end beat's outcome (2d79f0f3).
   jq -n --arg at "$now" --arg phase "$phase" --argjson turn "$turn" --arg by "$actor" \
     --arg seat "$seat_name" --arg pull "$pull_outcome" --arg run "$pull_run" \
+    --arg billing "$billing_request" --arg billing_problem "$billing_problem" \
     --argjson conv "$conv_json" --arg failed "$failed_reason" --arg resets_at "$resets_at" \
     '{last_active_at: $at,
       factory_turn: {turn: $turn, phase: $phase, seat: $seat, at: $at, by: ($by + " factory-loop")}}
       | if $pull == "" then . else
           .factory_turn.pull = ({outcome: $pull} + (if $run == "" then {} else {run: $run} end)) end
       | if $conv == null then . else .factory_turn.conversation = $conv end
+      | if $phase == "billing" then
+          .factory_turn.billing = {requested: $billing, held: $billing_problem}
+        elif $billing == "" or $phase == "pull" then . else
+          .factory_turn.billing = {requested: $billing, payer: "unknown"} end
       | if $phase != "end" then .
         elif $failed == "" then .factory_turn.outcome = "clean"
         else del(.last_active_at)
@@ -1186,9 +1299,31 @@ fi
 while :; do
   turn=$((turn + 1))
   rotate_log
-  turn_from=$prompt_file
   pull_outcome=''
   pull_run=''
+  billing_request=''
+  billing_problem=''
+  if [ "$kind" = claude ]; then
+    if ! billing_request=$(declared_claude_billing); then
+      billing_request=invalid
+      billing_problem='billing declaration is invalid or unreadable'
+    elif [ "$billing_request" = credits ]; then
+      billing_problem='credits billing is unavailable for this seat'
+    fi
+    # Resolve before taking work. The login request keeps the existing
+    # Claude invocation and settings. Its actual payer is unobserved.
+    if [ -n "$billing_problem" ]; then
+      say "pass $turn: $billing_problem; no turn for $seat_name, next check in ${pause}s"
+      # Refresh the real conversation's packet if it ended while paused.
+      [ -z "$session" ] || own_session
+      heartbeat billing
+      wait_s=$pause
+      end_pass
+      continue
+    fi
+    end_billing_pause_session
+  fi
+  turn_from=$prompt_file
   if [ "$seat_pull" = next ]; then
     pull_pass
     if [ -z "$turn_from" ]; then

@@ -1374,9 +1374,9 @@ impl AnswerSpec {
 /// required vocabulary, `{branch}`/`{car}`/`{title}` substituted — and
 /// let the fork open the branch `steps` then completes. A rule row
 /// carries one per kind (v4, 1c704bb8).
-struct Route {
-    kind: String,
-    step: String,
+pub struct Route {
+    pub kind: String,
+    pub step: String,
     metadata: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -1415,24 +1415,9 @@ fn parse_routes(args: &[(String, Value)], rule: &str) -> Vec<Route> {
     let Some(Value::String(src)) = arg(args, "route") else {
         return Vec::new();
     };
-    let entries = match serde_json::from_str::<serde_json::Value>(src) {
-        Ok(serde_json::Value::Array(list)) => list,
-        Ok(one @ serde_json::Value::Object(_)) => vec![one],
-        _ => Vec::new(),
-    };
-    let routes: Option<Vec<Route>> = entries
-        .iter()
-        .map(|v| {
-            Some(Route {
-                kind: v.get("kind")?.as_str()?.to_string(),
-                step: v.get("step")?.as_str()?.to_string(),
-                metadata: v.get("metadata")?.as_object()?.clone(),
-            })
-        })
-        .collect();
-    match routes {
-        Some(routes) if !routes.is_empty() => routes,
-        _ => {
+    match parse_route_literal(src) {
+        Some(routes) => routes,
+        None => {
             tracing::warn!(
                 rule = %rule,
                 "route is not a JSON object (or a non-empty array of objects) with \
@@ -1441,6 +1426,27 @@ fn parse_routes(args: &[(String, Value)], rule: &str) -> Vec<Route> {
             Vec::new()
         }
     }
+}
+
+/// Decode the rule's literal route for both invocation and tenant check.
+/// A single object is a list of one. An empty list or a malformed entry
+/// makes the entire literal unreadable.
+pub fn parse_route_literal(src: &str) -> Option<Vec<Route>> {
+    let entries = match serde_json::from_str::<serde_json::Value>(src).ok()? {
+        serde_json::Value::Array(list) if !list.is_empty() => list,
+        one @ serde_json::Value::Object(_) => vec![one],
+        _ => return None,
+    };
+    entries
+        .iter()
+        .map(|v| {
+            Some(Route {
+                kind: v.get("kind")?.as_str()?.to_string(),
+                step: v.get("step")?.as_str()?.to_string(),
+                metadata: v.get("metadata")?.as_object()?.clone(),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn is_open(step: &serde_json::Value) -> bool {
@@ -1835,7 +1841,7 @@ pub(crate) fn failure_alert_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": {

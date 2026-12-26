@@ -191,6 +191,15 @@ pub struct PoolSpec {
     /// API credit balances. An absent reading leaves weekly use unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_weekly_usage: Option<SubscriptionWeeklyUsage>,
+    /// The provider's grant this `credits:` pool observes ([`ProviderGrant`],
+    /// decision ba92070d Q1). Its provider renews it, so the row names no
+    /// reclaimer and no return contract, and nothing here draws or reserves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_grant: Option<ProviderGrant>,
+    /// The last balance reading on a provider grant's pool (fb2592ae).
+    /// Capacity is the grant, and absence means an unread balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit_balance: Option<ApiCreditBalance>,
     /// Where this row's capacity number comes from, in a sentence: the
     /// file, registry or observation that decides it, and for an
     /// `unknown` the reader that does not exist yet (T5 of the station
@@ -214,6 +223,44 @@ pub struct SubscriptionWeeklyUsage {
     pub used_percent: f64,
     pub resets_at: DateTime<Utc>,
     pub read_at: DateTime<Utc>,
+}
+
+/// What a pool observing a provider's API credit is called: `credits:<name>`.
+pub const PROVIDER_CREDIT_PREFIX: &str = "credits:";
+
+/// One grant of API credit a provider makes to one account (decision
+/// ba92070d Q1). The provider's evidence establishes it: a renewal is a
+/// new version of the row, with the new period and new evidence, and a
+/// balance read in the period before says nothing about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderGrant {
+    /// The account it was granted to, by its `account:<provider>:<name>` pool.
+    pub account: String,
+    /// What the provider grants it for: the plan, or a purchase.
+    pub basis: String,
+    pub granted_at: DateTime<Utc>,
+    /// When the provider ends or renews it; what is unspent then is gone.
+    pub expires_at: DateTime<Utc>,
+    /// Where the provider shows the grant, and who or what read it there.
+    /// Never a credential.
+    pub evidence: String,
+}
+
+/// A recorded balance as of `read_at`, with the grant's expiry and the
+/// provenance needed to distinguish a provider reading from an estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiCreditBalance {
+    pub remaining: Quantity,
+    pub expires_at: DateTime<Utc>,
+    pub read_at: DateTime<Utc>,
+    pub source: ApiCreditBalanceSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiCreditBalanceSource {
+    ProviderConsole,
+    RecordedUsage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +300,60 @@ impl PoolSpec {
     /// This exception belongs to replay, never to an authoring door (b1538d2d).
     pub(crate) fn validate_history(&self) -> Result<(), PoolError> {
         self.validate_with_history(true)
+    }
+
+    /// A `credits:` pool and only it observes a provider's grant. No step
+    /// bill can name one ([`ResourceBill::pools`]) and no station reserves
+    /// one (`station_tree::validate_station_tree`), so a balance the
+    /// provider keeps is never held, spent or given back here.
+    fn validate_provider_grant(&self) -> Result<(), PoolError> {
+        let named = self.name.starts_with(PROVIDER_CREDIT_PREFIX);
+        let Some(grant) = &self.provider_grant else {
+            return if named {
+                Err(PoolError::Invalid(format!(
+                    "{} names a provider's credit and no provider_grant says whose",
+                    self.name
+                )))
+            } else {
+                Ok(())
+            };
+        };
+        let usd_stock = self.kind == PoolKind::Stock
+            && self.shape == Some(PoolShape::Stock)
+            && self.unit == "USD"
+            && matches!(self.capacity, PoolCapacity::Configured { .. });
+        if !named || !usd_stock {
+            return Err(PoolError::Invalid(format!(
+                "provider_grant belongs to a {PROVIDER_CREDIT_PREFIX}<name> stock pool of USD, \
+                 configured to the amount granted"
+            )));
+        }
+        if self.reclaimer.is_some() || self.reclaimer_kind.is_some() || self.program.is_some() {
+            return Err(PoolError::Invalid(
+                "a provider renews its own grant: the pool names no reclaimer and no program"
+                    .into(),
+            ));
+        }
+        if !crate::flow_resources::is_account_slot(&grant.account) {
+            return Err(PoolError::Invalid(
+                "provider_grant.account names its account:<provider>:<name> pool".into(),
+            ));
+        }
+        if [&grant.basis, &grant.evidence]
+            .into_iter()
+            .any(|text| text.trim().is_empty() || text.len() > 1024)
+        {
+            return Err(PoolError::Invalid(
+                "provider_grant says its basis and its evidence: each nonempty, at most 1024 bytes"
+                    .into(),
+            ));
+        }
+        if grant.granted_at >= grant.expires_at {
+            return Err(PoolError::Invalid(
+                "provider_grant is granted before it expires".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_with_history(&self, historical: bool) -> Result<(), PoolError> {
@@ -340,12 +441,15 @@ impl PoolSpec {
         match (self.kind, self.reclaimer.as_deref()) {
             (PoolKind::Stock, Some(name)) if !name.trim().is_empty() => (),
             (PoolKind::Flow, None) => (),
+            (PoolKind::Stock, None) if self.provider_grant.is_some() => (),
             _ => {
                 return Err(PoolError::Invalid(
-                    "a stock names its reclaimer; a flow has none".into(),
+                    "a stock names its reclaimer, unless its provider renews it; a flow has none"
+                        .into(),
                 ));
             }
         }
+        self.validate_provider_grant()?;
         if self
             .station
             .as_ref()
@@ -461,6 +565,26 @@ impl PoolSpec {
             {
                 return Err(PoolError::Invalid(
                     "subscription_weekly_usage requires 0 to 100 percent and a read_at within the weekly window before resets_at"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(reading) = &self.api_credit_balance {
+            let (Some(grant), PoolCapacity::Configured { amount }) =
+                (&self.provider_grant, &self.capacity)
+            else {
+                return Err(PoolError::Invalid(
+                    "api_credit_balance is read off a pool that names its provider_grant".into(),
+                ));
+            };
+            if reading.remaining.amount().map_err(PoolError::Invalid)?
+                > amount.amount().map_err(PoolError::Invalid)?
+                || reading.read_at < grant.granted_at
+                || reading.read_at >= reading.expires_at
+                || reading.expires_at != grant.expires_at
+            {
+                return Err(PoolError::Invalid(
+                    "api_credit_balance requires a remaining amount within the grant, a read_at inside its period and the grant's own expires_at"
                         .into(),
                 ));
             }
@@ -686,6 +810,30 @@ pub fn validate_account_draws(pools: &[PoolSpec]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Every active provider grant that names no active account pool, and every
+/// two that record one account's grant on one basis twice, one refusal
+/// each: a credit is somebody's, and is counted once (decision ba92070d Q1).
+pub fn validate_provider_grants(pools: &[PoolSpec]) -> Vec<String> {
+    let active = || pools.iter().filter(|p| p.status == WorkflowStatus::Active);
+    let mut failures = Vec::new();
+    let mut counted = std::collections::BTreeMap::new();
+    for (pool, grant) in active().filter_map(|p| p.provider_grant.as_ref().map(|g| (p, g))) {
+        if !active().any(|p| p.name == grant.account) {
+            failures.push(format!(
+                "pool `{}` observes a grant to `{}`, which no active pool row declares",
+                pool.name, grant.account
+            ));
+        }
+        if let Some(first) = counted.insert((&grant.account, &grant.basis), &pool.name) {
+            failures.push(format!(
+                "pools `{first}` and `{}` both observe the grant `{}` to `{}`; one grant is one pool",
+                pool.name, grant.basis, grant.account
+            ));
+        }
+    }
+    failures
 }
 
 /// Every agent `pool` names whose claims would not move to it, one refusal
@@ -1029,11 +1177,12 @@ pub fn authored_row(given: &serde_json::Value) -> Result<PoolSpec, PoolError> {
     Ok(spec)
 }
 
-/// The seed's four cross-registry lints, judged on a live change rather
+/// The seed's cross-registry lints, judged on a live change rather
 /// than on the tree (backlog f399458f): a pool's `station` names an
 /// active station row ([`validate_pool_stations`]), the station tree
 /// holds ([`crate::station_tree::validate_station_tree`]), no agent has
-/// two accounts ([`validate_account_draws`]), and every
+/// two accounts ([`validate_account_draws`]), every provider grant names a
+/// declared account once ([`validate_provider_grants`]), and every
 /// step bill of the given protocols names an active pool
 /// ([`validate_bill`]). Run on the active pools `before` and `after` the
 /// change, it answers only the failures the change ADDS: a failure the
@@ -1058,6 +1207,7 @@ pub fn registry_change_failures(
             .into_iter()
             .chain(crate::station_tree::validate_station_tree(stations, pools))
             .chain(validate_account_draws(pools))
+            .chain(validate_provider_grants(pools))
             .chain(bills)
             .collect()
     };
@@ -1726,6 +1876,176 @@ mod subscription_weekly_usage_tests {
             assert!(spec.validate().is_err(), "{row}");
             assert!(spec.validate_history().is_err(), "{row}");
         }
+    }
+}
+
+#[cfg(test)]
+mod api_credit_balance_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn stock() -> Value {
+        json!({
+            "name": "credits:example:agent", "version": 1, "status": "active",
+            "unit": "USD", "kind": "stock", "shape": "stock",
+            "capacity": {"state": "configured", "amount": "200"},
+            "provider_grant": {
+                "account": "account:example:agent", "basis": "example plan, one billing cycle",
+                "granted_at": "2026-12-17T00:00:00Z", "expires_at": "2027-01-17T00:00:00Z",
+                "evidence": "the provider's billing page, read by a person"
+            }
+        })
+    }
+
+    fn reading() -> Value {
+        json!({
+            "remaining": "123.45", "expires_at": "2027-01-17T00:00:00Z",
+            "read_at": "2026-12-17T17:00:00Z", "source": "recorded-usage"
+        })
+    }
+
+    fn pool(row: &Value) -> PoolSpec {
+        crate::resource_history::pool(&row.to_string()).expect("read pool")
+    }
+
+    #[test]
+    fn api_credit_balance_survives_pool_history_and_preserves_the_grant() {
+        let mut row = stock();
+        let legacy = pool(&row);
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert!(wire.get("api_credit_balance").is_none());
+        for (remaining, source) in [
+            ("0", "provider-console"),
+            ("123.45", "recorded-usage"),
+            ("200", "provider-console"),
+        ] {
+            row["api_credit_balance"] = reading();
+            row["api_credit_balance"]["remaining"] = json!(remaining);
+            row["api_credit_balance"]["source"] = json!(source);
+            let spec = pool(&row);
+            assert!(spec.validate().is_ok());
+            assert!(spec.validate_history().is_ok());
+            assert_eq!(spec.capacity, legacy.capacity);
+            let wire = serde_json::to_value(&spec).unwrap();
+            assert_eq!(wire["api_credit_balance"], row["api_credit_balance"]);
+        }
+    }
+
+    #[test]
+    fn api_credit_balance_requires_separate_configured_usd_stock() {
+        for (field, value) in [
+            ("unit", json!("GiB")),
+            ("capacity", json!({"state": "unknown"})),
+            ("shape", Value::Null),
+        ] {
+            let mut row = stock();
+            row[field] = value;
+            row["api_credit_balance"] = reading();
+            assert!(pool(&row).validate().is_err(), "{row}");
+        }
+        let mut row = stock();
+        row["name"] = json!("account:example:agent");
+        row["unit"] = json!("slot");
+        row["kind"] = json!("flow");
+        row["shape"] = json!("capacity");
+        row["provider_grant"] = Value::Null;
+        row["api_credit_balance"] = reading();
+        assert!(pool(&row).validate().is_err(), "{row}");
+    }
+
+    #[test]
+    fn api_credit_balance_refuses_an_impossible_amount_or_reading_time() {
+        for (field, value) in [
+            ("remaining", json!("200.000001")),
+            ("read_at", json!("2027-01-17T00:00:00Z")),
+            ("read_at", json!("2027-01-17T00:00:01Z")),
+            // A balance read in the period before, or of another expiry,
+            // says nothing about this grant.
+            ("read_at", json!("2026-12-16T23:59:59Z")),
+            ("expires_at", json!("2027-02-17T00:00:00Z")),
+        ] {
+            let mut row = stock();
+            row["api_credit_balance"] = reading();
+            row["api_credit_balance"][field] = value;
+            let spec = pool(&row);
+            assert!(spec.validate().is_err(), "{row}");
+            assert!(spec.validate_history().is_err(), "{row}");
+        }
+    }
+
+    /// The provider renews the credit, so nothing here reclaims it, returns
+    /// it or reserves it (decision ba92070d Q1).
+    #[test]
+    fn a_provider_grant_is_a_usd_stock_with_no_local_reclaimer() {
+        let spec = pool(&stock());
+        spec.validate()
+            .expect("a provider grant names no reclaimer");
+        spec.validate_history().expect("and replays");
+        let wire = serde_json::to_value(&spec).unwrap();
+        assert_eq!(wire["provider_grant"], stock()["provider_grant"]);
+        for (field, value) in [
+            ("unit", json!("GiB")),
+            ("capacity", json!({"state": "unknown"})),
+            ("shape", Value::Null),
+            ("kind", json!("flow")),
+            ("reclaimer", json!("infra/forge/reap-dead-ci-jobs.sh")),
+            ("reclaimer_kind", json!("maintenance-reap-ci-jobs")),
+            ("program", json!("infra/forge/program.sh")),
+            ("name", json!("budget:example:api")),
+        ] {
+            let mut row = stock();
+            row[field] = value;
+            assert!(pool(&row).validate().is_err(), "{row}");
+        }
+        for (field, value) in [
+            ("account", json!("agent-claude")),
+            ("basis", json!(" ")),
+            ("evidence", json!("")),
+            ("granted_at", json!("2027-01-17T00:00:00Z")),
+        ] {
+            let mut row = stock();
+            row["provider_grant"][field] = value;
+            assert!(pool(&row).validate().is_err(), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_local_stock_still_names_its_reclaimer_and_carries_no_provider_balance() {
+        let mut row = stock();
+        row["name"] = json!("disk:example");
+        row["provider_grant"] = Value::Null;
+        assert!(pool(&row).validate().is_err(), "no reclaimer: {row}");
+        row["reclaimer"] = json!("infra/forge/reap-dead-ci-jobs.sh");
+        assert!(pool(&row).validate().is_ok(), "{row}");
+        row["api_credit_balance"] = reading();
+        assert!(pool(&row).validate().is_err(), "a local stock: {row}");
+        // The name says provider credit, so the row has to say whose.
+        row["name"] = json!("credits:example:agent");
+        row["api_credit_balance"] = Value::Null;
+        assert!(pool(&row).validate().is_err(), "{row}");
+    }
+
+    #[test]
+    fn a_provider_grant_names_a_declared_account_once_per_basis() {
+        let grant = pool(&stock());
+        let account = pool(&json!({
+            "name": "account:example:agent", "version": 1, "status": "active",
+            "unit": "slot", "kind": "flow", "shape": "capacity",
+            "capacity": {"state": "configured", "amount": "3"}
+        }));
+        assert!(validate_provider_grants(&[account.clone(), grant.clone()]).is_empty());
+        let alone = registry_change_failures(&[], std::slice::from_ref(&grant), &[], &[]);
+        assert!(
+            alone.iter().any(|f| f.contains("account:example:agent")),
+            "{alone:?}"
+        );
+        let mut twice = grant.clone();
+        twice.name = "credits:example:agent-again".into();
+        let failures = validate_provider_grants(&[account.clone(), grant.clone(), twice.clone()]);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains(&twice.name), "{failures:?}");
+        twice.status = WorkflowStatus::Retired;
+        assert!(validate_provider_grants(&[account, grant, twice]).is_empty());
     }
 }
 

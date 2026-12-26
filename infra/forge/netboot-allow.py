@@ -25,6 +25,10 @@ PAUSE_SECONDS = 1
 # system of record is away, not what it answered.
 TRANSIENT_CURL = (7, 28, 52, 56)
 TRANSIENT_HTTP = (b"502", b"503", b"504")
+# The shell carries these two excerpts onto the converge packet. A full
+# HTTP body in either would spend the packet budget (0ffc3ca3, A1).
+DIAGNOSTIC_BYTES = 400
+TRUNCATED = b"... [truncated]"
 
 
 class Refusal(ValueError):
@@ -45,6 +49,14 @@ class Tally:
     def __str__(self):
         after = f" after {self.cause}" if self.again else ""
         return f"{self.reads} read(s), {self.again} of them read again{after}"
+
+
+def diagnostic_excerpt(message):
+    encoded = message.encode("utf-8", errors="replace")
+    if len(encoded) <= DIAGNOSTIC_BYTES:
+        return encoded.decode("utf-8")
+    prefix = encoded[:DIAGNOSTIC_BYTES - len(TRUNCATED)].decode("utf-8", errors="ignore")
+    return prefix + TRUNCATED.decode("ascii")
 
 
 def protected(step, *, authored=False):
@@ -143,7 +155,7 @@ def collect(fetch):
 
 
 def http_reader(base, reader, machine_header, before_retry=()):
-    """The host adapter keeps status, identity and its whole refusal.
+    """The host adapter keeps status, identity and bounded refusal details.
 
     The shell's existing secret-header door supplies @file, never a token
     value. No redirect can forward that credential to another host. Each
@@ -176,7 +188,7 @@ def http_reader(base, reader, machine_header, before_retry=()):
                 return read_once(path)
             except Transient as error:
                 if not tally.again:
-                    tally.cause = " ".join(str(error).split())
+                    tally.cause = diagnostic_excerpt(" ".join(str(error).split()))
                     pause_once()
                 if deadline - time.monotonic() <= PAUSE_SECONDS:
                     raise Refusal(f"{error}; no answer within the {DEADLINE_SECONDS} second bound") from error
@@ -210,15 +222,17 @@ def http_reader(base, reader, machine_header, before_retry=()):
             raise Refusal(f"{path}: the bounded system-of-record read could not finish: {type(error).__name__}") from error
         if result.returncode:
             kind = Transient if result.returncode in TRANSIENT_CURL else Refusal
-            raise kind(f"{path}: curl exited {result.returncode}: {result.stderr.decode(errors='replace')}")
+            raise kind(diagnostic_excerpt(
+                f"{path}: curl exited {result.returncode}: {result.stderr.decode(errors='replace')}"))
         body, separator, status = result.stdout.rpartition(b"\n")
         if not separator or not re.fullmatch(rb"2[0-9]{2}", status):
             kind = Transient if status in TRANSIENT_HTTP else Refusal
-            raise kind(f"{path}: HTTP {status.decode(errors='replace')}: {body.decode(errors='replace')}")
+            raise kind(diagnostic_excerpt(
+                f"{path}: HTTP {status.decode(errors='replace')}: {body.decode(errors='replace')}"))
         try:
             return json.loads(body)
         except (ValueError, UnicodeError) as error:
-            raise Refusal(f"{path}: response was not JSON: {body!r}") from error
+            raise Refusal(diagnostic_excerpt(f"{path}: response was not JSON: {body!r}")) from error
 
     return fetch, tally
 

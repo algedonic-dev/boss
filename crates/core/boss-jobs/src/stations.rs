@@ -657,8 +657,9 @@ pub struct StationSpec {
     /// `None` = no limit: the station never stops anyone, whoever feeds
     /// it. `crate::station_feed` counts the feed and GET /api/stations/load
     /// serves it (f8ae2894). The claim transaction checks the feed before
-    /// admitting a new builder or repair (22d20e93). A capacity field, so it changes
-    /// by a car, as `bays` and `allocation` do.
+    /// admitting a new builder or repair (22d20e93). It is the one capacity
+    /// field an exact publication may change (David, 2026-12-17, on
+    /// 2e49ef93); `bays` and `allocation` still change by a car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_limit: Option<i32>,
     /// The stations, by name, whose feed this station's work enters (backlog
@@ -693,6 +694,15 @@ pub struct StationSpec {
     /// absent, as `edges` is; the viability lint refuses 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_recheck_minutes: Option<u32>,
+    /// How long an accepted gate request may wait on a host with no free
+    /// bay before it may move to one that has, in minutes (design ba7d80d1,
+    /// backlog 7fe00359; the choice is [`crate::gate_move::next_move`]'s).
+    /// `None` = a request never moves, as every request did before; the
+    /// gates row declares none until a moved request carries what follows
+    /// it. A build that drops the key when it writes a version writes one
+    /// that moves nothing. Skipped on the wire when absent, as `edges` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_move_after_minutes: Option<u32>,
     /// The line the station's card rail draws, as a Design token code
     /// (`it` draws `--map-line-it`): identity, never state. Declared on the
     /// root and the stations under it; every station below inherits the
@@ -767,6 +777,7 @@ impl StationSpec {
             flow: None,
             still_bound: None,
             empty_recheck_minutes: None,
+            gate_move_after_minutes: None,
             line: None,
             placement: None,
             lens: None,
@@ -1168,16 +1179,7 @@ pub fn gate_publish(
     active: &[StationSpec],
     registered: &[String],
 ) -> Result<(), Vec<crate::station_lint::StationLintError>> {
-    let promoted = StationSpec {
-        status: WorkflowStatus::Active,
-        ..spec.clone()
-    };
-    let after: Vec<StationSpec> = active
-        .iter()
-        .filter(|s| s.name != spec.name)
-        .cloned()
-        .chain(std::iter::once(promoted))
-        .collect();
+    let after = stations_after_publish(spec, active);
     let problems: Vec<_> = crate::station_lint::gate_active(spec)
         .err()
         .unwrap_or_default()
@@ -1208,6 +1210,23 @@ pub fn gate_publish(
     } else {
         Err(problems)
     }
+}
+
+/// Project a station draft as active in the same slot its publication uses.
+pub(crate) fn stations_after_publish(
+    spec: &StationSpec,
+    active: &[StationSpec],
+) -> Vec<StationSpec> {
+    let promoted = StationSpec {
+        status: WorkflowStatus::Active,
+        ..spec.clone()
+    };
+    active
+        .iter()
+        .filter(|row| row.name != spec.name)
+        .cloned()
+        .chain(std::iter::once(promoted))
+        .collect()
 }
 
 /// The owner of the named active workflow in a loaded bundle or registry
@@ -1642,7 +1661,48 @@ pub trait StationRegistry: Send + Sync {
         name: &str,
         actor: &boss_core::actor::ActorId,
         now: DateTime<Utc>,
-    ) -> Result<StationSpec, StationError>;
+    ) -> Result<StationSpec, StationError> {
+        self.publish_draft(name, None, actor, now).await
+    }
+
+    /// With an expected version, publish only that actor's latest draft
+    /// and preserve the incumbent's protected fields during the write.
+    /// Without an incumbent it is a conflict: this route replaces a live
+    /// station and never makes one. Use `None` only for the legacy
+    /// latest-draft publication.
+    ///
+    /// Unjudged against the tree: a door publishes through
+    /// [`Self::publish_draft_judged`].
+    async fn publish_draft(
+        &self,
+        name: &str,
+        expected: Option<i32>,
+        actor: &boss_core::actor::ActorId,
+        now: DateTime<Utc>,
+    ) -> Result<StationSpec, StationError> {
+        self.publish_draft_judged(name, expected, actor, now, &|_, _| Ok(()))
+            .await
+    }
+
+    /// [`Self::publish_draft`], judged against the tree it lands in
+    /// (backlog 2e49ef93): inside the write, under the one lock every
+    /// declared station write takes, the adapter hands `judge` the active
+    /// rows as they stand and as the promotion would leave them.
+    /// `Err(why)` refuses the write as a `Conflict` naming the row and
+    /// `why`, writing nothing. An adapter that cannot hold the tree still
+    /// across its read and its write refuses rather than writing unjudged.
+    async fn publish_draft_judged(
+        &self,
+        _name: &str,
+        _expected: Option<i32>,
+        _actor: &boss_core::actor::ActorId,
+        _now: DateTime<Utc>,
+        _judge: &PromotionJudge<'_>,
+    ) -> Result<StationSpec, StationError> {
+        Err(StationError::Storage(
+            "station adapter cannot publish a selected draft".into(),
+        ))
+    }
 
     /// Flip the active row to retired. Idempotent if already retired
     /// — and silent then too: only a write that touched a row records
@@ -1726,6 +1786,154 @@ pub trait StationRegistry: Send + Sync {
 pub struct LinkedStationVersion {
     pub expected_active_version: i32,
     pub declaration: StationSpec,
+}
+
+fn require_latest_draft(name: &str, expected: i32, newest: i32) -> Result<(), StationError> {
+    if expected > 0 && expected == newest {
+        return Ok(());
+    }
+    Err(StationError::Conflict(format!(
+        "cannot publish station {name} v{expected}: the newest version is v{newest}"
+    )))
+}
+
+fn require_draft_author(
+    name: &str,
+    version: i32,
+    author: Option<&str>,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), StationError> {
+    if author == Some(actor.to_string().as_str()) {
+        return Ok(());
+    }
+    Err(StationError::Conflict(format!(
+        "cannot publish station {name} v{version}: save a draft under your own actor first"
+    )))
+}
+
+/// Judge an exact publication against the active row it replaces, and
+/// return that row's version so the caller retires only the incumbent
+/// this judgment read (2e49ef93).
+///
+/// Every field of [`StationSpec`] is classed here, with no `..`: a new
+/// field does not compile until someone says whether this route may
+/// change it (review 3b655861, F1-F3; the seven-field list this replaced
+/// let the route drop a station's `trust_boundary`). A field that carries
+/// authority or capacity, or might, is PROTECTED: bound by name below,
+/// compared, and changed only by the source route. EDITABLE fields, bound
+/// to `_`, are the queue order, the feed limit (David, 2026-12-17) and
+/// what a page draws.
+///
+/// A station with no active version is refused whole. There is nothing to
+/// keep its fields equal to, and retiring a station first would otherwise
+/// be the way to drop its mark.
+fn checked_station_publish_incumbent(
+    draft: &StationSpec,
+    active: &[StationSpec],
+) -> Result<i32, StationError> {
+    let Some(incumbent) = active.iter().find(|row| row.name == draft.name) else {
+        return Err(StationError::Conflict(format!(
+            "cannot publish station {} v{}: it has no active version to hold its protected \
+             fields to, and exact publication only replaces one",
+            draft.name, draft.version
+        )));
+    };
+    let StationSpec {
+        // The row's own bookkeeping: the lineage, and what publication sets.
+        name: _,
+        version: _,
+        status: _,
+        created_at: _,
+        // Editable: the queue order and the feed limit.
+        discipline: _,
+        feed_limit: _,
+        // Editable: names and drawings, which decide no claim and no route.
+        title: _,
+        rollup_parent: _,
+        floor: _,
+        edges: _,
+        line: _,
+        placement: _,
+        lens: _,
+        // Protected: which station this is, and where it stands.
+        id,
+        parent,
+        kind,
+        mode,
+        // Protected: what enters it, who may claim there, what admits it
+        // and what a route into it waits for.
+        predicate,
+        capability,
+        automaton,
+        admits_with,
+        trust_boundary,
+        // Protected: what it holds, borrows and counts against.
+        bays,
+        capacity,
+        allocation,
+        host_budgets,
+        borrow_limit,
+        feeds,
+        // Protected because they may carry one of the two: a window stops
+        // every pull (`station_claim`), an empty recheck sets the pace of
+        // them, and the marks and the bound are what the queue alarm and
+        // the floor judge the station by.
+        terminal_window_days,
+        empty_recheck_minutes,
+        flow,
+        still_bound,
+        // Protected: with one, an accepted gate request may be withdrawn and
+        // sent to another host.
+        gate_move_after_minutes,
+    } = draft;
+    let changed = [
+        ("id", *id != incumbent.id),
+        ("parent", *parent != incumbent.parent),
+        ("kind", *kind != incumbent.kind),
+        ("mode", *mode != incumbent.mode),
+        ("predicate", *predicate != incumbent.predicate),
+        ("capability", *capability != incumbent.capability),
+        ("automaton", *automaton != incumbent.automaton),
+        ("admits_with", *admits_with != incumbent.admits_with),
+        (
+            "trust_boundary",
+            *trust_boundary != incumbent.trust_boundary,
+        ),
+        ("bays", *bays != incumbent.bays),
+        ("capacity", *capacity != incumbent.capacity),
+        ("allocation", *allocation != incumbent.allocation),
+        ("host_budgets", *host_budgets != incumbent.host_budgets),
+        ("borrow_limit", *borrow_limit != incumbent.borrow_limit),
+        ("feeds", *feeds != incumbent.feeds),
+        (
+            "terminal_window_days",
+            *terminal_window_days != incumbent.terminal_window_days,
+        ),
+        (
+            "empty_recheck_minutes",
+            *empty_recheck_minutes != incumbent.empty_recheck_minutes,
+        ),
+        ("flow", *flow != incumbent.flow),
+        ("still_bound", *still_bound != incumbent.still_bound),
+        (
+            "gate_move_after_minutes",
+            *gate_move_after_minutes != incumbent.gate_move_after_minutes,
+        ),
+    ];
+    let problems: Vec<_> = changed
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(field, _)| crate::station_lint::StationLintError {
+            station: draft.name.clone(),
+            field: field.into(),
+            reason: "exact publication keeps this protected field at its active value".into(),
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(incumbent.version)
+    } else {
+        Err(StationError::Unviable(problems))
+    }
 }
 
 fn validate_linked_pair(changes: &[LinkedStationVersion; 2]) -> Result<(), StationError> {
@@ -1825,7 +2033,27 @@ fn plan_linked_pair(
 /// is what the judge may borrow — the seed's own books and row.
 pub type TreeJudge<'a> = dyn for<'t> Fn(&'t [StationSpec]) -> Result<(), String> + Send + Sync + 'a;
 
-/// The refusal a judged declared write answers with: the row, and what
+/// What a judged promotion asks of the active rows, read under its lock:
+/// the tree before the draft takes its name's place, then the tree after.
+/// It is handed both because its caller names a draft and never holds one.
+pub type PromotionJudge<'a> =
+    dyn for<'t> Fn(&'t [StationSpec], &'t [StationSpec]) -> Result<(), String> + Send + Sync + 'a;
+
+/// Ask `judge` about `draft` taking its name's place in `active`, both
+/// trees in the order the registry reads back ([`row_order`]).
+fn judge_promotion(
+    draft: &StationSpec,
+    active: &[StationSpec],
+    judge: &PromotionJudge<'_>,
+) -> Result<(), StationError> {
+    let mut before = active.to_vec();
+    before.sort_by(row_order);
+    let mut after = stations_after_publish(draft, active);
+    after.sort_by(row_order);
+    judge(&before, &after).map_err(|why| judged_refusal(draft, &why))
+}
+
+/// The refusal a judged write answers with: the row, and what
 /// writing it into the tree as it stands would break.
 fn judged_refusal(spec: &StationSpec, why: &str) -> StationError {
     StationError::Conflict(format!(
@@ -1863,6 +2091,8 @@ pub fn as_declared_stored(mut spec: StationSpec, now: DateTime<Utc>) -> StationS
 
 pub struct InMemoryStations {
     rows: Arc<Mutex<HashMap<(String, i32), StationSpec>>>,
+    // Only read or written with `rows` held, alongside the draft.
+    draft_authors: Mutex<HashMap<(String, i32), String>>,
     /// The automations registry an equipment station's automaton is
     /// judged against at publish (backlog d0cf2cdc) — the double's
     /// stand-in for the `automation_actors` table the Pg adapter reads.
@@ -1885,6 +2115,7 @@ impl InMemoryStations {
     pub fn new() -> Self {
         Self {
             rows: Arc::new(Mutex::new(HashMap::new())),
+            draft_authors: Mutex::new(HashMap::new()),
             automations: None,
             workflows: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
@@ -1968,14 +2199,6 @@ impl InMemoryStations {
 
     fn snapshot(&self) -> Vec<StationSpec> {
         self.rows.lock().unwrap().values().cloned().collect()
-    }
-
-    fn max_version(&self, name: &str) -> Option<i32> {
-        let rows = self.rows.lock().unwrap();
-        rows.keys()
-            .filter(|(n, _)| n == name)
-            .map(|(_, v)| *v)
-            .max()
     }
 }
 
@@ -2089,14 +2312,21 @@ impl StationRegistry for InMemoryStations {
         now: DateTime<Utc>,
     ) -> Result<StationSpec, StationError> {
         window_column(&spec)?;
-        let next = self.max_version(&spec.name).unwrap_or(0) + 1;
-        spec.version = next;
+        let mut rows = self.rows.lock().unwrap();
+        let newest = crate::declared_version::newest(
+            rows.values()
+                .filter(|row| row.name == spec.name)
+                .map(|row| row.version),
+        );
+        spec.version = newest + 1;
         spec.status = WorkflowStatus::Draft;
         spec.created_at = now;
-        self.rows
+        let key = (spec.name.clone(), spec.version);
+        self.draft_authors
             .lock()
-            .unwrap()
-            .insert((spec.name.clone(), spec.version), spec.clone());
+            .map_err(|e| StationError::Storage(e.to_string()))?
+            .insert(key.clone(), actor.to_string());
+        rows.insert(key, spec.clone());
         self.record(crate::events::station_registry_event(
             crate::events::STATION_DRAFT_SAVED,
             actor,
@@ -2105,25 +2335,47 @@ impl StationRegistry for InMemoryStations {
         Ok(spec)
     }
 
-    async fn publish(
+    async fn publish_draft_judged(
         &self,
         name: &str,
+        expected: Option<i32>,
         actor: &boss_core::actor::ActorId,
         _now: DateTime<Utc>,
+        judge: &PromotionJudge<'_>,
     ) -> Result<StationSpec, StationError> {
         // Read the automations registry before taking the station writer
         // mutex; judge the actual promoted draft below (backlog d0cf2cdc).
         let automations = self.automation_ids().await;
         let workflows = self.lock_admission_workflows()?;
         let mut rows = self.rows.lock().unwrap();
+        if let Some(version) = expected {
+            let newest = crate::declared_version::newest(
+                rows.values()
+                    .filter(|row| row.name == name)
+                    .map(|row| row.version),
+            );
+            require_latest_draft(name, version, newest)?;
+        }
         let latest_draft = rows
             .values()
-            .filter(|r| r.name == name && r.status == WorkflowStatus::Draft)
+            .filter(|r| {
+                r.name == name
+                    && r.status == WorkflowStatus::Draft
+                    && expected.is_none_or(|v| r.version == v)
+            })
             .max_by_key(|r| r.version)
             .cloned()
             .ok_or_else(|| {
                 StationError::NotFound(format!("no draft to publish for station: {name}"))
             })?;
+        let key = (latest_draft.name.clone(), latest_draft.version);
+        if let Some(version) = expected {
+            let authors = self
+                .draft_authors
+                .lock()
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+            require_draft_author(name, version, authors.get(&key).map(String::as_str), actor)?;
+        }
 
         // The viability gate, against the row this call actually
         // promotes — not a copy re-read by the caller, which could
@@ -2135,6 +2387,9 @@ impl StationRegistry for InMemoryStations {
             .filter(|r| r.status == WorkflowStatus::Active)
             .cloned()
             .collect();
+        if expected.is_some() {
+            checked_station_publish_incumbent(&latest_draft, &active)?;
+        }
         let registered = if latest_draft.automaton.is_some() {
             automations?
         } else {
@@ -2142,17 +2397,16 @@ impl StationRegistry for InMemoryStations {
         };
         gate_publish(&latest_draft, &active, &registered).map_err(StationError::Unviable)?;
         Self::check_admission(&latest_draft, workflows.as_deref())?;
+        judge_promotion(&latest_draft, &active, judge)?;
 
         for ((n, _), row) in rows.iter_mut() {
             if n == name && row.status == WorkflowStatus::Active {
                 row.status = WorkflowStatus::Retired;
             }
         }
-        let key = (latest_draft.name.clone(), latest_draft.version);
         let row = rows.get_mut(&key).unwrap();
         row.status = WorkflowStatus::Active;
         let promoted = row.clone();
-        drop(rows);
         self.record(crate::events::station_registry_event(
             crate::events::STATION_PUBLISHED,
             actor,
@@ -3345,6 +3599,7 @@ mod pg {
         flow: Option<serde_json::Value>,
         still_bound: Option<serde_json::Value>,
         empty_recheck_minutes: Option<i32>,
+        gate_move_after_minutes: Option<i32>,
         line: Option<String>,
         placement: Option<serde_json::Value>,
         lens: Option<serde_json::Value>,
@@ -3432,6 +3687,14 @@ mod pg {
                 .map_err(|e| {
                     StationError::Storage(format!("stations.empty_recheck_minutes: {e}"))
                 })?,
+            // Refused rather than read as none, by the same rule.
+            gate_move_after_minutes: r
+                .gate_move_after_minutes
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|e| {
+                    StationError::Storage(format!("stations.gate_move_after_minutes: {e}"))
+                })?,
             line: r.line,
             placement: r
                 .placement
@@ -3449,7 +3712,7 @@ mod pg {
                           edges, id, parent, mode, capacity, allocation, line, \
                           placement, borrow_limit, feed_limit, feeds, flow, \
                           still_bound, admits_with, trust_boundary, host_budgets, \
-                          empty_recheck_minutes FROM stations";
+                          empty_recheck_minutes, gate_move_after_minutes FROM stations";
 
     /// `placement` as its JSONB column holds it: `{x, y, w, h}`, or NULL
     /// for a row the view lays out on its fallback grid (backlog e3a927c3).
@@ -3639,17 +3902,16 @@ mod pg {
             let window = window_column(&spec)?;
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .await
                 .map_err(|e| StationError::Storage(e.to_string()))?;
 
-            let max: (Option<i32>,) =
-                sqlx::query_as("SELECT MAX(version) FROM stations WHERE name = $1")
-                    .bind(&spec.name)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| StationError::Storage(e.to_string()))?;
-            spec.version = max.0.map(|v| v + 1).unwrap_or(1);
+            let newest = crate::declared_version::lock_and_read_newest(
+                &mut tx, "stations", "name", &spec.name,
+            )
+            .await
+            .map_err(|e| StationError::Storage(e.to_string()))?;
+            spec.version = newest + 1;
             spec.status = WorkflowStatus::Draft;
             spec.created_at = now;
 
@@ -3660,10 +3922,10 @@ mod pg {
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
                      borrow_limit, feed_limit, feeds, flow, still_bound, admits_with, trust_boundary,
-                     host_budgets, empty_recheck_minutes)
+                     host_budgets, empty_recheck_minutes, draft_author, gate_move_after_minutes)
                  VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                          $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                         $31)",
+                         $31, $32, $33)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -3708,6 +3970,8 @@ mod pg {
             .bind(spec.trust_boundary.map(sqlx::types::Json))
             .bind(sqlx::types::Json(&spec.host_budgets))
             .bind(spec.empty_recheck_minutes.and_then(|m| i32::try_from(m).ok()))
+            .bind(actor.to_string())
+            .bind(spec.gate_move_after_minutes.and_then(|m| i32::try_from(m).ok()))
             .execute(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -3727,17 +3991,29 @@ mod pg {
             Ok(spec)
         }
 
-        async fn publish(
+        async fn publish_draft_judged(
             &self,
             name: &str,
+            expected: Option<i32>,
             actor: &boss_core::actor::ActorId,
             _now: DateTime<Utc>,
+            judge: &PromotionJudge<'_>,
         ) -> Result<StationSpec, StationError> {
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .await
                 .map_err(|e| StationError::Storage(e.to_string()))?;
+            // Take the same lineage lock as draft creation and bundle
+            // publication before selecting a row. READ COMMITTED sees
+            // the version a writer committed while we were waiting.
+            let newest =
+                crate::declared_version::lock_and_read_newest(&mut tx, "stations", "name", name)
+                    .await
+                    .map_err(|e| StationError::Storage(e.to_string()))?;
+            if let Some(version) = expected {
+                require_latest_draft(name, version, newest)?;
+            }
 
             // Read the full draft row inside the tx — the published
             // event's payload is the promoted spec, and it must
@@ -3746,9 +4022,11 @@ mod pg {
             // spec the flip never produced).
             let draft: Option<Row> = sqlx::query_as(&format!(
                 "{SELECT} WHERE name = $1 AND status = 'draft'
+                 AND ($2::int IS NULL OR version = $2)
                  ORDER BY version DESC LIMIT 1"
             ))
             .bind(name)
+            .bind(expected)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -3756,6 +4034,17 @@ mod pg {
                 .map(row_to_spec)
                 .transpose()?
                 .ok_or_else(|| StationError::NotFound(format!("no draft to publish: {name}")))?;
+            if let Some(version) = expected {
+                let author: Option<String> = sqlx::query_scalar(
+                    "SELECT draft_author FROM stations WHERE name = $1 AND version = $2",
+                )
+                .bind(name)
+                .bind(version)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
+                require_draft_author(name, version, author.as_deref(), actor)?;
+            }
 
             // The viability gate, inside the transaction, against the
             // row the flip below actually promotes. `?` here rolls the
@@ -3765,38 +4054,66 @@ mod pg {
             // reads (backlog 5b80b9f4), and its automaton against the
             // automations registry the same transaction reads (backlog
             // d0cf2cdc).
+            //
+            // Read under the lock every declared station write takes, and
+            // after the lineage's, their one order (backlog 713cf842): no
+            // station write lands between this judgment and the commit, so
+            // the tree `judge` is shown is the tree this row lands in.
+            sqlx::query("LOCK TABLE stations IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StationError::Storage(e.to_string()))?;
             let active = active_rows_in(&mut *tx).await?;
+            let incumbent = if expected.is_some() {
+                Some(checked_station_publish_incumbent(&promoted, &active)?)
+            } else {
+                None
+            };
             let registered = registered_automatons_in(&mut tx, &promoted).await?;
             gate_publish(&promoted, &active, &registered).map_err(StationError::Unviable)?;
-            if promoted.admits_with.is_some() {
-                // The lock the flip below takes anyway, taken before the
-                // judgment: see `judge_admission_in`.
-                sqlx::query("LOCK TABLE stations IN ROW EXCLUSIVE MODE")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| StationError::Storage(e.to_string()))?;
-            }
             judge_admission_in(&mut tx, &promoted).await?;
+            judge_promotion(&promoted, &active, judge)?;
             refuse_protocol_without_returned_outcomes(&mut tx, &promoted, &active).await?;
 
-            sqlx::query(
+            // A retirement can change the active slot without adding a
+            // version. Require the rows affected to match the incumbent
+            // we compared before promoting the draft.
+            let retired = sqlx::query(
                 "UPDATE stations SET status = 'retired'
-                 WHERE name = $1 AND status = 'active'",
+                 WHERE name = $1 AND status = 'active'
+                 AND ($2::int IS NULL OR version = $2)",
             )
             .bind(name)
+            .bind(incumbent)
             .execute(&mut *tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
+            if expected.is_some() && retired.rows_affected() != u64::from(incumbent.is_some()) {
+                return Err(StationError::Conflict(format!(
+                    "cannot publish station {name} v{}: the active version changed",
+                    promoted.version
+                )));
+            }
 
             sqlx::query(
                 "UPDATE stations SET status = 'active'
-                 WHERE name = $1 AND version = $2",
+                 WHERE name = $1 AND version = $2 AND status = 'draft'",
             )
             .bind(name)
             .bind(promoted.version)
             .execute(&mut *tx)
             .await
-            .map_err(|e| StationError::Storage(e.to_string()))?;
+            .map_err(|e| StationError::Storage(e.to_string()))
+            .and_then(|result| {
+                if result.rows_affected() == 1 {
+                    Ok(())
+                } else {
+                    Err(StationError::Conflict(format!(
+                        "station {name} v{} is no longer a draft",
+                        promoted.version
+                    )))
+                }
+            })?;
             promoted.status = WorkflowStatus::Active;
 
             let event = crate::events::station_registry_event(
@@ -4043,10 +4360,10 @@ mod pg {
                      lens, created_at, floor, automaton, bays, edges,
                      id, parent, mode, capacity, allocation, line, placement,
                      borrow_limit, feed_limit, feeds, flow, still_bound, admits_with, trust_boundary,
-                     host_budgets, empty_recheck_minutes)
+                     host_budgets, empty_recheck_minutes, gate_move_after_minutes)
                  VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                          $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                         $31)",
+                         $31, $32)",
             )
             .bind(&spec.name)
             .bind(spec.version)
@@ -4091,6 +4408,7 @@ mod pg {
             .bind(spec.trust_boundary.map(sqlx::types::Json))
             .bind(sqlx::types::Json(&spec.host_budgets))
             .bind(spec.empty_recheck_minutes.and_then(|m| i32::try_from(m).ok()))
+            .bind(spec.gate_move_after_minutes.and_then(|m| i32::try_from(m).ok()))
             .execute(&mut **tx)
             .await
             .map_err(|e| StationError::Storage(e.to_string()))?;
@@ -4828,6 +5146,23 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&station).unwrap()["empty_recheck_minutes"],
             serde_json::json!(5)
+        );
+    }
+
+    /// Design ba7d80d1, backlog 7fe00359: how long a gate request waits on a
+    /// full host before it may move is the row's. A declared bound survives
+    /// the record as declared; a row with none carries no key, so every row
+    /// before it serializes and hashes as it did.
+    #[test]
+    fn a_gate_move_bound_survives_the_record_and_a_row_without_one_reads_as_before() {
+        let legacy = serde_json::to_value(sample("legacy-move")).unwrap();
+        assert!(legacy.get("gate_move_after_minutes").is_none(), "{legacy}");
+        let mut declared = legacy;
+        declared["gate_move_after_minutes"] = serde_json::json!(20);
+        let station: StationSpec = serde_json::from_value(declared).unwrap();
+        assert_eq!(
+            serde_json::to_value(&station).unwrap()["gate_move_after_minutes"],
+            serde_json::json!(20)
         );
     }
 

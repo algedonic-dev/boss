@@ -179,13 +179,33 @@ impl Floor {
     }
 
     /// Answer the frame's duties through the step doors, in order: each
-    /// must be ready when its turn comes.
+    /// must be ready when its turn comes, or answered already by this
+    /// change's own earlier visit, with the same word.
     async fn intake(&self, car: JobId, answers: &[(&str, Value)]) {
         for (duty, fields) in answers {
             let step = self.newest(car, duty).await;
+            if step.status == StepStatus::Completed {
+                assert_eq!(
+                    step.metadata["disposition"], fields["disposition"],
+                    "{duty}"
+                );
+                continue;
+            }
             assert_eq!(step.status, StepStatus::Ready, "{duty}");
             self.complete(car, step.id, Some(fields)).await;
         }
+    }
+
+    /// Merge `fields` into the packet's own metadata, through its door.
+    async fn mark(&self, car: JobId, fields: &Value) {
+        let answer = reqwest::Client::new()
+            .patch(format!("{}/api/jobs/{car}/metadata", self.base))
+            .header("x-boss-user", ANALYST)
+            .json(fields)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
     }
 
     /// The step doors as an analyst uses them: evidence, then status.
@@ -600,6 +620,8 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
     ] {
         visits += 1;
         let why = format!("visit {visits}: not tested here");
+        // Another change each time, so no duty keeps its earlier answer.
+        f.mark(car, &json!({"area": why})).await;
         f.push_frame(car).await;
         let launch = async |when: &str| {
             let served = f.served(car).await;

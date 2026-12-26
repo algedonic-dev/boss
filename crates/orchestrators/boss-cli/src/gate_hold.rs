@@ -345,7 +345,7 @@ pub(crate) fn overdue_alarm_body(hold: &GateHold, now: DateTime<Utc>, owner: &st
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "tags": ["pipeline", "gate"],
         "metadata": {
             "area": "infra/gate",
@@ -882,7 +882,7 @@ mod tests {
         .unwrap();
         let body = overdue_alarm_body(&h, at("2026-11-07T20:15:00Z"), "emp-x");
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["metadata"][ALARM_KEY], "95401d82-aaaa");
         let title = body["title"].as_str().unwrap();
         assert!(

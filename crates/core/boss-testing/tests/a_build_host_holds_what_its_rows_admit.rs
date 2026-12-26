@@ -24,7 +24,7 @@
 //! "every build host has room for the dev pod beside what its rows admit",
 //! the second test was RED on w-4: 21.04 of 19.95 vCPU and 36.57 of 30.5Gi.
 //! It stayed false on w-4 until checks v2 moved the check lane to w-2
-//! (backlog 9161d217), and it is false on w-2, so it is not asserted. The host's row states
+//! (backlog 9161d217), and it was false on w-2, so it is not asserted. The host's row states
 //! the answer instead (`dev_pod_fits_beside_full_rows`), and the second test
 //! holds each answer to the arithmetic, so a `false` cannot outlive its
 //! repair nor a `true` outlive its truth. The repair is a decision: where
@@ -35,7 +35,7 @@
 //! every scoped gate runs it whatever its scope (`tree_wide_pins` in
 //! infra/gate.sh).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boss_jobs::StationSpec;
 use boss_testing::rbac::{self, Node, Value};
@@ -45,6 +45,10 @@ const HOSTS: &str = "infra/estate/build-host-load.toml";
 const RUNNER: &str = "infra/gate-runner/gate-runner.yaml";
 const CHECK: &str = "infra/check-lane/check-lane.yaml";
 const DEV: &str = "infra/cluster/manifests/boss-dev.yaml";
+const CRAWL: &str = "infra/cluster/manifests/boss-playground-crawl.yaml";
+const SHEET: &str = "infra/cluster/manifests/boss-recovery-sheet.yaml";
+const CONSIST: &str = "infra/consist-worker/job.json";
+const ESTATE: &str = "infra/estate/estate.toml";
 const WORKER: &str = "infra/dev/dev-build.py";
 
 /// What the scheduler counts a pod by: cores, and GiB of memory.
@@ -168,6 +172,18 @@ fn pod_request(pod: &Node, lane_cpu: Option<f64>) -> Request {
         .larger(starting)
 }
 
+/// The pod spec of the one CronJob in `rel`.
+fn pod_in_cron(rel: &str) -> Node {
+    let found = rbac::read_stream(rel, &read(rel)).unwrap_or_else(|e| panic!("{e}"));
+    let pods: Vec<&Node> = found
+        .iter()
+        .filter(|o| o.kind == "CronJob")
+        .filter_map(|o| o.pod_spec())
+        .collect();
+    assert_eq!(pods.len(), 1, "{rel} defines one CronJob");
+    pods[0].clone()
+}
+
 /// The pod spec of the one `kind` in `rel`.
 fn pod_in(rel: &str, kind: &str) -> Node {
     let mut pods: Vec<Node> = rbac::parse_stream(rel, &read(rel))
@@ -177,6 +193,19 @@ fn pod_in(rel: &str, kind: &str) -> Node {
         .filter_map(|d| d.path(&["spec", "template", "spec"]).cloned())
         .collect();
     assert_eq!(pods.len(), 1, "{rel} defines one {kind}");
+    pods.remove(0)
+}
+
+/// The pod spec of the conductor's consist worker. No rendered manifest
+/// carries it: the conductor creates one for each train it assembles, from
+/// this template (consist_job.rs). JSON on one line is a flow mapping, which
+/// the manifest reader reads.
+fn consist_worker() -> Node {
+    let job: serde_json::Value =
+        serde_json::from_str(&read(CONSIST)).unwrap_or_else(|e| panic!("{CONSIST}: {e}"));
+    let spec = job["spec"]["template"]["spec"].to_string();
+    let mut pods = rbac::parse_stream(CONSIST, &spec).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pods.len(), 1, "{CONSIST} states one pod");
     pods.remove(0)
 }
 
@@ -207,6 +236,159 @@ fn worker_request() -> Request {
         "{WORKER} requests for a worker and its database: {found:?}"
     );
     found.into_iter().fold(Request::default(), Request::plus)
+}
+
+fn host_named(node: &str) -> Host {
+    hosts()
+        .into_iter()
+        .find(|h| h.node == node)
+        .unwrap_or_else(|| panic!("{node}'s reading"))
+}
+
+/// Every worker node and the labels a placement may ask of it, off the
+/// estate registry's source: its role, and the `boss.dev/purpose` its notes
+/// state. A worker stating none is a red, not a node with no label.
+fn workers() -> Vec<(String, BTreeMap<String, String>)> {
+    toml_of(ESTATE)["node"]
+        .as_array()
+        .expect("[[node]] rows")
+        .iter()
+        .filter(|n| n["role"].as_str() == Some("talos-worker"))
+        .map(|n| {
+            let id = n["id"].as_str().expect("an id").to_string();
+            let purpose: String = n["notes"]
+                .as_str()
+                .and_then(|t| t.split_once("boss.dev/purpose="))
+                .map(|(_, rest)| {
+                    rest.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect()
+                })
+                .unwrap_or_else(|| panic!("{ESTATE}: {id} states no boss.dev/purpose"));
+            let labels = BTreeMap::from([
+                ("kubernetes.io/hostname".to_string(), id.clone()),
+                ("boss.dev/purpose".to_string(), purpose),
+            ]);
+            (id, labels)
+        })
+        .collect()
+}
+
+/// Whether the scheduler may place `pod` on a node carrying `labels`, by
+/// what the pod REQUIRES. A preference keeps it off nothing.
+fn may_stand_on(pod: &Node, labels: &BTreeMap<String, String>) -> bool {
+    let selected = match pod.get("nodeSelector").map(|n| &n.value) {
+        Some(Value::Map(all)) => all
+            .iter()
+            .all(|(k, v)| labels.get(k).map(String::as_str) == v.str()),
+        _ => true,
+    };
+    let meets = |e: &Node| {
+        let key = e.get("key").and_then(Node::str).expect("a key");
+        let has = labels.get(key).map(String::as_str);
+        let named = || {
+            items(e.get("values"))
+                .iter()
+                .any(|v| has.is_some() && v.str() == has)
+        };
+        match e.get("operator").and_then(Node::str) {
+            Some("In") => named(),
+            Some("NotIn") => !named(),
+            Some("Exists") => has.is_some(),
+            Some("DoesNotExist") => has.is_none(),
+            other => panic!("a placement by {other:?} is one this pin does not read"),
+        }
+    };
+    let terms = items(pod.path(&[
+        "affinity",
+        "nodeAffinity",
+        "requiredDuringSchedulingIgnoredDuringExecution",
+        "nodeSelectorTerms",
+    ]));
+    selected
+        && (terms.is_empty()
+            || terms.iter().any(|t| {
+                assert!(t.get("matchFields").is_none(), "matchFields is not read");
+                items(t.get("matchExpressions")).into_iter().all(meets)
+            }))
+}
+
+/// What one container of a rendered manifest asks: its request, else the
+/// limit the API server copies there, else nothing.
+fn stated(container: &Node) -> Request {
+    let of = |which: &str| {
+        ["requests", "limits"]
+            .iter()
+            .find_map(|k| container.path(&["resources", k, which]))
+            .and_then(Node::str)
+    };
+    Request {
+        cpu: of("cpu").map_or(0.0, cores),
+        memory: of("memory").map_or(0.0, gib),
+    }
+}
+
+/// Every pod of the converge's rendered manifests that may stand on `node`,
+/// and one consist worker where it may, all of them at once, and their
+/// names. The dev pod is left out: each test adds it by name. A pod asking
+/// nothing adds nothing and is not named.
+fn placeable_on(node: &str, estate: &rbac::Estate) -> (Request, String) {
+    let labels = workers()
+        .into_iter()
+        .find(|(id, _)| id == node)
+        .unwrap_or_else(|| panic!("{node} is a worker of {ESTATE}"))
+        .1;
+    let mut sum = Request::default();
+    let mut names = Vec::new();
+    let consist = consist_worker();
+    if may_stand_on(&consist, &labels) {
+        let asks = pod_request(&consist, None);
+        assert!(asks != Request::default(), "{CONSIST} asks for something");
+        sum = sum.plus(asks);
+        names.push(format!(
+            "one consist worker {:.2} vCPU {:.2}Gi",
+            asks.cpu, asks.memory
+        ));
+    }
+    for instance in &estate.instances {
+        for object in estate
+            .objects_in(instance)
+            .unwrap_or_else(|e| panic!("{e}"))
+        {
+            let Some(pod) = object.pod_spec() else {
+                continue;
+            };
+            if (object.kind == "Deployment" && object.name == "boss-dev")
+                || !may_stand_on(pod, &labels)
+            {
+                continue;
+            }
+            let ordinary = items(pod.get("containers"))
+                .into_iter()
+                .map(stated)
+                .fold(Request::default(), Request::plus);
+            let one = items(pod.get("initContainers"))
+                .into_iter()
+                .inspect(|c| {
+                    assert!(c.get("restartPolicy").is_none(), "a sidecar: {object:?}");
+                })
+                .map(stated)
+                .fold(ordinary, Request::larger);
+            let copies: u32 = object
+                .root
+                .path(&["spec", "replicas"])
+                .and_then(Node::str)
+                .map_or(1, |n| n.parse().expect("replicas is a number"));
+            if copies > 0 && one != Request::default() {
+                sum = sum.plus(one.times(copies));
+                names.push(format!(
+                    "{instance}/{} x{copies} {:.2} vCPU {:.2}Gi",
+                    object.name, one.cpu, one.memory
+                ));
+            }
+        }
+    }
+    (sum, format!("[{}]", names.join(", ")))
 }
 
 struct Host {
@@ -264,8 +446,8 @@ fn hosts() -> Vec<Host> {
         })
         .collect();
     // Every host engineering reserves is here, and no other: a third build
-    // host is a red until its reading is taken. That includes w-2, which it
-    // reserves only for the check lane (engineering v12, backlog 9161d217).
+    // host is a red until its reading is taken. That includes w-2, whose 3
+    // it holds only for the check lane (engineering v12, backlog 9161d217).
     let booked: BTreeSet<String> = row(&stations(), "engineering")
         .allocation
         .keys()
@@ -364,35 +546,39 @@ fn full(host: &Host) -> (Request, String) {
     let gate = pod_request(&pod_in(RUNNER, "Job"), None);
     let gates = gates_on(&rows, &host.node, gate);
     let workers = worker_claims_on(&rows, &host.node);
-    let lane = held_by(&rows, "checks", &host.node).map(|held| {
-        // The verb gives the check container the row's amount less the
-        // database sidecar's (infra/platform/stations/checks.toml).
-        let pod = pod_in(CHECK, "Job");
-        let db = items(pod.get("initContainers"))
-            .into_iter()
-            .find(|c| c.get("restartPolicy").and_then(Node::str) == Some("Always"))
-            .map(|c| request_of(c, None).cpu)
-            .expect("the check lane's database sidecar");
-        let r = pod_request(&pod, Some(held - db));
-        assert_eq!(r.cpu, held, "the check pod requests what the lane holds");
-        // Since checks v2 (backlog 9161d217) the row's host budget, not the
-        // template's literals, is the pod's memory: check.rs renders it as
-        // the containers' requests and limits, the fetch stage alone within
-        // it, then Postgres and the check summing to it.
-        match row(&rows, "checks")
-            .host_budgets
-            .get(&format!("host:{}", host.node))
-        {
-            Some(budget) => Request {
-                memory: f64::from(budget.memory_mib.get()) / 1024.0,
-                ..r
-            },
-            None => r,
-        }
-    });
+    // The lane's one pod stands on the host its row BUDGETS; a host it only
+    // reserves (w-2, checks v3) seats none (`lane_from` in check.rs).
+    let budgets = &row(&rows, "checks").host_budgets;
+    let seated = budgets.is_empty() || budgets.contains_key(&format!("host:{}", host.node));
+    let lane = held_by(&rows, "checks", &host.node)
+        .filter(|_| seated)
+        .map(|held| {
+            // The verb gives the check container the row's amount less the
+            // database sidecar's (infra/platform/stations/checks.toml).
+            let pod = pod_in(CHECK, "Job");
+            let db = items(pod.get("initContainers"))
+                .into_iter()
+                .find(|c| c.get("restartPolicy").and_then(Node::str) == Some("Always"))
+                .map(|c| request_of(c, None).cpu)
+                .expect("the check lane's database sidecar");
+            let r = pod_request(&pod, Some(held - db));
+            assert_eq!(r.cpu, held, "the check pod requests what the lane holds");
+            // Since checks v2 (backlog 9161d217) the row's host budget, not the
+            // template's literals, is the pod's memory: check.rs renders it as
+            // the containers' requests and limits, the fetch stage alone within
+            // it, then Postgres and the check summing to it.
+            match budgets.get(&format!("host:{}", host.node)) {
+                Some(budget) => Request {
+                    memory: f64::from(budget.memory_mib.get()) / 1024.0,
+                    ..r
+                },
+                None => r,
+            }
+        });
     // Control: no host can pass on an empty read. A host the gates hold a
     // share of admits gates and workers; one they do not is here only for
-    // the check lane engineering hands it whole (w-2, engineering v12).
+    // the check lane engineering hands it whole (w-2, engineering v12),
+    // seated there or, since checks v3, only reserved.
     if held_by(&rows, "gates", &host.node).is_some() {
         assert!(
             gates > 0 && workers > 0,
@@ -401,7 +587,7 @@ fn full(host: &Host) -> (Request, String) {
         );
     } else {
         assert!(
-            lane.is_some() && gates == 0 && workers == 0,
+            held_by(&rows, "checks", &host.node).is_some() && gates == 0 && workers == 0,
             "{} holds no gate, so it is here for the check lane alone: gates {gates}, workers \
              {workers}, check {lane:?}",
             host.node
@@ -461,6 +647,170 @@ fn a_build_host_holds_everything_its_rows_admit_at_once() {
              refused by the scheduler — {said}"
         );
     }
+}
+
+/// THE CHECK LANE STANDS ON w-1, WHERE NO GATE NEEDS ITS MEMORY (design
+/// 7940f128 Q1, David 2026-12-24, amending b1559f5f Q1: "the fastest host
+/// whose memory no gate reclaims"). At equal cores w-1 compiled 2.25x and
+/// tested 2.7x as fast as w-2 (runs f33c0c54 and c2f9e92b, 2026-12-17/18).
+/// A gate reclaims a check's memory only when the host cannot place the gate
+/// beside it: the check ranks below the gates (PriorityClass boss-check), so
+/// the scheduler preempts it, as gate-77503c4a did on w-4 on 2026-12-13,
+/// when the rows there admitted more than w-4 held. So the lane's host is a
+/// build host where everything the rows admit AT ONCE, the dev pod among
+/// it, fits: no admitted gate then needs the check's room.
+///
+/// AND EVERY POD A MANIFEST LETS ONTO THAT HOST IS IN THE SUM (review
+/// 3c9c026b F2). The nightly playground crawl asked 1.05 vCPU and 2.06Gi,
+/// preferred a build node, and stood in no row and no sum: with it a legal
+/// third gate needed 32.03 of 31.95 vCPU and 62.64 of 62.22Gi, and took
+/// the check's room. So the pods are read off the manifests the converge
+/// renders, by the placement each one states, and never listed here. One
+/// pod comes from no manifest: the conductor's consist worker, about 2
+/// minutes a train. It stood in no sum either, and its 0.25Gi was more than
+/// the 0.07 the first repair left, so the nightly recovery sheet (0.5 vCPU,
+/// 1Gi) gave up its build host as the crawl did.
+#[test]
+fn the_check_lane_stands_on_w_1_where_no_gate_needs_its_memory() {
+    let rows = stations();
+    // The host the lane is SEATED on: the one its row budgets.
+    let lane: Vec<&str> = row(&rows, "checks")
+        .host_budgets
+        .keys()
+        .filter_map(|pool| pool.strip_prefix("host:"))
+        .collect();
+    assert_eq!(lane, ["w-1"], "the checks row seats the lane on w-1 alone");
+    let host = host_named("w-1");
+    let (sum, said) = full(&host);
+    let with = sum.plus(pod_request(&pod_in(DEV, "Deployment"), None));
+    let (others, names) = placeable_on("w-1", rbac::estate());
+    let with = with.plus(others);
+    println!(
+        "{said}; with the dev pod and {names} {:.2} vCPU {:.2}Gi",
+        with.cpu, with.memory
+    );
+    assert!(
+        with.fits(host.allocatable) && host.says_dev_pod_fits,
+        "w-1 cannot place everything its rows admit beside the dev pod and every pod a \
+         manifest lets there, so a gate would reclaim the check's room. Count less, or place it \
+         elsewhere — {said}; with the dev pod and {names} {:.2} vCPU {:.2}Gi",
+        with.cpu,
+        with.memory
+    );
+}
+
+/// ONE WORKER MORE THAN THE ROWS FLOAT, WITH AND WITHOUT THE CHECK (review
+/// 4627c18d F4). A worker's pod can outlive its claim, and the claim door
+/// then grants the same room again. w-1 holds that third worker beside three
+/// gates, the dev pod and everything a manifest lets there, but not beside
+/// the check too. So a check and a third worker must never share it, in any
+/// mix of old and new programs:
+///
+/// | `boss check` | controller | most on w-1 at once |
+/// |---|---|---|
+/// | old | any | no check: it refuses a row naming two hosts |
+/// | new | old | no check: the record shows no controller that asks |
+/// | new | new | the check and the two workers the rows float |
+///
+/// The worker's own client is no column: all of them run the one controller.
+/// The rows of the table are held where they are decided: check.rs,
+/// check_host.rs and dev-build_test.py's WorkersBesideACheck.
+#[test]
+fn a_third_worker_fits_on_the_check_lanes_host_only_without_the_check() {
+    let rows = stations();
+    let host = host_named("w-1");
+    let checks = row(&rows, "checks");
+    let check = Request {
+        cpu: held_by(&rows, "checks", "w-1").expect("the lane's cores"),
+        memory: f64::from(checks.host_budgets["host:w-1"].memory_mib.get()) / 1024.0,
+    };
+    assert_eq!(worker_claims_on(&rows, "w-1"), 2);
+    let worker = worker_request();
+    // Three gates, two workers, the check, the dev pod, every manifest's pods.
+    let rows_let = full(&host)
+        .0
+        .plus(pod_request(&pod_in(DEV, "Deployment"), None))
+        .plus(placeable_on("w-1", rbac::estate()).0);
+    let third = rows_let.plus(worker);
+    let no_check = Request {
+        cpu: third.cpu - check.cpu,
+        memory: third.memory - check.memory,
+    };
+    let said = format!(
+        "of {:.2} vCPU {:.2}Gi: check and 2 workers {:.2} {:.2}, check and 3 {:.2} {:.2}, no \
+         check and 3 {:.2} {:.2}",
+        host.allocatable.cpu,
+        host.allocatable.memory,
+        rows_let.cpu,
+        rows_let.memory,
+        third.cpu,
+        third.memory,
+        no_check.cpu,
+        no_check.memory
+    );
+    println!("{said}");
+    assert!(rows_let.fits(host.allocatable), "{said}");
+    assert!(no_check.fits(host.allocatable), "{said}");
+    // The day this fits, the controller's guard is no longer needed.
+    assert!(!third.fits(host.allocatable), "{said}");
+}
+
+/// THE NIGHTLY CRAWL AND THE RECOVERY SHEET STAND OFF THE BUILD HOSTS AND
+/// STILL HAVE A NODE (review 3c9c026b F2). Each manifest refuses a node
+/// labelled boss.dev/purpose=build, and w-2 holds both beside its daemons,
+/// everything the rows admit there and every other pod let there.
+#[test]
+fn the_nightly_browser_jobs_may_not_stand_on_a_build_host_and_fit_on_another() {
+    let estate = rbac::estate();
+    for job in [CRAWL, SHEET] {
+        let pod = pod_in_cron(job);
+        let may: Vec<String> = workers()
+            .into_iter()
+            .filter(|(_, labels)| may_stand_on(&pod, labels))
+            .map(|(node, _)| node)
+            .collect();
+        assert!(
+            !may.contains(&"w-1".to_string()) && !may.contains(&"w-4".to_string()),
+            "{job} may take a build host's room, which no row counts: {may:?}"
+        );
+        assert!(may.contains(&"w-2".to_string()), "{job}: {may:?}");
+    }
+    let host = host_named("w-2");
+    let (sum, said) = full(&host);
+    // Both are pods w-2 admits, so they are in this sum.
+    let (others, names) = placeable_on("w-2", estate);
+    for job in [
+        "boss-playground-crawl",
+        "boss-recovery-sheet",
+        "consist worker",
+    ] {
+        assert!(names.contains(job), "{job}: {names}");
+    }
+    let with = sum.plus(others);
+    assert!(
+        with.fits(host.allocatable),
+        "{said}; with {names} {:.2} vCPU {:.2}Gi",
+        with.cpu,
+        with.memory
+    );
+    // CONTROL: the manifest as it was, which preferred a build node and
+    // refused none, is seen on w-1 and overfills it.
+    let text = estate
+        .files
+        .iter()
+        .find(|f| f.label.ends_with("/boss-playground-crawl.yaml"))
+        .expect("the crawl's manifest is rendered");
+    let was = estate.edited(
+        &text.label,
+        "{key: boss.dev/purpose, operator: NotIn, values: [\"build\"]}",
+        "{key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}",
+    );
+    let (before, after) = (placeable_on("w-1", &was), placeable_on("w-1", estate));
+    assert!(before.1.contains("boss-playground-crawl"), "{}", before.1);
+    assert!(!after.1.contains("boss-playground-crawl"), "{}", after.1);
+    let w1 = host_named("w-1");
+    let dev = pod_request(&pod_in(DEV, "Deployment"), None);
+    assert!(!full(&w1).0.plus(dev).plus(before.0).fits(w1.allocatable));
 }
 
 /// Each host's row says whether the dev pod fits there beside everything the

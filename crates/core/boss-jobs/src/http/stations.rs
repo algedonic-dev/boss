@@ -274,7 +274,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Arc::make_mut(authority).population = Some(prepared.clone());
     }
     let packets = population.packets();
-    let tree_selection = if station.id.is_some() {
+    let mut tree_selection = if station.id.is_some() {
         enter(Phase::TreeInputsRead);
         let prepared = async {
             let stations = registry
@@ -325,12 +325,14 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                         .await
                         .map_err(|error| JobsError::SelectionConflict(error.to_string()))?,
                 ),
+                repair_reviewers: repair_reviewers(&state, packets).await,
                 ..executor
             };
             Ok::<_, JobsError>(crate::station_claim::TreeSelection {
                 inputs: crate::station_claim::TreePullInputs {
                     stations,
                     protocols,
+                    feed_stop: None,
                     declined: request.declined.clone(),
                 },
                 executor,
@@ -362,16 +364,48 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         .stamp_with_actor(state.publisher.default_actor())
         .await
         .timestamp;
-    let selected = match &tree_selection {
-        Some(tree) => crate::station_claim::head_in_tree(
-            &station,
-            &scope,
-            &active,
-            packets,
-            &tree.inputs,
-            &tree.executor,
-            now,
-        ),
+    let selected = match &mut tree_selection {
+        Some(tree) => {
+            let select = |tree: &crate::station_claim::TreeSelection| {
+                crate::station_claim::head_in_tree(
+                    &station,
+                    &scope,
+                    &active,
+                    packets,
+                    &tree.inputs,
+                    &tree.executor,
+                    now,
+                )
+            };
+            let first = select(tree);
+            if native_authority.is_some() && matches!(first, Err(JobsError::WithheldForUrgent(_))) {
+                // Pay for the compact runs only when urgency actually left
+                // this native station with no offer. The locked transaction
+                // will decide whether the feed still stops a fresh builder.
+                let mut constraints = crate::station_feed::native_pull_constraints(
+                    &scope,
+                    &tree.inputs.stations,
+                    &active,
+                )
+                .peekable();
+                if constraints.peek().is_some()
+                    && let Ok(runs) = prepare_selection!(preparation, open_runs(&state, &scope))
+                {
+                    tree.inputs.feed_stop = crate::station_feed::confirmed_pull_stop(
+                        constraints,
+                        &tree.inputs.stations,
+                        &tree.inputs.protocols,
+                        packets,
+                        &runs,
+                    );
+                }
+            }
+            if tree.inputs.feed_stop.is_some() {
+                select(tree)
+            } else {
+                first
+            }
+        }
         None => crate::station_claim::head(&station, &scope, &active, packets, now),
     };
     let candidate = match selected {
@@ -545,6 +579,41 @@ async fn selection_population<R: JobsRepository, B: EventBus>(
     resolved_open_packets(state, scope.clone(), &BTreeMap::new())
         .await
         .map(Population::Listed)
+}
+
+/// The reviewers each ready repair in `packets` is barred from, by build
+/// step id, read by the claim door's own reader (review 96385ebe of car
+/// 8d5b521c). Only a step a CHANGES return left its note on costs a read.
+/// One that cannot be judged is kept as unreadable and named in the log:
+/// the door refuses it to every seat, and one bad note must not stop the
+/// station for all of them.
+async fn repair_reviewers<R, B>(
+    state: &JobsApiState<R, B>,
+    packets: &[crate::selection_population::Packet],
+) -> BTreeMap<String, Option<Vec<String>>>
+where
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+{
+    let mut barred = BTreeMap::new();
+    for (job, steps) in packets {
+        for step in steps.iter().filter(|step| step.status == StepStatus::Ready) {
+            match super::steps::changes_repair_reviewers(state, job, step).await {
+                Ok(reviewers) if reviewers.is_empty() => {}
+                Ok(reviewers) => {
+                    barred.insert(step.id.to_string(), Some(reviewers));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        packet = %job.id, step = %step.id, %error,
+                        "a station pull passes over a CHANGES repair whose reviewer cannot be verified"
+                    );
+                    barred.insert(step.id.to_string(), None);
+                }
+            }
+        }
+    }
+    barred
 }
 
 /// The agent of the run each candidate review's car names, by car id
@@ -1545,7 +1614,7 @@ async fn open_runs<R: JobsRepository, B: EventBus>(
 }
 
 /// Every held car of `packets` the yard reads owed a repair
-/// ([`crate::yard::held_car_owed`] on the run its review step names), for
+/// ([`crate::yard::held_car_owed`] on the run whose verdict stands), for
 /// the feeds to name beside their count, never in it (backlogs f70c4726,
 /// 6e5570d0): whole, or why it was not. A reviewer run the record does not
 /// hold makes the list unread, never a car not owed.
@@ -1564,7 +1633,7 @@ async fn owed_repairs<R: JobsRepository, B: EventBus>(
         })
         .filter_map(|car| match car {
             Ok(car) if crate::car_release::held_review(&car).is_some() => {
-                let run = crate::car_release::dispatched_reviewer(&car).and_then(parse_job_id)?;
+                let run = crate::car_release::reviewer_of_record(&car).and_then(parse_job_id)?;
                 Some(Ok((car, run)))
             }
             Ok(_) => None,
@@ -1585,30 +1654,35 @@ async fn owed_repairs<R: JobsRepository, B: EventBus>(
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<_, _>>()?;
-    held.iter()
-        .filter_map(|(car, run)| {
-            let car_id = car.get("id").and_then(serde_json::Value::as_str)?;
-            let Some(run) = runs.get(&run.to_string()) else {
-                return Some(Err(format!(
-                    "car {car_id}: its reviewer run {run} is not in the record"
-                )));
-            };
-            (crate::yard::held_car_owed(car, run) == Some(crate::yard::HeldCarOwed::Repair)).then(
-                || {
-                    let text = |key: &str| {
-                        car.pointer(&format!("/metadata/{key}"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    };
-                    Ok(crate::station_feed::OwedRepair {
-                        car: car_id.to_string(),
-                        item: crate::car::build_packet(car).map(str::to_string),
-                        branch: text("branch"),
-                    })
-                },
-            )
-        })
-        .collect()
+    let mut owed = Vec::new();
+    for (car, run) in &held {
+        let Some(car_id) = car.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let of_record = runs
+            .get(&run.to_string())
+            .ok_or_else(|| format!("car {car_id}: its reviewer run {run} is not in the record"))?;
+        // This caller reads every packet ([`whole`]), so every run of the
+        // car's review is readable. Only a run that ended without a verdict
+        // costs the history read (backlog 44e257f0).
+        let standing =
+            super::release::standing_review_run(state.jobs.as_ref(), car, of_record, |_, _| true)
+                .await
+                .map_err(|e| format!("car {car_id}: its review history: {e:#}"))?;
+        if crate::yard::held_car_owed(car, Some(&standing))
+            == Some(crate::yard::HeldCarOwed::Repair)
+        {
+            owed.push(crate::station_feed::OwedRepair {
+                car: car_id.to_string(),
+                item: crate::car::build_packet(car).map(str::to_string),
+                branch: car
+                    .pointer("/metadata/branch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    Ok(owed)
 }
 
 /// The window `GET /api/stations/flow` counts over when the caller
@@ -2418,7 +2492,10 @@ pub(super) async fn create_station<R: JobsRepository + 'static, B: EventBus + 's
     if let Err(r) = station_policy_check(&state, &user, controls::CREATE_WORKFLOW).await {
         return r;
     }
-    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
+    let Some(actor) = user.ambient_actor() else {
+        return (StatusCode::FORBIDDEN, "station drafts require an author").into_response();
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
     match reg.create_draft(spec, &actor, now).await {
         Ok(stored) => (StatusCode::CREATED, Json(stored)).into_response(),
         Err(e) => station_err_response(e),
@@ -2737,12 +2814,12 @@ pub(super) async fn release_station_routing_publication<
 }
 
 /// `POST /api/stations/_validate` — author-time dry run. Lints a spec
-/// WITHOUT persisting, calling the same `stations::gate_publish` the
-/// publish path enforces, so an editor showing "no problems"
-/// publishes cleanly and a refused publish shows the same list.
+/// without persisting, using the same row viability check as publication.
 ///
-/// Always 200: lint failures are data, not an HTTP error. The 422 on
-/// publish and this 200 carry the same body.
+/// The 200 carries the row problems a publish would answer with a 422.
+/// A viable draft declaring a station id also gets an advisory
+/// `tree_preview` from current station and pool registry reads. The
+/// writer checks row viability on the draft present in its transaction.
 pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2777,7 +2854,36 @@ pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 
             Err(e) => return station_err_response(e),
         }
     }
-    (StatusCode::OK, Json(lint_result_json(&problems))).into_response()
+    let mut body = lint_result_json(&problems);
+    if problems.is_empty() && spec.id.is_some() {
+        body["tree_preview"] = station_tree_preview(&state, &user, &spec, &active).await;
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn station_tree_preview<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    spec: &StationSpec,
+    active: &[StationSpec],
+) -> serde_json::Value {
+    for control in [controls::READ_WORKFLOW, controls::READ_POOL] {
+        if station_policy_check(state, user, control).await.is_err() {
+            return serde_json::json!({
+                "ok": null,
+                "unavailable": "station tree preview requires read access to the active station and pool registries",
+            });
+        }
+    }
+    let Ok(pools) = state.jobs.active_resource_pools().await else {
+        return serde_json::json!({
+            "ok": null,
+            "unavailable": "the active pool registry could not be read",
+        });
+    };
+    let after = crate::stations::stations_after_publish(spec, active);
+    let problems = crate::station_tree::validate_station_tree(&after, &pools);
+    serde_json::json!({"ok": problems.is_empty(), "problems": problems})
 }
 
 /// `GET /api/stations/{name}/versions` — every version of one name,
@@ -2840,6 +2946,37 @@ pub(super) async fn get_station_version<R: JobsRepository + 'static, B: EventBus
     }
 }
 
+/// The active pools a publish judges the station tree against. A registry
+/// that cannot be read refuses the publish: unread, every allocation would
+/// name a pool nobody declares, or none would be checked.
+#[allow(
+    clippy::result_large_err,
+    reason = "idiomatic axum Response error; crate-wide Box<Response> cleanup tracked separately"
+)]
+async fn pools_for_the_tree<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+) -> Result<Vec<crate::pools::PoolSpec>, Response> {
+    state.jobs.active_resource_pools().await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("no station was published: the active pool registry could not be read: {e}"),
+        )
+            .into_response()
+    })
+}
+
+/// The tree check the seed, the pools door and the dry run's preview run,
+/// asked of a publish under its own write lock (backlog 2e49ef93): it
+/// answers for the failures it adds and for no other.
+fn tree_judge(
+    pools: &[crate::pools::PoolSpec],
+) -> impl Fn(&[StationSpec], &[StationSpec]) -> Result<(), String> + Send + Sync + '_ {
+    move |before, after| match crate::station_tree::added_failures(before, after, pools) {
+        added if added.is_empty() => Ok(()),
+        added => Err(added.join("; ")),
+    }
+}
+
 /// `POST /api/stations/{name}/publish` — promote the latest draft to
 /// ACTIVE, retiring the incumbent.
 ///
@@ -2849,7 +2986,8 @@ pub(super) async fn get_station_version<R: JobsRepository + 'static, B: EventBus
 /// against the draft row the transaction actually promotes — not against
 /// a copy re-read here, which could race a concurrent author. An
 /// unviable draft comes back as `StationError::Unviable` and leaves as
-/// 422 + the problem list.
+/// 422 + the problem list. The station tree is judged in the same write
+/// ([`tree_judge`]), and a draft that breaks it leaves as 409.
 pub(super) async fn publish_station<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2863,7 +3001,54 @@ pub(super) async fn publish_station<R: JobsRepository + 'static, B: EventBus + '
         return r;
     }
     let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    match reg.publish(&name, &actor, now).await {
+    let pools = match pools_for_the_tree(&state).await {
+        Ok(pools) => pools,
+        Err(r) => return r,
+    };
+    let judge = tree_judge(&pools);
+    match reg
+        .publish_draft_judged(&name, None, &actor, now, &judge)
+        .await
+    {
+        Ok(spec) => Json(spec).into_response(),
+        Err(e) => station_err_response(e),
+    }
+}
+
+/// `POST /api/stations/{name}/versions/{version}/publish` — promote the
+/// authenticated author's exact draft under the same policy and
+/// viability gate as the latest-draft route. The version is in the
+/// path so a server unfamiliar with exact publication cannot silently
+/// accept the request as a latest-draft publication.
+pub(super) async fn publish_station_version<R: JobsRepository + 'static, B: EventBus + 'static>(
+    State(state): State<Arc<JobsApiState<R, B>>>,
+    CurrentUser(user): CurrentUser,
+    Path((name, version)): Path<(String, i32)>,
+) -> Response {
+    let reg = match stations_or_503(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if let Err(r) = station_policy_check(&state, &user, controls::UPDATE_WORKFLOW).await {
+        return r;
+    }
+    let Some(actor) = user.ambient_actor() else {
+        return (
+            StatusCode::FORBIDDEN,
+            "station publication requires an author",
+        )
+            .into_response();
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
+    let pools = match pools_for_the_tree(&state).await {
+        Ok(pools) => pools,
+        Err(r) => return r,
+    };
+    let judge = tree_judge(&pools);
+    match reg
+        .publish_draft_judged(&name, Some(version), &actor, now, &judge)
+        .await
+    {
         Ok(spec) => Json(spec).into_response(),
         Err(e) => station_err_response(e),
     }

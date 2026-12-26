@@ -574,10 +574,11 @@ async fn a_station_and_the_default_cannot_both_go_live_against_each_others_old_v
         };
         let release = async {
             one_waits(&db, "event_outbox", "RowExclusiveLock").await;
-            let mode = match (default_first, declared_door) {
-                (false, _) => "ShareLock",
-                (true, true) => "ShareRowExclusiveLock",
-                (true, false) => "RowExclusiveLock",
+            // Both station doors wait for the one lock (backlog 2e49ef93).
+            let mode = if default_first {
+                "ShareRowExclusiveLock"
+            } else {
+                "ShareLock"
             };
             one_waits(&db, "stations", mode).await;
             barrier.rollback().await.unwrap();

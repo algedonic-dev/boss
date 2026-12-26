@@ -1488,6 +1488,14 @@ fn the_receipt_times_every_check() {
 /// clone alone would gate the committed script and pass or fail about
 /// the wrong version (a read without its version is a guess).
 fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
+    auto_scope_of_with(label, touch, &[])
+}
+
+fn auto_scope_of_with(
+    label: &str,
+    touch: &[&str],
+    replace: &[(&str, &str, &str)],
+) -> (String, serde_json::Value) {
     let root = repo_root();
     let dir = boss_testing::scratch_dir(label);
     let tree = dir.join("tree");
@@ -1526,9 +1534,11 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
     // otherwise pairs the working reader with pre-repair membership.
     for rel in [
         "infra/gate.sh",
+        "infra/gate-runner/agent-cli-model-change.py",
         "infra/gate-runner/test-targets.py",
         "crates/core/boss-testing/Cargo.toml",
         "crates/core/boss-jobs/Cargo.toml",
+        "crates/core/boss-jobs/tests/the_cli_agents_are_registrable_and_priced.rs",
     ] {
         // mode-bits-ok: interpreters below open these files read-only
         std::fs::copy(root.join(rel), tree.join(rel))
@@ -1550,6 +1560,10 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         }
     }
     git(
+        &["add", "--", "infra/gate-runner/agent-cli-model-change.py"],
+        &tree,
+    );
+    git(
         &[
             "-c",
             "user.email=gate-scope@test",
@@ -1563,6 +1577,28 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         ],
         &tree,
     );
+    git(&["branch", "scope-base"], &tree);
+    for (rel, from, to) in replace {
+        let path = tree.join(rel);
+        let contents = std::fs::read_to_string(&path).expect("read mutation input");
+        assert!(contents.contains(from), "{rel} must contain {from}");
+        boss_testing::write_file(&path, &contents.replace(from, to));
+    }
+    if !replace.is_empty() {
+        git(
+            &[
+                "-c",
+                "user.email=gate-scope@test",
+                "-c",
+                "user.name=gate-scope",
+                "commit",
+                "--quiet",
+                "-am",
+                "mutate the agent CLI configuration",
+            ],
+            &tree,
+        );
+    }
     // An existing file is EDITED, not blanked: a real car keeps what the
     // file says, and the scope can depend on it — the recovery sheet's
     // `file =` references are part of the map (backlog 6ac90873), so a
@@ -1596,7 +1632,7 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         .env("BOSS_GATE_DF_CMD", fake.to_str().expect("utf8"))
         .env("BOSS_GATE_MIN_FREE_GB", "12")
         .env("BOSS_GATE_RECEIPT", receipt.to_str().expect("utf8"))
-        .env("BOSS_GATE_TRUNK", "HEAD")
+        .env("BOSS_GATE_TRUNK", "scope-base")
         .output()
         .expect("run gate.sh --auto in the scratch clone");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1621,6 +1657,111 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         "membership refusal must be named without an interpreter traceback: {stderr}"
     );
     (stdout, parsed)
+}
+
+#[test]
+fn only_model_value_changes_take_the_agent_cli_reader_lane() {
+    let cli = "infra/dev/cli";
+    let codex = format!("{cli}/codex-config.toml");
+    let agents = format!("{cli}/agents.json");
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root().join(&codex)).unwrap()).unwrap();
+    let current = config["model"].as_str().expect("current Codex model");
+    let codex_from = format!("\nmodel = \"{current}\"\n");
+    let agents_from = format!("\"default_model\": \"{current}\"");
+    let model_edits: [(&str, &str, &str); 2] = [
+        (&codex, &codex_from, "\nmodel = \"fixture-model\"\n"),
+        (
+            &agents,
+            &agents_from,
+            "\"default_model\": \"fixture-model\"",
+        ),
+    ];
+    let (out, receipt) = auto_scope_of_with("gate-scope-agent-cli-model", &[], &model_edits);
+    assert_eq!(receipt["agent_cli_models_only"], true, "{out}");
+    assert_eq!(receipt["mode"], "auto", "{out}");
+    for reader in [
+        "the_cli_agents_are_registrable_and_priced",
+        "dev_session_sh",
+        "the_cli_sessions_reach_their_doors",
+    ] {
+        assert!(out.contains(reader), "the lane must name {reader}: {out}");
+    }
+    assert_eq!(scope_of(&receipt), ["boss-jobs", "boss-testing"], "{out}");
+
+    // Keep the same aligned model edits and change one independent field.
+    // A display-name edit alone would leave the model values equal.
+    let agents_config: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join(&agents)).unwrap()).unwrap();
+    let codex_agent = agents_config
+        .iter()
+        .find(|agent| agent["id"] == "agent-codex")
+        .expect("Codex agent declaration");
+    let display_name_from = format!("\"display_name\": {}", codex_agent["display_name"]);
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-model-and-display-name",
+        &[],
+        &[
+            model_edits[0],
+            model_edits[1],
+            (
+                &agents,
+                &display_name_from,
+                "\"display_name\": \"Gate scope fixture\"",
+            ),
+        ],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "display name: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "display name: {out}");
+
+    for (label, path, from, to) in [
+        (
+            "approval",
+            &codex,
+            "\napproval_policy = \"on-request\"",
+            "\napproval_policy = \"never\"",
+        ),
+        (
+            "unknown-key",
+            &codex,
+            "\n[sandbox_workspace_write]",
+            "\nnew_config_key = true\n\n[sandbox_workspace_write]",
+        ),
+        (
+            "role",
+            &agents,
+            "\"role\": \"platform-admin\"",
+            "\"role\": null",
+        ),
+        (
+            "model-shape",
+            &codex,
+            &codex_from,
+            "\nmodel = [\"fixture-model\"]\n",
+        ),
+    ] {
+        let (out, receipt) = auto_scope_of_with(
+            &format!("gate-scope-agent-cli-{label}"),
+            &[],
+            &[(path, from, to)],
+        );
+        assert_eq!(receipt["agent_cli_models_only"], false, "{label}: {out}");
+        assert_eq!(receipt["mode"], "full", "{label}: {out}");
+    }
+
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-mixed",
+        &["crates/core/boss-jobs/src/lib.rs"],
+        &[(&codex, &codex_from, "\nmodel = \"fixture-model\"\n")],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "mixed change: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "mixed change: {out}");
 }
 
 fn scope_of(receipt: &serde_json::Value) -> Vec<String> {

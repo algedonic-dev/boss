@@ -1,6 +1,7 @@
-//! EVERY CLUSTER CHORE AND ROOT-TREE UNIT THAT OPENS ITS PACKET THROUGH
+//! EVERY CLUSTER CHORE AND SYSTEMD UNIT THAT OPENS ITS PACKET THROUGH
 //! boss-maintenance-wrap.sh LETS IT TRY MORE THAN ONCE (backlog a2ae9f39),
-//! AND EVERY JOB THAT RUNS ONE GIVES THOSE TRIES ROOM BEFORE ITS ACT.
+//! EXCEPT NAMED SYSTEMD CALLERS WITH AN EXISTING STARTUP BOUND.
+//! EVERY JOB THAT RUNS ONE GIVES THOSE TRIES ROOM BEFORE ITS ACT.
 //!
 //! Measured 2026-10-28: the nightly backup RAN on 10-26 and 10-27 (the
 //! 10-27 off-site archive verified, 5.28 GB, gzip ok) and filed no
@@ -61,13 +62,12 @@
 //! least two AND a value the wrap accepts, because the wrap refuses any
 //! other bound and then opens nothing at all.
 //!
-//! NOT READ, deliberately: the systemd units elsewhere under infra/ (the
-//! forge's converge, watchdog and deploy runner among them, whose
-//! pre-start runs ahead of the act itself, so lengthening it is a choice
-//! of its own and not this measured failure), the root-tree units'
-//! start timeouts (c232c11c), and the dev pod's reclaim pass, which
-//! calls the wrap through a variable and files again on its next hourly
-//! pass.
+//! Systemd scanning covers .service files and .service.in templates
+//! under infra. The named defaults preserve existing pre-start timing
+//! while the full open and act bounds are still owed by bb4dfb10.
+//! Systemd startup deadlines remain a separate check (c232c11c).
+//! The dev pod's reclaim pass calls the wrap through a variable
+//! and files again on its next hourly pass.
 //!
 //! Hand-scanned rather than YAML-parsed, as
 //! every_job_bounds_its_finished_history.rs is: the workspace carries no
@@ -88,6 +88,91 @@ const VAR: &str = "BOSS_WRAP_OPEN_RETRY";
 const ACT: &str = "BOSS_ACT_BOUND_S";
 /// One attempt is the failure this pin exists for.
 const MIN_ATTEMPTS: u32 = 2;
+
+/// These units already use the single-attempt default. Matching their
+/// full paths keeps a newly added caller from inheriting an exception.
+const UNIT_DEFAULT_EXEMPTIONS: &[(&str, &str)] = &[
+    (
+        "infra/boss-audit-integrity-check.service",
+        "legacy second-stack audit unit; leave its retired startup contract alone",
+    ),
+    (
+        "infra/boss-codebase-metrics.service",
+        "standalone metrics unit; the root-tree version already declares retries",
+    ),
+    (
+        "infra/boss-files-gc.service",
+        "legacy second-stack files GC unit; leave its retired startup contract alone",
+    ),
+    (
+        "infra/boss-ledger-recognize.service",
+        "legacy second-stack ledger unit; leave its retired startup contract alone",
+    ),
+    (
+        "infra/boss-ledger-replay-check.service",
+        "legacy second-stack replay unit; leave its retired startup contract alone",
+    ),
+    (
+        "infra/boss-messages-events-purge.service",
+        "legacy second-stack purge unit; leave its retired startup contract alone",
+    ),
+    (
+        "infra/boss-protocol-drift.service",
+        "standalone drift unit; the root-tree version already declares retries",
+    ),
+    (
+        "infra/estate/boss-estate-observe-host.service",
+        "keep the host observation's best-effort pre-start inside its existing startup budget",
+    ),
+    (
+        "infra/estate/boss-estate-observe-units.service",
+        "keep the unit observation's best-effort pre-start inside its existing startup budget",
+    ),
+    (
+        "infra/forge/cluster-deploy-runner.service",
+        "avoid delaying a cluster recovery deploy on the jobs API it may be restoring",
+    ),
+    (
+        "infra/forge/cluster-watchdog.service",
+        "avoid delaying the recovery check behind the affected jobs API",
+    ),
+    (
+        "infra/forge/disk-floor-sweep.service",
+        "leave the disk-pressure response's best-effort pre-start at its existing bound",
+    ),
+    (
+        "infra/forge/estate-observe-host.service",
+        "leave time for the host, node filesystem, and volume observations",
+    ),
+    (
+        "infra/forge/estate-observe-units.service",
+        "keep the unit observation's best-effort pre-start inside its existing startup budget",
+    ),
+    (
+        "infra/forge/forge-backup.service",
+        "leave the archive and its verification the existing start deadline",
+    ),
+    (
+        "infra/forge/forge-converge.service",
+        "avoid delaying the recovery converge on the jobs API it may be restoring",
+    ),
+    (
+        "infra/forge/forge-netboot-allow.service",
+        "the full start is bounded at 100 seconds, below the measured three-attempt pre-start",
+    ),
+    (
+        "infra/forge/reap-dead-ci-jobs.service",
+        "leave the time-sensitive cleanup's best-effort pre-start at its existing bound",
+    ),
+    (
+        "infra/gcp/boss-gcp-converge.service",
+        "leave the gcp self-converge its existing recovery startup budget",
+    ),
+    (
+        "infra/ml/boss-ml-inference-batch.service",
+        "keep the legacy batch unit's existing timing while the root-tree version declares retries",
+    ),
+];
 
 /// A line that RUNS one of the two scripts: the name, then an argument.
 static CALL: LazyLock<Regex> =
@@ -597,10 +682,34 @@ fn every_maintenance_wrap_caller_retries_its_open() {
         }
     }
     let manifests = callers.len();
-    for path in files_under(&repo_root().join("infra/gcp/root-tree-units")) {
-        callers.extend(unit_caller(&relative(&path), &read(&path)));
+    for path in files_under(&repo_root().join("infra")) {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".service") || name.ends_with(".service.in"))
+        {
+            callers.extend(unit_caller(&relative(&path), &read(&path)));
+        }
     }
     let units = callers.len() - manifests;
+
+    // Pin a caller on both sides of the expanded unit scan. The
+    // exemption check below also insists on seeing every named default.
+    assert!(
+        callers
+            .iter()
+            .any(|c| c.file == "infra/boss-surface-usage.service")
+            && callers
+                .iter()
+                .any(|c| { c.file == "infra/gcp/root-tree-units/boss-surface-usage.service.in" }),
+        "the scanner lost the legacy or the root-tree surface-usage service: {callers:#?}"
+    );
+    for (file, reason) in UNIT_DEFAULT_EXEMPTIONS {
+        assert!(
+            default < MIN_ATTEMPTS && callers.iter().any(|c| c.file == *file && c.bound.is_none()),
+            "{file} no longer needs its single-attempt default exemption: {reason}"
+        );
+    }
 
     // No callers found is not a pass: the scanner must see the two the
     // packet is about, and must not mistake the sheet's cp for a call;
@@ -627,6 +736,11 @@ fn every_maintenance_wrap_caller_retries_its_open() {
     let offenders: Vec<String> = callers
         .iter()
         .filter_map(|c| {
+            if c.bound.is_none()
+                && UNIT_DEFAULT_EXEMPTIONS.iter().any(|(file, _)| c.file == *file)
+            {
+                return None;
+            }
             let runs = c.bound.unwrap_or(default);
             (runs < MIN_ATTEMPTS || !accepted.contains(&runs)).then(|| match c.bound {
                 None => format!(

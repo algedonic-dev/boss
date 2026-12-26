@@ -620,6 +620,10 @@ fn build_router_with_pool(
             "/api/stations/{*rest}",
             axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
         )
+        .route(
+            "/api/factory-seats/{*rest}",
+            axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
         // The live pools door (backlog f399458f): resource pool rows,
         // their lineage, the lint and the publish, served on the jobs
         // upstream beside stations. Auth-gated like stations and
@@ -1635,6 +1639,8 @@ mod routing_tests {
             // the door until train #12 — the reason this list exists.
             "/api/stations",
             "/api/stations/loading-dock/queue",
+            "/api/factory-seats/drafts/1/aabb",
+            "/api/factory-seats/published",
             // The live pools door (backlog f399458f ask 1) shipped on the
             // jobs upstream with no route here, so the website approval
             // of a pool row (ask 2) had nothing to read it through: the

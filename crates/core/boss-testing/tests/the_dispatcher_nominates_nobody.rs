@@ -35,27 +35,21 @@
 //! none or several sit there, and it writes neither name below — so
 //! both rules stand unchanged.
 //!
-//! A SECOND IS DECIDED BY THE SAME DESIGN (slice 2, backlog 95f660c1). A
-//! held or landed CAR'S review is nominated to the first agents-registry
-//! row the review doors admit that did not build it
-//! (`jobs.nominate_car_reviewer`, judged by `boss_jobs::review_nominee`),
-//! because reviews moved only when an order listed cars by hand. It
-//! nominates no other step, never the car's builder, and a step it
-//! nominated once only when that step came back because its nominee has
-//! since edited the car (L10, be65f8ef); it writes neither name below.
-//!
-//! A THIRD AND A FOURTH ARE DECIDED BY DESIGN 077a05c6 §4 #1 (David,
-//! 2026-12-12; backlog be65f8ef), because the two hand-offs after a
-//! CHANGES verdict cost 287 h + 214 h over the 61 CHANGES cars landed in
-//! the week before. A CHANGES verdict nominates the item's `build` to the
-//! car's builder seat — its latest editor, one agents-registry row —
-//! through the conditional nomination door
-//! (`jobs.changes_return_the_build`, and its hourly backstop
-//! `jobs.changes_repair_watch`); and a repaired CHANGES round's review
-//! goes back nominated to the reviewer who asked for the changes
-//! (`jobs.return_stranded_review`), unless that reviewer is now the
-//! latest editor. Each names the one actor its own record already names,
-//! records why, and writes neither name below.
+//! THREE MORE WERE DECIDED AND ARE WITHDRAWN by backlog efe5454e (David,
+//! 2026-12-17: work is named to an actor only when that actor is the only
+//! one who can complete it; "no agent actors should have individual queues
+//! anymore"). The SECOND (slice 2, backlog 95f660c1) named a held or
+//! landed car's review to the first agents-registry row the review doors
+//! admit; `jobs.nominate_car_reviewer` now only judges the staffing and
+//! alarms a car no agent may review. The THIRD and FOURTH were design
+//! 077a05c6 §4 #1's (backlog be65f8ef): a CHANGES verdict named the item's
+//! `build` to the car's builder seat (`jobs.changes_return_the_build` and
+//! its hourly backstop `jobs.changes_repair_watch`), which held four
+//! repairs on a seat switched off that day, and the repaired round's
+//! review went back named to the reviewer who asked for the changes
+//! (`jobs.return_stranded_review`), which on 2026-12-25 kept car
+//! a4abddc8's re-review from an eligible peer. Each now leaves its step
+//! ready at its station, and the claim door keeps the independence rules.
 //!
 //! A FIFTH IS THE ALARM'S READER AGAIN, ONE STEP EARLIER (backlog
 //! 0f93c8d9, 2026-12-16). A maintenance sweep whose measurement reads a

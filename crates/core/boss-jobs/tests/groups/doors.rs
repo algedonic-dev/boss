@@ -3,6 +3,8 @@
 // Membership is the module declaration itself; infra/gate-runner/test-targets.py
 // reads these same paths (backlog 0ce148fc: one program per file relinked
 // 285 programs on every boss-jobs source edit).
+#[path = "../a_seat_publication_rides_the_ops_request_its_owner_approves.rs"]
+mod a_seat_publication_rides_the_ops_request_its_owner_approves;
 #[path = "../add_step_divergence_guard.rs"]
 mod add_step_divergence_guard;
 #[path = "../agent_runs_port.rs"]

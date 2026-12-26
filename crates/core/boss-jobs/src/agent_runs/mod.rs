@@ -69,6 +69,17 @@
 /// b91a2103) so a wholesale metadata write cannot erase it.
 pub const EDGE_KEY: &str = "agent_run";
 
+/// The source packet and step recorded at dispatch (design f6d003f0 D3).
+/// These keys bind an agent run to its source. Other job kinds can use
+/// the same names for ordinary metadata.
+pub(crate) fn source_keys(kind: &str) -> &'static [&'static str] {
+    if kind == crate::agent_budget::RUN_KIND {
+        &["packet", "step"]
+    } else {
+        &[]
+    }
+}
+
 /// The metadata key on an `agent-run` recording HOW its packet was
 /// chosen (backlog c9dd306a): `{ "next": { station, position, of, pass,
 /// skipped } }` when `boss dispatch --next` took it off a station, or

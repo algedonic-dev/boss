@@ -182,6 +182,7 @@ fn the_bundle_is_one_file_per_station() {
             "deploy",
             "design",
             "design-decided",
+            "design-recorded",
             "design-review",
             "development",
             "drafting",
@@ -224,6 +225,7 @@ fn the_bundle_is_one_file_per_station() {
          (2026-11-29, backlog 8132a435), Engineering's `development`, where \
          code changes (design d3870570, backlog b6c74d34), Engineering's `checks`, \
          the shared check lane's host and cores (design 71deb9bf, item 0ce148fc), \
+         the `design-recorded` view (8e2d8f18), \
          and no other"
     );
 }
@@ -1029,6 +1031,48 @@ fn a_row_file_declares_its_still_bound() {
     assert!(with("{ waiting_hours = 0 }").is_err());
 }
 
+/// The wait before a gate request may move is data on the gates row (design
+/// ba7d80d1, backlog 7fe00359). THE SHIPPED ROW DECLARES NONE, so no request
+/// moves: what follows a request (its run, car, hold and park intent) does
+/// not follow it to a successor yet. A row that declares one publishes it,
+/// and one the lint refuses, or not a whole number, is refused.
+#[test]
+fn the_gates_row_may_say_how_long_a_request_waits_and_does_not_yet() {
+    let shipped = bundle();
+    assert_eq!(
+        shipped
+            .iter()
+            .filter(|s| {
+                serde_json::to_value(s)
+                    .unwrap()
+                    .get("gate_move_after_minutes")
+                    .is_some()
+            })
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new(),
+        "no station may let a gate request move before the writer carries what follows it"
+    );
+    let file = std::path::Path::new(platform_stations_path()).join("gates.toml");
+    let text = std::fs::read_to_string(&file).expect("read the gates row");
+    let with = |bound: &str| {
+        let edited = text.replace(
+            "\nfeed_limit = 6\n",
+            &format!("\nfeed_limit = 6\ngate_move_after_minutes = {bound}\n"),
+        );
+        assert_ne!(edited, text, "the row has a line to declare it under");
+        boss_jobs::seed_loader::parse_stations(&edited, "gates.toml")
+    };
+    let row = &with("20").expect("a declared bound parses")[0];
+    assert_eq!(
+        serde_json::to_value(row).unwrap()["gate_move_after_minutes"],
+        serde_json::json!(20)
+    );
+    for bound in ["0", "-1", "1441", "'20'", "20.5"] {
+        assert!(with(bound).is_err(), "{bound}");
+    }
+}
+
 /// The limit is data: another number is another number in the row, and the
 /// loader refuses one the lint refuses, or one that is not a whole number,
 /// naming it.
@@ -1299,6 +1343,44 @@ fn the_decided_station_holds_folds_in_flight_and_recently_settled_designs() {
         window + 1
     );
     assert!(q.steps.contains_key(&fold_id) && q.steps.contains_key(&settled_id));
+}
+
+#[test]
+fn the_recorded_design_station_exposes_question_free_folds_and_recent_records() {
+    use StepStatus::{Active, Completed, Pending, Ready};
+
+    let spec = station("design-recorded");
+    assert!(spec.lens.as_ref().is_some_and(|lens| lens.with_steps));
+    let window = spec.terminal_window_days.expect("a bounded settled view");
+    let recorded = |fold| {
+        let mut packet = design(Pending, fold);
+        packet.0.metadata = serde_json::json!({ "no_open_questions": "true" });
+        packet
+    };
+    let ready = recorded(Ready);
+    let active = recorded(Active);
+    let settled = closed_on(recorded(Completed), 20);
+    let older = closed_on(recorded(Completed), 19 - window);
+    let drafting = recorded(Pending);
+    let reviewed = design(Completed, Active);
+    let expected: std::collections::HashSet<_> = [&ready, &active, &settled]
+        .into_iter()
+        .map(|(job, _)| job.id)
+        .collect();
+
+    let queue = boss_jobs::evaluate_station(
+        &spec,
+        vec![ready, active, settled, older, drafting, reviewed],
+        day(20),
+    );
+    assert_eq!(
+        queue
+            .data
+            .into_iter()
+            .map(|job| job.id)
+            .collect::<std::collections::HashSet<_>>(),
+        expected,
+    );
 }
 
 // ---------------------------------------------------------------------------

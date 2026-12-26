@@ -26,6 +26,54 @@ use uuid::Uuid;
 mod slice_writer_controls;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deferred_backlog_claim_refuses_before_writes_in_postgres() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    let id = seeded_step(&repo, AGENT).await;
+    let step = repo.get_step(&id).await.unwrap().unwrap();
+
+    // Load a stored deferral into the isolated Postgres fixture.
+    let replace = |metadata: serde_json::Value| {
+        sqlx::query("UPDATE jobs SET metadata = $2 WHERE id = $1")
+            .bind(*step.job_id.inner().as_uuid())
+            .bind(metadata)
+            .execute(&db.pool)
+    };
+    replace(serde_json::json!({"waiting_until": {
+        "until": "the prerequisite lands", "why": "sequencing the programme",
+        "decided_by": "emp-owner", "by": "emp-owner", "at": "2026-01-01T00:00:00Z"
+    }}))
+    .await
+    .unwrap();
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM event_outbox), (SELECT count(*) FROM step_resource_claims)",
+        ).fetch_one(&db.pool)
+    };
+    let before = counts().await.unwrap();
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("test"),
+    );
+    let result = repo.claim_step_at(&id, AGENT, &stamp, &[]).await;
+    assert!(
+        matches!(result, Err(ref error) if error.to_string().contains("the prerequisite lands")),
+        "{result:?}"
+    );
+    assert_eq!(repo.get_step(&id).await.unwrap().unwrap(), step);
+    assert_eq!(counts().await.unwrap(), before);
+
+    replace(serde_json::json!({})).await.unwrap();
+    assert_eq!(
+        repo.claim_step_at(&id, AGENT, &stamp, &[])
+            .await
+            .unwrap()
+            .status,
+        StepStatus::Active
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn slice_qualification_has_no_ordinary_postgres_runtime_writer() {
     let db = TestDb::new().await;
     let repo = boss_jobs::PgJobs::new(db.pool.clone());

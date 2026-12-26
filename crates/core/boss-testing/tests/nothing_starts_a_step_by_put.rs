@@ -27,6 +27,11 @@
 //! ops runner (`infra/ops/ops-runner.sh`) — and their fixtures spell
 //! `"status": "active"` as stored rows, which a word scan cannot tell
 //! from a write; the server-side refusal is what judges them.
+//!
+//! tree-wide pin — it scans web and plugin sources no changed-file map
+//! attributes to this crate, so every scoped gate runs it whatever its
+//! scope. Unmarked, it let car df66fdb4 through its own gate and stopped
+//! train 298f5096 (backlog 2c940a99).
 
 use boss_testing::repo_root;
 use regex::Regex;

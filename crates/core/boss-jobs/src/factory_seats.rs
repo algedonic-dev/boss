@@ -10,22 +10,79 @@ use std::num::NonZeroU64;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::error::Category;
+use serde_json::{Value, error::Category};
 use serde_path_to_error::Segment;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::agents::AgentRow;
+use crate::agents::{AgentRow, AgentsError};
 
 // A clean-turn pause must keep the seat responsive to new orders. One hour
 // covers the reviewed intervals while keeping a misconfigured seat from
 // sleeping through the six-hour work-session age-out (f73138e4).
 const MAX_PAUSE_SECONDS: u64 = 3_600;
 
+// Same document bound as factory_seat_revisions. Enforce it at the HTTP
+// boundary before reading the body and on the normalized JSONB at save.
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 65_536;
+
+pub mod approval;
 #[cfg(feature = "postgres")]
 mod postgres;
 #[cfg(feature = "postgres")]
-pub use postgres::{PgFactorySeatRevisions, RevisionReadError, SeatDraftError};
+pub use postgres::{PgFactorySeatRevisions, RevisionReadError};
+
+/// One immutable draft, or the published revision recorded from it, and the SHA-256 of its normalized JSON document.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct FactorySeatDraft {
+    pub event_id: Uuid,
+    pub revision: u64,
+    pub digest: String,
+    pub document: Value,
+}
+
+#[derive(Debug, Error)]
+pub enum SeatDraftError {
+    #[error("factory seat draft is invalid: {0}")]
+    Invalid(#[from] SeatRevisionError),
+    #[error("factory seat draft exceeds {MAX_DOCUMENT_BYTES} bytes")]
+    TooLarge,
+    #[error("factory seat revision {revision} is already recorded")]
+    AlreadyRecorded { revision: u64 },
+    #[error("factory seat draft {revision} already holds a different document")]
+    Conflict { revision: u64 },
+    #[error("no factory seat draft matches the specified revision and digest")]
+    NotFound,
+    #[error("no such factory seat revision is published")]
+    Unpublished,
+    /// A revision this door published no longer validates, for example
+    /// because an executor it names has left the registry.
+    #[error("stored factory seat revision is invalid: {0}")]
+    StoredInvalid(#[source] SeatRevisionError),
+    #[error(
+        "factory seat revision {revision} must immediately follow published revision {newest} (0 means none)"
+    )]
+    OutOfSequence { revision: u64, newest: u64 },
+    #[error(
+        "publishing {change} requires the platform owner's separate recorded approval (design 1bd241ef Q1)"
+    )]
+    ApprovalRequired { change: &'static str },
+    #[error("packet {packet} does not approve this factory seat publication: {why}")]
+    NotApproved { packet: Uuid, why: String },
+    #[error("a factory seat registry write requires a real jobs service stamp")]
+    Stamp,
+    #[error("registered executors could not be read for the factory seat draft")]
+    Registry(#[from] AgentsError),
+    #[error("factory seat registry storage is not configured")]
+    Unavailable,
+    #[error("the audit record does not hold a valid fact under this factory seat draft's id")]
+    Record,
+    #[cfg(feature = "postgres")]
+    #[error("factory seat registry storage failed")]
+    Storage(#[from] sqlx::Error),
+    #[error("the factory seat registry's audit fact was refused: {0}")]
+    Fact(String),
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]

@@ -153,6 +153,7 @@ pub fn validate_station(spec: &StationSpec) -> Vec<StationLintError> {
     check_flow(spec, &mut errs);
     check_still_bound(spec, &mut errs);
     check_empty_recheck(spec, &mut errs);
+    check_gate_move(spec, &mut errs);
     errs
 }
 
@@ -805,6 +806,39 @@ fn check_empty_recheck(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     }
 }
 
+/// The longest a gate request may be told to wait before it moves, a day:
+/// past that the bound is none, said as a number.
+const GATE_MOVE_MINUTES_MAX: u32 = 1440;
+
+/// A gate move bound the row alone proves wrong (design ba7d80d1, backlog
+/// 7fe00359). Zero would move a request the pass after its acceptance, and
+/// only equipment has bays for a request to wait on.
+fn check_gate_move(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
+    let Some(minutes) = spec.gate_move_after_minutes else {
+        return;
+    };
+    let field = "gate_move_after_minutes";
+    if spec.kind != StationKind::Equipment {
+        errs.push(err(
+            spec,
+            field,
+            "a request moves between the hosts of an `equipment` station's bays, and this row \
+             is not one",
+        ));
+    }
+    if !(1..=GATE_MOVE_MINUTES_MAX).contains(&minutes) {
+        errs.push(err(
+            spec,
+            field,
+            format!(
+                "declares a `{field}` of {minutes}; a request waits at least one minute and at \
+                 most {GATE_MOVE_MINUTES_MAX}, a day, before it may move. To move none, declare \
+                 none."
+            ),
+        ));
+    }
+}
+
 /// A station that rolls up into itself.
 fn check_rollup(spec: &StationSpec, errs: &mut Vec<StationLintError>) {
     if spec.rollup_parent.as_deref() == Some(spec.name.as_str()) {
@@ -1225,6 +1259,28 @@ mod tests {
                 errs[0].reason.contains(&format!("of {minutes}")),
                 "{errs:?}"
             );
+        }
+    }
+
+    // -- the gate move bound (design ba7d80d1) ----------------------------
+
+    #[test]
+    fn a_gate_move_bound_no_request_could_wait_out_is_refused() {
+        let with = |of: StationSpec, minutes: u32| -> StationSpec {
+            let mut wire = serde_json::to_value(of).unwrap();
+            wire["gate_move_after_minutes"] = minutes.into();
+            serde_json::from_value(wire).unwrap()
+        };
+        assert_eq!(validate_station(&with(tree_row(), 1)), Vec::new());
+        assert_eq!(validate_station(&with(tree_row(), 1440)), Vec::new());
+        for (row, says) in [
+            (with(tree_row(), 0), "of 0"),
+            (with(tree_row(), 1441), "of 1441"),
+            (with(viable(), 20), "`equipment`"),
+        ] {
+            let errs = validate_station(&row);
+            assert_eq!(reasons(&errs), vec!["gate_move_after_minutes"], "{errs:?}");
+            assert!(errs[0].reason.contains(says), "{says}: {errs:?}");
         }
     }
 

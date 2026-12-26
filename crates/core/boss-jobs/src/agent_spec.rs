@@ -51,6 +51,16 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
+/// A packet declaring a tenant repository leaves the platform builder
+/// profile at dispatch. Null has the effect of deleting the declaration.
+pub const TENANT_REPO_KEY: &str = "tenant_repo";
+
+pub fn declared_tenant_repo(metadata: &serde_json::Value) -> Option<&serde_json::Value> {
+    metadata
+        .get(TENANT_REPO_KEY)
+        .filter(|value| !value.is_null())
+}
+
 /// How hard the agent should think. A closed set: serde refuses any
 /// other word at parse, naming the step in the seed loader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

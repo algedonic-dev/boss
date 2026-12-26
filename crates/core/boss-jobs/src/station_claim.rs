@@ -372,6 +372,15 @@ impl AuthenticatedSelectionIngress {
     }
 }
 
+fn has_population_evidence_beyond_head(read: &Value) -> bool {
+    read.get("urgent_builder_feed").is_some()
+        || read.get("withheld_for_urgent").is_some()
+        || read.get("unavailable_pins").is_some()
+        || read["skipped_unavailable_pin"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+}
+
 /// The exact server artifact and a parsed view derived only from that text.
 /// Serving the text avoids reserializing a historical receipt on replay.
 #[derive(Debug, Clone, PartialEq)]
@@ -514,20 +523,14 @@ impl SelectionReceipt {
                 let count = digest.get("count").and_then(Value::as_u64).ok_or_else(|| {
                     JobsError::Storage("competitor digest lacks its count".into())
                 })?;
-                let named_beyond_head = self
+                let evidence_beyond_head = self
                     .pointer("/owner_consumption/population_read")
-                    .is_some_and(|read| {
-                        read.get("withheld_for_urgent").is_some()
-                            || read.get("unavailable_pins").is_some()
-                            || read["skipped_unavailable_pin"]
-                                .as_u64()
-                                .is_some_and(|count| count > 0)
-                    });
-                // Every competitor beyond the head, every counted skip and
-                // the urgent step that withheld standard work was read
-                // under `admitted_by`. Replay those counts and names only
-                // to a scope covering that population.
-                if count > 1 || named_beyond_head {
+                    .is_some_and(has_population_evidence_beyond_head);
+                // The other competitors, skip counts, urgent withholding
+                // and builder feed facts came from the population read
+                // under `admitted_by`. Replay that evidence only to a
+                // scope covering the same population.
+                if count > 1 || evidence_beyond_head {
                     let admitted_by: JobScope =
                         serde_json::from_value(digest.get("admitted_by").cloned().ok_or_else(
                             || JobsError::Storage("competitor digest lacks its admission".into()),
@@ -1398,6 +1401,10 @@ fn validate_guarded_tree_protocols(
 pub struct TreePullInputs {
     pub stations: Vec<StationSpec>,
     pub protocols: Vec<WorkflowSpec>,
+    /// Preparation's observation. The native transaction reads its own
+    /// facts; adapters without those owners never use this to revalidate.
+    #[serde(skip)]
+    pub feed_stop: Option<crate::station_feed::ConfirmedPullStop>,
     /// The packets the pulling caller DECLINED in this request, because
     /// its own dispatch door refused each one after an earlier claim of
     /// this pull (backlog 96d3dd84): they do not compete for the head. The
@@ -1437,13 +1444,21 @@ pub struct PullExecutor {
     /// Not serialized: a fact the selector read, not part of who pulls.
     #[serde(skip)]
     pub run_agents: Option<std::collections::BTreeMap<String, String>>,
+    /// The reviewers a standing CHANGES bars from its own repair, by the
+    /// id of the build step the return left its note on, read as the claim
+    /// door reads them (review 96385ebe). `None` for a return whose
+    /// reviewers could not be read: the door refuses that step to every
+    /// seat, so no pull is offered it. A step that is not here is barred
+    /// to nobody. Not serialized, as `run_agents` is not.
+    #[serde(skip)]
+    pub repair_reviewers: std::collections::BTreeMap<String, Option<Vec<String>>>,
 }
 
 /// Two executors are the same PULLER when they name the same actor:
-/// ids, roles and model. `run_agents` is a fact the selector read about
-/// the candidates, not who pulls, so the native and policy commits that
-/// compare the selection's executor with the one they re-derive from the
-/// actor (which reads no runs) judge identity alone.
+/// ids, roles and model. `run_agents` and `repair_reviewers` are facts the
+/// selector read about the candidates, not who pulls, so the native and
+/// policy commits that compare the selection's executor with the one they
+/// re-derive from the actor (which reads neither) judge identity alone.
 impl PartialEq for PullExecutor {
     fn eq(&self, other: &Self) -> bool {
         self.ids == other.ids
@@ -1478,6 +1493,7 @@ impl PullExecutor {
             model: agent.map(|row| row.default_model.clone()),
             model_class: agent.and_then(|row| row.model_class.clone()),
             run_agents: None,
+            repair_reviewers: Default::default(),
         }
     }
     pub fn is(&self, holder: &str) -> bool {
@@ -1585,6 +1601,20 @@ impl PullExecutor {
         {
             return false;
         }
+        // Offered a repair its door refuses, a seat would end its pull on
+        // the 403 and be handed the same step by the next one.
+        match self.repair_reviewers.get(&step.id.to_string()) {
+            Some(None) => return false,
+            Some(Some(reviewers))
+                if crate::eligibility::asked_for_this_repair(
+                    reviewers,
+                    self.ids.iter().map(String::as_str),
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
         // The claim door's own judgement (design efb0e44d car 1): with the
         // runs read, the car's latest editor; without, `built_by` alone.
         let run = match &self.run_agents {
@@ -1656,7 +1686,16 @@ pub(crate) fn head_in_tree<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    let population = competitors_in_tree(station, scope, active, packets, inputs, executor, now)?;
+    let population = competitors_in_tree(
+        station,
+        scope,
+        active,
+        packets,
+        inputs,
+        executor,
+        now,
+        inputs.feed_stop.is_some(),
+    )?;
     // Judged before the unavailable pins: this queue is known not to be
     // empty, so nothing is left for them to put in doubt.
     if population.eligible.is_empty()
@@ -1733,6 +1772,7 @@ impl<'a> UnavailablePins<'a> {
 /// order, each with the step it would have claimed. Capture scoped packets
 /// whose exact pins are unavailable and whose routing therefore cannot be
 /// judged.
+#[allow(clippy::too_many_arguments)]
 fn competitors_in_tree<'a, P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
@@ -1741,6 +1781,7 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
     inputs: &TreePullInputs,
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
+    stopped_builder_feed: bool,
 ) -> Result<SelectionPopulation<'a>, JobsError> {
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
@@ -1828,8 +1869,16 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
             candidates.push((job.clone(), raw.clone()));
         }
     }
-    let (candidates, withheld) =
-        urgent_first(packets, scope, active, inputs, executor, now, candidates)?;
+    let (candidates, withheld) = urgent_first(
+        packets,
+        scope,
+        active,
+        inputs,
+        executor,
+        now,
+        candidates,
+        stopped_builder_feed,
+    )?;
     Ok(SelectionPopulation {
         eligible: in_queue_order(station, candidates),
         unavailable_pins,
@@ -1863,6 +1912,7 @@ fn urgent_first<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
     candidates: Vec<(Job, Step)>,
+    stopped_builder_feed: bool,
 ) -> Result<(Vec<(Job, Step)>, Option<crate::urgent_first::Withheld>), JobsError> {
     if executor.model.is_none() {
         return Ok((candidates, None));
@@ -1883,7 +1933,7 @@ fn urgent_first<P: Borrow<Packet>>(
     // Only a pull that would offer standard work pays for the walk.
     let held = match standard {
         0 => None,
-        _ => urgent_work_held(packets, scope, active, inputs, executor, now, &by_id)?,
+        _ => urgent_work_held(packets, scope, active, inputs, executor, now, &by_id, false)?,
     };
     let Some((job_id, step)) = held else {
         return Ok((
@@ -1891,13 +1941,37 @@ fn urgent_first<P: Borrow<Packet>>(
             None,
         ));
     };
+    // Only downstream candidates may pass a stopped build. Another
+    // platform builder must still wait behind it if room opens.
+    let (downstream_may_pass, (job_id, step)) = if stopped_builder_feed {
+        match urgent_work_held(packets, scope, active, inputs, executor, now, &by_id, true)? {
+            Some(startable) => (false, startable),
+            None => (true, (job_id, step)),
+        }
+    } else {
+        (false, (job_id, step))
+    };
+    let mut withheld = 0;
+    let eligible = ranked
+        .into_iter()
+        .filter_map(|(urgent, (job, step))| {
+            let downstream = || {
+                let resolved = crate::agent_spec::resolved(&step, active.get(&job.kind));
+                crate::agent_spec::projected(&resolved.metadata)
+                    .is_some_and(|spec| spec.profile != crate::station_feed::FEEDING_PROFILE)
+            };
+            if urgent || (downstream_may_pass && downstream()) {
+                Some((job, step))
+            } else {
+                withheld += 1;
+                None
+            }
+        })
+        .collect();
     Ok((
-        ranked
-            .into_iter()
-            .filter_map(|(urgent, candidate)| urgent.then_some(candidate))
-            .collect(),
-        Some(crate::urgent_first::Withheld {
-            withheld: standard,
+        eligible,
+        (withheld > 0).then(|| crate::urgent_first::Withheld {
+            withheld,
             job_id,
             step_id: step.id,
             step: step.spec_slug.unwrap_or_else(|| step.id.to_string()),
@@ -1946,12 +2020,10 @@ fn car_item(job: &Job) -> Option<&str> {
 /// door to refuse. No station can offer it, which is why a pull is told
 /// its name rather than nothing.
 ///
-/// Nor is the builder feed read here, as of 2026-12-15 (backlog
-/// 2aa092a6): the door passes over an urgent build a full or unread feed
-/// stops (`crate::urgent_first::stopped_by_the_feed`), and this selector
-/// has no feed among its inputs, so it still withholds over one. That is
-/// the stricter side: a pull is refused standard work that a named
-/// dispatch is admitted to, never offered work its door refuses.
+/// A downstream pull may pass over a platform builder when the native
+/// feed read proves full with its urgent pass held (backlog 2aa092a6).
+/// A free pass, an unread feed, and a tenant run keep the urgent work in
+/// the guard. Repair provenance does not fit this native slice.
 ///
 /// FAIL CLOSED. An unreadable band refuses the selection, and a packet
 /// whose exact pinned protocol is unavailable COUNTS — whether the robot
@@ -1968,6 +2040,7 @@ fn urgent_work_held<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
     by_id: &BTreeMap<String, &Job>,
+    pass_feed_stopped_builds: bool,
 ) -> Result<Option<(boss_core::job::JobId, Step)>, JobsError> {
     let carried: BTreeSet<&str> = whole(packets)
         .filter(|(job, _)| job.kind == crate::regions::CAR_KIND && job.status == JobStatus::Open)
@@ -1983,7 +2056,7 @@ fn urgent_work_held<P: Borrow<Packet>>(
             || rides_a_train(job)
             || inputs.declined.contains(job.id.inner().as_uuid())
             || carried.contains(job.id.to_string().as_str())
-            || item.is_some_and(|item| waits(item))
+            || item.is_some_and(|item| crate::block::waits_on(&item.metadata).is_some())
         {
             continue;
         }
@@ -2005,6 +2078,14 @@ fn urgent_work_held<P: Borrow<Packet>>(
             {
                 continue;
             }
+            if pass_feed_stopped_builds
+                && protocol.is_some()
+                && crate::agent_spec::declared_tenant_repo(&job.metadata).is_none()
+                && crate::agent_spec::projected(&step.metadata)
+                    .is_some_and(|spec| spec.profile == crate::station_feed::FEEDING_PROFILE)
+            {
+                continue;
+            }
             if protocol.is_none_or(|protocol| executor.takes(job, &step, protocol)) {
                 return Ok(Some((job.id, step)));
             }
@@ -2013,16 +2094,10 @@ fn urgent_work_held<P: Borrow<Packet>>(
     Ok(None)
 }
 
-/// Does `job` wait on another packet, or on one step of it — the block
-/// `boss block` records (backlog e6416efa)? Neither pull takes a step of
-/// a waiting packet: urgent-first already passed over one, and the pull
-/// behind `boss dispatch --next` did not, so a seat would have taken a
-/// blocked urgent build at the head of its station (9 open items stood
-/// blocked with a ready unheld build on 2026-11-28, 8 urgent). It stays
-/// in its station; the dispatcher's wake clears the edge to `""`, and
-/// the next pull takes it as ready work with no order.
+/// Both native pulls judge the packet's sequencing wait and deferral.
+/// A car review reads its source item's sequencing edge only.
 fn waits(job: &Job) -> bool {
-    crate::block::waits_on(&job.metadata).is_some()
+    !matches!(crate::block::withheld(job), crate::block::Withheld::Open)
 }
 
 /// Is `job` a car an open train carries (backlog 5ea4b485)? Boarding
@@ -2284,7 +2359,8 @@ impl SelectionContext {
         packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), JobsError> {
-        self.revalidated_competitors(packets, now).map(|_| ())
+        self.revalidated_competitors(packets, now, false)
+            .map(|_| ())
     }
 
     /// Revalidate the head over the population the transaction read, and
@@ -2311,7 +2387,16 @@ impl SelectionContext {
         packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<serde_json::Map<String, Value>, JobsError> {
-        let population = self.revalidated_competitors(packets, now)?;
+        self.revalidated_evidence_at_feed(packets, now, None)
+    }
+
+    pub(crate) fn revalidated_evidence_at_feed<P: Borrow<Packet>>(
+        &self,
+        packets: &[P],
+        now: chrono::DateTime<chrono::Utc>,
+        feed_stop: Option<&crate::station_feed::ConfirmedPullStop>,
+    ) -> Result<serde_json::Map<String, Value>, JobsError> {
+        let population = self.revalidated_competitors(packets, now, feed_stop.is_some())?;
         let competing = population.eligible.len();
         let head = whole(packets)
             .find(|(job, _)| job.id == self.validated_job.id)
@@ -2340,6 +2425,9 @@ impl SelectionContext {
         if let Some(withheld) = &population.withheld {
             evidence["population_read"]["withheld_for_urgent"] = serde_json::json!(withheld);
         }
+        if let Some(feed_stop) = feed_stop {
+            evidence["population_read"]["urgent_builder_feed"] = serde_json::json!(feed_stop);
+        }
         match evidence {
             Value::Object(keys) => Ok(keys),
             _ => Err(JobsError::Storage(
@@ -2354,6 +2442,7 @@ impl SelectionContext {
         &self,
         packets: &'a [P],
         now: chrono::DateTime<chrono::Utc>,
+        stopped_builder_feed: bool,
     ) -> Result<SelectionPopulation<'a>, JobsError> {
         let population = match &self.tree_selection {
             Some(tree) => competitors_in_tree(
@@ -2364,6 +2453,7 @@ impl SelectionContext {
                 &tree.inputs,
                 &tree.executor,
                 now,
+                stopped_builder_feed,
             )?,
             None => SelectionPopulation {
                 eligible: competitors(
@@ -2986,6 +3076,7 @@ pub(crate) mod tree_pull_tests {
         let inputs = TreePullInputs {
             stations: vec![root.clone(), child],
             protocols: vec![protocol],
+            feed_stop: None,
             declined: Default::default(),
         };
         let executor = PullExecutor {
@@ -2994,6 +3085,7 @@ pub(crate) mod tree_pull_tests {
             model: Some("actual-sol-model".into()),
             model_class: Some("sol".into()),
             run_agents: None,
+            repair_reviewers: Default::default(),
         };
         (root, job, step, inputs, executor)
     }
@@ -3784,6 +3876,73 @@ pub(crate) mod tree_pull_tests {
         }
     }
 
+    #[test]
+    fn both_native_pulls_withhold_a_recorded_backlog_deferral() {
+        use boss_core::job::Priority;
+        use serde_json::json;
+
+        let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let (root, tree_later, tree_step, mut inputs, executor) = tree_fixture();
+        let (station, flat_later, flat_step) = fixture();
+        for (kind, priority, later_heads) in [
+            ("backlog-item", Priority::Standard, true),
+            ("backlog-item", Priority::Urgent, false),
+            ("backlog-item", Priority::Emergency, false),
+            ("fixture", Priority::Standard, false),
+        ] {
+            inputs.protocols[0].kind = kind.into();
+            let packets = |mut later: Job, mut later_step: Step| {
+                later.kind = kind.into();
+                later.opened_on = now.date_naive().succ_opt().unwrap();
+                let mut first = later.clone();
+                first.id = boss_core::job::JobId::new();
+                first.opened_on = now.date_naive();
+                first.priority = priority;
+                first.metadata = json!({
+                    "waiting_until": {
+                        "until": "a deployment prerequisite is ready",
+                        "why": "The owner deferred this work",
+                        "decided_by": "emp-owner", "by": "emp-owner",
+                        "at": "1969-12-31T00:00:00Z"
+                    },
+                });
+                let mut first_step = later_step.clone();
+                first_step.id = boss_core::job::StepId::new();
+                first_step.job_id = first.id;
+                later_step.job_id = later.id;
+                let expected = if later_heads { later.id } else { first.id };
+                (
+                    [(later, vec![later_step]), (first, vec![first_step])],
+                    expected,
+                )
+            };
+            let (tree_packets, tree_expected) = packets(tree_later.clone(), tree_step.clone());
+            let (flat_packets, flat_expected) = packets(flat_later.clone(), flat_step.clone());
+            let tree = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &tree_packets,
+                &inputs,
+                &executor,
+                now,
+            )
+            .unwrap()
+            .map(|(job, _)| job.id);
+            let flat = head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &flat_packets,
+                now,
+            )
+            .unwrap()
+            .map(|(job, _)| job.id);
+            assert_eq!(tree, Some(tree_expected), "tree pull, {kind} {priority:?}");
+            assert_eq!(flat, Some(flat_expected), "flat pull, {kind} {priority:?}");
+        }
+    }
+
     /// A STEP ITS PULL'S DOOR REFUSED IS PASSED OVER BY BOTH PULLS
     /// (backlog 68d70af5); the adapters' revalidation calls the same two
     /// selectors. The urgent refused step would head either station;
@@ -4039,6 +4198,16 @@ pub(crate) mod tree_pull_tests {
 #[cfg(test)]
 mod counter_scope_tests {
     use super::*;
+
+    #[test]
+    fn a_builder_feed_read_is_population_evidence_beyond_the_head() {
+        let mut reading = serde_json::json!({"open_packets": 1, "competing": 1});
+        assert!(!has_population_evidence_beyond_head(&reading));
+
+        reading["urgent_builder_feed"] = serde_json::json!({});
+        assert!(has_population_evidence_beyond_head(&reading));
+    }
+
     fn receipt(path: &str, owner: Option<&str>) -> SelectionReceipt {
         let job = serde_json::json!({"owner_id":"claimant","subject":{"subject_kind":"custom","id":"selected"}});
         let mut row = serde_json::json!({"id":"private-run","kind":"agent-run","status":"open","agent":"claimant"});

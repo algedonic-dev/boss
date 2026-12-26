@@ -479,6 +479,7 @@
             <StepGraph
               steps={j.steps.map((s) => ({ ...s, notes: s.notes ?? null }))}
               jobId={j.id}
+              jobKind={j.kind}
               onUpdate={onStepUpdate}
             />
           {/if}

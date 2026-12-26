@@ -1,0 +1,134 @@
+# ---------------------------------------------------------------------------
+# load-a-change — the loading dock's admission protocol (backlog 4d416279
+# slice (b2), design ac03ddee, revised by design d3870570). A cleared
+# change waits here for its train.
+#
+#   boarded  the train it rode tested green as a whole and merged
+#   refused  a duty stopped the change
+#
+# THE FRAME WAITS FOR `merged`, NOT FOR `train`. The conductor writes
+# `train` when a car boards and takes it off again when the train goes
+# red, so an outcome that fired on it would let go of a change that is
+# back at the dock a moment later. `merged` is written once, after the
+# assembled train tested green, and an emergency merge writes it too. So
+# a car struck from a red train is still standing here, and no new fact
+# is asked of the conductor.
+#
+# NO STEP IS WORKED HERE AFTER THE DUTIES. Boarding is the conductor's,
+# recorded on the train.
+#
+# IT EXTENDS THE DEFAULT ADMISSION PROTOCOL, as test-a-change does: the
+# default's five duties first, then this station's own steps. Four frames
+# would ask a change the same questions four times, so each duty declares
+# `answered_on_record` (README.md): find-duplicate, check-priority-and-tags
+# and record-return carry from any station, and the two about the station
+# only from an earlier visit here. All four frames of the line name the
+# same `while_same` pointers, because an answer carries only from a frame
+# that recorded them.
+#
+# NO OUTCOME CARRIES A FIELD. Why a change was refused stands on
+# `record-return` of this frame. `return_output.reason` belongs to
+# admission and to gates, and a packet still holding theirs could not
+# return a second one from here.
+#
+# INERT ON LANDING. No live protocol hands a packet to this station and
+# Engineering has no routes, so nothing is admitted to this frame. The
+# routes are the next slice of 4d416279.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "load-a-change"
+label = "Load a change"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "The loading dock's admission protocol: a cleared change waits for its train and returns boarded once that train has tested green as a whole and merged, or refused when a duty stopped it."
+metadata = { owner = "22b829b6-30d0-42b4-acf4-85617326aa89", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "boarded" }, { outcome = "refused" }] } }
+
+# The default's five duties (design 187ab077 D1), each answered from the
+# packet's record where an earlier frame's judge already answered it.
+[[workflow.step]]
+title = "belongs-here"
+kind = "task"
+ready_when = "true"
+title_template = "Decide whether the packet belongs here"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "22b829b6-30d0-42b4-acf4-85617326aa89", answered_on_record = { judged_at = "this-station", passes = ["here"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Decide whether the dock takes this change: development returned it cleared, and its branch is not yet on main. Record `disposition`, and in `reason` what decided it; for not-here, name the station whose work it is (`boss-api GET /api/stations`)." }
+fields = [
+  { name = "disposition", field_type = "here|not-here", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "find-duplicate"
+kind = "task"
+ready_when = 'steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "here"'
+title_template = "Check for a matching open packet"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "22b829b6-30d0-42b4-acf4-85617326aa89", answered_on_record = { judged_at = "any-station", passes = ["unique"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Compare this change with every open car, paging until the rows you hold equal `.total`: a duplicate carries the same branch, or the same change under another name. A repeat visit of this packet is not one. Record `disposition`, and in `evidence` the total you read and the near matches you ruled out; for duplicate, the id of the packet it matches. The older packet is the one that stays." }
+fields = [
+  { name = "disposition", field_type = "unique|duplicate", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "check-priority-and-tags"
+kind = "task"
+ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "unique"'
+title_template = "Check priority and required tags"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "22b829b6-30d0-42b4-acf4-85617326aa89", answered_on_record = { judged_at = "any-station", passes = ["present"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority and, for a kind that declares tag kinds, those it lacks (`absent`) or carries with an unknown value (`unregistered`). A kind that declares none reads `not-declared-for-kind`, which is no lack. It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+fields = [
+  { name = "disposition", field_type = "present|missing", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "consider-bundle"
+kind = "task"
+ready_when = 'steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "present"'
+title_template = "Check for related ready packets to bundle"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "22b829b6-30d0-42b4-acf4-85617326aa89", answered_on_record = { judged_at = "this-station", passes = ["single", "bundle"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Record `disposition`: single for a change that may board any train, bundle when it must ride with another change at the dock. In `evidence` name that change. The conductor assembles the train; nothing is assembled here." }
+fields = [
+  { name = "disposition", field_type = "single|bundle", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "record-return"
+kind = "task"
+ready_when = '''
+(steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "not-here")
+OR (steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "duplicate")
+OR (steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "missing")
+OR steps.consider-bundle.done
+'''
+title_template = "Record the admission or return reason"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "22b829b6-30d0-42b4-acf4-85617326aa89", answered_on_record = { judged_at = "any-station", passes = ["admit"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Record `admit` when every duty before this one passed. Record `return` when one of them stopped it. In `reason` name the duty that decided it and what it found: the station above reads it here." }
+fields = [
+  { name = "disposition", field_type = "admit|return", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "boarded"
+kind = "outcome"
+ready_when = 'steps.record-return.done AND steps.consider-bundle.done AND steps.record-return.metadata.disposition = "admit" AND job.metadata.merged = "true"'
+title_template = "Its train tested green and merged"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "boarded" }
+
+[[workflow.step]]
+title = "refused"
+kind = "outcome"
+ready_when = 'steps.record-return.done AND (NOT steps.consider-bundle.done OR steps.record-return.metadata.disposition = "return")'
+title_template = "The dock does not take this change"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "refused" }

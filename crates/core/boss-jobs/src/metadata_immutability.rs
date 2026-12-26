@@ -257,6 +257,7 @@ pub(crate) fn bindings(metadata: &Value) -> Result<Map<String, Value>, String> {
 }
 
 pub fn preserve(before: &Value, after: &Value, allow_bind: bool) -> Result<(), String> {
+    crate::block::preserve_deferral(before, after)?;
     preserve_guarded(before, after, None)?;
     preserve_immutable(before, after, allow_bind)
 }

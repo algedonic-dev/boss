@@ -567,7 +567,7 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("jobs.release_executor_refused", vec!["jobs.step.updated"]),
         // The stranded-review return (eb86a174): a stamp of the car's
         // `built_by` when only its run named the builder
-        // (`jobs.job.updated`), then the step merge and the status
+        // (`jobs.job.updated`), then the step's one return
         // (`jobs.step.updated`). Its twin listens on `step.assigned.*`
         // (c9cbf382), and a return assigns nobody, so it never announces
         // that marker; the returned step is taken by a pull, an actor's
@@ -614,38 +614,46 @@ pub fn handler_emits() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "jobs.step.completed",
             ],
         ),
-        // A held car's reviewer verdict asks the release door
-        // (0cfc57e6): a grant is the door's merge onto the car's review
-        // step, a refusal the rule's `auto_release` note on the same
-        // step — both `jobs.step.updated`. That topic wakes this same
-        // handler again through `release-a-held-car-when-its-review-
-        // hold-is-placed` (60993cda), and the loop ends on the second
-        // pass by construction: a grant leaves no hold, so nothing is
-        // asked, and a refusal finds itself already recorded and writes
-        // nothing. The car then boards by the conductor's read, not by
-        // an event.
-        ("jobs.release_on_review", vec!["jobs.step.updated"]),
+        // A legacy release grant or an auto_release refusal note updates
+        // Review (0cfc57e6). The same handler can wake on that update:
+        // its next pass sees the lifted hold or the recorded refusal.
+        // The phased transfer (047a657c, review F6) updates both rows,
+        // completes Review and readies Release. Their pinned step kinds
+        // supply the suffixes of the done and ready topics.
+        (
+            "jobs.release_on_review",
+            vec![
+                boss_jobs::events::STEP_UPDATED,
+                boss_jobs::events::STEP_COMPLETED,
+                "step.done.*",
+                "step.ready.*",
+            ],
+        ),
         // The same verdict's CHANGES half (c2b21676): the item's build
         // released and its `returned_for_changes` note, both
-        // `jobs.step.updated` on a backlog-item's open `build`, and since
-        // be65f8ef its nomination to the car's builder seat through the
-        // conditional door, whose assignee change is the
-        // `step.assigned.<kind>` marker. The rules on `jobs.step.updated`
-        // read a `review` step's hold, a `run` step, or a step ending, and
-        // those on the marker notify the seat (a sink) or judge a review
-        // step, so none wakes on a build; nothing re-enters this handler,
-        // whose trigger is a reviewer run's own write.
-        (
-            "jobs.changes_return_the_build",
-            vec!["jobs.step.updated", "step.assigned.*"],
-        ),
-        // Its hourly twin (205ce78a): the same release, nomination and
-        // note on the item's build, plus one alarm per unrepaired car
+        // `jobs.step.updated` on a backlog-item's open `build`. It names
+        // nobody (efe5454e; from be65f8ef it nominated the builder seat
+        // and so emitted `step.assigned.*` too). The rules on
+        // `jobs.step.updated` read a `review` step's hold, a `run` step,
+        // or a step ending, so none wakes on a build; nothing re-enters
+        // this handler, whose trigger is a reviewer run's own write.
+        ("jobs.changes_return_the_build", vec!["jobs.step.updated"]),
+        // Its hourly twin (205ce78a): the same release and note on the
+        // item's build, plus one alarm per unrepaired car
         // (`jobs.job.created`) and the owner's direct message, a sink.
         // A clock rule, so nothing it writes re-enters it.
         (
             "jobs.changes_repair_watch",
-            vec!["jobs.step.updated", "step.assigned.*", "jobs.job.created"],
+            vec!["jobs.step.updated", "jobs.job.created"],
+        ),
+        (
+            "jobs.changes_alarm_retirement",
+            vec![
+                boss_jobs::events::STEP_UPDATED,
+                boss_jobs::events::STEP_COMPLETED,
+                "step.done.*",
+                "step.ready.*",
+            ],
         ),
         // The dock-red half (8f3d731a): the same release and note on the
         // item's build. Its trigger is a CAR's own write — the conductor's
@@ -1300,6 +1308,24 @@ mod tests {
             "restock loop edge must be present"
         );
         assert!(emits["messages.notify"].is_empty(), "notifier is a sink");
+    }
+
+    #[test]
+    fn release_on_review_maps_the_phased_transfer_markers() {
+        let cascade = cascade();
+        let topics: BTreeSet<_> = cascade.handler_emits["jobs.release_on_review"]
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            topics,
+            BTreeSet::from([
+                boss_jobs::events::STEP_UPDATED,
+                boss_jobs::events::STEP_COMPLETED,
+                "step.done.*",
+                "step.ready.*",
+            ])
+        );
     }
 
     /// The handler names the binary registers, read from its source: each

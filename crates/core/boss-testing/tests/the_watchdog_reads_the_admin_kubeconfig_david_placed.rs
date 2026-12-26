@@ -167,6 +167,7 @@ impl Forge {
              \x20 prev=''; img=''; for a in \"$@\"; do img=\"$prev\"; prev=\"$a\"; done\n\
              \x20 printf '%s\\n' \"$img\" > \"$d/pin\"; exit 0 ;;\n\
              '-n docker rm '*) rm -f \"$d/pin\"; exit 0 ;;\n\
+             *' patch deploy boss '*) [ \"${STUB_PATCH:-ok}\" = fail ] && { echo 'error: the server was unable to return a response in the time allotted' >&2; exit 1; } ;;\n\
              esac\n\
              src=''\nfor a in \"$@\"; do case \"$a\" in type=bind,src=*) src=\"${a#type=bind,src=}\"; src=\"${src%%,*}\";; esac; done\n\
              if [ \"$STUB_MODE\" = refuse ]; then\n\
@@ -176,9 +177,16 @@ impl Forge {
              echo 'registry.example/boss:abc1234'\n",
         );
         // STUB_API=down: the API is dark — health answers nothing.
+        // STUB_POST=ok: the create door takes an alert (201), and each
+        // body it took is one line of `posted` beside the argv log;
+        // unset, a POST gets no answer, so the alert is spooled.
         write_exec(
             &bin.join("curl"),
-            "#!/bin/sh\ncase \"$*\" in *api/jobs/health*) [ \"${STUB_API:-up}\" = down ] && exit 7; echo '{\"commit\":\"abc1234def\"}'; exit 0;; esac\nexit 7\n",
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *api/jobs/health*) [ \"${STUB_API:-up}\" = down ] && exit 7; echo '{\"commit\":\"abc1234def\"}'; exit 0;;\n\
+             *'-X POST '*/api/jobs) [ \"${STUB_POST:-dark}\" = ok ] || exit 7\n\
+             \x20 { cat; echo; } >> \"$(dirname \"$STUB_ARGV\")/posted\"; printf 201; exit 0;;\n\
+             esac\nexit 7\n",
         );
         write_file(&dir.join("stamp"), "abc1234\n");
         let ops = dir.join("boss-ops");
@@ -206,10 +214,13 @@ impl Forge {
             .env("BOSS_FORGE_REGISTRY_HOST", "reg.test")
             .env_remove("BOSS_FORGE_OWNER")
             .env_remove("STUB_API")
+            .env_remove("STUB_POST")
+            .env_remove("STUB_PATCH")
             .env("BOSS_OPS_DIR", &self.ops)
             .env("BOSS_FORGE_LAST_BUILT", self.dir.join("stamp"))
             .env("WATCHDOG_STATE", self.dir.join("dark"))
             .env("WATCHDOG_BLIND_STATE", self.dir.join("blind"))
+            .env("WATCHDOG_HANDS_STATE", self.dir.join("hands"))
             .env("ALERT_SPOOL", self.dir.join("spool"))
             .env("BOSS_RUN_SUMMARY_FILE", self.dir.join("summary.json"))
             .env("STUB_ARGV", self.dir.join("argv"))
@@ -242,6 +253,15 @@ impl Forge {
             .expect("spool")
             .filter_map(Result::ok)
             .map(|e| std::fs::read_to_string(e.path()).expect("alert"))
+            .collect()
+    }
+
+    /// The bodies the stub create door took (STUB_POST=ok), one a line.
+    fn posted(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("posted"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
             .collect()
     }
 }
@@ -410,7 +430,14 @@ fn a_blind_watchdog_in_the_dark_asks_for_hands_with_the_blind_reason() {
         .iter()
         .filter(|a| a.contains("hands needed"))
         .collect();
-    assert_eq!(hands.len(), 2, "one hands alert per dark tick: {alerts:#?}");
+    // ONE per dark episode, not one per tick (backlog 0fa069da): this
+    // line read `2` — one per tick — until 2026-12-24, and that is how a
+    // four-day outage replayed as 1133 urgent packets.
+    assert_eq!(
+        hands.len(),
+        1,
+        "one hands alert per dark episode: {alerts:#?}"
+    );
     for a in &hands {
         assert!(
             a.contains("cannot read")
@@ -433,6 +460,122 @@ fn a_blind_watchdog_in_the_dark_asks_for_hands_with_the_blind_reason() {
         1,
         "going blind is still said once: {alerts:#?}"
     );
+}
+
+/// The unit's own threshold (cluster-watchdog.service).
+const UNIT_LIMIT: u32 = 3;
+
+/// Two dark episodes of LIMIT+3 ticks each, an `ok` tick after each, and
+/// the count of the alert whose title holds `title` at every point that
+/// matters. Returns the fixture for the caller's own checks.
+///
+/// WHY (backlog 0fa069da, 2026-12-24). Each of the three alerts that
+/// ask for hands was raised on EVERY five-minute tick past the limit,
+/// its body one "dark for N checks" higher than the last; with the API
+/// dark each went to its own spool file and the next `ok` replayed every
+/// one, so the outage of 2026-12-19..23 filed 1133 urgent backlog items.
+/// One per episode, raised on the first tick that asks, re-armed by the
+/// next `ok` — the shape the "watchdog blind" alert already had.
+fn hands_once_per_dark_episode(
+    name: &str,
+    mode: &str,
+    stamp: &str,
+    extra: &[(&'static str, &'static str)],
+    title: &str,
+) -> Forge {
+    let f = Forge::new(name);
+    write_file(&f.dir.join("stamp"), &format!("{stamp}\n"));
+    let limit = UNIT_LIMIT.to_string();
+    let mut dark: Vec<(&str, &str)> = vec![("STUB_API", "down"), ("WATCHDOG_DARK_LIMIT", &limit)];
+    dark.extend_from_slice(extra);
+    let raised = |alerts: &[String]| alerts.iter().filter(|a| a.contains(title)).count();
+    for episode in 1..=2 {
+        for tick in 1..=UNIT_LIMIT + 3 {
+            let o = f.run_with("infra/forge/cluster-watchdog.sh", mode, &[], &dark);
+            let t = text(&o);
+            if tick >= UNIT_LIMIT {
+                assert_eq!(
+                    o.status.code(),
+                    Some(1),
+                    "episode {episode} tick {tick}: {t}"
+                );
+                assert!(
+                    t.contains("hands needed"),
+                    "episode {episode} tick {tick}: the journal still says it every tick: {t}"
+                );
+            }
+        }
+        let kept = f.spooled();
+        assert_eq!(
+            raised(&kept),
+            1,
+            "episode {episode}: one {title:?} alert per dark episode, not one per tick: {kept:#?}"
+        );
+        // The API answers again: this tick files what was kept, once.
+        let o = f.run_with(
+            "infra/forge/cluster-watchdog.sh",
+            "answer",
+            &[],
+            &[("STUB_POST", "ok"), ("WATCHDOG_DARK_LIMIT", &limit)],
+        );
+        let t = text(&o);
+        assert_eq!(o.status.code(), Some(0), "episode {episode} ok tick: {t}");
+        let posted = f.posted();
+        assert_eq!(
+            raised(&posted),
+            1,
+            "episode {episode}: the ok tick files it once: {posted:#?}\n{t}"
+        );
+        assert_eq!(posted.len(), kept.len(), "{posted:#?}\n{t}");
+        assert!(f.spooled().is_empty(), "{:#?}", f.spooled());
+        assert!(
+            !f.dir.join("hands").exists(),
+            "episode {episode}: `ok` ends the episode, so the next one raises again: {t}"
+        );
+        std::fs::remove_file(f.dir.join("posted")).expect("posted");
+    }
+    f
+}
+
+#[test]
+fn a_blind_dark_episode_asks_for_hands_once() {
+    hands_once_per_dark_episode(
+        "watchdog-hands-once-blind",
+        "refuse",
+        "abc1234",
+        &[],
+        "the watchdog cannot read the cluster to roll it",
+    );
+}
+
+#[test]
+fn a_dark_episode_on_the_last_converged_build_asks_for_hands_once() {
+    hands_once_per_dark_episode(
+        "watchdog-hands-once-stamp",
+        "answer",
+        "abc1234",
+        &[],
+        "the last converged build itself is dark",
+    );
+}
+
+#[test]
+fn a_rollback_that_does_not_restore_asks_for_hands_once_and_still_rolls_every_tick() {
+    let f = hands_once_per_dark_episode(
+        "watchdog-hands-once-rollback",
+        "answer",
+        "def5678",
+        &[("STUB_PATCH", "fail")],
+        "the rollback to def5678 did not restore it",
+    );
+    // The lever is untouched: every tick past the limit still tries the
+    // rollback, in both episodes — only the alert is once.
+    let patches = f
+        .argv()
+        .lines()
+        .filter(|l| l.contains(" kubectl --kubeconfig=/kc patch deploy boss "))
+        .count();
+    assert_eq!(patches, 2 * 4, "{}", f.argv());
 }
 
 #[test]

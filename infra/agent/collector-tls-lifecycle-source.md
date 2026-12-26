@@ -6,8 +6,12 @@ Service, network exception, controller binding or managed login. Parent 3869107c
 remains open for protected installation and complete native acceptance.
 
 The fixed target is boss/boss-managed-cache-server-tls. The existing SecretStore
-whole-object reader and UID/resourceVersion conditional writer are the only
-storage doors. Missing or foreign state refuses; the module cannot create a
+whole-object reader and UID/resourceVersion conditional writer are the storage
+doors the lifecycle uses. A second writer exists as source with no caller (as
+of 2026-12-17): the observer's native compare-and-swap, `TlsNative`, which keeps
+the cluster's whole reply for the mutation journal of backlog 68e53553. It too
+sends only the observed UID and a nonzero resourceVersion, and only the six
+schema keys below, each once. Missing or foreign state refuses; the module cannot create a
 Secret or fall back to an unconditional write. Private EC-P256 key material is
 minted in process and stays in the named Secret boundary. Debug/errors and
 public progress never contain it. One fixed-DNS, one-day server certificate
@@ -111,7 +115,9 @@ parsers. Every invocation gets its own UUID, local clock and sixty-second
 deadline. Whole native HTTP status, headers and raw body, fresh current-trust
 observations, canonical served leaf PEM/DER and full TLS errors are retained
 privately beside an attributable outcome manifest. An oversized HTTP body is
-retained as an explicitly incomplete bounded prefix and cannot qualify.
+retained as an explicitly incomplete bounded prefix and cannot qualify; so are
+oversized headers, kept whole up to their own bound, so that every reply a
+capture keeps fits the size the private store reads back.
 Original workload, Secret and public-trust reads bracket the operation;
 immutable desired trust alone is never evidence that trust is installed.
 

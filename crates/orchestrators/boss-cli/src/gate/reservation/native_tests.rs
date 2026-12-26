@@ -290,6 +290,9 @@ struct Native {
     // cadence door would hand back, observations and all (backlog
     // 443023a4). `None` answers null: the rule never fired.
     last_firing: Mutex<Option<Value>>,
+    // The one instant every acceptance receipt is read back at, so two
+    // requests tie (review 2504a449 F1); the wall clock never gives a tie.
+    one_instant: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
 }
 #[derive(Clone)]
 struct Execution {
@@ -744,6 +747,16 @@ async fn claim_reply_fault(
     {
         return Json(json!({"total":1,"data":[]})).into_response();
     }
+    if request.method() == Method::GET
+        && request.uri().path().contains("/metadata/conditional/")
+        && let Some(instant) = *native.one_instant.lock().await
+    {
+        let (parts, body) = next.run(request).await.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let mut receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        receipt["applied_at"] = json!(instant);
+        return (parts.status, Json(receipt)).into_response();
+    }
     if native.priority_fault.load(Ordering::SeqCst) == 1
         && request.method() == Method::GET
         && request.uri().path() == "/api/jobs"
@@ -863,6 +876,34 @@ async fn claim_reply_fault(
 /// resolves it to that agent's canonical id before any write is judged.
 const FIXTURE_ALIAS: &str = "builder@example.invalid";
 
+/// The recorded `prove-gate-volume` run that makes `node` a host a
+/// request may be bound to (`node_binding::proof_of`).
+async fn prove_gate_volume(repo: &boss_jobs::InMemoryJobs, node: &str) {
+    let mut proof = boss_core::job::Job::new(
+        "ops-request",
+        boss_core::job::Subject::new("custom", "forge"),
+        format!("prove-gate-volume {node} on forge"),
+        "agent-test",
+        boss_core::job::Priority::Standard,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
+    );
+    proof.status = boss_core::job::JobStatus::Closed;
+    proof.metadata = json!({"verb": "prove-gate-volume", "args": [node], "host": "forge"});
+    repo.create_job(&proof).await.unwrap();
+    let mut execute = boss_core::job::Step::new(proof.id, "task", "Run prove-gate-volume", 3);
+    execute.spec_slug = Some("execute".into());
+    execute.status = boss_core::job::StepStatus::Completed;
+    execute.metadata = json!({
+        "disposition": "answered", "exit_code": "0", "output": "ran\n",
+        "effect": format!(
+            "prove-gate-volume: PROVEN {node} device 66311 marker /gate-runs/.gate-volume \
+             — Job gate-volume-proof completed on {node}, and its log reads the marker \
+             back: proven 2026-11-11T20:11:50Z node={node}"
+        ),
+    });
+    repo.add_step(&execute).await.unwrap();
+}
+
 impl Fixture {
     async fn new() -> Self {
         Self::configured(None, false).await
@@ -871,12 +912,18 @@ impl Fixture {
     /// registered under [`FIXTURE_ALIAS`] — the live shape in which a
     /// gate signed as an alias meets a receipt naming the canonical id.
     async fn aliased() -> Self {
-        Self::configured_with(None, false, true).await
+        Self::configured_with(None, false, true, &["w-1"]).await
     }
     async fn configured(schema: Option<Value>, for_cli: bool) -> Self {
-        Self::configured_with(schema, for_cli, false).await
+        Self::configured_with(schema, for_cli, false, &["w-1"]).await
     }
-    async fn configured_with(schema: Option<Value>, for_cli: bool, login: bool) -> Self {
+    /// `hosts`: the nodes whose gate volume is proven on the record.
+    async fn configured_with(
+        schema: Option<Value>,
+        for_cli: bool,
+        login: bool,
+        hosts: &[&str],
+    ) -> Self {
         use boss_jobs::registry::InMemoryWorkflows;
         // Hold both declared service ports on a unique loopback address.
         // This exercises live door address derivation without a shared
@@ -964,27 +1011,9 @@ impl Fixture {
         // 4c56af06 and 690b7fa7 prove it live: the launcher offers only a
         // proven host (review 44e711b4 A4), so a fixture without the
         // record would render every request unbound.
-        let mut proof = boss_core::job::Job::new(
-            "ops-request",
-            boss_core::job::Subject::new("custom", "forge"),
-            "prove-gate-volume w-1 on forge",
-            "agent-test",
-            boss_core::job::Priority::Standard,
-            chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
-        );
-        proof.status = boss_core::job::JobStatus::Closed;
-        proof.metadata = json!({"verb": "prove-gate-volume", "args": ["w-1"], "host": "forge"});
-        repo.create_job(&proof).await.unwrap();
-        let mut execute = boss_core::job::Step::new(proof.id, "task", "Run prove-gate-volume", 3);
-        execute.spec_slug = Some("execute".into());
-        execute.status = boss_core::job::StepStatus::Completed;
-        execute.metadata = json!({
-            "disposition": "answered", "exit_code": "0", "output": "ran\n",
-            "effect": "prove-gate-volume: PROVEN w-1 device 66311 marker /gate-runs/.gate-volume \
-                       — Job gate-volume-proof completed on w-1, and its log reads the marker \
-                       back: proven 2026-11-11T20:11:50Z node=w-1",
-        });
-        repo.add_step(&execute).await.unwrap();
+        for node in hosts {
+            prove_gate_volume(&repo, node).await;
+        }
         let repo = Arc::new(repo.with_workflows(registry.clone()));
         let bus = boss_testing::RecordingEventBus::new();
         let mut state = boss_jobs::http::JobsApiState::minimal(
@@ -1594,6 +1623,36 @@ async fn an_alias_caller_claims_confirms_and_sends_through_create_on() {
         "the attempt names the canonical actor the receipt names, never the alias"
     );
     assert!(model::read(&metadata).unwrap().unwrap().consumed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_packet_census_reports_an_oversized_projection_before_upload() {
+    let fixture = Fixture::new().await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let cap = crate::attach::largest_file();
+    fixture.native.jobs.lock().await.insert(
+        "gate-wide".into(),
+        json!({
+            "metadata": {"name": "gate-wide", "namespace": "fixture", "uid": "wide",
+                "labels": {"app": "gate-runner"}},
+            "spec": {},
+            "status": {"conditions": [{"message": "x".repeat(cap as usize)}]}
+        }),
+    );
+    let error = native_census_on(&doors, "fixture", "app=gate-runner", &fixture.input.packet)
+        .await
+        .err()
+        .expect("the required decision evidence cannot fit");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!(
+            "projected native packet census exceeds the {cap}-byte artifact bound"
+        )),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6909,4 +6968,385 @@ async fn an_ordinary_gate_is_not_reused_as_an_arms_packet_but_the_same_arm_is() 
         1,
         "and files no second packet"
     );
+}
+
+/// A live gate Job bound to `node`, as `node_binding::bind` binds one.
+fn gate_job_on(name: &str, packet: &str, node: &str) -> Value {
+    let mut job = stored_gate_job(name, packet);
+    job["spec"] = json!({"template":{"spec":{"affinity":{"nodeAffinity":{
+        "requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[
+            {"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In",
+                "values":[node]}]}]}}}}}});
+    job
+}
+
+/// THE LINE IS COUNTED WHEN A REQUEST IS BOUND TO ITS NODE (backlog
+/// 7fe00359), through the real doors: the open gate-runs off the jobs
+/// API, each waiting request's node off its retained bytes, the bays off
+/// the native census. Every bay is busy throughout, so the choice before
+/// this read zero free on both hosts and bound every request to w-1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_request_is_bound_to_the_host_whose_line_is_shorter() {
+    let fixture = Fixture::configured_with(None, false, false, &["w-1", "w-4"]).await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    let original = fixture
+        .repo
+        .get_job(&boss_core::job::JobId::from_uuid(
+            Uuid::parse_str(&fixture.input.packet).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut packets = Vec::new();
+    for _ in 0..3 {
+        let mut row = original.clone();
+        row.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
+        fixture.repo.create_job(&row).await.unwrap();
+        packets.push(row.id.to_string());
+    }
+    for (name, node) in [("a", "w-1"), ("b", "w-1"), ("c", "w-1"), ("d", "w-4")] {
+        fixture
+            .native
+            .jobs
+            .lock()
+            .await
+            .insert(name.into(), gate_job_on(name, name, node));
+    }
+    let bound = async |packet: &str| {
+        renew_on(&doors, packet, now).await.unwrap();
+        let (intent, bytes) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            FIXTURE_HEAD,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .expect("no read of the line may refuse a gate");
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        (
+            crate::gate::node_binding::bound_node(&request).unwrap(),
+            intent,
+        )
+    };
+
+    // Nobody waits: the tie is w-1's, and the request joins its line.
+    let first = &fixture.input.packet;
+    let (node, intent) = bound(first).await;
+    assert_eq!(node, "w-1");
+    submission::submit_on(
+        &doors,
+        &intent,
+        &json!({"branch":"fixture","sha":FIXTURE_HEAD,"worktree":"fixture-original-checkout"}),
+    )
+    .await
+    .unwrap();
+
+    // One waits on w-1 and none on w-4.
+    assert_eq!(bound(&packets[0]).await.0, "w-4");
+
+    // The first request's Job runs in one of w-1's three bays, and its
+    // packet does not say so yet: one load, not two.
+    let ended = {
+        let mut jobs = fixture.native.jobs.lock().await;
+        let ended = jobs.remove("c").unwrap();
+        jobs.insert("first".into(), gate_job_on("first", first, "w-1"));
+        ended
+    };
+    assert_eq!(bound(&packets[1]).await.0, "w-1");
+
+    // It waits again and the line cannot be read: the choice is the one
+    // made on bays alone, and the gate is not refused.
+    {
+        let mut jobs = fixture.native.jobs.lock().await;
+        jobs.remove("first");
+        jobs.insert("c".into(), ended);
+    }
+    fixture.repo.fail_jobs_list("gate-run", 0);
+    assert_eq!(bound(&packets[2]).await.0, "w-1");
+}
+
+/// A CLAIM WHOSE GATE JOB IS GONE FREES ITS BAY AT SUBMISSION TOO (backlog
+/// 8b3ee014), through the real doors. On 2026-12-24 w-4's one bay was
+/// claimed for a gate-run of 12-18 whose Job had aged out, and the
+/// submission judged that claim at the epoch, where nothing is ever past
+/// its grace: w-4 read full, all 65 requests measured that day were bound
+/// to w-1, and only one bound to w-4 could have retaken the bay. Judged by
+/// the clock it was handed, the submission reads the bay free, and the
+/// send retakes it. A claim inside its grace still holds the bay: its gate
+/// Job may be on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_whose_gate_job_is_gone_does_not_hold_its_host_at_submission() {
+    let fixture = Fixture::configured_with(None, false, false, &["w-1", "w-4"]).await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    // The clock `prepare_on` hands `choose_on` in this file.
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    let packet = &fixture.input.packet;
+    renew_on(&doors, packet, now).await.unwrap();
+
+    // w-1's three bays run three gates; w-4's one bay is claimed for a
+    // gate-run with no gate Job.
+    let claim = |index: usize, packet: &str, age_secs: i64| {
+        let mut claim = bay::claim_document(index, packet, "fixture", "fixture.invalid/gate");
+        claim["metadata"]["uid"] = json!(format!("uid-{packet}"));
+        claim["metadata"]["creationTimestamp"] =
+            json!((now - chrono::Duration::seconds(age_secs)).to_rfc3339());
+        claim
+    };
+    for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let mut jobs = fixture.native.jobs.lock().await;
+        jobs.insert(name.into(), gate_job_on(name, name, "w-1"));
+        let mut bays = fixture.native.bays.lock().await;
+        bays.insert(bay::bay_name(index), claim(index, name, 1_200));
+    }
+    let bound_beside_a_claim_aged = async |age_secs: i64| {
+        fixture
+            .native
+            .bays
+            .lock()
+            .await
+            .insert(bay::bay_name(3), claim(3, "gone", age_secs));
+        let (_, bytes) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            FIXTURE_HEAD,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        (
+            crate::gate::node_binding::bound_node(&request).unwrap(),
+            request,
+        )
+    };
+
+    // Young: held. Neither host has a bay free, and the tie is w-1's.
+    let young = bound_beside_a_claim_aged(bay::PENDING_GRACE_SECS - 1).await;
+    assert_eq!(young.0, "w-1", "a claim inside its grace holds its bay");
+
+    // Past its grace: free, and w-4 is the one host with a bay.
+    let (node, request) = bound_beside_a_claim_aged(bay::PENDING_GRACE_SECS).await;
+    assert_eq!(node, "w-4", "a claim whose gate Job is gone holds no bay");
+
+    // The send retakes that bay, so the stale claim ends here.
+    let (held, record) = bay::reserve_on(&doors, "fixture", packet, &request, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (held.name, &record["node"]),
+        (bay::bay_name(3), &json!("w-4"))
+    );
+    let bays = fixture.native.bays.lock().await;
+    assert_eq!(
+        bays[&bay::bay_name(3)]["metadata"]["labels"]["boss.dev/packet"],
+        json!(packet)
+    );
+}
+
+/// One bay, and a request accepted before another, moved to a second host
+/// by a successor submitted after both (design ba7d80d1). `withdrawn`:
+/// whether the original's guarded claim names that successor. Answers the
+/// pass's report with the original, the successor and the other request.
+/// `early`: how long before the original's own acceptance both records
+/// put its place. `tied`: the ids of the original and the other request,
+/// when all three are to be accepted at one instant.
+async fn a_pass_over_a_moved_request(
+    withdrawn: bool,
+    early: chrono::Duration,
+    tied: Option<[Uuid; 2]>,
+) -> (Fixture, supervisor::Report, [String; 3]) {
+    use boss_jobs::gate_move;
+    let fixture = Fixture::new().await;
+    let checkout = fixture._files.path().join("moved-request-clone");
+    std::fs::create_dir(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["-c", "commit.gpgsign=false", "-c", "user.name=Fixture"])
+            .args(["-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=fixture"]);
+    git(&["commit", "--allow-empty", "-m", "Fixture"]);
+    git(&["remote", "add", "origin", checkout.to_str().unwrap()]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let own = Uuid::parse_str(&fixture.input.packet).unwrap();
+    let [first, other] = tied.unwrap_or_else(|| [own, Uuid::new_v4()]);
+    let template = fixture
+        .repo
+        .get_job(&boss_core::job::JobId::from_uuid(own))
+        .await
+        .unwrap()
+        .unwrap();
+    let source = json!({"branch":"fixture","sha":head,"worktree":"fixture-original-checkout"});
+    let packets = [first, gate_move::successor_of(first), other];
+    for id in packets.iter().filter(|id| **id != own) {
+        let mut row = template.clone();
+        row.id = boss_core::job::JobId::from_uuid(*id);
+        row.metadata = source.clone();
+        fixture.repo.create_job(&row).await.unwrap();
+    }
+    let [original, successor, other] = packets.map(|id| id.to_string());
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let builder = qualification_doors(&client, &fixture.input);
+    let mut input = fixture.input.clone();
+    input.operation = "supervise".into();
+    let resident = qualification_doors(&client, &input);
+    let now = model::instant("2026-10-16T13:00:00Z").unwrap();
+    let submit = async |doors: &Doors<'_>, packet: &str, extra: Value| {
+        renew_on(doors, packet, now).await.unwrap();
+        let mut patch = source.clone();
+        for (key, value) in extra.as_object().unwrap() {
+            patch[key] = value.clone();
+        }
+        api(
+            doors,
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{packet}/metadata"),
+            Some(json!({"sha":head})),
+        )
+        .await
+        .unwrap();
+        let manifest = fixture_manifest(packet, "");
+        let (intent, _) = prepare_on(doors, packet, "fixture", &head, "full", &manifest)
+            .await
+            .unwrap();
+        submission::submit_on(doors, &intent, &patch).await.unwrap()
+    };
+    let accepted = submit(&builder, &original, json!({})).await;
+    let between = submit(&builder, &other, json!({})).await;
+    let mut moved = gate_move::HostMove::of(&accepted.job, &accepted, "w-1", "w-4").unwrap();
+    moved.accepted_at -= early;
+    if withdrawn {
+        let mut receipt = withdrawal_receipt("moved to w-4", None);
+        receipt[gate_move::MOVED_TO] = json!(moved);
+        settlement::claim_on(&resident, &original, "fixture", &receipt, now)
+            .await
+            .unwrap();
+    }
+    let late = submit(&resident, &successor, json!({gate_move::KEY: moved})).await;
+    assert!(accepted.applied_at < between.applied_at && between.applied_at < late.applied_at);
+    assert_eq!(late.actor, gate_move::SUPERVISOR);
+    assert_eq!(identity::CONDUCTOR, gate_move::SUPERVISOR);
+    if tied.is_some() {
+        *fixture.native.one_instant.lock().await = Some(accepted.applied_at);
+    }
+    let report = supervisor::pass_on(&resident, &checkout, "fixture", 1, now)
+        .await
+        .unwrap();
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
+    (fixture, report, [original, successor, other])
+}
+
+/// A MOVED REQUEST KEEPS ITS PLACE AND RUNS ONCE (design ba7d80d1, backlog
+/// 7fe00359). The successor was accepted last and takes the one bay from
+/// the request accepted between; the original, still open because its
+/// close is the move's last write, launches nothing and counts ahead of
+/// nobody, and its packet says where it went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_request_launches_once_at_the_place_it_was_accepted() {
+    let (fixture, report, [original, successor, other]) =
+        a_pass_over_a_moved_request(true, chrono::Duration::zero(), None).await;
+    assert_eq!(
+        report.launched,
+        std::slice::from_ref(&successor),
+        "{report:?}"
+    );
+    assert_eq!(report.waiting.len(), 1, "{report:?}");
+    assert_eq!(report.waiting[0]["packet"], json!(other));
+    assert_eq!(report.waiting[0]["position"], json!(1), "{report:?}");
+    let kept = fixture.metadata().await;
+    let why = kept[crate::gate::QUEUE_RETAINED]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        why.contains("moved from w-1 to w-4") && why.contains(&successor),
+        "{kept}"
+    );
+    assert!(kept.get(attempt::KEY).is_none(), "{original} was sent");
+}
+
+/// ONE BRANCH NEVER RUNS TWICE. While the original's record does not say
+/// it was withdrawn for this successor, the original launches and the
+/// successor does not, whatever place it claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_waits_until_its_original_is_withdrawn_for_it() {
+    let (_fixture, report, [original, successor, _]) =
+        a_pass_over_a_moved_request(false, chrono::Duration::zero(), None).await;
+    assert_eq!(
+        report.launched,
+        std::slice::from_ref(&original),
+        "{report:?}"
+    );
+    assert!(
+        report.retained.iter().any(|kept| {
+            kept["packet"] == json!(successor)
+                && kept["reason"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("does not record its withdrawal"))
+        }),
+        "{report:?}"
+    );
+}
+
+/// The place inherited is the one the original's own receipt gives, even
+/// when both records agree on an older one: the next request goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inherited_place_is_held_to_the_originals_own_receipt() {
+    let (_fixture, report, [_, successor, other]) =
+        a_pass_over_a_moved_request(true, chrono::Duration::hours(1), None).await;
+    assert_eq!(report.launched, [other], "{report:?}");
+    assert!(
+        report.retained.iter().any(|kept| {
+            kept["packet"] == json!(successor)
+                && kept["reason"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("inherits a place at"))
+        }),
+        "{report:?}"
+    );
+}
+
+/// THE TIE IS THE ORIGINAL'S (review 2504a449 F1). Two requests accepted
+/// at one instant and one bay: the moved one launches first only if its
+/// original's id sorts first, wherever its successor's id sorts, and the
+/// successor is what is launched and reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_request_keeps_its_side_of_a_tie() {
+    for (own, peer, ahead) in [(1, 2, true), (u128::MAX - 1, u128::MAX - 2, false)] {
+        let ids = [own, peer].map(Uuid::from_u128);
+        let (_fixture, report, [_, successor, other]) =
+            a_pass_over_a_moved_request(true, chrono::Duration::zero(), Some(ids)).await;
+        assert_eq!(successor > other, ahead, "its own id sorts the other way");
+        let [first, second] = if ahead {
+            [successor, other]
+        } else {
+            [other, successor]
+        };
+        assert_eq!(report.launched, [first], "{report:?}");
+        assert_eq!(report.waiting.len(), 1, "{report:?}");
+        assert_eq!(report.waiting[0]["packet"], json!(second), "{report:?}");
+        assert_eq!(report.waiting[0]["position"], json!(1), "{report:?}");
+    }
 }

@@ -329,7 +329,7 @@ pub(crate) fn left_behind_alarm_body(
         // The platform owner as the registry answers it, never a literal
         // person — the same as every conductor alarm (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "tags": ["pipeline", "dock"],
         "metadata": metadata,
     })

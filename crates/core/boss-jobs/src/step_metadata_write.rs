@@ -116,10 +116,20 @@ pub fn is_step_race(body: &Value) -> bool {
 /// `held_for_parent_route` links a route wait to the pop that observed
 /// it. Its writer is the return transaction (aae79d4d).
 ///
+/// `measured_at_admission` is written by the frame planner. The tag duty
+/// uses that finding at completion (631e65d8).
+///
 /// `claim_request` names the station pull that holds the step. Its
 /// writers are the claim and the merge that ends it
 /// ([`crate::agent_runs::claim_request`], design 928cb553 D1): a writer
 /// that could set it could pass another pull's claim off as its own.
+///
+/// `verdict_marked` is the mark a review verdict leaves on its car's
+/// review step ([`crate::detached_verdict::MARK`], backlog d13c6642). A
+/// step release lands only while it still reads as it was judged, so a
+/// writer that could put the old value back could take a verdict off the
+/// car in silence (review 943bf29a F4). Its one writer is the job metadata
+/// door that recorded the verdict, straight to the store.
 ///
 /// The step's agent block is the protocol's as well, and its keys are
 /// [`crate::agent_spec::KEYS`], read from there by
@@ -135,7 +145,9 @@ pub const PROTOCOL_KEYS: &[&str] = &[
     crate::records_before_claim::KEY,
     crate::records_before_claim::CLAIMED_KEY,
     crate::station_returns::HELD_FOR_PARENT_ROUTE,
+    crate::station_frames::MEASURED_AT_ADMISSION,
     crate::agent_runs::claim_request::CLAIM_REQUEST_KEY,
+    crate::detached_verdict::MARK,
 ];
 
 /// The hint a refused protocol key carries, on both doors.
@@ -343,7 +355,12 @@ mod tests {
 
     #[test]
     fn slice_qualification_is_reserved_even_before_a_writer_is_enabled() {
-        for key in ["claim_contract", "slice_qualification", "claim_request"] {
+        for key in [
+            "claim_contract",
+            "slice_qualification",
+            "claim_request",
+            "verdict_marked",
+        ] {
             let stored = json!({key: {"generation": 1}});
             assert_eq!(protocol_keys_changed(&json!({}), &stored), vec![key]);
             assert_eq!(protocol_keys_changed(&stored, &json!({})), vec![key]);
@@ -365,6 +382,11 @@ mod tests {
             protocol_keys_changed(&stored, &unrelated_note),
             ["held_for_parent_route"]
         );
+    }
+
+    #[test]
+    fn admission_measurement_is_owned_by_the_frame_planner() {
+        assert!(PROTOCOL_KEYS.contains(&"measured_at_admission"));
     }
 
     fn obj(v: Value) -> Map<String, Value> {

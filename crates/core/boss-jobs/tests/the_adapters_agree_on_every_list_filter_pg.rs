@@ -71,6 +71,7 @@ boss_testing::adapters_agree! {
         metadata_contains,
         a_non_object_metadata_filter_is_refused,
         metadata_has,
+        answering_item,
         review_car,
         company_outcome,
         scope,
@@ -104,6 +105,7 @@ const _: fn(JobFilter) = |filter| {
         waiting_on: _,            // case `waiting_on`
         metadata_contains: _,     // case `metadata_contains`
         metadata_has: _,          // case `metadata_has`
+        answering_item: _,        // case `answering_item`
         company_outcome: _,       // case `company_outcome`
         scope: _,                 // case `scope`
         partition: _,             // case `partition`
@@ -768,6 +770,71 @@ async fn metadata_has<R: JobsRepository>(repo: &R, adapter: &str) {
         ..Default::default()
     };
     narrows(repo, adapter, filter, &["finding", "finding-null"]).await;
+}
+
+async fn answering_item<R: JobsRepository>(repo: &R, adapter: &str) {
+    let item = JobId::new();
+    let other = JobId::new();
+    let case = |title, kind: &str, metadata| {
+        with(title, |job| {
+            job.kind = kind.into();
+            job.metadata = metadata;
+        })
+    };
+    let cases = [
+        case(
+            "primary",
+            "ship-a-change",
+            serde_json::json!({"backlog_item": item}),
+        ),
+        case(
+            "also",
+            "ship-a-change",
+            serde_json::json!({"also_answers": [other, item]}),
+        ),
+        case(
+            "other",
+            "ship-a-change",
+            serde_json::json!({"also_answers": [other]}),
+        ),
+        case(
+            "wrong-kind",
+            "backlog-item",
+            serde_json::json!({"backlog_item": item}),
+        ),
+        case(
+            "partial",
+            "ship-a-change",
+            serde_json::json!({"partial_item": item}),
+        ),
+        case(
+            "scalar",
+            "ship-a-change",
+            serde_json::json!({"also_answers": item}),
+        ),
+    ];
+    for job in &cases {
+        repo.create_job(job).await.expect("seed answering-car case");
+    }
+    let filter = JobFilter {
+        answering_item: Some(item),
+        ..Default::default()
+    };
+    let (rows, total) = repo.list_jobs(&filter, 1, 0).await.expect("first page");
+    assert_eq!(
+        total, 2,
+        "{adapter}: count includes exactly the answering cars"
+    );
+    assert_eq!(rows.len(), 1, "{adapter}: page limit still applies");
+    let (next, total) = repo.list_jobs(&filter, 1, 1).await.expect("second page");
+    assert_eq!(total, 2, "{adapter}: count is independent of paging");
+    let mut titles: Vec<_> = rows
+        .iter()
+        .chain(&next)
+        .map(|job| job.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["also", "primary"], "{adapter}: exact answer links");
 }
 
 async fn review_car<R: JobsRepository>(repo: &R, adapter: &str) {

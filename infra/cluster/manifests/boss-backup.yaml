@@ -173,7 +173,11 @@ spec:
   timeZone: Etc/UTC        # 723c0828: the lower plan can fence this schedule without guessing the controller's zone.
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
+  # ONE, NOT THREE. A kept Job goes on naming the claims its pods mounted,
+  # and retire-volume-claim.sh refuses a claim any Job names. Two failures
+  # from October 2026 held boss-backups that way in December. The last
+  # failure stays to be read; each night's packet records the older ones.
+  failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
       backoffLimit: 1

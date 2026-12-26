@@ -36,7 +36,7 @@
     phaseLabel,
     redsCell,
     releasableHeld,
-    releaseBody,
+    postRelease,
     safeSaysNo,
     shortSha,
     trainTone,
@@ -112,24 +112,6 @@
   let confirming = $state<string | null>(null);
   let releasing = $state(false);
   let released = $state<Readonly<Record<string, Readonly<{ ok: boolean; text: string }>>>>({});
-
-  async function postRelease(h: HeldCar): Promise<Readonly<{ ok: boolean; text: string }>> {
-    const body = releaseBody(h);
-    if (body === null) return { ok: false, text: 'no review run to release on' };
-    try {
-      const r = await fetch(`/api/jobs/${encodeURIComponent(h.id)}/release`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const text = (await r.text()).trim();
-      return r.ok
-        ? { ok: true, text: 'released — it boards at the next tick' }
-        : { ok: false, text: `HTTP ${r.status}${text ? ` — ${text}` : ''}` };
-    } catch (e) {
-      return { ok: false, text: e instanceof Error ? e.message : String(e) };
-    }
-  }
 
   /** One at a time, in the order listed, so each answer is recorded
    *  against its car before the next is asked. */

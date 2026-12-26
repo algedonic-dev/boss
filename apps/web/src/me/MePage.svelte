@@ -23,6 +23,7 @@
     filterByProtocol,
     protocolCounts,
     waitingOf,
+    waitsForAgent,
     type MyDayQueues,
     type AssignmentRow,
   } from './assignments';
@@ -99,6 +100,8 @@
     notMineToDo: filterByProtocol(queues?.notMineToDo ?? [], protocol),
     inFlightElsewhere: filterByProtocol(queues?.inFlightElsewhere ?? [], protocol),
   });
+  const agentWaits = $derived(shown.notMineToDo.filter(waitsForAgent));
+  const automationWaits = $derived(shown.notMineToDo.filter(row => !waitsForAgent(row)));
   const totalShown = $derived(
     shown.verdicts.length +
       shown.mine.length +
@@ -522,29 +525,20 @@
           {/if}
         </Section>
 
-        <!-- Role-matched, unclaimed, and NOT a person's job. The
-             protocol says an agent (or a child job, or an external
-             event) completes these, so a row here is the automation
-             having not run — not work anybody should quietly pick up.
-             Rendered as its own section rather than mixed into "Up for
-             grabs" because the reader's question is different: not
-             "what should I do next" but "what is stuck". Kept out of
-             the queue above entirely, since a human claiming an
-             agent-completion step is how a protocol silently becomes
-             manual. -->
-        {#if !sharedLoading && sharedError === null && shown.notMineToDo.length > 0}
-          <Section title="Waiting on automation" wide>
-            <div class="myday-automation-note">
-              The protocol says these complete without a person — an agent
-              takes them, or automation does. They are on your role's queue
-              because nothing has picked them up.
-            </div>
-            <div class="myday-jobs-list">
-              {#each shown.notMineToDo as row (row.step.id)}
-                <PacketCard card={assignmentPacket(row)} />
-              {/each}
-            </div>
-          </Section>
+        {#snippet waitingQueue(title: string, rows: readonly AssignmentRow[])}
+          {#if rows.length > 0}
+            <Section {title} wide>
+              <div class="myday-jobs-list">
+                {#each rows as row (row.step.id)}
+                  <PacketCard card={assignmentPacket(row)} />
+                {/each}
+              </div>
+            </Section>
+          {/if}
+        {/snippet}
+        {#if !sharedLoading && sharedError === null}
+          {@render waitingQueue('Waiting on an agent', agentWaits)}
+          {@render waitingQueue('Waiting on automation', automationWaits)}
         {/if}
       {/if}
 

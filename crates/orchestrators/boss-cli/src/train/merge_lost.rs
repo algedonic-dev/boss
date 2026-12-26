@@ -100,7 +100,7 @@ pub(crate) fn merge_lost_item_body(
         "owner_id": owner,
         "status": "open",
         "tags": [],
-        "priority": "urgent",
+        "priority": "critical",
         "metadata": {
             "input_channel": "pipeline-failure",
             "reporter": "conductor",
@@ -199,7 +199,7 @@ mod tests {
             "emp-david",
         );
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["metadata"]["input_channel"], "pipeline-failure");
         let title = body["title"].as_str().unwrap();
         assert!(

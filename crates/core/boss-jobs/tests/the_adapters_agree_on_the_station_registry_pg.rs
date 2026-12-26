@@ -54,6 +54,9 @@ use boss_core::job::{JobStatus, StepStatus};
 use boss_jobs::events::{STATION_DRAFT_SAVED, STATION_PUBLISHED, STATION_RETIRED};
 use boss_jobs::registry::WorkflowStatus;
 use boss_jobs::station_queue::{DisciplineKey, StationPredicate, StepMatch};
+use boss_jobs::stations::{
+    FlowMark, StationFlowMarks, StationHostBudget, StationMode, StationTrustBoundary, StillBound,
+};
 use boss_jobs::{
     InMemoryStations, PgStations, StationCapability, StationError, StationKind, StationLens,
     StationRegistry, StationSpec,
@@ -131,8 +134,11 @@ boss_testing::adapters_agree! {
         a_fresh_registry_holds_no_suite_station,
         a_draft_lands_whole_at_the_next_version_and_is_not_live,
         publish_promotes_the_newest_draft_and_retires_the_active,
+        exact_publication_requires_the_latest_draft_and_its_author,
+        exact_publication_preserves_the_protected_station_fields,
         a_publish_with_no_draft_refuses_and_records_nothing,
         an_unviable_draft_refuses_publish_and_flips_nothing,
+        a_judged_publish_is_shown_both_trees_and_a_refusal_flips_nothing,
         an_edge_to_no_active_station_refuses_publish_and_flips_nothing,
         a_feed_into_no_limit_refuses_publish_and_both_fields_read_back_as_written,
         retire_is_idempotent_and_keeps_history_readable,
@@ -447,6 +453,344 @@ async fn publish_promotes_the_newest_draft_and_retires_the_active<W: World>(w: &
     assert_eq!(actor, "emp-cto", "{adapter}: signed by the author");
 }
 
+async fn exact_publication_requires_the_latest_draft_and_its_author<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    let name = "suite-authored";
+    draft(w, viable(name), 60).await;
+    let active = publish(w, name).await;
+    let first = draft(w, viable(name), 120).await;
+    let other = ActorId::human("emp-other");
+    let second = w
+        .repo()
+        .create_draft(viable(name), &other, at(180))
+        .await
+        .expect("save the other author's draft");
+    let facts = w.facts().await;
+
+    let stale = w
+        .repo()
+        .publish_draft(name, Some(first.version), &author(), at(240))
+        .await;
+    assert!(
+        matches!(stale, Err(StationError::Conflict(_))),
+        "{adapter}: {stale:?}"
+    );
+    let foreign = w
+        .repo()
+        .publish_draft(name, Some(second.version), &author(), at(240))
+        .await;
+    assert!(
+        matches!(foreign, Err(StationError::Conflict(_))),
+        "{adapter}: {foreign:?}"
+    );
+    assert_eq!(
+        w.repo().get_active(name).await.unwrap(),
+        active,
+        "{adapter}"
+    );
+    assert_eq!(w.facts().await, facts, "{adapter}: refusals wrote no fact");
+
+    let promoted = w
+        .repo()
+        .publish_draft(name, Some(second.version), &other, at(300))
+        .await
+        .expect("the author can promote their latest draft");
+    assert_eq!(promoted.version, second.version, "{adapter}");
+    assert_eq!(promoted.status, WorkflowStatus::Active, "{adapter}");
+    let recorded = w.facts().await;
+    assert_eq!(recorded.len(), facts.len() + 1, "{adapter}");
+    assert_eq!(recorded.last().unwrap().0, STATION_PUBLISHED, "{adapter}");
+    assert_eq!(
+        fact_spec(&recorded.last().unwrap().1),
+        (promoted, "emp-other".into()),
+        "{adapter}"
+    );
+}
+
+/// A row declaring every protected field an active row may hold, so a
+/// case can remove or change each one alone. `admits_with` and
+/// `terminal_window_days` are left to the row that declares neither: the
+/// one needs a published protocol, the other a closed predicate.
+fn declares_every_protected_field(name: &str, id: &str) -> StationSpec {
+    let mut spec = viable(name);
+    let pool = "host:suite-node";
+    spec.kind = StationKind::Equipment;
+    spec.automaton = Some("automation:suite-works".into());
+    spec.bays = Some(2);
+    spec.capacity = Some(2);
+    spec.id = Some(id.into());
+    spec.parent = Some("suite-parent-id".into());
+    spec.mode = Some(StationMode::Standing);
+    spec.trust_boundary = Some(StationTrustBoundary::Policy);
+    spec.allocation.insert(pool.into(), 4.into());
+    spec.host_budgets.insert(pool.into(), budget(512));
+    spec.borrow_limit.insert(pool.into(), 3.into());
+    spec.feeds = vec!["suite-feeder".into()];
+    spec.flow = Some(marks("review"));
+    spec.still_bound = Some(still(4));
+    spec.empty_recheck_minutes = Some(5);
+    spec.gate_move_after_minutes = Some(20);
+    spec
+}
+
+fn budget(memory: u32) -> StationHostBudget {
+    let mib = |n| std::num::NonZeroU32::new(n).expect("a positive budget");
+    StationHostBudget {
+        memory_mib: mib(memory),
+        ephemeral_storage_mib: mib(1024),
+    }
+}
+
+fn marks(arrived: &str) -> StationFlowMarks {
+    let mark = |step: &str| FlowMark {
+        kind: "ship-a-change".into(),
+        step: step.into(),
+        each: None,
+        closed_outcome_in: Vec::new(),
+    };
+    StationFlowMarks {
+        arrived: mark(arrived),
+        departed: mark("merged"),
+    }
+}
+
+fn still(waiting: u32) -> StillBound {
+    StillBound {
+        waiting_hours: Some(waiting),
+        held_hours: None,
+        quiet_hours: None,
+    }
+}
+
+/// The exact route replaces a live row and holds every field that carries
+/// authority or capacity at that row's value, whether the draft adds it,
+/// changes it or drops it (2e49ef93; review 3b655861, F1 and F2). The
+/// refusal names the field, flips nothing and records nothing. The queue
+/// order, the feed limit and what a page draws still publish.
+async fn exact_publication_preserves_the_protected_station_fields<W: World>(w: &W, adapter: &str) {
+    type Change = fn(&mut StationSpec);
+    let pool = "host:suite-node";
+    let bare_name = "suite-protected";
+    let mut bare = viable(bare_name);
+    bare.id = Some("00000000-0000-4000-8000-00000000fee2".into());
+    bare.mode = Some(StationMode::Standing);
+    bare.feed_limit = Some(6);
+
+    // Nothing live to hold the fields to: the exact route makes no station.
+    let first = draft(w, bare.clone(), 30).await;
+    let before = w.facts().await;
+    let got = w
+        .repo()
+        .publish_draft(bare_name, Some(first.version), &author(), at(45))
+        .await;
+    assert!(
+        matches!(&got, Err(StationError::Conflict(why)) if why.contains("no active version")),
+        "{adapter}: a first exact publication: {got:?}"
+    );
+    assert!(w.repo().get_active(bare_name).await.is_err(), "{adapter}");
+    assert_eq!(w.facts().await, before, "{adapter}: refusal wrote no fact");
+    let bare_live = publish(w, bare_name).await;
+
+    let full_name = "suite-protected-full";
+    let mut full =
+        declares_every_protected_field(full_name, "00000000-0000-4000-8000-00000000fee3");
+    full.version = 1;
+    let full_live = w
+        .repo()
+        .publish_declared(full.clone(), &author(), at(60))
+        .await
+        .expect("a declared row lands");
+
+    // Each adds one field to a row that holds none of them.
+    let added: [(&[&str], Change); 17] = [
+        (&["parent"], |s| s.parent = Some("suite-parent-id".into())),
+        (&["kind"], |s| s.kind = StationKind::Constraint),
+        (&["kind", "automaton", "bays"], |s| {
+            s.kind = StationKind::Equipment;
+            s.automaton = Some("automation:suite-works".into());
+            s.bays = Some(2);
+        }),
+        (&["predicate"], |s| {
+            s.predicate.kind = Some("backlog-item".into());
+        }),
+        (&["capability"], |s| {
+            s.capability = Some(StationCapability {
+                roles: vec!["platform-admin".into()],
+                models: Vec::new(),
+            });
+        }),
+        (&["admits_with"], |s| {
+            s.admits_with = Some("suite-protocol".into());
+        }),
+        (&["trust_boundary"], |s| {
+            s.trust_boundary = Some(StationTrustBoundary::Policy);
+        }),
+        (&["capacity"], |s| s.capacity = Some(2)),
+        (&["allocation"], |s| {
+            s.allocation.insert("suite-seats".into(), 1.into());
+        }),
+        (&["host_budgets"], |s| {
+            s.host_budgets.insert("host:suite-node".into(), budget(512));
+        }),
+        (&["borrow_limit"], |s| {
+            s.borrow_limit.insert("suite-seats".into(), 9.into());
+        }),
+        (&["feeds"], |s| s.feeds = vec!["suite-feeder".into()]),
+        (&["terminal_window_days"], |s| {
+            s.terminal_window_days = Some(7);
+        }),
+        (&["empty_recheck_minutes"], |s| {
+            s.empty_recheck_minutes = Some(5);
+        }),
+        (&["flow"], |s| s.flow = Some(marks("review"))),
+        (&["still_bound"], |s| s.still_bound = Some(still(4))),
+        // Named together: a draft is told of every field it moved.
+        (&["trust_boundary", "borrow_limit"], |s| {
+            s.trust_boundary = Some(StationTrustBoundary::Money);
+            s.borrow_limit.insert("suite-seats".into(), 9.into());
+        }),
+    ];
+    // Each changes or drops one field of a row that holds them all.
+    let moved: [(&[&str], Change); 22] = [
+        (&["id"], |s| {
+            s.id = Some("00000000-0000-4000-8000-00000000fee4".into());
+        }),
+        (&["id"], |s| s.id = None),
+        (&["parent"], |s| s.parent = None),
+        (&["mode"], |s| s.mode = None),
+        (&["automaton"], |s| {
+            s.automaton = Some("automation:suite-other".into());
+        }),
+        (&["trust_boundary"], |s| s.trust_boundary = None),
+        (&["trust_boundary"], |s| {
+            s.trust_boundary = Some(StationTrustBoundary::Money);
+        }),
+        (&["bays"], |s| s.bays = Some(3)),
+        (&["capacity"], |s| s.capacity = None),
+        (&["allocation"], |s| s.allocation.clear()),
+        (&["host_budgets"], |s| s.host_budgets.clear()),
+        (&["host_budgets"], |s| {
+            s.host_budgets
+                .insert("host:suite-node".into(), budget(4096));
+        }),
+        (&["borrow_limit"], |s| s.borrow_limit.clear()),
+        (&["borrow_limit"], |s| {
+            s.borrow_limit.insert("host:suite-node".into(), 9.into());
+        }),
+        (&["feeds"], |s| s.feeds.clear()),
+        (&["empty_recheck_minutes"], |s| {
+            s.empty_recheck_minutes = None;
+        }),
+        (&["flow"], |s| s.flow = None),
+        (&["flow"], |s| s.flow = Some(marks("gate"))),
+        (&["still_bound"], |s| s.still_bound = None),
+        (&["still_bound"], |s| s.still_bound = Some(still(400))),
+        (&["gate_move_after_minutes"], |s| {
+            s.gate_move_after_minutes = None;
+        }),
+        (&["gate_move_after_minutes"], |s| {
+            s.gate_move_after_minutes = Some(1);
+        }),
+    ];
+    let cases = added
+        .iter()
+        .map(|case| (&bare, &bare_live, case))
+        .chain(moved.iter().map(|case| (&full, &full_live, case)));
+    for (base, incumbent, (fields, change)) in cases {
+        let name = base.name.as_str();
+        let mut changed = base.clone();
+        change(&mut changed);
+        let saved = draft(w, changed, 120).await;
+        let before = w.facts().await;
+        let got = w
+            .repo()
+            .publish_draft(name, Some(saved.version), &author(), at(180))
+            .await;
+        assert!(
+            matches!(&got, Err(StationError::Unviable(issues))
+                if issues.iter().map(|issue| issue.field.as_str()).eq(fields.iter().copied())
+                    && issues.iter().all(|issue| issue.reason.contains("exact publication"))),
+            "{adapter}: {name}: {fields:?}: {got:?}"
+        );
+        assert_eq!(
+            &w.repo().get_active(name).await.unwrap(),
+            incumbent,
+            "{adapter}: {name}: {fields:?}"
+        );
+        assert_eq!(
+            w.repo()
+                .get_version(name, saved.version)
+                .await
+                .unwrap()
+                .status,
+            WorkflowStatus::Draft,
+            "{adapter}: the refused draft stays editable"
+        );
+        assert_eq!(w.facts().await, before, "{adapter}: refusal wrote no fact");
+    }
+
+    // What the route is for: the feed limit, the queue order and the
+    // drawing move, over a row whose mark and capacity travel unchanged.
+    let mut marked = bare.clone();
+    marked.trust_boundary = Some(StationTrustBoundary::Policy);
+    marked.capacity = Some(2);
+    marked.allocation.insert(pool.into(), 4.into());
+    marked.host_budgets.insert(pool.into(), budget(512));
+    marked.borrow_limit.insert(pool.into(), 3.into());
+    draft(w, marked.clone(), 240).await;
+    assert_eq!(
+        publish(w, bare_name).await.trust_boundary,
+        Some(StationTrustBoundary::Policy),
+        "{adapter}: the legacy writer still applies its own checks"
+    );
+    let mut edited = marked.clone();
+    edited.feed_limit = Some(8);
+    edited.discipline = vec![DisciplineKey::Age, DisciplineKey::Priority];
+    edited.title = "The renamed queue".into();
+    edited.rollup_parent = Some("engineering".into());
+    edited.line = Some("it".into());
+    let saved = draft(w, edited.clone(), 300).await;
+    let published = w
+        .repo()
+        .publish_draft(bare_name, Some(saved.version), &author(), at(360))
+        .await
+        .expect("the author can update the feed limit and discipline");
+    assert_eq!(
+        published,
+        row(&edited, saved.version, WorkflowStatus::Active, 300),
+        "{adapter}: the edits land and the protected fields travel"
+    );
+    edited.feed_limit = None;
+    let saved = draft(w, edited, 420).await;
+    let published = w
+        .repo()
+        .publish_draft(bare_name, Some(saved.version), &author(), at(480))
+        .await
+        .expect("the author can lift the feed limit");
+    assert_eq!(published.feed_limit, None, "{adapter}");
+
+    // Retiring the station first is not a way round its mark.
+    w.repo()
+        .retire(bare_name, &author(), at(540))
+        .await
+        .expect("retire the marked station");
+    marked.trust_boundary = None;
+    let saved = draft(w, marked, 600).await;
+    let before = w.facts().await;
+    let got = w
+        .repo()
+        .publish_draft(bare_name, Some(saved.version), &author(), at(660))
+        .await;
+    assert!(
+        matches!(&got, Err(StationError::Conflict(why)) if why.contains("no active version")),
+        "{adapter}: dropping the mark across a retirement: {got:?}"
+    );
+    assert!(w.repo().get_active(bare_name).await.is_err(), "{adapter}");
+    assert_eq!(w.facts().await, before, "{adapter}: refusal wrote no fact");
+}
+
 /// Publish with nothing to promote — a name never written, or one whose
 /// only row is already live — is `NotFound`, flips nothing and records
 /// nothing.
@@ -489,6 +833,79 @@ async fn an_unviable_draft_refuses_publish_and_flips_nothing<W: World>(w: &W, ad
         "{adapter}"
     );
     assert_eq!(fact_rows(w).await, before, "{adapter}: no fact");
+}
+
+/// A judged publish shows its judge the active rows as they stand and as
+/// the promotion would leave them (backlog 2e49ef93), each in the order
+/// `list_active` reads. A refusal is a `Conflict` naming the row and why,
+/// and flips nothing; the exact and the latest-draft publication are
+/// judged alike.
+async fn a_judged_publish_is_shown_both_trees_and_a_refusal_flips_nothing<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    draft(w, viable("suite-beside"), 30).await;
+    publish(w, "suite-beside").await;
+    draft(w, viable("suite-judged"), 60).await;
+    publish(w, "suite-judged").await;
+    let standing = w.repo().list_active().await.expect("list_active");
+    let mut next = viable("suite-judged");
+    next.title = "What the promotion leaves".into();
+    let saved = draft(w, next, 120).await;
+    let left: Vec<StationSpec> = standing
+        .iter()
+        .map(|live| {
+            if live.name == saved.name {
+                StationSpec {
+                    status: WorkflowStatus::Active,
+                    ..saved.clone()
+                }
+            } else {
+                live.clone()
+            }
+        })
+        .collect();
+    let facts_before = fact_rows(w).await;
+
+    for expected in [None, Some(saved.version)] {
+        let refused = w
+            .repo()
+            .publish_draft_judged(
+                "suite-judged",
+                expected,
+                &author(),
+                at(180),
+                &|before, after| {
+                    assert_eq!(before, standing, "{adapter}: the tree as it stands");
+                    assert_eq!(after, left, "{adapter}: the tree it would leave");
+                    Err("a pool overdrawn".into())
+                },
+            )
+            .await;
+        match refused {
+            Err(StationError::Conflict(why)) => assert!(
+                why.contains("suite-judged@v2") && why.contains("a pool overdrawn"),
+                "{adapter}: {why}"
+            ),
+            other => panic!("{adapter}: a judged refusal is a conflict: {other:?}"),
+        }
+        assert_eq!(
+            w.repo().list_active().await.expect("list_active"),
+            standing,
+            "{adapter}"
+        );
+        assert_eq!(fact_rows(w).await, facts_before, "{adapter}: no fact");
+    }
+
+    w.repo()
+        .publish_draft_judged("suite-judged", None, &author(), at(240), &|_, _| Ok(()))
+        .await
+        .expect("a judge that agrees lets it land");
+    assert_eq!(
+        w.repo().list_active().await.expect("list_active"),
+        left,
+        "{adapter}: the tree the judge was shown is the tree it left"
+    );
 }
 
 /// An edge must name a station some ACTIVE row declares — the seed's

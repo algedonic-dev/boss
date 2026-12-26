@@ -498,6 +498,10 @@ name = "platform_bundle_test_a_change_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "platform_bundle_the_change_line_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "station_hand_off_pg"
 required-features = ["postgres"]
 

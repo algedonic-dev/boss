@@ -16,8 +16,14 @@ const offers = Array.from({ length: 150 }, (_, n) => ({
   job_id: `agent-work-${n}`, job_title: `Agent work ${n}`, workflow: 'backlog-item',
   subject_kind: 'custom', subject_id: 'pipeline', priority: 'standard',
   step: { id: `agent-step-${n}`, job_id: `agent-work-${n}`, kind: 'task', title: 'Build',
-    status: 'ready', assignee_id: null, completion: 'human', agent_takes: true },
+    status: 'ready', assignee_id: null, completion: 'human', expected_executor: 'agent' },
 }));
+const measurement = {
+  job_id: 'pending-measurement', job_title: 'Collect the instrument reading', workflow: 'maintenance-sweep',
+  subject_kind: 'custom', subject_id: 'instrument', priority: 'standard',
+  step: { id: 'measurement-step', job_id: 'pending-measurement', kind: 'task', title: 'Read instrument',
+    status: 'ready', assignee_id: null, completion: 'agent', expected_executor: 'automation' },
+};
 
 async function mocks(page: Page, shared: 'ready' | 'failed' | 'pending', owned = false) {
   const waits = owned ? ['agent-claude', null].map((assignee, n) => ({
@@ -52,7 +58,7 @@ async function mocks(page: Page, shared: 'ready' | 'failed' | 'pending', owned =
     if (url.searchParams.get('held') === 'own') return json(r, assignmentPage(r.request().url(), [decision, ...waits, ...reserved]));
     if (shared === 'failed') return r.fulfill({ status: 503, body: 'shared unavailable' });
     if (shared === 'pending') { pending = r; return; }
-    return json(r, assignmentPage(r.request().url(), [...offers, decision, ...waits, ...reserved]));
+    return json(r, assignmentPage(r.request().url(), [...offers, measurement, decision, ...waits, ...reserved]));
   });
   return { stop: async () => { if (pending) await pending.abort(); } };
 }
@@ -61,7 +67,11 @@ test('a newer personal approval remains visible beyond the old role cap', async 
   await mocks(page, 'ready');
   await page.goto('/me');
   await expect(page.locator('.myday-verdict-row')).toContainText('Publish the reviewed tree');
-  await expect(page.getByRole('heading', { name: 'Waiting on automation', exact: true })).toBeVisible();
+  const agents = page.getByRole('heading', { name: 'Waiting on an agent', exact: true }).locator('..');
+  const automation = page.getByRole('heading', { name: 'Waiting on automation', exact: true }).locator('..');
+  await expect(agents.getByText('Agent work 149', { exact: true })).toBeVisible();
+  await expect(automation.getByText('Collect the instrument reading', { exact: true })).toBeVisible();
+  await expect(agents.getByRole('button', { name: 'Claim' })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Up for grabs', exact: true }).locator('..').locator('.myday-grab-row')).toHaveCount(0);
 });
 

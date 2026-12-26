@@ -88,6 +88,11 @@ describe('panelsFor', () => {
     expect(DECIDED_STATION).toBe('design-decided');
   });
 
+  test('declares a separate panel for decision records without questions', () => {
+    expect(panelsFor({ title: 'Design review', panels: ['queue', 'decided', 'recorded'] }))
+      .toEqual(['queue', 'decided', 'recorded']);
+  });
+
   test('skips a key this build does not know rather than blanking the page', () => {
     // The registry runs ahead of the bundle during a rollout. A page
     // that throws on an unpublished panel key fails exactly when
@@ -100,10 +105,10 @@ describe('panelsFor', () => {
     ]);
   });
 
-  test('no lens keeps the whole page', () => {
-    expect(panelsFor(undefined)).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't' })).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't', panels: [] })).toEqual(KNOWN_PANELS);
+  test('no lens keeps the original panels before the recorded station ships', () => {
+    expect(panelsFor(undefined)).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't' })).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't', panels: [] })).toEqual(['queue', 'decided']);
   });
 
   test('a row declaring ONLY unknown panels falls back rather than blanking', () => {
@@ -114,8 +119,8 @@ describe('panelsFor', () => {
     // nothing and declaring only unknowns are the same state from the
     // renderer's side — no honourable instruction — so they fall back
     // the same way.
-    expect(panelsFor({ title: 't', panels: ['corpus'] })).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't', panels: ['rejections', 'corpus'] })).toEqual(KNOWN_PANELS);
+    expect(panelsFor({ title: 't', panels: ['corpus'] })).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't', panels: ['rejections', 'corpus'] })).toEqual(['queue', 'decided']);
   });
 });
 

@@ -349,7 +349,7 @@ async fn a_failed_publish_annotates_the_open_step_and_files_an_urgent_item() {
     assert_eq!(posts.len(), 1, "one alert filed: {w:?}");
     let item = &posts[0].2;
     assert_eq!(item["kind"], "backlog-item");
-    assert_eq!(item["priority"], "urgent");
+    assert_eq!(item["priority"], "critical");
     assert_eq!(
         item["owner_id"], OWNER,
         "filed to the platform owner the port answers"
@@ -706,7 +706,7 @@ async fn a_failed_tag_release_troubles_the_release_it_was_filed_for() {
     let posts: Vec<_> = w.iter().filter(|(m, _, _)| m == "POST").collect();
     assert_eq!(posts.len(), 1, "one urgent packet: {w:?}");
     let item = &posts[0].2;
-    assert_eq!(item["priority"], "urgent");
+    assert_eq!(item["priority"], "critical");
     assert_eq!(item["metadata"]["verb"], "tag-release");
     assert_eq!(item["metadata"]["for_request"], TAG_REQUEST);
     assert_eq!(item["metadata"]["step"], "tag");

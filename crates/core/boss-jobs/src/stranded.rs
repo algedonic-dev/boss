@@ -81,12 +81,10 @@ const SPENT_MARKERS: [&str; 4] = [
     "park_skipped",
 ];
 
-/// THE definition of "is this marker set", read the way `superseded`
-/// has always been read: `null`, `false` and `""` are NO marker; `true`
-/// is a marker with no reason; a non-blank string is the reason. Every
-/// marker in this module shares this shape, because an operator writing
-/// `hold: true` and an operator writing `hold: "waiting for the
-/// restart"` mean the same thing.
+/// Read a stored marker. Missing, `null`, `false` and blank strings clear
+/// it. A non-blank string gives the reason. Other values keep the marker
+/// set with a generic reason, including structured values refused by the
+/// ordinary hold write guard.
 ///
 /// Public because the shape is not local to gate-runs. The station
 /// predicate language's `StepMatch::metadata_unmarked` — how the
@@ -99,13 +97,14 @@ pub fn marked(md: &Value, key: &str) -> Option<String> {
     md.get(key).and_then(marked_value)
 }
 
-/// The same marker judgment for a borrowed value in a pending metadata patch.
+/// The same read judgment for a borrowed marker value.
 pub fn marked_value(value: &Value) -> Option<String> {
     match value {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Value::Bool(true) => Some("no reason recorded".to_string()),
-        Value::Number(_) => Some("no reason recorded".to_string()),
-        _ => None,
+        Value::Null | Value::Bool(false) | Value::String(_) => None,
+        Value::Bool(true) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            Some("no reason recorded".to_string())
+        }
     }
 }
 
@@ -220,6 +219,27 @@ pub fn unparked_green<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn marker_shapes_preserve_holds_without_exposing_unstructured_values() {
+        assert_eq!(marked(&json!({}), "hold"), None);
+        for (value, expected) in [
+            (Value::Null, None),
+            (json!(false), None),
+            (json!(""), None),
+            (json!(" \t\n"), None),
+            (json!("  waiting for review  "), Some("waiting for review")),
+            (json!(true), Some("no reason recorded")),
+            (json!(0), Some("no reason recorded")),
+            (json!(-1.5), Some("no reason recorded")),
+            (json!({}), Some("no reason recorded")),
+            (json!({"detail": "internal"}), Some("no reason recorded")),
+            (json!([]), Some("no reason recorded")),
+            (json!(["internal"]), Some("no reason recorded")),
+        ] {
+            assert_eq!(marked(&json!({"hold": value}), "hold").as_deref(), expected);
+        }
+    }
 
     fn green() -> Vec<Value> {
         vec![json!({"verdict": "green"})]

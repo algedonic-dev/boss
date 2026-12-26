@@ -54,6 +54,8 @@ mod raw_hold_readback;
 mod release_step_doors;
 #[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/review_step_writers.rs"]
 mod review_step_writers;
+#[path = "the_release_door_credits_its_caller_and_keeps_a_reserved_car_http/step_release_keeps_the_verdict.rs"]
+mod step_release_keeps_the_verdict;
 
 #[tokio::test]
 async fn gate_submission_poison_cannot_start_a_repoint_or_bare_release_sequence() {
@@ -414,6 +416,30 @@ fn app_with_race_patch(
     roster: Option<Arc<dyn boss_jobs::owner_resolution::RosterLookup>>,
     rehold: Option<ReservationRace>,
 ) -> (Router, Arc<InMemoryJobs>) {
+    app_pinned_to(phased_spec(), actors, race, patch, roster, rehold)
+}
+
+/// [`app`] with the car's pinned protocol given, for a test that needs
+/// a step beside Review and Release.
+fn app_with_protocol(spec: boss_jobs::WorkflowSpec) -> (Router, Arc<InMemoryJobs>) {
+    app_pinned_to(
+        spec,
+        Some(no_aliases()),
+        Arc::new(std::sync::Mutex::new(None)),
+        json!({boss_jobs::car::RELEASER:"emp-another"}),
+        None,
+        None,
+    )
+}
+
+fn app_pinned_to(
+    spec: boss_jobs::WorkflowSpec,
+    actors: Option<Arc<dyn boss_jobs::agents::AgentsRegistry>>,
+    race: ReservationRace,
+    patch: Value,
+    roster: Option<Arc<dyn boss_jobs::owner_resolution::RosterLookup>>,
+    rehold: Option<ReservationRace>,
+) -> (Router, Arc<InMemoryJobs>) {
     let jobs = Arc::new(InMemoryJobs::new());
     let stations = Arc::new(boss_jobs::InMemoryStations::new());
     let mut dock = boss_jobs::StationSpec::draft(
@@ -437,8 +463,8 @@ fn app_with_race_patch(
     dock.status = boss_jobs::registry::WorkflowStatus::Active;
     stations.seed(dock).unwrap();
     let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
-    let spec = phased_spec();
     kinds.seed(spec).unwrap();
+    kinds.seed(run_spec()).unwrap();
     // The SAME grants for both callers: a refusal below is the judge's,
     // never the policy's.
     let policy: Arc<dyn PolicyClient> = Arc::new(
@@ -448,6 +474,14 @@ fn app_with_race_patch(
                 "platform-admin",
                 Action::Update,
                 Resource::step(),
+                Scope::All,
+            )
+            // The reviewer's verdict lands through the job metadata door
+            // (step_release_keeps_the_verdict.rs, backlog d13c6642).
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::job(),
                 Scope::All,
             )
             .build(),
@@ -537,11 +571,38 @@ fn phased_spec() -> boss_jobs::WorkflowSpec {
     spec
 }
 
-async fn held_car(jobs: &InMemoryJobs, n: u128, mark: Value) -> (Uuid, Uuid) {
-    held_car_at(jobs, n, mark).await
+/// The reviewer's run's protocol: its verdict lands through the job
+/// metadata door, which reads the run's pinned contract
+/// (step_release_keeps_the_verdict.rs, backlog d13c6642).
+fn run_spec() -> boss_jobs::WorkflowSpec {
+    let building = boss_jobs::StepSpec {
+        title: "building".into(),
+        kind: "task".into(),
+        ready_when: "true".into(),
+        title_template: "Building".into(),
+        ..Default::default()
+    };
+    let mut spec = boss_jobs::WorkflowSpec::platform_seed(
+        "agent-run",
+        "Agent run",
+        "test",
+        vec!["custom".into()],
+        vec![building],
+    );
+    spec.version = 16;
+    spec
 }
 
-async fn held_car_at(jobs: &impl JobsRepository, n: u128, mark: Value) -> (Uuid, Uuid) {
+async fn held_car(jobs: &InMemoryJobs, n: u128, mark: Value) -> (Uuid, Uuid) {
+    held_car_at(jobs, n, mark, &[]).await
+}
+
+async fn held_car_at(
+    jobs: &impl JobsRepository,
+    n: u128,
+    mark: Value,
+    review_sign_offs: &[&str],
+) -> (Uuid, Uuid) {
     let car = Uuid::from_u128(0xca00 + n);
     let run = Uuid::from_u128(0x5ee0 + n);
     let builder = Uuid::from_u128(0xb000 + n);
@@ -566,6 +627,7 @@ async fn held_car_at(jobs: &impl JobsRepository, n: u128, mark: Value) -> (Uuid,
     step.id = StepId::new();
     step.spec_slug = Some("review".into());
     step.status = StepStatus::Active;
+    step.sign_offs_required = review_sign_offs.iter().map(|role| (*role).into()).collect();
     step.metadata = md;
     jobs.add_step_at(&step, t(NOW), &[]).await.unwrap();
     jobs.create_job_at(
@@ -1377,6 +1439,33 @@ async fn the_bare_guard_rejects_malformed_marks_and_all_marker_clearing_shapes_o
     let md = review_md(&jobs, car).await;
     assert_eq!(md["note"], "ordinary metadata");
     assert_eq!(md["hold"], HOLD);
+}
+
+#[tokio::test]
+async fn a_bare_write_rejects_unstructured_holds_even_for_the_reserved_releaser() {
+    for hold in [
+        json!({}),
+        json!({"reason": "review"}),
+        json!([]),
+        json!(["review"]),
+    ] {
+        for actor in ["emp-david", "agent-codex", "automation:train-conductor"] {
+            let (app, jobs) = app();
+            let (car, _) =
+                held_car(&jobs, 506, json!({boss_jobs::car::RELEASER:"emp-david"})).await;
+            let before = jobs.recorded_events().len();
+            let md_before = review_md(&jobs, car).await;
+            let (status, text) =
+                metadata_patch(&app, &jobs, actor, car, json!({"hold":hold})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{actor}: {text}");
+            assert!(
+                text.contains("hold cannot be an array or object"),
+                "{actor}: {text}"
+            );
+            assert_eq!(review_md(&jobs, car).await, md_before);
+            assert_eq!(jobs.recorded_events().len(), before);
+        }
+    }
 }
 
 /// A reservation in a shape that names no one (a hand-written blank)

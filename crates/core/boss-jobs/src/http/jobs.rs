@@ -1221,7 +1221,7 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
 }
 
 fn is_car_review(row: &crate::port::AssignmentRow) -> bool {
-    row.workflow == crate::regions::CAR_KIND && crate::eligibility::is_review(&row.step)
+    crate::eligibility::is_car_review(&row.workflow, &row.step)
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -2126,6 +2126,9 @@ async fn refuse_an_unpublished_arm_without_publish<R: JobsRepository, B: EventBu
     }
 }
 
+const CAR_OPERATOR_STOP_WRITE_REFUSAL: &str =
+    "car-level operator_stop is reserved and cannot be written through ordinary job metadata";
+
 pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2204,6 +2207,15 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .into_response();
         }
     };
+    // Design e35dc601 Q2 gives the car-level stop its own authority.
+    // Reserve the key before any boarding reader or stop writer uses it.
+    if job.kind == "ship-a-change" && job.metadata.get(crate::car::OPERATOR_STOP).is_some() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            CAR_OPERATOR_STOP_WRITE_REFUSAL,
+        )
+            .into_response();
+    }
     // Classification provenance is written only by the authorized append
     // door, never by a creator's metadata (review 9743e81f, 40f0436c).
     // Refuse even an empty/null key rather than legitimising that writer.
@@ -2227,6 +2239,19 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": crate::flags::CREATE_REFUSAL })),
+        )
+            .into_response();
+    }
+    // Nor with duplicates folded into it: their one writer is a station
+    // frame's return (631e65d8).
+    if job
+        .metadata
+        .get(crate::duplicate_fold::FOLDED_KEY)
+        .is_some()
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": crate::duplicate_fold::CREATE_REFUSAL })),
         )
             .into_response();
     }
@@ -3918,6 +3943,13 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         &existing.metadata,
         crate::priority::PRIORITY_CHANGES_KEY,
     );
+    // And the packets folded into this one, whose one writer is a
+    // station frame's return (631e65d8).
+    crate::corrections::carry_forward_key(
+        &mut job.metadata,
+        &existing.metadata,
+        crate::duplicate_fold::FOLDED_KEY,
+    );
     // And a recorded `profile`, which the claim decides the bill by and
     // the metadata PATCH holds to its first value (backlog e9f84298). A
     // row recording none is left to the body, as a first record.
@@ -3932,6 +3964,19 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
             crate::resources::RUN_PROFILE_KEY,
         );
     }
+    // Source links are first records on an agent run (design f6d003f0
+    // D3). Fence both keys under the write lock so a whole-row save
+    // cannot erase a first record that arrived after this read.
+    let source_read = crate::agent_runs::source_keys(&existing.kind)
+        .iter()
+        .map(|&key| {
+            let stored = existing.metadata.get(key);
+            if stored.is_some_and(|value| !value.is_null()) {
+                crate::corrections::carry_forward_key(&mut job.metadata, &existing.metadata, key);
+            }
+            (key.to_owned(), stored.cloned().unwrap_or_default())
+        })
+        .collect::<serde_json::Map<_, _>>();
     // And a run's hand-off to the gate, whose one writer is the merge
     // door that verifies it against the gate's own record (backlog
     // a99dd722): a body that sets it keeps the stored one.
@@ -3957,6 +4002,16 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .get(key)
                 .cloned()
                 .unwrap_or(serde_json::Value::Null),
+        )
+    });
+    // Preserve the car's stop as read, even when a whole-row body was
+    // prepared before the stop changed (design e35dc601 Q2).
+    let car_stop_read = (existing.kind == "ship-a-change").then(|| {
+        let key = crate::car::OPERATOR_STOP;
+        crate::corrections::carry_forward_key(&mut job.metadata, &existing.metadata, key);
+        (
+            key.to_owned(),
+            existing.metadata.get(key).cloned().unwrap_or_default(),
         )
     });
     // And an owed proof's payment, whose one writer is the credentialed
@@ -4080,6 +4135,8 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
     let write_expects = {
         let mut expect = payment_read.unwrap_or_default();
         expect.extend(recovery_read);
+        expect.extend(source_read);
+        expect.extend(car_stop_read);
         expect.insert(
             crate::gate_handoff::KEY.to_owned(),
             existing
@@ -4984,6 +5041,11 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     if patch.contains_key(crate::priority::PRIORITY_CHANGES_KEY) {
         return (StatusCode::CONFLICT, crate::priority::PATCH_REFUSAL).into_response();
     }
+    // And the duplicates folded into it: their one writer is a station
+    // frame's return (631e65d8).
+    if patch.contains_key(crate::duplicate_fold::FOLDED_KEY) {
+        return (StatusCode::CONFLICT, crate::duplicate_fold::PATCH_REFUSAL).into_response();
+    }
     // And the flags a job owes a person: their one writer is the flag
     // door (design 59728673 car 1).
     if patch.contains_key(crate::flags::FLAGS_KEY) {
@@ -5078,6 +5140,30 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         }
     };
 
+    let mut source_first_record = false;
+    let mut refused_keys = Vec::new();
+    for &key in crate::agent_runs::source_keys(&existing.kind) {
+        if let Some(sent) = patch.get(key) {
+            let stored = existing.metadata.get(key);
+            if crate::resources::profile_write_refused(stored, sent) {
+                refused_keys.push(key);
+            } else {
+                source_first_record |= stored.is_none_or(serde_json::Value::is_null);
+            }
+        }
+    }
+    if !refused_keys.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "an agent run's source packet and step are written once",
+                "job_id": job_id.to_string(),
+                "refused_keys": refused_keys,
+            })),
+        )
+            .into_response();
+    }
+
     // A RUN'S HAND-OFF TO THE GATE IS THE GATE'S OWN RECORD (backlog
     // a99dd722; adversarial finding 1 of run 77fa2b8e). The cap stops
     // counting a run that carries it, so a record a client typed would
@@ -5123,6 +5209,12 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
             Ok(None) => {}
             Err(error) => return persist_error_response(error),
         }
+    }
+
+    // Both merge variants share the reservation. A conditional receipt
+    // that already committed remains readable above.
+    if existing.kind == "ship-a-change" && patch.contains_key(crate::car::OPERATOR_STOP) {
+        return (StatusCode::CONFLICT, CAR_OPERATOR_STOP_WRITE_REFUSAL).into_response();
     }
 
     if let Some(command) = conditional.as_ref() {
@@ -5311,12 +5403,13 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     // merges against the row as it stands — no decision here reads its
     // other keys, and the conductor's markers must not queue on it.
     //
-    // A first `profile` record lands the same way: it was judged on a
-    // row that held none, and merged onto a row a second first record
-    // reached in between it would replace that one (backlog e9f84298).
+    // A first profile or source record was judged on a row that held
+    // none. If another first record reaches the row before the merge,
+    // the earlier judgement cannot replace it.
     // A refused merge answers 409 and the re-send is judged afresh.
     let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND
         || profile_first_record
+        || source_first_record
         || input_first_record)
         .then_some(&existing);
     let mut receipt = None;
@@ -5401,6 +5494,16 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         super::steps::reevaluate_and_persist(&state, &merged, &actor).await;
     }
 
+    // A review verdict recorded on its run is marked on the car's review
+    // step, AFTER the merge above (backlog d13c6642, review b10a6b8c F1).
+    if applied
+        && merged.kind == crate::agent_budget::RUN_KIND
+        && let Some(review) = patch.get(crate::car_release::REVIEW_KEY)
+        && let Err(refusal) = mark_the_verdict(&state, &merged, review, &actor).await
+    {
+        return refusal;
+    }
+
     let staged = stamp.event(
         events::JOB_UPDATED,
         serde_json::to_value(&merged).unwrap_or_default(),
@@ -5410,6 +5513,84 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         None => StatusCode::NO_CONTENT.into_response(),
     };
     with_size_warning(response, &staged)
+}
+
+/// Mark `review`, just merged onto `run`, on the car's review step
+/// ([`crate::detached_verdict::mark`]): the second of the verdict's two
+/// ordered writes, held to the step still naming `run`. A car that does
+/// not exist, or whose review step does not name the run, has nothing a
+/// step release could detach, and is left alone. Every other answer names
+/// what landed, because the verdict is already on the run.
+#[allow(
+    clippy::result_large_err,
+    reason = "idiomatic axum Response error; crate-wide Box<Response> cleanup tracked separately"
+)]
+async fn mark_the_verdict<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    run: &Job,
+    review: &serde_json::Value,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), Response> {
+    use crate::detached_verdict::{Marking, lost_when_returned, mark, returned_before_marked};
+    let run_id = run.id.to_string();
+    let Some(car_id) = review
+        .get("car")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_job_id)
+    else {
+        return Ok(());
+    };
+    let landed = |why: String| {
+        let why = format!(
+            "the review was recorded on run {run_id}, but {why}, so car {car_id}'s review step \
+             was not marked with it; send the same review again to mark it"
+        );
+        (StatusCode::INTERNAL_SERVER_ERROR, why).into_response()
+    };
+    let car = match state.jobs.get_job(&car_id).await {
+        Ok(Some(car)) => car,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(landed(format!("the car could not be read ({e})"))),
+    };
+    let partition = car.partition;
+    let car = super::release::packet_value(state, car)
+        .await
+        .map_err(landed)?;
+    let returned = || {
+        let why = returned_before_marked(&car_id.to_string(), &run_id);
+        (StatusCode::CONFLICT, why).into_response()
+    };
+    let judged = serde_json::json!({ "id": run_id, "metadata": run.metadata });
+    let (step, patch, expect) = match mark(&car, &judged, review) {
+        Marking::Nothing => return Ok(()),
+        Marking::Returned => return Err(returned()),
+        Marking::Mark {
+            step,
+            patch,
+            expect,
+        } => (step, patch, expect),
+    };
+    let Some(step_id) = parse_step_id(&step) else {
+        return Err(landed(format!("its review step id {step:?} is not one")));
+    };
+    let stamp = state
+        .publisher
+        .stamp_with_actor(actor.clone())
+        .await
+        .with_partition(partition);
+    match state
+        .jobs
+        .merge_step_metadata_checked_at(&step_id, &patch, &stamp, None, Some(&expect), None)
+        .await
+    {
+        Ok(_) => Ok(()),
+        // The step stopped naming the run between the read and the mark.
+        Err(crate::port::JobsError::StepChanged { .. }) if lost_when_returned(review) => {
+            Err(returned())
+        }
+        Err(crate::port::JobsError::StepChanged { .. }) => Ok(()),
+        Err(e) => Err(landed(format!("the mark was refused ({e})"))),
+    }
 }
 
 /// A move of one packet between two versions of its protocol, judged:

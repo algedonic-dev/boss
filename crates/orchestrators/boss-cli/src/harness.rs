@@ -384,16 +384,13 @@ impl Harness {
         sandbox: &str,
         last_message: &Path,
     ) -> Vec<String> {
-        let last = last_message.display().to_string();
-        self.argv
-            .iter()
-            .map(|w| {
-                w.replace("{model}", model)
-                    .replace("{effort}", effort)
-                    .replace("{sandbox}", sandbox)
-                    .replace("{last_message}", &last)
-            })
-            .collect()
+        boss_dispatcher_handlers::launch_job::fill_argv(
+            &self.argv,
+            model,
+            effort,
+            sandbox,
+            &last_message.display().to_string(),
+        )
     }
 
     /// The sandbox this harness gives `profile`, or the refusal: a
@@ -707,15 +704,15 @@ pub(crate) fn parse_roster<'a>(
 include!(concat!(env!("OUT_DIR"), "/platform_harness_files.rs"));
 
 /// The roster COMPILED INTO this binary, read through the one parser
-/// (backlog 5c58d393, S2 of plan 4eeb127e). What `boss dispatch` reads a
-/// shell's session variables from: under activated dev isolation the CLI
+/// (backlog 5c58d393, S2 of plan 4eeb127e). `boss dispatch` reads session
+/// variables and report transcript layouts from it. Under dev isolation the CLI
 /// is the published generation's `bin/boss`, that generation ships no
 /// copy of [`DIR`] (`infra/dev/control-files.txt`) and the checkout it
-/// was built from is not on the pod, so a tree read ([`read_for_the_verb`])
-/// from a scratch directory finds no roster at all. Compiled in, the
+/// was built from is not on the pod, so reading from a scratch directory
+/// needs the embedded roster. Compiled in, the
 /// roster and the door that hands the CLI those variables come from one
-/// commit. The launcher still reads the tree (`--launch` holds it to
-/// origin/main's copy); this is only the session table's reader.
+/// commit. The launcher reads the tree (`--launch` holds it to
+/// origin/main's copy).
 pub(crate) fn compiled() -> std::result::Result<Vec<Harness>, String> {
     parse_roster(
         PLATFORM_HARNESS_FILES
@@ -740,31 +737,6 @@ pub(crate) fn sessions(roster: &[Harness]) -> Vec<Session> {
             }
             families
         })
-}
-
-/// [`read_all`] from the first tree that holds [`DIR`]: `repo` when the
-/// verb stands in a checkout, else the two places the trust verbs also
-/// fall back to (backlog a693cf9d) — a report is often run from a
-/// scratch directory that is no worktree.
-pub(crate) fn read_for_the_verb(repo: Option<&Path>) -> Result<Vec<Harness>> {
-    let named = std::env::var_os(crate::trust_boundary::TREE_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let built = PathBuf::from(crate::trust_boundary::BUILT_FROM);
-    let tree = repo
-        .map(Path::to_path_buf)
-        .into_iter()
-        .chain(named)
-        .chain([built])
-        .find(|t| t.join(DIR).is_dir())
-        .with_context(|| {
-            format!(
-                "no {DIR} to read the harnesses from: not in the checkout the verb stands in, \
-                 not under ${}, not in the checkout this binary was built from",
-                crate::trust_boundary::TREE_ENV
-            )
-        })?;
-    read_all(&tree)
 }
 
 /// The harness that runs `model`, and the registered id it signs as.

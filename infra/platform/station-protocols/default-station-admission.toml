@@ -1,7 +1,9 @@
 # Proposed frame workflow for design 187ab077 D1 and D4 (631e65d8).
 # First-time bootstrap inserts every kind in the live workflow directory.
-# Keep this source outside that directory until acceptance, evidence
-# folding, and parent routing are wired and can be activated together.
+# Keep this source outside that directory until its activation is reviewed
+# as a step of its own. Acceptance (the `at-station` hand-off), evidence
+# folding (`fold_duplicates` below) and parent routing are wired; what the
+# row still lacks is an executor for each duty, which its steps name none of.
 [[workflow]]
 kind = "default-station-admission"
 label = "Default station admission"
@@ -9,7 +11,8 @@ category = "platform"
 subject_kinds = []
 owning_team = "platform"
 description = "Decide whether a packet belongs at the station and record duplicate, intake requirements, bundling and return decisions on its admission frame."
-metadata = { owner = "00b04483-90c6-46b9-b911-8e19d2a0b410", returns = { version = 1, outcomes = [{ outcome = "admitted" }, { outcome = "returned" }] } }
+# Start with the three required kinds David approved on 2026-12-16 (631e65d8).
+metadata = { owner = "00b04483-90c6-46b9-b911-8e19d2a0b410", required_admission_tag_kinds = ["area", "company-outcome", "source-lane"], fold_duplicates = true, returns = { version = 1, outcomes = [{ outcome = "admitted" }, { outcome = "returned" }] } }
 
 [[workflow.step]]
 title = "belongs-here"
@@ -26,6 +29,7 @@ title = "find-duplicate"
 kind = "task"
 ready_when = 'steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "here"'
 title_template = "Check for a matching open packet"
+metadata_defaults = { procedure = "Compare this packet with the open packets of its kind. For duplicate, record in `duplicate_of` the full id of the open packet it matches, and in `evidence` what they share: the return lists this packet on that one. The older packet is the one that stays. For unique, leave `duplicate_of` off and say in `evidence` what you read and the near matches you ruled out." }
 fields = [
   { name = "disposition", field_type = "unique|duplicate", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -36,7 +40,7 @@ title = "check-priority-and-tags"
 kind = "task"
 ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "unique"'
 title_template = "Check priority and required tags"
-metadata_defaults = { procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority, the declared tag kinds it lacks (`absent`) and those whose value is outside its registry (`unregistered`). It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+metadata_defaults = { procedure = "Read measured_at_admission.tag_requirements on this step. For missing, record disposition missing and name the blocking kinds in evidence. For present, record disposition present and name any advisory kinds in evidence. For not-applicable, record disposition present and name the packet kind in evidence so bundle consideration can proceed. If the registry or requirements are unread, leave the duty open and record why the reading could not be made. Do not record present or missing from an unread finding." }
 fields = [
   { name = "disposition", field_type = "present|missing", required = true },
   { name = "evidence", field_type = "string", required = true },

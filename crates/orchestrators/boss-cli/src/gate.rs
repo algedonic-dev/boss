@@ -1751,6 +1751,12 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
     let Some(answer) = handable_edit_level(answer) else {
         return job.to_string();
     };
+    // YAML can treat these Unicode characters as line breaks. Escape
+    // them in JSON so the gate's decoder restores the answer (456726fa N3).
+    let answer = answer
+        .replace('\u{0085}', r"\u0085")
+        .replace('\u{2028}', r"\u2028")
+        .replace('\u{2029}', r"\u2029");
     hand_gate_env(job, EDIT_LEVEL_ENV, &answer)
 }
 
@@ -1761,8 +1767,7 @@ pub(crate) fn hand_edit_level_base(job: &str, base: &str) -> String {
 }
 
 fn hand_gate_env(job: &str, name: &str, value: &str) -> String {
-    // A YAML single-quoted scalar: everything is literal but the quote,
-    // which is doubled. Compact JSON has no line break to fold.
+    // A YAML single-quoted scalar uses doubled apostrophes.
     let value = value.replace('\'', "''");
     let mut handed = false;
     let mut out = String::with_capacity(job.len() + value.len() + 80);
@@ -3811,9 +3816,7 @@ async fn record_replay(
     };
     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
     let repo = Path::new(".");
-    let lists = crate::freshness::car_patch_ids(repo, "origin/main", from)
-        .and_then(|a| crate::freshness::car_patch_ids(repo, "origin/main", to).map(|b| (a, b)));
-    let (ids_from, ids_to) = match lists {
+    let (ids_from, ids_to) = match done.replay_patch_ids(repo) {
         Ok(lists) => lists,
         Err(why) => return not(&why),
     };
@@ -3874,8 +3877,14 @@ async fn free_at_green(
     };
     let short = &run[..8];
     let settled = tokio::task::spawn_blocking(move || {
-        let (root, seed) = crate::scratch_target::roots_from_env();
-        crate::scratch_target::settle_at_green(&worktree, &branch, &root, &seed, now)
+        let (root, seed_override) = crate::scratch_target::roots_from_env();
+        crate::scratch_target::settle_at_green(
+            &worktree,
+            &branch,
+            &root,
+            seed_override.as_deref(),
+            now,
+        )
     })
     .await;
     let Ok((said, record)) = settled else {
@@ -13379,6 +13388,37 @@ kind: Job\n\
             format!("- {{name: {EDIT_LEVEL_BASE_ENV}, value: '{base}'}}")
         );
         assert_eq!(bound.replace(&format!("{base_line}\n"), ""), handed);
+    }
+
+    #[test]
+    fn the_handed_edit_level_round_trips_yaml_line_separators() {
+        let manifest = include_str!("../../../../infra/gate-runner/gate-runner.yaml");
+        let job = render_job(manifest, "feat/x", "pkt", "--auto").expect("renders");
+        for (separator, escape) in [
+            ('\u{0085}', r"\u0085"),
+            ('\u{2028}', r"\u2028"),
+            ('\u{2029}', r"\u2029"),
+        ] {
+            let answer =
+                json!({"edit_level": "data", "manifest": format!("té'nant{separator}name")});
+            let rendered = hand_edit_level(&job, Some(&answer));
+            let parsed: Value = yaml_serde::from_str(&rendered).expect("valid gate manifest");
+            let handed = parsed["spec"]["template"]["spec"]["initContainers"]
+                .as_array()
+                .expect("the Job has init containers")
+                .iter()
+                .find(|container| container["name"] == "gate")
+                .expect("the Job has a gate container")["env"]
+                .as_array()
+                .expect("the gate has environment entries")
+                .iter()
+                .find(|entry| entry["name"] == EDIT_LEVEL_ENV)
+                .expect("the gate has the handed edit level")["value"]
+                .as_str()
+                .expect("the environment value is a JSON string");
+            assert_eq!(serde_json::from_str::<Value>(handed).unwrap(), answer);
+            assert!(handed.contains(escape), "missing JSON escape {escape}");
+        }
     }
 
     /// Every launcher hands it, on the Job it is about to create — held

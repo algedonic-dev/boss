@@ -597,6 +597,34 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
 
     lap.mark("gate_runs");
 
+    // The items the garage's reds were built for (backlog 730c3985): a
+    // red whose item has closed is settled by that close and drawn apart
+    // (`yard::garage_and_settled`). One batch read, and every row judged
+    // with this caller's scope, since a by-id read is not scoped. A read
+    // that fails settles nothing — every red stays rework, which is what
+    // the garage said before it read items at all — and says so in the
+    // log rather than hiding a red on a guess.
+    let red_items = {
+        let ids: Vec<boss_core::job::JobId> =
+            yard::garage_item_ids(&gate_runs, &settled_car_branches)
+                .iter()
+                .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+                .map(boss_core::job::JobId::from_uuid)
+                .collect();
+        if ids.is_empty() {
+            Vec::new()
+        } else {
+            match state.jobs.get_jobs(&ids).await {
+                Ok(items) => items.into_iter().filter(|j| scope.admits(j)).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "yard: the garage reds' items could not be read");
+                    Vec::new()
+                }
+            }
+        }
+    };
+    lap.mark("red_items");
+
     // The arrived population the in-flight ETA is measured against — a
     // read of its OWN, narrowed in SQL on `metadata.outcome`.
     //
@@ -674,6 +702,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
             gate_acceptances: &gate_acceptances,
             car_branches: &car_branches,
             settled_car_branches: &settled_car_branches,
+            red_items: &red_items,
             arrived_trains: &arrived_trains,
             now: Some(now),
             cars: &cars,

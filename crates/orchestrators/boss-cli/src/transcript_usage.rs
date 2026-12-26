@@ -1269,19 +1269,21 @@ pub(crate) fn locate(
     })
 }
 
-/// The run's metered usage: the turns of `path` inside `slice`.
+/// The run's metered usage from the text of `path` inside `slice`.
 ///
 /// A ZERO IS A READING. When the file holds billed turns but none of
 /// this run's — the slice is empty, or a transcript named outright
 /// never names the run — the count is a metered zero with its reason
 /// on the record, not a missing count and not the file's whole spend.
-/// `Err` is kept for a file that could not be read or holds no billed
-/// turn at all, where nothing was measured.
-pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read transcript {}: {e}", path.display()))?;
-    let text =
-        transcript_turns(&text).map_err(|e| format!("transcript {}: {e}", path.display()))?;
+/// `Err` is a usage refusal when attribution is uncertain or the text
+/// holds no billed turn at all.
+pub(crate) fn meter_text(
+    path: &Path,
+    text: &str,
+    run_id: &str,
+    slice: &Slice,
+) -> Result<Metered, String> {
+    let text = transcript_turns(text).map_err(|e| format!("transcript {}: {e}", path.display()))?;
     if sum_usage(&text).is_none() {
         return Err(format!("transcript {} holds no turn usage", path.display()));
     }
@@ -1332,6 +1334,13 @@ pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered,
             zero_reason,
         },
     })
+}
+
+#[cfg(test)]
+pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read transcript {}: {e}", path.display()))?;
+    meter_text(path, &text, run_id, slice)
 }
 
 #[cfg(test)]

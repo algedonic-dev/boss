@@ -37,6 +37,7 @@
     queueRows,
     relTime,
     reviewHref,
+    RECORDED_STATION,
     REVIEW_STATION,
     REVIEW_STEP_KIND,
     stationQueuePath,
@@ -192,6 +193,8 @@
     {/if}
   {:else if panel === 'decided'}
     <DecidedDesigns />
+  {:else if panel === 'recorded'}
+    <DecidedDesigns station={RECORDED_STATION} />
   {/if}
 {/each}
 

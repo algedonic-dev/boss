@@ -403,7 +403,10 @@ fn queued_lane(
         })
         .and_then(|_| {
             rows.iter()
-                .map(|(_, place)| *place)
+                .map(|(g, place)| {
+                    let tie = boss_jobs::gate_move::tie_breaker(&id(g), &g["metadata"]);
+                    place.map(|place| (place, tie))
+                })
                 .collect::<Option<Vec<_>>>()
         });
     let mut out = vec![gate_queue_pressure_line(crate::gate::gate_queue_age(
@@ -4937,6 +4940,60 @@ mod tests {
         );
     }
 
+    /// Two waits of one age (review 2504a449 F1): the oldest named is the
+    /// one whose ORIGINAL sorts first, and it is named as the packet that
+    /// waits now. Two that never moved keep the lower packet id.
+    #[test]
+    fn gate_queue_pressure_breaks_a_tie_by_the_original_of_a_moved_request() {
+        use boss_jobs::{gate_move, yard::QueuedGate};
+        use serde_json::json;
+        use uuid::Uuid;
+        let [first, peer] = [1, 2].map(Uuid::from_u128);
+        let next = gate_move::successor_of(first);
+        assert!(next > peer);
+        let run = |id: Uuid, submitter: &str, source: Value| {
+            let submission = json!({
+                "contract_version": 1, "command": Uuid::from_u128(9),
+                "submitted_by": submitter, "supervisor": gate_move::SUPERVISOR,
+                "intent": {"contract_version": 1, "packet": id, "namespace": "boss-dev",
+                    "name": "gate-x", "head": "0".repeat(40), "mode": "--auto",
+                    "file_id": "f", "sha256": "0".repeat(64), "size_bytes": 1},
+                "source": source,
+            });
+            json!({"id": id, "metadata": {"branch": "fix/a", "gate_submission": submission,
+                "_immutable_metadata": {"gate_submission": submission}}})
+        };
+        let moved = json!({"branch": "fix/a", gate_move::KEY: {
+            "contract_version": 1, "from": first, "from_node": "w-1",
+            "to": next, "to_node": "w-4", "accepted_at": "2026-12-14T19:17:00Z"}});
+        let plain = json!({"branch": "fix/a"});
+        let peers = run(peer, "agent-test", plain.clone());
+        for (row, id) in [
+            (run(first, "agent-test", plain), first),
+            (run(next, gate_move::SUPERVISOR, moved), next),
+        ] {
+            let place = |packet: Uuid, position| QueuedGate {
+                branch: "fix/a".into(),
+                packet_id: packet.to_string(),
+                next_owner: None,
+                queued_at: String::new(),
+                position,
+                waiting_seconds: Some(3600),
+                estimated_wait_seconds: None,
+                train: None,
+            };
+            let yard = [place(peer, 1), place(id, 2)];
+            let now = chrono::DateTime::UNIX_EPOCH;
+            let rows = [&peers, &row];
+            let lines = super::queued_lane(&rows, &[], Some(&yard), &[], now, Some(120), true);
+            assert!(
+                lines[0].contains(&format!("oldest waiter {id} at 3600s")),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
     #[test]
     fn gate_queue_pressure_distinguishes_empty_scoped_and_incomplete_reads() {
         use boss_jobs::yard::QueuedGate;
@@ -5005,7 +5062,7 @@ mod tests {
         for (seconds, at_or_past_bound) in [(7199, false), (7200, true), (7201, true)] {
             gate.waiting_seconds = Some(seconds);
             assert_eq!(
-                gate_queue_age(Some(&[&gate]), Some(120)),
+                gate_queue_age(Some(&[(&gate, "gate".into())]), Some(120)),
                 GateQueueAge::Measured {
                     packet: "gate",
                     seconds,
@@ -5014,12 +5071,18 @@ mod tests {
                 }
             );
         }
-        assert_eq!(gate_queue_age(Some(&[&gate]), None), GateQueueAge::Unread);
+        assert_eq!(
+            gate_queue_age(Some(&[(&gate, "gate".into())]), None),
+            GateQueueAge::Unread
+        );
         let aged = gate.clone();
         for seconds in [None, Some(-1)] {
             gate.waiting_seconds = seconds;
             assert_eq!(
-                gate_queue_age(Some(&[&aged, &gate]), Some(120)),
+                gate_queue_age(
+                    Some(&[(&aged, "gate".into()), (&gate, "gate".into())]),
+                    Some(120)
+                ),
                 GateQueueAge::Unread
             );
         }

@@ -215,7 +215,7 @@ mod tests {
         Report {
             summary: WORDS.into(),
             spend_usd: Some(4.2),
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(51_234)),
         }
     }

@@ -4,7 +4,7 @@
 //! order even when wall times tie. The steps themselves stay on the
 //! same job and are rebuilt from their ordinary step events.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use boss_core::event::Event;
 use boss_core::job::{Job, JobId, JobStatus, Step, StepField, StepId};
@@ -66,6 +66,11 @@ pub struct FramePushed {
     pub workflow_kind: String,
     pub workflow_version: i32,
     pub step_ids: Vec<StepId>,
+    /// Digests of what the duties' answers depend on, as the packet stood
+    /// when this frame was admitted ([`crate::admission_record`]). Empty,
+    /// and absent from the event, for a protocol that declares none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packet: BTreeMap<String, String>,
 }
 
 impl FramePushed {
@@ -85,24 +90,66 @@ pub(crate) const DEFAULT_ADMISSION_WORKFLOW: &str = "default-station-admission";
 /// The default protocol's third duty (design 187ab077 D4), by the step
 /// name `stations::validate_bundled_admission_protocols` already holds an
 /// extension to.
-const PRIORITY_AND_TAGS_DUTY: &str = "check-priority-and-tags";
+pub(crate) const PRIORITY_AND_TAGS_DUTY: &str = "check-priority-and-tags";
 
 /// Where that duty's step carries what BOSS read of the packet when the
 /// station admitted it.
-const MEASURED_AT_ADMISSION: &str = "measured_at_admission";
+pub(crate) const MEASURED_AT_ADMISSION: &str = "measured_at_admission";
 
-/// What the packet recorded of duty 3's two subjects at admission
-/// (backlog 631e65d8). A FINDING, NEVER A DECISION: it moves no step and
-/// fills no declared field, so whoever completes the duty still says
-/// present or missing. Which kinds a station requires is not settled here.
-/// On 2026-12-16 no open backlog item of 1,648 recorded all six, so a
-/// duty that returned on any absence would have returned every one.
-fn measured_at_admission(job: &Job, at: DateTime<Utc>) -> serde_json::Value {
-    serde_json::json!({
+/// Freeze the tag read and the pinned protocol's opt-in requirement
+/// judgment on the duty. The protocol still waits for the duty to finish
+/// before advancing; a row without a required set keeps its old read.
+fn measured_at_admission(
+    workflow: &WorkflowSpec,
+    job: &Job,
+    at: DateTime<Utc>,
+) -> Result<serde_json::Value, AdmissionError> {
+    let (finding, requirements) = crate::tag_kinds::Finding::measure(
+        job,
+        workflow
+            .metadata
+            .get(crate::tag_kinds::REQUIRED_ADMISSION_TAG_KINDS),
+    )
+    .map_err(AdmissionError::TagRequirements)?;
+    let mut measured = serde_json::json!({
         "at": at,
         "priority": job.priority,
-        "tag_kinds": crate::tag_kinds::Finding::of(job),
-    })
+        "tag_kinds": finding,
+    });
+    if let Some(requirements) = requirements {
+        measured["tag_requirements"] = serde_json::json!(requirements);
+    }
+    Ok(measured)
+}
+
+/// An opted-in frame uses the measurement made at hand-off, even if the
+/// packet's tags or the active version of the protocol have since changed.
+/// Legacy frames with no requirements still take the executor's decision.
+pub(crate) fn validate_admission_tag_completion(step: &Step, required: bool) -> Result<(), String> {
+    if !required {
+        return Ok(());
+    }
+    if step.status != boss_core::job::StepStatus::Completed {
+        return Err("a configured admission tag duty must be completed with its finding".into());
+    }
+    let finding = &step.metadata[MEASURED_AT_ADMISSION];
+    let requirements = &finding["tag_requirements"];
+    let expected = match (
+        finding["tag_kinds"]["read"].as_str(),
+        requirements["outcome"].as_str(),
+        requirements["blocking"].as_array().map(Vec::is_empty),
+    ) {
+        (Some("judged"), Some("present"), Some(true))
+        | (Some("not-declared-for-kind"), Some("not-applicable"), Some(true)) => "present",
+        (Some("judged"), Some("missing"), Some(false)) => "missing",
+        _ => return Err("the configured admission tag finding is missing or unreadable".into()),
+    };
+    if step.metadata["disposition"].as_str() != Some(expected) {
+        return Err(format!(
+            "the recorded admission tag finding requires disposition `{expected}`"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -132,6 +179,8 @@ pub enum AdmissionError {
     /// Fields and shapes only, never the text (backlog e9e1bdcb).
     #[error("a frame step would hold a value its kind refuses: {0}")]
     RefusedValue(String),
+    #[error("cannot judge the pinned protocol's admission tags: {0}")]
+    TagRequirements(String),
 }
 
 /// Prepare one frame and its new rows from an acceptance snapshot.
@@ -214,7 +263,7 @@ pub fn plan_admission(
         {
             metadata.insert(
                 MEASURED_AT_ADMISSION.into(),
-                measured_at_admission(job, admitted_at),
+                measured_at_admission(workflow, job, admitted_at)?,
             );
         }
     }
@@ -236,6 +285,7 @@ pub fn plan_admission(
         workflow_kind: workflow.kind.clone(),
         workflow_version: workflow.version,
         step_ids: steps.iter().map(|step| step.id).collect(),
+        packet: crate::admission_record::as_admitted(workflow, job),
     };
     Ok(Some(AdmissionPlan { frame, steps }))
 }
@@ -793,7 +843,6 @@ mod tests {
         for (duties, disposition, expected) in [
             (&["not-here"][..], "admit", opened_returned),
             (&["here", "duplicate"][..], "admit", opened_returned),
-            (&["here", "unique", "missing"][..], "admit", opened_returned),
             (
                 &["here", "unique", "present", "single"][..],
                 "admit",
@@ -872,6 +921,11 @@ mod tests {
                     "absent": ["defect-class", "trust-area"],
                     "unregistered": ["size"],
                 },
+                "tag_requirements": {
+                    "outcome": "present",
+                    "blocking": [],
+                    "advisory": ["defect-class", "trust-area", "size"],
+                },
             }),
             "an untagged outcome reads as upkeep, as every job read serves it"
         );
@@ -943,7 +997,157 @@ mod tests {
             steps[0].metadata[MEASURED_AT_ADMISSION]["tag_kinds"]["read"],
             "judged"
         );
+        assert!(
+            steps[0].metadata[MEASURED_AT_ADMISSION]
+                .get("tag_requirements")
+                .is_none()
+        );
         assert!(steps[1].metadata.get(MEASURED_AT_ADMISSION).is_none());
+    }
+
+    #[test]
+    fn admission_tag_completion_accepts_the_recorded_disposition() {
+        let mut step = Step::new(JobId::new(), "task", "Check intake", 0);
+        step.status = StepStatus::Completed;
+        for (read, outcome, disposition, blocking) in [
+            ("judged", "present", "present", json!([])),
+            ("judged", "missing", "missing", json!(["source-lane"])),
+            (
+                "not-declared-for-kind",
+                "not-applicable",
+                "present",
+                json!([]),
+            ),
+        ] {
+            step.metadata = json!({
+                "disposition": disposition,
+                MEASURED_AT_ADMISSION: {
+                    "tag_kinds": { "read": read },
+                    "tag_requirements": { "outcome": outcome, "blocking": blocking }
+                }
+            });
+            assert_eq!(validate_admission_tag_completion(&step, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn configured_admission_tag_completion_requires_a_readable_finding() {
+        let mut step = Step::new(JobId::new(), "task", "Check intake", 0);
+        step.status = StepStatus::Completed;
+        assert!(validate_admission_tag_completion(&step, true).is_err());
+        assert_eq!(validate_admission_tag_completion(&step, false), Ok(()));
+
+        step.metadata = json!({
+            MEASURED_AT_ADMISSION: { "tag_kinds": { "read": "unread" } }
+        });
+        assert!(validate_admission_tag_completion(&step, true).is_err());
+    }
+
+    #[test]
+    fn the_staged_admission_records_tag_findings_and_routes_on_the_duty_answer() {
+        use crate::registry::reevaluate_station_frame;
+
+        let (mut station, _, mut job) = admission_fixture();
+        station.admits_with = None;
+        let default = staged_default();
+        let at = DateTime::UNIX_EPOCH;
+        job.kind = "backlog-item".into();
+        assert_eq!(
+            default.metadata["required_admission_tag_kinds"],
+            json!(["area", "company-outcome", "source-lane"])
+        );
+
+        for (metadata, blocking, advisory, bundle_status) in [
+            (
+                json!({ "area": "jobs", "input_channel": "design-resolution", "size": "vast" }),
+                json!([]),
+                json!(["defect-class", "trust-area", "size"]),
+                StepStatus::Ready,
+            ),
+            (
+                json!({ "company_outcome": "unknown-outcome", "input_channel": "unknown-lane", "size": "small" }),
+                json!(["area", "company-outcome", "source-lane"]),
+                json!(["defect-class", "trust-area"]),
+                StepStatus::Skipped,
+            ),
+        ] {
+            job.metadata = metadata;
+            let plan = plan_admission(&station, Some(&default), &job, &[], at, StepId::new)
+                .unwrap()
+                .unwrap();
+            let frame = StationFrame {
+                id: Uuid::new_v4(),
+                pushed_at: at,
+                admitted: plan.frame,
+                returned: None,
+                last_return: None,
+            };
+            let mut steps = plan.steps;
+            let requirements = &steps[2].metadata[MEASURED_AT_ADMISSION]["tag_requirements"];
+            assert_eq!(requirements["blocking"], blocking);
+            assert_eq!(requirements["advisory"], advisory);
+            let is_missing = bundle_status == StepStatus::Skipped;
+            for (index, result) in [
+                "here",
+                "unique",
+                if is_missing { "missing" } else { "present" },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(steps[index].status, StepStatus::Ready);
+                steps[index].status = StepStatus::Completed;
+                steps[index].metadata["disposition"] = json!(result);
+                reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            }
+            assert_eq!(steps[3].status, bundle_status);
+            assert_eq!(
+                steps[4].status,
+                if is_missing {
+                    StepStatus::Ready
+                } else {
+                    StepStatus::Pending
+                }
+            );
+            if !is_missing {
+                steps[3].status = StepStatus::Completed;
+                steps[3].metadata["disposition"] = json!("single");
+                reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            }
+            assert_eq!(steps[4].status, StepStatus::Ready);
+            steps[4].status = StepStatus::Completed;
+            steps[4].metadata["disposition"] = json!(if is_missing { "return" } else { "admit" });
+            reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            assert_eq!(
+                (steps[5].status, steps[6].status),
+                if is_missing {
+                    (StepStatus::Skipped, StepStatus::Ready)
+                } else {
+                    (StepStatus::Ready, StepStatus::Skipped)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unregistered_requirement_in_a_pinned_protocol_refuses_the_plan() {
+        let (mut station, _, mut job) = admission_fixture();
+        station.admits_with = None;
+        job.kind = "backlog-item".into();
+        let mut default = staged_default();
+        default.metadata["required_admission_tag_kinds"] = json!(["not-in-the-registry"]);
+        let result = plan_admission(
+            &station,
+            Some(&default),
+            &job,
+            &[],
+            DateTime::UNIX_EPOCH,
+            StepId::new,
+        );
+        assert!(
+            result.is_err(),
+            "an unknown tag must never pass a required check"
+        );
     }
 
     fn push(job: JobId, version: i32, step: StepId) -> Event {
@@ -1030,6 +1234,7 @@ mod tests {
             workflow_kind: "marshal-a-car".into(),
             workflow_version: 2,
             step_ids: vec![step],
+            packet: BTreeMap::new(),
         };
         let stamp = EventStamp::new("jobs", ActorId::Automation("station".into()))
             .with_timestamp(DateTime::UNIX_EPOCH);

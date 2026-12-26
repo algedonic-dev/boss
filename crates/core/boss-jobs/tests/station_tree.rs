@@ -100,7 +100,7 @@ async fn stations_with_the_workflow_bundle() -> InMemoryStations {
 /// rows; the two maintenance families the table does not name follow
 /// its prose: every `maintenance-*` row but the ledger two is
 /// Operations', as is every `prepare-*-deposit-key` row.
-const DECIDED_OWNERS: [(&str, &[&str]); 6] = [
+const DECIDED_OWNERS: [(&str, &[&str]); 8] = [
     // Not placed by c0ae096f, which predates it: Engineering's admission
     // protocol (00fa31bf), namespaced to the station that admits with it
     // (design ac03ddee D1).
@@ -108,9 +108,13 @@ const DECIDED_OWNERS: [(&str, &[&str]); 6] = [
     // Nor was the Testing station's (4d416279, design ac03ddee position
     // 5): the gates row admits with it, so it is namespaced to gates.
     ("gates", &["test-a-change"]),
+    // The other stations a change goes round (4d416279 slice (b2)).
+    ("development", &["develop-a-change"]),
+    ("loading-dock", &["load-a-change"]),
     (
         "engineering",
         &[
+            "make-a-change",
             "ship-a-change",
             "gate-run",
             "pr-train",
@@ -763,7 +767,12 @@ const ENGINEERING_PLACED: [(&str, &str, Placed); 39] = [
 /// leaves this list in the car that places it: the pin refuses an entry
 /// whose step has since been placed, so the list cannot outlive its
 /// reason.
-const ENGINEERING_UNPLACED: [(&str, &str, &str); 46] = [
+const ENGINEERING_UNPLACED: [(&str, &str, &str); 47] = [
+    (
+        "make-a-change",
+        "enter",
+        "a hand-off that names its station in `station`; the change stands there on that station's own frame, so placed as well it would be counted twice",
+    ),
     ("pr-train", "deployed", PR_TRAIN_PAST_THE_IMAGE),
     ("pr-train", "converged", PR_TRAIN_PAST_THE_IMAGE),
     (
@@ -2622,8 +2631,8 @@ async fn development_publishes_over_the_live_tree_before_the_rows_that_move_into
     let snapshots = snapshots_seeding(&before, &shipped).await;
     let order: Vec<&str> = snapshots.iter().map(|(w, _)| w.as_str()).collect();
     assert_eq!(
-        order.first().copied(),
-        Some("development v1"),
+        order.first().and_then(|w| w.split(' ').next()),
+        Some("development"),
         "Development is written before anything moves into it: {order:?}"
     );
     assert_eq!(order.len(), 1 + IN_DEVELOPMENT.len(), "{order:?}");
@@ -3136,7 +3145,21 @@ async fn a_reservation_given_up_publishes_the_child_before_its_parent() {
 /// must leave before the parent it leaves lets go.
 #[tokio::test]
 async fn a_station_moving_with_its_allocation_leaves_before_its_old_parent_lets_go() {
-    let shipped = stations();
+    // Engineering must have Estate's 9 of host:w-1 reserved to no child.
+    // Since the check lane took 5 of its 10 there (checks v3, design
+    // 7940f128) it has 5, so the lane's share is left out of this fixture:
+    // the order under test is Estate's and Operations', not the lane's.
+    let shipped: Vec<StationSpec> = stations()
+        .into_iter()
+        .map(|mut s| {
+            if s.name == "checks" {
+                s.allocation.clear();
+                s.borrow_limit.clear();
+                s.host_budgets.clear();
+            }
+            s
+        })
+        .collect();
     let pools = pools();
     let engineering = id_of(&shipped, "engineering");
     let after: Vec<StationSpec> = shipped
@@ -4202,25 +4225,40 @@ async fn the_gates_feed_counts_a_held_car_owed_a_repair_once() {
         ))
         .expect("seed the car kind");
     let (app, jobs) = tree_app_jobs_and_kinds(None, Some(kinds)).await;
-    let mut owed = None;
-    for (branch, reviewed) in [("fix/owed", H1), ("fix/re-review", H2)] {
+    let mut owed = Vec::new();
+    // `masked`: a newer review run, the one the step names, closed with no
+    // verdict of its own (backlog 44e257f0). The CHANGES before it stands.
+    for (branch, reviewed, masked) in [
+        ("fix/owed", H1, false),
+        ("fix/re-review", H2, false),
+        ("fix/masked", H1, true),
+    ] {
         let mut car = open_job("ship-a-change");
         car.metadata = serde_json::json!({ "branch": branch });
         let mut run = open_job("agent-run");
         run.status = boss_core::job::JobStatus::Closed;
-        run.metadata = serde_json::json!({ "review": {
+        run.metadata = serde_json::json!({
+            "packet": car.id.to_string(), "step": "review", "review": {
             "car": car.id.to_string(), "reviewed_sha": reviewed, "verdict": "changes",
         } });
+        let mut named = run.id;
+        if masked {
+            let mut newer = open_job("agent-run");
+            newer.status = boss_core::job::JobStatus::Closed;
+            newer.metadata = serde_json::json!({ "packet": car.id.to_string(), "step": "review" });
+            named = newer.id;
+            jobs.create_job(&newer).await.expect("a verdictless run");
+        }
         let mut review = boss_core::job::Step::new(car.id, "task", "Open for review", 1);
         review.spec_slug = Some("review".into());
         review.status = boss_core::job::StepStatus::Active;
         review.metadata = serde_json::json!({
-            "hold": "review required", "hold_sha": H1, "agent_run": run.id.to_string(),
+            "hold": "review required", "hold_sha": H1, "agent_run": named.to_string(),
         });
         jobs.create_job(&car).await.expect("a car");
         jobs.create_job(&run).await.expect("its reviewer's run");
         jobs.add_step(&review).await.expect("its held review");
-        owed.get_or_insert(car.id.to_string());
+        owed.push(car.id.to_string());
     }
     let gates = |body: &serde_json::Value| {
         body["data"]
@@ -4241,11 +4279,16 @@ async fn the_gates_feed_counts_a_held_car_owed_a_repair_once() {
         (&0.into(), &0.into()),
         "{feed}"
     );
-    assert_eq!(
-        feed["owed_repairs"],
-        serde_json::json!([{ "car": owed, "item": null, "branch": "fix/owed" }]),
-        "{feed}"
-    );
+    // The feed lists them in packet order, which here is the order of
+    // random ids, so they are compared by branch.
+    let named = |feed: &serde_json::Value| {
+        let mut cars = feed["owed_repairs"].as_array().unwrap().clone();
+        cars.sort_by_key(|car| car["branch"].as_str().unwrap().to_string());
+        cars
+    };
+    let owed_car = serde_json::json!({ "car": owed[0], "item": null, "branch": "fix/owed" });
+    let masked_car = serde_json::json!({ "car": owed[2], "item": null, "branch": "fix/masked" });
+    assert_eq!(named(&feed), [masked_car.clone(), owed_car], "{feed}");
 
     let mut regate = open_job("gate-run");
     regate.metadata = serde_json::json!({ "branch": "fix/owed" });
@@ -4255,10 +4298,11 @@ async fn the_gates_feed_counts_a_held_car_owed_a_repair_once() {
     let (_, body) = get(&app, "/api/stations/load").await;
     let feed = gates(&body);
     assert_eq!(
-        (&feed["count"], &feed["depth"], &feed["owed_repairs"]),
-        (&1.into(), &1.into(), &serde_json::json!([])),
+        (&feed["count"], &feed["depth"]),
+        (&1.into(), &1.into()),
         "{feed}"
     );
+    assert_eq!(named(&feed), [masked_car], "{feed}");
 }
 
 fn open_job(kind: &str) -> boss_core::job::Job {

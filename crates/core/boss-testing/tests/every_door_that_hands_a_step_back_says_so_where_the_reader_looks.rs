@@ -55,7 +55,9 @@ const DOORS: &[(&str, usize, Says)] = &[
         EndsNone("the state a conditional completion expects, not one it writes"),
     ),
     // `return-claim`, which refuses a record under any key not in
-    // CLAIM_ENDED_RECORDS (`ClaimReturn::valid`).
+    // CLAIM_ENDED_RECORDS (`ClaimReturn::valid`). Its other body, a
+    // review's return, takes the nomination off in the same commit, so it
+    // leaves the reader none to judge (`ReviewReturn`).
     (
         "crates/core/boss-jobs/src/http/steps.rs",
         1,
@@ -89,7 +91,8 @@ const DOORS: &[(&str, usize, Says)] = &[
         EndsNone("the state a conditional nomination expects, not one it writes"),
     ),
     // The status PUT's body, for the handlers that still send it. The
-    // closed-run release and the dead-run reclaim send `return-claim`.
+    // closed-run release, the dead-run reclaim and the stranded review's
+    // return send `return-claim`.
     (
         "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_reclaim_abandoned_step.rs",
         1,
@@ -99,14 +102,6 @@ const DOORS: &[(&str, usize, Says)] = &[
         "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_release_executor_refused.rs",
         1,
         Records(&[EXECUTOR_REFUSED]),
-    ),
-    (
-        "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_return_stranded_review.rs",
-        1,
-        EndsNone(
-            "its one merge takes the review's nomination off, or writes a fresh one, before the \
-             step moves",
-        ),
     ),
     (
         "crates/orchestrators/boss-dispatcher-handlers/src/handlers/jobs_urgent_item_watch.rs",

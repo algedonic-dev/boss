@@ -1770,6 +1770,12 @@ case "$1 $2" in
     echo "boss job: filed $id  \"Session\" — confirmed by reading it back"
     ;;
   'job patch') exit 0 ;;
+  'step complete')
+    [ "$4 $5 $6 $7" = '--step active --field ended=clean' ] || exit 1
+    [ -d "$STUB_WORLD/$3" ] || exit 1
+    echo closed > "$STUB_WORLD/$3/status"
+    echo "CLOSED $3" >> "$STUB_LOG"
+    ;;
   *) exit 1 ;;
 esac
 "#;
@@ -1781,6 +1787,12 @@ path=${2%%\?*}
 id=${path#/api/jobs/}
 id=${id%%/*}
 case "$1 $path" in
+  'GET /api/workflows/work-session')
+    echo '{"kind":"work-session","status":"active"}'
+    ;;
+  'GET /api/agents')
+    echo '{"data":[{"id":"agent-claude-b","aliases":["claude-b@algedonic.dev"]}]}'
+    ;;
   'GET /api/jobs')
     q=${2#*metadata=}
     for d in $(ls -r "$STUB_WORLD" 2>/dev/null); do
@@ -1788,8 +1800,33 @@ case "$1 $path" in
       m=$STUB_WORLD/$d/metadata.json
       a=$(jq -r '{actor} | tojson | @uri' "$m")
       as=$(jq -r '{actor, session_id} | tojson | @uri' "$m")
-      [ "$q" = "$a" ] || [ "$q" = "$as" ] && echo "$d"
-    done | jq -R . | jq -sc '{data: map({id: .}), total: length}'
+      ab=$(jq -r '{actor, billing_pause_seat} | tojson | @uri' "$m")
+      if [ "$q" = "$a" ] || [ "$q" = "$as" ] || [ "$q" = "$ab" ]; then
+        subject=$(cat "$STUB_WORLD/$d/subject" 2>/dev/null || echo bosspipeline)
+        jq -c --arg id "$d" --arg subject "$subject" \
+          '{id:$id, kind:"work-session", status:"open", subject:{id:$subject}, metadata:.}' "$m"
+      fi
+    done | jq -sc '{data: ., total: length}'
+    ;;
+  'POST /api/jobs')
+    [ "$2" = '/api/jobs?if_no_open_subject=true' ] || exit 9
+    subject=$(jq -er '.subject.id | select(startswith("factory-billing-pause:"))' "$3") || exit 9
+    mkdir -p "$STUB_WORLD"
+    for d in "$STUB_WORLD"/*; do
+      [ "$(cat "$d/status" 2>/dev/null)" = open ] || continue
+      if [ "$(cat "$d/subject" 2>/dev/null)" = "$subject" ]; then
+        echo '{"code":"open-subject-occupied"}'
+        exit 1
+      fi
+    done
+    n=$(( $(ls "$STUB_WORLD" | wc -l) + 1 ))
+    id=$(printf '00000000-0000-4000-8000-%012d' "$n")
+    mkdir -p "$STUB_WORLD/$id"
+    jq '.metadata + {opened_by:"agent-claude-b"}' "$3" > "$STUB_WORLD/$id/metadata.json"
+    echo "$subject" > "$STUB_WORLD/$id/subject"
+    echo open > "$STUB_WORLD/$id/status"
+    echo "FILED $id" >> "$STUB_LOG"
+    jq -nc --arg id "$id" '{id:$id, admission:"if-no-open-subject"}'
     ;;
   'GET /api/jobs/'*)
     [ -d "$STUB_WORLD/$id" ] || { echo "HTTP:404" >&2; exit 1; }
@@ -1829,21 +1866,30 @@ impl Fixture {
     /// hooks, the hooks keep their state under this fixture, and the
     /// hooks are the project's, read out of `.claude/settings.json`.
     fn run_claude_seat(&self, seat: &str, actor: &str, turns: &str, max: usize) -> (i32, String) {
+        self.run_claude_seat_with(seat, actor, turns, max, &[])
+    }
+
+    fn run_claude_seat_with(
+        &self,
+        seat: &str,
+        actor: &str,
+        turns: &str,
+        max: usize,
+        extra_env: &[(&str, &str)],
+    ) -> (i32, String) {
         let state = self.root.join("hook-state");
         let world = self.root.join("world");
         let cli = self.stubs.join("claude");
-        self.run_seat(
-            &[seat],
-            turns,
-            max,
-            &[
-                ("FACTORY_CLI", cli.to_str().unwrap()),
-                ("BOSS_ACTOR", actor),
-                ("BOSS_HOOK_STATE", state.to_str().unwrap()),
-                ("STUB_WORLD", world.to_str().unwrap()),
-                ("CLAUDE_PROJECT_DIR", repo_root().to_str().unwrap()),
-            ],
-        )
+        let root = repo_root();
+        let mut env = vec![
+            ("FACTORY_CLI", cli.to_str().unwrap()),
+            ("BOSS_ACTOR", actor),
+            ("BOSS_HOOK_STATE", state.to_str().unwrap()),
+            ("STUB_WORLD", world.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", root.to_str().unwrap()),
+        ];
+        env.extend_from_slice(extra_env);
+        self.run_seat(&[seat], turns, max, &env)
     }
 
     /// The work-sessions filed, in filing order.
@@ -2005,6 +2051,245 @@ fn a_claude_seat_resumes_its_own_conversation_and_beats_on_its_own_session() {
     let note = notes[0].as_object().unwrap().values().next().unwrap();
     assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
     assert_eq!(note["seat"], "claude-b-factory", "{note}");
+}
+
+#[test]
+fn a_claude_seat_rereads_its_billing_request_before_each_pass() {
+    let f = Fixture::claude("claude-billing");
+    let seats = f.root.join("seats.tsv");
+    let own =
+        "claude-b-factory claude claude-b@algedonic.dev infra/dev/factory-drain.md 60 claude-b -";
+    let other = "conductor claude claude@algedonic.dev infra/dev/drain.md 600 - - credits";
+    std::fs::write(&seats, format!("{other}\n{own}\n")).unwrap();
+    std::fs::write(
+        f.root.join("credits.tsv"),
+        format!("{other}\n{own} credits\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.join("invalid.tsv"),
+        format!("{other}\n{own} invalid-choice\n"),
+    )
+    .unwrap();
+    std::fs::write(f.root.join("login.tsv"), format!("{other}\n{own} login\n")).unwrap();
+    write_exec(
+        &f.stubs.join("fake-sleep"),
+        r#"#!/usr/bin/env bash
+set -eu
+echo "sleep $*" >> "$STUB_LOG"
+case $(grep -c '^sleep ' "$STUB_LOG") in
+  1) choice=credits ;;
+  2) choice=invalid ;;
+  3) choice=login ;;
+esac
+cp "${STUB_LOG%/*}/$choice.tsv" "$FACTORY_SEATS"
+"#,
+    );
+    let (rc, out) = f.run_claude_seat_with(
+        "claude-b-factory",
+        "claude-b@algedonic.dev",
+        "ok ok",
+        4,
+        &[("FACTORY_SEATS", seats.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(
+        out.contains("credits billing is unavailable for this seat"),
+        "{out}"
+    );
+    assert!(
+        out.contains("billing declaration is invalid or unreadable"),
+        "{out}"
+    );
+    assert!(!out.contains("invalid-choice"), "{out}");
+    assert_eq!(f.sleeps(), ["sleep 60", "sleep 60", "sleep 60"]);
+    assert!(f.notes().is_empty(), "{}", f.log());
+    let turns = f.turns();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    let id = turns[0]
+        .strip_prefix("cli -p --permission-mode auto --session-id ")
+        .expect("first turn uses ordinary Claude argv");
+    assert_eq!(id.len(), 36, "{id}");
+    assert_eq!(
+        turns[1],
+        format!("cli -p --permission-mode auto --resume {id}")
+    );
+
+    let beats = f.heartbeats();
+    assert_eq!(beats.len(), 6, "{beats:?}");
+    for (index, phase, turn) in [
+        (0, "start", 1),
+        (1, "end", 1),
+        (4, "start", 4),
+        (5, "end", 4),
+    ] {
+        let beat = &beats[index]["factory_turn"];
+        assert_eq!(beat["phase"], phase);
+        assert_eq!(beat["turn"], turn);
+        assert_eq!(
+            beat["billing"],
+            serde_json::json!({"requested": "login", "payer": "unknown"})
+        );
+    }
+    for (index, turn, requested, reason) in [
+        (
+            2,
+            2,
+            "credits",
+            "credits billing is unavailable for this seat",
+        ),
+        (
+            3,
+            3,
+            "invalid",
+            "billing declaration is invalid or unreadable",
+        ),
+    ] {
+        let heartbeat = &beats[index];
+        let beat = &heartbeat["factory_turn"];
+        assert_eq!(beat["phase"], "billing");
+        assert_eq!(beat["turn"], turn);
+        assert_eq!(heartbeat["last_active_at"], beat["at"]);
+        assert!(heartbeat["last_active_at"].as_str().is_some());
+        assert_eq!(
+            beat["billing"],
+            serde_json::json!({"requested": requested, "held": reason})
+        );
+        assert!(beat.get("pull").is_none(), "{beat}");
+        assert!(beat.get("outcome").is_none(), "{beat}");
+    }
+}
+
+#[test]
+fn a_cold_claude_billing_pause_records_its_seat_before_the_first_turn() {
+    let f = Fixture::claude("claude-billing-cold");
+    let seats = f.root.join("seats.tsv");
+    let own =
+        "claude-b-factory claude claude-b@algedonic.dev infra/dev/factory-drain.md 60 claude-b -";
+    std::fs::write(&seats, format!("{own} credits\n")).unwrap();
+    std::fs::write(f.root.join("login.tsv"), format!("{own} login\n")).unwrap();
+    let interactive = "00000000-0000-4000-8000-000000000001";
+    let interactive_dir = f.root.join("world").join(interactive);
+    std::fs::create_dir_all(&interactive_dir).unwrap();
+    std::fs::write(interactive_dir.join("status"), "open\n").unwrap();
+    std::fs::write(
+        interactive_dir.join("metadata.json"),
+        r#"{"actor":"claude-b@algedonic.dev","session_id":"guest-conversation"}"#,
+    )
+    .unwrap();
+    write_exec(
+        &f.stubs.join("fake-sleep"),
+        r#"#!/usr/bin/env bash
+set -eu
+echo "sleep $*" >> "$STUB_LOG"
+if [ "$(grep -c '^sleep ' "$STUB_LOG")" -eq 2 ]; then
+  cp "${STUB_LOG%/*}/login.tsv" "$FACTORY_SEATS"
+fi
+"#,
+    );
+    let (rc, out) = f.run_claude_seat_with(
+        "claude-b-factory",
+        "claude-b@algedonic.dev",
+        "ok",
+        3,
+        &[("FACTORY_SEATS", seats.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let filed = f.filed();
+    assert_eq!(
+        filed.len(),
+        2,
+        "a billing record and a real conversation\n{}",
+        f.log()
+    );
+    let billing = &filed[0];
+    let conversation = &filed[1];
+    assert_eq!(
+        f.lines("boss-api POST /api/jobs?if_no_open_subject=true")
+            .len(),
+        1
+    );
+    let turns = f.turns();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert!(
+        turns[0].starts_with("cli -p --permission-mode auto --session-id "),
+        "{turns:?}"
+    );
+    let bill_metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(f.root.join("world").join(billing).join("metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(bill_metadata.get("session_id").is_none(), "{bill_metadata}");
+    assert_eq!(bill_metadata["billing_pause_seat"], "claude-b-factory");
+    let beats: Vec<_> = f
+        .landed()
+        .into_iter()
+        .filter(|(_, _, body)| body.get("factory_turn").is_some())
+        .collect();
+    assert_eq!(beats.len(), 4, "{beats:?}");
+    for (index, (packet, state, body)) in beats.iter().take(2).enumerate() {
+        assert_eq!(packet, billing);
+        assert_eq!(state, "open");
+        let beat = &body["factory_turn"];
+        assert_eq!(beat["phase"], "billing");
+        assert_eq!(beat["turn"], index + 1);
+        assert_eq!(beat["billing"]["requested"], "credits");
+        assert!(beat.get("conversation").is_none(), "{beat}");
+    }
+    assert!(beats[2..].iter().all(|(id, _, _)| id == conversation));
+    assert_eq!(f.closed(), [billing, conversation].map(String::as_str));
+    assert_eq!(
+        std::fs::read_to_string(interactive_dir.join("status")).unwrap(),
+        "open\n"
+    );
+}
+
+#[test]
+fn a_cold_invalid_billing_pause_adopts_the_seats_open_status() {
+    let f = Fixture::claude("claude-billing-restart");
+    let seats = f.root.join("seats.tsv");
+    std::fs::write(
+        &seats,
+        "claude-b-factory claude claude-b@algedonic.dev infra/dev/factory-drain.md 60 claude-b - invalid-choice\n",
+    )
+    .unwrap();
+    let status_id = "00000000-0000-4000-8000-000000000001";
+    let status_dir = f.root.join("world").join(status_id);
+    std::fs::create_dir_all(&status_dir).unwrap();
+    std::fs::write(status_dir.join("status"), "open\n").unwrap();
+    std::fs::write(
+        status_dir.join("subject"),
+        "factory-billing-pause:claude-b-factory:claude-b@algedonic.dev\n",
+    )
+    .unwrap();
+    std::fs::write(
+        status_dir.join("metadata.json"),
+        r#"{"actor":"claude-b@algedonic.dev","opened_by":"agent-claude-b","billing_pause_seat":"claude-b-factory"}"#,
+    )
+    .unwrap();
+    let (rc, out) = f.run_claude_seat_with(
+        "claude-b-factory",
+        "claude-b@algedonic.dev",
+        "ok",
+        1,
+        &[("FACTORY_SEATS", seats.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(f.turns().is_empty(), "{}", f.log());
+    assert!(f.filed().is_empty(), "{}", f.log());
+    assert_eq!(f.closed(), [status_id]);
+    let writes = f.landed();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, status_id);
+    assert_eq!(writes[0].1, "open");
+    assert_eq!(
+        writes[0].2["factory_turn"]["billing"],
+        serde_json::json!({
+            "requested": "invalid",
+            "held": "billing declaration is invalid or unreadable",
+        })
+    );
+    assert!(!f.log().contains("invalid-choice"), "{}", f.log());
 }
 
 #[test]
@@ -3499,11 +3784,19 @@ fn every_seat_declares_its_pull_and_none_pulls_until_a_reviewed_car_turns_it_on(
         .collect();
     assert!(!rows.is_empty());
     for r in rows {
+        let claude = r[1] == "claude";
         assert_eq!(
             r.len(),
-            7,
-            "a seat row has seven columns, the last its pull: {r:?}"
+            if claude { 8 } else { 7 },
+            "each seat has seven columns and Claude seats declare billing in the eighth: {r:?}"
         );
+        if claude {
+            assert_eq!(
+                r[7], "login",
+                "{} ships with the existing login request",
+                r[0]
+            );
+        }
         assert_eq!(
             r[6], "-",
             "seat {} pulls before its activation was reviewed; the car that turns it on accepts, \

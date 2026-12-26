@@ -65,11 +65,11 @@
 //! `agent-*`, the same predicate wt-cargo bounds builders by — so the
 //! operator's checkout, whose target is the warm seed, is never mapped.
 //!
-//! WHAT IT REFUSES. The seed (`WT_SEED`, `/scratch/target`) whatever
-//! the mapping says; any path whose resolved parent is not the scratch
-//! root (`WT_TARGET_ROOT`, `/scratch` — the two knobs wt-cargo reads,
-//! so an override points both at the same place); a symlink; a name
-//! not `target-*`. Each refusal is recorded, not swallowed.
+//! WHAT IT REFUSES. The seed (`WT_SEED` or the shared checkout's own
+//! target); any path whose resolved parent is not the scratch root
+//! (`WT_TARGET_ROOT`, default `/scratch`); a symlink; a name without the
+//! `target-` prefix. If the seed cannot be identified, the target stays.
+//! Each refusal is recorded.
 //!
 //! A REVIEWER RUN (backlog ff1d274f). A reviewer ships no car, so it
 //! never gates and never goes green: its report printed "kept … for the
@@ -119,10 +119,9 @@ pub(crate) const ROOT_ENV: &str = "WT_TARGET_ROOT";
 pub(crate) const SEED_ENV: &str = "WT_SEED";
 /// wt-cargo's defaults, the pod's layout.
 pub(crate) const DEFAULT_ROOT: &str = "/scratch";
-pub(crate) const DEFAULT_SEED: &str = "/scratch/target";
 /// A builder's harness worktree — the prefix wt-cargo bounds by.
 const BUILDER_PREFIX: &str = "agent-";
-/// Every per-worktree target's name starts so; the seed's does not.
+/// Every per-worktree target's name starts so, including the default seed.
 const TARGET_PREFIX: &str = "target-";
 /// Who freed it, on the record: the waiter that saw the green, or the
 /// handback that came after it.
@@ -141,15 +140,15 @@ const REVIEW_TREE_PREFIX: &str = "review-";
 #[derive(Debug, Clone)]
 pub(crate) struct Scratch {
     pub root: PathBuf,
-    pub seed: PathBuf,
+    pub seed_override: Option<PathBuf>,
     /// `git worktree list --porcelain`, or `None` when it could not
     /// be read here (not a checkout, no git).
     pub porcelain: Option<String>,
 }
 
 impl Scratch {
-    /// wt-cargo's two knobs (or its defaults) and this checkout's
-    /// worktree list. Blocking: it runs git.
+    /// The scratch settings and this checkout's worktree list.
+    /// Blocking: it runs git.
     pub(crate) fn from_env() -> Self {
         let porcelain = std::process::Command::new("git")
             .args(["worktree", "list", "--porcelain"])
@@ -157,24 +156,41 @@ impl Scratch {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let (root, seed) = roots_from_env();
+        let (root, seed_override) = roots_from_env();
         Scratch {
             root,
-            seed,
+            seed_override,
             porcelain,
         }
     }
 }
 
-/// wt-cargo's two knobs, or its defaults: the scratch root and the
-/// seed. No git — the gate's waiter already knows the worktree.
-pub(crate) fn roots_from_env() -> (PathBuf, PathBuf) {
-    let path = |key: &str, default: &str| {
+/// wt-cargo's scratch root and explicit seed override. The default
+/// seed is resolved from the checkout at settlement.
+pub(crate) fn roots_from_env() -> (PathBuf, Option<PathBuf>) {
+    let path = |key: &str| {
         std::env::var_os(key)
             .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from(default), PathBuf::from)
+            .map(PathBuf::from)
     };
-    (path(ROOT_ENV, DEFAULT_ROOT), path(SEED_ENV, DEFAULT_SEED))
+    (
+        path(ROOT_ENV).unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT)),
+        path(SEED_ENV),
+    )
+}
+
+/// wt-cargo uses the parent of Git's common directory as the shared
+/// checkout and takes that checkout's target as its seed (d00fadb2).
+fn seed_for_checkout(
+    root: &Path,
+    seed_override: Option<&Path>,
+    checkout: &Path,
+) -> Option<PathBuf> {
+    if let Some(seed) = seed_override {
+        return Some(seed.to_path_buf());
+    }
+    let checkout = crate::shared_checkout::read(checkout)?;
+    target_dir(root, checkout.common_dir.parent()?)
 }
 
 /// The gate's stamp `key` under `gate_run` on the run's step `slug`,
@@ -645,7 +661,7 @@ pub(crate) fn settle(
                 &worktree,
                 &target,
                 &scratch.root,
-                &scratch.seed,
+                scratch.seed_override.as_deref(),
                 &at,
                 REPORT_BY,
                 &because,
@@ -662,7 +678,7 @@ pub(crate) fn settle_at_green(
     worktree: &Path,
     branch: &str,
     root: &Path,
-    seed: &Path,
+    seed_override: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (String, Value) {
     let at = stamp(now);
@@ -672,7 +688,7 @@ pub(crate) fn settle_at_green(
             worktree,
             &target,
             root,
-            seed,
+            seed_override,
             &at,
             GREEN_BY,
             &format!("its gate green on {branch}"),
@@ -695,7 +711,7 @@ fn free_and_record(
     worktree: &Path,
     target: &Path,
     root: &Path,
-    seed: &Path,
+    seed_override: Option<&Path>,
     at: &str,
     by: &str,
     because: &str,
@@ -715,7 +731,21 @@ fn free_and_record(
         }
         rec
     };
-    match free(target, root, seed) {
+    // A review plan carries only the run's worktree basename. Its
+    // target is local to the checkout handling the report.
+    let checkout = if worktree.is_absolute() {
+        worktree
+    } else {
+        Path::new(".")
+    };
+    let freed = match seed_for_checkout(root, seed_override, checkout) {
+        Some(seed) => free(target, root, &seed),
+        None => Freed::Refused(format!(
+            "the warm seed could not be identified from the checkout at {}",
+            checkout.display()
+        )),
+    };
+    match freed {
         Freed::Removed { bytes, removed } => (
             format!(
                 "freed its scratch target {path} — {bytes} bytes ({}) as du counts them, \
@@ -802,6 +832,58 @@ mod tests {
         .expect("a basename");
         assert_eq!(ours.display().to_string(), shell);
         assert_eq!(shell, "/scratch/target-agent-a18c");
+    }
+
+    #[test]
+    fn the_seed_is_the_one_wt_cargo_reflinks_from() {
+        let helper = boss_testing::repo_root().join("infra/dev/wt-target-dir.sh");
+        let fixture = crate::worktree_release::tests::fixture("scratch-seed", None);
+        let (root, seed_override) = roots_from_env();
+        let out = std::process::Command::new("bash")
+            .current_dir(&fixture.tree)
+            .arg("-c")
+            .arg(
+                r#". "$1" &&
+                common=$(git rev-parse --path-format=absolute --git-common-dir) &&
+                target=$(wt_target_dir "${WT_TARGET_ROOT:-/scratch}" "$(dirname "$common")") &&
+                printf '%s\n' "${WT_SEED:-$target}""#,
+            )
+            .arg("pin")
+            .arg(helper)
+            .output()
+            .expect("bash runs");
+        assert!(out.status.success(), "{out:?}");
+        let seed = seed_for_checkout(&root, seed_override.as_deref(), &fixture.tree)
+            .expect("resolved seed");
+        assert_eq!(
+            seed,
+            PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end())
+        );
+        let fixture_root = boss_testing::scratch_dir("scratch-target-derived-seed");
+        let default = seed_for_checkout(&fixture_root, None, &fixture.tree).expect("default seed");
+        assert_eq!(default, fixture_root.join("target-repo"));
+        filled(&default);
+        let refusal = guard(&default, &fixture_root, &default).unwrap_err();
+        assert!(refusal.contains("warm seed"), "{refusal}");
+    }
+
+    #[test]
+    fn a_mapped_target_stays_when_its_checkout_cannot_name_the_seed() {
+        let root = boss_testing::scratch_dir("scratch-target-unknown-seed");
+        let missing = root.join("agent-missing");
+        let target = root.join("target-agent-missing");
+        filled(&target);
+        let now = "2026-12-18T14:57:45Z".parse().unwrap();
+        let (line, rec) = settle_at_green(&missing, "fix/x", &root, None, now);
+
+        assert!(target.exists(), "{line}");
+        let why = rec["refused"].as_str().expect("refusal recorded");
+        assert!(why.contains("warm seed"), "{why}");
+        assert!(why.contains("agent-missing"), "{why}");
+        assert_eq!(
+            seed_for_checkout(&root, Some(&target), &missing),
+            Some(target)
+        );
     }
 
     /// The branch maps to the LINKED worktree that has it checked out —
@@ -1077,7 +1159,7 @@ mod tests {
         );
         let scratch = Scratch {
             root: root.clone(),
-            seed: seed.clone(),
+            seed_override: Some(seed.clone()),
             porcelain: None,
         };
         let (line, rec) = settle(&run, &scratch, "2026-11-25T12:00:00Z".parse().unwrap());
@@ -1147,7 +1229,7 @@ mod tests {
         let root = boss_testing::scratch_dir("scratch-target-twice");
         let scratch = Scratch {
             root: root.clone(),
-            seed: root.join("target"),
+            seed_override: Some(root.join("target")),
             porcelain: None,
         };
         let mut run = green_run("fix/x");
@@ -1179,7 +1261,7 @@ mod tests {
             Path::new("/work/boss/.claude/worktrees/agent-a9"),
             "fix/x",
             &root,
-            &seed,
+            Some(&seed),
             now,
         );
         assert!(!target.exists(), "{line}");
@@ -1192,7 +1274,8 @@ mod tests {
         assert_eq!(rec["branch"], "fix/x");
         assert!(line.contains("freed"), "{line}");
 
-        let (line, rec) = settle_at_green(Path::new("/work/boss"), "fix/x", &root, &seed, now);
+        let (line, rec) =
+            settle_at_green(Path::new("/work/boss"), "fix/x", &root, Some(&seed), now);
         assert!(rec["kept"].is_string(), "{rec}");
         assert!(line.contains("kept"), "{line}");
         assert!(seed.join("CACHEDIR.TAG").exists());
@@ -1263,7 +1346,7 @@ mod tests {
 
         let mut build = a_build_holding(&lock_path(&target));
 
-        let (line, rec) = settle_at_green(worktree, "fix/x", &root, &seed, now);
+        let (line, rec) = settle_at_green(worktree, "fix/x", &root, Some(&seed), now);
         assert!(target.join("debug/deps/libx.rlib").exists(), "{line}");
         let kept = rec["kept"].as_str().unwrap_or_default();
         assert!(kept.contains("build"), "{rec}");
@@ -1276,7 +1359,7 @@ mod tests {
         // too — and its keep leaves the next report free to try again.
         let scratch = Scratch {
             root: root.clone(),
-            seed: seed.clone(),
+            seed_override: Some(seed.clone()),
             porcelain: None,
         };
         let mut run = green_run("fix/x");
@@ -1295,7 +1378,7 @@ mod tests {
         let _ = build.kill();
         let _ = build.wait();
 
-        let (line, rec) = settle_at_green(worktree, "fix/x", &root, &seed, now);
+        let (line, rec) = settle_at_green(worktree, "fix/x", &root, Some(&seed), now);
         assert!(!target.exists(), "idle now, so freed: {line}");
         assert!(
             rec["freed_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
@@ -1338,7 +1421,7 @@ mod tests {
             filled(&root.join("target-review-0a0b0c0d"));
             let scratch = Scratch {
                 root: root.clone(),
-                seed: seed.clone(),
+                seed_override: Some(seed.clone()),
                 porcelain: None,
             };
             let (line, rec) = settle(&review_run("completed", Some(result)), &scratch, now);
@@ -1373,7 +1456,7 @@ mod tests {
         filled(&target);
         let scratch = Scratch {
             root: root.clone(),
-            seed,
+            seed_override: Some(seed),
             porcelain: None,
         };
         let now = "2026-10-20T08:00:00Z".parse().unwrap();
@@ -1433,7 +1516,7 @@ mod tests {
         filled(&target);
         let scratch = Scratch {
             root: root.clone(),
-            seed: seed.clone(),
+            seed_override: Some(seed.clone()),
             porcelain: Some(porcelain("fix/x", "/work/boss/.claude/worktrees/agent-a1")),
         };
         let now = "2026-09-24T06:00:00Z".parse().unwrap();

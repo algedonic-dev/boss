@@ -8,7 +8,7 @@ use rsa::signature::Verifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(super) const ISSUER: &str = "https://auth.openai.com";
+pub(crate) const ISSUER: &str = "https://auth.openai.com";
 const CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const LIMIT: usize = 256 * 1024;
 const RESPONSE_LIMIT: usize = 64 * 1024;
@@ -684,7 +684,7 @@ pub(crate) async fn verify_initial_enrollment<P: Provider, L: PrivateEnrollment>
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
     use rsa::signature::{SignatureEncoding, Signer};
@@ -835,7 +835,9 @@ pub(super) mod tests {
             "last_refresh":"2026-01-01T00:00:00Z"})).unwrap()
     }
     fn fixture() -> (Expected, FakeProvider, Ledger) {
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        fixture_signed_by(rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+    }
+    fn fixture_signed_by(key: rsa::RsaPrivateKey) -> (Expected, FakeProvider, Ledger) {
         let now = boss_clock_client::wall_now().timestamp();
         let old = signed(&key, &claims(now - 30, "original"));
         (
@@ -875,6 +877,45 @@ pub(super) mod tests {
     pub(crate) fn provider_fixture() -> (Expected, FakeProvider, Vec<u8>) {
         let (expected, provider, ledger) = fixture();
         (expected, provider, ledger.bytes)
+    }
+    /// One synthetic person's enrollment, verified through the production door
+    /// each time a proof is asked for. All are signed by one issuer key,
+    /// because making a key is the slow part.
+    pub(crate) struct Enrolled {
+        provider: FakeProvider,
+        ledger: Ledger,
+    }
+    impl Enrolled {
+        pub(crate) fn new() -> Self {
+            static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
+            let key = KEY
+                .get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap());
+            let (_, provider, mut ledger) = fixture_signed_by(key.clone());
+            // Its own token, however close in time two people enroll.
+            let now = boss_clock_client::wall_now().timestamp();
+            let serial = uuid::Uuid::new_v4().to_string();
+            ledger.bytes = input(&signed(key, &claims(now - 30, &serial)));
+            Self { provider, ledger }
+        }
+        pub(crate) fn operation(&self) -> uuid::Uuid {
+            self.ledger.enrollment.enrollment_operation
+        }
+        pub(crate) fn login(&self) -> &[u8] {
+            &self.ledger.bytes
+        }
+        pub(crate) async fn proof(&mut self) -> Verified {
+            let enrollment = self.ledger.enrollment.clone();
+            verify_initial_enrollment(&enrollment, &self.provider, &mut self.ledger)
+                .await
+                .unwrap()
+        }
+        /// The same login after a renewal: a rotated token, not a consent.
+        pub(crate) async fn renewal(&mut self) -> Verified {
+            let (expected, _, _) = fixture_signed_by(self.provider.key.clone());
+            renew(&expected, &self.provider, &mut self.ledger)
+                .await
+                .unwrap()
+        }
     }
     /// The cache a Job leaves when it ran past the `exp` of the id_token in it:
     /// signed two hours ago, expired for one.

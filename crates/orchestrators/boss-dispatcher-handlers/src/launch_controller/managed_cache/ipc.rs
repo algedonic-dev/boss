@@ -32,10 +32,20 @@ pub(crate) struct Request {
 pub(crate) enum Phase {
     Acquire {
         generation: String,
+        /// The command a launch asks for. Only the owning launch producer
+        /// judges one (installation/launch_group/inputs.rs); this metadata
+        /// broker refuses an Acquire that carries it (68e53553). Absent, the
+        /// message is the one older callers send, and it is written as they
+        /// write it: a null would be refused there (review 0a90b3ca A5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution: Option<Execution>,
     },
-    Bind,
-    Collect,
-    Reconcile,
+    // Empty braces, not unit variants: serde's `deny_unknown_fields` does not
+    // reach a unit variant of a tagged enum, so a Bind that named a command
+    // was read as a bare Bind and the command dropped (review 0a90b3ca A6).
+    Bind {},
+    Collect {},
+    Reconcile {},
     /// Publish the collection this lease holds. It names the launch group
     /// the owning broker must prove for itself; it carries no proof.
     Publish {
@@ -54,7 +64,7 @@ impl Phase {
     pub(super) fn needs_publication_authority(&self) -> bool {
         match self {
             Self::Publish { .. } | Self::Acknowledge { .. } => true,
-            Self::Acquire { .. } | Self::Bind | Self::Collect | Self::Reconcile => false,
+            Self::Acquire { .. } | Self::Bind {} | Self::Collect {} | Self::Reconcile {} => false,
         }
     }
     /// Shape only, judged before a broker sees the command. It proves neither
@@ -65,9 +75,23 @@ impl Phase {
             Self::Acknowledge { group, receipt } => {
                 !group.is_nil() && receipt.well_formed(run, nonce)
             }
-            Self::Acquire { .. } | Self::Bind | Self::Collect | Self::Reconcile => true,
+            Self::Acquire { .. } | Self::Bind {} | Self::Collect {} | Self::Reconcile {} => true,
         }
     }
+}
+/// A launch's command and the public identities of its inputs, ported from
+/// the saved ref feat/verify-managed-issuer-publication at 4409719770. It
+/// states no installed or native authority: the owning producer takes the
+/// image, credential, principal and store from its protected installation,
+/// and judges this against the registered run before anything is leased.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Execution {
+    pub bound_seconds: u64,
+    pub grace_seconds: u64,
+    pub snapshot: super::super::Snapshot,
+    pub prompt_sha256: String,
+    pub argv: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
@@ -89,9 +113,37 @@ pub(crate) enum Reply {
 }
 
 pub(crate) struct Caller {
+    /// The signed token's pod name, copied only after its signature and
+    /// terms verified. A locator, not proof that the Pod exists now or owns
+    /// a run: the launch admission reads the Pod by it and compares uids.
+    pub pod_name: Option<String>,
     pub pod_uid: uuid::Uuid,
     pub service_account_uid: uuid::Uuid,
     pub expires_at: i64,
+}
+
+/// A caller whose signed token verified, beside the original of that
+/// judgement. Only `authenticate` makes one: the fields are private, nothing
+/// deserialises it, and it has no Debug. It proves who signed in, never what
+/// they may launch or publish (68e53553 S4; ported from the saved ref
+/// feat/verify-managed-issuer-publication at 4409719770).
+///
+/// The saved ref kept the token itself here. The original keeps only its
+/// SHA-256: a raw service-account token is never kept (David, 2026-12-16,
+/// 68e53553). So a kept original says what was judged, by which keys and
+/// terms and when; nobody can verify the signature again from it, and a later
+/// judgement needs the caller to present a token again.
+pub(crate) struct AuthenticatedCaller {
+    caller: Caller,
+    original: serde_json::Value,
+}
+impl AuthenticatedCaller {
+    pub(crate) fn caller(&self) -> &Caller {
+        &self.caller
+    }
+    pub(crate) fn original(&self) -> &serde_json::Value {
+        &self.original
+    }
 }
 
 /// The broker must independently resolve the registered active run, its real
@@ -101,7 +153,11 @@ pub(crate) struct Caller {
 /// Neither an opaque enrollment receipt nor a verified token supplies scope.
 #[async_trait]
 pub(crate) trait ScopedBroker: Send + Sync {
-    async fn apply(&self, caller: Caller, request: Request) -> Result<Reply, CacheError>;
+    async fn apply(
+        &self,
+        caller: AuthenticatedCaller,
+        request: Request,
+    ) -> Result<Reply, CacheError>;
 }
 /// Resolved exclusively by the broker's registered-run/native observer port.
 /// Paths and verifier come from trusted broker installation, never from IPC.
@@ -129,13 +185,30 @@ pub(crate) struct FileBroker<V: super::files::PrivateVerifier> {
 }
 #[async_trait]
 impl<V: super::files::PrivateVerifier + 'static> ScopedBroker for FileBroker<V> {
-    async fn apply(&self, caller: Caller, request: Request) -> Result<Reply, CacheError> {
+    async fn apply(
+        &self,
+        caller: AuthenticatedCaller,
+        request: Request,
+    ) -> Result<Reply, CacheError> {
+        let caller = caller.caller();
         // The scope port proves a registered run and its native objects. That
         // is not authority to publish, so these are refused before it is asked.
         if request.phase.needs_publication_authority() {
             return Err(CacheError::Unavailable);
         }
-        let scope = self.scope.resolve(&caller, &request).await?;
+        // Nor can it judge a launch's command. Until 68e53553 S4 an Acquire
+        // carrying one failed to parse; it is refused here before the scope
+        // is asked, never leased as if the command were absent.
+        if matches!(
+            request.phase,
+            Phase::Acquire {
+                execution: Some(_),
+                ..
+            }
+        ) {
+            return Err(CacheError::Unavailable);
+        }
+        let scope = self.scope.resolve(caller, &request).await?;
         if scope.prepared.run != request.run.to_string()
             || scope.bindings.credential != request.credential
             || scope.controller_pod_uid != caller.pod_uid
@@ -148,7 +221,7 @@ impl<V: super::files::PrivateVerifier + 'static> ScopedBroker for FileBroker<V> 
             let mut store =
                 super::files::FileStore::open(&scope.store_root, scope.owner, scope.verifier)?;
             match request.phase {
-                Phase::Acquire { generation } => {
+                Phase::Acquire { generation, .. } => {
                     if generation != scope.bindings.storage_generation {
                         return Err(CacheError::InvalidBinding);
                     }
@@ -172,12 +245,12 @@ impl<V: super::files::PrivateVerifier + 'static> ScopedBroker for FileBroker<V> 
                         return Err(CacheError::InvalidBinding);
                     }
                     match phase {
-                        Phase::Bind => {
+                        Phase::Bind {} => {
                             let running = scope.running.ok_or(CacheError::Unavailable)?;
                             let bound = super::bind(&lease, &running, &mut store)?;
                             Ok(Reply::LeaseHeld { nonce: bound.nonce })
                         }
-                        Phase::Collect => {
+                        Phase::Collect {} => {
                             let terminal = scope.terminal.ok_or(CacheError::Unavailable)?;
                             let running = scope.running.ok_or(CacheError::Unavailable)?;
                             if lease.binding.as_ref() != Some(&running.identity())
@@ -192,7 +265,7 @@ impl<V: super::files::PrivateVerifier + 'static> ScopedBroker for FileBroker<V> 
                                 generation: next.generation,
                             })
                         }
-                        Phase::Reconcile => {
+                        Phase::Reconcile {} => {
                             let generation = store.reconcile_collected(&lease)?;
                             Ok(Reply::ReconciledUnavailable {
                                 nonce: lease.nonce,
@@ -217,12 +290,32 @@ pub(crate) struct Authentication {
     pub service_account_uid: uuid::Uuid,
     pub keys: Arc<dyn StageKeys>,
 }
-struct SafeKeys(Arc<dyn StageKeys>);
-impl StageKeys for SafeKeys {
+/// The trusted keys, with each answer the verifier was given kept as public
+/// JWKs. It is what the key port said, not the cluster's own HTTP reply, and
+/// a refusal's text is replaced by a fixed one.
+struct ObservedKeys {
+    inner: Arc<dyn StageKeys>,
+    reads: std::sync::Mutex<Vec<serde_json::Value>>,
+}
+impl StageKeys for ObservedKeys {
     fn trusted(&self) -> Result<Vec<TrustedKey>, String> {
-        self.0
-            .trusted()
-            .map_err(|_| "private broker trusted keys unavailable".into())
+        use base64::Engine;
+        use rsa::traits::PublicKeyParts;
+        let unavailable = || "private broker trusted keys unavailable".to_string();
+        let keys = self.inner.trusted().map_err(|_| unavailable())?;
+        let number = |n: &rsa::BigUint| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n.to_bytes_be())
+        };
+        self.reads
+            .lock()
+            .map_err(|_| unavailable())?
+            .push(serde_json::json!(
+                keys.iter()
+                    .map(|key| serde_json::json!({"kid":key.kid,"kty":"RSA",
+                        "n":number(key.key.n()),"e":number(key.key.e())}))
+                    .collect::<Vec<_>>()
+            ));
+        Ok(keys)
     }
 }
 pub(crate) struct Context {
@@ -234,15 +327,25 @@ pub(super) fn authenticate(
     token: &str,
     configured: &Authentication,
     now: i64,
-) -> Result<Caller, CacheError> {
+) -> Result<AuthenticatedCaller, CacheError> {
     use base64::Engine;
-    let verified = boss_jobs::credentials::broker_stage::verify(
-        token,
-        &configured.terms,
-        &SafeKeys(configured.keys.clone()),
-        now,
-    )
-    .map_err(|_| CacheError::Unavailable)?;
+    // The verifier trims, so a padded token would verify under a fingerprint
+    // that is not the issued token's. Refused, as the generation authority
+    // refuses one (review 381bee12 F1).
+    if token.trim() != token {
+        return Err(CacheError::Unavailable);
+    }
+    let keys = ObservedKeys {
+        inner: configured.keys.clone(),
+        reads: Default::default(),
+    };
+    let verified =
+        boss_jobs::credentials::broker_stage::verify(token, &configured.terms, &keys, now)
+            .map_err(|_| CacheError::Unavailable)?;
+    let reads = keys
+        .reads
+        .into_inner()
+        .map_err(|_| CacheError::Unavailable)?;
     let payload = token.split('.').nth(1).ok_or(CacheError::Unavailable)?;
     let claims: serde_json::Value = serde_json::from_slice(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -261,11 +364,39 @@ pub(super) fn authenticate(
     if service_account_uid != configured.service_account_uid {
         return Err(CacheError::Unavailable);
     }
-    Ok(Caller {
+    // Copied only after the signature and terms verified above. A name that
+    // is present but not a plain string refuses the caller; an absent one is
+    // None, which the launch admission refuses on its own.
+    let pod_name = claims["kubernetes.io"]["pod"]
+        .get("name")
+        .map(|name| {
+            name.as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 253
+                        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+                })
+                .map(str::to_owned)
+                .ok_or(CacheError::Unavailable)
+        })
+        .transpose()?;
+    let caller = Caller {
+        pod_name,
         service_account_uid,
         pod_uid: identity(&claims["kubernetes.io"]["pod"]["uid"])?,
         expires_at: verified.expires_at,
-    })
+    };
+    let terms = &configured.terms;
+    let original = serde_json::json!({"schema":1,
+        "workload_token_sha256":crate::launch_controller::hash(token.as_bytes()),
+        "authenticated_at":now,
+        "terms":{"issuer":terms.issuer,"audience":terms.audience,
+            "namespace":terms.namespace,"service_account":terms.service_account},
+        "service_account_uid":configured.service_account_uid,
+        "trusted_key_reads":reads,
+        "caller":{"pod_name":caller.pod_name,"pod_uid":caller.pod_uid,
+            "service_account_uid":caller.service_account_uid,"expires_at":caller.expires_at}});
+    Ok(AuthenticatedCaller { caller, original })
 }
 
 async fn handle(
@@ -321,7 +452,7 @@ pub(crate) fn router(context: Context) -> axum::Router {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
     use rsa::signature::{SignatureEncoding, Signer};
@@ -334,7 +465,58 @@ mod tests {
             }])
         }
     }
+    /// One key for every `signed` caller: making one takes seconds.
+    static SIGNER: std::sync::LazyLock<rsa::RsaPrivateKey> = std::sync::LazyLock::new(|| {
+        rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap()
+    });
+    fn sign(key: &rsa::RsaPrivateKey, claims: &serde_json::Value) -> String {
+        let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let body = format!(
+            "{}.{}",
+            encode(br#"{"alg":"RS256","kid":"fixture"}"#),
+            encode(&serde_json::to_vec(claims).unwrap())
+        );
+        let signature =
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key.clone()).sign(body.as_bytes());
+        format!("{body}.{}", encode(&signature.to_vec()))
+    }
+    /// `caller` as a real token says it: signed, then authenticated by the
+    /// production door while the token was valid. There is no other way to
+    /// an `AuthenticatedCaller`, in a test either.
+    pub(crate) fn signed(caller: &Caller) -> AuthenticatedCaller {
+        signed_with_token(caller).0
+    }
+    pub(crate) fn signed_with_token(caller: &Caller) -> (AuthenticatedCaller, String) {
+        let terms = Terms {
+            issuer: "https://fixture.invalid".into(),
+            audience: "private-cache-fixture".into(),
+            namespace: "boss-dev".into(),
+            service_account: "dev-session".into(),
+        };
+        let issued = caller.expires_at - 60;
+        let mut claims = serde_json::json!({"iss":terms.issuer,"aud":[terms.audience],
+            "sub":"system:serviceaccount:boss-dev:dev-session","iat":issued,"exp":caller.expires_at,
+            "kubernetes.io":{"namespace":terms.namespace,
+                "serviceaccount":{"name":terms.service_account,"uid":caller.service_account_uid},
+                "pod":{"uid":caller.pod_uid}}});
+        if let Some(name) = &caller.pod_name {
+            claims["kubernetes.io"]["pod"]["name"] = serde_json::json!(name);
+        }
+        let token = sign(&SIGNER, &claims);
+        let configured = Authentication {
+            terms,
+            service_account_uid: caller.service_account_uid,
+            keys: Arc::new(Keys(SIGNER.to_public_key())),
+        };
+        (authenticate(&token, &configured, issued).unwrap(), token)
+    }
     fn fixture() -> (Authentication, String, uuid::Uuid) {
+        fixture_with_pod_name(Some(serde_json::json!("signed-controller")))
+    }
+    /// A token whose pod claim carries `name` as given, or no name at all.
+    fn fixture_with_pod_name(
+        name: Option<serde_json::Value>,
+    ) -> (Authentication, String, uuid::Uuid) {
         let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let uid = uuid::Uuid::new_v4();
         let pod = uuid::Uuid::new_v4();
@@ -345,18 +527,13 @@ mod tests {
             service_account: "fixture-controller".into(),
         };
         let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({"iss":terms.issuer,"aud":[terms.audience],
+        let mut claims = serde_json::json!({"iss":terms.issuer,"aud":[terms.audience],
             "sub":"system:serviceaccount:fixture-namespace:fixture-controller", "iat":now,"exp":now+60,
             "kubernetes.io":{"namespace":terms.namespace,"serviceaccount":{"name":terms.service_account,"uid":uid},"pod":{"uid":pod}}});
-        let encode = |raw: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-        let body = format!(
-            "{}.{}",
-            encode(br#"{"alg":"RS256","kid":"fixture"}"#),
-            encode(&serde_json::to_vec(&claims).unwrap())
-        );
-        let signature =
-            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key.clone()).sign(body.as_bytes());
-        let token = format!("{body}.{}", encode(&signature.to_vec()));
+        if let Some(name) = name {
+            claims["kubernetes.io"]["pod"]["name"] = name;
+        }
+        let token = sign(&key, &claims);
         (
             Authentication {
                 terms,
@@ -370,10 +547,82 @@ mod tests {
     #[test]
     fn an_authenticated_scoped_metadata_request_has_a_broker_ipc_adapter() {
         let (configured, token, pod) = fixture();
-        let caller = authenticate(&token, &configured, chrono::Utc::now().timestamp()).unwrap();
+        let proof = authenticate(&token, &configured, chrono::Utc::now().timestamp()).unwrap();
+        let caller = proof.caller();
         assert_eq!(caller.pod_uid, pod);
         assert_eq!(caller.service_account_uid, configured.service_account_uid);
         assert!(caller.expires_at > chrono::Utc::now().timestamp());
+    }
+    /// 68e53553 S4: the original of a judgement names the token by its
+    /// SHA-256, the keys and terms it was judged by and when, and holds no
+    /// part of the token that could be presented again (David, 2026-12-16).
+    #[test]
+    fn a_signed_callers_original_names_its_token_and_never_holds_it() {
+        let (configured, token, pod) = fixture();
+        let now = chrono::Utc::now().timestamp();
+        let proof = authenticate(&token, &configured, now).unwrap();
+        let original = proof.original();
+        let public = configured.keys.trusted().unwrap().remove(0).key;
+        let number = |n: &rsa::BigUint| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n.to_bytes_be())
+        };
+        use rsa::traits::PublicKeyParts;
+        assert_eq!(
+            original,
+            &serde_json::json!({"schema":1,
+                "workload_token_sha256":crate::launch_controller::hash(token.as_bytes()),
+                "authenticated_at":now,
+                "terms":{"issuer":"https://fixture.invalid","audience":"private-cache-fixture",
+                    "namespace":"fixture-namespace","service_account":"fixture-controller"},
+                "service_account_uid":configured.service_account_uid,
+                "trusted_key_reads":[[{"kid":"fixture","kty":"RSA",
+                    "n":number(public.n()),"e":number(public.e())}]],
+                "caller":{"pod_name":"signed-controller","pod_uid":pod,
+                    "service_account_uid":configured.service_account_uid,
+                    "expires_at":proof.caller().expires_at}})
+        );
+        let written = original.to_string();
+        for part in token.split('.') {
+            assert!(!written.contains(part), "a part of the token was kept");
+        }
+        // The verifier trims, so each of these would verify under another
+        // fingerprint than the issued token's.
+        for padded in [format!(" {token}"), format!("{token}\n")] {
+            assert!(authenticate(&padded, &configured, now).is_err());
+        }
+    }
+    /// The launch admission reads the caller's Pod by this name (68e53553
+    /// S4), so it is taken from the verified token or not at all.
+    #[test]
+    fn a_signed_pod_name_is_copied_only_when_it_is_a_plain_name() {
+        let now = chrono::Utc::now().timestamp();
+        let (configured, token, _) = fixture();
+        let proof = authenticate(&token, &configured, now).unwrap();
+        assert_eq!(
+            proof.caller().pod_name.as_deref(),
+            Some("signed-controller")
+        );
+        let (configured, token, pod) = fixture_with_pod_name(None);
+        let proof = authenticate(&token, &configured, now).unwrap();
+        assert_eq!(
+            (&proof.caller().pod_name, proof.caller().pod_uid),
+            (&None, pod),
+            "an absent name is None, never invented"
+        );
+        for name in [
+            serde_json::json!(""),
+            serde_json::json!("two words"),
+            serde_json::json!("line\nbreak"),
+            serde_json::json!("x".repeat(254)),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let (configured, token, _) = fixture_with_pod_name(Some(name.clone()));
+            assert!(
+                authenticate(&token, &configured, now).is_err(),
+                "signed pod name {name} was accepted"
+            );
+        }
     }
     #[test]
     fn forged_wrong_uid_wrong_audience_and_expired_workload_tokens_refuse() {
@@ -390,7 +639,7 @@ mod tests {
     struct RefusingBroker;
     #[async_trait]
     impl ScopedBroker for RefusingBroker {
-        async fn apply(&self, _: Caller, _: Request) -> Result<Reply, CacheError> {
+        async fn apply(&self, _: AuthenticatedCaller, _: Request) -> Result<Reply, CacheError> {
             Err(CacheError::InvalidBinding)
         }
     }
@@ -432,7 +681,7 @@ mod tests {
             run: uuid::Uuid::new_v4(),
             credential: "fixture-login".into(),
             nonce: uuid::Uuid::new_v4(),
-            phase: Phase::Bind,
+            phase: Phase::Bind {},
         })
         .unwrap();
         let mut headers = HeaderMap::new();
@@ -530,27 +779,14 @@ mod tests {
         // mode-bits-ok: private broker fixture directory, never an executable file
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (prepared, bindings, _, _) = super::super::tests::fixture();
-        for (name, bytes) in [
-            (
-                "state.json",
-                serde_json::to_vec(&super::super::State::Ready(
-                    super::super::Installed::from_binding(&bindings).unwrap(),
-                ))
-                .unwrap(),
-            ),
-            ("installed.auth", b"synthetic private cache".to_vec()),
-            ("lease.lock", vec![]),
-        ] {
-            std::fs::write(root.join(name), bytes).unwrap();
-            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
+        plant(&root, &bindings);
         let pod = uuid::Uuid::new_v4();
         let account = uuid::Uuid::new_v4();
         let broker = FileBroker {
             scope: Arc::new(FixtureScope { root, pod, account }),
         };
         let caller = || Caller {
+            pod_name: None,
             pod_uid: pod,
             service_account_uid: account,
             expires_at: chrono::Utc::now().timestamp() + 60,
@@ -562,36 +798,190 @@ mod tests {
             nonce: uuid::Uuid::new_v4(),
             phase: Phase::Acquire {
                 generation: bindings.storage_generation.clone(),
+                execution: None,
             },
         };
         let mut foreign = caller();
         foreign.pod_uid = uuid::Uuid::new_v4();
-        assert!(broker.apply(foreign, request.clone()).await.is_err());
+        assert!(
+            broker
+                .apply(signed(&foreign), request.clone())
+                .await
+                .is_err()
+        );
         let mut foreign_account = caller();
         foreign_account.service_account_uid = uuid::Uuid::new_v4();
         assert!(
             broker
-                .apply(foreign_account, request.clone())
+                .apply(signed(&foreign_account), request.clone())
                 .await
                 .is_err()
         );
         assert!(
-            matches!(broker.apply(caller(), request.clone()).await.unwrap(), Reply::LeaseHeld{nonce} if nonce==request.nonce)
+            matches!(broker.apply(signed(&caller()), request.clone()).await.unwrap(), Reply::LeaseHeld{nonce} if nonce==request.nonce)
         );
         let mut competing = request.clone();
         competing.nonce = uuid::Uuid::new_v4();
-        assert!(broker.apply(caller(), competing).await.is_err());
+        assert!(broker.apply(signed(&caller()), competing).await.is_err());
         let mut bound = request;
-        bound.phase = Phase::Bind;
+        bound.phase = Phase::Bind {};
         assert!(matches!(
-            broker.apply(caller(), bound.clone()).await.unwrap(),
+            broker
+                .apply(signed(&caller()), bound.clone())
+                .await
+                .unwrap(),
             Reply::LeaseHeld { .. }
         ));
-        bound.phase = Phase::Collect;
+        bound.phase = Phase::Collect {};
         assert!(
-            broker.apply(caller(), bound).await.is_err(),
+            broker.apply(signed(&caller()), bound).await.is_err(),
             "no native terminal/mount proof is not collection"
         );
+    }
+    /// Until 68e53553 S4 an Acquire naming an execution did not parse. It
+    /// parses now, and this broker, which cannot judge one, refuses it before
+    /// its scope is asked or a file changes. The same Acquire without one is
+    /// still leased, so the refusal is the command's own.
+    #[tokio::test]
+    async fn the_metadata_broker_refuses_a_launch_command_it_cannot_judge() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(FixtureScope, AtomicUsize);
+        #[async_trait]
+        impl ScopePort<ScopeVerifier> for Counting {
+            async fn resolve(
+                &self,
+                caller: &Caller,
+                request: &Request,
+            ) -> Result<Scope<ScopeVerifier>, CacheError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.resolve(caller, request).await
+            }
+        }
+        let (prepared, bindings, _, _) = super::super::tests::fixture();
+        let root = private_fixture("managed-ipc-execution", &[]);
+        plant(&root, &bindings);
+        let (authentication, token, pod) = fixture();
+        let scope = Arc::new(Counting(
+            FixtureScope {
+                root: root.clone(),
+                pod,
+                account: authentication.service_account_uid,
+            },
+            AtomicUsize::new(0),
+        ));
+        let context = Arc::new(Context {
+            authentication: Some(Arc::new(authentication)),
+            broker: Arc::new(FileBroker {
+                scope: scope.clone(),
+            }),
+        });
+        let nonce = uuid::Uuid::new_v4();
+        let acquire = |execution: Option<serde_json::Value>| {
+            let mut phase =
+                serde_json::json!({"kind":"Acquire","generation":bindings.storage_generation});
+            if let Some(execution) = execution {
+                phase["execution"] = execution;
+            }
+            serde_json::to_vec(&serde_json::json!({"schema":1,"run":prepared.run,
+                "credential":bindings.credential,"nonce":nonce,"phase":phase}))
+            .unwrap()
+        };
+        let execution = serde_json::json!({"bound_seconds":60,"grace_seconds":0,
+            "snapshot":prepared.snapshot,"prompt_sha256":"a".repeat(64),
+            "argv":[bindings.binary, "exec", "-"]});
+        let before = contents(&root);
+        // The second is the first replayed.
+        for _ in 0..2 {
+            let (status, reply, _) = send(&context, &token, acquire(Some(execution.clone()))).await;
+            assert_eq!(
+                (status, reply),
+                (
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({"kind":"Refused","reason":"Unavailable"})
+                ),
+                "a message that fails to parse answers InvalidBinding; this must be the broker's refusal"
+            );
+            assert_eq!(contents(&root), before, "a refused launch command wrote");
+        }
+        assert_eq!(
+            scope.1.load(Ordering::SeqCst),
+            0,
+            "the metadata scope was asked about a launch command"
+        );
+        // Control: the same caller, scope and store lease the older message.
+        let (status, reply, _) = send(&context, &token, acquire(None)).await;
+        assert_eq!(
+            (status, reply),
+            (
+                StatusCode::OK,
+                serde_json::json!({"kind":"LeaseHeld","nonce":nonce})
+            )
+        );
+        assert_eq!(scope.1.load(Ordering::SeqCst), 1);
+    }
+    /// Review 0a90b3ca A5: an Acquire with no command was written with
+    /// `"execution":null`, a key a build from before the command existed
+    /// refuses. It is now written exactly as those builds write it.
+    #[test]
+    fn an_acquire_without_a_command_is_written_as_older_builds_write_it() {
+        let phase = Phase::Acquire {
+            generation: "one".into(),
+            execution: None,
+        };
+        let written = serde_json::to_value(&phase).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"kind":"Acquire","generation":"one"})
+        );
+        assert!(matches!(
+            serde_json::from_value(written).unwrap(),
+            Phase::Acquire {
+                execution: None,
+                ..
+            }
+        ));
+    }
+    /// Review 0a90b3ca A6: `deny_unknown_fields` does not reach a unit
+    /// variant, so a Bind that named a command was read as a bare Bind and
+    /// the command dropped in silence. A command a phase cannot carry is
+    /// refused before any broker sees it.
+    #[tokio::test]
+    async fn a_phase_that_takes_nothing_refuses_anything_it_is_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Arrivals(AtomicUsize);
+        #[async_trait]
+        impl ScopedBroker for Arrivals {
+            async fn apply(&self, _: AuthenticatedCaller, _: Request) -> Result<Reply, CacheError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(CacheError::Conflict)
+            }
+        }
+        let (authentication, token, _) = fixture();
+        let broker = Arc::new(Arrivals(AtomicUsize::new(0)));
+        let context = Arc::new(Context {
+            authentication: Some(Arc::new(authentication)),
+            broker: broker.clone(),
+        });
+        let message = |phase: serde_json::Value| {
+            serde_json::json!({"schema":1,"run":uuid::Uuid::from_u128(1),
+                "credential":"fixture-login","nonce":uuid::Uuid::from_u128(2),"phase":phase})
+            .to_string()
+            .into_bytes()
+        };
+        for (at, kind) in ["Bind", "Collect", "Reconcile"].into_iter().enumerate() {
+            let bare = serde_json::json!({ "kind": kind });
+            let (_, reply, _) = send(&context, &token, message(bare.clone())).await;
+            assert_eq!(reply["reason"], "Conflict", "the control never arrived");
+            for field in ["execution", "group", "generation"] {
+                let mut phase = bare.clone();
+                phase[field] = serde_json::json!("synthetic-private-value");
+                let (status, reply, text) = send(&context, &token, message(phase)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(reply["reason"], "InvalidBinding", "{kind} took {field}");
+                assert!(!text.contains("synthetic-private"), "{kind} {field}");
+            }
+            assert_eq!(broker.0.load(Ordering::SeqCst), at + 1, "{kind}");
+        }
     }
     /// A scope this broker would answer, so a refusal is the command's own.
     struct CollectedScope {
@@ -657,6 +1047,12 @@ mod tests {
         }
         root
     }
+    fn plant(root: &std::path::Path, bindings: &crate::launch_installation::Bindings) {
+        let owner = rustix::process::geteuid().as_raw();
+        super::super::files::FileStore::open(root, owner, ScopeVerifier)
+            .unwrap()
+            .plant(bindings, b"synthetic private cache");
+    }
     fn contents(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         std::fs::read_dir(root)
             .unwrap()
@@ -712,18 +1108,8 @@ mod tests {
             "managed-ipc-retained",
             &[("auth.json", b"synthetic private cache")],
         );
-        let ready = serde_json::to_vec(&super::super::State::Ready(
-            super::super::Installed::from_binding(&bindings).unwrap(),
-        ))
-        .unwrap();
-        let store = private_fixture(
-            "managed-ipc-collected",
-            &[
-                ("state.json", &ready),
-                ("installed.auth", b"synthetic private cache"),
-                ("lease.lock", b""),
-            ],
-        );
+        let store = private_fixture("managed-ipc-collected", &[]);
+        plant(&store, &bindings);
         let open = || super::super::files::FileStore::open(&store, owner, ScopeVerifier).unwrap();
         let mut files = open();
         let nonce = uuid::Uuid::new_v4();
@@ -810,7 +1196,7 @@ mod tests {
         struct CountingBroker(AtomicUsize);
         #[async_trait]
         impl ScopedBroker for CountingBroker {
-            async fn apply(&self, _: Caller, _: Request) -> Result<Reply, CacheError> {
+            async fn apply(&self, _: AuthenticatedCaller, _: Request) -> Result<Reply, CacheError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Err(CacheError::Conflict)
             }

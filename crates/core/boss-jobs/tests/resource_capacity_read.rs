@@ -21,7 +21,18 @@ async fn current_capacity_is_known_empty_and_unknown_is_not_zero() {
     ] {
         pools.publish_declared(serde_json::from_value(json!({"name":name,"version":1,"status":"active","unit":"slot","kind":"flow","capacity":capacity,"created_at":now})).unwrap(),&ActorId::automation("capacity-fixture"),now).await.unwrap();
     }
-    let jobs = Arc::new(InMemoryJobs::new().with_resource_pools(pools));
+    let root = "00b04483-90c6-46b9-b911-8e19d2a0b410";
+    let station = serde_json::from_value(json!({
+        "name":"algedonic","version":1,"status":"active","title":"Algedonic",
+        "kind":"group","predicate":{"tags_any":["station:algedonic"]},
+        "id":root,"mode":"standing","created_at":now
+    }))
+    .unwrap();
+    let jobs = Arc::new(
+        InMemoryJobs::new()
+            .with_resource_pools(pools)
+            .with_station_rows(vec![station]),
+    );
     let bus = RecordingEventBus::new();
     let events: Arc<dyn EventBus> = bus.clone();
     let policy = Arc::new(
@@ -37,7 +48,7 @@ async fn current_capacity_is_known_empty_and_unknown_is_not_zero() {
         policy,
         Arc::new(boss_clock_client::WallClockClient),
     ));
-    let narrow = TestRequest::get("/api/claims/capacity")
+    let narrow = TestRequest::get("/api/claims/capacity?station=no-such-capacity-station")
         .as_user("emp-reader", "narrow")
         .send(&app)
         .await;
@@ -48,6 +59,22 @@ async fn current_capacity_is_known_empty_and_unknown_is_not_zero() {
             .send(&app)
             .await
             .assert_status(StatusCode::BAD_REQUEST);
+    }
+    let invalid = TestRequest::get("/api/claims/capacity?station=no-such-capacity-station")
+        .as_user("emp-reader", "operator")
+        .send(&app)
+        .await;
+    invalid.assert_status(StatusCode::BAD_REQUEST);
+    assert!(invalid.body_text().contains("no-such-capacity-station"));
+    for selector in ["algedonic", root] {
+        let selected = TestRequest::get(format!("/api/claims/capacity?station={selector}"))
+            .as_user("emp-reader", "operator")
+            .send(&app)
+            .await;
+        selected.assert_status(StatusCode::OK);
+        let selected: serde_json::Value = selected.assert_json();
+        assert_eq!(selected["complete"], true);
+        assert_eq!(selected["station"], "algedonic");
     }
     let response = TestRequest::get("/api/claims/capacity")
         .as_user("emp-reader", "operator")

@@ -10,6 +10,7 @@
 //! Postgres, in-memory, and other adapters implement the same trait.
 
 pub mod active_holder;
+pub mod admission_record;
 pub mod agent_budget;
 pub mod agent_runs;
 pub mod agent_spec;
@@ -66,9 +67,11 @@ pub mod delivery;
 pub mod delivery_policy_seed;
 pub mod department;
 pub mod design_answer;
+pub mod detached_verdict;
 pub mod dispatcher_firings;
 pub mod dispatcher_schedule;
 pub mod dock_red;
+pub mod duplicate_fold;
 pub mod eligibility;
 pub mod escalation;
 pub mod estate_seed;
@@ -99,6 +102,7 @@ pub mod fulfils;
 pub mod full_gate_on_main;
 pub mod gate_answers;
 pub mod gate_handoff;
+pub mod gate_move;
 pub mod gate_queue_observation;
 pub mod gate_reservation;
 pub mod guarded_admission;
@@ -217,6 +221,7 @@ pub mod step_metadata_write;
 pub mod step_release;
 pub mod stranded;
 pub mod thirds;
+pub mod train_red_attribution;
 pub mod train_stall;
 pub mod trust;
 pub mod trust_areas;
@@ -280,5 +285,6 @@ pub mod state_receipt;
 pub mod browser_qualification;
 pub mod completion_contract;
 
+mod backlog_draft_duplicate;
 pub mod browser_qualification_adapter;
 pub mod item_awaits_its_car;

@@ -215,6 +215,24 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "test-a-change/check-priority-and-tags analyst $1.00 low",
         "test-a-change/consider-bundle analyst $1.00 low",
         "test-a-change/record-return analyst $1.00 low",
+        // The other stations a change goes round (4d416279): the same
+        // duties, and the repair of a red, which is a builder's.
+        "make-a-change/belongs-here analyst $1.00 low",
+        "make-a-change/find-duplicate analyst $1.00 low",
+        "make-a-change/check-priority-and-tags analyst $1.00 low",
+        "make-a-change/consider-bundle analyst $1.00 low",
+        "make-a-change/record-return analyst $1.00 low",
+        "develop-a-change/belongs-here analyst $1.00 low",
+        "develop-a-change/find-duplicate analyst $1.00 low",
+        "develop-a-change/check-priority-and-tags analyst $1.00 low",
+        "develop-a-change/consider-bundle analyst $1.00 low",
+        "develop-a-change/record-return analyst $1.00 low",
+        "load-a-change/belongs-here analyst $1.00 low",
+        "load-a-change/find-duplicate analyst $1.00 low",
+        "load-a-change/check-priority-and-tags analyst $1.00 low",
+        "load-a-change/consider-bundle analyst $1.00 low",
+        "load-a-change/record-return analyst $1.00 low",
+        "develop-a-change/repair builder $5.00 high",
     ]
     .into_iter()
     .map(str::to_string)

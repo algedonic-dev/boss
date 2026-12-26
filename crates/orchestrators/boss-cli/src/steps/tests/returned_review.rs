@@ -136,3 +136,77 @@ async fn an_unread_reviewer_run_does_not_stop_a_nomination() {
         .await
         .expect("nominated");
 }
+
+/// The step release `boss step release` sends over a standing verdict is
+/// the one the server refuses, and `--detach-verdict` is the one it takes
+/// (backlog d13c6642): the body this verb sent, judged by the server's rule.
+#[tokio::test]
+async fn a_step_release_detaches_a_verdict_only_when_it_names_the_run() {
+    use boss_jobs::detached_verdict::{KEY, REFUSED, judge};
+    for (named_run, stands) in [(None, true), (Some(JUDGE), false), (Some(HELD_RUN), true)] {
+        let car = judged_car();
+        let run = changes_run(&car);
+        let s = stub(vec![car.clone(), run.clone()]).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        release_step(&wire, CAR, "review", "handed back", named_run)
+            .await
+            .expect("the stub judges nothing");
+        let sent = s.puts.lock().unwrap()[0].1.clone();
+        let judged = judge(
+            &car,
+            Some(&run),
+            sent.as_object().unwrap(),
+            "emp-david",
+            "t",
+        );
+        match stands {
+            true => assert!(judged.unwrap_err().starts_with(REFUSED)),
+            false => assert_eq!(judged.unwrap().unwrap()["run"], json!(JUDGE)),
+        }
+        assert_eq!(sent.get(KEY).is_some(), named_run.is_some());
+    }
+    let s = stub(vec![held_packet(claimed("active", Some(HELD_RUN)))]).await;
+    let wire = Wire::at(s.base.clone(), named()).unwrap();
+    let err = release_step(&wire, "bd93d2be", "build", "a reason", Some(HELD_RUN))
+        .await
+        .expect_err("only a car's review carries a verdict");
+    assert!(err.to_string().contains("--detach-verdict"), "{err}");
+    assert!(s.puts.lock().unwrap().is_empty(), "nothing was written");
+}
+
+/// The merge landed, the detachment with it, and the status write was
+/// refused (review b10a6b8c F3): the error names what landed, what is left
+/// and how to finish it, never only the PUT's failure.
+#[tokio::test]
+async fn a_release_whose_status_write_fails_names_what_landed() {
+    let protocol = json!({"kind": "ship-a-change", "version": 7, "status": "active",
+        "steps": [{"title": "review"}], "release_actor_rows": [], "refuse_step_put": true});
+    for detach in [Some(JUDGE), None] {
+        let car = judged_car();
+        let s = stub_with_protocol(vec![car.clone(), changes_run(&car)], protocol.clone()).await;
+        let wire = Wire::at(s.base.clone(), named()).unwrap();
+        let err = release_step(&wire, CAR, "review", "handed back", detach)
+            .await
+            .expect_err("the status write is refused");
+        let err = format!("{err:#}");
+        let mut said = vec![
+            "landed".to_string(),
+            "`released`".into(),
+            "agent_run".into(),
+            "did not".into(),
+            "503".into(),
+            "still read active".into(),
+            "agent-claude-b".into(),
+            "again".into(),
+        ];
+        if let Some(run) = detach {
+            said.push(format!("detached the verdict of review run {run}"));
+        }
+        for said in said {
+            assert!(err.contains(&said), "{detach:?} {said}: {err}");
+        }
+        if detach.is_none() {
+            assert!(!err.contains("detached"), "{err}");
+        }
+    }
+}

@@ -1,8 +1,6 @@
-//! `jobs.nominate_car_reviewer` — a held or landed car's review is
-//! nominated by rule to an eligible agent that did not build it, and a
-//! car no agent may review raises ONE alarm naming its builders and what
-//! would satisfy it (backlog 95f660c1, slice 2 of design 3f6b579f,
-//! decided by David 2026-11-25).
+//! `jobs.nominate_car_reviewer` — leave an eligible review at its station
+//! for a claim. A car no agent may review raises one alarm naming its
+//! builder and what would satisfy the step (efe5454e, 2026-12-17).
 //!
 //! THE CASE. Held cars went 14 to 17 on the evening of 2026-11-24 and
 //! 17 to 24 overnight to 2026-11-25, and reviews moved only when an
@@ -11,19 +9,14 @@
 //! 0966b9e0, 909a8593, 9c4ec971, 7d6b1f68, 0789df44), and review steps
 //! sat nominated to a seat the doors would refuse.
 //!
-//! THE JUDGEMENT IS NOT THIS FILE'S. `boss_jobs::review_nominee::nominate`
-//! (car 1dbe5d7b, landed at 4053a538e; hardened by dbdd8d76) decides who
-//! may be nominated by the review door's own predicates: factory
-//! rotation, never a builder in any spelling the registry ties to it
-//! (MIXED AUTHORSHIP excludes both `built_by` and the builder run's
-//! agent), the step's pinned executor demand, and — for the held
-//! `review` — the release door's provenance check. This handler only
-//! reads what that function needs, fresh, and writes what it concluded:
+//! `boss_jobs::review_nominee::nominate` judges the recorded eligibility:
+//! factory rotation, independence from the latest editor and their
+//! aliases, the step's pinned executor demand, and the release door's
+//! provenance check on a held review. The claim and release doors remain
+//! authoritative when an executor acts.
 //!
-//! - `Nominate`: the `nomination_requested` record and the assignee in
-//!   one conditional write (`nominate-if-unassigned`, the door
-//!   `jobs.nominate_station_seat` uses), so a hand that named a reviewer
-//!   first wins and this write is superseded, never an overwrite.
+//! - `Nominate`: an independent agent can serve. The review stays ready
+//!   and unnamed for a station pull, including when one agent can serve.
 //! - `NoneEligible` (the third-principal case): one telemetry alarm per
 //!   car, deduplicated by the alarm staying open
 //!   (`alarm_item::raise`), naming the car, its builders and the
@@ -39,59 +32,28 @@
 //! `review` carrying `hold_sha`, which the auto-park's bound hold writes
 //! beside `hold`.
 //!
-//! WHAT IT REFUSES TO LOOP ON. A step this handler already nominated
-//! (a nomination whose `by` names one of [`RULES`]) is left: if it
-//! stands ready and nobody's again, the stranded-review return
-//! (`a-stranded-review-nomination-returns-to-its-station`) put it back
-//! after two unclaimed hours, and nominating the same first eligible row
-//! again would undo that rule every two hours. The return RETRACTS
-//! `nomination_requested` and keeps a copy in its note, and its own step
-//! PUT fires this rule again, so the nomination is read from both places
-//! (review 3c6ed082). The note holds the LAST return only: a hand that
-//! nominates after ours, and whose nomination is returned too, buys one
-//! more from this rule, so a repeat always costs a hand's act. A step
-//! left here waits at its station for a pull, and the unheld-review
-//! watch alarms it on its bound. A return whose note says `builder` is
-//! not a loop but a new round with a new editor (L10, be65f8ef): this
-//! rule never nominates a car's latest editor, so its own nomination
-//! comes back for `builder` only when the reviewer it named has since
-//! edited the car, typically by repairing it after asking for changes,
-//! and the review is nominated again, at once, to another seat. A
-//! repaired CHANGES round whose reviewer did not repair it never comes
-//! here: it stays nominated to that reviewer (be65f8ef replaced the
-//! `repaired` return of 802e207d, which re-nominated every round).
-//! A held `review` that owes no source review is left too, neither
-//! nominated nor alarmed: one reserved to an operator stop or a named
-//! releaser, or one whose reviewer of record already returned RELEASE or
-//! CHANGES at its `hold_sha` — the readings the held-review age watch
-//! skips by, shared in `boss_jobs::car_release` (backlog bf4fb1bd). Car
-//! 909a8593, decided by agent-codex at its held head and reserved to
-//! codex@algedonic.dev, drew five NO ELIGIBLE REVIEWER alarms from this
-//! rule as its step went back to its station; a verdict at an EARLIER
-//! head decides nothing, so that review is still nominated.
-//! Every refusal to judge (`nominate`'s
-//! `Err`: no hold, a held step, an unread builder run, an incoherent
-//! roster) writes nothing.
-//!
-//! WHY THIS IS NOT THE MATCHMAKER BACK (`the_dispatcher_nominates_nobody`,
-//! e1eaf72b). It nominates only a car's review, only to a row the review
-//! doors would admit, never the car's builder, with the reason recorded;
-//! the step's role and executor demand still decide who may claim it.
-//! It writes no `automatic_assignment` key.
+//! For earlier nominations by these rules, the stranded-review return
+//! can retract `nomination_requested` into its note (review 3c6ed082).
+//! A normal return stands without another staffing judgement. A return
+//! for `builder` (be65f8ef) or `repaired` (efe5454e) opens a round with a
+//! new editor, so judge its staffing again and leave an eligible review
+//! ready for a pull.
+//! A held review reserved to an operator stop or named releaser, or
+//! already decided at its `hold_sha`, needs no alarm (bf4fb1bd). An
+//! unread or incoherent input produces no staffing verdict.
 
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value as ArgValue;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg_string};
 use boss_jobs::channels::InputChannel;
 use boss_jobs::registry::WorkflowSpec;
-use boss_jobs::review_nominee::{Nomination, REFUSED_BOUND, nominate};
+use boss_jobs::review_nominee::{Nomination, nominate};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::alarm_item::{self, Occurrence};
 use super::common::{
-    api_client, dispatcher_actor_header, empty_roster_refusal, get_json, jobs_where_slim,
-    owner_for_filing, sim_origin_value, with_lane,
+    api_client, empty_roster_refusal, get_json, jobs_where_slim, owner_for_filing, with_lane,
 };
 use super::jobs_return_stranded_review::NOTE_KEY as RETURN_NOTE;
 
@@ -108,7 +70,7 @@ pub const RULES: [&str; 2] = [
 /// The alarm's dedup key: the car it is about, one open alarm per car.
 pub const ALARM_KEY: &str = "review_unstaffed_car";
 
-/// The workflow kind whose review steps this handler nominates.
+/// The workflow kind whose reviews this handler checks for staffing.
 const CAR_KIND: &str = "ship-a-change";
 
 fn text<'a>(v: &'a Value, pointer: &str) -> &'a str {
@@ -118,7 +80,7 @@ fn text<'a>(v: &'a Value, pointer: &str) -> &'a str {
 /// PURE: why the triggering event needs no read at all, or `None`. The
 /// payload is the step as written (`jobs.step.updated`) or as it became
 /// ready (`step.ready.*`): a step someone holds, or one no longer ready,
-/// is not this rule's to nominate.
+/// needs no staffing judgement from this rule.
 pub fn left_by_payload(payload: &Value) -> Option<String> {
     let holder = text(payload, "/assignee_id").trim();
     if !holder.is_empty() {
@@ -137,7 +99,10 @@ pub fn left_by_payload(payload: &Value) -> Option<String> {
 /// reviewer this rule named is now the car's latest editor, because it
 /// repaired the car, so the return is a new round with a new editor,
 /// not a nomination nobody claimed. Left, the round waited for a pull
-/// (car 6b373b45, about an hour). A return of the NEXT nomination, if it
+/// (car 6b373b45, about an hour). Nor does `repaired`: someone else
+/// repaired the car, and since efe5454e that return names nobody, so
+/// this judgement is what says a car has no eligible reviewer left. A
+/// return of the NEXT nomination, if it
 /// then goes unclaimed, writes reason `unclaimed` and is this rule's own
 /// again, so the loop guard holds.
 pub fn nominated_by_rule(step: &Value) -> bool {
@@ -145,47 +110,12 @@ pub fn nominated_by_rule(step: &Value) -> bool {
         let by = text(step, at);
         RULES.iter().any(|rule| by == format!("rule:{rule}"))
     };
-    let new_editor = text(step, &format!("/metadata/{RETURN_NOTE}/reason")) == "builder";
+    let new_editor = matches!(
+        text(step, &format!("/metadata/{RETURN_NOTE}/reason")),
+        "builder" | "repaired"
+    );
     by_rule("/metadata/nomination_requested/by")
         || (!new_editor && by_rule(&format!("/metadata/{RETURN_NOTE}/nomination/by")))
-}
-
-/// PURE: the `nomination_requested` record, in `boss step nominate`'s
-/// shape — who, why, by which rule, and the firing's instant (absent
-/// rather than invented). It names the first [`REFUSED_BOUND`] eligible
-/// rows and counts the rest: the door refuses a record over 4096 bytes.
-pub fn nomination_record(
-    agent: &str,
-    eligible: &[String],
-    car_id: &str,
-    slug: &str,
-    rule: &str,
-    at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Value {
-    let short = car_id.get(..8).unwrap_or(car_id);
-    let mut named = eligible
-        .iter()
-        .take(REFUSED_BOUND)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if eligible.len() > REFUSED_BOUND {
-        named.push_str(&format!(" and {} more", eligible.len() - REFUSED_BOUND));
-    }
-    let mut record = json!({
-        "assignee_id": agent,
-        "why": format!(
-            "car {short}'s `{slug}` reviewer, by rule: {agent} is the first of the {} \
-             registry row(s) the review doors admit ({named}), none of which built the car \
-             (rule {rule}; design 3f6b579f slice 2, backlog 95f660c1)",
-            eligible.len()
-        ),
-        "by": format!("rule:{rule}"),
-    });
-    if let Some(at) = at {
-        record["at"] = json!(at.to_rfc3339());
-    }
-    record
 }
 
 pub struct JobsNominateCarReviewer {
@@ -229,8 +159,7 @@ impl JobsNominateCarReviewer {
     /// operator stop or a named releaser, or already decided at its
     /// `hold_sha` by its reviewer of record? The age watch's readings,
     /// from `boss_jobs::car_release` (backlog bf4fb1bd). An unreadable
-    /// reviewer run is an error, never "not decided": read that way it
-    /// would nominate, or alarm, a review that may be decided.
+    /// reviewer run is an error because a decided review owes no alarm.
     async fn owes_no_review(
         &self,
         car: &Value,
@@ -246,46 +175,6 @@ impl JobsNominateCarReviewer {
         };
         let run = self.job(reviewer, rule).await?;
         Ok(decided_at(car, &run, head))
-    }
-
-    async fn post_nomination(
-        &self,
-        job_id: &str,
-        step_id: &str,
-        record: &Value,
-        rule: &str,
-    ) -> Result<bool, HandlerError> {
-        let url = format!(
-            "{}/api/jobs/{job_id}/steps/{step_id}/nominate-if-unassigned",
-            self.base()
-        );
-        let response = self
-            .client
-            .post(&url)
-            .header("x-boss-user", dispatcher_actor_header(rule))
-            .header("x-sim-origin", sim_origin_value())
-            .json(record)
-            .send()
-            .await
-            .map_err(|error| HandlerError::Downstream(format!("POST {url}: {error}")))?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(true);
-        }
-        let text = response.text().await.unwrap_or_default();
-        if status == reqwest::StatusCode::CONFLICT
-            && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
-                body["code"] == boss_jobs::step_release::AUTOMATIC_ASSIGNMENT_SUPERSEDED
-            })
-        {
-            return Ok(false);
-        }
-        let message = format!("POST {url} returned {status}: {text}");
-        Err(if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            HandlerError::Permanent(message)
-        } else {
-            HandlerError::Downstream(message)
-        })
     }
 }
 
@@ -397,15 +286,11 @@ impl Handler for JobsNominateCarReviewer {
             }
         };
         match verdict {
-            Nomination::Nominate { agent, eligible } => {
-                let record =
-                    nomination_record(&agent, &eligible, job_id, slug, rule, ctx.event_timestamp);
-                if self.post_nomination(job_id, step_id, &record, rule).await? {
-                    tracing::info!(
-                        rule, packet = %job_id, step = %step_id, nominee = %agent,
-                        "car review nominated by rule"
-                    );
-                }
+            Nomination::Nominate { eligible, .. } => {
+                tracing::debug!(
+                    rule, packet = %job_id, step = %step_id, eligible_reviewers = eligible.len(),
+                    "review waits at its station for an independent claimant"
+                );
                 Ok(())
             }
             Nomination::NoneEligible {
@@ -435,7 +320,7 @@ impl Handler for JobsNominateCarReviewer {
                     ),
                     "subject": {"subject_kind": "custom", "id": station},
                     "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
-                    "priority": "urgent",
+                    "priority": "critical",
                     "status": "open",
                     "tags": [],
                     "metadata": with_lane(json!({
@@ -467,7 +352,6 @@ impl Handler for JobsNominateCarReviewer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::jobs_reclaim_abandoned_step::release_put;
     use super::super::jobs_return_stranded_review;
     use super::super::listing_stub;
     use super::*;
@@ -480,7 +364,6 @@ mod tests {
     const SPEC_PATH: &str = "/api/workflows/ship-a-change/versions/7";
     const ALARMS: &str =
         "/api/jobs?kind=backlog-item&status=open&metadata_has=review_unstaffed_car";
-    const NOMINATE: &str = "POST /api/jobs/c0ffee00-0000-4000-8000-000000000000/steps/00000000-0000-4000-8000-000000000003/nominate-if-unassigned";
 
     fn args() -> Vec<(String, ArgValue)> {
         vec![("station".into(), ArgValue::String("algedonic".into()))]
@@ -616,41 +499,38 @@ mod tests {
 
     /// The writes the stub accepted, as `(METHOD /path, body)`.
     async fn fire(stub: &listing_stub::Stub, rule: &str) -> Vec<(String, Value)> {
+        let mut firing = ctx(rule, event());
+        if rule == RULES[0] {
+            firing.triggering_topic = "step.ready.sign-off".into();
+        }
         handler(stub)
-            .invoke(&args(), &ctx(rule, event()))
+            .invoke(&args(), &firing)
             .await
             .expect("the handler judges the car");
         stub.sent()
     }
 
-    /// SINGLE AUTHOR: a car held for review is nominated, without any
-    /// order, to the first row the doors admit — never its builder.
     #[tokio::test]
-    async fn a_held_single_author_car_is_nominated_to_a_row_that_did_not_build_it() {
-        let stub = serve(
-            car(Some("agent-claude"), review("review", json!({}))),
-            run("agent-claude"),
-            agents(&[]),
-            vec![],
-        )
-        .await;
-        let sent = fire(&stub, RULES[1]).await;
-        assert_eq!(sent.len(), 1, "{sent:#?}");
-        assert_eq!(sent[0].0, NOMINATE);
-        let record = &sent[0].1;
-        assert_eq!(record["assignee_id"], "agent-claude-b");
-        assert_eq!(record["by"], format!("rule:{}", RULES[1]));
-        assert_eq!(record["at"], "2026-11-28T06:00:00+00:00");
-        assert!(
-            record["why"]
-                .as_str()
-                .is_some_and(|w| w.contains("agent-claude-b, agent-codex")),
-            "{record}"
-        );
+    async fn an_independent_review_waits_unnamed_for_either_ready_event() {
+        for firing in RULES {
+            for off in [&[][..], &["agent-codex"][..]] {
+                let stub = serve(
+                    car(Some("agent-claude"), review("review", json!({}))),
+                    run("agent-claude"),
+                    agents(off),
+                    vec![],
+                )
+                .await;
+                let sent = fire(&stub, firing).await;
+                assert_eq!(stub.read_count(SPEC_PATH), 1);
+                assert_eq!(stub.read_count(ALARMS), 0);
+                assert!(sent.is_empty(), "rotation off {off:?}: {sent:#?}");
+            }
+        }
     }
 
     #[tokio::test]
-    async fn a_held_review_step_row_without_step_id_reaches_the_nomination_door() {
+    async fn a_held_review_step_row_without_step_id_reaches_the_staffing_judgement() {
         let mut row = review("review", json!({}));
         row["job_id"] = json!(CAR);
         let stub = serve(
@@ -666,10 +546,8 @@ mod tests {
             .await
             .expect("jobs.step.updated can carry the review step's id as a row");
 
-        let sent = stub.sent();
-        assert_eq!(sent.len(), 1, "{sent:#?}");
-        assert_eq!(sent[0].0, NOMINATE);
-        assert_eq!(sent[0].1["assignee_id"], "agent-claude-b");
+        assert_eq!(stub.read_count(SPEC_PATH), 1);
+        assert!(stub.sent().is_empty());
     }
 
     #[tokio::test]
@@ -719,9 +597,9 @@ mod tests {
     }
 
     /// MIXED AUTHORSHIP: `built_by` names one agent and the builder run
-    /// another (a repair re-stamped it); the run's agent, the latest
-    /// editor, is skipped and the earlier editor is nominated (backlog
-    /// 72756166, decision 197882a9).
+    /// another (a repair re-stamped it). With the earlier editor as
+    /// the only independent seat in rotation, the review is staffed
+    /// and still waits unnamed (72756166, decision 197882a9).
     #[tokio::test]
     async fn a_mixed_author_cars_landed_review_skips_only_its_latest_editor() {
         let stub = serve(
@@ -730,14 +608,14 @@ mod tests {
                 review("landed-review", json!({"hold": null, "hold_sha": null})),
             ),
             run("claude@algedonic.dev"),
-            agents(&[]),
+            agents(&["agent-codex"]),
             vec![],
         )
         .await;
         let sent = fire(&stub, RULES[0]).await;
-        assert_eq!(sent.len(), 1, "{sent:#?}");
-        assert_eq!(sent[0].0, NOMINATE);
-        assert_eq!(sent[0].1["assignee_id"], "agent-claude-b");
+        assert_eq!(stub.read_count(SPEC_PATH), 1);
+        assert_eq!(stub.read_count(ALARMS), 0);
+        assert!(sent.is_empty(), "{sent:#?}");
     }
 
     /// TRUST BOUNDARY: an UNHELD pre-board review is owed by nobody, so
@@ -769,7 +647,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert_eq!(sent[0].0, "POST /api/jobs");
         let alarm = &sent[0].1;
-        assert_eq!(alarm["priority"], "urgent");
+        assert_eq!(alarm["priority"], "critical");
         assert!(
             alarm["title"]
                 .as_str()
@@ -842,7 +720,7 @@ mod tests {
     }
 
     /// `step` nominated with `record`, then put back by the stranded-
-    /// review return: ITS two writes, not a copy of them, so this state
+    /// review return: ITS write, not a copy of it, so this state
     /// cannot drift from the one production leaves (review 3c6ed082,
     /// finding 1: the copy kept a record the return deletes).
     fn stranded_return(step: Value, record: Value) -> Value {
@@ -851,6 +729,11 @@ mod tests {
             record,
             &jobs_return_stranded_review::Reason::Unclaimed { minutes: 121 },
         )
+    }
+
+    fn legacy_nomination(rule: &str) -> Value {
+        json!({"assignee_id": "agent-claude-b", "why": "previous automatic nomination",
+               "by": format!("rule:{rule}")})
     }
 
     /// [`stranded_return`] for any of the return's reasons.
@@ -877,33 +760,25 @@ mod tests {
             "a-stranded-review-nomination-returns-to-its-station",
         );
         let metadata = step["metadata"].as_object_mut().expect("step metadata");
-        for (key, value) in merge.as_object().expect("a merge body") {
+        let returned = boss_jobs::step_release::StepReturn::Review(Box::new(merge));
+        for (key, value) in returned.metadata() {
             if value.is_null() {
-                metadata.remove(key);
+                metadata.remove(&key);
             } else {
-                metadata.insert(key.clone(), value.clone());
+                metadata.insert(key, value);
             }
         }
-        for (key, value) in release_put().as_object().expect("a put body") {
-            step[key.as_str()] = value.clone();
-        }
+        step["status"] = json!("ready");
+        step["assignee_id"] = json!(returned.assignee_id());
         step
     }
 
-    /// The return's `release_put` fires the hold rule again, and the
-    /// record it retracted is in the note alone. A held car is nominated
-    /// once, not once per unclaimed bound.
+    /// The return's write fires the hold rule again, and the
+    /// record it retracted is in the note alone. The return stands.
     #[tokio::test]
     async fn a_stranded_return_is_not_undone_by_the_rule_that_nominated() {
         for nominating in RULES {
-            let record = nomination_record(
-                "agent-claude-b",
-                &["agent-claude-b".into(), "agent-codex".into()],
-                CAR,
-                "review",
-                nominating,
-                None,
-            );
+            let record = legacy_nomination(nominating);
             let returned = stranded_return(review("review", json!({})), record);
             assert_eq!(returned["status"], "ready");
             assert!(returned["assignee_id"].is_null());
@@ -917,6 +792,7 @@ mod tests {
                 )
                 .await;
                 let sent = fire(&stub, firing).await;
+                assert_eq!(stub.read_count(SPEC_PATH), 0);
                 assert!(
                     sent.is_empty(),
                     "{firing} undid the return of {nominating}'s nomination: {sent:#?}"
@@ -925,8 +801,7 @@ mod tests {
         }
     }
 
-    /// CONTROL: the same return of a nomination a HAND made is not this
-    /// rule's own, so it nominates, and `by` is what was read.
+    /// A returned hand nomination goes through the staffing judgement.
     #[tokio::test]
     async fn a_returned_hand_nomination_is_not_read_as_this_rules() {
         let hand = json!({"assignee_id": "agent-codex", "why": "rebalance",
@@ -940,8 +815,8 @@ mod tests {
         )
         .await;
         let sent = fire(&stub, RULES[1]).await;
-        assert_eq!(sent.len(), 1, "{sent:#?}");
-        assert_eq!(sent[0].0, NOMINATE);
+        assert_eq!(stub.read_count(SPEC_PATH), 1);
+        assert!(sent.is_empty(), "{sent:#?}");
     }
 
     /// L10, THE LATEST EDITOR NEVER REVIEWS, AND THE RE-REVIEW STILL
@@ -952,21 +827,13 @@ mod tests {
     /// and the copy of this rule's nomination in that note must not make
     /// the step this rule's own: nominate() could never have chosen the
     /// latest editor, so a `builder` return of its nomination is a new
-    /// round with a new editor, never the loop the guard is for. It is
-    /// nominated at once to another seat, and never to agent-claude-b.
+    /// round with a new editor. The independent seats can pull it.
     /// (Car 6b373b45 waited about an hour that way, its reviewer holding
     /// the review of a car it had repaired.)
     #[tokio::test]
-    async fn a_review_its_reviewer_repaired_is_nominated_to_another_seat() {
+    async fn a_review_its_reviewer_repaired_waits_for_an_independent_claimant() {
         for nominating in RULES {
-            let record = nomination_record(
-                "agent-claude-b",
-                &["agent-claude-b".into(), "agent-codex".into()],
-                CAR,
-                "review",
-                nominating,
-                None,
-            );
+            let record = legacy_nomination(nominating);
             let returned = returned_for(
                 review("review", json!({})),
                 record,
@@ -983,40 +850,45 @@ mod tests {
                 )
                 .await;
                 let sent = fire(&stub, firing).await;
-                assert_eq!(
-                    sent.len(),
-                    1,
-                    "{firing} left the review of a car its reviewer repaired \
-                     ({nominating}'s nomination): {sent:#?}"
-                );
-                assert_eq!(sent[0].0, NOMINATE);
-                let named = text(&sent[0].1, "/assignee_id");
-                assert_ne!(named, "agent-claude-b", "the latest editor never reviews");
-                assert!(!named.is_empty(), "{:#?}", sent[0].1);
+                assert_eq!(stub.read_count(SPEC_PATH), 1);
+                assert_eq!(stub.read_count(ALARMS), 0);
+                assert!(sent.is_empty(), "{firing}, {nominating}: {sent:#?}");
             }
         }
     }
 
-    /// The `repaired` reason is gone from the guard (be65f8ef): a review
-    /// whose CHANGES was repaired by someone else stays with its reviewer
-    /// (`jobs_return_stranded_review`), so it never reaches this rule as
-    /// a return to re-nominate. An `unclaimed` return of this rule's own
-    /// nomination is still this rule's own, whatever round it was.
-    #[test]
-    fn only_a_builder_return_reopens_this_rules_nomination() {
-        let record = nomination_record(
-            "agent-claude-b",
-            &["agent-claude-b".into()],
-            CAR,
-            "review",
-            RULES[1],
-            None,
+    /// A `repaired` return opens a round with a new editor and is named to
+    /// nobody (efe5454e), so its staffing is judged again: a car the
+    /// repair left with no eligible reviewer raises its alarm even where
+    /// an old nomination of this rule's sits in the note. An `unclaimed`
+    /// return of this rule's own nomination is still this rule's own.
+    #[tokio::test]
+    async fn a_repaired_return_is_judged_for_staffing_again() {
+        let repaired = returned_for(
+            review("review", json!({})),
+            legacy_nomination(RULES[1]),
+            &jobs_return_stranded_review::Reason::Repaired {
+                run: "run-r".into(),
+                reviewed: "aaaa".into(),
+                held: "abc".into(),
+            },
         );
-        let unclaimed = stranded_return(review("review", json!({})), record.clone());
+        assert!(repaired["assignee_id"].is_null(), "{repaired}");
+        assert!(!nominated_by_rule(&repaired));
+        for (off, alarms) in [(&[][..], 0), (&["agent-claude", "agent-claude-b"][..], 1)] {
+            let stub = serve(
+                car(Some("agent-claude"), repaired.clone()),
+                run("agent-codex"),
+                agents(off),
+                vec![],
+            )
+            .await;
+            let sent = fire(&stub, RULES[1]).await;
+            assert_eq!(sent.len(), alarms, "rotation off {off:?}: {sent:#?}");
+            assert!(sent.iter().all(|(to, _)| to == "POST /api/jobs"));
+        }
+        let unclaimed = stranded_return(review("review", json!({})), legacy_nomination(RULES[1]));
         assert!(nominated_by_rule(&unclaimed));
-        let mut repaired = unclaimed.clone();
-        repaired["metadata"][RETURN_NOTE]["reason"] = json!("repaired");
-        assert!(nominated_by_rule(&repaired), "no `repaired` exception");
     }
 
     /// The head car 909a8593 was held at when its review was decided.
@@ -1045,17 +917,16 @@ mod tests {
     }
 
     /// A review whose release is reserved to a named releaser owes no
-    /// source review: neither a nomination (a row is eligible) nor the
-    /// third-principal alarm (none is). CONTROL: the same step without
-    /// the releaser is nominated, and alarmed when nobody is eligible.
+    /// source review and skips the staffing judgement. Removing the
+    /// reservation restores the judgement and its zero-eligible alarm.
     #[tokio::test]
     async fn a_review_reserved_to_a_named_releaser_is_neither_nominated_nor_alarmed() {
-        for (off, write) in [
-            (&[][..], NOMINATE),
+        for (off, expected_writes) in [
+            (&[][..], 0),
             // The run's agent (agent-claude-b) is the latest editor; the
             // earlier editor and the third seat out of rotation leave
             // nobody (backlog 72756166).
-            (&["agent-codex", "agent-claude"][..], "POST /api/jobs"),
+            (&["agent-codex", "agent-claude"][..], 1),
         ] {
             let stub = serve(
                 car(Some("claude@algedonic.dev"), reserved_909a8593()),
@@ -1066,6 +937,7 @@ mod tests {
             .await;
             let sent = fire(&stub, RULES[1]).await;
             assert!(sent.is_empty(), "rotation off {off:?}: {sent:#?}");
+            assert_eq!(stub.read_count(SPEC_PATH), 0);
 
             let mut unreserved = reserved_909a8593();
             if let Some(metadata) = unreserved["metadata"].as_object_mut() {
@@ -1079,8 +951,15 @@ mod tests {
             )
             .await;
             let sent = fire(&stub, RULES[1]).await;
-            assert_eq!(sent.len(), 1, "control, rotation off {off:?}: {sent:#?}");
-            assert_eq!(sent[0].0, write);
+            assert_eq!(stub.read_count(SPEC_PATH), 1);
+            assert_eq!(
+                sent.len(),
+                expected_writes,
+                "control, rotation off {off:?}: {sent:#?}"
+            );
+            if let Some((write, _)) = sent.first() {
+                assert_eq!(write, "POST /api/jobs");
+            }
         }
     }
 
@@ -1134,28 +1013,8 @@ mod tests {
         let older = "6200c9d629864fb59cb338612edd9728c5c3f9de";
         let stub = serve_reviewed(step(), reviewer_run("release", older), &[]).await;
         let sent = fire(&stub, RULES[1]).await;
-        assert_eq!(sent.len(), 1, "a verdict at an older head: {sent:#?}");
-        assert_eq!(sent[0].0, NOMINATE);
-    }
-
-    /// The door refuses a record over 4096 bytes (422, Permanent here),
-    /// so the list of eligible rows is bounded and the rest counted.
-    #[test]
-    fn a_large_registry_still_yields_a_record_the_door_admits() {
-        let eligible: Vec<String> = (0..400)
-            .map(|n| format!("agent-reviewer-{n:04}-of-the-registry"))
-            .collect();
-        let record = nomination_record(&eligible[0], &eligible, CAR, "review", RULES[1], None);
-        let size = record.to_string().len();
-        assert!(size <= 4096, "{size} bytes");
-        let why = record["why"].as_str().expect("a why");
-        assert!(why.contains("the 400 registry row(s)"), "{why}");
-        assert!(why.contains(&eligible[REFUSED_BOUND - 1]), "{why}");
-        assert!(!why.contains(&eligible[REFUSED_BOUND]), "{why}");
-        assert!(
-            why.contains(&format!("and {} more", 400 - REFUSED_BOUND)),
-            "{why}"
-        );
+        assert_eq!(stub.read_count(SPEC_PATH), 1);
+        assert!(sent.is_empty(), "a verdict at an older head: {sent:#?}");
     }
 
     #[test]

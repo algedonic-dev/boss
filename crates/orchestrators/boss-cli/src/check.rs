@@ -49,6 +49,16 @@
 //! names no full volume ([`database_full`]); either, or neither read, is
 //! NOT JUDGED.
 //!
+//! A HOST THE BUILDERS STILL OVERDRAW IS NOT YET THE LANE'S (review
+//! 3c9c026b F1). A new row can give the lane cores that running workers
+//! took under the row before it, so before each create the verb reads the
+//! claim ledger and the worker pods on that host ([`crate::check_host`]).
+//! While a check runs, the published worker controller asks the same of that
+//! host before it adds a worker, and no check starts until the record shows
+//! a controller that does (reviews e6938d44 F3 and 4627c18d F4). The verb
+//! reads the host again once its Job stands, and withdraws that Job when the
+//! answer changed meanwhile (review 33e54743 F6).
+//!
 //! WHAT IT WRITES. One Kubernetes Job, created with the dev session's
 //! own namespace Role (`kubectl create`, as `boss gate` does), and, when
 //! `BOSS_AGENT_RUN` names the caller's run, ONE metadata key on that run
@@ -89,13 +99,13 @@ const GATE_TEMPLATE: &str = include_str!("../../../../infra/gate-runner/gate-run
 pub(crate) const STATION: &str = "checks";
 /// Where the Job runs: the namespace the gate Jobs and the dev session's
 /// Role share (infra/cluster/manifests/boss-dev.yaml).
-const NAMESPACE: &str = "boss-dev";
+pub(crate) const NAMESPACE: &str = "boss-dev";
 /// The line run.sh prints its receipt on.
 const RECEIPT_PREFIX: &str = "check-lane: receipt ";
 /// The run metadata key the latest receipt is recorded under.
 pub(crate) const RECEIPT_KEY: &str = "check_receipt";
 /// The label every check Job carries, as [`TEMPLATE`] declares it.
-const JOB_APP: &str = "app=check-lane";
+pub(crate) const JOB_APP: &str = "app=check-lane";
 /// The Job annotation naming the run its receipt is recorded on.
 const RUN_ANNOTATION: &str = "boss.dev/agent-run";
 /// The Job annotation naming the branch, whole: its label is ground down
@@ -132,7 +142,7 @@ impl std::fmt::Display for NotJudged {
 
 impl std::error::Error for NotJudged {}
 
-fn not_judged(why: String) -> anyhow::Error {
+pub(crate) fn not_judged(why: String) -> anyhow::Error {
     anyhow::Error::from(NotJudged(why))
 }
 
@@ -193,9 +203,12 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
 /// and the whole pod's resource reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lane {
+    /// The `checks` row version it was read off: what
+    /// [`crate::check_host`] holds the claim ledger's own row to.
+    pub(crate) version: i64,
     pub(crate) node: String,
     pub(crate) millis: u64,
-    budget: Option<StationHostBudget>,
+    pub(crate) budget: Option<StationHostBudget>,
 }
 
 /// PURE: a CPU quantity as millicores — `5`, `"2.5"`, `250m`, `"4750m"`.
@@ -226,6 +239,8 @@ pub(crate) fn cpu_millis(raw: &str) -> Option<u64> {
 /// allocation with a positive amount, or a refusal naming what the row
 /// holds: two hosts would be a choice this verb does not make, and an
 /// empty or zero allocation is a lane with no cores, never a default.
+/// Where the row reserves more than one host it makes that choice itself,
+/// by budgeting one: a host it reserves with no budget seats nothing.
 pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
     let row = crate::gate::active_station_row(versions).ok_or_else(|| {
         anyhow!(
@@ -241,9 +256,23 @@ pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
         .iter()
         .filter(|(pool, _)| pool.starts_with("host:"))
         .collect();
-    let [(pool, amount)] = hosts.as_slice() else {
+    let budgets = row.get("host_budgets").and_then(Value::as_object);
+    // A row may still RESERVE a host its lane has left (checks v3 keeps
+    // w-2's 3 for one version): the lane is the host it budgets.
+    let budgeted: Vec<_> = hosts
+        .iter()
+        .filter(|(pool, _)| budgets.is_some_and(|b| b.contains_key(pool.as_str())))
+        .copied()
+        .collect();
+    let named = if hosts.len() > 1 && !budgeted.is_empty() {
+        &budgeted
+    } else {
+        &hosts
+    };
+    let [(pool, amount)] = named.as_slice() else {
         bail!(
-            "the active `{STATION}` row allocates {} host pool(s) ({}); the lane is exactly one",
+            "the active `{STATION}` row allocates {} host pool(s) ({}) and does not budget exactly \
+             one of them; the lane is exactly one",
             hosts.len(),
             hosts
                 .iter()
@@ -292,6 +321,7 @@ pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
         _ => bail!("{}", budget_error()),
     };
     Ok(Lane {
+        version,
         node,
         millis,
         budget,
@@ -1229,7 +1259,15 @@ fn refused_outright(stderr: &str) -> bool {
 /// nothing was made; any other failure, a client ended at its bound among
 /// them, leaves it unknown, and says where to look. A name already there is
 /// this launch's own ([`new_job_name`]): the Job was made.
-async fn create(client: &Kubectl, manifest: &str, job: &str) -> Result<()> {
+///
+/// It takes the host's settling ([`crate::check_host::Settled`]) by value:
+/// no check is created on a host nobody read.
+pub(crate) async fn create(
+    client: &Kubectl,
+    manifest: &str,
+    job: &str,
+    _host: crate::check_host::Settled,
+) -> Result<()> {
     let unknown = |said: &str| {
         not_judged(format!(
             "kubectl create failed, so whether Job {job} exists is unknown: {said}. If it does, \
@@ -1278,7 +1316,9 @@ async fn run(branch: &str, packages: &[String], render_only: bool) -> Result<()>
     let client = Kubectl::default();
     lane_free(&lane_jobs(&client).await?)?;
     let job = new_job_name();
-    create(&client, &named(&manifest, &job)?, &job).await?;
+    // The host is read, the Job created, and the host read again.
+    let look = async || crate::check_host::settled(&http, &client, &lane).await;
+    crate::check_host::launched(&client, &named(&manifest, &job)?, &job, look).await?;
     eprintln!(
         "boss check: Job {job} created in {NAMESPACE} for {branch} ({}), on {} with {}m; \
          waiting for its receipt (if this stops first: boss check --job {job})",
@@ -1388,8 +1428,14 @@ mod tests {
         ]})
     }
 
+    /// A host the create's own tests need not read.
+    fn assumed() -> crate::check_host::Settled {
+        crate::check_host::Settled::assumed()
+    }
+
     fn lane() -> Lane {
         Lane {
+            version: 1,
             node: "w-4".into(),
             millis: 5000,
             budget: None,
@@ -1569,6 +1615,7 @@ mod tests {
         assert_eq!(
             lane,
             Lane {
+                version: 1,
                 node: "w-4".into(),
                 millis: 5000,
                 budget: None,
@@ -1602,6 +1649,29 @@ mod tests {
         );
         assert!(lane_from(&versions(json!({"host:W_4": "5"}))).is_err());
         assert!(lane_from(&versions(json!({"host:w-4": "lots"}))).is_err());
+    }
+
+    /// checks v3 seats the lane on w-1 and keeps w-2 reserved for one more
+    /// version, so the `boss` built before it, which wants one host,
+    /// refuses the row rather than launch with no look at the old workers
+    /// (review 3c9c026b F1). The lane is the host the row budgets.
+    #[test]
+    fn a_row_reserving_two_hosts_seats_its_lane_on_the_one_it_budgets() {
+        let budget = json!({"memory_mib": 9216, "ephemeral_storage_mib": 61504});
+        let mut served = versions(json!({"host:w-1": "5", "host:w-2": "3"}));
+        served["data"][1]["version"] = json!(3);
+        for none in [json!({}), json!({"host:w-1": budget, "host:w-2": budget})] {
+            served["data"][1]["host_budgets"] = none.clone();
+            let two = lane_from(&served).unwrap_err().to_string();
+            assert!(two.contains("2 host pool(s)"), "{none}: {two}");
+        }
+        served["data"][1]["host_budgets"] = json!({"host:w-1": budget});
+        let lane = lane_from(&served).expect("one budgeted host");
+        assert_eq!((lane.node.as_str(), lane.millis), ("w-1", 5000));
+        assert_eq!(lane.version, 3);
+        // A budget for a host the row does not hold seats nothing.
+        served["data"][1]["host_budgets"] = json!({"host:w-4": budget});
+        assert!(lane_from(&served).is_err());
     }
 
     /// The row the tree publishes is one the verb accepts: the lane's
@@ -1750,6 +1820,7 @@ mod tests {
             "cargo jobs"
         );
         let starved = Lane {
+            version: 1,
             node: "w-4".into(),
             millis: sidecar,
             budget: None,
@@ -2127,6 +2198,7 @@ mod tests {
             run: None,
         };
         let lane = Lane {
+            version: 1,
             node: node.into(),
             millis: 5000,
             budget: None,
@@ -2726,7 +2798,7 @@ mod tests {
             panic!("the stand-in never started");
         });
         let manifest = "x".repeat(1024 * 1024);
-        let error = create(&client, &manifest, "check-lane-7")
+        let error = create(&client, &manifest, "check-lane-7", assumed())
             .await
             .expect_err("a hung create is no create");
         assert!(error.is::<NotJudged>(), "{error:#}");
@@ -2772,15 +2844,21 @@ mod tests {
                 "echo 'Error from server ({reason}): jobs.batch' >&2; exit 1"
             ))
         };
-        let made = create(&answering("echo job.batch/check-lane-7"), &manifest, "j").await;
+        let made = create(
+            &answering("echo job.batch/check-lane-7"),
+            &manifest,
+            "j",
+            assumed(),
+        )
+        .await;
         made.expect("created");
         assert_eq!(std::fs::read_to_string(&sent).expect("sent"), manifest);
-        let taken = create(&refusal("AlreadyExists"), &manifest, "j").await;
+        let taken = create(&refusal("AlreadyExists"), &manifest, "j", assumed()).await;
         taken.expect("the name is this launch's own, so the Job is too");
-        let refused = create(&refusal("Forbidden"), &manifest, "j").await;
+        let refused = create(&refusal("Forbidden"), &manifest, "j", assumed()).await;
         let refused = refused.expect_err("refused");
         assert!(!refused.is::<NotJudged>(), "{refused:#}");
-        let unsure = create(&refusal("Timeout"), &manifest, "j").await;
+        let unsure = create(&refusal("Timeout"), &manifest, "j", assumed()).await;
         assert!(unsure.expect_err("unknown").is::<NotJudged>());
     }
 

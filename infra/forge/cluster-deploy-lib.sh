@@ -145,6 +145,15 @@ standalone_pvc_preserve() {
             '{outcomes:[{state:"recording_debt",reason:"writeback helper failed; no recording claimed",observations:$observations[0]}],transport_records:[]}' > "$writeback"
         echo 'standalone-pvc: write-back recording debt remains; staged claim preservation is independent' >&2
     fi
+    if declare -F run_summary_note >/dev/null; then
+        local debt
+        while IFS= read -r debt; do
+            run_summary_note "$debt"
+        done < <(jq -r '.outcomes[] |
+            select(.state == "recording_debt" and .observation.affected_claims_complete == false) |
+            .observation as $claim | $claim.rendered_roster_refusals[]? |
+            "standalone PVC write-back deferred for \($claim.namespace)/\($claim.claim) with unreadable rendered instance \(.instance)"' "$writeback")
+    fi
     if declare -F run_summary_json_file >/dev/null; then
         local all="$APPLY_DIR/standalone-pvc-all.json"
         if jq -s 'add' "$APPLY_DIR"/standalone-pvc-*.receipt.json > "$all"; then

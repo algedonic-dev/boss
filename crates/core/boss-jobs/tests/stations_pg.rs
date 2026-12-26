@@ -1179,6 +1179,51 @@ async fn a_linked_publication_waits_for_a_station_write_in_flight() {
         .expect("the pair is judged with the sidecar in its tree");
 }
 
+/// An authored publish waits for a station write in flight too (backlog
+/// 2e49ef93), so two rows that each fit a pool alone cannot both land and
+/// overdraw it: the second is judged beside the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authored_publication_is_judged_beside_the_station_write_in_flight() {
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    registry
+        .create_draft(spec("authored"), &author(), now)
+        .await
+        .unwrap();
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO stations (name, version, status, title, kind, predicate)
+         VALUES ('sidecar', 1, 'active', 'Sidecar', 'group',
+                 '{\"tags_any\": [\"station:sidecar\"]}')",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let landing = async {
+        lock_waiters(&db, "stations", "ShareRowExclusiveLock", 1).await;
+        other.commit().await.unwrap();
+    };
+    let who = author();
+    let judge = |before: &[StationSpec], after: &[StationSpec]| {
+        let beside = |tree: &[StationSpec]| tree.iter().any(|row| row.name == "sidecar");
+        if beside(before) && beside(after) {
+            Err("judged beside the row in flight".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let publishing = registry.publish_draft_judged("authored", None, &who, now, &judge);
+    let (published, ()) = tokio::join!(publishing, landing);
+    let refused = published.unwrap_err();
+    assert!(
+        matches!(&refused, StationError::Conflict(why)
+            if why.contains("judged beside the row in flight")),
+        "{refused}"
+    );
+    assert!(registry.get_active("authored").await.is_err());
+}
+
 /// An equipment row's automaton and bays survive the Pg adapter, and
 /// the table refuses what the viability lint refuses even to a write
 /// that never passes a door (item 0a78f8f8, register entry

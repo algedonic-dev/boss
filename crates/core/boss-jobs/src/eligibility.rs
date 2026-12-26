@@ -47,6 +47,21 @@ pub(crate) const WORKFLOW_KEY: &str = "eligibility";
 /// one step `not-the-reviewer` may be declared on.
 pub(crate) const RELEASE_STEP: &str = "release";
 
+/// Whether a CHANGES repair is barred from the actor known by `names`: one
+/// of its `reviewers` is the seat that asked for it (efe5454e). The claim
+/// door asks this of the holder and the station pull of the puller, so a
+/// pull never offers a repair the door would refuse (review 96385ebe).
+pub fn asked_for_this_repair<'a>(
+    reviewers: &[String],
+    names: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    names.into_iter().any(|name| {
+        reviewers
+            .iter()
+            .any(|reviewer| name.eq_ignore_ascii_case(reviewer))
+    })
+}
+
 /// Record predicates that the workflow can declare and the doors enforce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -205,6 +220,13 @@ pub fn is_review(step: &Step) -> bool {
             .get(crate::agent_spec::PROFILE_KEY)
             .and_then(Value::as_str)
             == Some(REVIEWER)
+}
+
+/// Is `step`, of a packet of kind `workflow`, a review of a car: held, or
+/// landed? One reading for the assignments page, which says whether the
+/// viewer may take it, and the door a stranded one goes back through.
+pub fn is_car_review(workflow: &str, step: &Step) -> bool {
+    workflow == crate::regions::CAR_KIND && is_review(step)
 }
 
 /// PURE: the `not-latest-editor` predicate for `step` on `job`, held by the

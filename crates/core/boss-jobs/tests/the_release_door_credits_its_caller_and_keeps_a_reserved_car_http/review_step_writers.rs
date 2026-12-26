@@ -376,7 +376,10 @@ async fn a_retirement_still_lifts_its_hold_and_puts_it_back() {
 #[tokio::test]
 async fn a_held_review_is_still_handed_back_and_a_released_one_completed() {
     let (app, jobs) = app();
-    let (car, run) = held_car(&jobs, 3070, json!({"operator_stop": true})).await;
+    // Its verdict is of an earlier head: one that stands at this head is kept
+    // (backlog d13c6642, step_release_keeps_the_verdict.rs).
+    let mark = json!({"operator_stop": true, "hold_sha": H2});
+    let (car, run) = held_car(&jobs, 3070, mark).await;
     let body = json!({"agent_run": null, "released": {"from_run": run.to_string(), "at": NOW},
                       "auto_release": {"outcome": "refused", "at": NOW}});
     let md = lands(&app, &jobs, "agent-claude", car, body).await;

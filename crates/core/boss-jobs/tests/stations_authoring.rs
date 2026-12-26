@@ -32,7 +32,11 @@ use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
 use boss_jobs::agents::{AgentsRegistry, AutomationActor, InMemoryAgents};
 use boss_jobs::http::{JobsApiState, router};
+use boss_jobs::pools::{InMemoryPools, PoolRegistry};
+use boss_jobs::registry::WorkflowStatus;
+use boss_jobs::resources::Quantity;
 use boss_jobs::station_queue::StationPredicate;
+use boss_jobs::stations::StationMode;
 use boss_jobs::{
     InMemoryJobs, InMemoryStations, StationKind, StationRegistry, StationSpec, WorkflowRegistry,
 };
@@ -63,6 +67,150 @@ fn user_header(id: &str, role: &str) -> String {
 fn now() -> chrono::DateTime<chrono::Utc> {
     use chrono::TimeZone;
     chrono::Utc.with_ymd_and_hms(2026, 8, 13, 12, 0, 0).unwrap()
+}
+
+#[tokio::test]
+async fn factory_seat_authoring_uses_workflow_controls() {
+    let (app, _) = app();
+    let exact = format!("/api/factory-seats/drafts/1/{}", "0".repeat(64));
+    for (method, path, actor, role, expected) in [
+        (
+            "POST",
+            "/api/factory-seats/drafts".to_string(),
+            "reader",
+            "reader",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("{exact}/publish"),
+            "ceo",
+            "ceo",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("{exact}/publish"),
+            "publisher",
+            "publisher",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "GET",
+            exact.clone(),
+            "reporter",
+            "reporter",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            exact,
+            "publisher",
+            "publisher",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "POST",
+            "/api/factory-seats/drafts".to_string(),
+            "ceo",
+            "ceo",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "GET",
+            "/api/factory-seats/drafts/1/typo".to_string(),
+            "ceo",
+            "ceo",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "GET",
+            "/api/factory-seats/drafts/invalid/typo".to_string(),
+            "reporter",
+            "reporter",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/api/factory-seats/drafts/0/typo".to_string(),
+            "ceo",
+            "ceo",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let case = format!("{method} {path} as {role}");
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-boss-user", user_header(actor, role))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{case}");
+    }
+}
+
+/// A published revision names live executor bindings, so workflow Read, which
+/// a guest holds, is not enough: who may read a seat draft may read it (review
+/// d6bcbb64 F1). A malformed revision is answered only behind that.
+#[tokio::test]
+async fn a_published_factory_seat_revision_is_read_by_who_may_read_a_draft() {
+    let (app, _) = app();
+    for (path, role, expected) in [
+        ("published", "reporter", StatusCode::FORBIDDEN),
+        ("published/1", "reporter", StatusCode::FORBIDDEN),
+        ("published/typo", "reporter", StatusCode::FORBIDDEN),
+        ("published", "publisher", StatusCode::SERVICE_UNAVAILABLE),
+        ("published/1", "publisher", StatusCode::SERVICE_UNAVAILABLE),
+        ("published/0", "publisher", StatusCode::BAD_REQUEST),
+        ("published/typo", "publisher", StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::builder()
+            .uri(format!("/api/factory-seats/{path}"))
+            .header("x-boss-user", user_header(role, role))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "GET {path} as {role}");
+        if expected == StatusCode::FORBIDDEN {
+            let said = response.into_body().collect().await.unwrap().to_bytes();
+            let said = String::from_utf8_lossy(&said);
+            assert!(
+                said.contains("live executor bindings") && !said.contains("unpublished"),
+                "{said}"
+            );
+        }
+    }
+}
+
+/// The publish body names an approval or nothing, and is read only once the
+/// caller holds publish (1bd241ef Q1, 37e71bb1).
+#[tokio::test]
+async fn a_factory_seat_publish_names_an_approval_or_nothing() {
+    let (app, _) = app();
+    let path = format!("/api/factory-seats/drafts/1/{}/publish", "0".repeat(64));
+    let approval = r#"{"approval":"00000000-0000-0000-0000-000000000001"}"#;
+    for (role, body, expected) in [
+        ("publisher", "", StatusCode::SERVICE_UNAVAILABLE),
+        ("publisher", approval, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            "publisher",
+            r#"{"approval":"typo"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("publisher", r#"{"aproval":null}"#, StatusCode::BAD_REQUEST),
+        ("ceo", r#"{"approval":"typo"}"#, StatusCode::FORBIDDEN),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("x-boss-user", user_header(role, role))
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{role}: {body}");
+    }
 }
 
 /// A viable draft: an ordinary shared batch queue.
@@ -97,22 +245,19 @@ fn unviable_draft(name: &str) -> StationSpec {
 }
 
 fn app() -> (axum::Router, Arc<InMemoryStations>) {
-    let (app, stations, _, _) = app_with_registries();
+    let (app, stations, _) = app_with_registries(InMemoryJobs::new());
     (app, stations)
 }
 
 /// The app, with the automations registry the publish door reads an
 /// equipment station's automaton against (backlog d0cf2cdc) handed back,
 /// so a test can declare the rows it holds. Empty until a test does.
-fn app_with_registries() -> (
-    axum::Router,
-    Arc<InMemoryStations>,
-    Arc<InMemoryJobs>,
-    Arc<InMemoryAgents>,
-) {
+fn app_with_registries(
+    jobs: InMemoryJobs,
+) -> (axum::Router, Arc<InMemoryStations>, Arc<InMemoryAgents>) {
     let agents = Arc::new(InMemoryAgents::new());
     let stations = Arc::new(InMemoryStations::new().with_automations(agents.clone()));
-    let jobs = Arc::new(InMemoryJobs::new());
+    let jobs = Arc::new(jobs);
     let policy: Arc<dyn PolicyClient> = Arc::new(
         FakePolicyClient::builder()
             // The author: may redraw the network.
@@ -120,6 +265,25 @@ fn app_with_registries() -> (
             .allow("ceo", Action::Read, Resource::workflow(), Scope::All)
             .allow("ceo", Action::Update, Resource::workflow(), Scope::All)
             .allow("ceo", Action::Read, Resource::job(), Scope::All)
+            .allow("ceo", Action::Read, Resource::pool(), Scope::All)
+            .allow(
+                "station-author",
+                Action::Create,
+                Resource::workflow(),
+                Scope::All,
+            )
+            .allow(
+                "station-author",
+                Action::Read,
+                Resource::workflow(),
+                Scope::All,
+            )
+            .allow(
+                "publisher",
+                Action::Publish,
+                Resource::workflow(),
+                Scope::All,
+            )
             // The reader: may see every queue, may redraw none.
             .allow("reporter", Action::Read, Resource::job(), Scope::All)
             .allow("reporter", Action::Read, Resource::workflow(), Scope::All)
@@ -138,7 +302,7 @@ fn app_with_registries() -> (
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    (router(state), stations, jobs, agents)
+    (router(state), stations, agents)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -230,6 +394,43 @@ async fn a_station_authored_at_run_time_serves_its_queue_without_a_deploy() {
 
     let (status, queue) = send(&app, get("/api/stations/new-desk/queue", "ceo")).await;
     assert_eq!(status, StatusCode::OK, "the new station evaluates: {queue}");
+}
+
+#[tokio::test]
+async fn the_versioned_publish_route_binds_the_actor_and_keeps_station_write_policy() {
+    let (app, stations) = app();
+    let name = "versioned-desk";
+    // The route replaces a live station and never makes one (2e49ef93).
+    let owner = boss_core::actor::ActorId::human("emp-other");
+    stations
+        .create_draft(viable_draft(name), &owner, now())
+        .await
+        .unwrap();
+    let live = stations.publish(name, &owner, now()).await.unwrap();
+    let foreign = stations
+        .create_draft(viable_draft(name), &owner, now())
+        .await
+        .unwrap();
+    let foreign_path = format!("/api/stations/{name}/versions/{}/publish", foreign.version);
+    let (status, _) = send(&app, post(&foreign_path, "ceo", None)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, saved) = send(
+        &app,
+        post("/api/stations", "ceo", Some(&viable_draft(name))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let version = saved["version"].as_i64().unwrap();
+    let path = format!("/api/stations/{name}/versions/{version}/publish");
+    let (status, _) = send(&app, post(&path, "reporter", None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(stations.get_active(name).await.unwrap(), live);
+
+    let (status, row) = send(&app, post(&path, "ceo", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["version"], version);
+    assert_eq!(row["status"], "active");
 }
 
 #[tokio::test]
@@ -405,8 +606,11 @@ async fn publish_refuses_a_feed_into_a_station_with_no_limit_and_writes_nothing(
     let mut constraint = placed("constraint");
     constraint.status = boss_jobs::registry::WorkflowStatus::Active;
     stations.seed(constraint.clone()).unwrap();
+    // Under the constraint: a second parentless station is a second root,
+    // which this door refuses since backlog 2e49ef93.
     let desk = StationSpec {
         feeds: vec!["constraint".into()],
+        parent: constraint.id.clone(),
         ..placed("desk")
     };
 
@@ -479,7 +683,7 @@ fn equipment_draft(name: &str, automaton: &str) -> StationSpec {
 /// publishes as before.
 #[tokio::test]
 async fn publish_refuses_an_equipment_automaton_that_is_not_a_registered_automation() {
-    let (app, stations, _, agents) = app_with_registries();
+    let (app, stations, agents) = app_with_registries(InMemoryJobs::new());
     let actor = boss_core::actor::ActorId::Automation("platform-workflow-seed".into());
     agents
         .declare_automations(
@@ -561,6 +765,190 @@ async fn a_viable_spec_dry_runs_clean() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(dry["ok"], true);
     assert_eq!(dry["problems"].as_array().unwrap().len(), 0);
+    assert!(dry.get("tree_preview").is_none(), "{dry}");
+}
+
+/// A company of two desks, each holding 2 of a pool of 5, and one pool
+/// that is a provider's credit. Hands back the live `desk` row.
+async fn two_desks_sharing_a_pool() -> (axum::Router, Arc<InMemoryStations>, StationSpec) {
+    let pools = Arc::new(InMemoryPools::default());
+    pools
+        .publish_declared(
+            serde_json::from_value(serde_json::json!({
+                "name": "robots:fixture", "version": 1, "status": "active",
+                "unit": "slot", "kind": "flow",
+                "capacity": {"state": "configured", "amount": "5"},
+                "created_at": now(),
+            }))
+            .unwrap(),
+            &boss_core::actor::ActorId::automation("station-preview-fixture"),
+            now(),
+        )
+        .await
+        .unwrap();
+
+    pools
+        .publish_declared(
+            serde_json::from_value(serde_json::json!({
+                "name": "credits:fixture", "version": 1, "status": "active",
+                "unit": "USD", "kind": "stock", "shape": "stock",
+                "capacity": {"state": "configured", "amount": "200"},
+                "provider_grant": {
+                    "account": "account:example:api", "basis": "one billing cycle",
+                    "granted_at": "2026-08-01T00:00:00Z",
+                    "expires_at": "2026-09-01T00:00:00Z",
+                    "evidence": "the provider's billing page",
+                },
+            }))
+            .unwrap(),
+            &boss_core::actor::ActorId::automation("station-preview-fixture"),
+            now(),
+        )
+        .await
+        .unwrap();
+
+    let (app, stations, _) = app_with_registries(InMemoryJobs::new().with_resource_pools(pools));
+    let root_id = "4e708191-8909-4ceb-863f-16a891b67695";
+    let mut root = viable_draft("company");
+    root.id = Some(root_id.into());
+    root.mode = Some(StationMode::Standing);
+    root.status = WorkflowStatus::Active;
+    stations.seed(root).unwrap();
+
+    let mut desk = viable_draft("desk");
+    desk.id = Some("ff3884b7-0192-42b3-a8ff-9b74eb855b96".into());
+    desk.mode = Some(StationMode::Standing);
+    desk.parent = Some(root_id.into());
+    desk.status = WorkflowStatus::Active;
+    desk.allocation
+        .insert("robots:fixture".into(), Quantity::parse("2").unwrap());
+    stations.seed(desk.clone()).unwrap();
+    let mut sibling = desk.clone();
+    sibling.name = "sibling".into();
+    sibling.id = Some("095645c3-4d41-4237-b8ab-ee5297836cca".into());
+    stations.seed(sibling).unwrap();
+    (app, stations, desk)
+}
+
+/// Backlog 2e49ef93; review 808d9201 F2. The preview said `ok: false` and
+/// this door published the row anyway: it ran the row's own lint and never
+/// the tree check the seed runs.
+#[tokio::test]
+async fn publish_refuses_a_draft_that_breaks_the_station_tree_and_the_incumbent_keeps_serving() {
+    let (app, stations, live) = two_desks_sharing_a_pool().await;
+    for (pool, amount, says) in [
+        ("robots:fixture", "4", "hold 6 of `robots:fixture` together"),
+        ("credits:fixture", "1", "reserves pool `credits:fixture`"),
+        ("robots:undeclared", "1", "no active pool row declares"),
+    ] {
+        let mut draft = live.clone();
+        draft.status = WorkflowStatus::Draft;
+        draft
+            .allocation
+            .insert(pool.into(), Quantity::parse(amount).unwrap());
+        let (status, _) = send(&app, post("/api/stations", "ceo", Some(&draft))).await;
+        assert_eq!(status, StatusCode::CREATED, "a draft may be saved unviable");
+        let facts = stations.recorded_events().len();
+        let res = app
+            .clone()
+            .oneshot(post("/api/stations/desk/publish", "ceo", None))
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let said = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::CONFLICT, "{pool}: {said}");
+        assert!(said.contains(says), "{pool}: {said}");
+        assert_eq!(stations.get_active("desk").await.unwrap(), live, "{pool}");
+        assert_eq!(stations.recorded_events().len(), facts, "{pool}: no fact");
+    }
+
+    let mut draft = live.clone();
+    draft
+        .allocation
+        .insert("robots:fixture".into(), Quantity::parse("3").unwrap());
+    let (status, _) = send(&app, post("/api/stations", "ceo", Some(&draft))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, row) = send(&app, post("/api/stations/desk/publish", "ceo", None)).await;
+    assert_eq!(status, StatusCode::OK, "a share the pool can hold: {row}");
+    assert_eq!(row["allocation"]["robots:fixture"], "3");
+}
+
+/// A failure the live tree already holds is not this publish's to answer
+/// for: refusing on it would make every station unpublishable, the one
+/// that repairs it included.
+#[tokio::test]
+async fn publish_answers_only_for_the_tree_failures_it_adds() {
+    let (app, stations, live) = two_desks_sharing_a_pool().await;
+    let mut orphan = live.clone();
+    orphan.name = "orphan".into();
+    orphan.id = Some("0b1d8a36-1f5c-4a36-9c5e-6d8f0f3f2a11".into());
+    orphan.parent = Some("6b1b3a52-93b2-4d57-8a94-0d6f8c3a7b22".into());
+    orphan.allocation.clear();
+    stations.seed(orphan).unwrap();
+
+    let mut draft = live.clone();
+    draft.title = "Renamed beside a broken row".into();
+    let (status, _) = send(&app, post("/api/stations", "ceo", Some(&draft))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, row) = send(&app, post("/api/stations/desk/publish", "ceo", None)).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["title"], "Renamed beside a broken row");
+}
+
+#[tokio::test]
+async fn preview_checks_sibling_allocations_with_the_candidate_in_place_of_its_incumbent() {
+    let (app, stations, mut desk) = two_desks_sharing_a_pool().await;
+
+    desk.status = WorkflowStatus::Draft;
+    desk.version += 1;
+    for (amount, ok) in [("3", true), ("4", false)] {
+        desk.allocation
+            .insert("robots:fixture".into(), Quantity::parse(amount).unwrap());
+        let (status, dry) = send(&app, post("/api/stations/_validate", "ceo", Some(&desk))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dry["ok"], true, "{dry}");
+        let tree = &dry["tree_preview"];
+        assert_eq!(tree["ok"], ok, "{dry}");
+        let problems = tree["problems"].as_array().unwrap();
+        if ok {
+            assert!(problems.is_empty(), "{dry}");
+        } else {
+            let [problem] = problems.as_slice() else {
+                panic!("expected one allocation problem: {dry}");
+            };
+            let message = problem.as_str().unwrap();
+            assert!(
+                message.contains("`desk`")
+                    && message.contains("`sibling`")
+                    && message.contains("hold 6 of `robots:fixture` together")
+                    && message.contains("more than the 5 capacity"),
+                "{message}"
+            );
+        }
+    }
+    let versions = stations.list_versions("desk").await.unwrap();
+    assert_eq!(versions.len(), 1, "a preview writes no draft or version");
+    assert_eq!(
+        versions[0].allocation["robots:fixture"],
+        Quantity::parse("2").unwrap()
+    );
+
+    let (status, dry) = send(
+        &app,
+        post("/api/stations/_validate", "station-author", Some(&desk)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(
+        dry["tree_preview"],
+        serde_json::json!({
+            "ok": null,
+            "unavailable": "station tree preview requires read access to the active station and pool registries",
+        }),
+        "{dry}"
+    );
 }
 
 #[tokio::test]

@@ -61,9 +61,12 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crate::session_window;
+
+mod seat_parity;
 
 /// The factory: the actor infra/dev/factory-loop.sh supervises, its
 /// `FACTORY_SESSION_ACTOR` default (a test holds the two equal).
@@ -108,6 +111,18 @@ pub enum Cmd {
 
 #[derive(clap::Subcommand)]
 pub enum FactoryAction {
+    /// Compare the legacy seat file with the exact saved draft identified by its receipt.
+    CompareSeats {
+        /// Revision number on the saved draft's receipt.
+        #[arg(long)]
+        revision: NonZeroU64,
+        /// SHA-256 digest on the saved draft's receipt.
+        #[arg(long)]
+        digest: String,
+        /// Legacy seat file, relative to the current checkout by default.
+        #[arg(long, default_value = "infra/dev/seats.tsv")]
+        seats_file: PathBuf,
+    },
     /// Restart a stalled factory: exactly one bounded act, recorded.
     /// The supervised loop running is left alone; an interactive codex
     /// idle at its prompt is woken with a labelled peer message (a busy
@@ -144,6 +159,14 @@ pub enum PeerAction {
 
 pub async fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Factory {
+            action:
+                FactoryAction::CompareSeats {
+                    revision,
+                    digest,
+                    seats_file,
+                },
+        } => seat_parity::compare_saved_draft(revision, &digest, &seats_file).await,
         Cmd::Factory {
             action: FactoryAction::Restart { why, why_file },
         } => {
@@ -1118,6 +1141,16 @@ mod tests {
         assert_eq!(v["helper_exit"], 0);
         assert_eq!(v["helper_stderr"], "");
         assert!(!v.to_string().contains("Read your orders"), "{v}");
+    }
+
+    #[test]
+    fn factory_seat_parity_requires_an_exact_saved_revision() {
+        let command = ["boss", "factory", "compare-seats", "--revision", "1"];
+        let digest = "a".repeat(64);
+        assert!(crate::Cli::try_parse_from(command).is_err());
+        assert!(
+            crate::Cli::try_parse_from(command.into_iter().chain(["--digest", &digest])).is_ok()
+        );
     }
 
     #[test]

@@ -101,7 +101,7 @@ fn preflight_crate_pins(changed_path: &str, implied_crates: &str) -> String {
         .unwrap_or_else(|e| panic!("infra/gate.sh: {e}"));
     let mut script: String = gate
         .lines()
-        .filter(|l| l.starts_with("CRATE_PIN_"))
+        .filter(|l| l.starts_with("CRATE_PIN_") || l.starts_with("TREE_WIDE_FILE_PATTERN="))
         .map(|l| format!("{l}\n"))
         .collect();
     for name in [
@@ -109,6 +109,8 @@ fn preflight_crate_pins(changed_path: &str, implied_crates: &str) -> String {
         "tree_wide_target",
         "src_pin_records",
         "crate_pins",
+        "file_input_scan",
+        "start_source_pin_crates",
     ] {
         script.push_str(&gate_function(&gate, name));
     }
@@ -167,26 +169,51 @@ fn a_renderer_change_runs_every_profiles_bounded_start_check_in_the_preflight() 
 }
 
 #[test]
-fn a_shared_execution_inputs_change_runs_every_profiles_bounded_start_check() {
-    const SHARED_INPUT: &str = "crates/core/boss-jobs/src/execution_inputs.rs";
-    let shared_only = preflight_crate_pins(SHARED_INPUT, "boss-jobs");
-    let shared_and_cli = preflight_crate_pins(SHARED_INPUT, "boss-cli\nboss-jobs");
+fn shared_start_sources_select_the_cli_pins_without_dropping_implied_crates() {
+    let shared_sources = [
+        ("crates/core/boss-jobs/src/execution_inputs.rs", "boss-jobs"),
+        ("crates/core/boss-jobs/src/probe.rs", "boss-jobs"),
+        ("crates/core/boss-testing/src/test_db.rs", "boss-testing"),
+        ("crates/core/boss-testing/src/scratch.rs", "boss-testing"),
+        ("CLAUDE.md", ""),
+    ];
+    let second_crate = "boss-dispatcher-handlers";
+    let second_path = "crates/core/boss-dispatcher-handlers/src/lib.rs";
+    let second_pins = preflight_crate_pins(second_path, second_crate);
+    assert!(
+        !second_pins.trim().is_empty(),
+        "{second_crate} declares pins"
+    );
+    let mut missing = Vec::new();
+    for (path, owning_crate) in shared_sources {
+        assert!(repo_root().join(path).is_file(), "source moved: {path}");
+        let changed = format!("{path}\n{second_path}");
+        let implied = format!("{owning_crate}\n{second_crate}");
+        let selected = preflight_crate_pins(&changed, &implied);
+        let with_cli = preflight_crate_pins(&changed, &format!("{implied}\nboss-cli"));
+        for (name, pins) in [("selected", &selected), ("already implied", &with_cli)] {
+            for pin in second_pins.lines() {
+                assert_eq!(
+                    pins.lines().filter(|line| *line == pin).count(),
+                    1,
+                    "{path} ({name}) must retain {pin}:\n{pins}"
+                );
+            }
+            for (_, check) in PAIRS.iter().filter(|(path, _)| path.ends_with("-rules.md")) {
+                let pin = format!("boss-cli bin:boss {check}");
+                if pins.lines().filter(|line| *line == pin).count() != 1 {
+                    missing.push(format!("{path} ({name}) must select {pin} exactly once"));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
     let unrelated_jobs = preflight_crate_pins("crates/core/boss-jobs/src/lib.rs", "boss-jobs");
     for (_, check) in PAIRS
         .iter()
         .filter(|(input, _)| input.ends_with("-rules.md"))
     {
         let want = format!("boss-cli bin:boss {check}");
-        assert_eq!(
-            shared_only.lines().filter(|line| *line == want).count(),
-            1,
-            "{SHARED_INPUT} must run {check} in preflight:\n{shared_only}"
-        );
-        assert_eq!(
-            shared_and_cli.lines().filter(|line| *line == want).count(),
-            1,
-            "{SHARED_INPUT} and a boss-cli edit must run {check} once:\n{shared_and_cli}"
-        );
         assert!(
             !unrelated_jobs.lines().any(|line| line == want),
             "an unrelated boss-jobs change selected {check}:\n{unrelated_jobs}"

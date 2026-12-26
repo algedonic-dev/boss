@@ -542,7 +542,7 @@ pub fn alarm_body(o: &Overdue, owner: &str, now: DateTime<Utc>, rule: &str) -> J
         ),
         "subject": {"subject_kind": "custom", "id": o.packet},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -1190,7 +1190,7 @@ mod tests {
         .late[0];
         let body = alarm_body(o, "emp-owner", at(NOW), "r");
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         let m = &body["metadata"];
         assert_eq!(m[STEP_KEY], "931c3bfe-e483-post");

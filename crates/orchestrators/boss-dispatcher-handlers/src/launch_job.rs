@@ -55,6 +55,31 @@ pub(crate) const TTL_SECONDS: u64 = 300;
 // leaves nothing to read): held at compile time.
 const _: () = assert!(TTL_SECONDS > 0 && TTL_SECONDS <= 600);
 
+/// Where a launched agent leaves its last message, inside its own workspace.
+pub const LAST_MESSAGE: &str = "/workspace/artifacts/last-message.txt";
+
+/// A harness row's argv template filled for one launch. The launcher makes
+/// its command with this and the launch admission judges a requested command
+/// against it (launch_group/inputs.rs), so what a launcher runs and what the
+/// admission lets through are one definition (review 0a90b3ca A2, 68e53553).
+pub fn fill_argv(
+    template: &[String],
+    model: &str,
+    effort: &str,
+    sandbox: &str,
+    last_message: &str,
+) -> Vec<String> {
+    template
+        .iter()
+        .map(|word| {
+            word.replace("{model}", model)
+                .replace("{effort}", effort)
+                .replace("{sandbox}", sandbox)
+                .replace("{last_message}", last_message)
+        })
+        .collect()
+}
+
 /// Where the harness login is mounted, read-only.
 pub(crate) const LOGIN_MOUNT: &str = "/harness/login";
 
@@ -81,6 +106,15 @@ const SCRATCH_VOLUMES: [(&str, &str); 1] = [("agent-tmp", "2Gi")];
 /// cannot garbage-collect original evidence before a trusted archive ack.
 pub(crate) fn workspace_name(run_id: &str) -> String {
     format!("agent-evidence-{run_id}")
+}
+/// Where the Pods of the Job with this uid are listed, by the label its
+/// controller sets on them. Two are asked for, because a second is already a
+/// refusal. The caller has judged `job_uid`: it goes into the query as it is.
+pub fn pods_path(job_uid: &str) -> String {
+    format!(
+        "/api/v1/namespaces/{NAMESPACE}/pods\
+         ?labelSelector=batch.kubernetes.io%2Fcontroller-uid%3D{job_uid}&limit=2"
+    )
 }
 
 pub(crate) fn workspace_manifest(spec: &Spec) -> Value {

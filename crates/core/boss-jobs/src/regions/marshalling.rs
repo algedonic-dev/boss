@@ -43,15 +43,21 @@ pub(super) fn not_draining(station: &StationReading) -> bool {
 }
 
 /// ONE QUALIFIED WAIT: a step standing at a station, waiting on its
-/// named owner, inside the bound its packet's pinned protocol declares.
+/// named owner, inside the bound its packet's pinned protocol declares —
+/// or a packet whose recorded block names a packet still open (backlog
+/// 59dfc67e).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OwnedWait {
     /// `design-doc “title” step answer`, the packet by protocol + title.
     pub what: String,
-    /// The assignee, else `role <code>`.
+    /// The assignee, else `role <code>`; for a block, the open packet it
+    /// is blocked by, with the block's why.
     pub owner: String,
     /// When the declared bound runs out: the next check this wait owes.
-    pub due: Instant,
+    /// `None` for a block: no bound of this station's ends it — the
+    /// blocker's close (or step) does, and `jobs.clear_waiting` clears
+    /// it then — and the blocker is judged at its own station.
+    pub due: Option<Instant>,
 }
 
 /// How a step names its packet in a sentence: protocol, title, step.
@@ -141,18 +147,105 @@ fn owned_wait(
             bands::duration_text((now - since).num_minutes().max(0))
         ));
     }
-    Ok(OwnedWait { what, owner, due })
+    Ok(OwnedWait {
+        what,
+        owner,
+        due: Some(due),
+    })
 }
 
-/// IS THIS MEMBER A QUALIFIED WAIT? Every step that put it at the
-/// station must be one; a member none of whose steps was read is not —
-/// nothing names who it waits on.
+/// The longest piece of a block's why a station's sentence carries: a
+/// why may run to [`crate::block::WHY_MAX_CHARS`], and a header naming
+/// three packets must stay readable. The packet holds the whole of it.
+const WHY_SHOWN: usize = 160;
+
+/// THE BLOCK `job` CARRIES, AS THIS READ FINDS IT (backlog 59dfc67e):
+/// `None` when it waits on nothing. `open` is the caller's own read of
+/// every open packet, with steps — the read the stations were built from
+/// — so the blocker is open exactly when that read holds it. A blocker it
+/// does not hold (closed, never a packet, outside the caller's scope) is
+/// not found open, and the block is no wait: nothing is concluded from an
+/// absence but that the wait is unproven, which stays red.
+pub(crate) fn packet_block(job: &Job, open: &[(Job, Vec<Step>)]) -> Option<PacketBlock> {
+    let edge = crate::block::waits_on(&job.metadata)?;
+    let on = crate::block::describe(&job.metadata).unwrap_or_else(|| edge.to_string());
+    let why = job
+        .metadata
+        .get(crate::block::WAITING_ON_WHY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|why| !why.is_empty())
+        .map(str::to_string);
+    // The edge is a full id, or the 8+ character prefix a hand-writer
+    // used (crate::block::WAITING_ON); a shorter one names nothing.
+    let found: Vec<&(Job, Vec<Step>)> = if edge.chars().count() < 8 {
+        Vec::new()
+    } else {
+        open.iter()
+            .filter(|(blocker, _)| blocker.id.to_string().starts_with(edge))
+            .collect()
+    };
+    let blocker = match found.as_slice() {
+        [(blocker, steps)] => {
+            let name = format!("{} “{}”", blocker.kind, blocker.title);
+            match crate::block::waits_on_step(&job.metadata) {
+                Some(slug)
+                    if steps.iter().any(|s| {
+                        s.spec_slug.as_deref() == Some(slug)
+                            && matches!(s.status, StepStatus::Completed | StepStatus::Skipped)
+                    }) =>
+                {
+                    Err(format!(
+                        "blocked by {on}, whose step {slug} is done, so the block holds nothing and still stops dispatch"
+                    ))
+                }
+                _ => Ok(name),
+            }
+        }
+        [] => Err(format!(
+            "blocked by {on}, which is not an open packet this read holds — closed or unknown — so the block holds nothing and still stops dispatch"
+        )),
+        _ => Err(format!(
+            "blocked by {on}, which names {} open packets, so it names none",
+            found.len()
+        )),
+    };
+    Some(PacketBlock {
+        what: format!("{} “{}”", job.kind, job.title),
+        on,
+        why,
+        blocker,
+    })
+}
+
+/// IS THIS MEMBER A QUALIFIED WAIT? A member carrying a recorded block is
+/// judged on the block alone (backlog 59dfc67e); otherwise every step
+/// that put it at the station must be one, and a member none of whose
+/// steps was read is not — nothing names who it waits on.
 pub(super) fn member_wait(
     station: &StationReading,
     member: &str,
     protocols: Option<&PinnedProtocols>,
     now: Instant,
 ) -> Result<Vec<OwnedWait>, Vec<String>> {
+    // A RECORDED BLOCK IS READ FIRST (backlog 59dfc67e): dispatch passes
+    // over a blocked packet, so its steps' owners owe it nothing while the
+    // block stands. A block on a packet still open is the wait, naming
+    // it; a block that holds nothing still stops dispatch, so it is the
+    // reason this member is not draining, whatever its steps say.
+    if let Some(block) = station.blocked.get(member) {
+        return match &block.blocker {
+            Ok(blocker) => Ok(vec![OwnedWait {
+                what: block.what.clone(),
+                owner: match &block.why {
+                    Some(why) => format!("open packet {blocker} ({}): {}", block.on, shown(why)),
+                    None => format!("open packet {blocker} ({})", block.on),
+                },
+                due: None,
+            }]),
+            Err(why) => Err(vec![format!("{}: {why}", block.what)]),
+        };
+    }
     let steps: Vec<&StandingStep> = station
         .standing
         .iter()
@@ -207,21 +300,33 @@ pub(super) fn capped(items: &[String]) -> String {
     out.join("; ")
 }
 
+/// A block's why as a station's sentence carries it: the first
+/// [`WHY_SHOWN`] characters, and an ellipsis when there is more.
+fn shown(why: &str) -> String {
+    if why.chars().count() > WHY_SHOWN {
+        format!("{}…", why.chars().take(WHY_SHOWN).collect::<String>())
+    } else {
+        why.to_string()
+    }
+}
+
 /// The waits, as a sentence: who each is on and when its bound runs out,
-/// the soonest first — that is the next check the station owes.
+/// the soonest first — that is the next check the station owes — then
+/// the blocks, which no bound of this station's ends (backlog 59dfc67e).
 pub(super) fn waits_text(waits: &[OwnedWait]) -> String {
     let mut waits = waits.to_vec();
-    waits.sort_by_key(|w| w.due);
+    waits.sort_by_key(|w| (w.due.is_none(), w.due));
     capped(
         &waits
             .iter()
-            .map(|w| {
-                format!(
+            .map(|w| match w.due {
+                Some(due) => format!(
                     "{}, owner {}, inside its bound until {}",
                     w.what,
                     w.owner,
-                    w.due.format("%Y-%m-%d %H:%M UTC")
-                )
+                    due.format("%Y-%m-%d %H:%M UTC")
+                ),
+                None => format!("{}, blocked by {}", w.what, w.owner),
             })
             .collect::<Vec<_>>(),
     )
@@ -253,8 +358,9 @@ fn served_sum(
 /// counted once each. The marshalling yard's grammar decides the
 /// state: a station holding work that nothing left in the window (not
 /// draining) is troubled — unless every step
-/// standing there waits on its named owner inside its declared bound,
-/// which is attention ([`station_wait`], backlog 6254e602); any station
+/// standing there waits on its named owner inside its declared bound, or
+/// its packet on the open packet it is blocked by, which is attention
+/// ([`station_wait`], backlogs 6254e602 and 59dfc67e); any station
 /// holding work that drains is clear. The trend is packets served per day, summed over the
 /// stations whose flow the reader folded, and unknown — naming the
 /// stations — when one of those is unknown ([`served_sum`]).
@@ -350,7 +456,7 @@ pub(super) fn marshalling(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
             None,
             String::new(),
             format!(
-                "nothing left in {}h, every step there waiting on its named owner inside its declared bound — {}",
+                "nothing left in {}h, every packet there waiting on its named owner inside its declared bound or on the open packet it is blocked by — {}",
                 w.hours,
                 owned.join(" · ")
             ),
@@ -498,6 +604,7 @@ mod tests {
                 flow_folded: false,
                 opened: [("p1".to_string(), t("2026-09-18T12:00:00Z"))].into(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
             StationReading {
                 name: "design-review".into(),
@@ -509,6 +616,7 @@ mod tests {
                 flow_folded: false,
                 opened: [("p2".to_string(), t("2026-09-19T06:00:00Z"))].into(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
             StationReading {
                 name: "my-watchlist".into(),
@@ -520,6 +628,7 @@ mod tests {
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
         ];
         let status = empty_status();
@@ -905,6 +1014,210 @@ mod tests {
             let q = third_of(&out);
             assert_eq!((q.stuck, q.waiting), (1, 1), "{q:?}");
         }
+    }
+
+    /// A packet carrying a recorded block on `on`, standing at a
+    /// station on a ready step with no declared bound — red by the
+    /// owner-and-bound arm alone.
+    fn blocked_member(title: &str, on: &Job, step: Option<&str>) -> (Job, StandingStep) {
+        let waiter = job(
+            "backlog-item",
+            title,
+            JobStatus::Open,
+            crate::block::block_patch(
+                &on.id.to_string(),
+                step,
+                "seats become registry rows first",
+                "agent-claude",
+                NOW,
+            ),
+        );
+        let standing = waiting(
+            &waiter.id.to_string(),
+            None,
+            Some("platform-admin"),
+            "2026-09-13T23:33:00Z",
+        );
+        (waiter, standing)
+    }
+
+    /// A station holding `members`, each judged against the `open` read.
+    fn quiet_blocked(
+        name: &str,
+        members: &[(Job, StandingStep)],
+        open: &[(Job, Vec<Step>)],
+    ) -> StationReading {
+        let mut station = quiet(name, members.iter().map(|(_, s)| s.clone()).collect());
+        station.blocked = members
+            .iter()
+            .filter_map(|(j, _)| Some((j.id.to_string(), packet_block(j, open)?)))
+            .collect();
+        station
+    }
+
+    /// BLOCKED BY AN OPEN PACKET IS A WAIT (backlog 59dfc67e). Measured
+    /// 2026-12-17: station:drafting read failed for days over its one
+    /// packet, 62f5c5ae, which carried a recorded block on 37e71bb1 —
+    /// and dispatch passes over a blocked packet, so nothing could have
+    /// served it and nobody owed it an act. Its step declares no bound, so
+    /// the owner-and-bound arm alone says red; a block on a packet still
+    /// open makes it a wait, the sentence names the blocker and the why,
+    /// and the station machine is idle, never failed.
+    #[test]
+    fn a_station_whose_only_packet_is_blocked_by_an_open_packet_reads_waiting_naming_it() {
+        let blocker = job(
+            "design-doc",
+            "Seats become registry rows",
+            JobStatus::Open,
+            json!({}),
+        );
+        let member = blocked_member("Rename the claude seat", &blocker, None);
+        let open = vec![
+            (blocker.clone(), Vec::new()),
+            (member.0.clone(), Vec::new()),
+        ];
+        let station = quiet_blocked("drafting", &[member], &open);
+        let out = judged(&[station], &pinned(None));
+        let m = by_name(&out, "marshalling");
+        assert_eq!(m.state, RegionState::Attention, "{}", m.why);
+        assert_eq!(
+            m.band.as_ref().unwrap().id,
+            bands::MARSHALLING_OWNED_WAIT.id
+        );
+        let id8: String = blocker.id.to_string().chars().take(8).collect();
+        for named in [
+            "drafting",
+            "Rename the claude seat",
+            "Seats become registry rows",
+            id8.as_str(),
+            "seats become registry rows first",
+        ] {
+            assert!(m.why.contains(named), "names {named:?}: {}", m.why);
+        }
+        let machine = machines_in(&out, "marshalling")
+            .iter()
+            .find(|machine| machine.id == "station:drafting")
+            .unwrap();
+        assert_eq!(machine.state, MachineState::Idle, "{}", machine.why);
+        assert!(
+            machine.why.contains("Seats become registry rows"),
+            "the machine names what it waits on: {}",
+            machine.why
+        );
+        let q = third_of(&out);
+        assert_eq!((q.stuck, q.waiting), (0, 1), "{q:?}");
+    }
+
+    /// A BLOCK THAT HOLDS NOTHING IS NO WAIT: on a packet the open read
+    /// does not hold (closed, or never one), or on a step of an open one
+    /// that is already done. It still stops dispatch, so the station is
+    /// red, saying so — and a step-level block whose step is not done
+    /// holds.
+    #[test]
+    fn a_block_on_a_closed_packet_or_a_done_step_stays_troubled() {
+        let blocker = job("design-doc", "Seats", JobStatus::Open, json!({}));
+        let gone = blocked_member("on a closed packet", &blocker, None);
+        let out = judged(&[quiet_blocked("drafting", &[gone], &[])], &pinned(None));
+        let m = by_name(&out, "marshalling");
+        assert_eq!(m.state, RegionState::Troubled, "{}", m.why);
+        assert!(
+            m.why.contains("not an open packet this read holds"),
+            "{}",
+            m.why
+        );
+        assert_eq!(
+            machine_state(&out, "marshalling", "station:drafting"),
+            MachineState::Failed
+        );
+        assert_eq!(third_of(&out).stuck, 1);
+
+        let on_step = blocked_member("on a step", &blocker, Some("merged"));
+        let done = vec![(
+            blocker.clone(),
+            vec![step(&blocker, "merged", StepStatus::Completed, Some(NOW))],
+        )];
+        let out = judged(
+            &[quiet_blocked(
+                "drafting",
+                std::slice::from_ref(&on_step),
+                &done,
+            )],
+            &pinned(None),
+        );
+        let m = by_name(&out, "marshalling");
+        assert_eq!(m.state, RegionState::Troubled, "{}", m.why);
+        assert!(m.why.contains("whose step merged is done"), "{}", m.why);
+
+        let pending = vec![(
+            blocker.clone(),
+            vec![step(&blocker, "merged", StepStatus::Ready, None)],
+        )];
+        let out = judged(
+            &[quiet_blocked("drafting", &[on_step], &pending)],
+            &pinned(None),
+        );
+        assert_eq!(by_name(&out, "marshalling").state, RegionState::Attention);
+    }
+
+    /// THE OTHER HALF OF THE FINISH LINE: one eligible packet — no block,
+    /// nothing proving its wait — beside a blocked one, and nothing
+    /// served: the station still reads failed, naming the eligible one.
+    #[test]
+    fn an_eligible_packet_beside_a_blocked_one_still_reads_failed() {
+        let blocker = job("design-doc", "Seats", JobStatus::Open, json!({}));
+        let member = blocked_member("blocked", &blocker, None);
+        let eligible = waiting("e1", None, Some("platform-admin"), "2026-09-13T23:33:00Z");
+        let open = vec![(blocker.clone(), Vec::new())];
+        let mut station = quiet_blocked("drafting", &[member], &open);
+        station.members.push("e1".into());
+        station.standing.push(eligible);
+        let out = judged(&[station], &pinned(None));
+        let m = by_name(&out, "marshalling");
+        assert_eq!(m.state, RegionState::Troubled, "{}", m.why);
+        assert!(m.why.contains("question e1"), "{}", m.why);
+        assert_eq!(
+            machine_state(&out, "marshalling", "station:drafting"),
+            MachineState::Failed
+        );
+        let q = third_of(&out);
+        assert_eq!((q.stuck, q.waiting), (1, 1), "{q:?}");
+    }
+
+    /// The block as the read finds it: none when the packet waits on
+    /// nothing (or its block was cleared to `""`), the blocker resolved
+    /// by its full id or the 8+ character prefix a hand-writer used, and
+    /// a shorter prefix naming nothing.
+    #[test]
+    fn packet_block_resolves_the_edge_against_the_open_read() {
+        let blocker = job("design-doc", "Seats", JobStatus::Open, json!({}));
+        let open = vec![(blocker.clone(), Vec::new())];
+        let plain = job("backlog-item", "free", JobStatus::Open, json!({}));
+        assert_eq!(packet_block(&plain, &open), None);
+        let cleared = job(
+            "backlog-item",
+            "cleared",
+            JobStatus::Open,
+            json!({ "waiting_on": "" }),
+        );
+        assert_eq!(packet_block(&cleared, &open), None);
+        let id = blocker.id.to_string();
+        let on = |edge: &str| {
+            job(
+                "backlog-item",
+                "waits",
+                JobStatus::Open,
+                json!({ "waiting_on": edge }),
+            )
+        };
+        let full = packet_block(&on(&id), &open).unwrap();
+        assert_eq!(full.blocker, Ok("design-doc “Seats”".to_string()));
+        assert_eq!(full.why, None, "no why recorded, none supplied");
+        assert_eq!(full.what, "backlog-item “waits”");
+        assert_eq!(
+            packet_block(&on(&id[..8]), &open).unwrap().blocker,
+            full.blocker
+        );
+        assert!(packet_block(&on(&id[..7]), &open).unwrap().blocker.is_err());
     }
 
     /// An unread intake leaves marshalling unknown rather than counting

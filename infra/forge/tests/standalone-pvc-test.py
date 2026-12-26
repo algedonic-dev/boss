@@ -7,6 +7,7 @@ import subprocess
 import re
 import copy
 import json
+import os
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -351,7 +352,6 @@ exit 2
             (root / 'live.json').write_text(json.dumps(live(name='boss-files')))
             script = root / 'run.sh'
             script.write_text('set -eu\n. "$REPO/infra/run-summary.sh"\n. "$REPO/infra/forge/cluster-deploy-lib.sh"\napply_namespaces() { :; }\n' + apply + '\napply_instance boss\n')
-            import os
             env = dict(os.environ, REPO=str(ROOT), APPLY_DIR=str(root), K=str(adapter), KM=str(adapter),
                        KAPPLY=str(adapter), CONVERGE_STATE=str(root), HEAD_FULL='1'*40, LAST='none',
                        FIXTURE_LIVE=str(root / 'live.json'), FIXTURE_STAGE=str(stage), BOSS_RUN_SUMMARY_FILE=str(root / 'summary.json'),
@@ -363,6 +363,52 @@ exit 2
             self.assertEqual(summary['standalone_pvc'][0]['declared'], '20Gi')
             self.assertEqual(summary['standalone_pvc'][0]['live'], '40Gi')
             self.assertEqual(summary['pvc_tree_writeback']['outcomes'][0]['state'], 'recording_debt')
+            self.assertNotIn('standalone PVC write-back deferred', summary.get('anomalies', ''))
+
+    def test_summary_names_unread_instance_and_deferred_claim(self):
+        for capacity in ('40Gi', '20Gi'):
+            with self.subTest(capacity=capacity), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                stage = root / 'boss'
+                stage.mkdir()
+                rendered = root / 'rendered'
+                good = rendered / 'boss'
+                bad = rendered / 'unread-fixture'
+                good.mkdir(parents=True)
+                bad.mkdir()
+                claim = DOCUMENT.replace('name: files', 'name: boss-files')
+                (stage / 'boss.yaml').write_text(claim)
+                (good / 'boss.yaml').write_text(claim)
+                (bad / 'boss.yaml').write_text(claim.replace('namespace: boss', 'namespace: unread-fixture')
+                                               .replace('20Gi', 'unread'))
+                adapter = root / 'kubectl'
+                adapter.write_text('#!/bin/bash\n[ "$1 $2 $3" = "get pvc boss-files" ] || exit 2\n'
+                                   'cat "$FIXTURE_LIVE"\n')
+                adapter.chmod(0o700)
+                (root / 'live.json').write_text(json.dumps(live(capacity, capacity, name='boss-files')))
+                env = dict(PATH=os.environ['PATH'], REPO=str(ROOT), APPLY_DIR=str(root),
+                           RENDER_DIR=str(rendered), K=str(adapter), FIXTURE_LIVE=str(root / 'live.json'),
+                           BOSS_SOR_ENV=str(root / 'absent-sor.env'),
+                           BOSS_RUN_SUMMARY_FILE=str(root / 'summary.json'))
+                command = '''set -eu
+. "$REPO/infra/run-summary.sh"
+. "$REPO/infra/forge/cluster-deploy-lib.sh"
+standalone_pvc_preserve "$K" "$APPLY_DIR/boss" "$APPLY_DIR/standalone-pvc-boss.receipt.json"
+'''
+                result = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((stage / 'standalone-existing/boss--boss-files.yaml').read_text(), claim)
+                summary = json.loads((root / 'summary.json').read_text())
+                writebacks = summary['pvc_tree_writeback']
+                self.assertEqual(writebacks['transport_records'], [])
+                if capacity == '40Gi':
+                    self.assertEqual(writebacks['outcomes'][0]['state'], 'recording_debt')
+                    self.assertEqual(summary.get('anomalies'),
+                                     'standalone PVC write-back deferred for boss/boss-files '
+                                     'with unreadable rendered instance unread-fixture')
+                else:
+                    self.assertEqual(writebacks['outcomes'], [])
+                    self.assertNotIn('anomalies', summary)
 
     def test_live_growth_preserves_other_documents_and_original(self):
         before = '# untouched\nkind: ConfigMap\ndata: {storage: 99Gi}\n---\n' + DOCUMENT

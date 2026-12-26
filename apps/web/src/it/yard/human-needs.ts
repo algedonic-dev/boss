@@ -131,9 +131,8 @@ export const HELD_CARS_HREF = `${regionHref('dock')}#held-cars`;
 
 /** Where a needs-you line opens, for both boards that read the view
  *  (this one and the station rail, station-answer.ts): a reserved
- *  release opens the held-car row, because the review step's page has
- *  no Release control and a second control would be a second copy of
- *  the rule's UI (design 58c72d95 D5); every other line opens its step
+ *  release opens the held-car row (design 58c72d95 D5; the car's review
+ *  step offers the same release since backlog d13c6642); every other line opens its step
  *  page, with the board's own back-link `query`. */
 export function needHref(job: Readonly<{ id: string }>, step: Readonly<{ id: string; act?: string }>, query = ''): string {
   if (step.act === 'release') return `${regionHref('dock')}&car=${encodeURIComponent(job.id)}`;

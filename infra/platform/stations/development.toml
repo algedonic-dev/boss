@@ -55,14 +55,21 @@
 # (development_publishes_over_the_live_tree_before_the_rows_that_move_into_it).
 #
 # To change this station, bump `version`; `id` never changes.
+#
+# Version 2 (backlog 4d416279 slice (b2), design ac03ddee; bumped from the
+# LIVE newest, v1, read 2026-12-25): `admits_with`, Development's own
+# admission protocol, develop-a-change, which takes a red to be repaired and
+# lets a green go once nothing holds it. Nothing hands a packet to this
+# station yet, so nothing is admitted by it. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "development"
-version = 1
+version = 2
 status = "active"
 title = "Development — code changed in a workspace: build, repair, and review as its zone"
 kind = "group"
+admits_with = "develop-a-change"
 discipline = ["priority", "age"]
 id = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"

@@ -1,0 +1,174 @@
+# ---------------------------------------------------------------------------
+# develop-a-change — Development's admission protocol (backlog 4d416279
+# slice (b2), design ac03ddee, revised by design d3870570 E2 and E7). A
+# tested change comes here: a red to be repaired, a green to leave once
+# nothing holds it.
+#
+#   repaired  a red whose repair is pushed; Engineering sends it to gates
+#   cleared   a green nothing holds; Engineering sends it to the dock
+#   refused   a duty stopped the change, or gates did not send it here with
+#             a red or a green: neither step below would ever open, so the
+#             change is returned and not kept
+#
+# THE BUILDER WHO REPAIRS THE CHANGE COMPLETES `repair`, with the new head
+# (decided on 4d416279, 2026-12-17). Whoever may build may repair, so it
+# stands at `build` and needs no role of its own.
+#
+# A HELD GREEN WAITS HERE AND NAMES NO STEP. The car's own `review` step
+# already stands at the review zone; letting it go makes `job.unheld`
+# true, and that is what opens `cleared`.
+#
+# NOT YET: a review that asks for changes on a held green. Nothing a frame
+# can read says so today, so the change waits here, held, and its repair
+# goes the way it does now. When the review zone returns outcomes of its
+# own (backlog 9555b9cf), a version of this row lets `repair` open on
+# them. The outcomes above do not change for it.
+#
+# IT EXTENDS THE DEFAULT ADMISSION PROTOCOL, as test-a-change does: the
+# default's five duties first, then this station's own steps. Four frames
+# would ask a change the same questions four times, so each duty declares
+# `answered_on_record` (README.md): find-duplicate, check-priority-and-tags
+# and record-return carry from any station, and the two about the station
+# only from an earlier visit here. All four frames of the line name the
+# same `while_same` pointers, because an answer carries only from a frame
+# that recorded them.
+#
+# EACH NEW VERDICT ASKS consider-bundle AGAIN (review 3469bed8 F1). That
+# duty judges a red by its evidence, so it also names the gate receipt,
+# which every verdict replaces: another failed check, and the same check
+# failed at a new head, are new questions. Only this station's frames
+# answer it, and they record the pointer.
+#
+# NO OUTCOME CARRIES A FIELD. Why a change was refused stands on
+# `record-return` of this frame. `return_output.reason` belongs to
+# admission and to gates, and a packet still holding theirs could not
+# return a second one from here.
+#
+# INERT ON LANDING. No live protocol hands a packet to this station and
+# Engineering has no routes, so nothing is admitted to this frame. The
+# routes are the next slice of 4d416279.
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "develop-a-change"
+label = "Develop a change"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "Development's admission protocol: a change that tested red is repaired and returns repaired, one that tested green returns cleared as soon as nothing holds it, and one a duty stops returns refused, for Engineering to route."
+metadata = { owner = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "repaired" }, { outcome = "cleared" }, { outcome = "refused" }] } }
+
+# The default's five duties (design 187ab077 D1), each answered from the
+# packet's record where an earlier frame's judge already answered it.
+[[workflow.step]]
+title = "belongs-here"
+kind = "task"
+ready_when = "true"
+title_template = "Decide whether the packet belongs here"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", answered_on_record = { judged_at = "this-station", passes = ["here"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Decide whether Development takes this change: gates returned it green or red, and `metadata.branch` names its branch. Record `disposition`, and in `reason` what decided it; for not-here, name the station whose work it is (`boss-api GET /api/stations`)." }
+fields = [
+  { name = "disposition", field_type = "here|not-here", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "find-duplicate"
+kind = "task"
+ready_when = 'steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "here"'
+title_template = "Check for a matching open packet"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", answered_on_record = { judged_at = "any-station", passes = ["unique"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Compare this change with every open car, paging until the rows you hold equal `.total`: a duplicate carries the same branch, or the same change under another name. A repeat visit of this packet is not one. Record `disposition`, and in `evidence` the total you read and the near matches you ruled out; for duplicate, the id of the packet it matches. The older packet is the one that stays." }
+fields = [
+  { name = "disposition", field_type = "unique|duplicate", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "check-priority-and-tags"
+kind = "task"
+ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "unique"'
+title_template = "Check priority and required tags"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", answered_on_record = { judged_at = "any-station", passes = ["present"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority and, for a kind that declares tag kinds, those it lacks (`absent`) or carries with an unknown value (`unregistered`). A kind that declares none reads `not-declared-for-kind`, which is no lack. It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+fields = [
+  { name = "disposition", field_type = "present|missing", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "consider-bundle"
+kind = "task"
+ready_when = 'steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "present"'
+title_template = "Check for related ready packets to bundle"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", answered_on_record = { judged_at = "this-station", passes = ["single", "bundle"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel", "/metadata/return_output.receipt"] }, procedure = "Record `disposition`: single for a change that is repaired or cleared alone, bundle when its red comes from another open change it can only pass beside. In `evidence` name that change and the check that shows it." }
+fields = [
+  { name = "disposition", field_type = "single|bundle", required = true },
+  { name = "evidence", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "record-return"
+kind = "task"
+ready_when = '''
+(steps.belongs-here.done AND steps.belongs-here.metadata.disposition = "not-here")
+OR (steps.find-duplicate.done AND steps.find-duplicate.metadata.disposition = "duplicate")
+OR (steps.check-priority-and-tags.done AND steps.check-priority-and-tags.metadata.disposition = "missing")
+OR steps.consider-bundle.done
+'''
+title_template = "Record the admission or return reason"
+authority_role = "platform-admin"
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
+metadata_defaults = { at = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439", answered_on_record = { judged_at = "any-station", passes = ["admit"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Record `admit` when every duty before this one passed. Record `return` when one of them stopped it. In `reason` name the duty that decided it and what it found: the station above reads it here." }
+fields = [
+  { name = "disposition", field_type = "admit|return", required = true },
+  { name = "reason", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "repair"
+kind = "task"
+ready_when = 'steps.record-return.done AND steps.consider-bundle.done AND steps.record-return.metadata.disposition = "admit" AND job.returned.station = "a426acd5-4c77-4ec9-9686-c96cd59b53d7" AND job.returned.outcome = "red"'
+title_template = "Repair the change its gate failed"
+authority_role = "platform-admin"
+agent = { profile = "builder", model = "opus-5-5", budget_usd = 5, effort = "high" }
+metadata_defaults = { at = "0409a62b-1022-4b1a-8507-a1522171d71b", procedure = "Repair the change on its own branch. `return_output.failed-checks` on the packet names what failed, and `return_output.receipt` names the gate-run that holds the whole receipt. Reproduce the failure first, then push the repair as new commits. Record in `head` the full commit you pushed and in `repair` what was wrong and what you changed. Launch no gate: Engineering sends the change back to gates." }
+fields = [
+  { name = "head", field_type = "non-empty-string", required = true },
+  { name = "repair", field_type = "non-empty-string", required = true },
+]
+
+[[workflow.step]]
+title = "repaired"
+kind = "outcome"
+ready_when = 'steps.repair.done'
+title_template = "Repaired, to be tested again"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "repaired" }
+
+[[workflow.step]]
+title = "cleared"
+kind = "outcome"
+ready_when = 'steps.record-return.done AND steps.consider-bundle.done AND steps.record-return.metadata.disposition = "admit" AND job.returned.station = "a426acd5-4c77-4ec9-9686-c96cd59b53d7" AND job.returned.outcome = "green" AND job.unheld'
+title_template = "Tested green and nothing holds it"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "cleared" }
+
+[[workflow.step]]
+title = "refused"
+kind = "outcome"
+ready_when = '''
+steps.record-return.done AND (
+  NOT steps.consider-bundle.done
+  OR steps.record-return.metadata.disposition = "return"
+  OR NOT (job.returned.station = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+          AND (job.returned.outcome = "red" OR job.returned.outcome = "green"))
+)'''
+title_template = "Development does not take this change"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "refused" }

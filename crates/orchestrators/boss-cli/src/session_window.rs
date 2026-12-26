@@ -249,6 +249,12 @@ pub(crate) fn window_line(id: &str, md: &Value, now: DateTime<Utc>) -> String {
     }
 }
 
+/// The seat's status packet while billing holds a cold start. It has no
+/// CLI conversation, window or handoff.
+pub(crate) fn billing_pause_seat(md: &Value) -> Option<&str> {
+    text(md, "billing_pause_seat")
+}
+
 /// The open work-session of `actor`: the newest by heartbeat among the
 /// rows naming them as the session's `actor` or as who opened it — the
 /// hook writes the identity file's id as `actor`, the door stamps the
@@ -263,7 +269,8 @@ pub(crate) fn pick_session<'a>(rows: &'a [Value], actor: &str) -> Option<&'a Val
         })
         .filter(|r| {
             let md = r.get("metadata").unwrap_or(&Value::Null);
-            text(md, "actor") == Some(actor) || text(md, "opened_by") == Some(actor)
+            billing_pause_seat(md).is_none()
+                && (text(md, "actor") == Some(actor) || text(md, "opened_by") == Some(actor))
         })
         .max_by_key(|r| heard_key(r))
 }
@@ -279,14 +286,21 @@ pub(crate) fn heard_key(r: &Value) -> String {
         .to_string()
 }
 
-/// A factory seat whose last turn FAILED, read from the supervisor's end
-/// beat (`factory_turn` with phase end and outcome failed; factory-loop.sh
-/// `heartbeat`). Its `last_active_at` is the START beat of that failed
-/// retry, so reading it as a prompt showed a seat out of its weekly limit
-/// as freshly active (backlog 2d79f0f3). None for a clean end beat, a turn
-/// in progress, or a session no supervisor beats.
+/// A supervisor's billing pause or failed turn. A failed turn's
+/// `last_active_at` is its START beat, so showing it as a prompt made a
+/// seat out of its weekly limit look active (backlog 2d79f0f3).
 fn resting(md: &Value, now: DateTime<Utc>) -> Option<String> {
     let turn = md.get("factory_turn")?;
+    if text(turn, "phase") == Some("billing") {
+        let seat = billing_pause_seat(md)
+            .or_else(|| text(turn, "seat"))
+            .unwrap_or("seat");
+        let held = turn
+            .get("billing")
+            .and_then(|billing| text(billing, "held"))
+            .unwrap_or("hold reason unreadable");
+        return Some(format!("{seat} billing paused — {held}"));
+    }
     if text(turn, "phase") != Some("end") || text(turn, "outcome") != Some("failed") {
         return None;
     }
@@ -312,7 +326,7 @@ pub(crate) fn sessions_lines(rows: &Result<Vec<Value>, String>, now: DateTime<Ut
         Err(e) => return vec![format!("  SESSIONS — unread: {e}")],
     };
     let mut out = vec![format!(
-        "  SESSIONS — {} open work-session(s), each with the window its packet carries \
+        "  SESSIONS — {} open work-session(s), with windows and supervisor status \
          (set with boss session window)",
         rows.len()
     )];
@@ -323,6 +337,9 @@ pub(crate) fn sessions_lines(rows: &Result<Vec<Value>, String>, now: DateTime<Ut
             .or_else(|| text(md, "opened_by"))
             .unwrap_or("?");
         let heard = resting(md, now).unwrap_or_else(|| {
+            if let Some(seat) = billing_pause_seat(md) {
+                return format!("{seat} billing pause — heartbeat pending");
+            }
             text(md, "last_active_at")
                 .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| {
@@ -334,7 +351,11 @@ pub(crate) fn sessions_lines(rows: &Result<Vec<Value>, String>, now: DateTime<Ut
                 .unwrap_or_else(|| "no prompt yet".to_string())
         });
         out.push(format!("    {who}  {heard}"));
-        out.push(format!("      {}", window_line(id, md, now)));
+        if billing_pause_seat(md).is_some() {
+            out.push(format!("      work-session {id} supervisor status"));
+        } else {
+            out.push(format!("      {}", window_line(id, md, now)));
+        }
     }
     out
 }
@@ -615,6 +636,9 @@ mod tests {
                    "opened_by": "agent-claude-b", "last_active_at": "2026-10-19T15:18:20Z"}}),
             json!({"id": "a", "kind": KIND, "metadata": {"actor": "agent-claude",
                    "last_active_at": "2026-10-19T15:20:00Z"}}),
+            json!({"id": "pause", "kind": KIND, "metadata": {"actor": "claude-b@algedonic.dev",
+                   "opened_by": "agent-claude-b", "last_active_at": "2026-10-19T15:25:00Z",
+                   "billing_pause_seat": "claude-b-factory"}}),
         ];
         assert_eq!(pick_session(&rows, "agent-claude-b").unwrap()["id"], "new");
         assert_eq!(
@@ -623,6 +647,28 @@ mod tests {
         );
         assert_eq!(pick_session(&rows, "agent-claude").unwrap()["id"], "a");
         assert!(pick_session(&rows, "emp-david").is_none());
+    }
+
+    #[test]
+    fn orient_reads_a_cold_billing_pause_as_supervisor_status() {
+        let rows = Ok(vec![json!({"id": ID, "kind": KIND, "metadata": {
+            "actor": "claude-b@algedonic.dev", "last_active_at": "2026-10-19T15:18:20Z",
+            "billing_pause_seat": "claude-b-factory",
+            "factory_turn": {"phase": "billing", "billing": {"requested": "credits",
+                "held": "credits billing is unavailable for this seat"}}}})]);
+        let lines = sessions_lines(&rows, at("2026-10-19T15:20:00Z"));
+        assert!(
+            lines[1].contains("claude-b-factory billing paused"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("credits billing is unavailable for this seat"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("last prompt")),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub mod replay_check;
 pub mod supersede;
 #[cfg(feature = "postgres")]
 pub mod tax_filings;
+#[cfg(feature = "postgres")]
+pub mod would_post;
 
 pub use error::LedgerError;
 pub use posting_rules::{DataRuleSet, PostingRule, PostingRuleInput};

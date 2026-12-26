@@ -128,10 +128,11 @@ fn run_state_words(run: &Value) -> (bool, String) {
         // words say what the car waits on instead.
         "delivered" => {
             let verdict = s(run, "verdict");
-            let waits = match verdict {
-                "release" => ", awaits boarding",
-                "changes" => ", awaits repair",
-                _ => "",
+            let waits = match (verdict, run.get("hold").and_then(Value::as_str)) {
+                ("release", Some(hold)) if !hold.is_empty() => format!(", held ({hold})"),
+                ("release", _) => ", awaits boarding".to_string(),
+                ("changes", _) => ", awaits repair".to_string(),
+                _ => String::new(),
             };
             (
                 false,
@@ -1002,7 +1003,10 @@ mod tests {
     /// Car 2b-1 of design 67f17da0 (backlog 9ca42fe5): the drain rank
     /// reads the row's priority through `boss_core::priority`, so every
     /// stored word ranks as the number it migrates to (D6), and a row
-    /// with no priority or an unknown one as standard.
+    /// with no priority or an unknown one as standard. A band's name
+    /// ranks as that band's default, as the wire stores it (D4, car
+    /// b12e7aaa: until then `high` was this test's unknown word, and
+    /// gate a18401a0 went red on it reading 500).
     #[test]
     fn the_drain_rank_reads_every_stored_word_as_its_number() {
         let row = |p: serde_json::Value| serde_json::json!({ "priority": p });
@@ -1011,7 +1015,9 @@ mod tests {
             (serde_json::json!("urgent"), 800),
             (serde_json::json!("standard"), 200),
             (serde_json::json!("scheduled"), 100),
-            (serde_json::json!("high"), 200),
+            (serde_json::json!("critical"), 800),
+            (serde_json::json!("high"), 500),
+            (serde_json::json!("elevated"), 200),
             (serde_json::Value::Null, 200),
         ] {
             let rank = super::priority_rank(&row(p.clone()));
@@ -1062,11 +1068,16 @@ mod tests {
             rank(serde_json::json!(200)),
             rank(serde_json::json!("standard"))
         );
-        // No priority, or one that is neither a word nor a number in
-        // range, ranks standard: ordering decides who goes first.
+        // A band's name drains by its default: high (500) ahead of
+        // standard, behind a 650 (D4, car b12e7aaa).
+        assert!(rank(serde_json::json!("high")) < rank(serde_json::json!("standard")));
+        assert!(rank(serde_json::json!(650)) < rank(serde_json::json!("high")));
+        // No priority, or one that is neither a word, a band name nor
+        // a number in range, ranks standard: ordering decides who goes
+        // first.
         for unread in [
             serde_json::Value::Null,
-            serde_json::json!("high"),
+            serde_json::json!("elevated"),
             serde_json::json!(1001),
         ] {
             assert_eq!(
@@ -1330,6 +1341,19 @@ mod tests {
         let lines = outranks_lines(&map, &Carried::new());
         assert!(!lines[0].contains("STALLED"), "{lines:?}");
         assert!(!lines[1].contains("STALLED"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_delivered_release_names_the_hold_placed_after_it() {
+        assert_eq!(
+            run_reading(&json!({"state": "delivered", "run": "e4114ab0-c60a-4c84",
+                                "verdict": "release", "head": "36370f8e517616a7d2ac",
+                                "hold": "boarding refused"})),
+            (
+                false,
+                "run e4114ab0 delivered RELEASE at 36370f8e, held (boarding refused)".to_string()
+            )
+        );
     }
 
     /// THE RUN LINE SAYS HOW ITS PACKET WAS CHOSEN (backlog c9dd306a):

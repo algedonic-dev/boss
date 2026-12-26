@@ -18,6 +18,7 @@ mod car_unland;
 mod census;
 mod channels;
 mod check;
+mod check_host;
 mod classify;
 mod cli_inputs;
 mod company_outcomes;
@@ -128,6 +129,7 @@ mod sor_client;
 mod source_backfill;
 mod stage_timing;
 mod start_inputs;
+mod station_publish;
 mod station_pull;
 mod steps;
 mod strike_release;
@@ -217,6 +219,44 @@ enum StationAction {
     /// entry (backlog b1b5c0aa, design 73e6ed27). Exits 1 when the
     /// server's evidence is unavailable or contradictory.
     Pending,
+    /// Put a station's feed limit or queue order live, without a car: the
+    /// live row with only the named values changed, dry-run, drafted,
+    /// published and read back. Every other field still changes by a car.
+    #[command(group(clap::ArgGroup::new("value").required(true).multiple(true)
+        .args(["feed_limit", "no_feed_limit", "discipline"])))]
+    Publish {
+        /// The station's name, e.g. `gates`.
+        name: String,
+        /// The most work this station's feed may hold at once.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        feed_limit: Option<i32>,
+        /// Remove the feed limit: no feeding station is held back for it.
+        #[arg(long, conflicts_with = "feed_limit")]
+        no_feed_limit: bool,
+        /// The queue order, first key first, e.g. `priority,age`.
+        #[arg(long, value_delimiter = ',', value_parser = ["priority", "age", "due", "recency"])]
+        discipline: Option<Vec<String>>,
+        /// The live version you judged this against; refused if it moved.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        over: i32,
+        /// Check and report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Put a published version's feed limit and queue order live again, as
+    /// a new version. Refused when that version differs in any other field.
+    Revert {
+        name: String,
+        /// The published version whose values to restore.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        to: i32,
+        /// The live version you judged this against; refused if it moved.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        over: i32,
+        /// Check and report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// `large_enum_variant` is allowed deliberately. This enum is the
@@ -2455,6 +2495,9 @@ enum JobAction {
         /// its value (e.g. `--has estate_finding`). One key per run.
         #[arg(long, value_name = "KEY")]
         has: Vec<String>,
+        /// Only jobs with an unassigned ready step of this exact slug.
+        #[arg(long, value_name = "SLUG")]
+        unassigned_ready_step: Option<String>,
     },
     /// Read a batch of oldest aged-triage candidates in one area as JSON.
     /// This read leaves every job and claim as it found it.
@@ -2483,7 +2526,11 @@ enum JobAction {
         /// and the record (backlog 6f1e9b99). Exclusive with --title.
         #[arg(long, conflicts_with = "title")]
         title_file: Option<std::path::PathBuf>,
-        /// standard | urgent (default standard).
+        /// A number 0..=1000, or a priority band's name
+        /// (infra/platform/priority-bands/), which files at that band's
+        /// default; the stored words emergency, urgent and scheduled still
+        /// read until the writers car (design 67f17da0 D4). Default
+        /// standard.
         #[arg(long)]
         priority: Option<String>,
         /// JSON file for the packet's metadata.
@@ -2626,7 +2673,10 @@ enum JobAction {
     Priority {
         /// Full uuid, 8+ characters of the id, or the car's branch.
         job: String,
-        /// emergency | urgent | standard | scheduled
+        /// A number 0..=1000, or a priority band's name
+        /// (infra/platform/priority-bands/), which sets that band's
+        /// default; the stored words emergency, urgent and scheduled still
+        /// read until the writers car (design 67f17da0 D4).
         priority: String,
         /// Why it moves — recorded beside who moved it. Single-quote it.
         #[arg(long, required_unless_present = "why_file")]
@@ -3031,7 +3081,8 @@ async fn main() -> Result<()> {
                 limit,
                 wheres,
                 has,
-            } => job::list(kind, status, limit, wheres, has).await,
+                unassigned_ready_step,
+            } => job::list(kind, status, limit, wheres, has, unassigned_ready_step).await,
             JobAction::AgedTriage {
                 area,
                 batch,
@@ -3225,6 +3276,32 @@ async fn main() -> Result<()> {
         Commands::Station {
             action: StationAction::Pending,
         } => station_pull::show_pending(chrono::Utc::now).await,
+        Commands::Station {
+            action:
+                StationAction::Publish {
+                    name,
+                    feed_limit,
+                    no_feed_limit,
+                    discipline,
+                    over,
+                    dry_run,
+                },
+        } => {
+            let change = station_publish::Change {
+                feed_limit: no_feed_limit.then_some(None).or(feed_limit.map(Some)),
+                discipline,
+            };
+            station_publish::publish(&name, change, over, dry_run).await
+        }
+        Commands::Station {
+            action:
+                StationAction::Revert {
+                    name,
+                    to,
+                    over,
+                    dry_run,
+                },
+        } => station_publish::revert(&name, to, over, dry_run).await,
         Commands::Dispatch {
             next: true,
             station,
@@ -3869,6 +3946,30 @@ async fn cmd_emit(kind: String, payload: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_list_accepts_an_unassigned_ready_step_filter() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "job",
+            "list",
+            "--kind",
+            "approval",
+            "--unassigned-ready-step",
+            "decide",
+        ])
+        .expect("the CLI can request the server's exact ready unassigned step filter");
+        assert!(matches!(
+            cli.command,
+            Commands::Job {
+                action: JobAction::List {
+                    kind: Some(kind),
+                    unassigned_ready_step: Some(slug),
+                    ..
+                }
+            } if kind == "approval" && slug == "decide"
+        ));
+    }
+
     #[test]
     fn reservation_correction_requires_an_explicit_approval() {
         let car = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
@@ -5214,7 +5315,10 @@ mod tests {
         // b1b5c0aa), the view of a pull still pending — which reads the
         // caller's own journal entry and what the server holds for it, and
         // is no second reader of a station or a packet: it takes no
-        // argument, so it can be asked about neither.
+        // argument, so it can be asked about neither. `publish` and `revert`
+        // (backlog 2e49ef93) write a station's feed limit or queue order;
+        // neither is a reader, so `boss job station` stays the one way to
+        // read a station.
         let top: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
         let station = cmd
             .get_subcommands()
@@ -5225,7 +5329,7 @@ mod tests {
                 .get_subcommands()
                 .map(|c| c.get_name())
                 .collect::<Vec<_>>(),
-            vec!["pull", "pending"]
+            vec!["pull", "pending", "publish", "revert"]
         );
         let pending = station
             .find_subcommand("pending")

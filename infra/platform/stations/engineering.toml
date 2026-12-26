@@ -174,14 +174,20 @@
 # root. A claim by Codex or Claude A standing OUTSIDE Engineering would be
 # refused: every run claims at build today (agent-run.toml `at`), and item
 # 38775675, which changes that, must settle it first. Nothing else changed.
+#
+# Version 14 (backlog 4d416279 slice (b2), design ac03ddee; bumped from
+# the LIVE newest, v13, read 2026-12-25): `admits_with`, Engineering's own
+# admission protocol, make-a-change. Nothing hands a packet to this station
+# yet, so nothing is admitted by it. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "engineering"
-version = 13
+version = 14
 status = "active"
 title = "Engineering — makes the change"
 kind = "group"
+admits_with = "make-a-change"
 discipline = ["priority", "age"]
 id = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"

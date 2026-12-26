@@ -17,9 +17,10 @@
 //! dispatch is judged at ([`rank`]), whether a rank guards first dispatch
 //! ([`guarded`]), which urgent steps only the door can judge
 //! ([`defers_to_the_door`]), and which urgent builds a builder feed stops
-//! ([`stopped_by_the_feed`], backlog 2aa092a6: read by the door; the
-//! selector reads no feed as of 2026-12-15). The CLI's door reads its rank and guard
-//! through the first two, so the door that refuses and the pull that
+//! ([`stopped_by_the_feed`], backlog 2aa092a6: read by the named dispatch
+//! door). The native selector uses [`crate::station_feed::confirmed_pull_stop`]
+//! for a confirmed stop. The CLI's door reads its rank and guard through
+//! the first two, so the door that refuses and the pull that
 //! offers cannot rank one packet two ways (CLAUDE.md 9a). The selector's
 //! use of them is `station_claim::urgent_work_held`; the door stays as
 //! the backstop for every fact the selector cannot read (the exits' row,
@@ -96,21 +97,24 @@ pub enum AtTheFeed {
     Unjudged(String),
 }
 
-/// PURE (backlog 2aa092a6): whether the ready urgent step whose run would
-/// be of `profile` can start now at the builder feeds. [`AtTheFeed::Stopped`]
+/// PURE (backlog 2aa092a6): whether the ready urgent build or repair can
+/// start at the builder feeds. [`AtTheFeed::Stopped`]
 /// says why it cannot, so urgent-first does not count it; every run that
 /// feeds nothing [`AtTheFeed::Starts`].
 ///
 /// The door counts urgent work the caller could START instead. A builder's
 /// run enters a feed-limited station's line, and the claim door judges
 /// its building claim against each feed ([`crate::station_feed`]): it
-/// refuses on an unread feed, and on a full one unless the one urgent
-/// pass is free (09bf454d Q3; david_order_20261201T045000Z). Measured
+/// refuses on an unread feed, and on a full one unless it is a new
+/// urgent build and the one urgent pass is free (09bf454d Q3). A
+/// missing count in a served reading still cannot rule out urgency:
+/// the claim may get a complete reading after this walk (review 334cca65 F5).
+/// Measured
 /// 2026-12-14 22:23Z: the reviewer seat was refused two standard reviews
 /// over urgent build a053a052 on its actor, which no seat could start
 /// while the gates were full — and a review feeds no gate. So this asks
-/// the claim's own question, [`crate::station_feed::judge_feed_claim`] for an urgent build, of
-/// each feed as `GET /api/stations/load` serves it: a build the claim
+/// [`crate::station_feed::judge_feed_claim`] of each feed as
+/// `GET /api/stations/load` serves it: a build the claim
 /// would admit is never passed over, and below the limit nothing changes.
 ///
 /// Only a feed some station feeds is judged: a limit nothing feeds is
@@ -122,6 +126,7 @@ pub enum AtTheFeed {
 /// leaves it unjudged.
 pub fn stopped_by_the_feed<'a>(
     profile: &str,
+    repair: bool,
     feeds: impl IntoIterator<Item = (&'a str, &'a FeedReading)>,
 ) -> AtTheFeed {
     if profile != crate::station_feed::FEEDING_PROFILE {
@@ -132,7 +137,7 @@ pub fn stopped_by_the_feed<'a>(
         .into_iter()
         .filter(|(_, feed)| !feed.fed_by.is_empty())
     {
-        match at_one_feed(name, feed) {
+        match at_one_feed(name, feed, repair) {
             AtTheFeed::Starts => {}
             AtTheFeed::Stopped(why) => return AtTheFeed::Stopped(why),
             AtTheFeed::Unjudged(why) => {
@@ -144,7 +149,7 @@ pub fn stopped_by_the_feed<'a>(
 }
 
 /// PURE: [`stopped_by_the_feed`] at one fed feed.
-fn at_one_feed(name: &str, feed: &FeedReading) -> AtTheFeed {
+fn at_one_feed(name: &str, feed: &FeedReading, repair: bool) -> AtTheFeed {
     use crate::station_feed::{ClaimFeedVerdict, FeedingClaim, judge_feed_claim};
     // The claim door counts the builder runs and the depth
     // ([`crate::station_feed::admit_claim`]), and never reads the held
@@ -160,13 +165,17 @@ fn at_one_feed(name: &str, feed: &FeedReading) -> AtTheFeed {
         .urgent_pass
         .as_ref()
         .map(|pass| pass.held_by.as_deref());
-    let claim = FeedingClaim::UrgentBuild {
-        pass_outstanding: pass.map(|held| held.is_some()),
+    let claim = if repair {
+        FeedingClaim::Repair
+    } else {
+        FeedingClaim::UrgentBuild {
+            pass_outstanding: pass.map(|held| held.is_some()),
+        }
     };
     let Some(count) = count else {
-        return AtTheFeed::Stopped(format!(
-            "the builder feed `{name}` is unread ({}), and the claim door starts no build on an \
-             unread feed",
+        return AtTheFeed::Unjudged(format!(
+            "the builder feed `{name}` is unread ({}), so whether the claim door would start \
+             this work is not known",
             match feed.unread.is_empty() {
                 true => "the server served no count".to_string(),
                 false => feed.unread.join("; "),
@@ -183,6 +192,11 @@ fn at_one_feed(name: &str, feed: &FeedReading) -> AtTheFeed {
         "the builder feed `{name}` is full, {count} of {}",
         feed.limit
     );
+    if repair {
+        return AtTheFeed::Stopped(format!(
+            "{full}, and a repair cannot spend the urgent new-build pass"
+        ));
+    }
     match pass {
         Some(Some(run)) => AtTheFeed::Stopped(format!(
             "{full}, and run {} holds its one urgent pass — the claim door starts no build on it",
@@ -374,15 +388,24 @@ mod tests {
 
     /// Why `feed` stops an urgent build, or a panic naming what it said.
     fn stops(feed: &FeedReading) -> String {
-        match stopped_by_the_feed("builder", [("gates", feed)]) {
+        match stopped_by_the_feed("builder", false, [("gates", feed)]) {
             AtTheFeed::Stopped(why) => why,
             other => panic!("expected stopped, got {other:?}"),
         }
     }
 
+    #[test]
+    fn unread_feed_parts_hold_the_urgent_build() {
+        let incomplete = feed(None, 6, None);
+        assert!(matches!(
+            stopped_by_the_feed("builder", false, [("gates", &incomplete)]),
+            AtTheFeed::Unjudged(why) if why.contains("502 the proxy")
+        ));
+    }
+
     /// Backlog 2aa092a6. Measured 2026-12-14 22:23Z: the reviewer seat was
     /// refused two standard reviews over an urgent build on its actor, and
-    /// when the gates' feed is full or unread the claim door starts no
+    /// when the gates' feed is known full the claim door starts no new
     /// build (david_order_20261201T045000Z) — so that build was not work
     /// the seat could start, the door's own test for counting it.
     #[test]
@@ -394,11 +417,6 @@ mod tests {
             why.contains("run 5d25ccd7 holds its one urgent pass"),
             "{why}"
         );
-
-        let unread = feed(None, 6, None);
-        let why = stops(&unread);
-        assert!(why.contains("`gates` is unread"), "{why}");
-        assert!(why.contains("502 the proxy"), "{why}");
 
         // A limit of zero passes nothing, a free pass included (838bb6ee),
         // and an unserved pass cannot change that.
@@ -417,7 +435,7 @@ mod tests {
     #[test]
     fn an_unserved_urgent_pass_is_unjudged_not_a_stop() {
         let unknown = feed(Some(6), 6, None);
-        match stopped_by_the_feed("builder", [("gates", &unknown)]) {
+        match stopped_by_the_feed("builder", false, [("gates", &unknown)]) {
             AtTheFeed::Unjudged(why) => {
                 assert!(why.contains("`gates` is full, 6 of 6"), "{why}");
                 assert!(why.contains("not served"), "{why}");
@@ -426,7 +444,7 @@ mod tests {
         }
         let held = feed(Some(6), 6, Some(Some(HOLDER)));
         assert!(matches!(
-            stopped_by_the_feed("builder", [("old", &unknown), ("gates", &held)]),
+            stopped_by_the_feed("builder", false, [("old", &unknown), ("gates", &held)]),
             AtTheFeed::Stopped(_)
         ));
     }
@@ -437,14 +455,14 @@ mod tests {
     fn an_urgent_build_the_feed_admits_still_counts() {
         let starts = |name: &str, feed: &FeedReading| {
             assert_eq!(
-                stopped_by_the_feed("builder", [(name, feed)]),
+                stopped_by_the_feed("builder", false, [(name, feed)]),
                 AtTheFeed::Starts
             );
         };
         starts("gates", &feed(Some(5), 6, Some(Some(HOLDER))));
         starts("gates", &feed(Some(6), 6, Some(None)));
         assert_eq!(
-            stopped_by_the_feed("builder", std::iter::empty()),
+            stopped_by_the_feed("builder", false, std::iter::empty()),
             AtTheFeed::Starts
         );
         // A limit no station feeds is shown, not enforced (backlog
@@ -465,7 +483,7 @@ mod tests {
         ] {
             for profile in ["reviewer", "analyst", "tenant-builder", ""] {
                 assert_eq!(
-                    stopped_by_the_feed(profile, [("gates", &stopped)]),
+                    stopped_by_the_feed(profile, false, [("gates", &stopped)]),
                     AtTheFeed::Starts,
                     "{profile}"
                 );
@@ -492,7 +510,7 @@ mod tests {
         };
         let room = held_cars_unread(5);
         assert_eq!(
-            stopped_by_the_feed("builder", [("gates", &room)]),
+            stopped_by_the_feed("builder", false, [("gates", &room)]),
             AtTheFeed::Starts
         );
         let why = stops(&held_cars_unread(6));
@@ -502,7 +520,10 @@ mod tests {
             runs: None,
             ..held_cars_unread(5)
         };
-        assert!(stops(&runs_unread).contains("`gates` is unread"));
+        assert!(matches!(
+            stopped_by_the_feed("builder", false, [("gates", &runs_unread)]),
+            AtTheFeed::Unjudged(why) if why.contains("`gates` is unread")
+        ));
     }
 
     #[test]

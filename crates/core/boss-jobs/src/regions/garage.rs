@@ -370,11 +370,20 @@ pub(super) fn garage(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
         "nothing held, stranded or red".to_string()
     };
     let settled = settle(findings, clear_why, inputs.now);
+    // A red whose item closed is not counted, and is named beside the
+    // count so the reader sees why the two differ (backlog 730c3985).
+    let settled_by_item = match s.settled_reds.len() {
+        0 => String::new(),
+        n => format!("; {} settled by its item's close", plural(n, "red", "reds")),
+    };
     let kpi = vec![measure_said(
         "reds awaiting rework",
         count_value(red),
         "cars",
-        format!("{} awaiting rework", plural(red, "red", "reds")),
+        format!(
+            "{} awaiting rework{settled_by_item}",
+            plural(red, "red", "reds")
+        ),
     )];
     let mut reading = region(
         "garage",
@@ -660,6 +669,34 @@ mod tests {
         let clear = empty_status();
         let out = regions(&inputs(&clear, &[], &[], &[], &[], Some(&[]), Some(&[])));
         assert_eq!(by_name(&out, "garage").state, RegionState::Clear);
+    }
+
+    /// Backlog 730c3985: a red settled by its item's close is not rework,
+    /// so it neither counts nor troubles the garage — and the count's own
+    /// sentence names it, so a reader of orient's line sees why the reds
+    /// on record and the reds awaiting rework differ.
+    #[test]
+    fn a_red_settled_by_its_item_neither_counts_nor_troubles_but_is_named() {
+        let mut status = empty_status();
+        status.settled_reds.push(crate::yard::SettledRed {
+            branch: "fix/done-another-way".into(),
+            failed_check: Some("test".into()),
+            since: "2026-11-25T06:13:56Z".into(),
+            packet_id: "settled-gate".into(),
+            sha: None,
+            item: "a8f353fd-aae0-4fcf-b0a2-ceb0f58b1400".into(),
+            item_status: "closed".into(),
+            closed_at: Some("2026-12-03T16:59:29Z".into()),
+            outcome: Some("completed".into()),
+        });
+        let out = regions(&inputs(&status, &[], &[], &[], &[], Some(&[]), Some(&[])));
+        let garage = by_name(&out, "garage");
+        assert_eq!(garage.state, RegionState::Clear, "{}", garage.why);
+        assert_eq!(garage.count, Some(0));
+        assert_eq!(
+            garage.kpi[0].text,
+            "0 reds awaiting rework; 1 red settled by its item's close"
+        );
     }
 
     /// A stranded green — a green gate no car claims — troubles the

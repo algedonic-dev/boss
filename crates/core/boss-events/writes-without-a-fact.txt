@@ -111,6 +111,9 @@ not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::recor
 not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::maybe_prune -- bookkeeping retention: prunes the dispatcher's firing ledger
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::ensure_cursor -- bookkeeping: the dispatcher's read cursor into audit_log
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::advance -- bookkeeping: advances the dispatcher's read cursor into audit_log
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::owe -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::lose -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::settle -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
 not-a-fact fn crates/core/boss-dispatcher/src/rules/schedule_runner.rs::ScheduleRunner::save_cursor -- bookkeeping: the scheduled-rule runner's clock cursor
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::create_prediction -- telemetry: a model's inference output is a reading, not work; the work it prompts is recorded where it is done
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::upsert_model -- boot reference data: the model catalogue is re-derived from the binary at every service start (bootstrap.rs)

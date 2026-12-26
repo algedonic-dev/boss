@@ -319,7 +319,7 @@ impl Handler for JobsHeldReviewAgeWatch {
             "title": "HELD REVIEW BACKLOG: the oldest pre-board review is past its age bound",
             "subject": {"subject_kind": "custom", "id": station},
             "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
-            "priority": "urgent",
+            "priority": "critical",
             "status": "open",
             "tags": [],
             "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(sent[0].1["recovered_by"], HANDLER);
         assert_eq!(sent[0].1["held_days"], 7);
         assert_eq!(sent[1].0, "PUT /api/jobs/already-open/priority");
-        assert_eq!(sent[1].1["priority"], "scheduled");
+        assert_eq!(sent[1].1["priority"], 100);
     }
 
     /// An alarm already told it recovered, inside its window, is not

@@ -1637,8 +1637,9 @@ fn send(client: &BlockingMachineClient, bases: &Bases, door: &Door, take: &Take)
 ///
 /// EVERY ROW IS JUDGED BEFORE THE FIRST WRITE, against the live rows,
 /// with the check's own [`boss_jobs::tenant_stations::judge`]: the door
-/// runs `gate_publish` alone, so an id another live row holds, or a
-/// parent this instance has not got, would land there. A list that is
+/// judges one row at a time, so an id another live row holds, or a parent
+/// this instance has not got, would be refused there with the rows before
+/// it already landed. A list that is
 /// short of its own total is no list ([`crate::train::every_row`]), and
 /// one that reads empty cannot hold the parent a row names, so a denied
 /// read refuses rather than reading every row as absent.

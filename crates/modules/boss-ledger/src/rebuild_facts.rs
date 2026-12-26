@@ -31,6 +31,8 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 
+use boss_core::publisher::strip_envelope;
+
 use crate::error::LedgerError;
 use crate::events::{FactWrite, record_fact_in_tx};
 use crate::supersede::replay_supersede_events_in_tx;
@@ -522,8 +524,8 @@ async fn rebuild_inert_facts_in_tx(
             .unwrap_or_else(|| timestamp.date_naive());
 
         // Match the in-tx live fact, which never carries the publisher's
-        // `_actor`/`_simulated` envelope keys (same reason as the registry
-        // pass — see `strip_envelope`).
+        // envelope keys (same reason as the registry pass — see
+        // `strip_envelope`).
         let fact_payload = strip_envelope(&payload);
         record_fact_in_tx(
             tx,
@@ -625,27 +627,6 @@ impl ProjectionRules {
     }
 }
 
-/// Strip the publisher-injected event-envelope keys (`_actor`,
-/// `_simulated`) from a payload so a rebuilt fact matches the live in-tx
-/// fact, which never carries them. The `EventStamp` envelope
-/// stamps `_actor` onto every event payload (and `_simulated` under a
-/// SimulatedProbe) for provenance and sim-filtering — that is envelope
-/// metadata, not domain-fact data, so it must not leak into
-/// `financial_facts.payload` (doing so makes the rebuilt fact diverge
-/// from the live one and breaks the fact-level replay-check).
-/// Non-object payloads (arrays, scalars) pass through unchanged.
-fn strip_envelope(payload: &Value) -> Value {
-    match payload {
-        Value::Object(map) => {
-            let mut out = map.clone();
-            out.remove("_actor");
-            out.remove("_simulated");
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 /// The first year whose every day Postgres' DATE holds: 4713 BC, which
 /// chrono counts as -4712. The whole year, because a fact's period
 /// starts before it does.
@@ -738,15 +719,16 @@ mod tests {
 
     #[test]
     fn strips_envelope_keys_from_projected_payload() {
-        // The publisher injects `_actor`/`_simulated` into every event
-        // payload; the live in-tx fact never has them, so the projection
-        // must drop them or the fact-level replay-check diverges.
+        // The publisher stamps its envelope onto every event payload; the
+        // live in-tx fact never has it, so the projection must drop it or
+        // the fact-level replay-check diverges.
         let r = rule("commerce.invoice.created", "finance.invoice.issued");
         let payload = serde_json::json!({
             "id": "inv-9",
             "issued_on": "2026-05-01",
             "amount_cents": 12345,
             "_actor": "sim:workforce",
+            "_partition": "simulated",
             "_simulated": true,
         });
         let projected = project_event(&r, Utc::now(), "commerce", &payload).unwrap();
@@ -760,22 +742,6 @@ mod tests {
         );
         // source_id is still extracted from the (pre-strip) event payload.
         assert_eq!(projected.source_id, "inv-9");
-    }
-
-    #[test]
-    fn strip_envelope_passes_through_clean_and_non_object_payloads() {
-        assert_eq!(
-            strip_envelope(&serde_json::json!({"a": 1})),
-            serde_json::json!({"a": 1})
-        );
-        assert_eq!(
-            strip_envelope(&serde_json::json!([1, 2])),
-            serde_json::json!([1, 2])
-        );
-        assert_eq!(
-            strip_envelope(&serde_json::json!("x")),
-            serde_json::json!("x")
-        );
     }
 
     #[test]

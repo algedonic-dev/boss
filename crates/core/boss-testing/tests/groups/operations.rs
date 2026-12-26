@@ -47,6 +47,8 @@ mod ops_runner_wake_sh;
 mod probe_front_door_sh;
 #[path = "../prove_gate_volume_sh.rs"]
 mod prove_gate_volume_sh;
+#[path = "../publish_factory_seats_sh.rs"]
+mod publish_factory_seats_sh;
 #[path = "../read_service_address_sh.rs"]
 mod read_service_address_sh;
 #[path = "../recovery_kit_sh.rs"]

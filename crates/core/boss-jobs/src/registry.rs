@@ -1730,9 +1730,12 @@ fn packet_view(job_metadata: &serde_json::Value) -> serde_json::Value {
 ///   one that waited only on the parent's own steps would return the
 ///   parent while its child stood open; a station's route completes a
 ///   terminal only when its `ready_when` holds.
-/// - `job.unheld`: no open step of the packet carries a `hold`, as a held
-///   car's `review` does. A released hold is written
-///   `false` and reads as none ([`crate::stranded::marked`]).
+/// - `job.unheld`: no open step of the packet carries a `hold` or an
+///   operator's stop, as a held car's `review` does, and a car owes no
+///   release ([`crate::car_release::owes_a_release`]). A released hold is
+///   written `false` and reads as none ([`crate::stranded::marked`]), but
+///   so is one cleared with no release, and a frame that moved on that
+///   cannot be moved back when the dock holds the car again (9d7a6b57).
 ///
 /// An absent fact is false, so each is named for the side that lets a
 /// packet go: read where it is not given, it holds. It is not given to
@@ -1743,10 +1746,14 @@ fn frame_view(
     frame: &crate::station_frames::StationFrame,
     steps: &[Step],
 ) -> serde_json::Value {
-    let unheld = !steps.iter().any(|step| {
+    let braked = steps.iter().any(|step| {
         !matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
-            && crate::stranded::marked(&step.metadata, "hold").is_some()
+            && (crate::stranded::marked(&step.metadata, "hold").is_some()
+                || crate::car::has_operator_stop(&step.metadata))
     });
+    let owes_a_release = job.kind == crate::regions::CAR_KIND
+        && crate::car_release::owes_a_release(&crate::regions::packet_value(job, steps));
+    let unheld = !braked && !owes_a_release;
     serde_json::json!({
         "metadata": job.metadata,
         "returned": frame.last_return,
@@ -7293,6 +7300,7 @@ mod tests {
                 workflow_kind: spec.kind.clone(),
                 workflow_version: spec.version,
                 step_ids: frame_steps.iter().map(|step| step.id).collect(),
+                packet: Default::default(),
             },
             returned: None,
             last_return: None,
@@ -7346,6 +7354,117 @@ mod tests {
         steps[1].status = StepStatus::Ready;
         steps[1].metadata = serde_json::json!({ "hold": false });
         assert!(unheld(&steps));
+    }
+
+    /// A CLEARED MARKER IS NOT A RELEASE (backlog 9d7a6b57). A bare release
+    /// or a metadata merge takes `hold` off a car the dock will hold again,
+    /// and a frame that moved in between cannot be moved back. So a car once
+    /// held for a review, or once released, is let go only by a release at
+    /// the head its gate vouches for, as the dock's own judge reads it.
+    #[test]
+    fn a_frame_reads_a_judged_car_unheld_only_on_a_release_at_its_gated_head() {
+        let (h1, h2) = ("1".repeat(40), "2".repeat(40));
+        let (mut job, _, frame, mut steps) = frame_fixture();
+        job.kind = crate::regions::CAR_KIND.into();
+        job.metadata = serde_json::json!({ "regate_receipt": { "head": h1 } });
+        steps[1].spec_slug = Some(crate::car::REVIEW_SLUG.into());
+        steps[1].status = StepStatus::Ready;
+        let release =
+            |sha: &str| serde_json::json!({ "sha": sha, "review": "run-r", "verdict": "release" });
+        let unheld = |job: &Job, steps: &mut [Step], review: serde_json::Value| {
+            steps[1].metadata = review;
+            frame_view(job, &frame, steps)["unheld"] == true
+        };
+
+        let mut other_verdict = release(&h1);
+        other_verdict["verdict"] = "changes".into();
+        let mut no_review = release(&h1);
+        no_review["review"] = "".into();
+        for (review, want, why) in [
+            (serde_json::json!({}), true, "a car nothing ever held"),
+            (
+                serde_json::json!({ "hold_sha": h1 }),
+                false,
+                "a review hold cleared bare",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "hold": null, "bare_release": {"by": "a"} }),
+                false,
+                "the bare release's own record is not a verdict",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": release(&h1) }),
+                true,
+                "released at its gated head",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h2, "release": release(&h1) }),
+                true,
+                "a release the dock's replay carried leaves the held head behind",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h2, "release": release(&h2) }),
+                false,
+                "released at another head",
+            ),
+            (
+                serde_json::json!({ "release": release(&h2) }),
+                false,
+                "a red-train hold cleared after the head moved",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": other_verdict }),
+                false,
+                "a record that is no release",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": no_review }),
+                false,
+                "a release that names no review",
+            ),
+            (
+                serde_json::json!({ "release": release(&h1), "hold": "judged red" }),
+                false,
+                "held again after its release",
+            ),
+            (
+                serde_json::json!({ "release": release(&h1), "operator_stop": true }),
+                false,
+                "stopped by an operator",
+            ),
+        ] {
+            assert_eq!(unheld(&job, &mut steps, review), want, "{why}");
+        }
+
+        // A head nobody can read vouches for nothing.
+        let released = serde_json::json!({ "hold_sha": h1, "release": release(&h1) });
+        job.metadata = serde_json::json!({});
+        assert!(!unheld(&job, &mut steps, released));
+        assert!(unheld(&job, &mut steps, serde_json::json!({})));
+    }
+
+    /// A car whose protocol declares its own Release step waits for that
+    /// step's release, whether or not anything holds it (backlog 74515a2c).
+    #[test]
+    fn a_frame_reads_a_phased_car_unheld_only_once_its_release_step_records_one() {
+        let h1 = "1".repeat(40);
+        let (mut job, _, frame, mut steps) = frame_fixture();
+        job.kind = crate::regions::CAR_KIND.into();
+        job.metadata = serde_json::json!({ "regate_receipt": { "head": h1 } });
+        steps[1].spec_slug = Some(crate::car::REVIEW_SLUG.into());
+        steps[1].status = StepStatus::Completed;
+        steps[2].spec_slug = Some(crate::eligibility::RELEASE_STEP.into());
+        steps[2].status = StepStatus::Ready;
+        steps[2].metadata = serde_json::json!({});
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == false);
+        steps[2].metadata = serde_json::json!({
+            "hold_sha": h1,
+            "release": { "sha": h1, "review": "run-r", "verdict": "release" },
+        });
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == true);
+        // The review reopened: its release is not one of a finished review.
+        steps[1].status = StepStatus::Ready;
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == false);
     }
 
     #[test]

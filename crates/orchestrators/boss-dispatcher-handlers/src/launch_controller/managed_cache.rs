@@ -11,6 +11,7 @@ pub(crate) mod collection;
 pub(crate) mod collector;
 pub(crate) mod files;
 pub(crate) mod ipc;
+pub(crate) mod issuer;
 pub(crate) mod retention;
 pub(crate) mod scope;
 pub(crate) mod verification;
@@ -118,7 +119,18 @@ pub(crate) fn acquire<S: Store>(
     nonce: uuid::Uuid,
     store: &mut S,
 ) -> Result<Lease, CacheError> {
-    let installed = Installed::from_binding(b)?;
+    acquire_installed(p, b, nonce, Installed::from_binding(b)?, store)
+}
+
+/// Lease `installed`, which the caller took from the bindings or, for a real
+/// store, from the login it selects (files/selection.rs).
+fn acquire_installed<S: Store>(
+    p: &Prepared,
+    b: &Bindings,
+    nonce: uuid::Uuid,
+    installed: Installed,
+    store: &mut S,
+) -> Result<Lease, CacheError> {
     if nonce.is_nil()
         || p.login != b.secret
         || p.login_file != b.login_file
@@ -274,10 +286,11 @@ mod tests {
             helper_sha256: "d".repeat(64),
             kubectl_sha256: "e".repeat(64),
             credential: "dedicated-managed-login".into(),
-            issuer: "dedicated-issuer".into(),
+            issuer: super::verification::ISSUER.into(),
             principal: "authorized-fixture-principal".into(),
             scopes: vec!["managed-exec".into()],
-            storage_generation: "installed-one".into(),
+            // A UUID, so a store fixture can plant its login under it.
+            storage_generation: "5f0c1f0e-6f3e-4c39-8a53-000000000001".into(),
             login_file: "auth.json".into(),
             secret: p.login.clone(),
             renewal_owner: "trusted-broker".into(),

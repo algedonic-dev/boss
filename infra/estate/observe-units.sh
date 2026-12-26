@@ -21,8 +21,10 @@
 # hardcoded per unit name:
 #   - the unit file must be loaded (a not-found unit is a broken watch
 #     list, and the watcher screams instead of skipping);
-#   - ActiveState=failed is unhealthy, as are a non-success Result and
-#     a non-zero ExecMainStatus;
+#   - ActiveState=failed is unhealthy, as is a non-success Result; a
+#     non-zero ExecMainStatus is unhealthy only when systemd recorded no
+#     Result, because Result=success over a nonzero status is a line
+#     systemd was told to tolerate (backlog d08b7903);
 #   - a .timer must be active (armed) — a disarmed timer is the same
 #     quiet-conductor class, one hop earlier;
 #   - a .service must be active unless Type=oneshot, whose resting
@@ -322,7 +324,21 @@ for unit in "$@"; do
     if [ "$load" != "loaded" ]; then healthy=false; fi
     if [ "$active" = "failed" ]; then healthy=false; fi
     case "$result" in "" | success) ;; *) healthy=false ;; esac
-    case "$exec_status" in "" | 0) ;; *) healthy=false ;; esac
+    # SYSTEMD'S RESULT IS THE VERDICT; ExecMainStatus IS ITS EVIDENCE
+    # (backlog d08b7903). A `-`-prefixed ExecStart that exits nonzero
+    # leaves ExecMainStatus at that exit while systemd records
+    # Result=success — the line was declared tolerable — and so does an
+    # exit SuccessExitStatus= names. Judging the status on its own
+    # reported the forge's estate-observe-host.service red whenever its
+    # dash-prefixed observe-volumes.sh line could not reach the jobs API,
+    # on a run whose journal said "Deactivated successfully"; one run
+    # stood in three comparisons and filed an urgent ESTATE ALARM
+    # thirteen times. A non-success Result is already red above, so the
+    # status decides only when systemd gave no Result at all: a missing
+    # verdict is not read as a passing one.
+    if [ -z "$result" ]; then
+        case "$exec_status" in "" | 0) ;; *) healthy=false ;; esac
+    fi
     # Expected-active, derived: oneshot services rest inactive between
     # firings; everything else watched here (daemons, armed timers)
     # must be active. `activating` is deliberately unhealthy — a

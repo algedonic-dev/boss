@@ -383,7 +383,7 @@ pub fn alarm_body(f: &Finding, owner: &str, now: DateTime<Utc>) -> Json {
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -845,7 +845,7 @@ mod tests {
         };
         let b = alarm_body(&f, "emp-owner", at(NOW));
         assert_eq!(b["kind"], "backlog-item");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"]["estate_finding"], "ops_queue:forge");
         assert_eq!(b["metadata"]["scope"], SCOPE);
         assert_eq!(b["metadata"]["condition"], "silent");

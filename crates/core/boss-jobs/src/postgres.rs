@@ -8,7 +8,7 @@ use sqlx::PgPool;
 
 use crate::port::{
     Admission, AssignmentRow, DepartmentFilter, JobFilter, JobScope, JobsError, JobsRepository,
-    StepVersion, spent_nonce, validate_job_list_request,
+    JudgedOn, StepVersion, While, spent_nonce, validate_job_list_request,
 };
 
 pub struct PgJobs {
@@ -111,13 +111,15 @@ impl PgJobs {
     /// and [`JobsRepository::update_step_if_unchanged_at`] (`read` = the
     /// version the caller's copy was read at). One UPDATE, so the two
     /// doors cannot disagree about anything but the judgement.
-    /// `while_open` names a step of the same packet that must still be
-    /// open, held `FOR SHARE` in this transaction (backlog 130ecb26).
+    /// `held` is what else must still read so in this transaction: a step
+    /// of the same packet that is open, held `FOR SHARE` (backlog
+    /// 130ecb26), or the record the write was copied from.
     async fn write_step(
         &self,
         step: &Step,
         read: Option<StepVersion>,
-        while_open: Option<&StepId>,
+        held: Option<While<'_>>,
+        retirement: Option<&crate::changes_alarm_retirement::Retirement>,
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
@@ -127,10 +129,19 @@ impl PgJobs {
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         let outcome=async {
+        // Take the alarm, car and review locks in the guard's shared
+        // sorted order, before the ordinary completion takes its parent.
+        if let Some(guard) = retirement
+            && (step.status != StepStatus::Completed
+                || lock_stale_changes_alarm_in_tx(&mut tx, &step.job_id, &guard.car, &guard.review)
+                    .await? != Some(guard.reason))
+        {
+            return Err(JobsError::StepChanged { id: step.id });
+        }
         // Parent before step: whole-job close and re-pin use that order.
         // Reserve the table write modes before either row lock, as native
         // selection fences the same tables in jobs-then-steps order.
-        let completion_parent: Option<serde_json::Value> = if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+        let completion_parent: Option<serde_json::Value> = if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) || matches!(held, Some(While::Judged(_))) {
             sqlx::query("LOCK TABLE jobs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx).await.map_err(|e| JobsError::Storage(e.to_string()))?;
             sqlx::query_scalar("SELECT j.metadata FROM jobs j JOIN steps s ON s.job_id=j.id WHERE s.id=$1 FOR UPDATE OF j")
@@ -168,6 +179,13 @@ impl PgJobs {
         };
         let row_version = row.row_version;
         let current = row_to_step(row.step)?;
+        if let Some(guard) = retirement
+            && (current.job_id != step.job_id
+                || current.assignee_id != guard.assignee_id
+                || !crate::changes_alarm_retirement::retirement_step(&current))
+        {
+            return Err(JobsError::StepChanged { id: step.id });
+        }
         if !matches!(current.status, StepStatus::Completed | StepStatus::Skipped)
             && matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
         {
@@ -221,7 +239,7 @@ impl PgJobs {
         // row as committed: so a completion either landed before this
         // judgement (refused here) or lands after this write is on the
         // record. Never the other way round.
-        if let Some(open) = while_open {
+        if let Some(While::Open(open)) = held {
             let watched: Option<String> = sqlx::query_scalar(
                 "SELECT status FROM steps WHERE id = $1 AND job_id = $2 FOR SHARE",
             )
@@ -234,6 +252,24 @@ impl PgJobs {
                 .map(|s| parse_step_status(&s).ok_or_else(|| step_status_err(&s)))
                 .transpose()?;
             crate::while_open::judge(*open, watched)?;
+        }
+        // THE RECORD COPIED FROM, READ AGAIN UNDER THE PACKET'S LOCK. The
+        // parent row is held above, so a packet edit, and a completion
+        // through this write, either committed before this read or waits.
+        if let Some(While::Judged(judged)) = held {
+            let packet = get_job_on(&mut *tx, &current.job_id).await?;
+            let versions = sqlx::query_as::<_, VersionedStepRow>(&format!(
+                "{VERSIONED_STEP_SELECT} WHERE job_id = $1"
+            ))
+            .bind(*current.job_id.inner().as_uuid())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| JobsError::Storage(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((row_to_step(row.step)?.id, StepVersion::new(row.row_version))))
+            .collect::<Result<_, JobsError>>()?;
+            judged.stands(&step.id, packet.as_ref(), &versions)?;
+            crate::port::admit_copy(events, &current.metadata)?;
         }
         let result = sqlx::query(
             r#"
@@ -683,7 +719,7 @@ async fn signer_job_in(
     guard.check_job(job.as_ref(), stamp)
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, serde::Deserialize)]
 pub(crate) struct StepRow {
     id: uuid::Uuid,
     job_id: uuid::Uuid,
@@ -1204,6 +1240,83 @@ fn review_car_sql(bind: usize) -> String {
     )
 }
 
+fn answering_item_sql(bind: usize) -> String {
+    format!(
+        "(${bind}::text IS NULL OR (kind = 'ship-a-change' AND (\
+         metadata @> jsonb_build_object('{primary}', ${bind}::text) OR \
+         metadata @> jsonb_build_object('{secondary}', jsonb_build_array(${bind}::text)))))",
+        primary = crate::car::BACKLOG_ITEM,
+        secondary = crate::car::ALSO_ANSWERS,
+    )
+}
+
+async fn car_transfer_history(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    car: JobId,
+    candidate: JobId,
+) -> Result<Vec<crate::car_release::transfer_write::HistoryRow>, JobsError> {
+    use crate::car_release::{
+        ORIGINAL_VERDICT_KEY, REVIEW_HISTORY_LIMIT, transfer_write::HistoryRow,
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        job: JobRow,
+        steps: sqlx::types::Json<Vec<StepRow>>,
+        original: Option<String>,
+    }
+    // At READ COMMITTED one statement gives the population, Building step
+    // and first verdict the same snapshot, inside the paired write
+    // transaction after the car and its candidate review are locked.
+    let rows = sqlx::query_as::<_, Row>(&format!(
+        "WITH history AS (
+            SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id,
+                   status, priority_number AS priority, opened_on, opened_at, due_on,
+                   closed_on, metadata, tags, partition
+            FROM jobs WHERE kind = 'agent-run' AND {} ORDER BY id LIMIT $2
+        )
+        SELECT history.*,
+               COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.sort_order, s.id)
+                         FROM steps s WHERE s.job_id = history.id), '[]'::jsonb) AS steps,
+               CASE WHEN history.id <> $4 THEN (
+                   SELECT r.receipt FROM steps s
+                   LEFT JOIN step_first_records r ON r.step_id = s.id AND r.key = $3
+                   WHERE s.job_id = history.id AND s.spec_slug = 'building'
+                   ORDER BY s.sort_order, s.id LIMIT 1
+               ) END AS original
+        FROM history",
+        review_car_sql(1)
+    ))
+    .bind(car.to_string())
+    .bind(REVIEW_HISTORY_LIMIT + 1)
+    .bind(ORIGINAL_VERDICT_KEY)
+    .bind(*candidate.inner().as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))?;
+    rows.into_iter()
+        .map(|row| {
+            let steps = row
+                .steps
+                .0
+                .into_iter()
+                .map(row_to_step)
+                .collect::<Result<_, _>>()?;
+            let original = row
+                .original
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()
+                .map_err(|_| JobsError::Storage("invalid first record projection".into()))?;
+            Ok(HistoryRow {
+                job: row_to_job(row.job),
+                steps,
+                original,
+            })
+        })
+        .collect()
+}
+
 /// `JobFilter::priority_range` as the two SMALLINT bounds a list read
 /// compares `priority_number` with (backlog 9ca42fe5). A bound past
 /// SMALLINT's top clamps to it, which keeps the same rows: the column's
@@ -1426,6 +1539,8 @@ fn refuse_before_admission(
     steps: &[Step],
     step_events: &[boss_core::event::Event],
 ) -> Result<(), JobsError> {
+    crate::block::preserve_deferral(&serde_json::Value::Null, &job.metadata)
+        .map_err(JobsError::ImmutableMetadata)?;
     if [
         crate::metadata_immutability::KEY,
         crate::metadata_immutability::GUARDED_KEY,
@@ -2137,6 +2252,76 @@ enum FrameReturn {
     },
 }
 
+/// Write the packet a returning frame's duty named a duplicate onto the
+/// packet it matches ([`crate::duplicate_fold`]), in the return's own
+/// transaction: both stand or neither does, and a retry reads the
+/// recorded pop before it gets here. The match may have closed since the
+/// duty was judged, and is evidence of the same fact then.
+///
+/// The match's row is locked after this packet's. Two packets folded into
+/// each other at once can deadlock; the database ends one return, which
+/// wrote nothing, and its re-send finishes it.
+async fn fold_duplicate_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &crate::registry::WorkflowSpec,
+    steps: &[Step],
+    stamp: &boss_core::publisher::EventStamp,
+) -> Result<(), JobsError> {
+    use crate::duplicate_fold;
+
+    let refused = |why: String| {
+        JobsError::SelectionConflict(format!(
+            "station frame {} was not returned: {why}",
+            frame.id
+        ))
+    };
+    if !duplicate_fold::declared(spec).map_err(refused)? {
+        return Ok(());
+    }
+    let Some(duty) = steps.iter().find(|step| {
+        frame.admitted.step_ids.contains(&step.id)
+            && step.spec_slug.as_deref() == Some(duplicate_fold::DUTY)
+            && step.status == StepStatus::Completed
+    }) else {
+        return Ok(());
+    };
+    let Some(original) = duplicate_fold::matched(duty).map_err(refused)? else {
+        return Ok(());
+    };
+    let mut original = job_locked(tx, &original, "FOR UPDATE")
+        .await?
+        .ok_or_else(|| refused(format!("no packet {original} holds the evidence")))?;
+    let patch =
+        duplicate_fold::folded_onto(&original.metadata, job, frame, duty).map_err(refused)?;
+    let Some(metadata) = original.metadata.as_object_mut() else {
+        return Err(refused(format!(
+            "packet {}'s metadata is no object",
+            original.id
+        )));
+    };
+    metadata.extend(patch.clone());
+    // The list is bounded, so it is charged to the reserve a packet's
+    // transitions keep: this packet's return does not wait on the size
+    // of another.
+    let event = stamp.event(
+        crate::events::JOB_UPDATED,
+        serde_json::to_value(&original).map_err(|e| JobsError::Storage(e.to_string()))?,
+    );
+    crate::packet_budget::admit(&event, false).map_err(JobsError::OverBudget)?;
+    sqlx::query("UPDATE jobs SET metadata = metadata || $2::jsonb, updated_at = $3 WHERE id = $1")
+        .bind(*original.id.inner().as_uuid())
+        .bind(serde_json::Value::Object(patch))
+        .bind(stamp.timestamp)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| JobsError::Storage(error.to_string()))?;
+    boss_events::outbox::record_event_in_tx(tx, &event)
+        .await
+        .map_err(JobsError::Storage)
+}
+
 /// Return the frame `terminal_step_id` completed, and apply its parent's
 /// route, inside the caller's transaction: a `return` route returns the
 /// parent's own frame through this same function. Any `Err` leaves writes
@@ -2411,6 +2596,7 @@ async fn return_frame_in_tx(
     boss_events::outbox::record_event_in_tx(tx, &pop)
         .await
         .map_err(JobsError::Storage)?;
+    fold_duplicate_in(tx, &job, frame, &spec, &steps, &stamp).await?;
     // Replay must see the old frame leave before the next frame arrives.
     // A failed admission rolls the pop, packet outputs and skips back.
     route_return_to_child_in_tx(tx, &popped, pop.id, &stamp).await?;
@@ -2765,9 +2951,6 @@ async fn station_frame_history_in(
     Ok((events, frames))
 }
 
-const CHANGES_WATCH_FILER: &str =
-    "automation:rule:a-changes-held-car-is-returned-and-alarmed-until-repaired";
-
 /// Judge the repair watch's alarm, car and original review inside the retirement writer's
 /// transaction. `None` leaves an ineligible or unreadable alarm open.
 /// Eligibility supplies evidence only. The writer must still validate its
@@ -2809,7 +2992,8 @@ pub async fn lock_stale_changes_alarm_in_tx(
     // alarm, and the remaining alarm metadata alone does not identify its
     // raiser. Read that admission stamp while still holding the alarm row.
     if alarm.kind != "backlog-item"
-        || alarm.metadata[crate::opened_by::OPENED_BY_KEY].as_str() != Some(CHANGES_WATCH_FILER)
+        || alarm.metadata[crate::opened_by::OPENED_BY_KEY].as_str()
+            != Some(crate::changes_alarm_retirement::FILER)
         || car.kind != "ship-a-change"
         || review.kind != "agent-run"
         || alarm.partition != car.partition
@@ -2819,11 +3003,12 @@ pub async fn lock_stale_changes_alarm_in_tx(
     }
 
     reserve_step_write(tx).await?;
-    let steps = steps_locked(tx, car_id, &["review".into(), "merged".into()], "FOR SHARE").await?;
-    for slug in ["review", "merged"] {
+    let slugs = ["review", "release", "merged", "abandoned"].map(str::to_string);
+    let steps = steps_locked(tx, car_id, &slugs, "FOR SHARE").await?;
+    for slug in &slugs {
         if steps
             .iter()
-            .filter(|step| step.spec_slug.as_deref() == Some(slug))
+            .filter(|step| step.spec_slug.as_deref() == Some(slug.as_str()))
             .count()
             > 1
         {
@@ -4632,7 +4817,8 @@ impl JobsRepository for PgJobs {
             }
             let run = run.ok_or(JobsError::NotFound(request.run))?;
             let run_steps = all_steps_locked(&mut tx, &request.run, "FOR SHARE").await?;
-            let write = prepare_commit(request, (&car, &steps), (&run, &run_steps), stamp)?;
+            let history = car_transfer_history(&mut tx, request.car, request.run).await?;
+            let write = prepare_commit(request, (&car, &steps), (&run, &run_steps), history, stamp)?;
             for step in [&write.review, &write.release] {
                 preserve_first_records(&mut tx, &step.id, &step.metadata).await?;
                 let stored = sqlx::query_as::<_, VersionedStepRow>(
@@ -5454,6 +5640,7 @@ impl JobsRepository for PgJobs {
             .department
             .as_ref()
             .map(|d| d.declaring_kinds.as_slice());
+        let answering_item = filter.answering_item.map(|item| item.to_string());
 
         // Translate the scope into three mutually-exclusive parameter
         // sets. Exactly one of scope_owner / scope_owners /
@@ -5473,7 +5660,9 @@ impl JobsRepository for PgJobs {
 
         // Ready-step batches and whole review histories need a count
         // and page from one snapshot, even if a write lands between reads.
-        let mut snapshot = if filter.unassigned_ready_step.is_some() || filter.review_car.is_some()
+        let mut snapshot = if filter.unassigned_ready_step.is_some()
+            || filter.review_car.is_some()
+            || answering_item.is_some()
         {
             Some(
                 self.pool
@@ -5589,6 +5778,7 @@ impl JobsRepository for PgJobs {
               -- never fetched a 750 (backlog 9ca42fe5).
               AND ($27::smallint IS NULL
                    OR priority_number BETWEEN $27 AND $28::smallint)
+              AND {answering_item}
               -- opened_on is a DATE: a busy day is one big tie, and a
               -- LIMIT over an arbitrary order returns an arbitrary
               -- subset (2026-09-07 held 398 closed pr-trains; the
@@ -5604,6 +5794,7 @@ impl JobsRepository for PgJobs {
         "#,
             scope = job_scope_sql("", 7),
             review_car = review_car_sql(26),
+            answering_item = answering_item_sql(29),
         );
 
         let page = sqlx::query_as::<_, JobRow>(&list_sql)
@@ -5634,7 +5825,8 @@ impl JobsRepository for PgJobs {
             .bind(filter.company_outcome.as_deref())
             .bind(filter.review_car.as_deref())
             .bind(priority_floor)
-            .bind(priority_ceiling);
+            .bind(priority_ceiling)
+            .bind(answering_item.as_deref());
         let rows = match snapshot.as_mut() {
             Some(transaction) => page.fetch_all(&mut **transaction).await,
             None => page.fetch_all(&self.pool).await,
@@ -5709,9 +5901,11 @@ impl JobsRepository for PgJobs {
               -- reason.
               AND ($24::smallint IS NULL
                    OR priority_number BETWEEN $24 AND $25::smallint)
+              AND {answering_item}
             "#,
             scope = job_scope_sql("", 5),
             review_car = review_car_sql(23),
+            answering_item = answering_item_sql(26),
         );
         let count = sqlx::query_scalar(&count_sql)
             .bind(filter.kind.as_deref())
@@ -5738,7 +5932,8 @@ impl JobsRepository for PgJobs {
             .bind(filter.company_outcome.as_deref())
             .bind(filter.review_car.as_deref())
             .bind(priority_floor)
-            .bind(priority_ceiling);
+            .bind(priority_ceiling)
+            .bind(answering_item.as_deref());
         let total: i64 = match snapshot.as_mut() {
             Some(transaction) => count.fetch_one(&mut **transaction).await,
             None => count.fetch_one(&self.pool).await,
@@ -5809,7 +6004,7 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, None, None, now, events).await
+        self.write_step(step, None, None, None, now, events).await
     }
 
     async fn update_step_if_unchanged_at(
@@ -5819,7 +6014,20 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, Some(read), None, now, events).await
+        self.write_step(step, Some(read), None, None, now, events)
+            .await
+    }
+
+    async fn retire_changes_alarm_step_at(
+        &self,
+        step: &Step,
+        read: StepVersion,
+        guard: &crate::changes_alarm_retirement::Retirement,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        self.write_step(step, Some(read), None, Some(guard), now, events)
+            .await
     }
 
     async fn update_step_while_open_at(
@@ -5830,8 +6038,28 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, Some(read), Some(open), now, events)
+        self.write_step(step, Some(read), Some(While::Open(open)), None, now, events)
             .await
+    }
+
+    async fn complete_step_from_record_at(
+        &self,
+        step: &Step,
+        judged: JudgedOn<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let read = judged.steps.get(&step.id).copied();
+        let read = read.ok_or(JobsError::StepNotFound(step.id))?;
+        self.write_step(
+            step,
+            Some(read),
+            Some(While::Judged(judged)),
+            None,
+            now,
+            events,
+        )
+        .await
     }
 
     async fn first_step_record(
@@ -6580,7 +6808,27 @@ impl JobsRepository for PgJobs {
         );
         let packets = population.packets;
         observation.ingress.enter(Phase::LockedJudgement);
-        let population = context.revalidated_evidence(&packets, stamp.timestamp)?;
+        let feed_stop = if let Some(tree) = &context.tree_selection
+            && tree.inputs.feed_stop.is_some()
+        {
+            // jobs, steps, workflows and stations are already fenced.
+            // The open population is reused and the pass is reread here,
+            // before any mutation, from the owning transaction.
+            deadline.constrain_sql(&mut tx).await?;
+            let runs = open_feed_runs_on(&mut *tx).await?;
+            crate::station_feed::confirmed_pull_stop(
+                crate::station_feed::native_pull_constraints(
+                    &context.scope, &stations, &context.active_workflows,
+                ),
+                &stations,
+                &tree.inputs.protocols,
+                &packets,
+                &runs,
+            )
+        } else {
+            None
+        };
+        let population = context.revalidated_evidence_at_feed(&packets, stamp.timestamp, feed_stop.as_ref())?;
         consumption["definitions"] = serde_json::json!({
             "workflows": workflows,
             "stations": stations,
@@ -6843,6 +7091,47 @@ impl JobsRepository for PgJobs {
         stamp: &boss_core::publisher::EventStamp,
     ) -> Result<serde_json::Value, crate::operating_rules::WriteError> {
         crate::operating_rules::postgres::write(&self.pool, name, mutation, stamp).await
+    }
+
+    async fn save_factory_seat_draft(
+        &self,
+        input: &str,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .save_draft(input, stamp)
+            .await
+    }
+
+    async fn read_factory_seat_draft(
+        &self,
+        revision: std::num::NonZeroU64,
+        digest: &str,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .read_draft(revision, digest)
+            .await
+    }
+
+    async fn read_published_factory_seats(
+        &self,
+        revision: Option<std::num::NonZeroU64>,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .read_published(revision, &crate::agents::PgAgents::new(self.pool.clone()))
+            .await
+    }
+
+    async fn publish_factory_seat_draft(
+        &self,
+        revision: std::num::NonZeroU64,
+        digest: &str,
+        approval: Option<uuid::Uuid>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .publish_draft(revision, digest, approval, stamp)
+            .await
     }
 
     async fn record_events(&self, events: &[boss_core::event::Event]) -> Result<(), JobsError> {
@@ -8431,6 +8720,7 @@ async fn claim_step_in_transaction(
             .map_err(JobsError::Storage)?;
         crate::qualified_slice::admit(&job, &before, protocol.as_ref())?;
     }
+    crate::block::admit_claim(&job)?;
     // THE BAY IS COUNTED UNDER THE STATION'S LOCK (backlog 5a571b1a):
     // the claim door's count was a read before this transaction, so two
     // claims could both read an equipment station's last bay free. Taken

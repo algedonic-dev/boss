@@ -753,7 +753,7 @@ fn alarm_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -809,7 +809,7 @@ fn blind_body(
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -861,7 +861,7 @@ fn door_body(key: &str, entry: &Value, evidence: &str, owner: &str) -> Value {
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -926,7 +926,7 @@ fn staleness_body(stale: &Value, evidence: &str, owner: &str) -> Value {
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -1449,7 +1449,7 @@ mod tests {
         assert!(detail.contains(UNSEARCHABLE), "{detail}");
         assert_eq!(body["metadata"]["estate_finding"], BLIND_FORGE);
         assert_eq!(body["metadata"]["host"], "forge");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         // And a row that could not look carries the key as unrecovered,
         // while one that listed the host evaluated is evidence it can see.
         assert!(unrecovered_keys(&c).contains(BLIND_FORGE));
@@ -1630,7 +1630,7 @@ mod tests {
             "",
             "emp-owner",
         );
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["owner_id"], "emp-owner", "the owner is the one handed in");
         assert_eq!(b["metadata"]["estate_finding"], "not_ready:cp-2");
         assert!(b["title"].as_str().unwrap().contains("not_ready:cp-2"));
@@ -1732,7 +1732,7 @@ mod tests {
             !title.contains("consecutive"),
             "the band is the persistence: {title}"
         );
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["owner_id"], "emp-owner");
         assert_eq!(b["metadata"]["estate_finding"], "door_dark:dev-ssh/lan");
         assert_eq!(b["metadata"]["scope"], "door");
@@ -1919,7 +1919,7 @@ mod tests {
             "cadence_s": 300, "age_s": 2400,
         });
         let b = staleness_body(&stale, "evt", "emp-owner");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"]["estate_finding"], "unobserved:boss-gcp");
         assert_eq!(b["metadata"]["host"], "boss-gcp");
         let title = b["title"].as_str().unwrap();
@@ -2386,7 +2386,7 @@ mod per_host_series_tests {
                 .map(|(_, body)| body)
                 .collect();
             assert_eq!(posts.len(), 1, "{posts:?}");
-            assert_eq!(posts[0]["priority"], "urgent");
+            assert_eq!(posts[0]["priority"], "critical");
             assert!(posts[0].to_string().contains("failed-uid"));
             assert!(
                 raised(&stub).contains(&key.to_string()),

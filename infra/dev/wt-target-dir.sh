@@ -34,8 +34,10 @@
 # that shares a target dir with a checkout it does not own. The
 # cluster gate runner `git clone`s into a per-run emptyDir and exports
 # its own /gate-target/target (infra/gate-runner/run.sh), forge CI
-# clones too, and the operator's /work/boss owns /scratch/target — all
-# three are MAIN worktrees, all three are left exactly as they are.
+# clones too, and the operator's /work/boss uses the target named
+# below (/scratch/target-boss) when built through wt-cargo. The
+# isolation check leaves the already-selected target in a main
+# checkout alone.
 # Redirecting a gate would trade a false red for a cold ~74 GB build.
 
 # wt_target_dir <target-root> <repo-root>
@@ -48,7 +50,7 @@ wt_target_dir() {
     printf '%s/target-%s\n' "$1" "$(basename "$2")"
 }
 
-# wt_target_lock <target-root> <repo-root>
+# wt_target_lock <target-root> <repo-root> [resolved-target]
 #
 # The lock a build holds on that dir (backlog 94cd0c23, 2026-09-27):
 # wt-cargo takes it SHARED for cargo's whole run, and a green's free
@@ -58,7 +60,22 @@ wt_target_dir() {
 # it holds the lock; a plain file, so the reclaim's `*/` walk never
 # counts it as a target.
 wt_target_lock() {
-    printf '%s.lock\n' "$(wt_target_dir "$1" "$2")"
+    printf '%s.lock\n' "${3:-$(wt_target_dir "$1" "$2")}"
+}
+
+# wt_uses_native_cargo_settings <repo-root>
+#
+# The native controller's standalone source tree and environment name
+# one private volume (backlog ad1d559d). Both cargo doors use that
+# published target and jobs value. dev-build_test.py checks this reader
+# against the controller's own environment declaration.
+wt_uses_native_cargo_settings() {
+    [[ "$1" == /workspace/source &&
+        "${CARGO_TARGET_DIR:-}" == /workspace/target &&
+        "${CARGO_HOME:-}" == /workspace/cargo &&
+        "${WT_TARGET_ROOT:-}" == /workspace/cache &&
+        "${WT_SEED:-}" == /workspace/no-seed &&
+        "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]
 }
 
 # wt_isolate_target_dir [repo-root]

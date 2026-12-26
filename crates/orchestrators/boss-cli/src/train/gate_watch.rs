@@ -100,6 +100,13 @@ pub(crate) fn gate_end(event: &Value) -> Option<GateEnd> {
         return None;
     }
     let pod = event.get("object")?;
+    // TTL cleanup sends a final MODIFIED event before deleting the pod.
+    if pod
+        .pointer("/metadata/deletionTimestamp")
+        .is_some_and(|at| !at.is_null())
+    {
+        return None;
+    }
     let labels = pod.pointer("/metadata/labels")?;
     if labels.get("app").and_then(Value::as_str) != Some("gate-runner") {
         return None;
@@ -594,6 +601,9 @@ mod tests {
             None
         );
         assert_eq!(gate_end(&event("DELETED", terminated(), true)), None);
+        let mut terminating = event("MODIFIED", terminated(), true);
+        terminating["object"]["metadata"]["deletionTimestamp"] = json!("2026-10-20T05:33:13Z");
+        assert_eq!(gate_end(&terminating), None);
         let mut other = event("MODIFIED", terminated(), true);
         other["object"]["metadata"]["labels"]["app"] = json!("something-else");
         assert_eq!(gate_end(&other), None);

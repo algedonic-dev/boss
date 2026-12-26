@@ -153,10 +153,17 @@ class Readback(unittest.TestCase):
         receipt = self.main_failure('http')
         self.assertEqual(receipt['http_status'], 403)
 
-    def main_result(self, read, archive_open=None, auth=b'age-encryption.org/v1\n-> stanza\n', auth_name=None):
+    def main_result(self, read, archive_open=None, auth=b'age-encryption.org/v1\n-> stanza\n', auth_name=None, bound=None):
         # check-gcs-backup also reads back the encrypted boss-auth archive
         # stamped beside the dump (c8dd1293): every main() here answers its
         # listing and its header read, unless a test says otherwise.
+        # `bound` is the launcher's GCS_READBACK_BOUND_S (bcb6908d); None
+        # is the restore drill's pod, which sets no such bound.
+        env = {} if bound is None else {'GCS_READBACK_BOUND_S': bound}
+        with patch.dict(os.environ, env):
+            if bound is None: os.environ.pop('GCS_READBACK_BOUND_S', None)
+            return self.main_result_in_env(read, archive_open, auth, auth_name)
+    def main_result_in_env(self, read, archive_open, auth, auth_name):
         dump_read, auth_reads = read, []
         def read(request, timeout):
             query = parse_qs(urlparse(request.full_url).query)
@@ -360,6 +367,67 @@ class Readback(unittest.TestCase):
                 self.assertEqual(receipt['result'], 'failed')
                 self.assertEqual(receipt['stage'], stage)
 
+    # The readback's bound (backlog bcb6908d). Ops-request 9ba85bd4 read
+    # 30257119242 of 34064664837 bytes in its fixed 840 s and died as a
+    # TimeoutError whose receipt named neither the bound nor the time it
+    # had run: integrity unknown, after fourteen minutes of the forge's
+    # one serial ops lane.
+    def test_the_receipt_names_the_bound_it_ran_under(self):
+        blob = gzip.compress(b'-- PostgreSQL database dump complete\n')
+        newest = obj('boss-20261002-091000.sql.gz', '2026-10-02T09:10:00Z', size=len(blob))
+        def read(request, timeout):
+            if 'alt=media' in request.full_url: return io.BytesIO(blob)
+            return io.BytesIO(json.dumps(dict(kind='storage#objects', items=[newest])).encode())
+        result, receipt = self.main_result(read, bound='3000')
+        self.assertEqual(result, 0, receipt)
+        self.assertEqual(receipt['bound_s'], 3000)
+        self.assertEqual(receipt['floor_bytes_per_second'], m.FLOOR_BYTES_PER_SECOND)
+        self.assertGreater(receipt['remaining_s'], receipt['needed_s'])
+        self.assertGreaterEqual(receipt['elapsed_s'], 0)
+    def test_an_archive_the_bound_cannot_hold_is_refused_before_its_download(self):
+        # Needs 100 s at the floor rate plus the tail; a 200-second bound
+        # cannot hold that, so it is refused in seconds, naming both
+        # numbers, rather than read for the whole bound and cut short.
+        newest = obj('boss-20261002-091000.sql.gz', '2026-10-02T09:10:00Z', size=100 * m.FLOOR_BYTES_PER_SECOND)
+        def read(request, timeout):
+            self.assertNotIn('alt=media', request.full_url)
+            return io.BytesIO(json.dumps(dict(kind='storage#objects', items=[newest])).encode())
+        result, receipt = self.main_result(read, bound='200')
+        self.assertEqual(result, 1, receipt)
+        self.assertEqual(receipt['stage'], 'bound')
+        self.assertEqual(receipt['generation'], '44')
+        self.assertEqual(receipt['bound_s'], 200)
+        self.assertEqual(receipt['needed_s'], 100 + m.TAIL_S)
+        self.assertLessEqual(receipt['remaining_s'], 200)
+        self.assertIn('needs %d s' % (100 + m.TAIL_S), receipt['error'])
+        self.assertNotIn('downloaded_bytes', receipt)
+    def test_a_bound_that_is_not_whole_seconds_is_a_configuration_refusal(self):
+        for bound in ['', '0', '-5', '3000s', '1e3', '9999999']:
+            with self.subTest(bound=bound):
+                def read(request, timeout): self.fail('nothing is read under a malformed bound')
+                result, receipt = self.main_result(read, bound=bound)
+                self.assertEqual(result, 1, receipt)
+                self.assertEqual(receipt['stage'], 'configuration')
+                self.assertNotIn('bound_s', receipt)
+    def test_without_a_bound_the_drill_reads_as_before(self):
+        # The restore drill's pod (drill-gcs-restore) sets no bound: its
+        # Job carries its own deadlines, so nothing is refused up front.
+        newest = obj('boss-20261002-091000.sql.gz', '2026-10-02T09:10:00Z', size=10 ** 12)
+        def read(request, timeout):
+            if 'alt=media' in request.full_url: raise OSError(errno.EIO, 'stop here')
+            return io.BytesIO(json.dumps(dict(kind='storage#objects', items=[newest])).encode())
+        result, receipt = self.main_result(read)
+        self.assertEqual(result, 1, receipt)
+        self.assertEqual(receipt['stage'], 'pinned-download')
+        self.assertNotIn('bound_s', receipt)
+        self.assertNotIn('needed_s', receipt)
+    def test_a_terminated_readback_says_how_long_it_ran(self):
+        with patch.dict(os.environ, {'GCS_READBACK_BOUND_S': '3000'}):
+            receipt = self.main_failure('timeout')
+        self.assertEqual(receipt['error'], 'TimeoutError')
+        self.assertEqual(receipt['bound_s'], 3000)
+        self.assertGreaterEqual(receipt['elapsed_s'], 0)
+
 subprocess_run = m.subprocess.run
 
 unittest.main()
@@ -408,6 +476,92 @@ fn the_recorded_door_is_bounded_to_one_secret_and_no_packet_arguments() {
             .unwrap();
     assert!(watch.contains("handler = \"ops.judge\""));
     assert!(watch.contains("remote archive integrity verified"));
+}
+
+/// The one number the readback runs under (backlog bcb6908d): the
+/// script's `READBACK_S`, which its inner timeout, the check's
+/// `GCS_READBACK_BOUND_S` and the docker client's bound all derive from.
+fn readback_bound() -> u64 {
+    let script =
+        std::fs::read_to_string(repo_root().join("infra/forge/check-gcs-backup.sh")).unwrap();
+    regex::Regex::new(r"(?m)^READBACK_S=([0-9]+)$")
+        .unwrap()
+        .captures(&script)
+        .expect("check-gcs-backup.sh declares READBACK_S=<seconds> on a line of its own")[1]
+        .parse()
+        .unwrap()
+}
+
+/// A `NAME = <digits>` constant of gcs-readback.py.
+fn readback_constant(name: &str) -> u64 {
+    let source = std::fs::read_to_string(repo_root().join("infra/forge/gcs-readback.py")).unwrap();
+    regex::Regex::new(&format!(r"(?m)^{name} = ([0-9_]+)$"))
+        .unwrap()
+        .captures(&source)
+        .unwrap_or_else(|| panic!("gcs-readback.py declares {name}"))[1]
+        .replace('_', "")
+        .parse()
+        .unwrap()
+}
+
+/// Backlog bcb6908d: ops-request 9ba85bd4 read 30257119242 of the
+/// 34064664837-byte archive boss-20261217-091014.sql.gz in its fixed
+/// 840 s and died a TimeoutError. The archive had grown from 1.1 GB on
+/// 2026-10-02 to 34.1 GB on 2026-12-17, about 5.7 GB a week lately, so
+/// the bound is judged against what it was measured to need.
+#[test]
+fn the_readback_bound_holds_the_archive_that_outgrew_the_last_one() {
+    const OUTGREW_BYTES: u64 = 34_064_664_837;
+    const READ_IN_840_S: u64 = 30_257_119_242;
+    let bound = readback_bound();
+    let floor = readback_constant("FLOOR_BYTES_PER_SECOND");
+    let tail = readback_constant("TAIL_S");
+    assert!(
+        floor * 840 <= READ_IN_840_S,
+        "the floor rate {floor} B/s must sit under the slowest read measured (36 MB/s, 9ba85bd4)"
+    );
+    assert!(
+        (bound - tail) * floor >= 2 * OUTGREW_BYTES,
+        "a {bound} s bound at {floor} B/s must hold twice the archive that outgrew 840 s"
+    );
+    // The runner kills the verb at its declared timeout. That must
+    // outlast every bound the script waits on in turn: each `timeout -k
+    // 5 N` before and after the readback, the kubectl door's own pull,
+    // and the readback's docker client (READBACK_S + 60, killed 5 s on).
+    let script =
+        std::fs::read_to_string(repo_root().join("infra/forge/check-gcs-backup.sh")).unwrap();
+    let steps: u64 = regex::Regex::new(r"timeout -k 5 ([0-9]+) ")
+        .unwrap()
+        .captures_iter(&script)
+        .map(|c| c[1].parse::<u64>().unwrap() + 5)
+        .sum();
+    let door =
+        std::fs::read_to_string(repo_root().join("infra/estate/ops-credentials.sh")).unwrap();
+    let door_pull: u64 = regex::Regex::new(r"BOSS_OPS_PULL_TIMEOUT_S:-([0-9]+)")
+        .unwrap()
+        .captures(&door)
+        .expect("ops_image_ready's pull bound")[1]
+        .parse::<u64>()
+        .unwrap()
+        + 5;
+    let verb: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("infra/ops/verbs/check-gcs-backup.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let declared = verb["timeout"].as_u64().unwrap();
+    let needed = steps + door_pull + bound + 65;
+    assert!(
+        declared >= needed,
+        "check-gcs-backup's timeout {declared} must outlast its steps' bounds ({needed} s)"
+    );
+    assert!(
+        verb["about"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{bound}-second")),
+        "the verb's about names the readback bound"
+    );
 }
 
 /// Review of car c00a39a8, F2 (blocking): three readers hold the verb's
@@ -507,6 +661,13 @@ case "$*" in
     [ "${STUB_FAIL:-}" != download ] || exit 1
     [ "${STUB_FAIL:-}" != silent ] || exit 0
     receipt='{"result":"ok","stage":"verified","claim":"remote-archive-integrity","generation":"44","object":"boss-20261002-091000.sql.gz","object_bytes":10,"downloaded_bytes":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","gzip_test":true,"gzip_test_exit_code":0,"completion_trailer":true,"verification_mode":"bounded-stream","listed_pages":2,"matching_dumps":2,"checked_at":"2026-10-02T02:00:00Z","auth_object":"boss-auth-20261002-091000.tar.gz.age","auth_generation":"45","auth_age_header":true}'
+    # The check reports the bound its launcher handed it (bcb6908d).
+    bound=$(printf '%s\n' "$*" | sed -n 's/.*--env GCS_READBACK_BOUND_S=\([0-9][0-9]*\) .*/\1/p')
+    receipt=$(jq -c --argjson b "${bound:-null}" '.bound_s = $b' <<< "$receipt")
+    case "${STUB_FAIL:-}" in
+      other-bound) receipt=$(jq -c '.bound_s = 840' <<< "$receipt") ;;
+      no-bound) receipt=$(jq -c 'del(.bound_s)' <<< "$receipt") ;;
+    esac
     case "${STUB_FAIL:-}" in
       legacy) receipt=$(jq -c 'del(.verification_mode)' <<< "$receipt") ;;
       no-auth) receipt=$(jq -c 'del(.auth_object, .auth_generation, .auth_age_header)' <<< "$receipt") ;;
@@ -517,6 +678,19 @@ case "$*" in
   *'docker image inspect '*|*'docker container inspect '*|*'docker create '*|*'docker rm '*) exit 0 ;;
   *) echo "unexpected stub argv" >&2; exit 2 ;;
 esac
+"#,
+    );
+    // The docker client's own bound is timeout's argv, which sudo never
+    // sees. Record it for the readback container only, so every other
+    // count this test makes still counts sudo's lines alone (bcb6908d).
+    write_exec(
+        &bin.join("timeout"),
+        r#"#!/bin/bash
+case "$*" in
+  *'docker run --rm --name boss-gcs-readback-'*) printf 'timeout %s\n' "$*" >> "$STUB_LOG" ;;
+esac
+real=$(PATH=${PATH#*:} command -v timeout) || exit 127
+exec "$real" "$@"
 "#,
     );
     let log = dir.join("argv");
@@ -531,6 +705,8 @@ esac
         "gzip-exit",
         "no-auth",
         "auth-other-night",
+        "other-bound",
+        "no-bound",
     ] {
         write_file(&log, "");
         let output = Command::new("bash")
@@ -583,12 +759,25 @@ esac
         }
         if mode != "secret" && mode != "runtime" && mode != "identity" {
             assert!(calls.contains("--read-only"));
-            assert!(calls.contains(
-                "timeout 840 /google-cloud-sdk/platform/bundledpythonunixmusl/bin/python3 /check.py"
-            ));
+            // One bound, read out of the script: the inner timeout, the
+            // number the check is told and so reports, and the docker
+            // client's bound a minute above it (bcb6908d).
+            let bound = readback_bound();
+            assert!(calls.contains(&format!(
+                "timeout {bound} /google-cloud-sdk/platform/bundledpythonunixmusl/bin/python3 /check.py"
+            )));
+            assert!(calls.contains(&format!("--env GCS_READBACK_BOUND_S={bound} ")));
+            assert!(calls.contains(&format!(
+                "timeout -k 5 {} sudo -n docker run --rm --name boss-gcs-readback-",
+                bound + 60
+            )));
             let image = format!("sha256:{:064}", 1);
             assert_eq!(
-                calls.matches(&image).count(),
+                calls
+                    .lines()
+                    .filter(|l| !l.starts_with("timeout "))
+                    .filter(|l| l.contains(&image))
+                    .count(),
                 2,
                 "both commands must use the same immutable image id"
             );

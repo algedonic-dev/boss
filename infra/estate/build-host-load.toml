@@ -38,11 +38,26 @@
 # other, standing the dev pod on w-1 (61.57 of 62.22Gi, 30.98 of 31.95
 # vCPU), stays ee6f7541's.
 #
-# WHAT IT LEAVES OUT, so nobody reads it as the whole of a node:
-#   - pods that come and go or may stand on any node: the conductor (0.1
-#     vCPU, 256Mi; on w-4 at this reading, on cp-2 on 2026-12-13, and on
-#     w-2 on 2026-12-15, where 3.67 of 3.95 beside the check) and the
-#     scheduled Jobs (the playground crawl asks 1.05 vCPU and 2.06Gi);
+# Checks v3 (design 7940f128 Q1, David 2026-12-24) moves the check to w-1,
+# out of the builders' float there: three gates, the check and two workers
+# are 52.01Gi and 26.68 vCPU with the platform's pods, and 60.57 of 62.22Gi
+# and 30.98 of 31.95 vCPU with the dev pod, so w-1's answer stays TRUE and
+# no gate the rows admit needs the check's memory. The w-1 reading is of
+# 2026-12-06; read the node again before relying on 1.65Gi of slack.
+#
+# WHAT THE SUMS ABOVE LEAVE OUT, so nobody reads them as the whole of a node:
+#   - every other pod of the converge's manifests that may stand there (the
+#     conductor, the scheduled Jobs and the small standing ones) and the
+#     conductor's consist worker, one a train (infra/consist-worker). On w-1,
+#     where the check is seated, the pin adds them all at once, by the
+#     placement each states (review 3c9c026b F2): beside the dev pod they
+#     make 31.41 of 31.95 vCPU and 61.40 of 62.22Gi. The nightly playground
+#     crawl (1.05 vCPU, 2.06Gi) and recovery sheet (0.5 vCPU, 1Gi) did not
+#     fit in that, so since 2026-12-25 their manifests refuse a build host,
+#     and w-2 or w-3 runs them. On w-4, which seats no check, no pin adds
+#     them;
+#   - pods started by hand from a file outside those manifests (a gate
+#     volume proof, a factory seat);
 #   - the DaemonSet pods that request nothing (cilium-envoy, Longhorn's
 #     engine-image, csi-plugin and manager).
 # ---------------------------------------------------------------------------
@@ -65,14 +80,14 @@ cpu = 0.1
 memory_gib = 0.01
 
 # w-2 is no build node: engineering reserves its 3 only to hand them whole
-# to the check lane (checks v2, engineering v12; backlog 9161d217, design
-# b1559f5f), so the rows admit the one check pod there and nothing else.
-# The reading is the design's own (kubectl, read-only, 2026-12-13
+# to the check lane (engineering v12; backlog 9161d217), and since checks v3
+# that row budgets w-1 and not w-2, so the rows admit no pod here at all.
+# The reading is design b1559f5f's own (kubectl, read-only, 2026-12-13
 # 21:3xZ): 3950m and 15.0Gi allocatable, 574m and 10Mi requested by daemon
 # pods alone. The split below is Longhorn's default 12 percent of 3.95 for
 # its instance manager plus cilium's 0.1, as on the other hosts; the total
-# is the reading. The dev pod's 4.3 vCPU cannot stand beside the check on
-# 3.95, and its manifest prefers a build node anyway.
+# is the reading. The dev pod's 4.3 vCPU cannot stand on 3.95, and its
+# manifest prefers a build node anyway.
 [[host]]
 node = "w-2"
 allocatable = { cpu = 3.95, memory_gib = 15.0 }

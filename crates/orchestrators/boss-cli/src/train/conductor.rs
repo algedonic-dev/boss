@@ -22016,6 +22016,19 @@ mod tests {
             .ensure_collected_cars_unheld(&train)
             .await
             .unwrap();
+        let mut stopped = car.clone();
+        stopped["metadata"][boss_jobs::car::OPERATOR_STOP] = json!(true);
+        sor.put(stopped);
+        let refused = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("car is stopped by an operator")
+        );
+        sor.put(car.clone());
         conductor.forge = forge_at(MOVED);
         let changed = conductor
             .ensure_collected_cars_unheld(&train)
@@ -23545,7 +23558,7 @@ mod tests {
         }
         let posted = posted.lock().unwrap().clone();
         assert_eq!(posted.len(), 1, "one alarm per hold: {posted:?}");
-        assert_eq!(posted[0]["priority"], "urgent");
+        assert_eq!(posted[0]["priority"], "critical");
         assert_eq!(
             posted[0]["metadata"][crate::gate_hold::ALARM_KEY],
             "95401d82-0000-4000-8000-000000000001"

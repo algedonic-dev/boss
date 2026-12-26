@@ -3,6 +3,9 @@
 use anyhow::{Context, Result, bail};
 use boss_jobs::station_claim::SelectionReceipt;
 
+/// The packet door's one 404 body (`boss-jobs` `packet_not_found`).
+const NOT_FOUND: &[u8] = b"job not found";
+
 #[derive(Debug)]
 pub(crate) struct RecordedRefusal {
     original: String,
@@ -94,8 +97,8 @@ pub(crate) async fn receipt_at(
         &[],
     )
     .await?;
-    let body = String::from_utf8_lossy(&bytes);
-    let read = SelectionReceipt::from_door(request_id, status.as_u16(), &body);
+    let body = std::str::from_utf8(&bytes).context("selection receipt was not UTF-8")?;
+    let read = SelectionReceipt::from_door(request_id, status.as_u16(), body);
     let Some(receipt) = read.map_err(anyhow::Error::msg)? else {
         return Ok(ReceiptRead::None);
     };
@@ -164,10 +167,13 @@ fn journal_key(base: &str, actor: &str) -> String {
 
 impl Journal {
     pub(crate) fn open(base: &str, actor: &str) -> Result<Self> {
+        Self::open_at(&journal_root()?, base, actor)
+    }
+
+    fn open_at(root: &std::path::Path, base: &str, actor: &str) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let key = journal_key(base, actor);
-        let root = journal_root()?;
-        std::fs::create_dir_all(&root).context("creating the station pull journal directory")?;
+        std::fs::create_dir_all(root).context("creating the station pull journal directory")?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -358,14 +364,18 @@ impl Journal {
     }
 
     pub(crate) fn refused(&mut self, refusal: &RecordedRefusal) -> Result<()> {
+        self.keep_refusal(refusal.request_id, &refusal.original)?;
+        self.save(None)
+    }
+
+    fn keep_refusal(&self, request: uuid::Uuid, original: &str) -> Result<()> {
         use sha2::{Digest, Sha256};
-        let original = refusal.original.as_bytes();
+        let original = original.as_bytes();
         let digest = hex::encode(Sha256::digest(original));
         let path = self
             .path
-            .with_extension(format!("{}.{digest}.refused.json", refusal.request_id));
-        self.keep(&path, original, "retained native refusal differs")?;
-        self.save(None)
+            .with_extension(format!("{request}.{digest}.refused.json"));
+        self.keep(&path, original, "retained native refusal differs")
     }
 
     /// End a request the receipt door holds nothing for. One
@@ -399,7 +409,8 @@ impl Journal {
     ///
     /// Retired only when the receipt door holds the request's own
     /// original and the attempt is observed ended — the Empty original
-    /// of a pull that claimed nothing, or a claimed one the ordinary
+    /// of a pull that claimed nothing, a recorded resource refusal with
+    /// no planned run, or a claimed one the ordinary
     /// lifecycle's reads ([`attempt_ended_at`]) call ended: its planned
     /// run absent or closed, its selected step no longer held by this
     /// request's claim. A missing run is trusted only because of who could
@@ -489,23 +500,39 @@ impl Journal {
                         "the stored original differs from the bytes this journal recorded".into(),
                     ));
                 }
-                match read_attempt_end(http, &self.base, &self.actor, &pending, &original, |run| {
-                    closed_run_metadata = Some(run["metadata"].clone());
-                })
-                .await
+                if original.get("outcome").is_some()
+                    || original.get("refused_step").is_some()
+                    || !original["claimed_step"].is_object()
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(kept(
-                            "its claim or its planned run is still live; their own lifecycle \
+                    self.keep_settled_refusal(http, &pending, &original)
+                        .await
+                        .map_err(|error| kept(format!("{error:#}")))?;
+                } else {
+                    match read_attempt_end(
+                        http,
+                        &self.base,
+                        &self.actor,
+                        &pending,
+                        &original,
+                        |run| {
+                            closed_run_metadata = Some(run["metadata"].clone());
+                        },
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(kept(
+                                "its claim or its planned run is still live; their own lifecycle \
                              ends it"
-                                .into(),
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(kept(format!(
-                            "whether its attempt ended could not be read: {error:#}"
-                        )));
+                                    .into(),
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(kept(format!(
+                                "whether its attempt ended could not be read: {error:#}"
+                            )));
+                        }
                     }
                 }
             }
@@ -533,6 +560,36 @@ impl Journal {
         }
         self.save(None)?;
         Ok(Some(evidence))
+    }
+
+    async fn keep_settled_refusal(
+        &self,
+        http: &crate::machine_http::MachineClient,
+        pending: &Pending,
+        original: &SelectionReceipt,
+    ) -> Result<()> {
+        if !is_recorded_resource_refusal(original) {
+            bail!("the stored original does not establish a recorded resource refusal");
+        }
+        let (status, body) = crate::sor_client::api_response_at_signed_with(
+            http,
+            &self.base,
+            reqwest::Method::GET,
+            &format!("/api/jobs/{}", pending.run_id),
+            None,
+            crate::identity::Signature::As(self.actor.clone()),
+            &[],
+        )
+        .await
+        .context("reading the refused request's planned run")?;
+        // The receipt read controls for the instance. A run that exists
+        // for a request that claimed nothing contradicts the refusal.
+        if status != reqwest::StatusCode::NOT_FOUND || body.as_slice() != NOT_FOUND {
+            bail!("the planned run read did not establish absence (HTTP {status})");
+        }
+        // The immutable refusal won the request. A later claim on its
+        // selected step cannot change that decision (backlog b1b5c0aa).
+        self.keep_refusal(pending.request_id, original.json())
     }
 
     /// Copy the journal file's own bytes, as they stand under the lock,
@@ -601,20 +658,7 @@ pub(crate) async fn claim_next_declining_at(
     let original = String::from_utf8(bytes).context("selection receipt was not UTF-8")?;
     if status == reqwest::StatusCode::CONFLICT
         && let Ok(receipt) = SelectionReceipt::from_json(original.clone())
-        && receipt["version"] == 2
-        && receipt["outcome"] == "resource-refused"
-        && receipt.get("owner_consumption_hash").is_some()
-        && receipt.get("claimed_step").is_none()
-        && receipt["selected"]["job_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-        && receipt["selected"]["step_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-        && receipt["refusal"].is_object()
-        && receipt["refused_step"]["status"] == "ready"
-        && receipt["refused_step"]["id"] == receipt["selected"]["step_id"]
-        && receipt["refused_step"]["job_id"] == receipt["selected"]["job_id"]
+        && is_recorded_resource_refusal(&receipt)
         && matches_request(&receipt, request_id, requested_station, actor, registered)
     {
         return Err(RecordedRefusal {
@@ -659,6 +703,25 @@ pub(crate) async fn claim_next_declining_at(
         );
     }
     Ok(Some(receipt))
+}
+
+/// Both the original conflict response and the receipt door can serve the
+/// same refusal. The caller separately checks the request, station and actor.
+fn is_recorded_resource_refusal(receipt: &SelectionReceipt) -> bool {
+    receipt["version"] == 2
+        && receipt["outcome"] == "resource-refused"
+        && receipt.get("owner_consumption_hash").is_some()
+        && receipt.get("claimed_step").is_none()
+        && receipt["selected"]["job_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && receipt["selected"]["step_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && receipt["refusal"].is_object()
+        && receipt["refused_step"]["status"] == "ready"
+        && receipt["refused_step"]["id"] == receipt["selected"]["step_id"]
+        && receipt["refused_step"]["job_id"] == receipt["selected"]["job_id"]
 }
 
 /// Whether an original is this pull's own. `station` is the station the
@@ -1734,9 +1797,6 @@ mod tests {
         .to_string()
     }
 
-    /// The packet door's one 404 body (`boss-jobs` `packet_not_found`).
-    const NOT_FOUND: &[u8] = b"job not found";
-
     fn sha(bytes: &str) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(bytes.as_bytes()))
@@ -2057,8 +2117,23 @@ mod tests {
     /// delivery") — and the journal's own files left as they were.
     async fn viewed(actor: &str, answers: impl Fn(&Pending) -> Answers) -> PendingView {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        view_from_listener(listener, actor, answers).await
+    }
+
+    fn fixture_journal_root() -> std::path::PathBuf {
+        // The OS can reuse a loopback port for a different fixture. Its
+        // previous journal's key can then match even after its server exits.
+        boss_testing::scratch_dir("boss-station-pull-fixture")
+    }
+
+    async fn view_from_listener(
+        listener: tokio::net::TcpListener,
+        actor: &str,
+        answers: impl Fn(&Pending) -> Answers,
+    ) -> PendingView {
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, actor).unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, actor).unwrap();
         let pending = journal.request("build").unwrap();
         drop(journal);
         let (receipt, run) = answers(&pending);
@@ -2077,7 +2152,6 @@ mod tests {
             async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = journal_root().unwrap();
         let before = files_of(&root, &journal_key(&base, actor));
         assert_eq!(before.len(), 2, "the journal and its lock: {before:?}");
         let http = crate::sor_client::machine_client().unwrap();
@@ -2120,6 +2194,34 @@ mod tests {
                 (name, (std::fs::read(entry.path()).unwrap(), written))
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_pending_view_fixture_has_its_own_journal_directory() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let actor = "agent-codex";
+        let key = journal_key(&base, actor);
+        let earlier_root = fixture_journal_root();
+        // Gate 43776814 saw a retirement archive left by a different
+        // fixture that used this same actor and loopback address.
+        let mut earlier = Journal::open_at(&earlier_root, &base, actor).unwrap();
+        let request = earlier.request("build").unwrap().request_id;
+        let archive = earlier.keep_bytes(request).unwrap();
+        earlier.handed().unwrap();
+        drop(earlier);
+        assert!(archive.is_file());
+        let before = files_of(&earlier_root, &key);
+
+        view_from_listener(listener, actor, |pending| {
+            (
+                (404, none_held(pending)),
+                (404, String::from_utf8(NOT_FOUND.to_vec()).unwrap()),
+            )
+        })
+        .await;
+
+        assert_eq!(files_of(&earlier_root, &key), before);
     }
 
     /// OVER THE WIRE THE VIEW ONLY READS, and only its two doors, for an
@@ -2506,9 +2608,9 @@ mod tests {
     }
 
     /// The journal's files beside its own two, under one actor's key.
-    fn kept_beside(base: &str, actor: &str) -> Vec<String> {
-        let key = journal_key(base, actor);
-        files_of(&journal_root().unwrap(), &key)
+    fn kept_beside(journal: &Journal) -> Vec<String> {
+        let key = journal_key(&journal.base, &journal.actor);
+        files_of(journal.path.parent().unwrap(), &key)
             .into_keys()
             .filter(|name| *name != format!("{key}.json") && *name != format!("{key}.lock"))
             .collect()
@@ -2539,8 +2641,18 @@ mod tests {
         answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
     ) -> Settlement {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        settling_from_listener(listener, recorded, content_base, answers).await
+    }
+
+    async fn settling_from_listener(
+        listener: tokio::net::TcpListener,
+        recorded: bool,
+        content_base: Option<&str>,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Settlement {
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
         let pending = journal.request("build").unwrap();
         if recorded {
             journal
@@ -2555,7 +2667,7 @@ mod tests {
             // can open this journal, so none can create the planned run
             // between the read that found it absent and the retirement.
             if path == format!("/api/jobs/{}", route_pending.run_id)
-                && Journal::open(&route_base, "agent-codex").is_ok()
+                && Journal::open_at(&root, &route_base, "agent-codex").is_ok()
             {
                 return (
                     500,
@@ -2617,6 +2729,116 @@ mod tests {
         (path == "/api/jobs/packet-1")
             .then_some((200, source))
             .or_else(|| handed_back(pending, method, path))
+    }
+
+    fn recorded_refusal(pending: &Pending) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let mut original: Value =
+            serde_json::from_str(&original_for(pending, "build", "agent-codex")).unwrap();
+        let mut step = original
+            .as_object_mut()
+            .unwrap()
+            .remove("claimed_step")
+            .unwrap();
+        step["status"] = json!("ready");
+        step.as_object_mut().unwrap().remove("assignee_id");
+        original["refused_step"] = step;
+        original["outcome"] = json!("resource-refused");
+        original["refusal"] = json!({"pool": "builder", "reason": "slot-kept"});
+        original["owner_consumption"] = json!({"version": 1});
+        original["owner_consumption_hash"] = json!(boss_core::evidence::sha256_hex(
+            &boss_core::job::canonical_json_bytes(&original["owner_consumption"])
+        ));
+        original
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_retires_after_the_lost_reply_even_if_the_step_is_active() {
+        let (retired, sent, pending, before, journal) = settling(false, |pending, method, path| {
+            if path == format!("/api/stations/claims/{}", pending.request_id) {
+                return Some((200, recorded_refusal(pending).to_string()));
+            }
+            if path == "/api/jobs/packet-1" {
+                return Some((
+                    200,
+                    held_by(
+                        "agent-other",
+                        serde_json::json!({"claim_request": OTHER_REQUEST}),
+                    ),
+                ));
+            }
+            handed_back(pending, method, path)
+        })
+        .await;
+        let kept = retired.unwrap().expect("the recorded refusal retires");
+        assert_eq!(std::fs::read(kept).unwrap(), before);
+        assert!(journal.pending_station().is_none());
+        let original = recorded_refusal(&pending).to_string();
+        let digest = sha(&original);
+        let refusal = journal
+            .path
+            .with_extension(format!("{}.{digest}.refused.json", pending.request_id));
+        assert_eq!(std::fs::read(refusal).unwrap(), original.as_bytes());
+        assert_eq!(
+            sent,
+            [
+                format!("GET /api/stations/claims/{}", pending.request_id),
+                format!("GET /api/jobs/{}", pending.run_id)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_needs_unambiguous_no_claim_evidence() {
+        use serde_json::json;
+
+        for case in [
+            "legacy",
+            "wrong step",
+            "missing refusal",
+            "with claim",
+            "unread run",
+            "bare run 404",
+            "open run",
+            "closed run",
+            "different local bytes",
+        ] {
+            let (retired, sent, _, before, journal) =
+                settling(case == "different local bytes", move |pending, method, path| {
+                    if path == format!("/api/stations/claims/{}", pending.request_id) {
+                        let mut original = recorded_refusal(pending);
+                        match case {
+                            "legacy" => original["version"] = json!(1),
+                            "wrong step" => original["refused_step"]["id"] = json!("different"),
+                            "missing refusal" => original["refusal"] = json!(null),
+                            "with claim" => original["claimed_step"] = json!(null),
+                            _ => {}
+                        }
+                        return Some((200, original.to_string()));
+                    }
+                    if path == format!("/api/jobs/{}", pending.run_id) {
+                        match case {
+                            "unread run" => return Some((503, "unavailable".into())),
+                            "bare run 404" => return Some((404, String::new())),
+                            "open run" | "closed run" => {
+                                let status = if case == "open run" { "open" } else { "closed" };
+                                return Some((
+                                    200,
+                                    json!({"id": pending.run_id, "kind": "agent-run", "status": status})
+                                        .to_string(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    handed_back(pending, method, path)
+                })
+                .await;
+            assert!(retired.is_err(), "{case}");
+            assert!(sent.iter().all(|line| line.starts_with("GET ")), "{case}");
+            assert_eq!(std::fs::read(&journal.path).unwrap(), before, "{case}");
+            assert!(kept_beside(&journal).is_empty(), "{case}");
+        }
     }
 
     /// A CLAIM HANDED BACK AND TAKEN BY SOMEONE ELSE IS SETTLED FOR THIS
@@ -2707,14 +2929,14 @@ mod tests {
     /// it, and a contradiction is kept to be read (review 4977f03e F3).
     #[tokio::test]
     async fn an_empty_original_against_a_recorded_claim_is_kept() {
-        let (retired, _, pending, before, mut journal) = settling(true, recorded_empty).await;
+        let (retired, _, _, before, mut journal) = settling(true, recorded_empty).await;
         let said = format!("{:#}", retired.unwrap_err());
         assert!(
             said.contains("empty original for a request that recorded a claim"),
             "{said}"
         );
         assert_eq!(std::fs::read(&journal.path).unwrap(), before);
-        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        assert!(kept_beside(&journal).is_empty());
         journal.handed().unwrap();
     }
 
@@ -2730,7 +2952,7 @@ mod tests {
     async fn settled_at_the_server() -> (crate::machine_http::MachineClient, Journal, Pending) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let mut journal = Journal::open_at(&fixture_journal_root(), &base, "agent-codex").unwrap();
         let pending = journal.request("build").unwrap();
         let of = pending.clone();
         serve_on(listener, move |method, path| {
@@ -2946,7 +3168,7 @@ mod tests {
             "one read of the receipt door, and nothing else"
         );
         assert_eq!(std::fs::read(&journal.path).unwrap(), before);
-        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        assert!(kept_beside(&journal).is_empty());
         let wanted = uuid::Uuid::new_v4();
         let refused = format!(
             "{:#}",
@@ -3148,11 +3370,58 @@ mod tests {
             );
             assert_eq!(journal.pending_station(), Some("build"), "{case}");
             assert!(
-                kept_beside(&pending.base, "agent-codex").is_empty(),
+                kept_beside(&journal).is_empty(),
                 "{case}: nothing is retired, so nothing is kept beside it"
             );
             journal.handed().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_settlement_fixture_ignores_a_previous_journal_at_the_same_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let actor = "agent-codex";
+        // Simulate a previous listener that left its recorded claim under
+        // this address, as in gate e09b127f. No OS port reuse is needed.
+        let mut earlier = Journal::open(&base, actor).unwrap();
+        let earlier_pending = earlier.request("build").unwrap();
+        earlier
+            .remember(&original_for(&earlier_pending, "build", actor))
+            .unwrap();
+        let earlier_path = earlier.path.clone();
+        let earlier_bytes = std::fs::read(&earlier_path).unwrap();
+        drop(earlier);
+
+        let (retired, sent, pending, before, journal) =
+            settling_from_listener(listener, false, None, |pending, method, path| {
+                let nil = serde_json::json!({"claim_request": uuid::Uuid::nil(),
+                                             "agent_run": OTHER_RUN});
+                stamped(pending, method, path, held_by("agent-claude-b", nil))
+            })
+            .await;
+        let fixture_bytes = std::fs::read(&journal.path).unwrap();
+        let kept = kept_beside(&journal);
+        drop(journal);
+        let bytes_after = std::fs::read(&earlier_path).unwrap();
+        Journal::open(&base, actor).unwrap().handed().unwrap();
+
+        let said = format!("{:#}", retired.unwrap_err());
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(said.contains(&pending.request_id.to_string()), "{said}");
+        assert!(said.contains("nothing claimed"), "{said}");
+        assert_ne!(pending.request_id, earlier_pending.request_id);
+        assert_eq!(fixture_bytes, before);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(bytes_after, earlier_bytes);
+        assert_eq!(
+            sent,
+            [
+                format!("GET /api/stations/claims/{}", pending.request_id),
+                format!("GET /api/jobs/{}", pending.run_id),
+                "GET /api/jobs/packet-1".into(),
+            ]
+        );
     }
 
     /// THE PLANNED RUN ID IS MINTED HERE, AND ONLY HERE. The design says
@@ -3169,7 +3438,8 @@ mod tests {
     async fn the_planned_run_id_is_minted_by_the_journal_alone() {
         let (base, served) = crate::sor_client::stub::one_response("204 No Content", "").await;
         let wanted = uuid::Uuid::new_v4();
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
         let pending = journal.request_as("build", Some(wanted)).unwrap();
         assert!(
             pending.run_id != wanted
@@ -3183,7 +3453,7 @@ mod tests {
             "and the request's replay keeps it"
         );
         assert!(
-            Journal::open(&base, "agent-codex").is_err(),
+            Journal::open_at(&root, &base, "agent-codex").is_err(),
             "while one journal is open, no second pull can hold it"
         );
         let http = crate::sor_client::machine_client().unwrap();

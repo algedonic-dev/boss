@@ -414,7 +414,7 @@ pub(crate) fn no_departure_alarm_body(line: &str, owner: &str, now: DateTime<Utc
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "tags": ["pipeline", "train"],
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "metadata": {
             "message": format!(
                 "The conductor refused to board on a reason that will not clear itself, \
@@ -457,7 +457,7 @@ pub(crate) fn convergence_overdue_alarm_body(
         "subject": {"subject_kind": "custom", "id": "cluster-convergence"},
         "tags": ["deploy", "pipeline"],
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         // No `opened_on`: see stranded_alarm_body (dd3624a0).
         "metadata": {
             "message": format!(

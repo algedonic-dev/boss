@@ -11,10 +11,10 @@
 //! one row and every address beneath it follows (handoff §3 rule 9, §10).
 //! No code names an address; the rows do.
 //!
-//! THE RULES THE TREE KEEPS, judged by [`validate_station_tree`] at the
-//! one door a platform station row is published through (the platform
-//! seed, `boss-platform-workflow-seed`) and pinned on the bundle by
-//! tests/station_tree.rs:
+//! THE RULES THE TREE KEEPS, judged by [`validate_station_tree`] where the
+//! platform seed (`boss-platform-workflow-seed`) and the station publish
+//! doors write a row, each refused for what it adds ([`added_failures`]),
+//! and pinned on the bundle by tests/station_tree.rs:
 //!
 //! - **one parent, one root** — a row has one `parent` field, so one
 //!   parent is the shape; exactly one tree row names none;
@@ -162,6 +162,22 @@ fn address(chain: &[&StationSpec]) -> String {
     chain.iter().rev().map(|s| format!("/{}", s.name)).collect()
 }
 
+/// The ways `after` fails that `before` did not: what one write adds, and
+/// so what that write answers for. A failure already standing is not its
+/// to answer for; refusing on it would make every row unpublishable until
+/// it is fixed, the row that fixes it included.
+pub fn added_failures(
+    before: &[StationSpec],
+    after: &[StationSpec],
+    pools: &[PoolSpec],
+) -> Vec<String> {
+    let standing = validate_station_tree(before, pools);
+    validate_station_tree(after, pools)
+        .into_iter()
+        .filter(|failure| !standing.contains(failure))
+        .collect()
+}
+
 /// Every way `stations` fails to make one tree, one refusal each, naming
 /// the station (and the pool) it is about. Empty when the tree holds.
 /// `pools` are the declared pools an allocation may name; only active
@@ -239,6 +255,20 @@ pub fn validate_station_tree(stations: &[StationSpec], pools: &[PoolSpec]) -> Ve
         .map(|p| (p.name.as_str(), p))
         .collect();
     for row in &rows {
+        // A provider keeps its own credit; the row only observes it, so no
+        // station holds a share or borrows one (decision ba92070d Q1).
+        for pool in row.allocation.keys().chain(row.borrow_limit.keys()) {
+            if active_pools
+                .get(pool.as_str())
+                .is_some_and(|p| p.provider_grant.is_some())
+            {
+                out.push(format!(
+                    "station `{}` reserves pool `{pool}`, a provider's credit: its balance is \
+                     observed and never held",
+                    row.name
+                ));
+            }
+        }
         for pool in row.allocation.keys() {
             if !active_pools.contains_key(pool.as_str()) {
                 out.push(format!(
@@ -951,6 +981,8 @@ mod tests {
             models: Vec::new(),
             draws: Vec::new(),
             subscription_weekly_usage: None,
+            provider_grant: None,
+            api_credit_balance: None,
             capacity_from: None,
             station: None,
             keeper: None,
@@ -995,6 +1027,37 @@ mod tests {
         );
         assert!(
             refused.iter().any(|r| r.contains("is the root")),
+            "{refused:?}"
+        );
+    }
+
+    /// A provider's credit is observed here, never held (decision ba92070d
+    /// Q1), so no station reserves a share of it or limits a borrowing.
+    #[test]
+    fn no_station_reserves_a_providers_credit() {
+        let mut credit = pool("credits:example:agent", Some(200));
+        credit.provider_grant = Some(crate::pools::ProviderGrant {
+            account: "account:example:agent".into(),
+            basis: "example plan".into(),
+            granted_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            expires_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::TimeDelta::days(30),
+            evidence: "the provider's billing page".into(),
+        });
+        let mut declared = pools();
+        declared.push(credit);
+        let mut rows = company();
+        assert_eq!(
+            validate_station_tree(&rows, &declared),
+            Vec::<String>::new()
+        );
+        rows[1] = holding(rows[1].clone(), "credits:example:agent", 50);
+        rows[1]
+            .borrow_limit
+            .insert("credits:example:agent".into(), Quantity::from(0));
+        let refused = validate_station_tree(&rows, &declared);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(
+            refused.iter().all(|r| r.contains("credits:example:agent")),
             "{refused:?}"
         );
     }

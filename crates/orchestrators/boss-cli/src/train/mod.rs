@@ -84,6 +84,8 @@ use crate::host_readiness;
 // `// ----` banners this file carried while it was one 16,271-line
 // module (consolidation H1, 2026-09-18). Every item keeps its path:
 // `crate::train::X` resolves through the re-exports below.
+#[cfg(test)]
+mod alarm_priority_tests;
 mod boarding;
 mod carried_verdict;
 mod cars;

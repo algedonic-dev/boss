@@ -176,7 +176,7 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
     })
 }
 
-/// `GET /api/pools` — the active rows.
+/// `GET /api/pools` — the active rows with available API credit observations.
 pub(super) async fn list_pools<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -189,7 +189,17 @@ pub(super) async fn list_pools<R: JobsRepository + 'static, B: EventBus + 'stati
         Err(r) => return r,
     };
     match reg.list_active().await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(mut rows) => {
+            // Provider grants expire in operational time, independent of tenant time.
+            let now = state.claims_history_clock.now().await.now;
+            for row in &mut rows {
+                row.api_credit_balance = row
+                    .api_credit_balance
+                    .take()
+                    .filter(|reading| reading.read_at <= now && now < reading.expires_at);
+            }
+            Json(rows).into_response()
+        }
         Err(e) => pool_err_response(e),
     }
 }

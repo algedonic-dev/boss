@@ -63,11 +63,37 @@ def endpoints_fixture():
 
 
 class StatementWal(unittest.TestCase):
+    def assert_text_free_statement_rows(self, sql):
+        # The JSON source label also says pg_stat_statements(false). Pin
+        # the executable CTE so the label cannot certify the source or columns.
+        lines = (line for line in sql.splitlines() if not line.lstrip().startswith('--'))
+        executable = ' '.join(' '.join(lines).split())
+        expected = (
+            'WITH statement_rows AS MATERIALIZED ( '
+            'SELECT dbid::text AS dbid, userid::text AS userid, queryid::text AS queryid, '
+            'toplevel, calls::text AS calls, wal_records::text AS wal_records, '
+            'wal_fpi::text AS wal_fpi, wal_bytes::text AS wal_bytes '
+            'FROM pg_stat_statements(false) ), statement_count AS ('
+        )
+        self.assertTrue(executable.startswith(expected), 'statement_rows must read only the fixed text-free counters')
+
     def test_fixed_sql_reads_text_free_exact_counters_and_full_coverage_count(self):
-        self.assertIn('pg_stat_statements(false)', reader.STATEMENT_SQL)
+        self.assert_text_free_statement_rows(reader.STATEMENT_SQL)
         for name in ('queryid::text', 'wal_bytes::text', 'statement_count', 'pg_stat_statements_info'):
             self.assertIn(name, reader.STATEMENT_SQL)
-        self.assertNotIn('SELECT * FROM pg_stat_statements', reader.STATEMENT_SQL)
+
+    def test_statement_rows_reject_text_enabled_source_or_text_column(self):
+        sql = reader.STATEMENT_SQL
+        cases = {
+            'source requests text': ('FROM pg_stat_statements(false)', 'FROM pg_stat_statements(true)'),
+            'projection includes text': ('toplevel,', 'toplevel, query,'),
+        }
+        for name, (original, changed) in cases.items():
+            with self.subTest(name=name):
+                mutation = sql.replace(original, changed, 1)
+                self.assertNotEqual(sql, mutation, 'fixture must alter the checked-in SQL')
+                with self.assertRaises(AssertionError):
+                    self.assert_text_free_statement_rows(mutation)
 
     def test_optional_failure_keeps_primary_and_records_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:

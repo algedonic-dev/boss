@@ -51,14 +51,32 @@
 //! start [`TIMED_OUT`], tells its group to stop (TERM), and stops it
 //! (KILL) once the grace is out or every writer has closed the pipe.
 //!
-//! A process that leaves the group is outside the deadline's reach. If it
-//! kept the robot's lock its start reads alive until it ends, whether the
-//! turn was killed or wrote its exit status (A1); if it did not, its start
-//! reads ended while it runs (F1). Node v20 and Bun 1.3, which the two
-//! CLIs run on, were measured on 2026-12-17 closing an inherited
-//! descriptor in every command they spawn, so a CLI's tool command in a
-//! session of its own is the second kind: the grace is the CLI's chance to
-//! stop it, and nothing here sees it if the CLI does not.
+//! WHAT IT LEFT RUNNING. A process that leaves the group is outside the
+//! deadline's reach, and nothing here stops one. While it lives its start
+//! reads alive, whether the turn was killed or wrote its exit status (A1),
+//! and the state names it by pid and command. Two things find it.
+//! One is the robot's lock, where it kept it. Node v20 and Bun 1.3, which
+//! the two CLIs run on, were measured on 2026-12-17 closing an inherited
+//! descriptor in every command they spawn, so no CLI's tool command keeps
+//! it. The other is a variable of its start's own, [`MARKER`]: before any
+//! end is recorded, the environment of each process here that started
+//! since the leader is read for it. Measured that day on the dev pod, the
+//! tool commands of a live Claude and a live Codex carried every variable
+//! their CLI had; and the scan saw a child, one in a session of its own, one
+//! forked twice, one that unset the variable after its start, and one run
+//! by a process that had made itself unreadable.
+//!
+//! One whose environment cannot be read (it changed account, or made
+//! itself unreadable) or reads empty (it was cleared) may be the robot's:
+//! its start is UNKNOWN until that process ends. NOT SEEN, where the lock
+//! was dropped too: a command given other variables in place of the
+//! marker, one that wrote other bytes over its own environment (it renamed
+//! itself; review 1b0d5780 F4), one that a daemon older than the robot started for it (a tmux
+//! server), a process in a pid namespace this one is not above (the old
+//! pod's, another host's), one hidden from `/proc`, and one forked while
+//! `/proc` is listed under a pid already passed, by a parent that ended
+//! before the listing reached it.
+//!
 //! Pod replacement also relies on live processes retaining the inherited
 //! lock. A robot runs as the launcher's own Unix account and could write
 //! these files itself.
@@ -67,11 +85,41 @@
 //! the account's limit (review 1a5eb039 F2). Past [`MAX_TURN_BYTES`] it is
 //! not, and that is never "no limit": a turn its deadline stopped ends
 //! timed out with the limit unread (review 4c21d97f A2), one that exited
-//! by itself ends [`Ending::LimitUnread`], and the runner is told
-//! [`AccountLimit::Unread`] of both. One killed any other way stays
-//! unknown and holds its attempt. A robot still alive is asked the same
-//! before another starts: what it has printed is the account's limit
-//! whatever still holds its lock (review 4c392ab6 F3).
+//! by itself or was killed with no deadline's mark ends
+//! [`Ending::LimitUnread`], and the runner is told [`AccountLimit::Unread`]
+//! of each. Where the mark was begun and not finished, what ended the turn
+//! is not on disk: it stays unknown and holds its attempt. A robot not
+//! known to have ended, one still running or lost included, is asked the
+//! same before another starts: what it has printed is the account's limit
+//! whatever became of it (review 4c392ab6 F3). It is read as a killed turn,
+//! so the limit's words among its last lines count while they stand there,
+//! even where they are not its CLI's own.
+//!
+//! HOW LONG ITS ACCOUNT IS STOPPED. One rule for every robot not known to
+//! have ended that names the limit or cannot be read for it: from the
+//! first start it refuses, as long again as that robot was given, and once
+//! ([`Stop`]). What it was given is in its start: its watcher keeps that
+//! bound, and no launcher opened later changes it. The next robot then
+//! finds out for itself. That a robot ended does not say what its account's
+//! limit is, so one that ended with it unread stops the account by the same
+//! rule, from when its end was seen or for what is left of a stop it had
+//! begun. Its attempt is free meanwhile, and its start is among the ended
+//! ones, where every later launcher reads the stop (review 3d30a075 F1).
+//! Only the bound ends that one: nothing here reads such output later. The
+//! passing of any of these says nothing of another robot's limit, nor of a
+//! model service's or a policy's own stop, which this ledger does not hold.
+//! A stop whose record cannot be parsed is held to
+//! the same bound, from the time its file was written. Every such stop
+//! is begun in one pass, so those of several robots run together and the
+//! account waits for the latest (review 0841a8d9 A1). A wrong clock may
+//! end a stop early; once it is right, none lasts longer than the bound
+//! from then. A robot that ended on the limit stops the account until
+//! that limit is recorded instead, however long that takes.
+//!
+//! THE END OF A HOLD. A robot's own attempt is held until what is named in
+//! its state ends, however long that is: a second robot beside it is what
+//! the hold is for. A start written before markers names no process once
+//! its turn is over, and only another boot ends its hold.
 //!
 //! INERT. A launcher is opened only for a [`Runner`], which the runner
 //! file's `switch` column alone makes, and every row ships `off`. The
@@ -107,6 +155,10 @@ const ENDED: &str = "ended";
 const START: &str = "start.json";
 const PROCESS: &str = "process.json";
 const ENDING: &str = "ending.json";
+const STOP: &str = "stop.json";
+/// What stood in [`STOP`] and could not be parsed, kept as evidence: the
+/// first under this name, each later one under a number after it.
+const STOP_UNPARSED: &str = "stop.json.unparsed";
 /// Locked for as long as the robot's shell or a command of its runs.
 const ALIVE: &str = "robot.lock";
 const BRIEF: &str = "brief";
@@ -115,6 +167,13 @@ const TURN_OUT: &str = "turn.out";
 const TURN_EXIT: &str = "turn.exit";
 /// The bound the watcher stopped the robot at, written before it did.
 const TIMED_OUT: &str = "timed-out";
+/// The variable every command of a robot inherits, its value that start's
+/// own ([`Start::marker`]). It is no secret and is not named like one, so
+/// a CLI that keeps secrets from its tool commands has no cause to drop it.
+const MARKER: &str = "BOSS_POOL_ROBOT";
+
+/// Why an [`AccountLimit::Unread`] is unread.
+const TOO_LONG: &str = "its output is too long to read";
 
 /// What releases [`WRAPPER`].
 const RELEASE: &[u8] = b"go\n";
@@ -177,6 +236,15 @@ pub struct Deadline {
     pub grace: u64,
 }
 
+impl Deadline {
+    /// Whether a watcher can keep it: bash refuses a `read -t` past its own
+    /// range, and the watcher would end at once and stop nothing (review
+    /// 1a5eb039 F5).
+    fn kept(&self) -> bool {
+        self.seconds.get() <= MAX_DEADLINE_SECONDS && self.grace <= MAX_DEADLINE_SECONDS
+    }
+}
+
 /// The longest [`Deadline`] part the watcher's shell is trusted to keep.
 pub const MAX_DEADLINE_SECONDS: u64 = u32::MAX as u64;
 
@@ -207,6 +275,9 @@ struct Start {
     run: Vec<String>,
     /// Names only: a value may be a secret.
     env_names: Vec<String>,
+    /// The value of its [`MARKER`]. Starts written before markers had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker: Option<Uuid>,
     at: DateTime<Utc>,
     /// The bound its watcher was given (review 1a5eb039 F4). `None` on a
     /// start recorded before the launcher wrote one.
@@ -252,10 +323,11 @@ pub enum Ending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit_unread: Option<String>,
     },
-    /// The turn exited `code` after printing more than is read for the
-    /// account's limit: `why` says so. It has ended, and whether the
-    /// account reached its limit is not known.
-    LimitUnread { code: i32, why: String },
+    /// The turn exited `code`, or (`None`) was killed with no deadline's
+    /// mark, after printing more than is read for the account's limit:
+    /// `why` says so. It has ended, and whether the account reached its
+    /// limit is not known.
+    LimitUnread { code: Option<i32>, why: String },
     /// The turn exited `code` with no limit named, or (`None`) its
     /// recorded process is gone without an exit status, a limit or its
     /// deadline's mark. The launcher may have stopped between recording
@@ -305,6 +377,24 @@ struct Ended {
     at: DateTime<Utc>,
 }
 
+/// The account's stop by one robot not known to have ended, whose output
+/// names the limit or cannot be read for it, or by one that ended with its
+/// limit unread. Written when it first refuses a start.
+#[derive(Debug, Deserialize, Serialize)]
+struct Stop {
+    at: DateTime<Utc>,
+    /// As long again as the robot was given. An end of the robot before
+    /// then is judged in its place.
+    until: DateTime<Utc>,
+    why: String,
+    /// When a launcher first let another attempt be judged without it.
+    passed: Option<DateTime<Utc>>,
+    /// Why the record this one stands in for could not be parsed, and which
+    /// file it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unparsed: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RobotState {
     Running(Process),
@@ -313,8 +403,9 @@ pub enum RobotState {
         at: DateTime<Utc>,
     },
     /// Its leader wrote its exit status or cannot be seen running, and
-    /// something it started can: its lock is held, or its process group is
-    /// not empty. It ends when that does.
+    /// something it started can: its lock is held, its process group is
+    /// not empty, or a process carries its [`MARKER`]. It ends when that
+    /// does, and `why` names the process, where one can be named.
     Alive {
         why: String,
     },
@@ -400,9 +491,7 @@ impl RobotLauncher {
         wordings: SeatLimitWordings,
         deadline: Deadline,
     ) -> Result<Self, String> {
-        // bash refuses a `read -t` past its own range, and the watcher
-        // would end at once and stop nothing (review 1a5eb039 F5).
-        if deadline.seconds.get() > MAX_DEADLINE_SECONDS || deadline.grace > MAX_DEADLINE_SECONDS {
+        if !deadline.kept() {
             return Err(format!(
                 "a deadline of {} s with {} s of grace is no bound: a robot's watcher keeps at \
                  most {MAX_DEADLINE_SECONDS} s of each",
@@ -514,7 +603,7 @@ impl RobotLauncher {
             // keeps until the lock is let go (review 4c21d97f A1).
             Some(_) if !let_go(dir)? => {
                 return Ok(RobotState::Alive {
-                    why: "it wrote its exit status, and its robot's lock is still held".into(),
+                    why: format!("it wrote its exit status, and {}", lock_held(dir)),
                 });
             }
             Some(ending) => ending,
@@ -533,6 +622,14 @@ impl RobotLauncher {
                 },
             },
         };
+        // One never released ran nothing that could be left.
+        if ending != Ending::NeverReleased
+            && let Some(left) = left_behind(Path::new("/proc"), dir)?
+        {
+            return Ok(RobotState::Alive {
+                why: format!("its turn is over, and what it left still runs: {left}"),
+            });
+        }
         let ended = Ended {
             ending,
             at: boss_clock_client::wall_now(),
@@ -574,7 +671,10 @@ impl RobotLauncher {
             },
             // Unread output is not "no limit", so the ending says which.
             // The turn is over all the same, and its attempt may go on.
-            TurnLimit::Oversized(why) => Ending::LimitUnread { code, why },
+            TurnLimit::Oversized(why) => Ending::LimitUnread {
+                code: Some(code),
+                why,
+            },
             TurnLimit::NotNamed if code == 0 => Ending::Finished,
             TurnLimit::NotNamed => Ending::Crashed { code: Some(code) },
         }))
@@ -585,14 +685,30 @@ impl RobotLauncher {
     /// printed is the account's whether or not the turn lived to exit
     /// (review 1a5eb039 F2), as the factory loop reads a turn its timeout
     /// killed. Output too long to read never reads shorter, so it does not
-    /// hold a start the deadline is known to have stopped: that ending says
-    /// the limit is unread (review 4c21d97f A2).
+    /// hold a start known to have ended: the ending says the limit is
+    /// unread (review 4c21d97f A2). The watcher writes its mark before it
+    /// signals, so where there is none something else is taken to have
+    /// killed it, as for [`Ending::Crashed`]. A mark begun and not finished
+    /// (a full disk, a kill inside the write) says neither.
     fn killed(&self, dir: &Path) -> Result<Ending, String> {
         let said = self.turn_limit(dir, true)?;
         let timed_out = number(&dir.join(TIMED_OUT))?;
         Ok(match (said, timed_out) {
             (Some(TurnLimit::Reached(resets)), _) => Ending::Limited { code: None, resets },
-            (Some(TurnLimit::Oversized(why)), None) => return Err(why),
+            (Some(TurnLimit::Oversized(why)), None) => {
+                let mark = dir.join(TIMED_OUT);
+                match mark.try_exists() {
+                    Ok(false) => Ending::LimitUnread { code: None, why },
+                    Ok(true) => {
+                        return Err(format!(
+                            "{} was begun and not finished, so whether its deadline ended it \
+                             cannot be told, and {why}",
+                            mark.display()
+                        ));
+                    }
+                    Err(error) => return Err(failed("reading", &mark, &error)),
+                }
+            }
             (Some(TurnLimit::Oversized(why)), Some(seconds)) => Ending::TimedOut {
                 seconds,
                 limit_unread: Some(why),
@@ -605,17 +721,213 @@ impl RobotLauncher {
         })
     }
 
-    /// What a robot still alive already says of the account's limit: what
-    /// it would end on, were nothing of it left. A CLI that outlived its
-    /// leader is read as a killed one, so its last lines may name a limit
-    /// it does not have; that lasts until it ends, which its deadline
-    /// bounds while it stays in the group.
+    /// What a robot not known to have ended already says of the account's
+    /// limit: what it would end on, were nothing of it left. A CLI still
+    /// running is read as a killed one, so its last lines may name a limit
+    /// it does not have; its [`Stop`] bounds what that costs.
     fn limit_so_far(&self, dir: &Path) -> Result<AccountLimit, String> {
         let ending = match self.written(dir)? {
             Some(ending) => ending,
             None => self.killed(dir)?,
         };
         Ok(ending.limit())
+    }
+
+    /// Why the account may start nothing now. Every robot is asked, those
+    /// retired too, and every stop so begun, before the one that ends last
+    /// is named.
+    fn account_stopped(&self, robots: &[Robot]) -> Result<Option<String>, String> {
+        let retired = starts(&self.dir.join(ENDED))?;
+        Ok(robots
+            .iter()
+            .filter_map(|robot| self.stop_by(robot))
+            .chain(
+                retired
+                    .into_iter()
+                    .filter_map(|(attempt, start)| self.stop_left_by(attempt, start)),
+            )
+            .max()
+            .map(|(_, why)| why))
+    }
+
+    /// The account's stop by a retired start, as [`Self::stop_by`] gives
+    /// it. Its process has ended and its attempt is free; whether its
+    /// account is at the limit is another fact, and its ending is where
+    /// that one is kept as unread (review 3d30a075 F1). An ending that
+    /// cannot be read does not say which it is.
+    fn stop_left_by(&self, attempt: u64, start: u32) -> Option<(DateTime<Utc>, String)> {
+        let dir = self.dir.join(ENDED).join(name(attempt, start));
+        let (error, ended) = match read::<Ended>(&dir, ENDING) {
+            Ok(Some(Ended { ending, at })) => match ending.limit() {
+                // One it reached was recorded before it was retired.
+                AccountLimit::NotNamed | AccountLimit::Reached => return None,
+                AccountLimit::Unread => (TOO_LONG.to_string(), Some(at)),
+            },
+            Ok(None) => ("it has no recorded end".into(), None),
+            Err(error) => (error, None),
+        };
+        self.stop_in(
+            &dir,
+            &self.unread(attempt, &error),
+            "that robot has ended",
+            ended,
+        )
+    }
+
+    fn unread(&self, attempt: u64, error: &str) -> String {
+        let account = &self.owner.account;
+        format!(
+            "whether {account} is at its limit cannot be told from attempt {attempt}'s robot \
+             ({error})"
+        )
+    }
+
+    /// The account's stop by `robot`: when it ends, and why it stands. One
+    /// with no end that can be told sorts after every other.
+    fn stop_by(&self, robot: &Robot) -> Option<(DateTime<Utc>, String)> {
+        let (account, attempt) = (&self.owner.account, robot.attempt);
+        let stands = match &robot.state {
+            RobotState::Ended { .. } => {
+                return robot.limited().map(|at| {
+                    let why = format!(
+                        "{account} reached its limit in attempt {attempt} (seen {at}), and that \
+                         is not recorded yet"
+                    );
+                    (DateTime::<Utc>::MAX_UTC, why)
+                });
+            }
+            RobotState::Running(process) => {
+                format!("that robot still runs as pid {}", process.pid)
+            }
+            RobotState::Alive { why } => format!("that robot is still alive: {why}"),
+            RobotState::Lost { why } => format!("that robot was lost: {why}"),
+            RobotState::Unknown { why } => {
+                format!("whether that robot still runs cannot be told: {why}")
+            }
+        };
+        let dir = self.dir.join(ROBOTS).join(name(attempt, robot.start));
+        let says = match self.limit_so_far(&dir) {
+            Ok(AccountLimit::NotNamed) => return None,
+            Ok(AccountLimit::Reached) => {
+                format!("{account} reached its limit in attempt {attempt}")
+            }
+            Ok(AccountLimit::Unread) => self.unread(attempt, TOO_LONG),
+            Err(error) => self.unread(attempt, &error),
+        };
+        self.stop_in(&dir, &says, &stands, None)
+    }
+
+    /// The stop kept in a start's `dir`, for what its robot `says` of the
+    /// account and how it `stands`. `ended` is when it was seen to end.
+    fn stop_in(
+        &self,
+        dir: &Path,
+        says: &str,
+        stands: &str,
+        ended: Option<DateTime<Utc>>,
+    ) -> Option<(DateTime<Utc>, String)> {
+        match self.stopped_until(dir, says, ended) {
+            Ok(None) => None,
+            Ok(Some(stop)) => {
+                let until = stop.until;
+                let unparsed = stop
+                    .unparsed
+                    .map_or(String::new(), |why| format!(" ({why})"));
+                let why = format!("{says}, which stops it until {until}{unparsed}, and {stands}");
+                Some((until, why))
+            }
+            Err(error) => {
+                let why = format!("{says}, and until when cannot be told ({error}); {stands}");
+                Some((DateTime::<Utc>::MAX_UTC, why))
+            }
+        }
+    }
+
+    /// The account's stop by the robot of `dir`, or `None` once it is over.
+    /// Its record says so first, whichever it is. One with no record began
+    /// when the robot was seen to end, at `ended`, or begins now.
+    fn stopped_until(
+        &self,
+        dir: &Path,
+        why: &str,
+        ended: Option<DateTime<Utc>>,
+    ) -> Result<Option<Stop>, String> {
+        let now = boss_clock_client::wall_now();
+        let start = read::<Start>(dir, START).ok().flatten();
+        let given = self.given(start.as_ref())?;
+        let begin = |at: DateTime<Utc>, unparsed| {
+            Ok::<_, String>(Stop {
+                at,
+                until: at
+                    .checked_add_signed(given)
+                    .ok_or("the end of its stop cannot be written as a time")?,
+                why: why.into(),
+                passed: None,
+                unparsed,
+            })
+        };
+        let path = dir.join(STOP);
+        let recorded = contents(&path)?.map(|bytes| serde_json::from_slice::<Stop>(&bytes));
+        let (stop, begun) = match recorded {
+            // Over for good, wherever the clock has gone since.
+            Some(Ok(stop)) if stop.passed.is_some() => return Ok(None),
+            Some(Ok(stop)) if stop.at <= now => (stop, false),
+            // It begins now: the clock ran ahead when it was written
+            // (review 0841a8d9 A2).
+            Some(Ok(stop)) => (begin(now, stop.unparsed)?, true),
+            None => {
+                let at = ended.filter(|at| *at <= now).unwrap_or(now);
+                (begin(at, None)?, true)
+            }
+            // Still a stop, and one bound of it (review 631f9af2 A2). A time
+            // before the robot's start or ahead of the clock is not when
+            // its file was written, so then it begins now. So it does where
+            // this launcher dies before the new record is in place.
+            Some(Err(error)) => {
+                let written: DateTime<Utc> = path
+                    .metadata()
+                    .and_then(|file| file.modified())
+                    .map_err(|error| failed("reading", &path, &error))?
+                    .into();
+                let kept = unparsed_name(dir)?;
+                let could_be = written <= now && start.is_none_or(|start| start.at <= written);
+                let stop = begin(
+                    if could_be { written } else { now },
+                    Some(format!(
+                        "what stood in {} could not be parsed, and is kept as {kept}: \
+                         {error}",
+                        path.display()
+                    )),
+                )?;
+                std::fs::rename(&path, dir.join(&kept))
+                    .map_err(|error| failed("keeping", &path, &error))?;
+                (stop, true)
+            }
+        };
+        let over = stop.until <= now;
+        let stop = Stop {
+            passed: over.then_some(now),
+            ..stop
+        };
+        if begun || over {
+            write(dir, STOP, &stop)?;
+        }
+        Ok((!over).then_some(stop))
+    }
+
+    /// How long a robot is given, by the bound its own watcher keeps: that
+    /// was fixed at its start, and the launcher open now may have another
+    /// (review 631f9af2 A1). This launcher's stands in where the start
+    /// records none, or one that no watcher could keep.
+    fn given(&self, start: Option<&Start>) -> Result<chrono::TimeDelta, String> {
+        let deadline = start
+            .and_then(|start| start.deadline)
+            .filter(Deadline::kept)
+            .unwrap_or(self.deadline);
+        i64::try_from(deadline.seconds.get() + deadline.grace)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .ok_or_else(|| "how long a robot is given is no length of time".into())
     }
 
     /// What the turn's output says of the account's limit; `None` when the
@@ -731,41 +1043,12 @@ impl RobotLauncher {
                 self.owner.account
             ));
         }
+        let robots = self.surveyed()?;
+        if let Some(why) = self.account_stopped(&robots)? {
+            return Err(why);
+        }
         let mut last = 0;
-        for seen in self.surveyed()? {
-            if let Some(at) = seen.limited() {
-                return Err(format!(
-                    "{} reached its limit in attempt {} (seen {at}), and that is not recorded yet",
-                    self.owner.account, seen.attempt
-                ));
-            }
-            // A robot whose turn met the limit and that something it left
-            // keeps alive is not ended yet, so it cannot be recorded; the
-            // account is at its limit all the same, whether the turn
-            // exited or was killed (review 4c392ab6 F3). One that cannot
-            // be read for a limit does not say there is none.
-            if let RobotState::Alive { why } = &seen.state {
-                let dir = self.dir.join(ROBOTS).join(name(seen.attempt, seen.start));
-                let unread = match self.limit_so_far(&dir) {
-                    Ok(AccountLimit::NotNamed) => None,
-                    Ok(AccountLimit::Reached) => {
-                        return Err(format!(
-                            "{} reached its limit in attempt {}, and that robot is still alive: \
-                             {why}",
-                            self.owner.account, seen.attempt
-                        ));
-                    }
-                    Ok(AccountLimit::Unread) => Some("its output is too long to read".into()),
-                    Err(error) => Some(error),
-                };
-                if let Some(unread) = unread {
-                    return Err(format!(
-                        "whether {} is at its limit cannot be told from attempt {}'s robot \
-                         ({unread}), and that robot is still alive: {why}",
-                        self.owner.account, seen.attempt
-                    ));
-                }
-            }
+        for seen in robots {
             if seen.attempt != robot.attempt && seen.request != Some(robot.request) {
                 continue;
             }
@@ -831,7 +1114,9 @@ impl Launch for RobotLauncher {
         let dir = robots.join(name(robot.attempt, start));
         private_dir(&dir)?;
         sync(&robots)?;
-        let environment = robot.environment(|name| std::env::var(name).ok());
+        let marker = Uuid::new_v4();
+        let mut environment = robot.environment(|name| std::env::var(name).ok());
+        environment.push((MARKER.into(), marker.to_string()));
         write(
             &dir,
             START,
@@ -841,6 +1126,7 @@ impl Launch for RobotLauncher {
                 pull: robot.pull.clone(),
                 run: robot.run.clone(),
                 env_names: environment.iter().map(|(name, _)| name.clone()).collect(),
+                marker: Some(marker),
                 at: boss_clock_client::wall_now(),
                 deadline: Some(self.deadline),
             },
@@ -962,7 +1248,7 @@ fn look(dir: &Path, recorded: &Process) -> Result<Life, String> {
         let why = format!("pid {} was started under another boot", recorded.pid);
         return Ok(match let_go(dir)? {
             true => Life::Lost(why),
-            false => Life::Alive(format!("{why}, and its robot's lock is still held")),
+            false => Life::Alive(format!("{why}, and {}", lock_held(dir))),
         });
     }
     if pid_namespace != recorded.pid_namespace {
@@ -1010,8 +1296,160 @@ fn look(dir: &Path, recorded: &Process) -> Result<Life, String> {
 fn held(dir: &Path, gone: String) -> Result<Life, String> {
     Ok(match let_go(dir)? {
         true => Life::Gone,
-        false => Life::Alive(format!("{gone}, and its robot's lock is still held")),
+        false => Life::Alive(format!("{gone}, and {}", lock_held(dir))),
     })
+}
+
+/// That the lock of `dir`'s robot is held, and by which processes. Only an
+/// account of a hold already seen, so what cannot be read is said in it.
+fn lock_held(dir: &Path) -> String {
+    let path = dir.join(ALIVE);
+    let holders = || -> Result<Scan, String> {
+        let lock = path
+            .metadata()
+            .map_err(|error| failed("reading", &path, &error))?;
+        scan(Path::new("/proc"), since(dir)?.unwrap_or(0), |process| {
+            holds(process, (lock.dev(), lock.ino()))
+        })
+    };
+    let by = match holders() {
+        Err(error) => format!("by what cannot be told: {error}"),
+        Ok(Scan { found, unread }) => match (found.is_empty(), unread.is_empty()) {
+            (false, _) => format!("by {}", found.join(", ")),
+            (true, false) => format!("maybe by one of {}", unread.join(", ")),
+            (true, true) => "by no process seen here".into(),
+        },
+    };
+    format!("its robot's lock is still held {by}")
+}
+
+/// Whether the process at `process` (`/proc/<pid>`) has the lock of the
+/// file `lock` names, by device and inode. `fdinfo` shows a lock only on a
+/// descriptor that shares it, so a process that merely opened the file is
+/// not named; `/proc/locks` names who took the lock, not who holds it.
+fn holds(process: &Path, lock: (u64, u64)) -> std::io::Result<Option<bool>> {
+    for entry in std::fs::read_dir(process.join("fd"))? {
+        let descriptor = entry?;
+        let file = match std::fs::metadata(descriptor.path()) {
+            Ok(file) => file,
+            // Closed since it was listed.
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if (file.dev(), file.ino()) != lock {
+            continue;
+        }
+        let info = process.join("fdinfo").join(descriptor.file_name());
+        match std::fs::read_to_string(info) {
+            Ok(info) if info.lines().any(|line| line.starts_with("lock:")) => {
+                return Ok(Some(true));
+            }
+            Ok(_) => {}
+            Err(error) if gone(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(false))
+}
+
+/// What `dir`'s robot left running, by its [`MARKER`]; `None` when every
+/// process here that could be its was read and none carries it. One that
+/// could not be read is an error, never nothing left.
+fn left_behind(proc: &Path, dir: &Path) -> Result<Option<String>, String> {
+    // A process of another boot is in no /proc of this one.
+    let Some(since) = since(dir)? else {
+        return Ok(None);
+    };
+    let marker = read::<Start>(dir, START)?
+        .ok_or("its start.json is missing")?
+        .marker
+        .ok_or("its start predates robot markers, so what it left running cannot be told")?;
+    let Scan { found, unread } = scan(proc, since, |process| carries(process, marker))?;
+    if !found.is_empty() {
+        return Ok(Some(found.join(", ")));
+    }
+    if !unread.is_empty() {
+        return Err(format!(
+            "whether its turn left something running cannot be told: the environment of {} \
+             cannot be read",
+            unread.join(", ")
+        ));
+    }
+    Ok(None)
+}
+
+/// Whether the process at `process` was started with `marker`'s
+/// [`MARKER`]; `None` when its environment is empty, which is how one
+/// looks that was cleared, or that is inside its exec.
+fn carries(process: &Path, marker: Uuid) -> std::io::Result<Option<bool>> {
+    let environment = std::fs::read(process.join("environ"))?;
+    let marked = format!("{MARKER}={marker}");
+    Ok((!environment.is_empty()).then(|| {
+        environment
+            .split(|byte| *byte == 0)
+            .any(|set| set == marked.as_bytes())
+    }))
+}
+
+/// When the leader of `dir`'s robot started, in ticks of this boot: what it
+/// started is no older. `None` under another boot, and 0, which rules
+/// nothing out, where its record cannot be read.
+fn since(dir: &Path) -> Result<Option<u64>, String> {
+    let (boot_id, _) = here()?;
+    Ok(match read::<Process>(dir, PROCESS) {
+        Ok(Some(leader)) if leader.boot_id != boot_id => None,
+        Ok(Some(leader)) => Some(leader.start_ticks),
+        _ => Some(0),
+    })
+}
+
+/// The live processes a question was asked of, each in words: those it is
+/// true of, and those it could not be read from.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Scan {
+    found: Vec<String>,
+    unread: Vec<String>,
+}
+
+/// Ask `asks` of every live process in `proc` started at `since` or later.
+/// One that does not answer is asked once more: it may have been inside its
+/// exec, or ending.
+fn scan(
+    proc: &Path,
+    since: u64,
+    asks: impl Fn(&Path) -> std::io::Result<Option<bool>>,
+) -> Result<Scan, String> {
+    let mut scanned = Scan::default();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(proc).map_err(|error| failed("listing", proc, &error))? {
+        let entry = entry.map_err(|error| failed("listing", proc, &error))?;
+        let Some(pid) = entry.file_name().to_str().and_then(|pid| pid.parse().ok()) else {
+            continue;
+        };
+        seen += 1;
+        for again in [true, false] {
+            let Some(stat) = stat_in(proc, pid)?.filter(|s| s.alive && s.start_ticks >= since)
+            else {
+                break;
+            };
+            let named = format!("pid {pid} ({})", stat.command);
+            match asks(&entry.path()) {
+                Ok(Some(true)) => scanned.found.push(named),
+                Ok(Some(false)) => {}
+                Ok(None) | Err(_) if again => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                Ok(None) | Err(_) => scanned.unread.push(named),
+            }
+            break;
+        }
+    }
+    // The control: this process is one, so a listing of none is no answer.
+    if seen == 0 {
+        return Err(format!("{} lists no process", proc.display()));
+    }
+    Ok(scanned)
 }
 
 /// The process under `pid`, which the caller has not reaped.
@@ -1039,6 +1477,9 @@ fn here() -> Result<(String, u64), String> {
 }
 
 struct Stat {
+    /// Its name, as the kernel keeps it: never its arguments, which may
+    /// hold a secret.
+    command: String,
     /// Not a zombie: one that has exited keeps its pid until it is reaped.
     alive: bool,
     group: i64,
@@ -1047,7 +1488,11 @@ struct Stat {
 
 /// `/proc/<pid>/stat` (proc_pid_stat(5)); `None` when no such process.
 fn stat(pid: u32) -> Result<Option<Stat>, String> {
-    let path = PathBuf::from(format!("/proc/{pid}/stat"));
+    stat_in(Path::new("/proc"), pid)
+}
+
+fn stat_in(proc: &Path, pid: u32) -> Result<Option<Stat>, String> {
+    let path = proc.join(pid.to_string()).join("stat");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if gone(&error) => return Ok(None),
@@ -1056,9 +1501,10 @@ fn stat(pid: u32) -> Result<Option<Stat>, String> {
     let text = String::from_utf8_lossy(&bytes);
     // The name may hold spaces and parentheses; the fields after its last
     // `)` start at field 3.
-    let parsed = text.rsplit_once(')').and_then(|(_, rest)| {
+    let parsed = text.rsplit_once(')').and_then(|(named, rest)| {
         let fields: Vec<&str> = rest.split_whitespace().collect();
         Some(Stat {
+            command: named.split_once('(')?.1.escape_debug().to_string(),
             alive: !matches!(*fields.first()?, "Z" | "X" | "x"),
             group: fields.get(2)?.parse().ok()?,
             start_ticks: fields.get(19)?.parse().ok()?,
@@ -1147,6 +1593,25 @@ impl Drop for Lock {
     }
 }
 
+/// The name the next unparsed [`STOP`] of `dir` is kept under, which no
+/// earlier one has (review 3d30a075 F2). The caller holds the ledger's
+/// lock, so none is taken in between.
+fn unparsed_name(dir: &Path) -> Result<String, String> {
+    let mut kept = STOP_UNPARSED.to_string();
+    let mut nth = 1_u64;
+    loop {
+        let path = dir.join(&kept);
+        match path.try_exists() {
+            Ok(false) => return Ok(kept),
+            Ok(true) => {
+                nth += 1;
+                kept = format!("{STOP_UNPARSED}.{nth}");
+            }
+            Err(error) => return Err(failed("reading", &path, &error)),
+        }
+    }
+}
+
 fn private_dir(path: &Path) -> Result<(), String> {
     DirBuilder::new()
         // mode-bits-ok: the ledger's own directories, private to this account
@@ -1163,12 +1628,18 @@ fn sync(dir: &Path) -> Result<(), String> {
 
 fn read<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, String> {
     let path = dir.join(name);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| failed("reading", &path, &error)),
+    contents(&path)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(|error| failed("reading", &path, &error))
+}
+
+/// The bytes of the file at `path`, or `None` where there is none.
+fn contents(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(failed("reading", &path, &error)),
+        Err(error) => Err(failed("reading", path, &error)),
     }
 }
 
@@ -1200,6 +1671,107 @@ fn failed(doing: &str, path: &Path, error: &dyn std::fmt::Display) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_lost_robot_still_supplies_account_limit_evidence() {
+        use crate::operating_rules::{compiled_seat_limit_wordings, resolve_seat_limit_wordings};
+        use crate::rule_lineage::RuntimeRuleReadError;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let owner = PoolIdentity {
+            account: "fixture@example.invalid",
+            agent: "fixture-agent",
+            pool: "fixture-pool",
+        };
+        RobotLauncher::create(fixture.path(), owner).unwrap();
+        let rule = compiled_seat_limit_wordings();
+        let limits =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &rule)
+                .unwrap()
+                .value
+                .claude;
+        let mut launcher = RobotLauncher {
+            dir: fixture.path().into(),
+            owner: Owner::of(owner),
+            checkout: fixture.path().into(),
+            limits,
+            deadline: Deadline {
+                seconds: NonZeroU64::new(60).unwrap(),
+                grace: 60,
+            },
+            children: Vec::new(),
+            exits: Vec::new(),
+            told: BTreeSet::new(),
+        };
+        let _lock = Lock::take(fixture.path(), false).unwrap();
+        let prior = fixture.path().join(ROBOTS).join(name(1, 1));
+        private_dir(&prior).unwrap();
+        std::fs::File::create(prior.join(ALIVE)).unwrap();
+        let request = Uuid::from_u128(7);
+        let recorded = Start {
+            attempt: 1,
+            request,
+            pull: vec![],
+            run: vec![],
+            env_names: vec![],
+            marker: None,
+            at: boss_clock_client::wall_now(),
+            deadline: None,
+        };
+        write(&prior, START, &recorded).unwrap();
+        let process = Process {
+            boot_id: format!("previous-{}", here().unwrap().0),
+            pid: 42,
+            start_ticks: 1,
+            pid_namespace: 0,
+        };
+        write(&prior, PROCESS, &process).unwrap();
+
+        let retry = RobotCommand {
+            attempt: 1,
+            request,
+            pull: vec!["fixture-pull".into()],
+            run: vec!["fixture-turn".into()],
+            env: vec![("BOSS_ACTOR".into(), owner.account.into())],
+            inherit: vec![],
+        };
+        std::fs::write(prior.join(TURN_OUT), "no limit mentioned\n").unwrap();
+        assert_eq!(launcher.admit(&retry), Ok(2));
+
+        std::fs::write(prior.join(TURN_OUT), "Claude AI usage limit reached\n").unwrap();
+        let refusal = launcher.admit(&retry).unwrap_err();
+        assert!(refusal.contains("reached its limit"), "{refusal}");
+        assert!(refusal.contains("another boot"), "{refusal}");
+        let original_stop = std::fs::read(prior.join(STOP)).unwrap();
+        let mut stop: Stop = read(&prior, STOP).unwrap().unwrap();
+        assert_eq!((stop.until - stop.at).num_seconds(), 120);
+        assert_eq!(launcher.admit(&retry), Err(refusal));
+        assert_eq!(std::fs::read(prior.join(STOP)).unwrap(), original_stop);
+
+        // Expiry only lets the same request pass the account stop. It
+        // does not change what the launcher knows about the original.
+        stop.until = stop.at;
+        write(&prior, STOP, &stop).unwrap();
+        assert_eq!(launcher.admit(&retry), Ok(2));
+        let passed: Stop = read(&prior, STOP).unwrap().unwrap();
+        assert!(passed.passed.is_some());
+        let different_request = RobotCommand {
+            request: Uuid::from_u128(8),
+            ..retry
+        };
+        assert!(
+            launcher
+                .admit(&different_request)
+                .unwrap_err()
+                .contains("not its own pull")
+        );
+        assert!(matches!(
+            launcher.surveyed().unwrap()[0].state,
+            RobotState::Lost { .. }
+        ));
+        assert!(launcher.exits.is_empty());
+        assert!(!prior.join(ENDING).exists());
+    }
+
     /// A launcher that dies before the release closes the pipe, and the
     /// shell it left runs neither command.
     #[test]
@@ -1226,6 +1798,78 @@ mod tests {
             std::fs::read_to_string(dir.path().join(TURN_OUT)).unwrap(),
             "brief"
         );
+    }
+
+    /// What cannot be read is never nothing left (item 79a3f319). A stand-in
+    /// for `/proc`, because a real process no one can read would hold the
+    /// robots of every other case: `environ` is a directory where a read of
+    /// it must fail, for any account.
+    #[test]
+    fn a_process_that_cannot_be_read_is_not_taken_for_none() {
+        let (robot, proc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, marker) = (robot.path(), Uuid::from_u128(1));
+        let leader = Process {
+            start_ticks: 50,
+            ..identify(std::process::id()).unwrap()
+        };
+        write(dir, PROCESS, &leader).unwrap();
+        let start = Start {
+            attempt: 1,
+            request: marker,
+            pull: vec![],
+            run: vec![],
+            env_names: vec![],
+            marker: Some(marker),
+            at: boss_clock_client::wall_now(),
+            deadline: None,
+        };
+        write(dir, START, &start).unwrap();
+        // No process listed is no answer.
+        let none = left_behind(proc.path(), dir).unwrap_err();
+        assert!(none.contains("lists no process"), "{none}");
+
+        let shows = |pid: u32, state: &str, ticks: u64, environ: Option<String>| {
+            let process = proc.path().join(pid.to_string());
+            let _ = std::fs::remove_dir_all(&process);
+            std::fs::create_dir(&process).unwrap();
+            let fields = "0 ".repeat(18);
+            let stat = format!("{pid} (a (b) c) {state} {fields}{ticks} 0");
+            std::fs::write(process.join("stat"), stat).unwrap();
+            match environ {
+                Some(text) => std::fs::write(process.join("environ"), text).unwrap(),
+                None => std::fs::create_dir(process.join("environ")).unwrap(),
+            }
+        };
+        let mark = |marker: Uuid| Some(format!("A=1\0{MARKER}={marker}\0B=2\0"));
+        let left = || left_behind(proc.path(), dir);
+        // Another start's marker, one gone already, one older than the
+        // robot: none of them is its.
+        shows(1, "S", 60, mark(Uuid::from_u128(2)));
+        shows(2, "Z", 60, None);
+        shows(3, "S", 49, None);
+        assert_eq!(left(), Ok(None));
+        // One as old as its leader may be, and so may one whose environment
+        // reads empty.
+        for unread in [None, Some(String::new())] {
+            shows(4, "S", 50, unread);
+            let why = left().unwrap_err();
+            assert!(
+                why.contains("cannot be told") && why.contains("pid 4"),
+                "{why}"
+            );
+        }
+        // One seen is an answer, whatever else cannot be read.
+        shows(5, "S", 60, mark(marker));
+        assert_eq!(left(), Ok(Some("pid 5 (a (b) c)".into())));
+
+        // Without the leader's record no age rules one out.
+        std::fs::remove_dir_all(proc.path().join("4")).unwrap();
+        std::fs::remove_dir_all(proc.path().join("5")).unwrap();
+        std::fs::remove_file(dir.join(PROCESS)).unwrap();
+        assert!(left().unwrap_err().contains("pid 3"));
+        // A start whose marker cannot be read is not searched for.
+        std::fs::remove_file(dir.join(START)).unwrap();
+        assert!(left().unwrap_err().contains("start.json"));
     }
 
     #[test]

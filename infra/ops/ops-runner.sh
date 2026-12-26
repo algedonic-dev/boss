@@ -1063,16 +1063,20 @@ plan_stderr_of() {
     [ "$pe_declared" = true ] || return 0
     pe_n=$(wc -c < "$workdir/plan-err")
     pe_sha=$(sha256sum "$workdir/plan-err" | cut -c1-64)
-    pe_back=$(jq -jn --rawfile e "$workdir/plan-err" '$e' | sha256sum | cut -c1-64)
-    if [ "$pe_n" -le "$OPS_OUTPUT_CAP" ] && [ "$pe_back" = "$pe_sha" ]; then
-        jq -n --rawfile e "$workdir/plan-err" '$e' > "$workdir/plan-stderr"
-    else
-        jq -n --arg n "$pe_n" --arg s "$pe_sha" --arg c "$OPS_OUTPUT_CAP" '
-            "the plan verb printed \($n) bytes on stderr (sha256 \($s)), not shown here: "
-            + (if ($n | tonumber) > ($c | tonumber)
-               then "more than OPS_OUTPUT_CAP=\($c)" else "they are not UTF-8" end)' \
-            > "$workdir/plan-stderr"
+    # The count and hash stream the bytes. jq's rawfile holds them all
+    # in memory, even for the round trip that checks UTF-8 (a3667efe).
+    if [ "$pe_n" -le "$OPS_OUTPUT_CAP" ]; then
+        pe_back=$(jq -jn --rawfile e "$workdir/plan-err" '$e' | sha256sum | cut -c1-64)
+        if [ "$pe_back" = "$pe_sha" ]; then
+            jq -n --rawfile e "$workdir/plan-err" '$e' > "$workdir/plan-stderr"
+            return
+        fi
     fi
+    jq -n --arg n "$pe_n" --arg s "$pe_sha" --arg c "$OPS_OUTPUT_CAP" '
+        "the plan verb printed \($n) bytes on stderr (sha256 \($s)), not shown here: "
+        + (if ($n | tonumber) > ($c | tonumber)
+           then "more than OPS_OUTPUT_CAP=\($c)" else "they are not UTF-8" end)' \
+        > "$workdir/plan-stderr"
 }
 
 # render_plan <job json> <plan verb> <args json> <approve step json>

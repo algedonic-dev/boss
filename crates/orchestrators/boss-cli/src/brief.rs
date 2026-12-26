@@ -2818,6 +2818,10 @@ where
             (Some((car, RepairRead::Unread(why))), _) => {
                 Err(crate::dispatch::unread_repair_line(&car, &why))
             }
+            (Some((_, RepairRead::ReviewPending { repair, review })), _) => Err(format!(
+                "{} This brief carries no REPAIR section.",
+                crate::dispatch::pending_repair_line(&repair.car, &review),
+            )),
             // The open partial cars could not be read in full (review
             // 2170bf0a B1): said, as the dispatch refuses it unforced.
             (_, Some(why)) => Err(crate::dispatch::unread_partials_line(id, &why)),

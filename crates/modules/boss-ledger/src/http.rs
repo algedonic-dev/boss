@@ -399,6 +399,12 @@ pub fn router_with(
             "/api/ledger/financial-facts/post-logged-event",
             axum::routing::post(post_logged_event_handler),
         )
+        // Whether an event would post, asked before the step that emits
+        // it completes (design a62c9eac D1). A read, behind the read gate.
+        .route(
+            "/api/ledger/financial-facts/would-post",
+            axum::routing::post(would_post_handler),
+        )
         .route(
             "/api/ledger/financial-facts/sum",
             axum::routing::post(financial_facts_sum_handler),

@@ -2581,6 +2581,14 @@ David approved three changes to Engineering's development protocol in
   1) and 60 GiB of work disk, and Engineering version 12 holds those 3
   vCPU only to hand them to it. The five judged acceptance runs are
   tracked on `9161d217`.
+- **Move the check lane to a faster host with protected memory.**
+  [7940f128 Q1](/jobs/7940f128-14bc-4001-b9ae-f9af39fcd9e5) amends
+  `b1559f5f` Q1. Choose the fastest host whose memory a gate cannot
+  reclaim. At equal cores, w-1 compiled 2.25× as fast and ran tests
+  2.7× as fast in the 2026-12-18 measurement. Keep one check seat
+  until car 2 under `0ce148fc` measures demand. As of 2026-12-24,
+  the active checks row is still v2 on w-2 with 3 vCPU. The relocation
+  remains open on `0ce148fc`.
 - **Atomic publication for the checks cutover.** In
   [design 1d289a57](/jobs/1d289a57-8b52-4112-a27a-4d1e691644fc), David
   approved publishing the linked Engineering and checks station versions
@@ -4200,6 +4208,34 @@ the seven days that had elapsed when the reading was taken. An absent
 reading leaves usage unknown. Separate API credit stock rows and their
 balance evidence remain on the item.
 
+**Provider grants have their own observed credit stock.**
+[ba92070d Q1](/jobs/ba92070d-27db-4e1f-9f1d-0dce455e3eee)
+requires one observational USD stock per provider grant, tied to a
+verified account and grant basis. Provider evidence establishes the
+grant and each renewal. The pool read carries the balance, source and
+observation time. Missing or expired observations leave the balance
+unavailable. Estimates from attributed usage keep their own provenance.
+Local stocks keep their reclaimer and outstanding-return fences.
+A provider balance is observational. Spending and any funding claim
+require a separate approved design. As of 2026-12-25, a `credits:` pool
+row names its provider grant: the account, the basis, the period and the
+evidence. It is the one stock with no reclaimer, no step or station can
+draw on it, and a renewal is a new version of the row. No such row is
+published; that waits on `fb2592ae` for each account's provider evidence.
+
+**Each credit-backed Claude seat verifies its own payer.**
+[cb5cc751 Q1](/jobs/cb5cc751-d2ea-4f18-b295-819f065069cf)
+starts with federation. An operator-approved probe for each account
+must produce provider evidence that the linked organization's credits
+paid. If federation fails to qualify, David must explicitly approve
+the broker-managed credential generation route before a scoped key is
+enabled. Keep credits paused for a seat until its account binding and
+payer are verified. The subscription default and interactive dev login
+keep their existing funding, and job records and logs carry redacted
+evidence. As of 2026-12-24, main records billing intent and classifies
+credit exhaustion. The supervised loop still pauses credit-backed
+turns. Account qualification and activation remain open on `acbbf67f`.
+
 Decision `d0c1d10f` keeps review independence at the registered actor
 and alias boundary. Runs and seats for the same actor supply no
 independent reviewer. The review brief and refusal diagnostic should
@@ -4272,6 +4308,15 @@ for a stranded review without a verdict, and the caller's assignment
 explanation. The reviewer half of the CHANGES transition is on main
 (`d57e980d`), and its builder-return half remains in car `9da59064`.
 The release door still reads the review step's run to judge a RELEASE.
+
+**Neither half of that CHANGES rule names an agent any more.** David's
+principle of 2026-12-17
+([efe5454e](/jobs/efe5454e-f935-4f97-8554-63b65f92dfda)) supersedes the
+names in `077a05c6` and in the D4 text below: work is named to an actor
+only when that actor is the only one who can complete it. The returned
+build (car `8d5b521c`, landed 2026-12-25) and the re-review of a repaired
+CHANGES both wait ready and unassigned at their stations, and the claim
+door keeps out the repair's reviewer and the review's latest editor.
 
 **D4 carries 077a05c6's CHANGES rule, and the release step lands after
 the builder-return car.** Design
@@ -4802,10 +4847,30 @@ namespace, controller set or credential boundary requires separate
 recorded David approval. The credentialed launcher and independent
 observer keep their authorities. A draft revision is one immutable audit
 fact, `jobs.factory_seat.draft_saved`, and never a row of the revision
-table, so no reader can select it. As of 2026-12-17, nothing stages or
-publishes a draft and only tests read a revision; boot and the loop
-still read the source table. Delivery is tracked on `37e71bb1`. The privacy refusal and rename decision remain
-on `62f5c5ae`.
+table, so no reader can select it. As of 2026-12-17, `POST /api/factory-seats/drafts`
+saves a draft under Create on workflow. Its receipt names the revision number
+and the SHA-256 of the saved document, computed over compact JSON with sorted
+object keys and preserved array order. `GET /api/factory-seats/drafts/{revision}/{digest}`
+reads that draft under the existing workflow draft policy. Publish on workflow
+authorizes `POST /api/factory-seats/drafts/{revision}/{digest}/publish`, which
+atomically records the exact draft as the next published revision and records
+`jobs.factory_seat.published`. `GET /api/factory-seats/published` reads the
+newest published revision and `GET /api/factory-seats/published/{revision}` one
+by number, both with the draft's digest and under the draft policy: the document
+names live executor bindings, so Read on workflow, which a guest holds, does not
+admit it. A newest revision that no longer validates refuses the read and is
+never replaced by an older one. The first publication and changes to executor
+bindings require David's separate approval. The body names it as `approval`:
+an `ops-request` whose approve step he signed with his passkey for the verb
+`publish-factory-seats` and two arguments, the revision number and the digest.
+The door judges that packet from the record in the publishing transaction, as
+it judges a held route's release, and the fact names the packet and who
+approved. The verb's plan prints every seat of the saved draft, so the owner
+signs what the digest names. The runner proves the publication by posting it
+again: a revision already published answers HTTP 409 with the newest number.
+Namespace, controller and credential boundary fields are outside the document
+schema. Boot and the loop still read the source table. Delivery is tracked on
+`37e71bb1`. The privacy refusal and rename decision remain on `62f5c5ae`.
 
 **A dev-build worker starts from a warm target built from origin/main**
 (design `12559782`, 2026-11-13, answering backlog `db949aee`). This is
@@ -10873,8 +10938,9 @@ Implementation remains open under `11b73605` as of 2026-12-17.
   separate re-gate and independent review of the newly gated head.
 - **Q2.** When the typed attribution is absent, keep the car held and
   refuse this repair admission. An unlocated one-car red can still place
-  a hold. Historical attestation requires a separate reviewed contract
-  for authority and exact evidence.
+  a hold. That hold still stands and supplies no new repair authorization.
+  Historical attestation requires a separate reviewed contract for
+  authority and exact evidence.
 
 **A tree is proven once: a one-car train whose inputs equal its car's
 gate carries the car's green.** Design `cdf626ac` ("Prove each tree once,
@@ -12892,6 +12958,19 @@ main's gate station specifies three bays on w-1 with a single
 capacity value. Backlog `739d417d` tracks the host rows, placement,
 disk checks and activation.
 
+**An unlaunched gate changes hosts through a successor request.**
+[ba7d80d1](/jobs/ba7d80d1-4399-4104-95d1-a7e227d12607) records
+the method for `7fe00359`. The submitted manifest and its host binding
+are immutable. When an unlaunched request passes the bound on the gates
+station, it can move once to another host with a free bay and no request
+already bound there. Close the original as withdrawn and record its
+successor. The successor gets fresh manifest bytes for the new host's
+affinity, disk claim and scratch floor. It inherits the original
+acceptance time as its place in line, with the inheritance recorded on
+both packets. As of 2026-12-24, the host scoring car `eacc6cae` is still
+held. It precedes the withdraw-and-resubmit implementation and the
+week-long measurement on `7fe00359`.
+
 ### Delivery path simplification targets
 
 David approved the ranked work and targets in design
@@ -12908,8 +12987,10 @@ The build order and the implementation observed on main as of 2026-12-13:
 1. Return CHANGES to the car's builder immediately and keep the eligible
    reviewer for re-review. The reviewer half landed in `d57e980d`, and
    the builder return had a green gate `136f186b` at the read.
-2. Use one car and train gate queue with host binding at launch. Car
-   `6dd75044` landed the resident train queue's full-bay recovery under
+2. Use one car and train gate queue. The later decision in `ba7d80d1`
+   keeps host binding at submission and permits one recorded successor
+   for an eligible waiting request. Car `6dd75044` landed the resident
+   train queue's full-bay recovery under
    `bb8354b1`. That slice keeps the train's gate queued when a bay is full.
    The launcher still binds requests at submission at the read.
 3. Use the train gate to judge the assembled tree and remove dock
@@ -14854,6 +14935,20 @@ settle. Journal compare-and-set,
 settlement, launch and tick wiring, and the reservation read in
 `b261d5c1` remain separate. Enabling a runner row requires David's
 signed act under `1f4cccc9`.
+
+**A robot recorded under another boot needs a terminal receipt.**
+[e6028de2 Q1](/jobs/e6028de2-7b55-41de-b6b4-c996ab836745) accepts an
+observed ending from an authenticated observer authorized for the
+original execution. Bind the receipt to the exact reserved pull, launch
+attempt and immutable runtime identity recorded at admission. It must
+account for surviving work in scope. Preserve the first valid ending
+on replay, and record contradictory evidence for investigation. Missing,
+unreadable or contradictory evidence leaves the robot unknown and its
+reservation held. Ordinary pull and claim records separately decide
+whether that request can return or has already been used. As of
+2026-12-24, the cross-boot settlement implementation remains on
+`79a3f319`. Both production runner rows remain disabled pending their
+existing activation approval.
 
 **An empty pull settles on a recorded Empty receipt, and a claim is
 accounted by its agent-run** (design `ecc45bb1`). Its author,

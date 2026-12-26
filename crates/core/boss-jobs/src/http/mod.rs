@@ -34,6 +34,7 @@ mod claims_console;
 mod delivery_evidence;
 mod evidence_receipt;
 mod externalise;
+mod factory_seats;
 mod file_an_ops_request;
 mod file_the_request;
 mod flags;
@@ -273,6 +274,22 @@ impl<R: JobsRepository + 'static, B: EventBus> JobsApiState<R, B> {
                 .entry(crate::item_awaits_its_car::NAME.into())
                 .or_insert_with(|| {
                     Arc::new(crate::item_awaits_its_car::ItemAwaitsItsCar {
+                        jobs: self.jobs.clone(),
+                    })
+                });
+            contracts
+                .entry(crate::item_awaits_its_car::BUILD_EVIDENCE.into())
+                .or_insert_with(|| {
+                    Arc::new(crate::item_awaits_its_car::BuildEvidence(
+                        crate::item_awaits_its_car::ItemAwaitsItsCar {
+                            jobs: self.jobs.clone(),
+                        },
+                    ))
+                });
+            contracts
+                .entry(crate::backlog_draft_duplicate::NAME.into())
+                .or_insert_with(|| {
+                    Arc::new(crate::backlog_draft_duplicate::DraftDuplicate {
                         jobs: self.jobs.clone(),
                     })
                 });
@@ -702,6 +719,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             get(get_station_version::<R, B>),
         )
         .route(
+            "/api/stations/{name}/versions/{version}/publish",
+            post(publish_station_version::<R, B>),
+        )
+        .route(
             "/api/stations/{name}/publish",
             post(publish_station::<R, B>),
         )
@@ -720,6 +741,28 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             post(pools::publish_pool::<R, B>),
         )
         .route("/api/pools/{name}/retire", post(pools::retire_pool::<R, B>))
+        .route(
+            "/api/factory-seats/drafts",
+            post(factory_seats::save_draft::<R, B>).layer(axum::extract::DefaultBodyLimit::max(
+                crate::factory_seats::MAX_DOCUMENT_BYTES,
+            )),
+        )
+        .route(
+            "/api/factory-seats/published",
+            get(factory_seats::read_newest::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/published/{revision}",
+            get(factory_seats::read_revision::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/drafts/{revision}/{digest}",
+            get(factory_seats::read_draft::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/drafts/{revision}/{digest}/publish",
+            post(factory_seats::publish_draft::<R, B>),
+        )
         .route(
             "/api/rules/_validate",
             post(operating_rules::validate_operating_rule::<R, B>).layer(
@@ -752,6 +795,11 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         .route(
             "/api/jobs/{id}/steps/{step_id}/complete-if",
             post(complete_step_if::<R, B>)
+                .layer(axum::middleware::from_fn(without_persisted_refusal)),
+        )
+        .route(
+            "/api/jobs/{id}/steps/{step_id}/retire-changes-alarm",
+            post(retire_changes_alarm::<R, B>)
                 .layer(axum::middleware::from_fn(without_persisted_refusal)),
         )
         .route(

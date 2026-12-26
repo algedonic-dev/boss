@@ -2482,7 +2482,7 @@ esac
             summary: "s".into(),
             spend_usd: None,
             tokens: None,
-            meter: Some(metered),
+            meter: crate::dispatch::ReportMeter::Measured(Box::new(metered)),
         };
         assert_eq!(crate::dispatch::report_patch(&report)["tokens"], 1200);
         let observed = crate::dispatch::model_observed(&filed, &report);
@@ -2557,13 +2557,13 @@ esac
             summary: "s".into(),
             spend_usd: None,
             tokens: Some(crate::dispatch::Tokens::Total(5)),
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
         };
         let observed = crate::dispatch::model_observed(&filed, &report);
         assert_eq!(observed["observed"], Value::Null);
         assert_eq!(
             observed["says"],
-            "declared gpt-6.1-sol, observed unknown (the run was not metered: no transcript was read)"
+            "declared gpt-6.1-sol, observed unknown (no transcript was read)"
         );
     }
 

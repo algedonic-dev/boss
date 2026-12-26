@@ -3348,3 +3348,351 @@ async fn an_empty_pull_records_what_it_declined() {
         "the station still holds the step the pull declined"
     );
 }
+
+/// A returned repair at the head of the queue beside a fresh build, and
+/// the two seats that may pull: `agent-reviewer` asked for the repair.
+/// `note` is what the CHANGES return left on the repair's build step.
+struct ReturnedRepair {
+    app: axum::Router,
+    jobs: Arc<InMemoryJobs>,
+    repair: boss_core::job::Step,
+    fresh: boss_core::job::Step,
+}
+
+impl ReturnedRepair {
+    async fn standing(note: impl Fn(serde_json::Value) -> serde_json::Value) -> Self {
+        use boss_core::job::{Priority, Step, StepStatus, Subject};
+        use boss_jobs::agents::{AgentInput, AgentsRegistry, InMemoryAgents};
+
+        const MODEL: &str = "gpt-6.1-sol";
+        let agents = Arc::new(InMemoryAgents::new().with_rate_card([MODEL]));
+        let stamp = boss_core::publisher::EventStamp::new(
+            "test",
+            boss_core::actor::ActorId::automation("registry-writer"),
+        );
+        let row = |id: &str, alias: &str| AgentInput {
+            factory_rotation: Some(true),
+            id: id.into(),
+            display_name: id.into(),
+            default_model: MODEL.into(),
+            model_class: None,
+            role: Some("ceo".into()),
+            department: None,
+            hourly_budget_usd_micros: None,
+            max_concurrent_runs: None,
+            stations: None,
+            aliases: vec![alias.into()],
+        };
+        agents
+            .publish(
+                &[
+                    row("agent-reviewer", "reviewer@example.test"),
+                    row("agent-other", "other@example.test"),
+                ],
+                boss_core::publish::PublishMode::Take,
+                &stamp,
+            )
+            .await
+            .unwrap();
+        let mut workflow = car_kind();
+        workflow.kind = "backlog-item".into();
+        workflow.metadata = serde_json::json!({"owner": "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"});
+        workflow.steps[0].title = "build".into();
+        let (app, jobs) = app_with_workflow_and_agents(workflow, Some(agents));
+        let job = |kind: &str, title: &str, priority, status, metadata| {
+            let mut job = Job::new(
+                kind,
+                Subject::new("custom", title),
+                title,
+                "emp-ceo",
+                priority,
+                stamp.timestamp.date_naive(),
+            );
+            job.status = status;
+            job.metadata = metadata;
+            job
+        };
+        let (open, closed) = (JobStatus::Open, JobStatus::Closed);
+        let none = serde_json::json!({});
+        // Urgent beside standard: a repair this seat may not take must not
+        // hold it back from standard work either.
+        let item = job(
+            "backlog-item",
+            "Returned",
+            Priority::Urgent,
+            open,
+            none.clone(),
+        );
+        let other = job("backlog-item", "Fresh", Priority::Standard, open, none);
+        let head = "1".repeat(40);
+        let car = job(
+            boss_jobs::regions::CAR_KIND,
+            "Car",
+            Priority::Standard,
+            open,
+            serde_json::json!({"partial_item": item.id.to_string(), "built_by": "agent-other"}),
+        );
+        let run = job(
+            "agent-run",
+            "Review",
+            Priority::Standard,
+            closed,
+            serde_json::json!({
+                "agent": "agent-reviewer", "packet": car.id.to_string(), "step": "review",
+                "review": {"car": car.id.to_string(), "branch": "fix/x", "reviewed_sha": head,
+                           "verdict": "changes", "findings": "F1", "at": "2026-12-24T00:00:00Z"},
+            }),
+        );
+        for job in [&item, &other, &car, &run] {
+            jobs.create_job(job).await.unwrap();
+        }
+        let mut review = Step::new(car.id, "task", "Open for review", 0);
+        review.status = StepStatus::Active;
+        review.spec_slug = Some("review".into());
+        review.metadata = serde_json::json!({
+            "hold": "waits", "hold_sha": head, "agent_run": run.id.to_string(),
+        });
+        jobs.add_step(&review).await.unwrap();
+        let build = |job: &Job| {
+            let mut step = Step::new(job.id, "task", "Build", 0);
+            step.status = StepStatus::Ready;
+            step.spec_slug = Some("build".into());
+            step.metadata = serde_json::json!({
+                "agent_profile": "builder", "agent_model": MODEL,
+                "agent_budget_usd": 5.0, "agent_effort": "high",
+            });
+            step
+        };
+        let (mut repair, fresh) = (build(&item), build(&other));
+        repair.metadata[boss_jobs::station_queue::RETURNED_FOR_CHANGES] = note(serde_json::json!({
+            "review": run.id.to_string(), "car": car.id.to_string(), "head": head,
+        }));
+        for step in [&repair, &fresh] {
+            jobs.add_step(step).await.unwrap();
+        }
+        Self {
+            app,
+            jobs,
+            repair,
+            fresh,
+        }
+    }
+
+    async fn send(&self, who: &str, path: String, body: serde_json::Value) -> (StatusCode, String) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("x-boss-user", user_header(who, "ceo"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn pull(&self, who: &str) -> (StatusCode, String) {
+        let request = serde_json::json!({"request_id": uuid::Uuid::new_v4()});
+        self.send(who, "/api/stations/engineering/claim-next".into(), request)
+            .await
+    }
+
+    async fn holder(&self, step: &boss_core::job::Step) -> Option<String> {
+        let step = self.jobs.get_step(&step.id).await.unwrap().unwrap();
+        step.assignee_id
+    }
+}
+
+/// THE PULL PASSES OVER A REPAIR ITS DOOR REFUSES (review 96385ebe of car
+/// 8d5b521c). The repair heads the queue and is named to nobody. Offered
+/// it, its reviewer got the door's 403, which writes nothing, so the next
+/// pull offered it again and the seat never reached the work behind it.
+#[tokio::test]
+async fn a_reviewers_pull_passes_over_the_repair_it_asked_for() {
+    for reviewer in ["agent-reviewer", "reviewer@example.test"] {
+        let line = ReturnedRepair::standing(|note| note).await;
+        let (status, body) = line.pull(reviewer).await;
+        assert_eq!(status, StatusCode::CREATED, "{reviewer}: {body}");
+        assert!(line.holder(&line.fresh).await.is_some(), "{reviewer}");
+        assert_eq!(line.holder(&line.repair).await, None, "{reviewer}");
+
+        let (status, body) = line.pull("agent-other").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(line.holder(&line.repair).await.is_some());
+    }
+}
+
+/// A return whose reviewer cannot be read is refused to EVERY seat, so a
+/// pull that offered it would stop the station. The pull passes over it;
+/// the claim door still says why.
+#[tokio::test]
+async fn a_pull_passes_over_a_repair_whose_reviewer_cannot_be_read() {
+    let line = ReturnedRepair::standing(|mut note| {
+        note["review"] = serde_json::json!(uuid::Uuid::new_v4());
+        note
+    })
+    .await;
+    let claim = format!(
+        "/api/jobs/{}/steps/{}/claim",
+        line.repair.job_id, line.repair.id
+    );
+    let (status, body) = line.send("agent-other", claim, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.contains("the return's review run was not found"),
+        "{body}"
+    );
+
+    let (status, body) = line.pull("agent-other").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(line.holder(&line.fresh).await.is_some());
+    assert_eq!(line.holder(&line.repair).await, None);
+}
+
+/// The bar is the standing CHANGES', not the note's: once the car is held
+/// at another head, its repair is in, and the reviewer may take the build.
+#[tokio::test]
+async fn a_repaired_return_bars_nobody_from_the_pull() {
+    let line = ReturnedRepair::standing(|mut note| {
+        note["head"] = serde_json::json!("2".repeat(40));
+        note
+    })
+    .await;
+    let (status, body) = line.pull("agent-reviewer").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(line.holder(&line.repair).await.is_some());
+}
+
+/// A RE-REVIEW NAMED TO NOBODY IS OFFERED BY ELIGIBILITY (efe5454e). A
+/// held car's review stands ready as the return of a repaired CHANGES
+/// leaves it, its run edge still naming the first round's closed run. The
+/// pull `boss dispatch --next` makes passes it over for the seat that
+/// repaired the car, the latest editor, and hands it to either other seat,
+/// the one that asked for the changes included.
+#[tokio::test]
+async fn an_unnamed_re_review_is_pulled_by_any_seat_but_the_cars_latest_editor() {
+    use boss_core::job::{Priority, Step, StepStatus, Subject};
+    use boss_jobs::agents::{AgentInput, AgentsRegistry, InMemoryAgents};
+
+    const MODEL: &str = "gpt-6.1-sol";
+    for eligible in ["agent-reviewer", "agent-other"] {
+        let agents = Arc::new(InMemoryAgents::new().with_rate_card([MODEL]));
+        let stamp = boss_core::publisher::EventStamp::new(
+            "test",
+            boss_core::actor::ActorId::automation("registry-writer"),
+        );
+        let rows = ["agent-repairer", "agent-reviewer", "agent-other"].map(|id| AgentInput {
+            factory_rotation: Some(true),
+            id: id.into(),
+            display_name: id.into(),
+            default_model: MODEL.into(),
+            model_class: None,
+            role: Some("ceo".into()),
+            department: None,
+            hourly_budget_usd_micros: None,
+            max_concurrent_runs: None,
+            stations: None,
+            aliases: vec![],
+        });
+        agents
+            .publish(&rows, boss_core::publish::PublishMode::Take, &stamp)
+            .await
+            .unwrap();
+        let mut workflow = car_kind();
+        workflow.kind = boss_jobs::regions::CAR_KIND.into();
+        workflow.metadata = serde_json::json!({"owner": "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"});
+        let (app, jobs) = app_with_workflow_and_agents(workflow, Some(agents));
+        let job = |kind: &str, status, metadata| {
+            let mut job = Job::new(
+                kind,
+                Subject::new("custom", kind),
+                kind,
+                "emp-ceo",
+                Priority::Standard,
+                stamp.timestamp.date_naive(),
+            );
+            job.status = status;
+            job.metadata = metadata;
+            job
+        };
+        let repair = job(
+            "agent-run",
+            JobStatus::Closed,
+            serde_json::json!({"agent": "agent-repairer"}),
+        );
+        let car = job(
+            boss_jobs::regions::CAR_KIND,
+            JobStatus::Open,
+            serde_json::json!({
+                boss_jobs::car::BUILT_BY: "agent-other", "agent_run": repair.id.to_string(),
+            }),
+        );
+        let (reviewed, held) = ("a".repeat(40), "b".repeat(40));
+        let first_round = job(
+            "agent-run",
+            JobStatus::Closed,
+            serde_json::json!({
+                "agent": "agent-reviewer",
+                "review": {"car": car.id.to_string(), "verdict": "changes",
+                           "reviewed_sha": reviewed},
+            }),
+        );
+        for packet in [&repair, &first_round, &car] {
+            jobs.create_job(packet).await.unwrap();
+        }
+        let mut review = Step::new(car.id, "task", "Open for review", 0);
+        review.status = StepStatus::Ready;
+        review.spec_slug = Some(boss_jobs::car::REVIEW_SLUG.into());
+        review.metadata = serde_json::json!({
+            "agent_profile": "reviewer", "agent_model": MODEL,
+            "agent_budget_usd": 3.0, "agent_effort": "high",
+            "hold": "trust boundary", "hold_sha": held,
+            "agent_run": first_round.id.to_string(),
+            "returned_to_station": {
+                "reason": "repaired", "holder": "agent-reviewer", "actor": "agent-reviewer",
+                "changes_run": first_round.id.to_string(),
+                "reviewed_sha": reviewed, "hold_sha": held,
+            },
+        });
+        jobs.add_step(&review).await.unwrap();
+        for (who, expected) in [
+            ("agent-repairer", StatusCode::NO_CONTENT),
+            (eligible, StatusCode::CREATED),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/stations/engineering/claim-next")
+                        .header("content-type", "application/json")
+                        .header("x-boss-user", user_header(who, "ceo"))
+                        .body(Body::from(
+                            serde_json::json!({"request_id": uuid::Uuid::new_v4()}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                expected,
+                "{who}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let holder = jobs
+                .get_step(&review.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .assignee_id;
+            let taken = (status == StatusCode::CREATED).then_some(who);
+            assert_eq!(holder.as_deref(), taken, "{who}");
+        }
+    }
+}

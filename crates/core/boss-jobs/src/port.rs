@@ -2,16 +2,22 @@
 //! persistence. Adapters (in-memory for tests, Postgres for prod)
 //! implement this trait.
 
+use std::num::NonZeroU64;
+
 use async_trait::async_trait;
 use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus};
 use boss_core::partition::Partition;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::factory_seats::{FactorySeatDraft, SeatDraftError};
+
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
     #[error("recovery hold refused: {0}")]
     RecoveryHold(String),
+    #[error("backlog deferral refused: {0}")]
+    Deferral(String),
     #[error("resource claim refused: {0}")]
     ResourceRefused(crate::flow_resources::Refusal),
     #[error("immutable metadata refused: {0}")]
@@ -26,6 +32,8 @@ pub enum JobsError {
     StepNotFound(StepId),
     #[error("storage failure: {0}")]
     Storage(String),
+    #[error("station {0} is not an active tree row")]
+    InvalidCapacityStation(String),
     /// A claim lost its race (or targeted an unclaimable step). The
     /// loser learns the current holder and status so the queue lens
     /// can say "taken by X" instead of failing blankly.
@@ -218,6 +226,56 @@ pub(crate) fn spent_nonce(
 /// compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepVersion(i64);
+
+/// What a completion copied from the record was judged on: the packet, and
+/// the version of every step it had, the one completed among them.
+#[derive(Debug, Clone, Copy)]
+pub struct JudgedOn<'a> {
+    pub packet: &'a Job,
+    pub steps: &'a std::collections::HashMap<StepId, StepVersion>,
+}
+
+impl JudgedOn<'_> {
+    /// PURE: whether the record still reads so, given the packet and its
+    /// steps' versions as they stand under the lock of the write to `step`.
+    pub(crate) fn stands(
+        &self,
+        step: &StepId,
+        packet: Option<&Job>,
+        steps: &std::collections::HashMap<StepId, StepVersion>,
+    ) -> Result<(), JobsError> {
+        if packet != Some(self.packet) {
+            return Err(JobsError::JobChanged { id: self.packet.id });
+        }
+        if steps != self.steps {
+            return Err(JobsError::StepChanged { id: *step });
+        }
+        Ok(())
+    }
+}
+
+/// What a whole-row step write is judged on beside the row itself, under
+/// the same lock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum While<'a> {
+    /// This step of the same packet is open (backlog 130ecb26).
+    Open(&'a StepId),
+    /// The record an answer is copied from reads as it did.
+    Judged(JudgedOn<'a>),
+}
+
+/// The growth budget on a copied completion's state event, against the
+/// metadata `found` on the row.
+pub(crate) fn admit_copy(
+    events: &[boss_core::event::Event],
+    found: &serde_json::Value,
+) -> Result<(), JobsError> {
+    events
+        .iter()
+        .filter(|event| event.kind == crate::events::STEP_UPDATED)
+        .try_for_each(|event| crate::packet_budget::admit_against(event, found))
+        .map_err(JobsError::OverBudget)
+}
 
 impl StepVersion {
     pub(crate) fn new(raw: i64) -> Self {
@@ -577,6 +635,9 @@ pub struct JobFilter {
     /// refuses anything that is not a plain identifier so a dotted key
     /// cannot silently match nothing.
     pub metadata_has: Option<String>,
+    /// Only ship-a-change packets that answer this exact item through
+    /// `backlog_item` or a member of `also_answers`.
+    pub answering_item: Option<JobId>,
     /// Keep backlog items with this effective `metadata.company_outcome`.
     /// A missing or unreadable tag is upkeep. None leaves all kinds eligible.
     pub company_outcome: Option<String>,
@@ -1653,6 +1714,8 @@ pub trait JobsRepository: Send + Sync {
 
     /// Complete current reservation ledger, or an explicit unavailable result.
     /// Adapters must read the same facts as their claim writer in one snapshot.
+    /// A selector absent from the active station tree in that snapshot returns
+    /// `InvalidCapacityStation`.
     async fn resource_occupancy(
         &self,
         _station: Option<&str>,
@@ -2779,6 +2842,21 @@ pub trait JobsRepository: Send + Sync {
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError>;
 
+    /// Complete the alarm step and its outbox only if the recorded car
+    /// and review still establish this particular retirement reason.
+    async fn retire_changes_alarm_step_at(
+        &self,
+        _step: &Step,
+        _read: StepVersion,
+        _guard: &crate::changes_alarm_retirement::Retirement,
+        _now: DateTime<Utc>,
+        _events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        Err(JobsError::Storage(
+            "adapter cannot judge a CHANGES alarm under its write".into(),
+        ))
+    }
+
     /// [`JobsRepository::update_step_if_unchanged_at`], landing only while
     /// step `open` — another step of the SAME packet — is still Pending,
     /// Ready or Active, judged under the same lock as the write: the
@@ -2800,6 +2878,34 @@ pub trait JobsRepository: Send + Sync {
         let _ = (step, read, open, now, events);
         Err(JobsError::Storage(
             "adapter cannot judge a watched step under its write".into(),
+        ))
+    }
+
+    /// [`JobsRepository::update_step_if_unchanged_at`] for a completion
+    /// COPIED from what the packet's own record holds
+    /// ([`crate::admission_record`]), landing only while all of `judged`
+    /// still reads as it did, under the same lock as the write (review
+    /// 2f18e2a1): a packet that moved is refused with
+    /// [`JobsError::JobChanged`], a step of it with
+    /// [`JobsError::StepChanged`]. The caller reads both again and judges
+    /// again.
+    ///
+    /// The state event meets the growth budget, as a metadata merge's does
+    /// ([`JobsError::OverBudget`]): the answer is written by no caller who
+    /// could be told to shorten it.
+    ///
+    /// An adapter that cannot judge the record under its write refuses,
+    /// never falls back to the unjudged write.
+    async fn complete_step_from_record_at(
+        &self,
+        step: &Step,
+        judged: JudgedOn<'_>,
+        now: DateTime<Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let _ = (step, judged, now, events);
+        Err(JobsError::Storage(
+            "adapter cannot judge the packet's record under its write".into(),
         ))
     }
 
@@ -3204,6 +3310,40 @@ pub trait JobsRepository: Send + Sync {
         _stamp: &boss_core::publisher::EventStamp,
     ) -> Result<serde_json::Value, crate::operating_rules::WriteError> {
         Err(crate::operating_rules::WriteError::Unavailable)
+    }
+
+    async fn save_factory_seat_draft(
+        &self,
+        _input: &str,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    async fn read_factory_seat_draft(
+        &self,
+        _revision: NonZeroU64,
+        _digest: &str,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    /// The newest published factory seat revision, or the one named.
+    async fn read_published_factory_seats(
+        &self,
+        _revision: Option<NonZeroU64>,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    async fn publish_factory_seat_draft(
+        &self,
+        _revision: NonZeroU64,
+        _digest: &str,
+        _approval: Option<uuid::Uuid>,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
     }
 
     /// Atomically retain the first comparison of one immutable observation.

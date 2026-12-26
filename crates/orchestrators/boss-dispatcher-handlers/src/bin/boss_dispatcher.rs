@@ -48,6 +48,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_age_out_step::JobsAgeOutStep,
     jobs_agent_step_overdue::JobsAgentStepOverdue,
     jobs_auto_park::JobsAutoPark,
+    jobs_changes_alarm_retirement::JobsChangesAlarmRetirement,
     jobs_changes_repair_watch::JobsChangesRepairWatch,
     jobs_changes_return_the_build::JobsChangesReturnTheBuild,
     jobs_clear_waiting::JobsClearWaiting,
@@ -907,6 +908,7 @@ async fn main() -> Result<()> {
                 cfg.messages_api_url.clone(),
                 platform_owner.clone(),
             ));
+            handlers.register(JobsChangesAlarmRetirement::new(cfg.jobs_api_url.clone()));
             // The same return for a car the dock stopped re-gating after
             // two reds in a row on one check (backlog 8f3d731a): the
             // item's build back at its station, the failing check
@@ -1474,6 +1476,9 @@ async fn main() -> Result<()> {
                         // (4b175523): until this the rules list could
                         // only say "not recorded" of a scheduled rule.
                         firings: Some(firings.clone()),
+                        owed: Arc::new(boss_dispatcher::rules::owed_firings::PgOwedFirings::new(
+                            pool_rules.clone(),
+                        )),
                     });
                     let sched = {
                         let live = live_rules.clone();

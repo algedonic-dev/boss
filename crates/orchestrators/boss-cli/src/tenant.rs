@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use boss_core::tenant_manifest::TenantToml;
+use boss_core::tenant_manifest::{TenantToml, resolve_public_reads};
 
 // `PLATFORM_WORKFLOW_KINDS` — the kinds the product ships, derived
 // from `infra/platform/workflows/*.toml` by build.rs, which carries
@@ -102,8 +102,6 @@ pub struct Entry {
 
 /// What the parsers need from the rest of the directory.
 struct Ctx {
-    /// `[meta] tenant_id` — the `owning_team` workflows are stamped with.
-    tenant_id: String,
     /// The codes `seeds/chart_of_accounts.toml` declares, or `None`
     /// when there is no such file or it does not parse (its own row
     /// carries that refusal) — what a tax kind's account is checked
@@ -113,14 +111,13 @@ struct Ctx {
     /// revenue-category Class's `gl_account` is checked against
     /// (backlog aa860c6d). `None` exactly when `chart` is.
     revenue_chart: Option<BTreeSet<String>>,
-    /// The kinds `seeds/workflows.toml` declares — half of what a
-    /// sensor's `opens` and a rule's spawned kind are checked against
-    /// (backlog b8d8c928, 192d49f1).
-    workflows: Declared,
+    /// The same parsed workflow rows drive the file verdict and rule
+    /// references. An unreadable file carries its own refusal.
+    workflows: Result<Vec<boss_jobs::registry::WorkflowSpec>, String>,
     /// Each kind that file declares, with its step slugs — what a
     /// rule's route onto a TENANT kind names its step against
-    /// (backlog 192d49f1). Empty when the file is absent or does not
-    /// parse; its own row carries that.
+    /// (backlog 192d49f1). A kind can have steps in more than one
+    /// declared row, since packets keep their pinned workflow.
     workflow_steps: BTreeMap<String, BTreeSet<String>>,
     /// The ids `seeds/credentials.toml` declares — what a sensor's
     /// `credential` is checked against, when the tenant wrote one.
@@ -347,11 +344,11 @@ pub const CONTRACT: &[Entry] = &[
                 AP aging, PO Approvals) draw those sections, absent otherwise (backlog 801b6a7a, \
                 design c2820008 D1); `[labels] <dotted.key> = str`; \
                 `[gateway] public_reads = [path, ...]` — the API reads the instance answers WITHOUT \
-                a session, from the three the gateway can offer (`/api/workflows`, \
-                `/api/jobs/live`, `/api/events/public-tail`); absent is none (design 11e60367). \
+                a session. Check reports the declarable paths if a path is invalid; absent is \
+                none (design 11e60367). \
                 The stranger is signed `public:visitor`, role `public-window`, which core grants \
-                nothing: grant it Read on `workflow` for the first and on `job` for the second in \
-                seeds/policy_rules.toml, or that path answers 403 (design d9dd9123). \
+                nothing: the workflows read needs Read on `workflow` and the jobs read needs \
+                Read on `job` in seeds/policy_rules.toml (design d9dd9123). \
                 A manifest that EXISTS but does not parse refuses the gateway's boot naming the \
                 file and toml's line (backlog 4f1ba1f9); only an absent file is an empty manifest",
         parse: parse_manifest,
@@ -654,10 +651,11 @@ pub const CONTRACT: &[Entry] = &[
                 name, why, version, on_event or schedule, when?, delay?, `[[rule.do]]` handler + args \
                 — parsed by `boss_dispatcher::rules::registry::parse_raw_file`, validated by the \
                 publish door's own `authoring::validate`, handler names checked against \
-                `cascade::handler_emits` (this build's roster); a literal `jobs.spawn` kind must \
-                name a workflow this tenant declares or the platform ships, and a literal \
+                `cascade::handler_emits` (this build's roster); a literal kind for `jobs.spawn`, \
+                `jobs.complete_step_matching`, or `jobs.complete_step_from_record` must name a \
+                workflow this tenant declares or the platform ships, and a literal \
                 `jobs.complete_linked_step` route must be one the handler reads, onto such a \
-                kind, and onto a step that kind has when the tenant declares it (backlog 192d49f1)",
+                kind and onto a step in one of its declared rows when the tenant declares it (backlog 192d49f1)",
         parse: parse_rules,
         scaffold: Some(scaffold_rules),
     },
@@ -759,6 +757,7 @@ fn parse_manifest(path: &Path, _: &Ctx) -> Result<String, String> {
         map.first_above(level, std::iter::empty())
             .map_err(|e| format!("[meta] {e}"))?;
     }
+    resolve_public_reads(&t.gateway.public_reads)?;
     Ok(format!(
         "tenant_id={id} display_name={} edit_level={}; {} modules, {} labels, {} public reads",
         t.meta.display_name.as_deref().unwrap_or("(unset)"),
@@ -796,10 +795,23 @@ fn refuse_if_stray(text: &str, expected: &str, rows: usize) -> Result<(), String
     ))
 }
 
-fn parse_workflows(path: &Path, ctx: &Ctx) -> Result<String, String> {
-    let specs = boss_jobs::seed_loader::load_workflows_with_owning_team(path, &ctx.tenant_id)
-        .map_err(|e| e.to_string())?;
-    refuse_if_stray(&read(path)?, "workflow", specs.len())?;
+fn load_workflow_specs(
+    path: &Path,
+    tenant_id: &str,
+) -> Result<Vec<boss_jobs::registry::WorkflowSpec>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = read(path)?;
+    let specs =
+        boss_jobs::seed_loader::parse_workflows(&text, tenant_id, &path.display().to_string())
+            .map_err(|e| e.to_string())?;
+    refuse_if_stray(&text, "workflow", specs.len())?;
+    Ok(specs)
+}
+
+fn parse_workflows(_: &Path, ctx: &Ctx) -> Result<String, String> {
+    let specs = ctx.workflows.as_ref().map_err(Clone::clone)?;
     let roster = match &ctx.stations {
         Ok(own) => Some([platform_stations()?, own.clone()].concat()),
         Err(_) => None,
@@ -1048,7 +1060,9 @@ fn cross_check_sensor(s: &boss_jobs::sensors::SensorInput, ctx: &Ctx) -> Result<
 /// [`cross_check_sensor`] for why it is these two and never the
 /// network).
 fn is_workflow(kind: &str, ctx: &Ctx) -> bool {
-    ctx.workflows.holds(kind) || PLATFORM_WORKFLOW_KINDS.contains(&kind)
+    ctx.workflows.is_err()
+        || ctx.workflow_steps.contains_key(kind)
+        || PLATFORM_WORKFLOW_KINDS.contains(&kind)
 }
 
 /// A rule arg's value when it is a plain string literal, as the
@@ -1071,7 +1085,8 @@ fn literal_arg(step: &boss_dispatcher::rules::registry::RawDoStep, name: &str) -
 /// there, one event at a time, after publish.
 ///
 /// What is judged, and what is not, offline:
-/// - `jobs.spawn`'s `kind`, when literal: a kind this tenant can open.
+/// - `jobs.spawn`, `jobs.complete_step_matching`, and
+///   `jobs.complete_step_from_record`: a literal `kind` this tenant can open.
 /// - `jobs.complete_linked_step`'s `route`, when literal: it must be
 ///   what the handler reads (a JSON list of `{kind, step, metadata}`,
 ///   or one such object) — a route it cannot read is dropped with a
@@ -1092,6 +1107,8 @@ fn cross_check_rule_step(
     step: &boss_dispatcher::rules::registry::RawDoStep,
     ctx: &Ctx,
 ) -> Result<(), String> {
+    use boss_dispatcher_handlers::handlers::jobs_complete_linked_step::parse_route_literal;
+
     let undeclared = |what: &str, kind: &str| {
         format!(
             "rule `{rule}`: {what} `{kind}`, which is no workflow — seeds/workflows.toml does \
@@ -1102,34 +1119,27 @@ fn cross_check_rule_step(
         )
     };
     match step.handler.as_str() {
-        "jobs.spawn" => match literal_arg(step, "kind") {
-            Some(kind) if !is_workflow(&kind, ctx) => Err(undeclared("jobs.spawn kind", &kind)),
-            _ => Ok(()),
-        },
+        "jobs.spawn" | "jobs.complete_step_matching" | "jobs.complete_step_from_record" => {
+            match literal_arg(step, "kind") {
+                Some(kind) if !is_workflow(&kind, ctx) => {
+                    Err(undeclared(&format!("{} kind", step.handler), &kind))
+                }
+                _ => Ok(()),
+            }
+        }
         "jobs.complete_linked_step" => {
             let Some(src) = literal_arg(step, "route") else {
                 return Ok(());
             };
-            let entries = match serde_json::from_str::<serde_json::Value>(&src) {
-                Ok(serde_json::Value::Array(list)) if !list.is_empty() => list,
-                Ok(one @ serde_json::Value::Object(_)) => vec![one],
-                _ => Vec::new(),
-            };
-            let routes: Option<Vec<(&str, &str)>> = entries
-                .iter()
-                .map(|e| {
-                    e.get("metadata")?.as_object()?;
-                    Some((e.get("kind")?.as_str()?, e.get("step")?.as_str()?))
-                })
-                .collect();
-            let Some(routes) = routes.filter(|r| !r.is_empty()) else {
+            let Some(routes) = parse_route_literal(&src) else {
                 return Err(format!(
                     "rule `{rule}`: jobs.complete_linked_step route is not a JSON object (or a \
                      non-empty list of them) with kind, step and metadata — the handler would \
                      drop it with a log line and complete without routing"
                 ));
             };
-            for (kind, slug) in routes {
+            for route in routes {
+                let (kind, slug) = (&route.kind, &route.step);
                 if !is_workflow(kind, ctx) {
                     return Err(undeclared(
                         "jobs.complete_linked_step routes onto kind",
@@ -1553,6 +1563,16 @@ pub fn manifest_of(dir: &Path) -> Option<std::path::PathBuf> {
 pub fn check(dir: &Path) -> Report {
     let tenant_id = tenant_id_of(dir);
     let chart = boss_ledger::chart::load_chart_toml(&dir.join("seeds/chart_of_accounts.toml")).ok();
+    let workflows = load_workflow_specs(&dir.join("seeds/workflows.toml"), &tenant_id);
+    let mut workflow_steps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Ok(specs) = &workflows {
+        for spec in specs {
+            workflow_steps
+                .entry(spec.kind.clone())
+                .or_default()
+                .extend(spec.steps.iter().map(|step| step.title.clone()));
+        }
+    }
     let ctx = Ctx {
         revenue_chart: chart.as_ref().map(|rows| {
             rows.iter()
@@ -1561,26 +1581,8 @@ pub fn check(dir: &Path) -> Report {
                 .collect()
         }),
         chart: chart.map(|rows| rows.into_iter().map(|a| a.code).collect()),
-        workflows: declared(
-            &dir.join("seeds/workflows.toml"),
-            Declared::Rows(BTreeSet::new()),
-            |p| {
-                boss_jobs::seed_loader::load_workflows_with_owning_team(p, &tenant_id)
-                    .map_err(|e| e.to_string())
-            },
-            |s| s.kind,
-        ),
-        workflow_steps: boss_jobs::seed_loader::load_workflows_with_owning_team(
-            dir.join("seeds/workflows.toml"),
-            &tenant_id,
-        )
-        .map(|specs| {
-            specs
-                .into_iter()
-                .map(|s| (s.kind, s.steps.into_iter().map(|st| st.title).collect()))
-                .collect()
-        })
-        .unwrap_or_default(),
+        workflows,
+        workflow_steps,
         credentials: declared(
             &dir.join("seeds/credentials.toml"),
             Declared::NotJudged,
@@ -1588,7 +1590,6 @@ pub fn check(dir: &Path) -> Report {
             |c| c.id,
         ),
         stations: tenant_stations(&dir.join("seeds/stations.toml")),
-        tenant_id,
     };
     let mut rows = Vec::new();
     let mut named: BTreeSet<String> = BTreeSet::new();
@@ -3940,6 +3941,73 @@ terminal = { outcome = "sponsored" }
     }
 
     #[test]
+    fn a_linked_step_route_can_name_a_step_in_either_declared_workflow_row() {
+        let dir = sensor_fixture("boss-cli-tenant-check-rule-versions");
+        let later = ONE_WORKFLOW.replace("sponsored", "recognized");
+        put(
+            &dir,
+            "seeds/workflows.toml",
+            &format!("{ONE_WORKFLOW}\n{later}"),
+        );
+
+        for (slug, expected) in [
+            ("sponsored", Status::Ok),
+            ("recognized", Status::Ok),
+            ("missing", Status::Invalid),
+        ] {
+            put(
+                &dir,
+                "seeds/rules.toml",
+                &format!(
+                    "[[rule]]\nname = \"close-the-ask\"\nwhy = \"\"\"\ncarries routing evidence\n\"\"\"\n\
+                     on_event = \"jobs.job.closed\"\n[[rule.do]]\n\
+                     handler = \"jobs.complete_linked_step\"\n\
+                     args = {{ link = '\"asked_by\"', steps = '\"sponsored\"', \
+                     route = '\"{{\\\"kind\\\": \\\"receive-a-sponsorship\\\", \\\"step\\\": \\\"{slug}\\\", \\\"metadata\\\": {{}}}}\"' }}\n"
+                ),
+            );
+            let report = check(&dir);
+            assert_eq!(
+                status_of(&report, "seeds/workflows.toml").unwrap().status,
+                Status::Ok
+            );
+            let row = status_of(&report, "seeds/rules.toml").unwrap();
+            assert_eq!(row.status, expected, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn completing_steps_checks_literal_kinds_against_the_workflow_roster() {
+        let dir = sensor_fixture("boss-cli-tenant-check-completion-kinds");
+        for handler in [
+            "jobs.complete_step_matching",
+            "jobs.complete_step_from_record",
+        ] {
+            let check_kind = |kind: &str| {
+                put(
+                    &dir,
+                    "seeds/rules.toml",
+                    &format!(
+                        "[[rule]]\nname = \"test-rule\"\nwhy = \"\"\"\ncloses the step\n\"\"\"\n\
+                         on_event = \"jobs.job.closed\"\n[[rule.do]]\n\
+                         handler = \"{handler}\"\nargs = {{ kind = '{kind}' }}\n"
+                    ),
+                );
+                status_of(&check(&dir), "seeds/rules.toml").unwrap().clone()
+            };
+            let row = check_kind("\"missing-kind\"");
+            assert_eq!(row.status, Status::Invalid, "{row:?}");
+            assert!(
+                row.detail.contains(handler) && row.detail.contains("missing-kind"),
+                "{row:?}"
+            );
+            for valid in ["\"receive-a-sponsorship\"", "\"backlog-item\"", "kind"] {
+                assert_eq!(check_kind(valid).status, Status::Ok, "{handler}: {valid}");
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_required_file_fails_and_an_absent_optional_one_is_silent() {
         let dir = scratch_dir("boss-cli-tenant-check-missing");
         write_file(&dir.join("tenant.toml"), "[meta]\ntenant_id = \"t\"\n");
@@ -3971,6 +4039,41 @@ terminal = { outcome = "sponsored" }
         let m = status_of(&r, "tenant.toml").unwrap();
         assert_eq!(m.status, Status::Invalid, "{m:?}");
         assert!(m.detail.contains("tenant_id"), "{m:?}");
+    }
+
+    #[test]
+    fn tenant_check_refuses_a_retired_public_read() {
+        let dir = scratch_dir("boss-cli-tenant-check-public-read-retired");
+        put(&dir, "seeds/workflows.toml", "");
+        put(
+            &dir,
+            "tenant.toml",
+            "[meta]\ntenant_id = \"t\"\n[gateway]\npublic_reads = [\"/api/jobs/live\", \"/api/jobs/summary\"]\n",
+        );
+        let report = check(&dir);
+        let manifest = status_of(&report, "tenant.toml").unwrap();
+        assert_eq!(manifest.status, Status::Invalid, "{manifest:?}");
+        assert!(!report.passed());
+        assert!(
+            manifest.detail.contains("`/api/jobs/summary`"),
+            "{manifest:?}"
+        );
+        assert!(manifest.detail.contains("/api/jobs/live"), "{manifest:?}");
+    }
+
+    #[test]
+    fn tenant_check_accepts_whitespace_and_duplicate_public_reads() {
+        let dir = scratch_dir("boss-cli-tenant-check-public-read-valid");
+        put(&dir, "seeds/workflows.toml", "");
+        put(
+            &dir,
+            "tenant.toml",
+            "[meta]\ntenant_id = \"t\"\n[gateway]\npublic_reads = [\" /api/jobs/live \", \"/api/jobs/live\"]\n",
+        );
+        let report = check(&dir);
+        let manifest = status_of(&report, "tenant.toml").unwrap();
+        assert_eq!(manifest.status, Status::Ok, "{manifest:?}");
+        assert!(report.passed());
     }
 
     #[test]

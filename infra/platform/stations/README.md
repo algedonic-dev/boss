@@ -45,9 +45,16 @@ through `boss_jobs::station_seed::seed_stations`:
 
 The refusal is the point: a file edited without a version bump would
 otherwise disagree silently with every deployment that already has
-the row. Live authoring (`POST /api/stations/{name}/publish`) is
-untouched — an operator's later version supersedes the file's, and the
-seed reports it rather than rewriting it.
+the row. Live authoring is untouched — an operator's later version
+supersedes the file's, and the seed reports it rather than rewriting it.
+
+**A feed limit or a queue order goes live without a car**:
+`boss station publish <name> --feed-limit 8 --over v12` (or
+`--discipline priority,age`, or `--no-feed-limit`), and
+`boss station revert <name> --to v12 --over v13` puts the prior values
+back as a new version. `--dry-run` checks and writes nothing. Every other
+field still changes by a car, in this directory. Both publish doors judge
+the station tree inside the write and refuse a failure the row adds.
 
 Parsed by `boss_jobs::seed_loader::load_stations`, which runs every row
 through the same viability gate an API publish passes and refuses a
@@ -228,3 +235,12 @@ re-pull at once. `build` declares it (build.toml v9). The same number also
 sets when the pool runner asks again after the station refused its pull a
 resource: that many minutes after the refusal was judged (design cccd9440
 D1, item 6175feff), so tuning it for empty pulls moves both.
+
+**`gate_move_after_minutes`** is how long an accepted gate request may wait
+on a host with no free bay before it may move, once, to a host that has one
+(design ba7d80d1, backlog 7fe00359). A row that declares none moves nothing.
+`gates` declares none as of 2026-12-25: the pass that moves a request is not
+built, and its run, car, hold and park intent do not follow it yet. The
+viability lint refuses 0, more than a day (1440), and a row that is not
+`equipment`. It is protected: exact publication of a draft may not change
+it, so a declaration ships as this directory's row.

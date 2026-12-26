@@ -153,55 +153,53 @@ pub(crate) struct Endpoint {
 /// Keep every native metadata value that the existing port returned, including
 /// objects subsequently refused by attestation. Port failures remain UNKNOWN,
 /// not fabricated HTTP responses. Only private descriptor storage consumes it.
-pub(super) struct Captured {
+pub(crate) struct Captured {
     metadata: Arc<dyn scope::Metadata>,
     originals: tokio::sync::Mutex<Vec<Value>>,
 }
 impl Captured {
-    pub(super) fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
+    pub(crate) fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
         Self {
             metadata,
             originals: tokio::sync::Mutex::new(Vec::new()),
         }
     }
-    async fn retain(
-        &self,
-        query: Value,
-        observation: scope::Observation,
-    ) -> Result<Value, CacheError> {
-        self.originals.lock().await.push(serde_json::json!({"query":query,"original":observation.original,"result":observation.result}));
-        observation.result
-    }
-    pub(super) async fn originals(&self) -> Value {
+    pub(crate) async fn originals(&self) -> Value {
         serde_json::json!(*self.originals.lock().await)
     }
 }
 #[async_trait::async_trait]
 impl scope::Metadata for Captured {
     async fn run(&self, run: uuid::Uuid) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"run","id":run}),
-            self.metadata.observe(scope::Query::Run(run)).await,
-        )
-        .await
+        self.observe(scope::Query::Run(run)).await.result
     }
     async fn credential(&self, id: &str) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"credential","id":id}),
-            self.metadata
-                .observe(scope::Query::Credential(id.into()))
-                .await,
-        )
-        .await
+        self.observe(scope::Query::Credential(id.into()))
+            .await
+            .result
     }
     async fn native(&self, resource: scope::Resource, name: &str) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"native","resource":format!("{resource:?}"),"name":name}),
-            self.metadata
-                .observe(scope::Query::Native(resource, name.into()))
-                .await,
-        )
-        .await
+        self.observe(scope::Query::Native(resource, name.into()))
+            .await
+            .result
+    }
+    async fn observe(&self, query: scope::Query) -> scope::Observation {
+        let captured_query = match &query {
+            scope::Query::Run(run) => serde_json::json!({"kind":"run","id":run}),
+            scope::Query::Credential(id) => serde_json::json!({"kind":"credential","id":id}),
+            scope::Query::Native(resource, name) => {
+                serde_json::json!({"kind":"native","resource":format!("{resource:?}"),"name":name})
+            }
+        };
+        // The default observe method wraps only the judged value in a
+        // port-result, losing the inner reader's original (4aca1959 F2).
+        let observation = self.metadata.observe(query).await;
+        self.originals.lock().await.push(serde_json::json!({
+            "query": captured_query,
+            "original": observation.original,
+            "result": observation.result,
+        }));
+        observation
     }
 }
 
@@ -348,15 +346,16 @@ async fn handle(
         let token=value.to_str().map_err(|_|CacheError::InvalidBinding)?
             .strip_prefix("Bearer ").ok_or(CacheError::InvalidBinding)?.to_owned();
         let authentication=endpoint.clone();
-        let caller=tokio::task::spawn_blocking(move ||ipc::authenticate(&token,&authentication.authentication,boss_clock_client::wall_now().timestamp()))
+        let proof=tokio::task::spawn_blocking(move ||ipc::authenticate(&token,&authentication.authentication,boss_clock_client::wall_now().timestamp()))
             .await.map_err(|_|CacheError::Unavailable)??;
+        let caller=proof.caller();
         let identity=identity(headers)?;
         let values=headers.get_all("x-boss-collection-phase").iter().collect::<Vec<_>>();
         let [value]=values.as_slice() else {return Err(CacheError::InvalidBinding);};
         let phase=value.to_str().map_err(|_|CacheError::InvalidBinding)?.to_owned();
         if !matches!(phase.as_str(),"authorize"|"collect") {return Err(CacheError::InvalidBinding);}
         let (record,plan)=endpoint.plan(identity.run).await?;
-        context_matches(&record,&plan,&caller,&identity)?;
+        context_matches(&record,&plan,caller,&identity)?;
         let compute_spec=crate::launch_job::Spec {run_id:&record.prepared.run,image:&record.prepared.image,login_secret:&record.prepared.login,bound:record.prepared.bound,grace:record.prepared.grace};
         let original=crate::launch_binding::JobBinding::from_created(&record.original_job,&compute_spec).map_err(|_|CacheError::InvalidBinding)?;
         let original_binding=original.observe_running(&record.original_job,&scope::named_pod(&record.original_pod)).map_err(|_|CacheError::InvalidBinding)?.identity();
@@ -372,7 +371,7 @@ async fn handle(
             Ok((store,lease))
         }).await.map_err(|_|CacheError::Unavailable)??;
         let captured=Captured::new(endpoint.metadata.clone());
-        let before=attest(&record,&plan,&caller,&identity,&captured).await;
+        let before=attest(&record,&plan,caller,&identity,&captured).await;
         let guard=json!({"schema":1,"record":record,"plan":plan,"identity":identity,"originals":captured.originals().await});
         let guard_phase=if phase=="authorize" {"authorize"} else {"before"};
         let (next_store,next_lease,before)=tokio::task::spawn_blocking(move || {
@@ -414,7 +413,7 @@ async fn handle(
         store=next_store;let lease=next_lease;
         let captured=Captured::new(endpoint.metadata.clone());
         let qualification=async {
-            let after=attest(&record,&plan,&caller,&identity,&captured).await?;
+            let after=attest(&record,&plan,caller,&identity,&captured).await?;
             if serde_json::to_value((&record,&plan)).map_err(|_|CacheError::Unavailable)?
                 !=serde_json::to_value(endpoint.plan(identity.run).await?).map_err(|_|CacheError::Unavailable)? {
                 return Err(CacheError::InvalidBinding);
@@ -461,6 +460,7 @@ pub(super) mod tests {
     use serde_json::json;
     use tower::ServiceExt;
     mod lifecycle;
+    mod stop;
     #[tokio::test]
     async fn an_interrupted_private_body_retains_received_bytes_and_refuses_completion() {
         let stream = futures::stream::iter([
@@ -496,6 +496,65 @@ pub(super) mod tests {
                 .find(|(resource, name, _)| *resource == r && name == n)
                 .map(|(_, _, value)| value.clone())
                 .ok_or(CacheError::Unavailable)
+        }
+    }
+
+    #[tokio::test]
+    async fn captured_observe_preserves_the_inner_original_and_records_it_once() {
+        struct NativeObservation(scope::Observation);
+
+        #[async_trait::async_trait]
+        impl scope::Metadata for NativeObservation {
+            async fn run(&self, _: uuid::Uuid) -> Result<Value, CacheError> {
+                unreachable!("only native observations are exercised");
+            }
+
+            async fn credential(&self, _: &str) -> Result<Value, CacheError> {
+                unreachable!("only native observations are exercised");
+            }
+
+            async fn native(&self, _: scope::Resource, _: &str) -> Result<Value, CacheError> {
+                unreachable!("the typed observation must reach the inner reader");
+            }
+
+            async fn observe(&self, query: scope::Query) -> scope::Observation {
+                assert!(matches!(
+                    query,
+                    scope::Query::Native(scope::Resource::StoppedJob, name) if name == "synthetic-job"
+                ));
+                self.0.clone()
+            }
+        }
+
+        for result in [Ok(json!({})), Err(CacheError::Unavailable)] {
+            let original = json!({
+                "kind": "http",
+                "status": 200,
+                "complete": true,
+                "headers": [],
+                "body_base64": "e30=",
+                "error": null
+            });
+            let captured = Captured::new(Arc::new(NativeObservation(scope::Observation {
+                result: result.clone(),
+                original: original.clone(),
+            })));
+            let observation = scope::Metadata::observe(
+                &captured,
+                scope::Query::Native(scope::Resource::StoppedJob, "synthetic-job".into()),
+            )
+            .await;
+
+            assert_eq!(observation.original, original);
+            assert_eq!(observation.result, result);
+            assert_eq!(
+                captured.originals().await,
+                json!([{
+                    "query": {"kind": "native", "resource": "StoppedJob", "name": "synthetic-job"},
+                    "original": original,
+                    "result": result
+                }])
+            );
         }
     }
 
@@ -564,6 +623,7 @@ pub(super) mod tests {
             )),
         };
         let caller = ipc::Caller {
+            pod_name: None,
             pod_uid,
             service_account_uid: account_uid,
             expires_at: boss_clock_client::wall_now().timestamp() + 60,

@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use boss_jobs::operating_rules::{
-    MAX_TURN_BYTES, SeatLimitWordings, compiled_seat_limit_wordings, resolve_seat_limit_wordings,
+    MAX_TURN_BYTES, SeatLimitEvidence, SeatLimitWordings, compiled_seat_limit_wordings,
+    resolve_seat_limit_wordings,
 };
 use boss_jobs::rule_lineage::{
     OperatingRule, OperatingRuleLineage, RuntimeRuleError, RuntimeRuleReadError, RuntimeRuleSource,
@@ -30,6 +31,7 @@ struct Decision<'a> {
     rule: String,
     limit: bool,
     reset_hints: Vec<String>,
+    credit_balance_exhausted: bool,
     // Only a validated, authorized live row establishes the cache. The
     // resolver can return that same row on a later unavailable read.
     cache: Option<&'a OperatingRule>,
@@ -98,11 +100,12 @@ fn decide<'a>(
         // own compiled words rather than calling it clean.
         Err(error) => return Err(error.into()),
     };
-    let (limit, reset_hints) = evidence(turn_output, provider, exit_code != 0, &rule.value)?;
+    let evidence = evidence(turn_output, provider, exit_code != 0, &rule.value)?;
     Ok(Decision {
         rule: named,
-        limit,
-        reset_hints,
+        limit: evidence.limit,
+        reset_hints: evidence.reset_hints,
+        credit_balance_exhausted: evidence.credit_balance_exhausted,
         cache: (!matches!(rule.source, RuntimeRuleSource::CompiledDefault(_))).then_some(rule.row),
     })
 }
@@ -143,12 +146,12 @@ fn evidence(
     provider: Provider,
     failed: bool,
     rule: &SeatLimitWordings,
-) -> std::io::Result<(bool, Vec<String>)> {
+) -> std::io::Result<SeatLimitEvidence> {
     let pattern = match provider {
         Provider::Codex => &rule.codex,
         Provider::Claude => &rule.claude,
     };
-    pattern.evidence(output, failed)
+    pattern.evidence_with_credit_balance(output, failed)
 }
 
 #[cfg(test)]
@@ -254,7 +257,7 @@ mod tests {
         let read = |output: &'static str, failed| {
             evidence(output.as_bytes(), Provider::Codex, failed, &selected.value)
                 .unwrap()
-                .0
+                .limit
         };
         assert!(read("ERROR: Allocation paused\n", false));
         assert!(!read(
@@ -265,13 +268,78 @@ mod tests {
     }
 
     #[test]
+    fn claude_credit_exhaustion_has_its_own_decision_field() {
+        let compiled = compiled_seat_limit_wordings();
+        let read = |provider, exit_code, output: &str| {
+            serde_json::to_value(
+                decide(
+                    Err(RuntimeRuleReadError::Unavailable),
+                    None,
+                    &compiled,
+                    provider,
+                    exit_code,
+                    output.as_bytes(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let exhausted = read(Provider::Claude, 1, "Credit balance is too low\n");
+        assert_eq!(exhausted["credit_balance_exhausted"], true);
+        assert_eq!(exhausted["limit"], false);
+        assert_eq!(exhausted["reset_hints"], json!([]));
+        let subscription = read(
+            Provider::Claude,
+            1,
+            "You've hit your weekly limit · resets Dec 7, 6am (UTC)\n",
+        );
+        assert_eq!(subscription["credit_balance_exhausted"], false);
+        assert_eq!(subscription["limit"], true);
+        assert_eq!(
+            subscription["reset_hints"],
+            json!(["resets Dec 7, 6am (UTC)"])
+        );
+
+        let older_bare_line = format!("Credit balance is too low\n{}", "line\n".repeat(20));
+        let own_error = format!(
+            "API Error: Credit balance too low.\n{}",
+            "line\n".repeat(20)
+        );
+        assert_eq!(
+            read(Provider::Claude, 1, &own_error)["credit_balance_exhausted"],
+            true
+        );
+        for output in [
+            older_bare_line.as_str(),
+            "I saw the message 'Credit balance is too low'.\n",
+            "API Error: Credit balance is too low for this estimate\n",
+            "API Error: Authentication failed\n",
+        ] {
+            assert_eq!(
+                read(Provider::Claude, 1, output)["credit_balance_exhausted"],
+                false
+            );
+        }
+        assert_eq!(
+            read(Provider::Claude, 0, &own_error)["credit_balance_exhausted"],
+            false
+        );
+        assert_eq!(
+            read(Provider::Codex, 1, &own_error)["credit_balance_exhausted"],
+            false
+        );
+    }
+
+    #[test]
     fn provider_errors_win_and_failed_tails_are_bounded() {
         let compiled = compiled_seat_limit_wordings();
         let selected =
             resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &compiled)
                 .unwrap();
         let read = |output: &str| {
-            evidence(output.as_bytes(), Provider::Claude, true, &selected.value).unwrap()
+            let evidence =
+                evidence(output.as_bytes(), Provider::Claude, true, &selected.value).unwrap();
+            (evidence.limit, evidence.reset_hints)
         };
         let mixed = "API Error: Rate limit exceeded · resets 6am (UTC)\n\
                      You've hit your weekly limit · resets 7am (UTC)\n";

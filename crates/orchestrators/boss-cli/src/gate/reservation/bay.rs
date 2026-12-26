@@ -175,6 +175,19 @@ pub(super) struct Census {
     pub(super) claims: Vec<Value>,
 }
 
+impl Census {
+    /// PURE: the gate-runs this reading already shows. A claim holds a bay
+    /// for them, or their gate Job exists: a busy bay here, or an ended
+    /// gate, whatever the packet says until its launch is recorded.
+    fn packets(&self) -> std::collections::HashSet<&str> {
+        self.gates
+            .iter()
+            .chain(&self.claims)
+            .filter_map(packet_of)
+            .collect()
+    }
+}
+
 /// PURE: the Job's terminal condition — `Complete` or `Failed`, status
 /// `True` — when the cluster has set one. Read by [`job_live`] here and,
 /// through it, by the conductor's recorder (`train::gate_jobs_from_json`),
@@ -303,16 +316,38 @@ pub(super) fn free_on(
         .saturating_sub(occupants_on(census, host, now).len())
 }
 
-/// PURE: the host a request is bound to at submission: the one with the
-/// most free bays on this reading, ties to the first declared.
+/// PURE: the host a request is bound to at submission — David's rule on
+/// design f0a10a23 (amended 2026-12-10), the most free bays, ties to the
+/// first declared — with each host's free bays less the accepted requests
+/// `waiting` for it.
+///
+/// WHY THE WAITING ONES COUNT (backlog 7fe00359). Bays alone say nothing
+/// once all are busy: both hosts read zero free, so the whole line was
+/// bound to w-1 however long it was, and w-4 emptied with nobody bound
+/// to it. They are SUBTRACTED, one each, so a line with nobody in it
+/// chooses exactly as his rule does (review fb5f7527 F1: a per-bay load
+/// sent a request to an idle w-4 while w-1 still had bays free, a wider
+/// rule than the one he decided).
+///
+/// `waiting` is none when that line could not be read. Nothing is guessed
+/// from it then: the free bays alone choose, as before.
 pub(super) fn choose<'h>(
     hosts: &'h [GateHost],
     census: &Census,
+    waiting: Option<&[Value]>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<&'h GateHost> {
-    let mut best: Option<(&GateHost, usize)> = None;
+    let score = |host: &GateHost| {
+        let queued = waiting
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request_host(request, hosts).is_ok_and(|h| h == Some(host)));
+        // Signed: a line longer than a host's free bays still ranks it.
+        free_on(census, host, now) as i64 - queued.count() as i64
+    };
+    let mut best: Option<(&GateHost, i64)> = None;
     for host in hosts {
-        let free = free_on(census, host, now);
+        let free = score(host);
         if best.is_none_or(|(_, most)| free > most) {
             best = Some((host, free));
         }
@@ -855,7 +890,12 @@ pub(super) fn shipped_hosts(row: &Value, max: usize) -> Result<Vec<GateHost>> {
 /// The host a new request is bound to (the amendment of 2026-12-10):
 /// none when no declared host is on the row, which renders the request
 /// unbound as before; the one host without a census read when there is
-/// one; else the host with the most free bays now, ties to the first.
+/// one; else the host with the most free bays now, less the requests
+/// waiting for it ([`choose`]), ties to the first.
+///
+/// THE REQUESTS ALREADY WAITING COUNT (backlog 7fe00359). They are read
+/// through [`super::host_queue`]; a read that fails never refuses the
+/// gate, it leaves the choice on the bays alone and says so.
 ///
 /// ONLY A HOST WHOSE GATE VOLUME IS PROVEN BY THE RECORD IS OFFERED
 /// (review 44e711b4 A4, backlog 739d417d). A gate bound to a host
@@ -870,6 +910,7 @@ pub(super) fn shipped_hosts(row: &Value, max: usize) -> Result<Vec<GateHost>> {
 pub(super) async fn choose_on(
     doors: &Doors<'_>,
     namespace: &str,
+    packet: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<GateHost>> {
     use crate::gate::node_binding;
@@ -904,18 +945,40 @@ pub(super) async fn choose_on(
     if hosts.len() < 2 {
         return Ok(hosts.into_iter().next());
     }
-    // A submission is not a send: use the epoch for the bay census, so
-    // every claim whose gate Job is not made yet is pending and an
-    // abandoned claim counts as held. That only makes a host look busier
-    // than it is — a misjudged host costs a wait, never a second bay.
-    let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    // The census is judged by the clock handed in, as the send judges it
+    // (`reserve_on`). Until backlog 8b3ee014 it was judged at the epoch, from
+    // when this function was handed no clock: an abandoned claim then counted
+    // as held, which read as costing one wait. It cost the host. Only a
+    // request bound to a host retakes its stale claim, and none is bound
+    // while the claim reads held: w-4's bay stood idle for 23 hours on
+    // 2026-12-24. A claim whose gate Job may still be on its way keeps its
+    // bay by its own grace (`claim_state`), and the send judges every claim
+    // again, so a host misjudged here costs a wait, never a second bay.
     let port = NativeBays {
         doors,
         namespace,
         now,
     };
+    // The open gate-runs are read BEFORE the census: a request launched
+    // between the two is then in both, and `host_queue` drops it by its
+    // packet. The other order would count it in neither.
+    let open = super::host_queue::open_gate_runs(doors, packet).await;
     let census = port.census().await?;
-    Ok(choose(&hosts, &census, now).cloned())
+    let waiting = match open {
+        Ok(open) => {
+            super::host_queue::waiting(doors, namespace, packet, &open, &census.packets()).await
+        }
+        Err(error) => Err(error),
+    };
+    let waiting = waiting
+        .inspect_err(|error| {
+            eprintln!(
+                "boss gate: the gate requests already waiting could not be read ({error:#}); \
+                 this request takes the host with the most free bays, not counting them"
+            );
+        })
+        .ok();
+    Ok(choose(&hosts, &census, waiting.as_deref(), now).cloned())
 }
 
 /// The bound a bay was taken under, as the gate-run records it.
@@ -1127,7 +1190,7 @@ mod tests {
             native_args: vec![],
             create_program: None,
         };
-        let error = choose_on(&doors, "boss-dev", t("2026-12-12T19:50:00Z"))
+        let error = choose_on(&doors, "boss-dev", "p", t("2026-12-12T19:50:00Z"))
             .await
             .unwrap_err()
             .to_string();
@@ -1696,20 +1759,21 @@ mod tests {
         ));
     }
 
-    /// The node is chosen at submission: the host with the most free bays
-    /// then, ties to the first declared (w-1).
+    /// When the waiting requests could not be read, the node chosen is
+    /// what it was before backlog 7fe00359: the host with the most free
+    /// bays, ties to the first declared (w-1).
     #[test]
-    fn the_node_chosen_is_the_host_with_the_most_free_bays_ties_to_the_first() {
+    fn an_unread_queue_chooses_the_host_with_the_most_free_bays_ties_to_the_first() {
         let hosts = two_hosts();
         let now = t(NOW);
         let empty = Census::default();
-        assert_eq!(choose(&hosts, &empty, now).unwrap().node, "w-1");
+        assert_eq!(choose(&hosts, &empty, None, now).unwrap().node, "w-1");
         let w1_busy = Census {
             gates: vec![gate_on("gate-a", "a", "w-1"), gate_on("gate-b", "b", "w-1")],
             ..Census::default()
         };
         // w-1 one free, w-4 one free: a tie goes to w-1.
-        assert_eq!(choose(&hosts, &w1_busy, now).unwrap().node, "w-1");
+        assert_eq!(choose(&hosts, &w1_busy, None, now).unwrap().node, "w-1");
         let w1_full = Census {
             gates: vec![
                 gate_on("gate-a", "a", "w-1"),
@@ -1718,8 +1782,116 @@ mod tests {
             ],
             ..Census::default()
         };
-        assert_eq!(choose(&hosts, &w1_full, now).unwrap().node, "w-4");
-        assert!(choose(&[], &empty, now).is_none());
+        assert_eq!(choose(&hosts, &w1_full, None, now).unwrap().node, "w-4");
+        assert!(choose(&[], &empty, None, now).is_none());
+        // Every bay busy: both read zero free, so w-1, whatever its line.
+        assert_eq!(choose(&hosts, &busy(3, 1), None, now).unwrap().node, "w-1");
+    }
+
+    /// What a census already shows, so a request is never one load in it
+    /// and another in the line (backlog 7fe00359): a live gate, an ended
+    /// one, and a claim whose gate Job is not made yet.
+    #[test]
+    fn a_census_names_every_packet_it_already_shows() {
+        let census = Census {
+            gates: vec![gate("gate-a", "a", true), gate("gate-b", "b", false)],
+            claims: vec![claim(0, "a", NOW), claim(1, "c", NOW)],
+            ..Census::default()
+        };
+        assert_eq!(census.packets(), ["a", "b", "c"].into_iter().collect());
+        assert!(Census::default().packets().is_empty());
+    }
+
+    /// A census of `w1` gates live on w-1 and `w4` on w-4.
+    fn busy(w1: usize, w4: usize) -> Census {
+        let on = |node: &'static str, count: usize| {
+            (0..count).map(move |i| gate_on(&format!("gate-{node}-{i}"), "running", node))
+        };
+        Census {
+            gates: on("w-1", w1).chain(on("w-4", w4)).collect(),
+            ..Census::default()
+        }
+    }
+
+    /// `choose` with `w1` requests waiting for w-1 and `w4` for w-4.
+    fn chosen(census: &Census, w1: usize, w4: usize) -> String {
+        let on = |node: &'static str, count: usize| {
+            (0..count).map(move |_| gate_on("gate-waiting", "waiting", node))
+        };
+        let waiting: Vec<Value> = on("w-1", w1).chain(on("w-4", w4)).collect();
+        choose(&two_hosts(), census, Some(&waiting), t(NOW))
+            .unwrap()
+            .node
+            .clone()
+    }
+
+    /// A QUEUED GATE COUNTS IN ITS HOST'S LOAD (backlog 7fe00359). The
+    /// choice read the bays in use and never the requests already
+    /// waiting, so with every bay busy both hosts read zero free and the
+    /// whole line was bound to w-1: for 380 separate minutes of the 52
+    /// hours to 2026-12-14T20:26Z a request bound to w-1 waited while w-4
+    /// ran no gate. A host's score is its free bays minus the requests
+    /// waiting for it; the highest wins, ties to the first declared.
+    #[test]
+    fn a_queued_gate_counts_in_its_hosts_load() {
+        let hosts = two_hosts();
+        let now = t(NOW);
+        let full = busy(3, 1);
+        // The defect: one waits on w-1, none on w-4.
+        assert_eq!(chosen(&full, 1, 0), "w-4");
+        // The reverse load, and no line at all: the tie is w-1's.
+        assert_eq!(chosen(&full, 0, 1), "w-1");
+        assert_eq!(chosen(&full, 0, 0), "w-1");
+        // One request each way is a tie, so w-1's; a second on w-1 sends
+        // the next to w-4. A request is a request, whichever host it waits
+        // for: weighing w-1's three bays against w-4's one was the wider
+        // rule review fb5f7527 F1 refused without David's word.
+        assert_eq!(chosen(&full, 1, 1), "w-1");
+        assert_eq!(chosen(&full, 2, 1), "w-4");
+        // w-1 with one bay free and w-4 full: one waiting for w-1 ties
+        // them, so w-1; a second sends the next to w-4.
+        assert_eq!(chosen(&busy(2, 1), 1, 0), "w-1");
+        assert_eq!(chosen(&busy(2, 1), 2, 0), "w-4");
+        // A host with a free bay and nobody waiting wins over a full one.
+        assert_eq!(chosen(&busy(2, 1), 0, 0), "w-1");
+        assert_eq!(chosen(&busy(3, 0), 0, 0), "w-4");
+        assert_eq!(chosen(&Census::default(), 0, 0), "w-1");
+        // An unbound request waits for the host whose claim it mounts.
+        assert_eq!(
+            choose(&hosts, &full, Some(&[request_mounting("gate")]), now)
+                .unwrap()
+                .node,
+            "w-4"
+        );
+    }
+
+    /// A READ LINE WITH NOBODY IN IT CHOOSES AS DAVID'S RULE DOES (review
+    /// fb5f7527 F1). His amendment of 2026-12-10 on design f0a10a23 binds
+    /// a request to the host with the most free bays, ties to w-1. The
+    /// first cut of this car compared load per bay even when the line was
+    /// read and empty, so with w-1 at one or two of three busy and w-4
+    /// idle it sent the request to w-4, where his rule keeps it on w-1.
+    /// An empty line changes nothing: in every occupancy of the two hosts
+    /// the choice is the one made with the line unread.
+    #[test]
+    fn a_readable_empty_queue_chooses_the_host_with_the_most_free_bays() {
+        let hosts = two_hosts();
+        let now = t(NOW);
+        // The review's two cases: w-1 two free against one, then one each.
+        assert_eq!(chosen(&busy(1, 0), 0, 0), "w-1");
+        assert_eq!(chosen(&busy(2, 0), 0, 0), "w-1");
+        for w1 in 0..=3 {
+            for w4 in 0..=1 {
+                let census = busy(w1, w4);
+                assert_eq!(
+                    choose(&hosts, &census, Some(&[]), now).map(|h| &h.node),
+                    choose(&hosts, &census, None, now).map(|h| &h.node),
+                    "w-1 {w1} of 3 busy, w-4 {w4} of 1"
+                );
+            }
+        }
+        // Every bay busy and one already waiting for w-1: w-4 takes it.
+        assert_eq!(chosen(&busy(3, 1), 1, 0), "w-4");
     }
 
     /// A REQUEST BOUND TO A NODE THAT IS NO LONGER A GATE HOST IS REFUSED

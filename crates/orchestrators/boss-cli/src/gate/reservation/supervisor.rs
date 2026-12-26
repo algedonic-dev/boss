@@ -417,7 +417,13 @@ async fn item_ranks_on(
     ranks
 }
 
-async fn pages(http: &Doors<'_>, query: &str, report: &mut Report) -> Result<Vec<Value>> {
+/// Every row of one jobs list, or an error; never part of it. Also the
+/// read a new request counts the waiting ones from ([`super::host_queue`]).
+pub(super) async fn pages(
+    http: &Doors<'_>,
+    query: &str,
+    report: &mut Report,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut total = None;
     let mut ids = std::collections::HashSet::new();
@@ -901,6 +907,56 @@ async fn pass_inner(
     Ok(())
 }
 
+/// Where the accepted request `row` stands in the line, or why it is not
+/// in it (design ba7d80d1). A request withdrawn in favour of a successor
+/// on another host never launches again, so it takes no place and counts
+/// ahead of nobody. A successor stands at the acceptance it inherited,
+/// and only once its original's own record says it was withdrawn for it:
+/// until then both could launch one branch. A refusal is retained, so
+/// neither end is dropped in silence.
+async fn line_key_on(
+    http: &Doors<'_>,
+    row: &Value,
+    submission: &model::Submission,
+    receipt: &Receipt,
+    report: &mut Report,
+) -> Result<boss_jobs::gate_move::LineKey> {
+    use boss_jobs::gate_move;
+    let job = |row: &Value| -> Result<boss_core::job::Job> {
+        serde_json::from_value(row.clone()).context("gate-run is unreadable")
+    };
+    if row.pointer("/metadata/gate_orphan_claim").is_some()
+        && let Some(moved) = gate_move::departed(&job(row)?).map_err(anyhow::Error::msg)?
+    {
+        bail!(
+            "moved from {} to {} as gate-run {}; it holds no place, and its close is owed",
+            moved.from_node,
+            moved.to_node,
+            moved.to
+        );
+    }
+    let key = gate_move::line_key(&receipt.job, receipt).map_err(anyhow::Error::msg)?;
+    if let Some(moved) = gate_move::arrived(submission).map_err(anyhow::Error::msg)? {
+        // The original's own retained acceptance, not the copy of it.
+        let (_, first, original) = submission::accepted_on(http, &moved.from.to_string()).await?;
+        report.reads.push(
+            json!({"operation":"inherited-place","packet":submission.intent.packet,
+            "from":moved.from,"accepted_at":first.applied_at,
+            "read":read_digest("moved-original",&original)}),
+        );
+        if first.applied_at != key.accepted_at {
+            bail!(
+                "inherits a place at {}, and gate-run {} was accepted at {}",
+                key.accepted_at,
+                moved.from,
+                first.applied_at
+            );
+        }
+        gate_move::confirmed(&moved, &job(&original)?).map_err(anyhow::Error::msg)?;
+    }
+    Ok(key)
+}
+
 async fn pass_line(
     http: &Doors<'_>,
     checkout: &Path,
@@ -932,12 +988,15 @@ async fn pass_line(
                     "event_id":receipt.event_id,
                     "receipt":read_digest("acceptance-receipt",&serde_json::to_value(&receipt)?)}));
                 if submission.intent.namespace!=namespace {report.retained.push(json!({"packet":packet,"reason":OTHER_NAMESPACE}));continue;}
-                accepted.push((receipt.applied_at,packet.to_owned(),submission));
+                match line_key_on(http,row,&submission,&receipt,report).await {
+                    Ok(key)=>accepted.push((key,packet.to_owned(),submission)),
+                    Err(error)=>report.retained.push(json!({"packet":packet,"reason":format!("{error:#}")})),
+                }
             }
             Err(error)=>report.retained.push(json!({"packet":packet,"reason":format!("unreadable original submission: {error:#}")})),
         }
     }
-    accepted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    accepted.sort_by_key(|request| request.0);
     if accepted.is_empty() {
         return Ok(());
     }
@@ -1186,11 +1245,21 @@ async fn pass_line(
     };
     let mut line: Vec<_> = accepted
         .into_iter()
-        .map(|(at, packet, submission)| (standing_of(&packet, at), at, packet, submission))
+        .map(|(key, packet, submission)| {
+            (
+                standing_of(&packet, key.accepted_at),
+                key,
+                packet,
+                submission,
+            )
+        })
         .collect();
-    line.sort_by(|a, b| (a.0.tier, a.1, &a.2).cmp(&(b.0.tier, b.1, &b.2)));
+    // The key's own order within a tier, never the packet's id: a moved
+    // request's tie is its original's (review 2504a449 F1).
+    line.sort_by_key(|request| (request.0.tier, request.1));
     let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
-    for (standing, accepted_at, packet, submission) in line {
+    for (standing, key, packet, submission) in line {
+        let accepted_at = key.accepted_at;
         // A request that has waited past the bound counts no dock claim
         // ahead of itself; a waiting train still does (backlog 7c2ad89b).
         // The same bound put it in the front tier above, so the requests

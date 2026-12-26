@@ -109,6 +109,7 @@ pub use self::machinery::{
 };
 use self::machinery::{host_runner_machines, machines_of, unjudged};
 use self::marshalling::marshalling;
+pub(crate) use self::marshalling::packet_block;
 pub use self::partition::{
     Ids, Lookups, Placed, TRIGGER_STEP_KIND, members, place, taken_in, train_region,
 };
@@ -122,6 +123,7 @@ pub use self::receiving::{AGING_DAYS, PIPELINE_KINDS, STALE_DAYS, inbound_kinds}
 pub(crate) use self::shed::awaiting_proof;
 use self::shed::shed;
 pub use self::shed::{SHED_PLACES, ShedPlace, shed_place, shed_station};
+pub(crate) use self::shop_floor::account_slot_measures;
 pub use self::shop_floor::run_capacity;
 use self::shop_floor::shop_floor;
 pub use self::stale_proof::{
@@ -590,6 +592,35 @@ pub struct StationReading {
     /// (troubled). Empty for a station with no step clause, which then
     /// has nothing that could qualify a wait.
     pub standing: Vec<StandingStep>,
+    /// Each member that carries a recorded block on another packet, by
+    /// member id ([`packet_block`], backlog 59dfc67e). Dispatch passes
+    /// over a blocked packet, so a station whose only packets are blocked
+    /// serves nothing and nobody there owes an act: the not-draining
+    /// judgement reads this before the owner-and-bound one. A member
+    /// absent here carries no block.
+    pub blocked: std::collections::BTreeMap<String, PacketBlock>,
+}
+
+/// A RECORDED BLOCK ON ANOTHER PACKET (backlog 59dfc67e): the member's
+/// `waiting_on` edge ([`crate::block`]) and what the same read found it
+/// names. Only facts the record and this read hold — the blocker is open
+/// when the caller's own open-packet read holds it, and nothing is
+/// assumed about a packet that read does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketBlock {
+    /// The waiting packet by protocol and title, for the sentence.
+    pub what: String,
+    /// The block as every surface prints it: `<job8>` or `<job8>:<step>`
+    /// ([`crate::block::describe`]).
+    pub on: String,
+    /// The recorded why, where the block carries one.
+    pub why: Option<String>,
+    /// `Ok` with the blocker by protocol and title while it stands open
+    /// (and, for a step-level block, while that step is not done); `Err`
+    /// with why the block holds nothing — the blocker closed, or is
+    /// unknown to this read, or its step is done. A block that holds
+    /// nothing still stops dispatch, so it is never a wait.
+    pub blocker: Result<String, String>,
 }
 
 /// ONE STEP STANDING AT A STATION, as the not-draining judgement reads
