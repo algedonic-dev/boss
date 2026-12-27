@@ -2108,6 +2108,18 @@ impl Handler for JobsAutoPark {
             &ctx.rule_name,
         )
         .await?;
+        // Only a gate of the change may carry a green onto a car, a frame
+        // or the flake count (review ef4e3a03 F1). A measurement is owed
+        // nothing; a run whose record does not say which it was is refused
+        // aloud, and the dead-letter lands on it.
+        if let Err(why) = boss_jobs::stranded::delivery(&gate_run["metadata"]) {
+            if boss_jobs::stranded::is_measurement(&gate_run["metadata"]) {
+                return Ok(());
+            }
+            let why = format!("auto-park: gate-run {} moves no car: {why}", ev.job_id);
+            tracing::error!(rule = %ctx.rule_name, "{why}");
+            return Err(HandlerError::Permanent(why));
+        }
         // A change at the Testing station is answered there, on the run as
         // it reads here, once the park intent below is read.
         let frame = testing_frame::edge_of(&gate_run["metadata"]).map(|e| (gate_run.clone(), e));
@@ -5900,6 +5912,61 @@ mod no_data_array_tests {
                 assert!(why.contains(car::UNPROVEN_PARK), "{why}")
             }
             other => panic!("an unprobed park must be refused, got {other:?}"),
+        }
+    }
+
+    /// A green whose record does not say it gated the change files no car
+    /// and stamps nothing (review ef4e3a03 F1), whatever park intent it
+    /// carries: a gate marked a measurement afterwards, and a submission
+    /// that froze a declaration beside the intent. The control is the same
+    /// green without the mark, which goes on to file one.
+    #[tokio::test]
+    async fn a_green_of_unclear_purpose_files_no_car() {
+        let declared = boss_jobs::stranded::measurement_declaration("Time it").unwrap();
+        let mut marked = green_gate_run();
+        marked["metadata"]["park_probe"] = json!("echo ok");
+        marked["metadata"]["park_expect"] = json!("ok");
+        marked["metadata"]["measurement_only"] = declared.clone();
+
+        let head = "a".repeat(40);
+        let mut frozen = marked.clone();
+        frozen["metadata"]["sha"] = json!(head);
+        let submission = json!({"contract_version": 1, "command": GATE_RUN,
+            "submitted_by": "agent-test", "supervisor": "automation:train-conductor",
+            "intent": {"contract_version": 1, "packet": GATE_RUN, "namespace": "fixture",
+                "name": "gate-fixture", "head": head, "mode": "auto", "file_id": GATE_RUN,
+                "sha256": "def", "size_bytes": 100},
+            "source": frozen["metadata"]});
+        frozen["metadata"]["gate_submission"] = submission.clone();
+        frozen["metadata"]["_immutable_metadata"] = json!({"gate_submission": submission});
+
+        let mut verdict = green_verdict();
+        verdict.event_timestamp = Some(chrono::Utc::now());
+        let mut control = marked.clone();
+        control["metadata"]["measurement_only"] = Value::Null;
+        for (gate_run, delivers) in [(marked, false), (frozen, false), (control, true)] {
+            let stub = serve(vec![
+                ("/api/jobs/0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+                ("/api/jobs?status=open", empty_listing()),
+                ("/api/jobs?status=closed", empty_listing()),
+            ])
+            .await;
+            let res = handler(stub.base.clone()).invoke(&[], &verdict).await;
+            if delivers {
+                assert_ne!(
+                    stub.writes(),
+                    Vec::<String>::new(),
+                    "a car is filed: {res:?}"
+                );
+                continue;
+            }
+            assert_eq!(stub.writes(), Vec::<String>::new(), "no car filed");
+            match res {
+                Err(HandlerError::Permanent(why)) => {
+                    assert!(why.contains(GATE_RUN) && why.contains("unclear"), "{why}")
+                }
+                other => panic!("an unclear purpose must be refused, got {other:?}"),
+            }
         }
     }
 }

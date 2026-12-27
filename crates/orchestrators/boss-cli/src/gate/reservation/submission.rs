@@ -208,6 +208,22 @@ pub(super) async fn submit_on(
     source.remove("gate_source_reads");
     let mut source_reads = Vec::new();
     let qualified: Result<Option<Value>> = async {
+        // A moved request makes no claim of its own: it carries its
+        // original's, or is refused (backlog 7fe00359). With no run named
+        // there is no claim to carry, and the send still judges the move.
+        if source.contains_key(boss_jobs::gate_move::KEY)
+            && source.get("agent_run").is_some_and(|run| !run.is_null())
+        {
+            let next = Submission {
+                contract_version: 1,
+                command,
+                submitted_by: actor.clone(),
+                supervisor: identity::CONDUCTOR.into(),
+                intent: intent.clone(),
+                source: source.clone(),
+            };
+            return source_claim::carried(http, &next, &mut source_reads).await;
+        }
         let claimed = Value::Object(source.clone());
         if source_claim::machine_relaunch(&claimed, &actor) {
             return Ok(None);

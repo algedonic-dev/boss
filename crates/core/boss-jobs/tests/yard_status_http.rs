@@ -89,6 +89,18 @@ async fn late_car_history(jobs: &InMemoryJobs, metadata: Value) -> Job {
 }
 
 async fn history_gate(jobs: &InMemoryJobs, n: u128, branch: &str, verdict: &str, held: bool) {
+    parked_gate(jobs, n, branch, verdict, held, None).await;
+}
+
+/// [`history_gate`], naming the item the run parks for (`park_backlog_item`).
+async fn parked_gate(
+    jobs: &InMemoryJobs,
+    n: u128,
+    branch: &str,
+    verdict: &str,
+    held: bool,
+    item: Option<&JobId>,
+) {
     let mut gate = job(
         "gate-run",
         &Uuid::from_u128(0xc000 + n).to_string(),
@@ -96,6 +108,9 @@ async fn history_gate(jobs: &InMemoryJobs, n: u128, branch: &str, verdict: &str,
         JobStatus::Closed,
         json!({"branch":branch}),
     );
+    if let Some(item) = item {
+        gate.metadata["park_backlog_item"] = json!(item.to_string());
+    }
     if held {
         gate.metadata["hold"] = json!("Independent review before boarding");
     }
@@ -180,6 +195,81 @@ async fn late_closed_cars_and_rerail_origins_clear_only_settled_lanes() {
     assert!(lane_branches(&body, "stranded").is_empty(), "{body}");
 }
 
+/// Backlog 730c3985: a red whose own park item has CLOSED is settled by
+/// that close, not awaiting rework. The handler reads each red's item, as
+/// THIS caller reads it, and the payload carries the red apart in
+/// `settled_reds` with the item, its close and its outcome. An open item,
+/// or one the caller's scope does not read, settles nothing: the red stays.
+#[tokio::test]
+async fn a_red_whose_park_item_closed_leaves_the_garage_and_is_named_apart() {
+    let (app, jobs) = app_with(vec![], vec![]);
+    let item = |n: u128, status: JobStatus, owner: &str, metadata: Value| {
+        let mut j = job(
+            "backlog-item",
+            &Uuid::from_u128(n).to_string(),
+            "An item",
+            status,
+            metadata,
+        );
+        j.owner_id = owner.into();
+        j
+    };
+    let closed = item(
+        0xf100,
+        JobStatus::Closed,
+        "emp-david",
+        json!({"closed_at": "2026-12-03T16:59:29Z", "outcome": "completed"}),
+    );
+    let open = item(0xf101, JobStatus::Open, "emp-david", json!({}));
+    let unscoped = item(
+        0xf102,
+        JobStatus::Closed,
+        "emp-other",
+        json!({"outcome": "stale"}),
+    );
+    for i in [&closed, &open, &unscoped] {
+        jobs.create_job_at(i, t(NOW), &[]).await.unwrap();
+    }
+    for (n, branch, i) in [
+        (0, "fix/item-closed", &closed),
+        (1, "fix/item-open", &open),
+        (2, "fix/item-unscoped", &unscoped),
+    ] {
+        parked_gate(&jobs, n, branch, "failed", false, Some(&i.id)).await;
+    }
+    let (status, body) = get(&app, "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        lane_branches(&body, "garage"),
+        vec!["fix/item-open"],
+        "{body}"
+    );
+    assert_eq!(
+        lane_branches(&body, "settled_reds"),
+        vec!["fix/item-closed", "fix/item-unscoped"],
+        "{body}"
+    );
+    let first = &body["settled_reds"][0];
+    assert_eq!(first["item"], closed.id.to_string(), "{body}");
+    assert_eq!(first["item_status"], "closed", "{body}");
+    assert_eq!(first["closed_at"], "2026-12-03T16:59:29Z", "{body}");
+    assert_eq!(first["outcome"], "completed", "{body}");
+    // A caller who cannot read the other owner's item learns nothing
+    // of its close, and that red still stands as rework for it.
+    let (status, slice) = get(&app, "builder").await;
+    assert_eq!(status, StatusCode::OK, "{slice}");
+    assert_eq!(
+        lane_branches(&slice, "garage"),
+        vec!["fix/item-open", "fix/item-unscoped"],
+        "{slice}"
+    );
+    assert_eq!(
+        lane_branches(&slice, "settled_reds"),
+        vec!["fix/item-closed"],
+        "{slice}"
+    );
+}
+
 /// A held run keeps its `hold` for life, so the held read is every run
 /// ever gated on one; a run whose car settled awaits nothing and its
 /// steps, which carry the gate's whole receipt, are not read (backlog
@@ -204,7 +294,27 @@ async fn a_held_run_whose_car_settled_costs_no_steps_read() {
     history_gate(&jobs, 0, "feat/landed", "green", true).await;
     history_gate(&jobs, 1, "feat/reworked", "failed", true).await;
     history_gate(&jobs, 2, "feat/kept", "green", true).await;
-    // Push all three past the recency window, which reads whatever it holds.
+    let mut train = job(
+        "gate-run",
+        &Uuid::from_u128(0xc003).to_string(),
+        "A train's gate",
+        JobStatus::Closed,
+        json!({"branch":"train/one", "train_gate":true, "hold":"the train's"}),
+    );
+    train.opened_on = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+    jobs.create_job_at(&train, t(NOW), &[]).await.unwrap();
+    // A run whose submission cannot be read is not the query's to judge,
+    // so its row comes back; no lane awaits it all the same.
+    let mut unproven = job(
+        "gate-run",
+        &Uuid::from_u128(0xc004).to_string(),
+        "A gate whose source cannot be read",
+        JobStatus::Closed,
+        json!({"branch":"feat/landed", "gate_submission":{}, "hold":"waits"}),
+    );
+    unproven.opened_on = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+    jobs.create_job_at(&unproven, t(NOW), &[]).await.unwrap();
+    // Push all five past the recency window, which reads whatever it holds.
     for n in 0..boss_jobs::yard::GATE_RUN_WINDOW {
         let mut newer = job(
             "gate-run",
@@ -229,7 +339,22 @@ async fn a_held_run_whose_car_settled_costs_no_steps_read() {
             0xc000 + n,
         )))
     };
+    // Nor is its row, nor a train gate's: the held read asked for about
+    // 5900 rows of 20 KB on every read, to drop them here (aad6c5db).
+    let listed = |n: u128| jobs.times_listed(&JobId::from_uuid(Uuid::from_u128(0xc000 + n)));
+    assert_eq!(listed(0), 0, "its car landed: the row is not fetched");
+    assert_eq!(listed(3), 0, "a train's gate: the row is not fetched");
+    assert_eq!(
+        (listed(1), listed(2)),
+        (1, 1),
+        "the held read answers these"
+    );
     assert_eq!(reads(0), 0, "its car landed: nothing awaits this run");
+    assert_eq!(
+        (listed(4), reads(4)),
+        (1, 0),
+        "the query leaves it to the yard's whole rule, which drops it"
+    );
     assert!(
         reads(1) > 0,
         "its car is open: the garage needs its verdict"
@@ -609,6 +734,26 @@ fn app_with_kinds(
         )
     };
     (router(state), jobs)
+}
+
+fn ship_a_change_workflows() -> Arc<boss_jobs::InMemoryWorkflows> {
+    let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
+    let mut spec = boss_jobs::WorkflowSpec::platform_seed(
+        "ship-a-change",
+        "Ship a change",
+        "test",
+        vec!["custom".into()],
+        vec![boss_jobs::StepSpec {
+            title: "review".into(),
+            kind: "task".into(),
+            ready_when: "true".into(),
+            title_template: "Open for review".into(),
+            ..Default::default()
+        }],
+    );
+    spec.version = 16;
+    kinds.seed(spec).unwrap();
+    kinds
 }
 
 fn job(kind: &str, id: &str, title: &str, status: JobStatus, metadata: Value) -> Job {
@@ -2640,17 +2785,65 @@ async fn a_held_car_lists_in_its_own_lane_with_the_reason() {
 async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
-    let (app, jobs) = app_with(vec![depth_rule(), clock_rule()], vec![policy_row()]);
+    let stations = Arc::new(boss_jobs::InMemoryStations::new());
+    stations.seed(dock_station_row()).unwrap();
+    let (app, jobs) = app_with_kinds(
+        Arc::new(InMemoryCadence::new(vec![depth_rule(), clock_rule()])),
+        vec![policy_row()],
+        Some(stations),
+        Some(ship_a_change_workflows()),
+    );
     let now = t(NOW);
-    for (i, (branch, head, reviewed, expected)) in [
-        ("feat/unrepaired", H1, Some(H1), Some("repair")),
-        ("feat/repaired", H2, Some(H1), Some("re-review")),
-        ("feat/reserved-release", H1, Some(H1), Some("repair")),
-        ("feat/unbound", "", Some(H1), None),
-        ("feat/bad-head", "unreadable", Some(H1), None),
-        ("feat/active-review", H1, None, None),
-        ("feat/other-car", H1, Some(H1), None),
-        ("feat/missing-run", H1, None, None),
+    // Backlog 8493ca22: every class the item names, from the record. A
+    // `freed` car's reviewer claim was released by `boss step release`
+    // after its verdict (6618b3c6: car 0966b9e0 read no repair); a
+    // `never` car's review step names no run at all.
+    for (i, (branch, head, reviewed, verdict, expected)) in [
+        ("feat/unrepaired", H1, Some(H1), "changes", Some("repair")),
+        ("feat/repaired", H2, Some(H1), "changes", Some("re-review")),
+        ("feat/folded-repaired", H2, Some(H1), "changes", None),
+        (
+            "feat/reserved-repaired",
+            H2,
+            Some(H1),
+            "changes",
+            Some("reserved"),
+        ),
+        (
+            "feat/reserved-release",
+            H1,
+            Some(H1),
+            "changes",
+            Some("repair"),
+        ),
+        ("feat/unbound", "", Some(H1), "changes", None),
+        ("feat/bad-head", "unreadable", Some(H1), "changes", None),
+        ("feat/active-review", H1, None, "changes", None),
+        ("feat/other-car", H2, Some(H1), "changes", None),
+        ("feat/missing-run", H1, None, "changes", None),
+        (
+            "feat/freed-unrepaired",
+            H1,
+            Some(H1),
+            "changes",
+            Some("repair"),
+        ),
+        (
+            "feat/released-earlier",
+            H2,
+            Some(H1),
+            "release",
+            Some("re-review"),
+        ),
+        ("feat/released", H1, Some(H1), "release", Some("release")),
+        (
+            "feat/never-reviewed",
+            H1,
+            None,
+            "changes",
+            Some("first-review"),
+        ),
+        ("feat/reserved-never", H1, None, "changes", Some("reserved")),
     ]
     .into_iter()
     .enumerate()
@@ -2666,8 +2859,22 @@ async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
         );
         jobs.create_job_at(&car, now, &[]).await.unwrap();
         let mut hold = json!({ "hold": "review required", "hold_sha": head, "agent_run": run_id });
-        if branch == "feat/reserved-release" {
+        if branch == "feat/reserved-repaired" {
+            hold[boss_jobs::car::RELEASER] = json!("emp-reserved-reviewer");
+        } else if branch.starts_with("feat/reserved-") {
             hold[boss_jobs::car::RELEASER] = json!("emp-david");
+        }
+        if branch == "feat/folded-repaired" {
+            hold[boss_jobs::car_fold::FOLDED_INTO] = json!("a4d3f84e-0000-4000-8000-000000000001");
+        }
+        if branch == "feat/freed-unrepaired" {
+            hold["agent_run"] = Value::Null;
+            hold[boss_jobs::step_release::KEY] =
+                json!({ boss_jobs::step_release::FROM_RUN: run_id });
+        }
+        let never = branch.ends_with("-never") || branch == "feat/never-reviewed";
+        if never {
+            hold["agent_run"] = Value::Null;
         }
         jobs.add_step_at(
             &step(
@@ -2683,7 +2890,7 @@ async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
         .await
         .unwrap();
 
-        if branch != "feat/missing-run" {
+        if branch != "feat/missing-run" && !never {
             let mut metadata = json!({});
             if let Some(reviewed) = reviewed {
                 let target = if branch == "feat/other-car" {
@@ -2692,7 +2899,7 @@ async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
                     &car_id
                 };
                 metadata["review"] = json!({
-                    "car": target, "branch": branch, "reviewed_sha": reviewed, "verdict": "changes"
+                    "car": target, "branch": branch, "reviewed_sha": reviewed, "verdict": verdict
                 });
             }
             let status = if reviewed.is_some() {
@@ -2713,8 +2920,155 @@ async fn a_held_car_names_what_a_recorded_changes_verdict_owes() {
         assert_eq!(status, StatusCode::OK, "{body}");
         let held = body["held_cars"].as_array().unwrap();
         let row = held.iter().find(|row| row["branch"] == branch).unwrap();
-        assert_eq!(row.get("owed"), expected.map(Value::from).as_ref(), "{row}");
+        if branch != "feat/folded-repaired" {
+            assert_eq!(row.get("owed"), expected.map(Value::from).as_ref(), "{row}");
+        }
         assert_eq!(row["release"]["releasable"], false, "{row}");
+        let refusal = row["release"]["refusal"].as_str().unwrap();
+        let reason = match branch {
+            "feat/repaired" => {
+                "Run 5eed5eed recorded CHANGES at 11111111. The held head 22222222 requires a new review."
+            }
+            "feat/unrepaired" | "feat/bad-head" | "feat/reserved-release" => {
+                "verdict is \"changes\", not \"release\""
+            }
+            "feat/folded-repaired" => "folded into car a4d3f84e",
+            "feat/reserved-repaired" => "reserved for emp-reserved-reviewer",
+            "feat/unbound" => "records no head its hold was judged at",
+            "feat/missing-run" => "the reviewer's run could not be read",
+            "feat/other-car" => "review is of car 22222222",
+            "feat/released-earlier" => "a review of another head",
+            _ => continue,
+        };
+        assert!(refusal.contains(reason), "{branch}: {refusal}");
+    }
+}
+
+/// A REVIEW RUN THAT ENDED WITHOUT A VERDICT HIDES NO EARLIER ONE (backlog
+/// 44e257f0). Each dispatch writes the review step's `agent_run` over the
+/// last, so a newer run that closed with no verdict left the yard judging
+/// nothing, while the repair door read past it to the standing CHANGES
+/// (6ba6bb80). A newer run still at work is waited for, and a RELEASE the
+/// step no longer names is owed a fresh review (1f3f000d).
+#[tokio::test]
+async fn a_review_run_that_ended_without_a_verdict_hides_no_earlier_verdict() {
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+    let stations = Arc::new(boss_jobs::InMemoryStations::new());
+    stations.seed(dock_station_row()).unwrap();
+    let (app, jobs) = app_with_kinds(
+        Arc::new(InMemoryCadence::new(vec![depth_rule(), clock_rule()])),
+        vec![policy_row()],
+        Some(stations),
+        Some(ship_a_change_workflows()),
+    );
+    let now = t(NOW);
+    for (i, (branch, earlier, newer, freed, expected)) in [
+        (
+            "feat/masked-changes",
+            Some(("changes", H1)),
+            JobStatus::Closed,
+            false,
+            Some("repair"),
+        ),
+        (
+            "feat/masked-and-freed",
+            Some(("changes", H1)),
+            JobStatus::Closed,
+            true,
+            Some("repair"),
+        ),
+        (
+            "feat/masked-older-head",
+            Some(("changes", H2)),
+            JobStatus::Closed,
+            false,
+            Some("re-review"),
+        ),
+        (
+            "feat/masked-release",
+            Some(("release", H1)),
+            JobStatus::Closed,
+            false,
+            Some("re-review"),
+        ),
+        (
+            "feat/review-at-work",
+            Some(("changes", H1)),
+            JobStatus::Open,
+            false,
+            None,
+        ),
+        (
+            "feat/no-verdict-at-all",
+            None,
+            JobStatus::Closed,
+            false,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let car_id = format!("44444444-4444-4444-4444-{i:012}");
+        let earlier_id = format!("0e1de100-0000-4000-8000-{i:012}");
+        let newer_id = format!("5eed5eed-0000-4000-8000-{i:012}");
+        let car = job(
+            "ship-a-change",
+            &car_id,
+            "A held car",
+            JobStatus::Open,
+            json!({ "branch": branch }),
+        );
+        jobs.create_job_at(&car, now, &[]).await.unwrap();
+        let mut review = json!({ "hold": "review required", "hold_sha": H1 });
+        if freed {
+            review[boss_jobs::step_release::KEY] =
+                json!({ boss_jobs::step_release::FROM_RUN: newer_id });
+        } else {
+            review["agent_run"] = json!(newer_id);
+        }
+        jobs.add_step_at(
+            &step(
+                &car.id,
+                "review",
+                "Open for review",
+                StepStatus::Active,
+                review,
+            ),
+            now,
+            &[],
+        )
+        .await
+        .unwrap();
+        let edge = json!({ "packet": car_id, "step": "review" });
+        let mut runs = vec![(newer_id, newer, edge.clone(), 1)];
+        if let Some((verdict, reviewed)) = earlier {
+            let mut judged = edge;
+            judged["review"] = json!({
+                "car": car_id, "branch": branch, "reviewed_sha": reviewed, "verdict": verdict
+            });
+            runs.push((earlier_id, JobStatus::Closed, judged, 2));
+        }
+        for (id, status, metadata, hours_ago) in runs {
+            let at = now - chrono::Duration::hours(hours_ago);
+            let mut run = job("agent-run", &id, "Review", status, metadata);
+            run.opened_at = Some(at);
+            jobs.create_job_at(&run, at, &[]).await.unwrap();
+        }
+
+        let (status, body) = get(&app, "operator").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let held = body["held_cars"].as_array().unwrap();
+        let row = held.iter().find(|row| row["branch"] == branch).unwrap();
+        assert_eq!(row.get("owed"), expected.map(Value::from).as_ref(), "{row}");
+        // The door still judges the run the step names: nothing here
+        // makes a car releasable.
+        assert_eq!(row["release"]["releasable"], false, "{row}");
+        let refusal = row["release"]["refusal"].as_str().unwrap();
+        let named = refusal
+            .contains("ended without a verdict. The latest recorded verdict is run 0e1de100");
+        assert_eq!(named, expected.is_some(), "{branch}: {refusal}");
     }
 }
 
@@ -2928,10 +3282,11 @@ async fn a_record_inside_the_window_is_not_reported_truncated() {
     assert_eq!(body["gate_runs_truncated"], false, "{body}");
 }
 
-/// A held gate-run and a page of newer TRAIN holds stacked on top of it,
-/// `newer` deep — the shape the live record has, where the train gates
-/// are the bulk of every hold.
-async fn seed_held_green_under_train_holds(jobs: &InMemoryJobs, newer: usize) -> Job {
+/// A held gate-run and `newer` later holds stacked on top of it, every
+/// one still owed: closed, with no car. They were train gates until the
+/// held read stopped asking for those (backlog aad6c5db); a hold the
+/// query leaves out fills no page, so only owed ones turn it.
+async fn seed_held_green_under_owed_holds(jobs: &InMemoryJobs, newer: usize) -> Job {
     let now = t(NOW);
     let mut held = job(
         "gate-run",
@@ -2956,19 +3311,14 @@ async fn seed_held_green_under_train_holds(jobs: &InMemoryJobs, newer: usize) ->
     .await
     .unwrap();
     for i in 0..newer {
-        let train_gate = job(
+        let owed = job(
             "gate-run",
             &format!("99999999-9999-9999-9999-{i:012}"),
-            &format!("gate train/{i}"),
+            &format!("gate feat/owed-{i}"),
             JobStatus::Closed,
-            json!({
-                "branch": format!("train/{i}"),
-                "hold": "train gate — no car parks from it",
-                "train_gate": true,
-                "train": format!("train #{i}"),
-            }),
+            json!({ "branch": format!("feat/owed-{i}"), "hold": "awaits a review" }),
         );
-        jobs.create_job_at(&train_gate, now, &[]).await.unwrap();
+        jobs.create_job_at(&owed, now, &[]).await.unwrap();
     }
     held
 }
@@ -2982,13 +3332,11 @@ async fn seed_held_green_under_train_holds(jobs: &InMemoryJobs, newer: usize) ->
 /// read that could not finish passed off as an empty one. 2001 newer
 /// holds is the old cap plus one, so the held green sits exactly where
 /// the capped read stopped looking. It replaces the one-page-plus-one
-/// pin that held the page turn while the cap stood: the newer holds are
-/// the trains' own gate-runs (128b5496 stamps a `hold` on each), so the
-/// page turn and the cap were the same defect on two fuses.
+/// pin that held the page turn while the cap stood.
 #[tokio::test]
 async fn a_held_green_behind_more_holds_than_the_old_cap_is_still_read() {
     let (app, jobs) = app_with(vec![depth_rule(), clock_rule()], vec![policy_row()]);
-    seed_held_green_under_train_holds(&jobs, 2001).await;
+    seed_held_green_under_owed_holds(&jobs, 2001).await;
 
     let (status, body) = get(&app, "operator").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3010,7 +3358,7 @@ async fn a_held_green_behind_more_holds_than_the_old_cap_is_still_read() {
 #[tokio::test]
 async fn a_held_read_that_fails_past_its_first_page_fails_the_yard() {
     let (app, jobs) = app_with(vec![depth_rule(), clock_rule()], vec![policy_row()]);
-    seed_held_green_under_train_holds(&jobs, 2001).await;
+    seed_held_green_under_owed_holds(&jobs, 2001).await;
     jobs.fail_jobs_list("gate-run", 1000);
 
     let (status, text) = get_text(&app, "operator").await;
@@ -3161,22 +3509,6 @@ async fn a_converge_whose_steps_cannot_be_read_leaves_the_landing_unread() {
 async fn a_held_cars_row_carries_what_its_release_rests_on() {
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
-    let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
-    let mut spec = boss_jobs::WorkflowSpec::platform_seed(
-        "ship-a-change",
-        "Ship a change",
-        "test",
-        vec!["custom".into()],
-        vec![boss_jobs::StepSpec {
-            title: "review".into(),
-            kind: "task".into(),
-            ready_when: "true".into(),
-            title_template: "Open for review".into(),
-            ..Default::default()
-        }],
-    );
-    spec.version = 16;
-    kinds.seed(spec).unwrap();
     let stations = Arc::new(boss_jobs::InMemoryStations::new());
     stations.seed(dock_station_row()).unwrap();
     let mut d = depth_rule();
@@ -3185,7 +3517,7 @@ async fn a_held_cars_row_carries_what_its_release_rests_on() {
         Arc::new(InMemoryCadence::new(vec![d])),
         vec![policy_row()],
         Some(stations),
-        Some(kinds),
+        Some(ship_a_change_workflows()),
     );
     let now = t(NOW);
     for (car_id, run_id, branch, reviewed) in [

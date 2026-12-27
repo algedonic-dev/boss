@@ -472,11 +472,10 @@ async fn run_server<R: JobsRepository + 'static>(
     );
     let department_kinds = kind_registry.clone();
     let department_sensors = sensors.clone();
-    // The dispatcher's own surface, read twice here: the departments'
-    // rules part (`/api/dispatcher/rules`, what is FIRING) and the top
-    // board's NEXT UP (`/api/dispatcher/schedule`, what fires next —
-    // design ea906603). The all-in-one pod serves it on boss-ports'
-    // dispatcher port, overridable the way the people URL is.
+    // The dispatcher's own surface, read for the departments' rules part
+    // (`/api/dispatcher/rules`, what is FIRING). The all-in-one pod serves
+    // it on boss-ports' dispatcher port, overridable the way the people
+    // URL is.
     let dispatcher_url =
         std::env::var("BOSS_DISPATCHER_URL").unwrap_or_else(|_| boss_ports::url("dispatcher"));
     let mut completion_contracts = boss_jobs::completion_contract::Contracts::new();
@@ -502,6 +501,25 @@ async fn run_server<R: JobsRepository + 'static>(
                     },
                 ) as Arc<dyn boss_jobs::completion_contract::CompletionContract>,
             );
+        }
+        // Completions another service accepts first (design a62c9eac D3).
+        // A declaration that cannot be read stops no boot: the steps that
+        // name its contracts are refused, and every other step completes.
+        let checks = std::env::var(boss_jobs::service_accepts::ENV).unwrap_or_default();
+        match boss_jobs::service_accepts::declared(&checks) {
+            Ok(checks) => {
+                for (contract, url) in checks {
+                    info!(%contract, %url, "a completion naming this contract asks here first");
+                    completion_contracts.insert(
+                        contract,
+                        Arc::new(boss_jobs::service_accepts::ServiceAccepts::new(url)?),
+                    );
+                }
+            }
+            Err(why) => error!(
+                %why,
+                "completion checks NOT wired: a step whose protocol names one is refused"
+            ),
         }
     }
     let claims_history: Arc<dyn boss_jobs::claims_console::ClaimsHistory> = Arc::new(
@@ -568,14 +586,10 @@ async fn run_server<R: JobsRepository + 'static>(
         }),
         yard_moves,
         // NEXT UP (design ea906603 Q3): the same registry the
-        // /api/credentials door serves below, and the dispatcher's
-        // schedule read as the viewer.
+        // /api/credentials door serves below.
         credentials: credentials.clone(),
         sensors: sensors.clone(),
         map_readings: Arc::new(boss_jobs::http::MapReadings::new()),
-        dispatcher_schedule: Some(Arc::new(
-            boss_jobs::dispatcher_schedule::ReqwestDispatcherSchedule::new(dispatcher_url.clone()),
-        )),
         role_guards: Some(Arc::new(
             boss_policy_client::role_guard::RoleGuardReporter::new(
                 roles.clone(),

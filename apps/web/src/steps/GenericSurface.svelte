@@ -40,6 +40,7 @@
     holderLocked,
     startable,
   } from './holder';
+  import { RETURN_STEP, carStanding } from './heldCar';
   import { session } from '@boss/web-kit/session/session.svelte';
   import WithdrawSignature from './WithdrawSignature.svelte';
   import type { SignatureWithdrawalStep } from './signatureWithdrawal';
@@ -87,13 +88,17 @@
     /// was brief, title, assignee, due date, form: the one thing the
     /// step asks for came fifth (feedback 26ae4d44).
     children?: Snippet;
+    /// Is this step its packet's car review (`carReviewStepId`, backlog
+    /// d13c6642)? The step alone cannot say: a car whose step carries no
+    /// slug is found by its title (review b10a6b8c F2).
+    carReview?: boolean;
   }>;
   // ONE INSTANCE, ONE STEP: the host mounts this inside `{#key step.id}`
   // (backlog 59b3de0b), so every edit, baseline and write in flight below
   // belongs to the step it was drawn for and goes with it. After an await
   // the instance may be gone and `step` the one now on screen, so a
   // gesture reads the step it was aimed at before its first await.
-  let { step, jobId, onUpdate, refusals, children }: Props = $props();
+  let { step, jobId, onUpdate, refusals, children, carReview = false }: Props = $props();
 
   const initialDueOn =
     typeof step.metadata.due_on === 'string' ? step.metadata.due_on : '';
@@ -254,6 +259,9 @@
   /// An active step's holder is fixed until it is released (backlogs
   /// 650ebd0c, 0f42efa0), so the picker is not offered there.
   let locked = $derived(holderLocked(step));
+  /// On a held car's review, "release" is the car's act (backlog
+  /// d13c6642): this control then says it returns the step.
+  let onHeldCar = $derived(carStanding(step, carReview)?.kind === 'held');
   let agentHeld = $derived(locked && executorKind(step.assignee_id) === 'robot');
   let terminal = $derived(_isTerminal(step.status));
 
@@ -496,7 +504,7 @@
   /// does; a partial release stays on screen rather than refreshing it
   /// away (the review of car 675f1858, #2).
   async function release(): Promise<void> {
-    const why = askReleaseReason();
+    const why = askReleaseReason(onHeldCar ? RETURN_STEP.question : undefined);
     if (why === null) return;
     const target = step.id;
     const told = refusals;
@@ -787,8 +795,13 @@
       {#key holderKey}
         <details>
           <summary>Operator actions</summary>
-          <button class="btn" onclick={release} disabled={saving}>
-            Release this step
+          <button
+            class="btn"
+            onclick={release}
+            disabled={saving}
+            title={onHeldCar ? RETURN_STEP.title : undefined}
+          >
+            {onHeldCar ? RETURN_STEP.label : 'Release this step'}
           </button>
         </details>
       {/key}
@@ -801,9 +814,11 @@
         class="btn"
         onclick={release}
         disabled={saving}
-        title="Hand this step back — it returns to ready, and the next holder claims it"
+        title={onHeldCar
+          ? RETURN_STEP.title
+          : 'Hand this step back — it returns to ready, and the next holder claims it'}
       >
-        Release
+        {onHeldCar ? RETURN_STEP.label : 'Release'}
       </button>
     {/if}
     {#if !terminal && step.status === 'active' && !hasAsk && !agentHeld}

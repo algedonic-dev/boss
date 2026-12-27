@@ -99,6 +99,7 @@
 use std::sync::Arc;
 
 use axum::response::{IntoResponse, Response};
+use boss_core::tenant_manifest::resolve_public_reads;
 
 use crate::AppState;
 use crate::api;
@@ -403,30 +404,9 @@ impl PublicReads {
     /// duplicate declaration is not an error; it declares the same
     /// door twice.
     pub fn resolve(declared: &[String]) -> Result<Self, String> {
-        let mut out: Vec<&'static str> = Vec::new();
-        for path in declared {
-            match PUBLISHABLE.iter().find(|p| p.path == path.trim()) {
-                Some(p) => {
-                    if !out.contains(&p.path) {
-                        out.push(p.path);
-                    }
-                }
-                None => {
-                    let allowed = PUBLISHABLE
-                        .iter()
-                        .map(|p| p.path)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "[gateway] public_reads names `{path}`, which is not a read the gateway \
-                         can answer without a session; the declarable reads are: {allowed}. A \
-                         declaration chooses among these; it cannot open a new door or make a \
-                         write public."
-                    ));
-                }
-            }
-        }
-        Ok(Self { declared: out })
+        Ok(Self {
+            declared: resolve_public_reads(declared)?,
+        })
     }
 
     /// Is this [`PUBLISHABLE`] entry declared public here?
@@ -500,9 +480,30 @@ fn mount_publishable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_core::tenant_manifest::DECLARABLE_PUBLIC_READS;
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_manifest_roster_matches_the_gateway_route_table() {
+        let gateway_paths: Vec<_> = PUBLISHABLE.iter().map(|read| read.path).collect();
+        assert_eq!(gateway_paths, DECLARABLE_PUBLIC_READS);
+    }
+
+    #[test]
+    fn trimmed_duplicate_paths_resolve_in_first_occurrence_order() {
+        let reads = PublicReads::resolve(&strings(&[
+            " /api/events/public-tail ",
+            "/api/jobs/live",
+            "/api/events/public-tail",
+        ]))
+        .unwrap();
+        assert_eq!(
+            reads.declared,
+            vec!["/api/events/public-tail", "/api/jobs/live"]
+        );
     }
 
     /// The default when the key is absent: NONE. A company's instance

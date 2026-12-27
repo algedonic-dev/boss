@@ -170,9 +170,19 @@ pub(crate) mod tests {
             .await;
         }
 
-        /// A run as `boss dispatch` leaves it: filed, briefed, and
-        /// `building` placed with the run's own registered agent.
+        /// A builder's run, dispatched onto the item's `build` step.
         async fn dispatched(&self) -> String {
+            self.dispatched_onto("builder", "build").await
+        }
+
+        /// A run as `boss dispatch` leaves it: filed, briefed, and
+        /// `building` placed with the run's own registered agent. The
+        /// profile and step are filed WITH the run, as `run_body` files
+        /// them, because the metadata door holds each to its first value
+        /// (design f6d003f0 D3): a fixture that filed `build` and then
+        /// rewrote it to `review` was refused 409 on trains 6cce03ad and
+        /// 420b2b9e (backlog 92c300c6).
+        async fn dispatched_onto(&self, profile: &str, step: &str) -> String {
             let made = self
                 .api(
                     Method::POST,
@@ -180,13 +190,13 @@ pub(crate) mod tests {
                     Some(json!({
                         "kind": "agent-run",
                         "subject": { "subject_kind": "custom", "id": "bosspipeline" },
-                        "title": "builder run: a run is priced once, from its own report",
+                        "title": format!("{profile} run: a run is priced once, from its own report"),
                         "owner_id": "emp-david",
                         "priority": "standard",
                         "status": "open",
                         "tags": [],
                         "metadata": {
-                            "packet": PACKET, "step": "build", "agent": LOGIN,
+                            "packet": PACKET, "step": step, "profile": profile, "agent": LOGIN,
                             "model": "opus-5[1m]", "budget_usd": 5.0, "effort": "medium",
                         },
                     })),
@@ -313,7 +323,7 @@ pub(crate) mod tests {
         Report {
             summary: HANDBACK.into(),
             spend_usd: None,
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 740_000,
                 output: 21_000,
@@ -438,7 +448,7 @@ pub(crate) mod tests {
         let launch = Report {
             summary: "(the Agent tool returned no text)".into(),
             spend_usd: None,
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
             tokens: None,
         };
         s.report(&id, &launch).await.expect("the launch report");
@@ -562,20 +572,19 @@ pub(crate) mod tests {
         ] {
             let case = format!("{profile} verdict={verdict:?}");
             let s = serve().await;
-            let id = s.dispatched().await;
-            let mut fields = json!({ "profile": profile, "step": "review" });
+            let id = s.dispatched_onto(profile, "review").await;
             if let Some(verdict) = verdict {
-                fields["review"] = json!({
+                let review = json!({
                     "car": PACKET, "branch": "fix/the-car", "reviewed_sha": "a".repeat(40),
                     "verdict": verdict, "findings": "read", "at": "2026-11-29T08:15:18Z",
                 });
+                s.api(
+                    Method::PATCH,
+                    &format!("/api/jobs/{id}/metadata"),
+                    Some(json!({ "review": review })),
+                )
+                .await;
             }
-            s.api(
-                Method::PATCH,
-                &format!("/api/jobs/{id}/metadata"),
-                Some(fields),
-            )
-            .await;
 
             s.report(&id, &handback()).await.expect("the report lands");
 

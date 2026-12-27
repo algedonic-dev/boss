@@ -403,7 +403,10 @@ fn queued_lane(
         })
         .and_then(|_| {
             rows.iter()
-                .map(|(_, place)| *place)
+                .map(|(g, place)| {
+                    let tie = boss_jobs::gate_move::tie_breaker(&id(g), &g["metadata"]);
+                    place.map(|place| (place, tie))
+                })
                 .collect::<Option<Vec<_>>>()
         });
     let mut out = vec![gate_queue_pressure_line(crate::gate::gate_queue_age(
@@ -1124,11 +1127,12 @@ pub(crate) fn rebased_flakes(gate_runs: &[Value]) -> BTreeMap<String, usize> {
     };
     // Every closed run of a branch, oldest first — the builder's too, so
     // a builder's gate BETWEEN two dock re-gates breaks the pair: the
-    // change may have moved there.
+    // change may have moved there. A measurement is no gate of the change.
     let mut by_branch: BTreeMap<String, Vec<(String, &Value)>> = BTreeMap::new();
     for r in gate_runs
         .iter()
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("closed"))
+        .filter(|r| !boss_jobs::stranded::is_measurement(&r["metadata"]))
     {
         let Some(branch) = md(r, "branch") else {
             continue;
@@ -1265,6 +1269,12 @@ fn held_greens(gate_runs: &[Value], car_branches: &BTreeSet<String>) -> Vec<(Str
 /// for gate-run 8c2f644a and `boss gate` refused it for exactly that
 /// reason; such a place gets the withdraw door instead, and the settle
 /// that withdraws it on its own (8d7d0a2b).
+fn unsubmitted_filing_report(run: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let packet = run.get("id")?.as_str()?;
+    let line = crate::gate::unsubmitted_filing_line(run, packet, now)?;
+    Some(format!("    {}  {line}", md_str(run, "branch")))
+}
+
 fn abandoned_report(
     places: &[AbandonedPlace],
     landed: &BTreeMap<String, String>,
@@ -1274,7 +1284,7 @@ fn abandoned_report(
         return Vec::new();
     }
     let mut out = vec![format!(
-        "\n  ABANDONED IN THE QUEUE — {} queued gate-run(s) NO PROCESS HOLDS. A queued \
+        "\n  ABANDONED IN THE QUEUE — {} legacy queued gate-run(s) NO PROCESS HOLDS. A queued \
          run is launched by the `--wait` process holding its place, so a waiter that \
          died leaves an open packet with no Job and nothing to start it (76d41004):",
         places.len()
@@ -3496,6 +3506,20 @@ pub async fn run(all: bool) -> Result<()> {
         }
     })
     .await?;
+    // A marked filing is neither a legacy queue place nor a native Job.
+    let now = boss_clock_client::wall_now();
+    let (filings, gating): (Vec<_>, Vec<_>) = gating
+        .into_iter()
+        .partition(|run| crate::gate::unsubmitted_filing(run, now).is_some());
+    if !filings.is_empty() {
+        println!("\n  UNSUBMITTED FILINGS");
+        for line in filings
+            .iter()
+            .filter_map(|run| unsubmitted_filing_report(run, now))
+        {
+            println!("{line}");
+        }
+    }
     // A QUEUED run is not gating: it is waiting for a slot and has no
     // Job at all (boss_jobs::yard::QUEUED_AT). Reporting it as GATING
     // would overstate what the node is doing by exactly the number of
@@ -3547,7 +3571,6 @@ pub async fn run(all: bool) -> Result<()> {
     // waiter; `wall_now()` is the sanctioned source (the no-wallclock
     // lint's rule 1) and keeps this read-only verb's signature out of
     // the contended boundary in main.rs.
-    let now = boss_clock_client::wall_now();
     let in_line = queue_order(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
     let abandoned = abandoned_places(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
     // The car gates' age bound, off the policy the supervisor and the
@@ -4937,6 +4960,60 @@ mod tests {
         );
     }
 
+    /// Two waits of one age (review 2504a449 F1): the oldest named is the
+    /// one whose ORIGINAL sorts first, and it is named as the packet that
+    /// waits now. Two that never moved keep the lower packet id.
+    #[test]
+    fn gate_queue_pressure_breaks_a_tie_by_the_original_of_a_moved_request() {
+        use boss_jobs::{gate_move, yard::QueuedGate};
+        use serde_json::json;
+        use uuid::Uuid;
+        let [first, peer] = [1, 2].map(Uuid::from_u128);
+        let next = gate_move::successor_of(first);
+        assert!(next > peer);
+        let run = |id: Uuid, submitter: &str, source: Value| {
+            let submission = json!({
+                "contract_version": 1, "command": Uuid::from_u128(9),
+                "submitted_by": submitter, "supervisor": gate_move::SUPERVISOR,
+                "intent": {"contract_version": 1, "packet": id, "namespace": "boss-dev",
+                    "name": "gate-x", "head": "0".repeat(40), "mode": "--auto",
+                    "file_id": "f", "sha256": "0".repeat(64), "size_bytes": 1},
+                "source": source,
+            });
+            json!({"id": id, "metadata": {"branch": "fix/a", "gate_submission": submission,
+                "_immutable_metadata": {"gate_submission": submission}}})
+        };
+        let moved = json!({"branch": "fix/a", gate_move::KEY: {
+            "contract_version": 1, "from": first, "from_node": "w-1",
+            "to": next, "to_node": "w-4", "accepted_at": "2026-12-14T19:17:00Z"}});
+        let plain = json!({"branch": "fix/a"});
+        let peers = run(peer, "agent-test", plain.clone());
+        for (row, id) in [
+            (run(first, "agent-test", plain), first),
+            (run(next, gate_move::SUPERVISOR, moved), next),
+        ] {
+            let place = |packet: Uuid, position| QueuedGate {
+                branch: "fix/a".into(),
+                packet_id: packet.to_string(),
+                next_owner: None,
+                queued_at: String::new(),
+                position,
+                waiting_seconds: Some(3600),
+                estimated_wait_seconds: None,
+                train: None,
+            };
+            let yard = [place(peer, 1), place(id, 2)];
+            let now = chrono::DateTime::UNIX_EPOCH;
+            let rows = [&peers, &row];
+            let lines = super::queued_lane(&rows, &[], Some(&yard), &[], now, Some(120), true);
+            assert!(
+                lines[0].contains(&format!("oldest waiter {id} at 3600s")),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
     #[test]
     fn gate_queue_pressure_distinguishes_empty_scoped_and_incomplete_reads() {
         use boss_jobs::yard::QueuedGate;
@@ -5005,7 +5082,7 @@ mod tests {
         for (seconds, at_or_past_bound) in [(7199, false), (7200, true), (7201, true)] {
             gate.waiting_seconds = Some(seconds);
             assert_eq!(
-                gate_queue_age(Some(&[&gate]), Some(120)),
+                gate_queue_age(Some(&[(&gate, "gate".into())]), Some(120)),
                 GateQueueAge::Measured {
                     packet: "gate",
                     seconds,
@@ -5014,12 +5091,18 @@ mod tests {
                 }
             );
         }
-        assert_eq!(gate_queue_age(Some(&[&gate]), None), GateQueueAge::Unread);
+        assert_eq!(
+            gate_queue_age(Some(&[(&gate, "gate".into())]), None),
+            GateQueueAge::Unread
+        );
         let aged = gate.clone();
         for seconds in [None, Some(-1)] {
             gate.waiting_seconds = seconds;
             assert_eq!(
-                gate_queue_age(Some(&[&aged, &gate]), Some(120)),
+                gate_queue_age(
+                    Some(&[(&aged, "gate".into()), (&gate, "gate".into())]),
+                    Some(120)
+                ),
                 GateQueueAge::Unread
             );
         }
@@ -6035,6 +6118,18 @@ mod tests {
             ),
         ];
         let tally = rebased_flakes(&runs);
+        // A measurement between the two is no gate of the change.
+        let mut measured = runs.clone();
+        measured.push({
+            let mut m = dock_run("", "fix/v", "m", "", "green", &[]);
+            m["metadata"] = crate::gate::measurement::accepted(
+                "feat/experiments-page-shows-what-decides-trust",
+                &"a".repeat(40),
+            );
+            m["metadata"]["opened_at"] = json!("2026-09-27T22:55:00Z");
+            m
+        });
+        assert_eq!(rebased_flakes(&measured), tally, "a measurement between");
         assert_eq!(
             tally,
             BTreeMap::from([("web-suite".to_string(), 1usize)]),
@@ -6134,6 +6229,23 @@ mod tests {
     /// SLOT lane identically to a run waiting its turn — "since
     /// <stamp>", indefinitely. The report must name the packet, how long
     /// nobody has held it, and the recovery that keeps the park intent.
+    #[test]
+    fn a_stale_filing_is_reported_without_legacy_relaunch_advice() {
+        let now = boss_clock_client::wall_now();
+        let row = serde_json::json!({"id": "gate-one", "status": "open",
+        "opened_at": "2000-01-01T00:00:00Z", "metadata": {
+            "gate_filing_pending": true, "branch": "fix/x",
+            "queued_at": "2000-01-01T00:00:00Z", "queue_heartbeat_at": "2000-01-01T00:00:00Z"
+        }});
+        let all = unsubmitted_filing_report(&row, now).unwrap();
+        assert!(abandoned_places(&[row], now, crate::gate::QUEUE_PLACE_TTL_SECS).is_empty());
+        assert!(
+            all.contains("boss gate --withdraw gate-one --reason"),
+            "{all}"
+        );
+        assert!(!all.contains("--rebase"), "{all}");
+    }
+
     #[test]
     fn an_abandoned_place_is_reported_as_troubled_with_its_recovery() {
         let lines = abandoned_report(
@@ -8190,6 +8302,7 @@ mod tests {
                     machines: Vec::new(),
                     places: Vec::new(),
                     undeclared: None,
+                    plan: None,
                 }
             };
         let map = Regions {

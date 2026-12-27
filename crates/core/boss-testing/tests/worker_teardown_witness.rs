@@ -1,4 +1,8 @@
 //! The fixed reader is exercised only through its bounded Kubernetes port.
+use std::path::Path;
+
+use boss_jobs::pools::{PoolKind, load_pools};
+
 #[test]
 fn the_worker_teardown_reader_requires_complete_uid_inventories_and_controls() {
     let out = std::process::Command::new("python3")
@@ -21,6 +25,17 @@ fn the_worker_teardown_reader_requires_complete_uid_inventories_and_controls() {
 #[test]
 fn stock_pool_identity_activation_is_explicitly_unenforced_until_its_own_car() {
     let root = boss_testing::repo_root();
+    assert_eq!(
+        stocks_with_unpaid_identity_activation(&root, &root.join("infra/platform/pools")),
+        [
+            "disk:build-cache",
+            "disk:ci-workspaces",
+            "disk:registry-blobs"
+        ]
+    );
+}
+
+fn stocks_with_unpaid_identity_activation(root: &Path, bundle: &Path) -> Vec<String> {
     // A004651: UNENFORCED — pools still declare v1 reclaimers; flipped by
     // the activation car. Do not add this debt as a field on a v1 bundle
     // row: that would itself change the declaration the boot seed reads.
@@ -30,59 +45,80 @@ fn stock_pool_identity_activation_is_explicitly_unenforced_until_its_own_car() {
     // `reclaimer` and every activation key below unchanged. The activation
     // car bumps each again.
     let mut staged = Vec::new();
-    for entry in std::fs::read_dir(root.join("infra/platform/pools")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+    for pool in load_pools(bundle).unwrap() {
+        // The loader validates provider_grant against the credits: prefix
+        // and refuses local reclaimers on those grants. Their provider,
+        // not the worker teardown protocol, renews them (a371f094).
+        if pool.kind != PoolKind::Stock || pool.provider_grant.is_some() {
             continue;
         }
-        let value: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        for row in value["pool"].as_array().unwrap() {
-            if row["kind"].as_str() != Some("stock") {
-                continue;
-            }
-            let name = row["name"].as_str().unwrap();
-            let program = row["reclaimer"].as_str().unwrap();
-            // disk:ci-workspaces is at v4 without the activation: v3 added
-            // only `station = "forge-ci"` (backlog c9b9bacc), a label that
-            // changes no reservation and no reclaimer authority, and v4 adds
-            // `reclaimer_kind` (backlog 5ece507d) over it. The other stocks
-            // are at v2, which added only `reclaimer_kind`. One more version
-            // each (v5, v3) adds only `capacity_from` (backlog 84f570a1),
-            // prose saying where the capacity comes from, which changes no
-            // reservation and no reclaimer authority. The activation keys
-            // below stay absent.
-            let unpaid = if name == "disk:ci-workspaces" { 5 } else { 3 };
-            assert_eq!(
-                row["version"].as_integer(),
-                Some(unpaid),
-                "{name}: activation is unpaid"
-            );
+        let name = pool.name;
+        let program = pool
+            .reclaimer
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name}: local stock must name a reclaimer"));
+        // disk:ci-workspaces is at v4 without the activation: v3 added
+        // only `station = "forge-ci"` (backlog c9b9bacc), a label that
+        // changes no reservation and no reclaimer authority, and v4 adds
+        // `reclaimer_kind` (backlog 5ece507d) over it. The other stocks
+        // are at v2, which added only `reclaimer_kind`. One more version
+        // each (v5, v3) adds only `capacity_from` (backlog 84f570a1),
+        // prose saying where the capacity comes from, which changes no
+        // reservation and no reclaimer authority. The activation keys
+        // below stay absent.
+        let unpaid = if name == "disk:ci-workspaces" { 5 } else { 3 };
+        assert_eq!(pool.version, unpaid, "{name}: activation is unpaid");
+        assert!(
+            program.starts_with("infra/"),
+            "{name}: do not silently change old authority"
+        );
+        assert!(
+            root.join(program).is_file(),
+            "{name}: missing program {program}"
+        );
+        for (key, field) in [
+            ("program", pool.program),
+            ("return_verifier", pool.return_verifier),
+            ("identity_pin_unenforced", pool.identity_pin_unenforced),
+        ] {
             assert!(
-                program.starts_with("infra/"),
-                "{name}: do not silently change old authority"
+                field.is_none(),
+                "{name}: no boot-seeded row change in 2c: {key}"
             );
-            assert!(
-                root.join(program).is_file(),
-                "{name}: missing program {program}"
-            );
-            for key in ["program", "return_verifier", "identity_pin_unenforced"] {
-                assert!(
-                    row.get(key).is_none(),
-                    "{name}: no boot-seeded row change in 2c: {key}"
-                );
-            }
-            staged.push(name.to_owned());
         }
+        staged.push(name);
     }
     staged.sort();
-    assert_eq!(
-        staged,
-        vec![
-            "disk:build-cache",
-            "disk:ci-workspaces",
-            "disk:registry-blobs"
-        ]
-    );
+    staged
+}
+
+#[test]
+fn provider_credit_has_no_local_teardown_obligation() {
+    let root = boss_testing::repo_root();
+    let bundle =
+        boss_testing::scratch_dir("worker-teardown-credit").join("credits+example+agent.toml");
+    std::fs::write(
+        &bundle,
+        r#"
+[[pool]]
+name = "credits:example:agent"
+version = 1
+status = "active"
+unit = "USD"
+kind = "stock"
+shape = "stock"
+capacity = { state = "configured", amount = 10 }
+
+[pool.provider_grant]
+account = "account:example:agent"
+basis = "test plan credit"
+granted_at = "2026-12-18T00:00:00Z"
+expires_at = "2027-01-18T00:00:00Z"
+evidence = "test provider observation"
+"#,
+    )
+    .unwrap();
+    assert!(stocks_with_unpaid_identity_activation(&root, &bundle).is_empty());
 }
 
 #[test]

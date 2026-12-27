@@ -620,6 +620,10 @@ fn build_router_with_pool(
             "/api/stations/{*rest}",
             axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
         )
+        .route(
+            "/api/factory-seats/{*rest}",
+            axum::routing::any(|s, r| proxy::handle(s, r, &proxy::JOBS)),
+        )
         // The live pools door (backlog f399458f): resource pool rows,
         // their lineage, the lint and the publish, served on the jobs
         // upstream beside stations. Auth-gated like stations and
@@ -1635,6 +1639,8 @@ mod routing_tests {
             // the door until train #12 — the reason this list exists.
             "/api/stations",
             "/api/stations/loading-dock/queue",
+            "/api/factory-seats/drafts/1/aabb",
+            "/api/factory-seats/published",
             // The live pools door (backlog f399458f ask 1) shipped on the
             // jobs upstream with no route here, so the website approval
             // of a pool row (ask 2) had nothing to read it through: the
@@ -2102,6 +2108,67 @@ fetch(`/api/${service}/items`);
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
             assert!(!body.contains(MISS));
         }
+    }
+
+    /// A browser follows what a running agent says (feedback a4e440f3,
+    /// design 5763e2ca) and can say nothing in its place. Each line must
+    /// reach it as it is said: the upstream here sends one and then
+    /// never ends, so a door that waited for the whole answer would hang.
+    #[tokio::test]
+    async fn a_runs_lines_stream_through_and_none_is_taken_from_a_browser() {
+        use futures::StreamExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = axum::Router::new().fallback(|request: Request<Body>| async move {
+            let from = request.headers()["last-event-id"].to_str().unwrap();
+            let line = format!("{} after {from}", request.uri().path());
+            let open = futures::stream::iter([Ok::<_, std::io::Error>(line)])
+                .chain(futures::stream::pending());
+            Body::from_stream(open)
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await });
+        let state = Arc::new(AppState {
+            session_key: vec![0; 32],
+            proxy_client: reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
+                .build()
+                .unwrap(),
+            perf: Arc::new(PerfCollector::new()),
+            machine_token: Default::default(),
+            machine: boss_gateway::machine_client::MachineClient::unstamped(
+                reqwest::Client::builder(),
+            )
+            .unwrap(),
+        });
+        let app = build_router(None, &public_reads::PublicReads::none()).with_state(state);
+        let cookie = boss_gateway::session::Session::new("emp-david", 60).encode(&[0; 32]);
+        let ask = |method: &str, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("boss_session={cookie}"))
+                .header("last-event-id", "7")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let path = "/api/agent-runs/edc7b4e9-dc78-4bcb-a1f8-875d919d98ba/stream";
+        let response = app.clone().oneshot(ask("GET", path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), body.next())
+            .await
+            .expect("the line waited for the end of the answer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first[..], format!("{path} after 7").as_bytes());
+
+        let send = path.replace("/stream", "/progress");
+        let response = app.oneshot(ask("POST", &send)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let (status, _) = get(self::app(), path).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no session, no lines");
+        server.abort();
     }
 
     #[tokio::test]

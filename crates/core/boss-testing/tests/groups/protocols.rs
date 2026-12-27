@@ -78,8 +78,6 @@ mod migrations_declare_schema_only_sh;
 mod native_evidence;
 #[path = "../no_employee_id_literal_sh.rs"]
 mod no_employee_id_literal_sh;
-#[path = "../nothing_starts_a_step_by_put.rs"]
-mod nothing_starts_a_step_by_put;
 #[path = "../policy_insert_wallclock.rs"]
 mod policy_insert_wallclock;
 #[path = "../priority_is_read_through_its_reader_sh.rs"]

@@ -547,7 +547,7 @@ async fn post_inventory_movement(
     // `payload` already carries source_table/source_id/happened_on
     // (folded in above) — recorded verbatim so the event matches the
     // live fact byte-for-byte (modulo the stamp's envelope keys,
-    // which rebuild_facts::strip_envelope removes on the way back
+    // which boss_core::publisher::strip_envelope removes on the way back
     // in). The old post-commit-crash window (fact committed, emit
     // lost) is closed structurally.
     if recorded.inserted {
@@ -623,6 +623,22 @@ pub(super) async fn post_logged_event_handler(
         Err(e @ crate::error::LedgerError::LockedPeriod { .. }) => {
             (StatusCode::CONFLICT, e.to_string()).into_response()
         }
+        Err(e) => ledger_err(e),
+    }
+}
+
+/// `POST /api/ledger/financial-facts/would-post` (design a62c9eac D1,
+/// backlog 4aac7fa7): what the live path would do with this event, and
+/// nothing written. A POST only because the event rides in a body; the
+/// `ledger` read grant admits. 200 carries the entries it would write and
+/// the refusals it would give, so a refusal is an answer. Any other status
+/// is a check that was not made.
+pub(super) async fn would_post_handler(
+    State(state): State<Arc<LedgerApiState>>,
+    Json(event): Json<boss_core::event::Event>,
+) -> Response {
+    match crate::would_post::would_post(&state.pool, &event).await {
+        Ok(answer) => Json(answer).into_response(),
         Err(e) => ledger_err(e),
     }
 }

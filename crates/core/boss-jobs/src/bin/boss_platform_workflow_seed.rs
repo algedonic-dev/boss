@@ -371,6 +371,8 @@ async fn main() -> Result<()> {
     // beside the live rows, which no file here holds.
     let mut failures = validate_pool_stations(declared_pools, declared_stations);
     failures.extend(boss_jobs::pools::validate_account_draws(declared_pools));
+    // A provider's credit names an account declared here (ba92070d Q1).
+    failures.extend(boss_jobs::pools::validate_provider_grants(declared_pools));
     if !failures.is_empty() {
         anyhow::bail!(
             "pool row lint failed before any publish:\n{}",

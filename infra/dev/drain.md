@@ -95,9 +95,11 @@ Start with the [one-coordinator rule](../platform/documents/coordinator-rules.md
 ## 3. Order: alarms, David, urgent, then oldest
 
 Work in this order. First, alarms: every open alarm is resolved, or
-carries a plan and an ETA on its packet. Next, David's own requests.
-Then urgent work: OUTRANKS REGULAR ORDER in `boss orient`. Then
-everything else, oldest first. `boss dispatch` enforces urgent-first
+carries a plan and an ETA on its packet: `owner`, `plan_of_action` and
+`eta_utc`, with `alarm_region` naming the station on the alarms board it
+answers for, such as `gates`. Next, David's own requests. Then urgent
+work: OUTRANKS REGULAR ORDER in `boss orient`. Then everything else,
+oldest first. `boss dispatch` enforces urgent-first
 itself. It refuses a standard step while you hold ready urgent work,
 and names that work. That refusal is a refusal like any other (section
 7). Never pass `--force-standard` to get past it.

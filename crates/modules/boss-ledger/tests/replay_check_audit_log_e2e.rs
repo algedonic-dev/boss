@@ -104,7 +104,7 @@ async fn deep_check_passes_when_audit_event_carries_publisher_envelope() {
     // publisher envelope (`EventStamp`) stamps `_actor`
     // (always) and `_simulated` (sim runs) onto EVERY event payload; the
     // live in-tx fact never carries them. `rebuild_facts` must strip those
-    // envelope keys (see `rebuild_facts::strip_envelope`) so the rebuilt
+    // envelope keys (see `boss_core::publisher::strip_envelope`) so the rebuilt
     // fact is byte-identical to the live one. Without the strip this is a
     // guaranteed `FactDivergence::Mismatch` — and the shipped entry-level
     // replay-check never catches it (posting rules ignore the extra keys).
@@ -139,19 +139,45 @@ async fn deep_check_passes_when_audit_event_carries_publisher_envelope() {
     .await
     .unwrap();
 
-    // Audit event: the SAME domain payload PLUS the publisher's envelope,
-    // exactly as it lands in `audit_log` in production.
-    let mut enveloped = domain.clone();
-    enveloped["_actor"] = serde_json::json!("sim:workforce");
-    enveloped["_simulated"] = serde_json::json!(true);
-    insert_audit_event(
-        &db,
-        "commerce.invoice.created",
-        "2026-08-12T12:00:00Z".parse().unwrap(),
-        "commerce",
-        &enveloped,
+    // A live fact posted from the log before the rebuild learned a key
+    // holds that key (backlog 95381528). The two still say one thing.
+    let mut tagged = domain.clone();
+    tagged["id"] = serde_json::json!("inv-ENV-2");
+    let mut tagged_fact = tagged.clone();
+    tagged_fact["_partition"] = serde_json::json!("simulated");
+    sqlx::query(
+        "INSERT INTO financial_facts (id, kind, happened_on, payload, source_table, source_id, created_by) \
+         VALUES ($1, 'finance.invoice.issued', '2026-08-12', $2, 'invoices', 'inv-ENV-2', 'commerce')",
     )
-    .await;
+    .bind(boss_ledger::deterministic_fact_id(
+        "finance.invoice.issued",
+        "invoices",
+        "inv-ENV-2",
+    ))
+    .bind(&tagged_fact)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Audit events: the SAME domain payloads PLUS the publisher's envelope,
+    // stamped by the publisher's own functions.
+    for payload in [domain, tagged] {
+        let enveloped = boss_core::publisher::inject_partition(
+            boss_core::publisher::inject_actor(
+                payload,
+                &boss_core::actor::ActorId::Automation("sim".into()),
+            ),
+            boss_core::partition::Partition::Simulated,
+        );
+        insert_audit_event(
+            &db,
+            "commerce.invoice.created",
+            "2026-08-12T12:00:00Z".parse().unwrap(),
+            "commerce",
+            &enveloped,
+        )
+        .await;
+    }
 
     let report = replay_check_from_audit_log(&db.pool).await.unwrap();
 

@@ -15,6 +15,10 @@ spec = importlib.util.spec_from_file_location('collector', Path(__file__).with_n
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
+@contextlib.contextmanager
+def clocked(clock, pause):
+    with patch.object(module.time,'sleep',pause),patch.object(module.time,'monotonic',lambda:clock[0]):yield
+
 class Collector(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -168,5 +172,87 @@ print('fixed-public-trust; hostname-required; session-keylogging-disabled')
             self.assertNotIn('SECRET',str(result))
             self.assertLessEqual(calls.count('collect'),1)
             if fault in identity or fault in ('extra','schema'):self.assertEqual(opened,[])
+
+    def test_only_the_exact_no_plan_yet_answer_is_asked_again_and_nothing_private_is_read_before_it_ends(self):
+        identity={'run':'a','nonce':'b','pod_uid':'c','workspace_uid':'d'}
+        waiting={**identity,'schema':1,'status':module.PLAN_NOT_WRITTEN}
+        clock=[0.0];calls=[];opened=[]
+        def pause(seconds):self.assertEqual(seconds,module.PLAN_PAUSE);clock[0]+=seconds
+        def transport(phase,body):
+            calls.append(phase)
+            if phase=='collect':return {**identity,'schema':1,'status':'retained','sha256':hashlib.sha256(body).hexdigest(),'bytes':len(body)}
+            if calls.count('authorize')<4:
+                self.assertEqual(opened,[],'the login was read before the plan was there')
+                return dict(waiting)
+            return {**identity,'schema':1,'status':'authorized'}
+        with clocked(clock,pause):result=module.collect(identity,transport,lambda:opened.append(True) or b'private')
+        self.assertEqual(result['status'],'complete')
+        self.assertEqual(calls,['authorize']*4+['collect'])
+        self.assertEqual(clock[0],3*module.PLAN_PAUSE)
+
+    def test_a_refusal_a_malformed_or_a_lost_answer_is_never_asked_again(self):
+        identity={'run':'a','nonce':'b','pod_uid':'c','workspace_uid':'d'}
+        waiting={**identity,'schema':1,'status':module.PLAN_NOT_WRITTEN}
+        faults={'refused':{'schema':1,'status':'refused'},'bare':{'schema':1,'status':module.PLAN_NOT_WRITTEN},
+                'boolean-schema':{**waiting,'schema':True},'extra':{**waiting,'provider':'SECRET'},
+                'another-run':{**waiting,'run':'replacement'},'another-nonce':{**waiting,'nonce':'replacement'},
+                'text':module.PLAN_NOT_WRITTEN,'nothing':None,'list':[waiting],
+                'lost':TimeoutError('SECRET'),'status':ValueError('collection-refused')}
+        for first in (0,2):
+            for name,fault in faults.items():
+                clock=[0.0];calls=[];opened=[]
+                def pause(seconds):clock[0]+=seconds
+                def transport(phase,body):
+                    calls.append(phase)
+                    if len(calls)<=first:return dict(waiting)
+                    if isinstance(fault,Exception):raise fault
+                    return fault
+                with clocked(clock,pause):result=module.collect(identity,transport,lambda:opened.append(True) or b'private')
+                self.assertEqual((calls,opened),(['authorize']*(first+1),[]),name)
+                self.assertEqual(result,{**identity,'schema':1,'status':'incomplete','code':'collection-unconfirmed'},name)
+
+    def test_no_plan_yet_after_the_login_was_sent_is_a_failure_and_never_sent_again(self):
+        identity={'run':'a','nonce':'b','pod_uid':'c','workspace_uid':'d'}
+        calls=[];paused=[]
+        def transport(phase,body):
+            calls.append(phase)
+            return {**identity,'schema':1,'status':'authorized' if phase=='authorize' else module.PLAN_NOT_WRITTEN}
+        with clocked([0.0],paused.append):result=module.collect(identity,transport,lambda:b'private')
+        self.assertEqual((calls,paused),(['authorize','collect'],[]))
+        self.assertEqual(result['code'],'collection-unconfirmed')
+
+    def test_the_wait_for_a_plan_ends_at_its_bound_and_names_the_plan(self):
+        identity={key:str(module.uuid.UUID(int=n+1)) for n,key in enumerate(sorted(module.IDENTITY_KEYS))}
+        clock=[1000.0];calls=[]
+        class Broker:
+            def __init__(self,*_):pass
+            def __call__(self,phase,body):
+                calls.append(phase);clock[0]+=2
+                return {**identity,'schema':1,'status':module.PLAN_NOT_WRITTEN}
+        def pause(seconds):clock[0]+=seconds
+        output=io.StringIO();errors=io.StringIO()
+        environment={'BOSS_COLLECTION_'+key.upper():value for key,value in identity.items()}
+        contract=Path(__file__).with_name('private-collector-contract.json')
+        with contextlib.redirect_stdout(output),contextlib.redirect_stderr(errors),patch.dict(os.environ,environment,clear=True),\
+                patch.object(module,'CONTRACT',contract),patch.object(module,'projection',return_value=(b'SECRET TOKEN',b'ca')),\
+                patch.object(module,'FixedTransport',Broker),patch.object(module,'private_cache',side_effect=AssertionError),\
+                clocked(clock,pause):
+            self.assertEqual(module.main(),75)
+        self.assertEqual(errors.getvalue(),'')
+        self.assertEqual(output.getvalue().count('\n'),1)
+        self.assertEqual(module.json.loads(output.getvalue()),{**identity,'schema':1,'status':'incomplete','code':'collection-plan-not-written'})
+        self.assertEqual(set(calls),{'authorize'})
+        self.assertGreater(len(calls),2)
+        # No ask starts after the bound, and the job's own deadline still
+        # holds one whole authorize and one whole collect after the last.
+        self.assertLessEqual(clock[0]-1000,module.PLAN_WAIT+2)
+        deadline=module.json.loads(contract.read_bytes())['deadline_seconds']
+        self.assertLessEqual(module.PLAN_WAIT+2*module.CALL_SECONDS,deadline)
+
+    def test_the_no_plan_yet_word_is_the_brokers_own(self):
+        broker=Path(__file__).resolve().parents[2]/'crates/orchestrators/boss-dispatcher-handlers/src/launch_controller/managed_cache/collection.rs'
+        word=re.search(r'const PLAN_NOT_WRITTEN: &str = "([a-z-]+)";',broker.read_text())
+        self.assertIsNotNone(word,'name the broker word when its representation changes')
+        self.assertEqual(module.PLAN_NOT_WRITTEN,word.group(1))
 
 if __name__=='__main__':unittest.main()

@@ -44,7 +44,8 @@
 //!     for the nominations it named inside the rule's `refile_hours`
 //!     (`alarm_item::answered`, backlog e83a95c6); a changed set, or a
 //!     passed bound, files again.
-//!   - only actionable nominations count: structured STEP waiting_on
+//!   - only actionable nominations count: outcomes and steps declared
+//!     human-only never count. Structured STEP waiting_on
 //!     {on,id,since,why} skips a registered person or eligible open packet
 //!     inside the declared wait bound from an immutable server observation.
 //!     Rewrites, self-packets and work-sessions never suppress. Versions
@@ -327,7 +328,11 @@ pub fn nominations(rows: &[Json], actor: &Actor, b: &Bounds) -> Vec<Nomination> 
             let priority = boss_core::priority::spelt(&r["priority"])?;
             let step = r.get("step")?;
             let assignee = text(step, "assignee_id");
-            if text(step, "status") != "ready" || !actor.spellings.contains(assignee) {
+            if text(step, "status") != "ready"
+                || !actor.spellings.contains(assignee)
+                || text(step, "kind") == "outcome"
+                || boss_jobs::human_only::declared(&step["metadata"])
+            {
                 return None;
             }
             let nomination = step
@@ -582,7 +587,7 @@ pub fn alarm_body(i: &Idle, owner: &str, now: DateTime<Utc>, rule: &str) -> Json
         ),
         "subject": {"subject_kind": "custom", "id": i.actor},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -1975,7 +1980,7 @@ mod tests {
             ],
             "the note first, so the lowering's guard reads the hold it lowers for"
         );
-        assert_eq!(sent[1].1["priority"], "scheduled");
+        assert_eq!(sent[1].1["priority"], 100);
         assert_eq!(sent[1].1["expected"]["priority"], 800);
         landed(&mut record.alarms[0], &sent);
 
@@ -1997,7 +2002,7 @@ mod tests {
             .find(|(p, _)| p == "PUT /api/jobs/idle-alarm/priority")
             .unwrap_or_else(|| panic!("a relapse restores the priority: {sent:?}"));
         assert_eq!(restored.1["priority"], 800);
-        assert_eq!(restored.1["expected"]["priority"], "scheduled");
+        assert_eq!(restored.1["expected"]["priority"], 100);
         assert!(sent.iter().all(|(p, _)| p != "POST /api/jobs"));
     }
 
@@ -2049,7 +2054,7 @@ mod tests {
         record.alarms = vec![idle_alarm()];
         let sent = tick(&record, "2026-10-19T15:00:00Z").await;
         landed(&mut record.alarms[0], &sent);
-        assert_eq!(record.alarms[0]["priority"], "scheduled");
+        assert_eq!(record.alarms[0]["priority"], 100);
 
         record.queue = measured_queue();
         claude_is_idle_too(&mut record);
@@ -2059,7 +2064,7 @@ mod tests {
         assert!(filed_for(&stub, "agent-claude"), "{:?}", stub.sent());
         landed(&mut record.alarms[0], &stub.sent());
         assert!(record.alarms[0]["metadata"].get("recovered_at").is_none());
-        assert_eq!(record.alarms[0]["priority"], "scheduled");
+        assert_eq!(record.alarms[0]["priority"], 100);
 
         let sent = tick(&record, "2026-10-20T16:05:00Z").await;
         let restored = sent
@@ -2130,7 +2135,7 @@ mod tests {
         let sent = tick(&record, "2026-10-19T15:00:00Z").await;
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, "PUT /api/jobs/idle-alarm/priority");
-        assert_eq!(sent[0].1["priority"], "scheduled");
+        assert_eq!(sent[0].1["priority"], 100);
         landed(&mut record.alarms[0], &sent);
 
         record.alarms[0]["steps"][0]["status"] = json!("active");
@@ -2712,7 +2717,7 @@ mod tests {
         let (when, body) = &filed[0];
         assert_eq!(when, "2026-10-19T13:25:00Z", "first tick past 12:52Z + 30m");
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         assert!(
             body.get("assignee_id").is_none(),
@@ -2792,6 +2797,33 @@ mod tests {
             r["step"]["status"] = json!("active");
         }
         assert!(tick(&record, "2026-10-19T13:40:00Z").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_assigned_maintenance_outcome_or_human_only_act_is_not_idle_work() {
+        let mut record = Record::measured();
+        let nomination = Some("2026-10-18T20:30:00Z");
+        let mut aborted = queue_row("maintenance", "urgent", "aborted", "ready", nomination);
+        aborted["workflow"] = json!("node-maintenance-window");
+        aborted["step"]["kind"] = json!("outcome");
+        aborted["step"]["metadata"]["outcome_kind"] = json!("withdrawn");
+        let mut hands_on = queue_row("maintenance", "urgent", "hands-on", "ready", nomination);
+        hands_on["workflow"] = json!("node-maintenance-window");
+        hands_on["step"]["kind"] = json!("task");
+        hands_on["step"]["metadata"]["human_only"] = json!(true);
+        record.queue = vec![aborted, hands_on];
+        let now = "2026-10-19T13:40:00Z";
+        assert!(tick(&record, now).await.is_empty());
+
+        let mut build = queue_row("buildable", "urgent", "build", "ready", nomination);
+        build["step"]["kind"] = json!("task");
+        build["step"]["metadata"]["human_only"] = json!(false);
+        record.queue.push(build);
+        let sent = tick(&record, now).await;
+        assert_eq!(sent[0].0, "POST /api/jobs");
+        let held = sent[0].1["metadata"]["nominations"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0]["packet"], "buildable");
     }
 
     /// A run that moved inside the bound holds it, even when it is not

@@ -3,12 +3,18 @@
 use super::*;
 use boss_jobs::conditional_metadata::{Command, Receipt};
 use boss_jobs::gate_reservation as model;
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 mod attempt;
 pub(super) mod bay;
+/// The gates station's capacity, under the taxonomy's word, for the
+/// callers written in it (docs/design/factory-taxonomy-v2.md).
+use bay as capacity;
 mod disk_floor;
+mod host_move;
+mod host_queue;
 #[cfg(test)]
 mod identity_tests;
 pub(super) mod line_order;
@@ -337,6 +343,14 @@ pub(super) async fn prepare(
 pub(super) async fn capability(http: &crate::machine_http::MachineClient) -> Result<()> {
     capability_on(&Doors::live(http)?).await
 }
+
+pub(super) async fn require_filing_protocol(
+    http: &crate::machine_http::MachineClient,
+    row: &Value,
+) -> Result<()> {
+    require_protocol(&Doors::live(http)?, row).await
+}
+
 pub(super) async fn renew(
     http: &crate::machine_http::MachineClient,
     packet: &str,
@@ -471,6 +485,60 @@ struct NativeCensus {
     artifact: crate::attach::Attached,
 }
 
+#[derive(Serialize)]
+struct CensusTarget<'a> {
+    namespace: &'a str,
+    selector: &'a str,
+    packet: &'a str,
+}
+
+#[derive(Serialize)]
+struct CensusRecord<'a, T> {
+    operation: &'static str,
+    #[serde(flatten)]
+    target: &'a CensusTarget<'a>,
+    status: Option<i32>,
+    stdout: T,
+    stderr: &'a [u8],
+}
+
+/// Serialize directly into the artifact budget, including the record overhead.
+/// Byte slices keep their historical JSON number array without a Value per byte.
+fn census_json_within(value: &impl Serialize, cap: usize) -> Result<Option<Vec<u8>>> {
+    #[derive(Default)]
+    struct ArtifactBuffer {
+        bytes: Vec<u8>,
+        cap: usize,
+        overflow: bool,
+    }
+    impl std::io::Write for ArtifactBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.cap - self.bytes.len() {
+                self.overflow = true;
+                return Err(std::io::Error::other(
+                    "census artifact exceeds its byte bound",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = ArtifactBuffer {
+        cap,
+        ..ArtifactBuffer::default()
+    };
+    let result = serde_json::to_writer(&mut buffer, value);
+    if buffer.overflow {
+        return Ok(None);
+    }
+    result?;
+    Ok(Some(buffer.bytes))
+}
+
 /// A read of the system of record as a RECORD keeps it: which read, and
 /// the size and SHA-256 of its exact reply — never the reply itself.
 ///
@@ -501,31 +569,138 @@ fn read_digest(operation: &str, reply: &Value) -> Value {
 /// 2,097,152-byte upload bound, so retaining it whole failed every
 /// resident pass before admission (backlog e1943ef0, gate-run dec70bf9).
 /// The whole reply is named by its size and digest beside this.
-fn census_projection(list: &Value) -> Value {
-    let items: Vec<Value> = list
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|job| {
-                    let keep = |key: &str| {
-                        job.pointer(&format!("/metadata/{key}"))
-                            .cloned()
-                            .unwrap_or(Value::Null)
-                    };
-                    json!({"apiVersion":job.get("apiVersion"),"kind":job.get("kind"),
-                        "metadata":{"name":keep("name"),"namespace":keep("namespace"),
-                            "uid":keep("uid"),"resourceVersion":keep("resourceVersion"),
-                            "creationTimestamp":keep("creationTimestamp"),
-                            "deletionTimestamp":keep("deletionTimestamp"),"labels":keep("labels")},
-                        "status":job.get("status")})
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({"apiVersion":list.get("apiVersion"),"kind":list.get("kind"),
-        "metadata":list.get("metadata"),"items":items})
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CensusProjection<'a> {
+    api_version: Option<&'a Value>,
+    kind: Option<&'a Value>,
+    metadata: Option<&'a Value>,
+    items: CensusItems<'a>,
+}
+
+struct CensusItems<'a>(&'a [Value]);
+
+impl Serialize for CensusItems<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct JobMetadata<'a> {
+            name: Option<&'a Value>,
+            namespace: Option<&'a Value>,
+            uid: Option<&'a Value>,
+            resource_version: Option<&'a Value>,
+            creation_timestamp: Option<&'a Value>,
+            deletion_timestamp: Option<&'a Value>,
+            labels: Option<&'a Value>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Job<'a> {
+            api_version: Option<&'a Value>,
+            kind: Option<&'a Value>,
+            metadata: JobMetadata<'a>,
+            status: Option<&'a Value>,
+        }
+        let mut items = serializer.serialize_seq(Some(self.0.len()))?;
+        for job in self.0 {
+            let metadata = |key| job.get("metadata").and_then(|fields| fields.get(key));
+            items.serialize_element(&Job {
+                api_version: job.get("apiVersion"),
+                kind: job.get("kind"),
+                metadata: JobMetadata {
+                    name: metadata("name"),
+                    namespace: metadata("namespace"),
+                    uid: metadata("uid"),
+                    resource_version: metadata("resourceVersion"),
+                    creation_timestamp: metadata("creationTimestamp"),
+                    deletion_timestamp: metadata("deletionTimestamp"),
+                    labels: metadata("labels"),
+                },
+                status: job.get("status"),
+            })?;
+        }
+        items.end()
+    }
+}
+
+fn read_census(stdout: &[u8], namespace: &str) -> Result<Value> {
+    let list = serde_json::from_slice(stdout).context("native packet census is not JSON")?;
+    census_bound(&list, namespace)?;
+    Ok(list)
+}
+
+fn whole_census(
+    target: &CensusTarget<'_>,
+    output: &std::process::Output,
+    cap: usize,
+) -> Result<Option<Vec<u8>>> {
+    // Each raw byte would require at least one byte of JSON. Reject
+    // impossible whole artifacts before even starting the encoder.
+    if output.stdout.len().saturating_add(output.stderr.len()) > cap {
+        return Ok(None);
+    }
+    census_json_within(
+        &CensusRecord {
+            operation: "native-packet-census",
+            target,
+            status: output.status.code(),
+            stdout: output.stdout.as_slice(),
+            stderr: &output.stderr,
+        },
+        cap,
+    )
+}
+
+fn projected_census(
+    target: &CensusTarget<'_>,
+    output: &std::process::Output,
+    list: &Value,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Reduced<'a> {
+        whole_bytes: usize,
+        whole_sha256: String,
+        whole_not_retained: String,
+        projection: CensusProjection<'a>,
+    }
+    let items = list["items"]
+        .as_array()
+        .context("native packet census lacks its full items array")?;
+    let whole_bytes = output.stdout.len();
+    let whole_sha256 = hex::encode(Sha256::digest(&output.stdout));
+    census_json_within(
+        &CensusRecord {
+            operation: "native-packet-census",
+            target,
+            status: output.status.code(),
+            stderr: &output.stderr,
+            stdout: Reduced {
+                whole_bytes,
+                whole_not_retained: format!(
+                    "the whole reply exceeds the file store's bound; {}",
+                    crate::attach::limit_sentence()
+                ),
+                whole_sha256: whole_sha256.clone(),
+                projection: CensusProjection {
+                    api_version: list.get("apiVersion"),
+                    kind: list.get("kind"),
+                    metadata: list.get("metadata"),
+                    items: CensusItems(items),
+                },
+            },
+        },
+        cap,
+    )?
+    .with_context(|| {
+        format!(
+            "projected native packet census exceeds the {cap}-byte artifact bound. Reply {whole_bytes} bytes sha256 {whole_sha256} across {} Jobs",
+            items.len()
+        )
+    })
 }
 
 async fn native_census_on(
@@ -546,42 +721,54 @@ async fn native_census_on(
         "get",
         &format!("--raw={}?{}", url.path(), url.query().unwrap_or_default()),
     ]);
-    let observation = native_create(command, &[]).await;
-    let original = serde_json::to_vec(&json!({"operation":"native-packet-census-process",
-        "namespace":namespace,"selector":selector,"packet":packet,"outcome":observation}))?;
-    let (output, _) = match native_output(observation) {
+    let target = CensusTarget {
+        namespace,
+        selector,
+        packet,
+    };
+    let cap = crate::attach::largest_file() as usize;
+    let (output, _) = match completed_native_output(native_create(command, &[]).await) {
         Ok(output) => output,
-        Err(error) => {
+        Err(observation) => {
+            #[derive(Serialize)]
+            struct ProcessRecord<'a> {
+                operation: &'static str,
+                #[serde(flatten)]
+                target: &'a CensusTarget<'a>,
+                outcome: &'a NativeCreate,
+            }
+            let original = census_json_within(
+                &ProcessRecord {
+                    operation: "native-packet-census-process",
+                    target: &target,
+                    outcome: &observation,
+                },
+                cap,
+            )?
+            .with_context(|| {
+                format!("native packet census process outcome UNKNOWN and its observation exceeds the {cap}-byte artifact bound")
+            })?;
             let artifact = retain(http, packet, &original).await?;
-            return Err(error).with_context(|| {
-                format!(
-                    "whole census process observation {} sha256 {}",
-                    artifact.file_id, artifact.sha256
-                )
-            });
+            bail!(
+                "native packet census process outcome UNKNOWN. Whole census process observation {} sha256 {}",
+                artifact.file_id,
+                artifact.sha256
+            );
         }
     };
-    // The census is conserved WHOLE whenever the file store can hold it —
-    // every packet-scoped census can. Only a reply the store cannot take
-    // is retained as `census_projection` plus the whole reply's size and
-    // digest, and says so: before this, that case retained nothing and
-    // refused the pass (e1943ef0).
-    let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
-    let record = |stdout: Value| {
-        serde_json::to_vec(&json!({"operation":"native-packet-census",
-        "namespace":namespace,"selector":selector,"packet":packet,"status":output.status.code(),
-        "stdout":stdout,"stderr":output.stderr}))
+    let (bytes, parsed) = match whole_census(&target, &output, cap)? {
+        Some(bytes) => (bytes, None),
+        None if !output.status.success() => bail!(
+            "native packet census refused ({}). Its process output exceeds the {cap}-byte artifact bound",
+            output.status
+        ),
+        None => {
+            let list = read_census(&output.stdout, namespace).with_context(|| {
+                format!("native packet census exceeds the {cap}-byte whole artifact bound and cannot be projected")
+            })?;
+            (projected_census(&target, &output, &list, cap)?, Some(list))
+        }
     };
-    let mut bytes = record(json!(output.stdout))?;
-    if let Some(list) = &parsed
-        && bytes.len() as u64 > crate::attach::largest_file()
-    {
-        bytes = record(json!({"whole_bytes":output.stdout.len(),
-            "whole_sha256":hex::encode(Sha256::digest(&output.stdout)),
-            "whole_not_retained":format!("the whole reply exceeds the file store's bound; {}",
-                crate::attach::limit_sentence()),
-            "projection":census_projection(list)}))?;
-    }
     let artifact = retain(http, packet, &bytes).await?;
     if !output.status.success() {
         bail!(
@@ -589,8 +776,10 @@ async fn native_census_on(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let list: Value = parsed.context("native packet census is not JSON")?;
-    census_bound(&list, namespace)?;
+    let list = match parsed {
+        Some(list) => list,
+        None => read_census(&output.stdout, namespace)?,
+    };
     Ok(NativeCensus { list, artifact })
 }
 
@@ -1256,7 +1445,7 @@ async fn prepare_on(
     // amended 2026-12-10): these bytes are immutable from now on and the
     // bay is taken later against them, so the request carries its node
     // and its host's claim, and its bay is then one of that host's.
-    if let Some(host) = bay::choose_on(http, namespace, now).await? {
+    if let Some(host) = bay::choose_on(http, namespace, packet, now).await? {
         crate::gate::node_binding::bind(&mut desired, &host)?;
     }
     let name = job_name(packet)?;
@@ -1329,6 +1518,18 @@ async fn native_create(command: std::process::Command, bytes: &[u8]) -> NativeCr
 }
 
 fn native_output(observation: NativeCreate) -> Result<(std::process::Output, Option<String>)> {
+    match completed_native_output(observation) {
+        Ok(output) => Ok(output),
+        Err(original) => bail!(
+            "native process observation UNKNOWN: {}",
+            serde_json::to_string(&original)?
+        ),
+    }
+}
+
+fn completed_native_output(
+    observation: NativeCreate,
+) -> std::result::Result<(std::process::Output, Option<String>), Box<NativeCreate>> {
     use std::os::unix::process::ExitStatusExt;
     match observation {
         NativeCreate::Spawned {
@@ -1352,10 +1553,7 @@ fn native_output(observation: NativeCreate) -> Result<(std::process::Output, Opt
             },
             input_error,
         )),
-        original => bail!(
-            "native process observation UNKNOWN: {}",
-            serde_json::to_string(&original)?
-        ),
+        original => Err(Box::new(original)),
     }
 }
 
@@ -1587,13 +1785,7 @@ async fn create_judged_on(
     let actor = submission::canonical_actor(http, &intent.packet).await?;
     if let Some(submission) = submission::require_owner_on(http, &intent.packet, md).await? {
         let mut reads = Vec::new();
-        let eligible = source_claim::verify(
-            http,
-            &Value::Object(submission.source),
-            &submission.submitted_by,
-            &mut reads,
-        )
-        .await;
+        let eligible = source_claim::verify_on(http, &submission, &mut reads).await;
         let evidence = retain(
             http,
             &intent.packet,
@@ -1978,6 +2170,96 @@ mod tests {
     fn job_list(items: Vec<Value>) -> Value {
         json!({"apiVersion": "batch/v1", "kind": "JobList",
                "metadata": {"resourceVersion": "46352202"}, "items": items})
+    }
+
+    #[test]
+    fn bare_census_cannot_be_projected_from_malformed_or_incomplete_data() {
+        let malformed = read_census(br#"{"kind":"JobList","#, "boss-dev").unwrap_err();
+        assert!(malformed.to_string().contains("is not JSON"));
+        let mut incomplete = job_list(vec![]);
+        incomplete["metadata"]["continue"] = json!("more");
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        let partial = read_census(&bytes, "boss-dev").unwrap_err();
+        assert!(partial.to_string().contains("is not one complete JobList"));
+    }
+
+    #[test]
+    fn census_artifact_keeps_legacy_bytes_at_the_exact_encoded_bound() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: vec![0, 9, 10, 99, 100, 255],
+            stderr: vec![15, 127],
+        };
+        let target = CensusTarget {
+            namespace: "boss-dev",
+            selector: "app=gate-runner",
+            packet: "packet",
+        };
+        let expected = json!({
+            "operation": "native-packet-census", "namespace": target.namespace,
+            "selector": target.selector, "packet": target.packet, "status": 0,
+            "stdout": output.stdout, "stderr": output.stderr,
+        });
+        let exact = serde_json::to_vec(&expected).unwrap().len();
+        let bytes = whole_census(&target, &output, exact).unwrap().unwrap();
+        assert_eq!(bytes.len(), exact);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        assert!(whole_census(&target, &output, exact - 1).unwrap().is_none());
+        assert!(
+            whole_census(&target, &output, output.stdout.len() - 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn census_artifact_projects_a_large_reply_with_its_digest_and_every_job() {
+        use std::os::unix::process::ExitStatusExt;
+        let target = CensusTarget {
+            namespace: "boss-dev",
+            selector: "app=gate-runner",
+            packet: "packet",
+        };
+        let cap = 2_000;
+        let mut live = listed_job("gate-live", target.namespace, "live");
+        live["spec"]["fixture"] = json!("x".repeat(cap));
+        live["status"]["active"] = json!(1);
+        let mut done = listed_job("gate-done", target.namespace, "done");
+        done["status"]["conditions"] = json!([{"type":"Complete","status":"True"}]);
+        let list = job_list(vec![live, done]);
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: serde_json::to_vec(&list).unwrap(),
+            stderr: vec![],
+        };
+        assert!(output.stdout.len() > cap);
+        assert!(whole_census(&target, &output, cap).unwrap().is_none());
+        let parsed = read_census(&output.stdout, target.namespace).unwrap();
+        let artifact = projected_census(&target, &output, &parsed, cap).unwrap();
+        assert!(artifact.len() <= cap);
+        let record: Value = serde_json::from_slice(&artifact).unwrap();
+        let evidence = &record["stdout"];
+        assert_eq!(evidence["whole_bytes"], output.stdout.len());
+        assert_eq!(
+            evidence["whole_sha256"],
+            hex::encode(Sha256::digest(&output.stdout))
+        );
+        let projection = &evidence["projection"];
+        census_bound(projection, target.namespace).unwrap();
+        assert_eq!(projection["metadata"], list["metadata"]);
+        let jobs = projection["items"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| job.get("spec").is_none()));
+        for (index, job) in jobs.iter().enumerate() {
+            assert_eq!(
+                job["metadata"]["name"],
+                list["items"][index]["metadata"]["name"]
+            );
+            assert_eq!(job["status"], list["items"][index]["status"]);
+        }
+        assert!(bay::job_live(&jobs[0]));
+        assert!(!bay::job_live(&jobs[1]));
     }
 
     /// THE CENSUS READS THE API'S OWN SHAPE (backlog d561255c). Every

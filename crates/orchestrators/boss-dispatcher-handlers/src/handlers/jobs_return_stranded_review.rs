@@ -69,9 +69,8 @@
 //!
 //! Every return of a claim writes one fixed-size `lapsed` record
 //! `{at, holder, run, rule, reason, by}` on the step, overwritten by the
-//! next. It is merged BEFORE the status PUT, so a refused PUT leaves a
-//! `lapsed` naming a return that did not happen, and the next tick tries
-//! again (the nomination half had the same shape first).
+//! next. It lands in the commit that moves the step, so it never names a
+//! return that did not happen.
 //!
 //! One race is named, not guarded: `boss dispatch` claims before it
 //! writes the new run's edge, and a same-holder re-dispatch keeps the old
@@ -99,19 +98,20 @@
 //!   whose `agent_run` is CLOSED, whose verdict for this car is
 //!   `changes`, and whose `hold_sha` is no longer the head that verdict
 //!   judged goes back to `ready`, judged against that hold and that
-//!   edge — NOMINATED TO THE SAME REVIEWER (be65f8ef, design 077a05c6
-//!   §4 #1, David 2026-12-12). It once went back nobody's, for the hold
-//!   twin to nominate the first eligible row again: that second hand-off
-//!   cost 214 h over the 61 CHANGES cars landed in the week to
-//!   2026-12-12, and it gave the re-review to a reviewer who had not
-//!   read the first round. Now the merge writes a dated
-//!   `nomination_requested` naming the holder, so its own pull takes it
-//!   first and the unclaimed bound above returns it if it goes unclaimed.
-//!   L10 comes first: a reviewer that is now the car's latest editor
-//!   (it repaired the car itself) lapses as **Its latest editor** above,
-//!   to nobody, and the hold twin nominates another seat. A CHANGES
-//!   still standing at the held head is a finished review waiting on its
-//!   repair, and stays where it is.
+//!   edge — to nobody, like every other return here (backlog efe5454e,
+//!   David 2026-12-17: work is named to an actor only when that actor is
+//!   the only one who can complete it). From be65f8ef (design 077a05c6
+//!   §4 #1, 2026-12-12) it went back nominated to the same reviewer, so
+//!   an eligible peer's pull walked past it for up to the unclaimed
+//!   bound: car a4abddc8's re-review stood on agent-codex from
+//!   2026-12-25T13:15Z though agent-claude could take it. A seat that did
+//!   not read the first round still meets it: the release door counts
+//!   every earlier blocking finding of the car, whoever made it. The
+//!   queue already puts a held re-review ahead of fresh work of its
+//!   priority (`boss_jobs::station_queue`), and the pull and the claim
+//!   door keep the latest editor out. A CHANGES still standing at the
+//!   held head is a finished review waiting on its repair, and stays
+//!   where it is.
 //!
 //! ## The builder the queue must keep out
 //!
@@ -123,22 +123,30 @@
 //! (the agents row's id) through the job merge door before the step
 //! moves, and the step's note names the run it was read from.
 //!
-//! ## The writes
+//! ## The write
 //!
-//! The step merge door first, JUDGED against the `nomination_requested`
-//! it read (`x-boss-expect-metadata`, cd1f68c6), so a re-nomination
-//! between the read and the write is left as it stands: it retracts that
-//! record and lands the note under [`NOTE_KEY`] — not the reclaim's
-//! `reclaimed`, the hand verb's `released`, the urgent watch's
-//! `released_unrun` or the executor arm's `executor_refused`, so a
-//! reader can tell which door moved it. Then the step PUT returns it to
-//! `ready` and nobody's, carrying no metadata (e39a9d2a) — except a
-//! repaired CHANGES round, whose merge names its holder in a fresh
-//! `nomination_requested` and whose PUT re-sends that same holder, the
-//! spelling the step stored, so the server's holder guard reads it as
-//! no change of hand (`an_active_step_keeps_its_holder`). The step's
-//! `agent_run` edge is NOT touched: on a held car's review it names the
-//! reviewer whose verdict the release door reads.
+//! ONE, through the jobs API's return door
+//! (`boss_jobs::step_release::ReviewReturn`; review a966ff88 F1 of car
+//! bed7275c): `ready` and nobody's, the nomination off, the note under
+//! [`NOTE_KEY`] and the lapse beside it. The note's key is its own, not
+//! the reclaim's `reclaimed`, the hand verb's `released`, the urgent
+//! watch's `released_unrun` or the executor arm's `executor_refused`, so
+//! a reader can tell which door moved it. The step's `agent_run` edge is
+//! NOT touched: on a held car's review it names the reviewer whose
+//! verdict the release door reads.
+//!
+//! It lands only on the step this firing judged: every fact of it that
+//! `boss_jobs::step_release::ReviewJudged` names, as read. Until then it was a
+//! merge judged on the metadata and a status PUT judged on nothing, and a
+//! seat that claimed the step, or a hand that named it, between the two
+//! lost its new holder while a new nomination's record stayed. A step
+//! that moved is left for the next tick to judge as it then stands. An
+//! API that predates this return refuses its body (422) and writes
+//! nothing, so the step waits for the tick after that API is replaced.
+//!
+//! The stamp of `built_by`, when it is owed, is a write of its own and
+//! goes first. It moves no step, so a return that then finds the step
+//! moved leaves only the builder's name on the car.
 //!
 //! ## Two triggers, one handler (backlog c9cbf382)
 //!
@@ -164,20 +172,19 @@
 //! marker the twin listens on (the jobs API emits it only for a new,
 //! non-empty assignee). A hand that names the builder again is answered
 //! again on its own marker; one that names another reviewer starts a
-//! fresh bound from its own record. A repaired round kept for its
-//! reviewer is a nomination, not a claim, so the next tick judges it on
-//! the nomination half: its own fresh record dates the bound, and its
-//! put re-sends the holder it already had, which is no new assignee.
+//! fresh bound from its own record.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use boss_core::job::StepStatus;
 use boss_dispatcher::rules::expr::Value as ArgValue;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg};
 use boss_jobs::car_release::{
     BUILDING_SLUG, RELEASE, builder_run, review_reserved, reviewed_head_matches,
 };
+use boss_jobs::step_release::{ReviewJudged, ReviewReturn};
 use boss_jobs::stranded::marked;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -186,18 +193,17 @@ use super::common::{
     Judged, api_client, empty_roster_refusal, get_json, jobs_where_slim, row_or_refuse,
     rows_or_refuse, write_json, write_json_expecting,
 };
-use super::jobs_reclaim_abandoned_step::release_put;
 
 /// The handler's registered name.
 pub const HANDLER: &str = "jobs.return_stranded_review";
 
 /// Where the return's evidence lands on the step.
-pub const NOTE_KEY: &str = "returned_to_station";
+pub const NOTE_KEY: &str = boss_jobs::step_release::RETURNED_TO_STATION;
 
 /// Where every return also records the lapse itself (design efb0e44d
 /// D3): `{at, holder, run, rule, reason, by}`, one fixed-size record per
 /// return, overwritten by the next, so it never grows with the record.
-pub const LAPSED_KEY: &str = "lapsed";
+pub const LAPSED_KEY: &str = boss_jobs::step_release::LAPSED;
 
 /// The intent `boss step nominate` records beside the assignee it PUTs
 /// (`crates/orchestrators/boss-cli/src/steps.rs`, `nominate_step`).
@@ -356,9 +362,8 @@ pub(crate) enum Reason {
     /// Its holder's nomination stood unclaimed past the bound.
     Unclaimed { minutes: i64 },
     /// Its holder's closed run asked for CHANGES at `reviewed`, and the
-    /// car's hold has since moved to `held`: the repair is in (802e207d).
-    /// The only reason that keeps its holder: the re-review is
-    /// nominated back to the same reviewer (be65f8ef).
+    /// car's hold has since moved to `held`: the repair is in (802e207d)
+    /// and a re-review is owed, by any eligible seat (efe5454e).
     Repaired {
         run: String,
         reviewed: String,
@@ -371,6 +376,9 @@ pub(crate) enum Reason {
         reviewed: String,
         held: String,
     },
+    /// Its holder's closed run already supplied the release at this head
+    /// before the car was held again (8493ca22).
+    SpentRelease { run: String, held: String },
 }
 
 impl Reason {
@@ -382,6 +390,7 @@ impl Reason {
             Reason::Unclaimed { .. } => "unclaimed",
             Reason::Repaired { .. } => "repaired",
             Reason::Superseded { .. } => "release-superseded",
+            Reason::SpentRelease { .. } => "release-spent",
         }
     }
 
@@ -395,6 +404,7 @@ impl Reason {
             Reason::Unclaimed { .. } => "unclaimed-bound",
             Reason::Repaired { .. } => "changes-repaired",
             Reason::Superseded { .. } => "release-superseded",
+            Reason::SpentRelease { .. } => "release-spent",
         }
     }
 
@@ -409,8 +419,8 @@ impl Reason {
             Reason::Unclaimed { minutes } => format!("nominated {minutes} min ago, never claimed"),
             Reason::Repaired { run, .. } => {
                 format!(
-                    "run {run}'s CHANGES was answered by a repair; the re-review stays with \
-                     {holder}"
+                    "run {run}'s CHANGES was answered by a repair; the re-review waits at its \
+                     station for any eligible reviewer"
                 )
             }
             Reason::Superseded {
@@ -420,16 +430,11 @@ impl Reason {
             } => {
                 format!("run {run}'s RELEASE read {reviewed}, and the car is now held at {held}")
             }
-        }
-    }
-
-    /// The holder a return keeps, as the step stored it: the reviewer of
-    /// a repaired CHANGES round (be65f8ef), and nobody for every other
-    /// reason.
-    fn kept<'a>(&self, step: &'a Value) -> Option<&'a str> {
-        match self {
-            Reason::Repaired { .. } => text(step, "/assignee_id"),
-            _ => None,
+            Reason::SpentRelease { run, held } => {
+                format!(
+                    "run {run}'s RELEASE was already used before the car was held again at {held}"
+                )
+            }
         }
     }
 }
@@ -550,13 +555,12 @@ pub(crate) fn judge_repaired(
     })
 }
 
-/// PURE: the RELEASE `run` recorded, when the car has moved past it
-/// (70192032): its review step is held at another head than the one the
-/// run read. The caller has established that the run is closed and its
-/// verdict is of this car. `None` unless every fact is on the record: both
-/// heads whole, the hold still marked, and no operator or named releaser
-/// holding the release, whom a fresh review would not answer.
-fn superseded_release(step: &Value, run: &Value) -> Option<Reason> {
+/// PURE: a closed run's RELEASE can be superseded by another head or
+/// spent before a new hold at the same head. In either case a standing
+/// review reservation still belongs to its operator or named releaser.
+fn obsolete_release(car: &Value, step: &Value, run: &Value) -> Option<Reason> {
+    use boss_jobs::car_release::{recorded_release, release_spent, separate_release_step};
+
     let metadata = step.get("metadata")?;
     marked(metadata, "hold")?;
     if review_reserved(metadata) {
@@ -564,9 +568,27 @@ fn superseded_release(step: &Value, run: &Value) -> Option<Reason> {
     }
     let held = text(metadata, &format!("/{HOLD_SHA_KEY}"))?;
     let reviewed = text(run, "/metadata/review/reviewed_sha")?;
-    (reviewed_head_matches(held, reviewed) == Some(false)).then(|| Reason::Superseded {
-        run: text(run, "/id").unwrap_or_default().to_string(),
-        reviewed: reviewed.to_string(),
+    let run_id = text(run, "/id").unwrap_or_default();
+    if !reviewed_head_matches(held, reviewed)? {
+        return Some(Reason::Superseded {
+            run: run_id.to_string(),
+            reviewed: reviewed.to_string(),
+            held: held.to_string(),
+        });
+    }
+    if boss_jobs::car::has_operator_stop(&car["metadata"])
+        || separate_release_step(car)
+            .and_then(|step| step.get("metadata"))
+            .is_some_and(review_reserved)
+    {
+        return None;
+    }
+    let release = recorded_release(car)?;
+    (release["verdict"] == RELEASE
+        && reviewed_head_matches(text(release, "/sha")?, reviewed) == Some(true)
+        && release_spent(car, run_id))
+    .then(|| Reason::SpentRelease {
+        run: run_id.to_string(),
         held: held.to_string(),
     })
 }
@@ -582,8 +604,8 @@ fn superseded_release(step: &Value, run: &Value) -> Option<Reason> {
 /// - The run asked for CHANGES and a repair has moved the hold
 ///   ([`judge_repaired`], 802e207d).
 /// - The run closed recording no verdict for this car (rule b).
-/// - The run RELEASED a head the car has since moved past
-///   ([`superseded_release`], 70192032).
+/// - The run RELEASED a head the car has since moved past, or that release
+///   was already used before the car was held again ([`obsolete_release`]).
 ///
 /// Any other recorded RELEASE stays where it is. The release door reads that
 /// verdict through this very claim (`car_release::verdict_stands`), and
@@ -593,12 +615,15 @@ fn superseded_release(step: &Value, run: &Value) -> Option<Reason> {
 /// stays a claim.
 pub(crate) fn judge_claim(
     step: &Value,
-    car_id: &str,
+    car: &Value,
     holder: &str,
     editor: Editor<'_>,
     run: Option<&Value>,
     decl: &Declaration,
 ) -> Verdict {
+    let Some(car_id) = text(car, "/id") else {
+        return Verdict::Leave("the car records no id".into());
+    };
     if step.get("status").and_then(Value::as_str) != Some("active") {
         return Verdict::Leave("not a claim: the step is not active".into());
     }
@@ -630,7 +655,7 @@ pub(crate) fn judge_claim(
             Verdict::Leave("its CHANGES waits on its repair at the held head".into())
         }
         Some(v) => match (v == RELEASE)
-            .then(|| superseded_release(step, run))
+            .then(|| obsolete_release(car, step, run))
             .flatten()
         {
             Some(reason) => Verdict::Return(reason),
@@ -648,8 +673,8 @@ pub(crate) fn judge_claim(
     }
 }
 
-/// PURE: the step merge that returns it — the note, and the holder's
-/// nomination retracted, or for a repaired round renewed in its name.
+/// PURE: the return of `step` as judged — the note and the lapse, over
+/// every fact of it as this firing read them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn return_body(
     step: &Value,
@@ -660,7 +685,7 @@ pub(crate) fn return_body(
     decl: &Declaration,
     at: &str,
     rule: &str,
-) -> Value {
+) -> ReviewReturn {
     let metadata = step.get("metadata").cloned().unwrap_or(Value::Null);
     let nomination = metadata.get(NOMINATION_KEY).cloned();
     let minutes = match reason {
@@ -700,6 +725,10 @@ pub(crate) fn return_body(
         note["reviewed_sha"] = json!(reviewed);
         note["hold_sha"] = json!(held);
     }
+    if let Reason::SpentRelease { run, held } = reason {
+        note["release_run"] = json!(run);
+        note["hold_sha"] = json!(held);
+    }
     // THE LAPSE AS A RECORDED EVENT (design efb0e44d D3): one fixed shape
     // for every return, so a reader asks "why is this step nobody's" of
     // one key rather than of each door's own note.
@@ -711,27 +740,20 @@ pub(crate) fn return_body(
         "reason": reason.sentence(holder),
         "by": rule,
     });
-    let mut body = json!({ NOTE_KEY: note, LAPSED_KEY: lapsed });
-    // THE RE-REVIEW STAYS WITH ITS REVIEWER (be65f8ef): a repaired round
-    // is nominated back to its holder in `boss step nominate`'s shape,
-    // dated, so the unclaimed bound can judge it. Every field is a fixed
-    // short string, well inside the door's 4096-byte record bound.
-    if let (Some(kept), Reason::Repaired { run, held, .. }) = (reason.kept(step), reason) {
-        body[NOMINATION_KEY] = json!({
-            "assignee_id": kept,
-            "why": format!(
-                "the re-review of a repaired CHANGES stays with its reviewer: run {}'s \
-                 verdict was answered at {} (rule {rule}; backlog be65f8ef, design 077a05c6)",
-                run.get(..8).unwrap_or(run),
-                held.get(..12).unwrap_or(held),
-            ),
-            "by": format!("rule:{rule}"),
-            "at": at,
-        });
-    } else if nomination.is_some() {
-        body[NOMINATION_KEY] = Value::Null;
+    ReviewReturn {
+        judged: ReviewJudged::read(
+            if claimant(step).is_some() {
+                StepStatus::Active
+            } else {
+                StepStatus::Ready
+            },
+            // As stored: the door compares it exactly.
+            step["assignee_id"].as_str(),
+            &metadata,
+        ),
+        returned_to_station: note,
+        lapsed,
     }
-    body
 }
 
 pub struct JobsReturnStrandedReview {
@@ -887,28 +909,7 @@ impl JobsReturnStrandedReview {
             )
             .await?;
         }
-        let url = format!("{}/api/jobs/{car_id}/steps/{step_id}", self.base());
-        let mut expect = Map::new();
-        expect.insert(
-            NOMINATION_KEY.into(),
-            step.pointer(&format!("/metadata/{NOMINATION_KEY}"))
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        // A claim returns only as it was judged: a re-hold at another head
-        // or a fresh dispatch between the read and the write leaves it.
-        let claim = claimant(step).is_some();
-        if claim {
-            for key in [HOLD_SHA_KEY, EDGE_KEY] {
-                expect.insert(
-                    key.into(),
-                    step.pointer(&format!("/metadata/{key}"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
-            }
-        }
-        let body = return_body(
+        let returned = return_body(
             step,
             holder,
             reason,
@@ -920,40 +921,26 @@ impl JobsReturnStrandedReview {
         );
         let judged = write_json_expecting(
             &self.client,
-            reqwest::Method::PATCH,
-            &format!("{url}/metadata"),
-            &body,
-            &expect,
+            reqwest::Method::POST,
+            &format!(
+                "{}/api/jobs/{car_id}/steps/{step_id}/return-claim",
+                self.base()
+            ),
+            &json!(returned),
+            // Its judgement rides the body, whole or refused.
+            &Map::new(),
             rule,
         )
         .await?;
         if judged == Judged::Moved {
             tracing::info!(
                 rule, packet = %car_id, step = %step_id,
-                "left: its nomination changed between the read and the return"
+                "left: it was claimed, named or re-held between the read and the return"
             );
             return Ok(false);
         }
-        // A claim may hold a pool unit; the exit names it so the unit is
-        // released with the step (as the closed-run reclaim does). A
-        // nomination holds none, and its PUT is unchanged. A repaired
-        // round keeps its holder (be65f8ef): the same release, re-sending
-        // the holder the step stored, so it stands ready in that name.
-        let mut put = release_put();
-        if let Some(kept) = reason.kept(step) {
-            put["assignee_id"] = json!(kept);
-        }
-        write_json(
-            &self.client,
-            reqwest::Method::PUT,
-            &url,
-            &boss_jobs::flow_resources::exiting(step, put),
-            rule,
-        )
-        .await?;
         tracing::info!(
             rule, packet = %car_id, step = %step_id, holder, reason = reason.word(),
-            kept = ?reason.kept(step),
             "returned to ready"
         );
         Ok(true)
@@ -1090,14 +1077,7 @@ impl JobsReturnStrandedReview {
         } else {
             EditorRead::Unread
         };
-        match judge_claim(
-            step,
-            car_id,
-            &holder,
-            editor.as_editor(),
-            run.as_ref(),
-            decl,
-        ) {
+        match judge_claim(step, car, &holder, editor.as_editor(), run.as_ref(), decl) {
             Verdict::Leave(why) => {
                 tracing::debug!(rule, packet = %car_id, holder = raw_holder, "left: {why}");
                 Ok(false)
@@ -1392,6 +1372,22 @@ mod tests {
         s
     }
 
+    /// `sent` gives back the step as judged, and what the door then writes
+    /// is nobody's: the nomination off, the run edge untouched.
+    fn returns_to_nobody(sent: &Value, status: &str, holder: &str) {
+        use boss_jobs::step_release::StepReturn;
+        assert_eq!(
+            (&sent["judged"]["status"], &sent["judged"]["holder"]),
+            (&json!(status), &json!(holder))
+        );
+        let door: StepReturn = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(door.refusal(), None, "{sent}");
+        assert_eq!(door.assignee_id(), None);
+        let writes = door.metadata();
+        assert_eq!(writes.get(NOMINATION_KEY), Some(&Value::Null));
+        assert!(!writes.contains_key(EDGE_KEY), "{writes:?}");
+    }
+
     fn ctx() -> InvocationContext {
         InvocationContext {
             event_timestamp: None,
@@ -1554,8 +1550,8 @@ mod tests {
 
     /// PINNED: a car opened at green carries no `built_by`; its builder
     /// is read off the builder run, stamped on the car so the station
-    /// pull keeps it out, and only then does the step go back — the
-    /// merge (judged, nomination retracted, note) before the status.
+    /// pull keeps it out, and only then does the step go back, in one
+    /// write.
     #[tokio::test]
     async fn a_landed_review_named_to_its_builder_returns_to_the_station() {
         let full = car(None, review("agent-claude-b", Some("2026-11-15T17:59:00Z")));
@@ -1568,33 +1564,19 @@ mod tests {
             paths,
             [
                 "PATCH /api/jobs/car-1/metadata",
-                "PATCH /api/jobs/car-1/steps/step-lr/metadata",
-                "PUT /api/jobs/car-1/steps/step-lr",
+                "POST /api/jobs/car-1/steps/step-lr/return-claim",
             ],
             "{sent:?}"
         );
         assert_eq!(sent[0].1, json!({"built_by": "agent-claude-b"}));
         let merge = &sent[1].1;
-        assert_eq!(
-            merge[NOMINATION_KEY],
-            Value::Null,
-            "the nomination is retracted"
-        );
-        assert!(
-            merge.get(EDGE_KEY).is_none(),
-            "the run edge is never touched"
-        );
+        returns_to_nobody(merge, "ready", "agent-claude-b");
         let note = &merge[NOTE_KEY];
         assert_eq!(note["reason"], "builder");
         assert_eq!(note["builder"], "agent-claude-b");
         assert_eq!(note["builder_from_run"], "run-b");
         assert_eq!(note["station"], STATION);
         assert_eq!(note["at"], "2026-11-15T18:00:00+00:00");
-        assert_eq!(
-            sent[2].1,
-            json!({"status": "ready", "assignee_id": null}),
-            "the PUT carries no metadata"
-        );
     }
 
     /// A car that records its builder is not written; the step goes back
@@ -1609,13 +1591,7 @@ mod tests {
         let h = JobsReturnStrandedReview::with_client(api_client(), stub.base.clone());
         h.invoke(&args(), &ctx()).await.unwrap();
         let writes = stub.writes();
-        assert_eq!(
-            writes,
-            [
-                "PATCH /api/jobs/car-1/steps/step-lr/metadata",
-                "PUT /api/jobs/car-1/steps/step-lr",
-            ]
-        );
+        assert_eq!(writes, ["POST /api/jobs/car-1/steps/step-lr/return-claim",]);
         // The latest editor is the run's agent first (design efb0e44d car
         // 3; before it, `built_by` answered and no run was read), so the
         // run is read once — and the car, which records `built_by`, is
@@ -1729,7 +1705,7 @@ mod tests {
 
     /// THE CLAIM (c9cbf382): a nomination of the car's own builder is
     /// answered on the marker it emits — no tick, no board read — with
-    /// the same three writes the sweep makes.
+    /// the same writes the sweep makes.
     #[tokio::test]
     async fn a_nomination_of_the_builder_is_answered_on_its_marker() {
         let step = review("agent-claude-b", Some("2026-11-15T17:59:00Z"));
@@ -1740,8 +1716,7 @@ mod tests {
             stub.writes(),
             [
                 "PATCH /api/jobs/car-1/metadata",
-                "PATCH /api/jobs/car-1/steps/step-lr/metadata",
-                "PUT /api/jobs/car-1/steps/step-lr",
+                "POST /api/jobs/car-1/steps/step-lr/return-claim",
             ]
         );
         assert_eq!(stub.read_count(BOARD), 0, "the marker reads no board");
@@ -1963,57 +1938,91 @@ mod tests {
         .await
     }
 
-    /// PINNED (be65f8ef, design 077a05c6 §4 #1): the re-review STAYS
-    /// with the reviewer that asked for the changes. The sweep reads the
-    /// claimed car whole and puts its review back to `ready` NOMINATED to
-    /// that same reviewer, with a dated `nomination_requested` naming it,
-    /// so its own pull takes it first and the unclaimed bound still
-    /// applies. Nothing goes to the station for a second nomination: that
-    /// hand-off cost 214 h over 61 cars in the week the design measured.
-    /// The judged merge (note naming the CHANGES run and both heads, the
-    /// run edge untouched) still lands before the PUT.
+    /// PINNED (efe5454e, David 2026-12-17; until then be65f8ef kept the
+    /// reviewer): a repaired CHANGES round goes back `ready` and NOBODY'S,
+    /// where any independent seat's pull reaches it. The case is car
+    /// a4abddc8, 2026-12-25T13:15Z: this sweep named its re-review to
+    /// agent-codex although agent-claude could take it too. Its one write
+    /// names the CHANGES run and both heads.
     #[tokio::test]
-    async fn a_repaired_cars_re_review_stays_with_its_reviewer() {
+    async fn a_repaired_cars_re_review_waits_unnamed_at_its_station() {
         let full = car(Some("agent-claude"), changes_review("bbbb"));
         let stub = serve_changes(full, changes_run("closed", "changes", "car-1", "aaaa")).await;
         let h = JobsReturnStrandedReview::with_client(api_client(), stub.base.clone());
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-rv/metadata",
-                "PUT /api/jobs/car-1/steps/step-rv",
-            ]
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim",]
         );
         let merge = &stub.sent()[0].1;
-        let nomination = &merge[NOMINATION_KEY];
-        assert_eq!(nomination["assignee_id"], "agent-claude-b", "{merge}");
-        assert_eq!(nomination["by"], format!("rule:{RULE}"));
-        assert_eq!(nomination["at"], "2026-11-15T18:00:00+00:00");
-        assert!(
-            merge.get(EDGE_KEY).is_none(),
-            "the run edge is never touched"
-        );
+        returns_to_nobody(merge, "active", "agent-claude-b");
         let note = &merge[NOTE_KEY];
         assert_eq!(note["reason"], "repaired");
         assert_eq!(note["actor"], "agent-claude-b");
         assert_eq!(note["changes_run"], "run-r");
         assert_eq!(note["reviewed_sha"], "aaaa");
         assert_eq!(note["hold_sha"], "bbbb");
-        assert_eq!(
-            stub.sent()[1].1,
-            json!({"status": "ready", "assignee_id": "agent-claude-b"})
-        );
+        assert_eq!(merge[LAPSED_KEY]["rule"], "changes-repaired");
+    }
+
+    /// THE ITEM'S OWN CASE (efe5454e): four held reviews, each with two
+    /// eligible seats, end unassigned. Every car was built by
+    /// agent-claude, so agent-claude-b and agent-codex may both review it;
+    /// two rounds were each seat's. None is named to anybody, on the step
+    /// or in a nomination record.
+    #[tokio::test]
+    async fn four_held_reviews_with_two_eligible_seats_end_unassigned() {
+        let reviewers = [
+            "agent-claude-b",
+            "agent-codex",
+            "agent-claude-b",
+            "agent-codex",
+        ];
+        let paths: Vec<(&str, &str)> = vec![
+            ("/api/jobs/car-1", "/api/jobs/run-1"),
+            ("/api/jobs/car-2", "/api/jobs/run-2"),
+            ("/api/jobs/car-3", "/api/jobs/run-3"),
+            ("/api/jobs/car-4", "/api/jobs/run-4"),
+        ];
+        let mut board = Vec::new();
+        let mut routes = Vec::new();
+        for ((car_path, run_path), reviewer) in paths.into_iter().zip(reviewers) {
+            let id = car_path.trim_start_matches("/api/jobs/");
+            let run_id = run_path.trim_start_matches("/api/jobs/");
+            let mut step = changes_review("bbbb");
+            step["assignee_id"] = json!(reviewer);
+            step["metadata"][NOMINATION_KEY]["assignee_id"] = json!(reviewer);
+            step["metadata"][EDGE_KEY] = json!(run_id);
+            let mut full = car(Some("agent-claude"), step);
+            full["id"] = json!(id);
+            let mut run = changes_run("closed", "changes", id, "aaaa");
+            run["id"] = json!(run_id);
+            board.push(slim(&full));
+            routes.push((car_path, full));
+            routes.push((run_path, run));
+        }
+        routes.push((BOARD, listing(board)));
+        routes.push(("/api/agents", listing(agents())));
+        routes.push((RUN, builder_run_row("agent-claude")));
+        let stub = listing_stub::serve(routes).await;
+        let h = JobsReturnStrandedReview::with_client(api_client(), stub.base.clone());
+        h.invoke(&args(), &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 4, "{sent:#?}");
+        for ((to, returned), reviewer) in sent.iter().zip(reviewers) {
+            assert!(to.ends_with("/return-claim"), "{to}");
+            assert_eq!(returned[NOTE_KEY]["reason"], "repaired", "{to}");
+            returns_to_nobody(returned, "active", reviewer);
+        }
     }
 
     /// L10, THE LATEST EDITOR NEVER REVIEWS (be65f8ef's trust boundary):
     /// the reviewer that asked for the changes REPAIRED the car itself,
-    /// so the car's run now names it. Its re-review is not kept for it:
-    /// the claim lapses as the latest editor's, to `ready` and nobody's,
-    /// for the hold rule to nominate another seat
-    /// (`jobs_nominate_car_reviewer`'s twin pin).
+    /// so the car's run now names it. The claim lapses as the latest
+    /// editor's, not as a repaired round, and the queue and the claim door
+    /// both keep that seat out.
     #[tokio::test]
-    async fn a_reviewer_that_repaired_the_car_never_keeps_its_re_review() {
+    async fn a_reviewer_that_repaired_the_car_lapses_as_its_latest_editor() {
         let mut step = changes_review("bbbb");
         step["assignee_id"] = json!("agent-claude-b");
         let full = car(Some("agent-codex"), step);
@@ -2027,19 +2036,12 @@ mod tests {
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-rv/metadata",
-                "PUT /api/jobs/car-1/steps/step-rv",
-            ]
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim",]
         );
         let merge = &stub.sent()[0].1;
         assert_eq!(merge[NOTE_KEY]["reason"], "builder", "{merge}");
         assert_eq!(merge[LAPSED_KEY]["rule"], "not-latest-editor");
-        assert_eq!(merge[NOMINATION_KEY], Value::Null, "nobody is kept");
-        assert_eq!(
-            stub.sent()[1].1,
-            json!({"status": "ready", "assignee_id": null})
-        );
+        returns_to_nobody(merge, "active", "agent-claude-b");
     }
 
     /// The hold still stands at the head the CHANGES judged: the review
@@ -2074,12 +2076,13 @@ mod tests {
     #[test]
     fn a_claim_held_by_the_cars_latest_editor_lapses_once_its_run_closed() {
         let step = changes_review("aaaa");
+        let full = car(Some("agent-claude-b"), step.clone());
         for verdict in [None, Some("release"), Some("changes")] {
             let run = reviewer_run(verdict);
             assert_eq!(
                 judge_claim(
                     &step,
-                    "car-1",
+                    &full,
                     "agent-claude-b",
                     Editor::Named("agent-claude-b"),
                     Some(&run),
@@ -2094,7 +2097,7 @@ mod tests {
         assert!(matches!(
             judge_claim(
                 &step,
-                "car-1",
+                &full,
                 "agent-claude-b",
                 Editor::Named("agent-claude-b"),
                 Some(&open),
@@ -2107,7 +2110,7 @@ mod tests {
         assert_eq!(
             judge_claim(
                 &step,
-                "car-1",
+                &full,
                 "agent-claude-b",
                 Editor::NoneRecorded,
                 Some(&reviewer_run(Some("release"))),
@@ -2124,11 +2127,12 @@ mod tests {
     #[test]
     fn a_closed_claim_with_no_verdict_lapses_and_a_recorded_release_stays() {
         let step = changes_review("aaaa");
+        let full = car(Some("agent-codex"), step.clone());
         let editor = || Editor::Named("agent-codex");
         assert_eq!(
             judge_claim(
                 &step,
-                "car-1",
+                &full,
                 "agent-claude-b",
                 editor(),
                 Some(&reviewer_run(None)),
@@ -2141,7 +2145,7 @@ mod tests {
         );
         match judge_claim(
             &step,
-            "car-1",
+            &full,
             "agent-claude-b",
             editor(),
             Some(&reviewer_run(Some("release"))),
@@ -2155,7 +2159,7 @@ mod tests {
         assert!(matches!(
             judge_claim(
                 &moved,
-                "car-1",
+                &full,
                 "agent-claude-b",
                 editor(),
                 Some(&reviewer_run(Some("changes"))),
@@ -2171,7 +2175,7 @@ mod tests {
         assert!(matches!(
             judge_claim(
                 &step,
-                "car-1",
+                &full,
                 "agent-claude-b",
                 editor(),
                 Some(&reviewer_run(None)),
@@ -2201,10 +2205,7 @@ mod tests {
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-lr/metadata",
-                "PUT /api/jobs/car-1/steps/step-lr",
-            ]
+            ["POST /api/jobs/car-1/steps/step-lr/return-claim",]
         );
         let merge = &stub.sent()[0].1;
         assert_eq!(merge[NOTE_KEY]["reason"], "builder");
@@ -2308,14 +2309,24 @@ mod tests {
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-rv/metadata",
-                "PUT /api/jobs/car-1/steps/step-rv",
-            ]
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim",]
         );
         let lapsed = &stub.sent()[0].1[LAPSED_KEY];
         assert_eq!(lapsed["rule"], "not-latest-editor", "{lapsed}");
         assert_eq!(lapsed["holder"], "agent-claude-b");
+    }
+
+    /// A claim that holds pool units is given up by the acquisition this
+    /// firing read, so the door frees that one and no later one.
+    #[tokio::test]
+    async fn a_returned_claim_names_the_units_it_held() {
+        let mut step = changes_review("bbbb");
+        step["metadata"]["resource_claim"] = json!({"id": "claim-1"});
+        let full = car(Some("agent-claude"), step);
+        let stub = serve_changes(full, changes_run("closed", "changes", "car-1", "aaaa")).await;
+        let h = JobsReturnStrandedReview::with_client(api_client(), stub.base.clone());
+        h.invoke(&args(), &ctx()).await.unwrap();
+        assert_eq!(stub.sent()[0].1["judged"]["resource_claim_id"], "claim-1");
     }
 
     /// The run-closed lapse writes what it did: `lapsed` beside the note,
@@ -2328,16 +2339,10 @@ mod tests {
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-rv/metadata",
-                "PUT /api/jobs/car-1/steps/step-rv",
-            ]
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim",]
         );
         let merge = &stub.sent()[0].1;
-        assert!(
-            merge.get(EDGE_KEY).is_none(),
-            "the run edge is never touched"
-        );
+        returns_to_nobody(merge, "active", "agent-claude-b");
         assert_eq!(merge[NOTE_KEY]["reason"], "run-closed");
         let lapsed = &merge[LAPSED_KEY];
         assert_eq!(lapsed["rule"], "run-closed", "{lapsed}");
@@ -2364,7 +2369,7 @@ mod tests {
     fn judge_release(step: &Value, run: &Value) -> Verdict {
         judge_claim(
             step,
-            "car-1",
+            &car(Some("agent-codex"), step.clone()),
             "agent-claude-b",
             Editor::Named("agent-codex"),
             Some(run),
@@ -2385,17 +2390,10 @@ mod tests {
         h.invoke(&args(), &ctx()).await.unwrap();
         assert_eq!(
             stub.writes(),
-            [
-                "PATCH /api/jobs/car-1/steps/step-rv/metadata",
-                "PUT /api/jobs/car-1/steps/step-rv",
-            ]
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim",]
         );
         let merge = &stub.sent()[0].1;
-        assert!(
-            merge.get(EDGE_KEY).is_none(),
-            "the run edge is never touched"
-        );
-        assert_eq!(merge[NOMINATION_KEY], Value::Null, "nobody is kept");
+        returns_to_nobody(merge, "active", "agent-claude-b");
         let note = &merge[NOTE_KEY];
         assert_eq!(note["reason"], "release-superseded", "{note}");
         assert_eq!(note["release_run"], "run-r");
@@ -2404,10 +2402,69 @@ mod tests {
         let lapsed = &merge[LAPSED_KEY];
         assert_eq!(lapsed["rule"], "release-superseded", "{lapsed}");
         assert_eq!(lapsed["run"], "run-r");
+    }
+
+    #[tokio::test]
+    async fn a_spent_release_on_an_active_review_returns_the_claim() {
+        let mut step = changes_review(READ);
+        step["metadata"]["release"] = json!({
+            "review": "run-r", "sha": READ, "verdict": "release"
+        });
+        let full = car(Some("agent-codex"), step);
+        let stub = serve_changes(full, release_run(READ)).await;
+        let h = JobsReturnStrandedReview::with_client(api_client(), stub.base.clone());
+        h.invoke(&args(), &ctx()).await.unwrap();
+
         assert_eq!(
-            stub.sent()[1].1,
-            json!({"status": "ready", "assignee_id": null})
+            stub.writes(),
+            ["POST /api/jobs/car-1/steps/step-rv/return-claim"]
         );
+        let merge = &stub.sent()[0].1;
+        returns_to_nobody(merge, "active", "agent-claude-b");
+        assert_eq!(merge[NOTE_KEY]["reason"], "release-spent");
+        assert_eq!(merge[NOTE_KEY]["release_run"], "run-r");
+        assert_eq!(merge[NOTE_KEY]["hold_sha"], READ);
+        assert_eq!(merge[LAPSED_KEY]["rule"], "release-spent");
+    }
+
+    #[test]
+    fn a_spent_release_preserves_unheld_reserved_and_other_head_claims() {
+        let mut held = changes_review(READ);
+        held["metadata"]["release"] = json!({
+            "review": "run-r", "sha": READ, "verdict": "release"
+        });
+        let run = release_run(READ);
+        let with = |key: &str, value: Value| {
+            let mut step = held.clone();
+            step["metadata"][key] = value;
+            step
+        };
+        let mut other_head = held.clone();
+        other_head["metadata"]["release"]["sha"] = json!(REGATED);
+        for (case, step) in [
+            ("unheld", with("hold", Value::Null)),
+            ("named releaser", with("releaser", json!("agent-codex"))),
+            ("operator stop", with("operator_stop", json!("true"))),
+            ("release at another head", other_head),
+        ] {
+            assert!(
+                matches!(judge_release(&step, &run), Verdict::Leave(_)),
+                "{case}"
+            );
+        }
+        let mut stopped_car = car(Some("agent-codex"), held.clone());
+        stopped_car["metadata"]["operator_stop"] = json!("true");
+        assert!(matches!(
+            judge_claim(
+                &held,
+                &stopped_car,
+                "agent-claude-b",
+                Editor::Named("agent-codex"),
+                Some(&run),
+                &decl(),
+            ),
+            Verdict::Leave(_)
+        ));
     }
 
     /// WHAT STAYS. No RELEASE that can still be acted on is thrown away

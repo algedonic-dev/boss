@@ -124,6 +124,10 @@ async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json
 }
 
 async fn open_item(app: &axum::Router) -> String {
+    open_item_in_partition(app, "real").await
+}
+
+async fn open_item_in_partition(app: &axum::Router, partition: &str) -> String {
     let body = serde_json::json!({
         "kind": "backlog-item",
         "subject": { "subject_kind": "custom", "id": "bosspipeline" },
@@ -131,6 +135,7 @@ async fn open_item(app: &axum::Router) -> String {
         "owner_id": "emp-bootstrap-admin",
         "priority": "standard",
         "status": "open",
+        "partition": partition,
         "metadata": { "area": "platform" },
         "tags": ["protocol"],
     })
@@ -332,6 +337,92 @@ async fn a_draft_naming_an_answered_design_closes_as_a_duplicate_without_a_revie
         ANSWERED_DESIGN,
         "and the draft step names the design that covers it"
     );
+}
+
+#[tokio::test]
+async fn a_draft_can_name_an_open_backlog_item_without_a_design() {
+    let app = app();
+    let original = open_item(&app).await;
+    let (job_id, before) = routed_to_design(&app).await;
+    complete(
+        &app,
+        &job_id,
+        &before,
+        "draft-design",
+        serde_json::json!({ "duplicate_of": original, "disposition": "duplicate" }),
+    )
+    .await;
+    let after = read(&app, &job_id).await;
+    assert_eq!(status_of(&after, "design-review"), "skipped");
+    if actionable(&after, "duplicate") {
+        complete(&app, &job_id, &after, "duplicate", serde_json::json!({})).await;
+    }
+    let after = read(&app, &job_id).await;
+    assert_eq!(after["metadata"]["outcome"], "duplicate");
+    assert_eq!(
+        step_of(&after, "draft-design")["metadata"]["duplicate_of"],
+        original
+    );
+}
+
+#[tokio::test]
+async fn a_draft_duplicate_refuses_missing_ambiguous_or_ineligible_targets() {
+    let app = app();
+    let original = open_item(&app).await;
+    let (closed, closed_job) = routed_to_design(&app).await;
+    complete(
+        &app,
+        &closed,
+        &closed_job,
+        "draft-design",
+        serde_json::json!({ "design_id": ANSWERED_DESIGN, "disposition": "duplicate" }),
+    )
+    .await;
+    let closed_job = read(&app, &closed).await;
+    if actionable(&closed_job, "duplicate") {
+        complete(
+            &app,
+            &closed,
+            &closed_job,
+            "duplicate",
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    assert_eq!(read(&app, &closed).await["status"], "closed");
+    for target in [
+        serde_json::json!({}),
+        serde_json::json!({ "duplicate_of": ANSWERED_DESIGN }),
+        serde_json::json!({ "duplicate_of": closed }),
+        serde_json::json!({ "duplicate_of": original, "design_id": ANSWERED_DESIGN }),
+    ] {
+        let (job_id, before) = routed_to_design(&app).await;
+        let mut fields = target;
+        fields["disposition"] = "duplicate".into();
+        let (status, body) = try_complete(&app, &job_id, &before, "draft-design", fields).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let after = read(&app, &job_id).await;
+        assert_eq!(after["status"], "open");
+        assert!(actionable(&after, "draft-design"));
+    }
+    let (job_id, before) = routed_to_design(&app).await;
+    let fields = serde_json::json!({ "duplicate_of": job_id, "disposition": "duplicate" });
+    let (status, body) = try_complete(&app, &job_id, &before, "draft-design", fields).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn a_draft_cannot_take_a_duplicate_target_from_another_partition() {
+    let app = app();
+    let original = open_item_in_partition(&app, "simulated").await;
+    assert_eq!(read(&app, &original).await["partition"], "simulated");
+    let (job_id, before) = routed_to_design(&app).await;
+    let fields = serde_json::json!({ "duplicate_of": original, "disposition": "duplicate" });
+    let (status, body) = try_complete(&app, &job_id, &before, "draft-design", fields).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let after = read(&app, &job_id).await;
+    assert_eq!(after["status"], "open");
+    assert!(actionable(&after, "draft-design"));
 }
 
 /// THE REGRESSION THIS MUST NOT CAUSE. A draft that filed a design

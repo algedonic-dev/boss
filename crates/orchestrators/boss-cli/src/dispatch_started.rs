@@ -570,10 +570,10 @@ pub(crate) async fn started_with_worker_at(
         && !records_a_binding(job)
         && job.pointer("/metadata/repair/continuation_head").is_some()
     {
-        let output = tokio::process::Command::from(crate::git_auth::command())
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
+        let mut git = crate::git_auth::command();
+        git.arg("-C").arg(root).args(["rev-parse", "HEAD"]);
+        let output = git
+            .into_async()?
             .output()
             .await
             .context("reading the repair continuation checkout")?;

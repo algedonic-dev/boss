@@ -260,12 +260,12 @@ const BIG_DISK_UUID: &str = "0c0ffee0-1111-2222-3333-444455556666";
 fn a_standalone_declaration_already_covering_growth_owes_no_smaller_writeback() {
     let c = Cluster::new("standalone-already-declared");
     let mut claim = c.pvc_now();
-    claim["metadata"]["name"] = json!("boss-backups");
-    c.put("pvc-boss-boss-backups.json", claim);
+    claim["metadata"]["name"] = json!("boss-backups-2");
+    c.put("pvc-boss-boss-backups-2.json", claim);
     let mut vol = c.get(&format!("vol-{VOL}.json"));
-    vol["status"]["kubernetesStatus"]["pvcName"] = json!("boss-backups");
+    vol["status"]["kubernetesStatus"]["pvcName"] = json!("boss-backups-2");
     c.put(&format!("vol-{VOL}.json"), vol);
-    let out = c.run(&["--plan", NS, "boss-backups", "30Gi"], &[]);
+    let out = c.run(&["--plan", NS, "boss-backups-2", "30Gi"], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let plan = String::from_utf8_lossy(&out.stdout);
     assert!(!plan.contains("tree write-back owed:"), "{plan}");

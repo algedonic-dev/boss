@@ -44,9 +44,13 @@ use tower::ServiceExt;
 /// doors; the sweep below reads them rather than keeping a second copy.
 const ROUTER_SOURCE: &str = include_str!("../src/http.rs");
 
-/// A POST that READS: it sums facts for a caller that already holds the
-/// `ledger` read grant, and writes nothing.
-const READ_BY_POST: &[&str] = &["/api/ledger/financial-facts/sum"];
+/// The POSTs that READ, for a caller that already holds the `ledger` read
+/// grant: one sums facts, the other says what an event would post inside a
+/// transaction it rolls back. Neither writes.
+const READ_BY_POST: &[&str] = &[
+    "/api/ledger/financial-facts/sum",
+    "/api/ledger/financial-facts/would-post",
+];
 
 /// The write doors that ask policy about a resource of their own rather
 /// than `ledger`: creating a fiscal year (Create), closing and reopening
@@ -105,7 +109,7 @@ fn registry_doors() -> Vec<(Method, &'static str, Resource)> {
 
 /// How many write routes the router serves, at equality: a door added
 /// or removed is a change to this car's sweep that someone must read.
-const WRITE_ROUTES: usize = 31;
+const WRITE_ROUTES: usize = 32;
 
 /// The router's body, from `pub fn router_with(` to its closing brace —
 /// the one function that holds every route since it took both ports,

@@ -1395,8 +1395,11 @@ fn seats() -> Vec<(String, String, String)> {
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            // The seventh is the loop's `pull` (35f828cf), not read here.
-            assert_eq!(f.len(), 7, "a seat row has seven columns: {l}");
+            // Like dev-session.sh, read the identity and twin columns only.
+            assert!(
+                f.len() >= 6,
+                "a seat row declares its twin in column six: {l}"
+            );
             (f[0].to_string(), f[1].to_string(), f[5].to_string())
         })
         .collect()

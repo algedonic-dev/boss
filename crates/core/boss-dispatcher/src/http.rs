@@ -65,6 +65,7 @@ use chrono::{DateTime, Utc};
 use crate::cascade;
 use crate::liveness::DispatcherLiveness;
 use crate::rules::authoring::{self, AuthoringError};
+use crate::rules::owed_firings::{OwedFirings as _, PgOwedFirings, with_owed};
 use crate::rules::registry::{
     ENFORCED_STATUS, RawRule, authored_why, load_active_rules, parse_raw_path,
 };
@@ -335,7 +336,8 @@ fn insert_cascade(out: &mut serde_json::Map<String, serde_json::Value>, c: &casc
 /// `business_calendar`, `when`, its newest firing off the record
 /// (`last_fired`), and when the runner next fires it (`next_due`, from
 /// [`next_due`]), soonest first — beside `now` and `simulated`, the
-/// clock both are read against.
+/// clock both are read against. `owed` is the newest day whose guard could
+/// not be read, still tried or given up as lost (backlog 14d4b4ca).
 ///
 /// WHY (design ea906603). The IT department's top board shows what
 /// happens next, and scheduled rules are half of that: the daily
@@ -400,7 +402,10 @@ async fn schedule(
     };
     let calendars = read_calendars(state.calendar.as_ref(), &raw.rules).await;
     answer(
-        serde_json::Value::Array(schedule_views(&raw.rules, &firings, &calendars, clock.now)),
+        serde_json::Value::Array(with_owed(
+            schedule_views(&raw.rules, &firings, &calendars, clock.now),
+            &PgOwedFirings::new(state.pool.clone()).load().await,
+        )),
         None,
     )
 }

@@ -50,12 +50,11 @@ pub(crate) struct FileRecords {
 }
 #[derive(Clone)]
 enum MetadataRoot {
-    /// Holding the owner is the point: the installation stays this broker's
-    /// for as long as any reader of its records lives.
-    Installed {
-        directory: Arc<std::fs::File>,
-        _custody: crate::handlers::managed_collector_tls::installation::ServingOwner,
-    },
+    /// The reader holds the installation while it lives, and each read is
+    /// refused once the installation is no longer the held owner's: its
+    /// serving lock unlinked or replaced, or its custody lost (review
+    /// 87168992 F1, 68e53553).
+    Installed(crate::handlers::managed_collector_tls::installation::MetadataDirectory),
     #[cfg(test)]
     Fixture(PathBuf),
 }
@@ -64,16 +63,13 @@ impl FileRecords {
         installation: &crate::handlers::managed_collector_tls::installation::FileBoundStore,
         custody: crate::handlers::managed_collector_tls::installation::ServingOwner,
     ) -> Result<Self, CacheError> {
-        let (directory, owner, custody) = installation
+        let directory = installation
             .metadata_directory(custody)
             .await
             .map_err(|_| CacheError::Unavailable)?;
         Ok(Self {
-            root: MetadataRoot::Installed {
-                directory,
-                _custody: custody,
-            },
-            owner,
+            owner: directory.owner(),
+            root: MetadataRoot::Installed(directory),
         })
     }
     #[cfg(test)]
@@ -83,20 +79,23 @@ impl FileRecords {
             owner,
         }
     }
-    fn directory(&self) -> Result<Arc<std::fs::File>, CacheError> {
-        use std::os::unix::fs::MetadataExt;
-        let directory = match &self.root {
-            MetadataRoot::Installed { directory, .. } => directory.clone(),
-            #[cfg(test)]
-            MetadataRoot::Fixture(path) => {
-                Arc::new(super::files::private_directory(path, self.owner)?)
+    pub(super) fn owner(&self) -> u32 {
+        self.owner
+    }
+    /// Blocking: runs `f` on the records directory, judged before and after.
+    /// A read is one use; the stop proof's create-exclusive write is the other
+    /// (collector/stop.rs, 68e53553 S4).
+    pub(super) fn in_directory<T>(
+        &self,
+        f: impl FnOnce(&std::fs::File) -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
+        match &self.root {
+            MetadataRoot::Installed(directory) => {
+                directory.read(f).map_err(|_| CacheError::Unavailable)?
             }
-        };
-        let meta = directory.metadata().map_err(|_| CacheError::Unavailable)?;
-        if !meta.is_dir() || meta.uid() != self.owner || meta.mode() & 0o777 != 0o700 {
-            return Err(CacheError::Unavailable);
+            #[cfg(test)]
+            MetadataRoot::Fixture(path) => f(&super::files::private_directory(path, self.owner)?),
         }
-        Ok(directory)
     }
     fn read_record(
         &self,
@@ -104,7 +103,73 @@ impl FileRecords {
         run: uuid::Uuid,
     ) -> Result<Record, CacheError> {
         let owner = self.owner;
-        let installation: Installation = read_metadata(directory, "installation.json", owner)?;
+        let installation =
+            Installation::judged(&read_private(directory, INSTALLATION, owner)?, owner)?;
+        let record: Record = read_metadata(directory, &format!("{run}.json"), owner)?;
+        if record.prepared.run != run.to_string()
+            || record.store_root != installation.store_root
+            || record.owner != installation.owner
+        {
+            return Err(CacheError::InvalidBinding);
+        }
+        // Later publications change future inputs. A run keeps the
+        // installation bindings it was admitted with.
+        Ok(record)
+    }
+    /// A run's record and its collection plan, both from one directory.
+    /// Opening the path twice could take them from two.
+    pub(crate) async fn read_collection<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        run: uuid::Uuid,
+    ) -> Result<(Record, T), CacheError> {
+        let (record, plan) = self.read_awaited_collection(run).await?;
+        Ok((record, plan.ok_or(CacheError::Unavailable)?))
+    }
+    /// The same two, where None says only that the run's record is there and
+    /// no file has its plan's name. A plan that is there and cannot be read
+    /// is refused, never awaited (68e53553 S4).
+    pub(super) async fn read_awaited_collection<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        run: uuid::Uuid,
+    ) -> Result<(Record, Option<T>), CacheError> {
+        if run.is_nil() {
+            return Err(CacheError::InvalidBinding);
+        }
+        let records = self.clone();
+        tokio::task::spawn_blocking(move || {
+            records.in_directory(|directory| {
+                let record = records.read_record(directory, run)?;
+                let name = format!("collection-{run}.json");
+                let plan = read_if_there(directory, &name, records.owner)?
+                    .map(|bytes| {
+                        serde_json::from_slice(&bytes).map_err(|_| CacheError::Unavailable)
+                    })
+                    .transpose()?;
+                Ok((record, plan))
+            })
+        })
+        .await
+        .map_err(|_| CacheError::Unavailable)?
+    }
+}
+/// The file a held installation keeps its bindings, store and owner in.
+pub(crate) const INSTALLATION: &str = "installation.json";
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Installation {
+    schema: u64,
+    pub(crate) bindings: crate::launch_installation::Bindings,
+    pub(crate) store_root: PathBuf,
+    pub(crate) owner: u32,
+}
+impl Installation {
+    /// The one judgement of an installation.json, whoever read it: the
+    /// record reader here and the launch admission (launch_group/inputs.rs)
+    /// both ask this, so neither takes bindings from a file the other
+    /// refuses (review f08fc664 A1, 68e53553).
+    pub(crate) fn judged(bytes: &[u8], owner: u32) -> Result<Self, CacheError> {
+        let installation: Self =
+            serde_json::from_slice(bytes).map_err(|_| CacheError::Unavailable)?;
         if installation.schema != 1
             || installation.owner != owner
             || !installation.store_root.is_absolute()
@@ -115,42 +180,8 @@ impl FileRecords {
         {
             return Err(CacheError::InvalidBinding);
         }
-        let mut record: Record = read_metadata(directory, &format!("{run}.json"), owner)?;
-        if record.prepared.run != run.to_string() {
-            return Err(CacheError::InvalidBinding);
-        }
-        record.installed = installation.bindings;
-        record.store_root = installation.store_root;
-        record.owner = installation.owner;
-        Ok(record)
+        Ok(installation)
     }
-    /// A run's record and its collection plan, both from one directory.
-    /// Opening the path twice could take them from two.
-    pub(super) async fn read_collection<T: serde::de::DeserializeOwned + Send + 'static>(
-        &self,
-        run: uuid::Uuid,
-    ) -> Result<(Record, T), CacheError> {
-        if run.is_nil() {
-            return Err(CacheError::InvalidBinding);
-        }
-        let records = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let directory = records.directory()?;
-            let record = records.read_record(&directory, run)?;
-            let plan = read_metadata(&directory, &format!("collection-{run}.json"), records.owner)?;
-            Ok((record, plan))
-        })
-        .await
-        .map_err(|_| CacheError::Unavailable)?
-    }
-}
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Installation {
-    schema: u64,
-    bindings: crate::launch_installation::Bindings,
-    store_root: PathBuf,
-    owner: u32,
 }
 #[async_trait]
 impl BrokerRecords for FileRecords {
@@ -160,8 +191,7 @@ impl BrokerRecords for FileRecords {
         }
         let records = self.clone();
         tokio::task::spawn_blocking(move || {
-            let directory = records.directory()?;
-            records.read_record(&directory, run)
+            records.in_directory(|directory| records.read_record(directory, run))
         })
         .await
         .map_err(|_| CacheError::Unavailable)?
@@ -172,17 +202,30 @@ pub(super) fn read_metadata<T: serde::de::DeserializeOwned>(
     name: &str,
     owner: u32,
 ) -> Result<T, CacheError> {
+    serde_json::from_slice(&read_private(directory, name, owner)?)
+        .map_err(|_| CacheError::Unavailable)
+}
+fn read_private(directory: &std::fs::File, name: &str, owner: u32) -> Result<Vec<u8>, CacheError> {
+    read_if_there(directory, name, owner)?.ok_or(CacheError::Unavailable)
+}
+/// None only when nothing has this name. Every other failure is an error.
+fn read_if_there(
+    directory: &std::fs::File,
+    name: &str,
+    owner: u32,
+) -> Result<Option<Vec<u8>>, CacheError> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::{io::Read, os::unix::fs::MetadataExt};
-    let file = std::fs::File::from(
-        openat(
-            directory,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(|_| CacheError::Unavailable)?,
-    );
+    let file = match openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(file) => std::fs::File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(CacheError::Unavailable),
+    };
     let meta = file.metadata().map_err(|_| CacheError::Unavailable)?;
     if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
         return Err(CacheError::Unavailable);
@@ -194,7 +237,7 @@ pub(super) fn read_metadata<T: serde::de::DeserializeOwned>(
     if bytes.len() > 256 * 1024 {
         return Err(CacheError::Unavailable);
     }
-    serde_json::from_slice(&bytes).map_err(|_| CacheError::Unavailable)
+    Ok(Some(bytes))
 }
 pub(crate) struct Resolver {
     pub records: Arc<dyn BrokerRecords>,
@@ -228,8 +271,10 @@ impl ipc::ScopePort<MetadataOnly> for Resolver {
         // Collection is a different authenticated private transport under design001.
         // Never open a local path or pretend its PVC is mounted in boss.
         // A publication command needs authority no metadata scope can supply.
-        if matches!(request.phase, ipc::Phase::Collect | ipc::Phase::Reconcile)
-            || request.phase.needs_publication_authority()
+        if matches!(
+            request.phase,
+            ipc::Phase::Collect {} | ipc::Phase::Reconcile {}
+        ) || request.phase.needs_publication_authority()
         {
             return Err(CacheError::Unavailable);
         }
@@ -253,7 +298,7 @@ impl ipc::ScopePort<MetadataOnly> for Resolver {
         {
             return Err(CacheError::InvalidBinding);
         }
-        if let ipc::Phase::Acquire { generation } = &request.phase
+        if let ipc::Phase::Acquire { generation, .. } = &request.phase
             && generation != &b.storage_generation
         {
             return Err(CacheError::InvalidBinding);
@@ -362,7 +407,7 @@ impl ipc::ScopePort<MetadataOnly> for Resolver {
     }
 }
 
-pub(super) fn native_identity(object: &Value, kind: &str, name: &str) -> Result<(), CacheError> {
+pub(crate) fn native_identity(object: &Value, kind: &str, name: &str) -> Result<(), CacheError> {
     if object["apiVersion"] != "v1"
         || object["kind"] != kind
         || object["metadata"]["namespace"] != crate::launch_job::NAMESPACE
@@ -393,7 +438,7 @@ fn bare_row(original: &Value, what: &str) -> Result<Value, CacheError> {
         .map_err(|_| CacheError::InvalidBinding)
 }
 
-pub(super) fn credential_row(
+pub(crate) fn credential_row(
     original: &Value,
 ) -> Result<boss_jobs::credentials::CredentialRow, CacheError> {
     serde_json::from_value(bare_row(original, "the credential read")?)
@@ -401,7 +446,18 @@ pub(super) fn credential_row(
 }
 
 pub(super) fn registered_run(record: &Record, original: &Value) -> Result<(), CacheError> {
-    let p = &record.prepared;
+    registered_execution(&record.prepared, &record.prompt_sha256, original)
+}
+/// The registered run's own expectation of this execution: an open agent-run
+/// whose one active building step names its actor, observer, snapshot and
+/// prompt. The launch admission judges a command against it before a protected
+/// record exists, so it takes the command's parts rather than a Record (68e53553
+/// S4). The row is read bare, as every registry row here is.
+pub(crate) fn registered_execution(
+    p: &crate::launch_controller::Prepared,
+    prompt_sha256: &str,
+    original: &Value,
+) -> Result<(), CacheError> {
     let run = bare_row(original, "the run read")?;
     let building = run["steps"]
         .as_array()
@@ -422,7 +478,7 @@ pub(super) fn registered_run(record: &Record, original: &Value) -> Result<(), Ca
         || expectation["observer"] != p.observer
         || expectation["actor"] != p.actor
         || expectation["snapshot_sha256"] != p.snapshot.sha256
-        || expectation["prompt_sha256"] != record.prompt_sha256
+        || expectation["prompt_sha256"] != prompt_sha256
     {
         return Err(CacheError::InvalidBinding);
     }
@@ -430,7 +486,7 @@ pub(super) fn registered_run(record: &Record, original: &Value) -> Result<(), Ca
 }
 /// One owner for the existing metadata IPC and private collector's protected
 /// installation shape. This validates declarations, never an installed mount.
-pub(super) fn protected_record(record: &Record) -> Result<(), CacheError> {
+pub(crate) fn protected_record(record: &Record) -> Result<(), CacheError> {
     let p = &record.prepared;
     let b = &record.bindings;
     if b != &record.installed

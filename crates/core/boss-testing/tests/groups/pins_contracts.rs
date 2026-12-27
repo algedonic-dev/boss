@@ -25,6 +25,8 @@ mod a_re_exec_times_its_work_not_its_start;
 mod a_retired_crate_is_superseded_not_dead;
 #[path = "../a_tree_walk_declares_itself_tree_wide.rs"]
 mod a_tree_walk_declares_itself_tree_wide;
+#[path = "../a_written_priority_is_a_band_never_a_legacy_word.rs"]
+mod a_written_priority_is_a_band_never_a_legacy_word;
 #[path = "../admission_source_discovery_sh.rs"]
 mod admission_source_discovery_sh;
 #[path = "../an_executable_is_written_by_write_exec.rs"]
@@ -55,6 +57,8 @@ mod netboot_sh;
 mod no_in_memory_serving_branch;
 #[path = "../no_unattended_unit_runs_from_a_home.rs"]
 mod no_unattended_unit_runs_from_a_home;
+#[path = "../nothing_starts_a_step_by_put.rs"]
+mod nothing_starts_a_step_by_put;
 #[path = "../ownership_refusal_tests_close_every_config_channel.rs"]
 mod ownership_refusal_tests_close_every_config_channel;
 #[path = "../postgres_client_disconnect.rs"]
@@ -65,6 +69,8 @@ mod request_latency_route_coverage;
 mod the_broker_stage_door_turns_on_whole;
 #[path = "../the_chore_runs_through_a_sor_that_answers_badly.rs"]
 mod the_chore_runs_through_a_sor_that_answers_badly;
+#[path = "../the_declared_completion_check_asks_a_route_the_ledger_has.rs"]
+mod the_declared_completion_check_asks_a_route_the_ledger_has;
 #[path = "../the_dev_session_writes_no_workload_in_boss.rs"]
 mod the_dev_session_writes_no_workload_in_boss;
 #[path = "../the_dispatcher_nominates_nobody.rs"]

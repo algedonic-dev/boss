@@ -338,6 +338,7 @@ async fn a_repinned_packets_inserted_step_is_recorded_at_the_version_it_was_stor
     let plan = boss_jobs::repin::RepinPlan {
         reprojected: vec![],
         inserted: vec![inserted],
+        read: Default::default(),
     };
     let stamp = EventStamp::new("jobs", author());
     let record = boss_jobs::repin::record(&plan, 1, 2, "emp-cto", stamp.timestamp);

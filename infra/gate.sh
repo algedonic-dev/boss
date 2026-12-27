@@ -1369,7 +1369,8 @@ file_input_scan() { # <want_tests: 0|1>
                 joined = (substr(rest, 1, RSTART - 1) ~ /\.join\($/)
                 named = (substr(rest, 1, RSTART - 1) ~ /^[[:space:]]*(pub(\([a-z]+\))? )?(const|static) [A-Z0-9_]+: &[^=]*str = $/)
                 rest = substr(rest, RSTART + RLENGTH)
-                if (spec !~ /\//) continue
+                # A test can also join a root document such as CLAUDE.md.
+                if (spec !~ /\// && !(want_tests && test != "" && joined && spec ~ /^[[:alnum:]_-]+\.md$/)) continue
                 # A literal with whitespace in it is a sentence that
                 # mentions a path, not a path.
                 if (spec ~ /[[:space:]]/) continue
@@ -1394,6 +1395,20 @@ file_input_scan() { # <want_tests: 0|1>
         want_tests && test != "" && (closes || $0 == indent "}") { flush_test(FNR); closes = 0 }
         END { if (test != "") flush_test(0) }
     ' /dev/null
+}
+
+# The bounded START fixture checks its source reads against the citations
+# printed by the renderer (f99ef3bb, cc50af09). Select its crate pins
+# from those same reads, including crate paths the reader map skips.
+# This augments only preflight's pin plan, so the gate's suite scope
+# still comes from crates_from_paths.
+start_source_pin_crates() { # <changed paths, newline separated>
+    local reads
+    reads=$(file_input_scan 1) || return 1
+    printf '%s\n' "$reads" | awk -v paths="$1" '
+        BEGIN { n = split(paths, changed, "\n"); for (i = 1; i <= n; i++) want[changed[i]] = 1 }
+        ($1 in want) && $2 == "boss-cli" && $4 == "an_invariant_source_change_reads_its_bounded_start_headroom_before_the_gate" { print $2 }
+    ' | sort -u
 }
 
 # THE TESTS THAT READ A CHANGED FILE, for `--lint` (backlog 136d6b5b).
@@ -1513,6 +1528,26 @@ reader_tests() { # <changed path>... (every changed path when none)
     [ -n "$runs" ] || return 0
     runs=$(printf '%s\n' "$runs" | python3 infra/gate-runner/test-targets.py) || return 1
     printf '%s\n' "$runs" | sed 's/^/run /'
+}
+
+# The CLI model settings travel together, even when only one file moves
+# (backlog a0d18d46). Use the canonical pricing, placement and session
+# checks. A missing reader, one that needs the database, or a read the
+# map cannot place keeps the full gate.
+agent_cli_model_readers() {
+    local paths rows required
+    local -a config_files=()
+    paths=$(python3 infra/gate-runner/agent-cli-model-change.py "$AUTO_TRUNK") || return 1
+    mapfile -t config_files <<< "$paths"
+    rows=$(reader_tests "${config_files[@]}") || return 1
+    if grep -qv '^run ' <<< "$rows"; then return 1; fi
+    for required in the_cli_agents_are_registrable_and_priced dev_session_sh the_cli_sessions_reach_their_doors; do
+        if ! grep -Eq "^run [^ ]+ [^ ]+ ${required}$" <<< "$rows"; then
+            echo "gate: cannot place required CLI config reader $required" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' "$rows" | cut -d' ' -f2-
 }
 
 # Which line ranges of Rust OPEN a test database, read as code: stdin is
@@ -2482,9 +2517,20 @@ run_reader_tests() {
 # Build <record>s' packages and targets in one cargo invocation, its JSON
 # list of them added to <listing>. Every package, then the union of
 # selectors: the lib, each bin, each test target, once each.
+#
+# PIN_BUILD_JOBS, when set, is the width the compile may take: the
+# pre-flight sets what its memory holds (`wt_test_build_jobs`, backlog
+# 99711220). It is read HERE so a set that builds its own after a red
+# shared build is held to it too; the runs keep CARGO_BUILD_JOBS. The gate
+# sets nothing.
+PIN_BUILD_JOBS=""
 build_declared_pins() { # <label> <listing> <crate selector name>...
-    local label="$1" listing="$2" crate sel sels
+    local label="$1" listing="$2" crate sel sels ambient="${CARGO_BUILD_JOBS:-}"
     shift 2
+    if [ -n "${PIN_BUILD_JOBS:-}" ] && [ "$PIN_BUILD_JOBS" != "$ambient" ]; then
+        local -x CARGO_BUILD_JOBS="$PIN_BUILD_JOBS"
+        echo "gate: the pin build runs $PIN_BUILD_JOBS jobs wide, not ${ambient:-one per CPU}: a test binary takes up to 6.4 GiB to compile, and this container's memory holds no more of them at once"
+    fi
     local -a build=()
     for crate in $(printf '%s\n' "$@" | cut -d' ' -f1 | sort -u); do build+=(-p "$crate"); done
     sels=$(printf '%s\n' "$@" | cut -d' ' -f2 | sort -u)
@@ -3228,8 +3274,25 @@ fi
 AUTO_LINTS_ONLY=0
 AUTO_SKIP_FIXTURE=0
 AUTO_DATA_ONLY=0
+AUTO_AGENT_CLI_MODEL_ONLY=0
 if [ "$AUTO" -eq 1 ]; then
     scope_self_test
+    cli_changes=$(changed_paths | awk '/^infra\/dev\/cli\// && $0 != "infra/dev/cli/gemini-cli.toml"')
+    if [ -n "$cli_changes" ]; then
+        if cli_readers=$(agent_cli_model_readers); then
+            mapfile -t READERS <<< "$cli_readers"
+            mapfile -t NAMED < <(printf '%s\n' "$cli_readers" | cut -d' ' -f1 | sort -u)
+            AUTO_SKIP_FIXTURE=1
+            AUTO_DATA_ONLY=1
+            AUTO_AGENT_CLI_MODEL_ONLY=1
+            echo "gate: --auto agent CLI models only — reader tests: $(printf '%s\n' "$cli_readers" | cut -d' ' -f3 | paste -sd ' ' -)"
+        else
+            AUTO=0
+            echo "gate: --auto could not qualify this agent CLI change for reader tests only; running the full gate"
+        fi
+    fi
+fi
+if [ "$AUTO" -eq 1 ] && [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 0 ]; then
     DERIVED=$(crates_from_paths)
     if [ -n "$DERIVED" ]; then
         for c in $DERIVED; do SCOPE+=(-p "$c"); NAMED+=("$c"); done
@@ -3316,7 +3379,9 @@ if [ "$INTEGRATION_PACKAGING_UNREAD" -eq 0 ] && { [ "$AUTO" -eq 1 ] || [ "${#SCO
     tw_tests=""
     while read -r tw_crate tw_sel tw_test; do
         [ -n "$tw_crate" ] || continue
-        case " ${NAMED[*]:-} " in *" ${tw_crate} "*) continue ;; esac
+        if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 0 ]; then
+            case " ${NAMED[*]:-} " in *" ${tw_crate} "*) continue ;; esac
+        fi
         TREE_WIDE+=("${tw_crate} ${tw_sel} ${tw_test}")
         tw_tests="${tw_tests} ${tw_test}"
     done <<< "$tw_records"
@@ -3855,6 +3920,7 @@ write_receipt() {
   "mode": "${mode}",
   "scope": "${NAMED[*]:-}",
   "data_only": $( [ "${AUTO_DATA_ONLY:-0}" -eq 1 ] && echo true || echo false ),
+  "agent_cli_models_only": $( [ "${AUTO_AGENT_CLI_MODEL_ONLY:-0}" -eq 1 ] && echo true || echo false ),
   "head": "$(git -C "$GATE_REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)",
   "dirty": $( [ -n "$(git -C "$GATE_REPO_ROOT" status --porcelain 2>/dev/null)" ] && echo true || echo false ),
   "host": "$(hostname 2>/dev/null || echo unknown)",
@@ -5142,17 +5208,9 @@ if [ "$LINT" -eq 1 ]; then
     if [ "$LINT_NO_BASE" -eq 1 ]; then
         cp_crates=$(printf '%s\n' crates/*/*/src | cut -d/ -f3)
     else
-        cp_crates=$LINT_CRATES
-        # The bounded START tests live in boss-cli, but the shared input
-        # contract (including its byte bound) lives in boss-jobs. The reader
-        # map skips crates/, so select those crate pins on this path too
-        # (f99ef3bb, cc50af09). The gate's suite scope stays as derived.
         cp_changed=$(changed_paths) || { echo "gate: cannot read paths for pre-flight crate pins" >&2; exit 1; }
-        case $'\n'"$cp_changed"$'\n' in
-            *$'\ncrates/core/boss-jobs/src/execution_inputs.rs\n'*)
-                cp_crates=$(printf '%s\n' "$cp_crates" boss-cli | sort -u)
-                ;;
-        esac
+        cp_source_crates=$(start_source_pin_crates "$cp_changed") || { echo "gate: cannot read bounded START sources for pre-flight crate pins" >&2; exit 1; }
+        cp_crates=$(printf '%s\n' "$LINT_CRATES" "$cp_source_crates" | sort -u)
     fi
     # shellcheck disable=SC2086 # crate names are words by construction
     cp_records=$(crate_pins $cp_crates) || { echo "gate: cannot resolve crate pin membership" >&2; exit 1; }
@@ -5192,6 +5250,7 @@ if [ "$LINT" -eq 1 ]; then
     if [ $((${#TREE_WIDE[@]} + ${#CRATE_PINS[@]} + ${#READERS[@]})) -gt 0 ]; then
         PIN_LISTING=$(mktemp) || { echo "gate: cannot make a temp file for the pin build's target list" >&2; exit 1; }
         echo ""
+        PIN_BUILD_JOBS=$(wt_test_build_jobs "${CARGO_BUILD_JOBS:-}")
         check "pin build" run_pin_build
         # Red, it is no build to share: each set below builds its own.
         if [ "$CHECK_STATUS" -ne 0 ]; then rm -f "$PIN_LISTING"; PIN_LISTING=""; fi
@@ -5272,13 +5331,20 @@ fi
 # so scoping the gate to the changed crate scoped the check away and the
 # first thing to notice was a train. Running it unscoped here puts a
 # fixture break in front of the agent who caused it.
-if [ "$AUTO_SKIP_FIXTURE" -eq 1 ]; then
+if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 1 ]; then
+    echo "gate: skipping fixture — CLI model readers require no test database"
+elif [ "$AUTO_SKIP_FIXTURE" -eq 1 ]; then
     echo "gate: skipping fixture — no crate and no schema change to break it"
 else
     check "fixture" cargo test -p boss-testing --features postgres --test fixture_smoke --no-fail-fast
 fi
 
-if [ "$AUTO_LINTS_ONLY" -eq 1 ]; then
+if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 1 ]; then
+    PIN_LISTING=$(mktemp) || { echo "gate: cannot make a temp file for the pin build's target list" >&2; exit 1; }
+    check "pin build" run_pin_build
+    if [ "$CHECK_STATUS" -ne 0 ]; then rm -f "$PIN_LISTING"; PIN_LISTING=""; fi
+    check "reader tests" run_reader_tests
+elif [ "$AUTO_LINTS_ONLY" -eq 1 ]; then
     echo "gate: skipping clippy / build / test — nothing changed implies a crate"
 elif [ "${#SCOPE[@]}" -eq 0 ]; then
     # Full gate — the CI shape.
@@ -5347,6 +5413,7 @@ fi
 if [ "${#TREE_WIDE[@]}" -gt 0 ]; then
     check "tree-wide pins" run_tree_wide_pins
 fi
+[ -z "$PIN_LISTING" ] || rm -f "$PIN_LISTING"
 
 # THE WEB SUITE. Unit + build + the mocked Playwright suite; before
 # this gate ran svelte-check alone, so a car could pass here and red the

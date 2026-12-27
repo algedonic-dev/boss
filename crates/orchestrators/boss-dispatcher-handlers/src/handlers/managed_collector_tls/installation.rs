@@ -21,6 +21,24 @@ mod incarnation;
 pub(crate) use incarnation::Incarnation;
 #[path = "installation/custody.rs"]
 mod custody;
+#[path = "installation/launch_group.rs"]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "68e53553 S4: the owning launch driver that authenticates a group's intent is ported after this journal"
+    )
+)]
+mod launch_group;
+#[path = "installation/mutation.rs"]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "68e53553 S4: the lifecycle's Secret writes route through this journal in a later part of S4"
+    )
+)]
+mod mutation;
 
 /// A request's durable record, written before anything is minted for it. It
 /// names the custody that made it, so a later owner can tell whose it was.
@@ -232,6 +250,10 @@ impl HttpPodReader {
             return Err(Refused);
         }
         let client = reqwest::Client::builder()
+            // One protected native attempt is one wire request: the CREATE
+            // journal's POST and the Secret's swap are never resent by the
+            // client on its own (68e53553 S4).
+            .retry(reqwest::retry::never())
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .tls_built_in_root_certs(false)
@@ -331,11 +353,15 @@ impl TrustPlan {
     }
 }
 
+#[derive(Clone)]
 pub struct FileBoundStore {
     root: Arc<custody::ProtectedRoot>,
     owner: u32,
     store: Arc<dyn SecretStore>,
     reader: Arc<dyn PodReader>,
+    /// The cluster port the swap journal (installation/mutation.rs) reads
+    /// and swaps the TLS Secret through. None refuses every journaled swap.
+    tls_native: Option<Arc<dyn observer::TlsNative>>,
 }
 
 /// The one broker serving this installation. It is the held OS lock itself,
@@ -354,6 +380,56 @@ pub struct ServingOwner {
 impl ServingOwner {
     pub fn original(&self) -> &Original {
         &self.original
+    }
+    /// How many clones hold this owner's lock, so a test can see that work
+    /// which outlived its waiter still holds the installation.
+    #[cfg(test)]
+    pub(super) fn holders(&self) -> usize {
+        Arc::strong_count(&self.lock)
+    }
+}
+/// The private directory the owner keeps its launch records in, used only
+/// while the installation is still that owner's. Holding it holds the owner,
+/// and every use, a read or the create-exclusive write of a stop proof
+/// (collector/stop.rs), is a use of the root like any other: before and after it,
+/// the root's pinned locks, the held lock being the installation's own file
+/// and the selected custody are judged again, with the directory itself. An
+/// owner whose serving lock was unlinked or replaced, or whose custody head
+/// was lost, is refused at its next read, so a broker that took the
+/// installation since never shares a run's record with it (review 87168992
+/// F1, 68e53553). A directory renamed into its place is still never read:
+/// the descriptor is the one the held installation handed back.
+#[derive(Clone)]
+pub(crate) struct MetadataDirectory {
+    root: Arc<custody::ProtectedRoot>,
+    owner: u32,
+    directory: Arc<File>,
+    custody: ServingOwner,
+}
+impl MetadataDirectory {
+    pub(crate) fn owner(&self) -> u32 {
+        self.owner
+    }
+    /// Blocking: it reads the root, so call it off the async runtime.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&File) -> T) -> Result<T, Refused> {
+        self.held()?;
+        let result = f(&self.directory);
+        self.held()?;
+        Ok(result)
+    }
+    fn held(&self) -> Result<(), Refused> {
+        self.root.check(self.owner)?;
+        custody::owner_at(&self.root, self.owner, &self.custody)?;
+        custody::resolve(&self.root, self.owner, &self.custody.custody)?;
+        let metadata = self.directory.metadata().map_err(|_| Refused)?;
+        if !metadata.is_dir() || metadata.uid() != self.owner || metadata.mode() & 0o777 != 0o700 {
+            return Err(Refused);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn serving_owner(&self) -> &ServingOwner {
+        &self.custody
     }
 }
 impl FileBoundStore {
@@ -377,12 +453,15 @@ impl FileBoundStore {
     /// The private directory the owner keeps its launch records in, handed
     /// back with the owner so a reader of it holds the installation. A
     /// matching UUID or a copied installation is not enough: the owner's held
-    /// lock must be this installation's own file. Its one reader is
-    /// `scope::FileRecords::from_installation` (68e53553 S4).
+    /// lock must be this installation's own file. Its readers are
+    /// `scope::FileRecords::from_installation` (68e53553 S4) and a launch
+    /// admission's retain, which proves the bindings it judged against the
+    /// installation's own (launch_group/inputs.rs, review 81c4633a F1).
     pub(crate) async fn metadata_directory(
         &self,
         custody: ServingOwner,
-    ) -> Result<(Arc<File>, u32, ServingOwner), Refused> {
+    ) -> Result<MetadataDirectory, Refused> {
+        let protected = self.root.clone();
         self.filesystem(move |root, owner| {
             custody::owner_at(root, owner, &custody)?;
             custody::resolve(root, owner, &custody.custody)?;
@@ -407,7 +486,12 @@ impl FileBoundStore {
             if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o700 {
                 return Err(Refused);
             }
-            Ok((Arc::new(directory), owner, custody))
+            Ok(MetadataDirectory {
+                root: protected,
+                owner,
+                directory: Arc::new(directory),
+                custody,
+            })
         })
         .await
     }
@@ -436,7 +520,14 @@ impl FileBoundStore {
             owner,
             store,
             reader,
+            tls_native: None,
         })
+    }
+    /// The cluster port the TLS Secret's swap journal reads and swaps
+    /// through. Constructing it installs no authority.
+    pub fn with_tls_native(mut self, native: Arc<dyn observer::TlsNative>) -> Self {
+        self.tls_native = Some(native);
+        self
     }
     pub(super) async fn filesystem<T: Send + 'static>(
         &self,
@@ -586,6 +677,11 @@ impl FileBoundStore {
     /// still knows, with its generation authority intact. Anything partial is
     /// refused rather than answered no.
     async fn recorded(&self, request: uuid::Uuid) -> Result<bool, Refused> {
+        Ok(self.producer(request).await?.is_some())
+    }
+    /// The incarnation whose custody reserved this request, judged as
+    /// `recorded` judges it; none when nothing was reserved.
+    async fn producer(&self, request: uuid::Uuid) -> Result<Option<Incarnation>, Refused> {
         if request.is_nil() {
             return Err(Refused);
         }
@@ -597,7 +693,7 @@ impl FileBoundStore {
             custody::selected(root, owner)?;
             match open(root, &name, OFlags::RDONLY) {
                 Ok(_) => (),
-                Err(error) if error == rustix::io::Errno::NOENT => return Ok(false),
+                Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
                 Err(_) => return Err(Refused),
             }
             let record: GenerationOwner =
@@ -609,10 +705,47 @@ impl FileBoundStore {
             {
                 return Err(Refused);
             }
-            custody::resolve(root, owner, &record.producer_custody_sha256)?;
+            let producer = custody::resolve(root, owner, &record.producer_custody_sha256)?;
             FileAuthority::open_child(root, owner, record.installation, request)
                 .map_err(|_| Refused)?;
-            Ok(true)
+            Ok(Some(producer))
+        })
+        .await
+    }
+    /// The incarnation that reserved this generation. A launch group may
+    /// journal a CREATE only under the producer that reserved its generation:
+    /// a successor's custody, or a generation this installation never
+    /// reserved, is refused (68e53553 S4).
+    pub(super) async fn generation_producer(
+        &self,
+        generation: uuid::Uuid,
+    ) -> Result<Incarnation, Refused> {
+        self.producer(generation).await?.ok_or(Refused)
+    }
+    /// The incarnation this owner serves: the custody the installation
+    /// selects now, held by this owner's own lock. A copied owner, or one
+    /// whose custody is no longer the selected one, is refused.
+    pub(super) async fn owner_incarnation(
+        &self,
+        serving: &ServingOwner,
+    ) -> Result<Incarnation, Refused> {
+        let serving = serving.clone();
+        self.filesystem(move |root, owner| {
+            custody::owner_at(root, owner, &serving)?;
+            custody::resolve(root, owner, &serving.custody)
+        })
+        .await
+    }
+    /// This generation's own authority, for a test that drives it directly.
+    #[cfg(test)]
+    pub(super) async fn generation_authority(
+        &self,
+        generation: uuid::Uuid,
+    ) -> Result<FileAuthority, Refused> {
+        let installation = self.original().await?.installation;
+        self.generation_producer(generation).await?;
+        self.filesystem(move |root, owner| {
+            FileAuthority::open_child(root, owner, installation, generation).map_err(|_| Refused)
         })
         .await
     }

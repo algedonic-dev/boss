@@ -74,6 +74,12 @@ async fn read_pass(doors: &Doors<'_>, packet: &str) -> Result<(Value, Option<Rec
     Ok((row, receipt))
 }
 
+fn receiptless_ownership(row: &Value, packet: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    super::super::unsubmitted_filing_line(row, packet, now).unwrap_or_else(|| {
+        format!("{packet} has no recorded durable submission. Ownership is unknown.")
+    })
+}
+
 async fn observe_on(
     doors: &Doors<'_>,
     packet: &str,
@@ -88,20 +94,6 @@ async fn observe_on(
             tokio::time::sleep(poll).await;
             continue;
         };
-        match receipt {
-            Some(receipt) => {
-                let md = row.get("metadata").context("gate lost metadata")?;
-                say(&format!(
-                    "resident owns {packet}; accepted {} by {}; {}",
-                    receipt.applied_at,
-                    receipt.actor,
-                    standing(md, boss_clock_client::wall_now())
-                ));
-            }
-            None => say(&format!(
-                "{packet} has legacy ownership; this observer cannot renew or adopt it"
-            )),
-        }
         if let Some(verdict) = own_verdict(packet, &row)? {
             println!("{}", verdict_line(&verdict, packet, &row));
             if verdict != "green" {
@@ -111,6 +103,19 @@ async fn observe_on(
                 );
             }
             return Ok(());
+        }
+        let now = boss_clock_client::wall_now();
+        match receipt {
+            Some(receipt) => {
+                let md = row.get("metadata").context("gate lost metadata")?;
+                say(&format!(
+                    "resident owns {packet}; accepted {} by {}; {}",
+                    receipt.applied_at,
+                    receipt.actor,
+                    standing(md, now)
+                ));
+            }
+            None => say(&receiptless_ownership(&row, packet, now)),
         }
         tokio::time::sleep(poll).await;
     }
@@ -243,6 +248,29 @@ mod tests {
         let fields = md.as_object_mut().unwrap();
         fields.extend(extra.as_object().unwrap().clone());
         md
+    }
+
+    #[test]
+    fn a_stale_filing_reports_an_expired_owner_and_the_supported_doors() {
+        let row = json!({"status": "open", "opened_at": "2000-01-01T00:00:00Z",
+            "metadata": {boss_jobs::gate_admission::FILING_PENDING: true}});
+        let said = receiptless_ownership(&row, PACKET, at("2000-01-01T00:05:01Z"));
+        assert!(said.contains("expired"), "{said}");
+        assert!(said.contains("settle"), "{said}");
+        assert!(
+            said.contains(&format!("boss gate --withdraw {PACKET} --reason")),
+            "{said}"
+        );
+        assert!(!said.contains("submission is pending"), "{said}");
+    }
+
+    #[test]
+    fn a_filing_marker_distinguishes_pending_submission_from_unknown_ownership() {
+        let now = at("2000-01-01T00:05:00Z");
+        let filed = json!({"status": "open", "opened_at": "2000-01-01T00:00:00Z",
+            "metadata": {boss_jobs::gate_admission::FILING_PENDING: true}});
+        assert!(receiptless_ownership(&filed, PACKET, now).contains("submission is pending"));
+        assert!(receiptless_ownership(&json!({}), PACKET, now).contains("Ownership is unknown"));
     }
 
     /// A waiter names its place, the running count against the bound and

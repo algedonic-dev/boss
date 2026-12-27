@@ -183,6 +183,10 @@ impl Tree {
     }
 
     fn run(&self, mode: &str) -> Output {
+        self.run_with(mode, &[])
+    }
+
+    fn run_with(&self, mode: &str, env: &[(&str, &str)]) -> Output {
         let path = std::env::var("PATH").unwrap_or_default();
         Command::new("bash")
             .arg(self.tree.join("infra/gate.sh"))
@@ -198,6 +202,7 @@ impl Tree {
             // fixed here rather than inherited from whoever runs this.
             .env("CARGO_BUILD_JOBS", "2")
             .env("GIT_CEILING_DIRECTORIES", "")
+            .envs(env.iter().copied())
             .output()
             .unwrap_or_else(|e| panic!("run gate.sh {mode} in {}: {e}", self.tree.display()))
     }
@@ -438,6 +443,106 @@ fn lint_runs_every_declared_tree_wide_pin() {
 /// it: `{sels}` is where the package and target selectors go.
 const ONE_BUILD: &str = "test -p boss-testing {sels} --all-features --no-fail-fast --no-run \
      --message-format json-render-diagnostics";
+
+/// THE ONE BUILD FITS ITS CONTAINER (backlog 99711220). Its test binaries
+/// take up to 6.4 GiB of compiler each, so at the worker's 4 jobs three of
+/// them together ended a 16 GiB worker, four times by 2026-12-26. The
+/// build is told a width its memory holds, and what runs after it keeps
+/// the width it had.
+#[test]
+fn the_pin_build_is_no_wider_than_its_memory_holds() {
+    let body = format!(
+        "echo \"jobs=${{CARGO_BUILD_JOBS:-unset}} $1\" >> \"${{0%/bin/cargo}}/jobs.log\"\n{LISTING}"
+    );
+    for (limit, width) in [("17179869184", "2"), ("max", "4")] {
+        let tree = Tree::with(&format!("memory-{width}"), &[PIN], &body);
+        tree.pin_exe("echo \"ran at ${CARGO_BUILD_JOBS:-unset}\" >> \"${0%/exe/*}/jobs.log\"\n");
+        let file = tree.dir.join("memory.max");
+        boss_testing::write_file(&file, &format!("{limit}\n"));
+        let out = tree.run_with(
+            "--lint",
+            &[
+                ("CARGO_BUILD_JOBS", "4"),
+                ("WT_MEMORY_LIMIT_FILE", &file.display().to_string()),
+            ],
+        );
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{t}");
+        let jobs = std::fs::read_to_string(tree.dir.join("jobs.log")).unwrap_or_default();
+        let jobs: Vec<_> = jobs
+            .lines()
+            .filter(|l| l.ends_with(" test") || l.starts_with("ran at"))
+            .collect();
+        assert_eq!(
+            jobs,
+            [format!("jobs={width} test").as_str(), "ran at 4"],
+            "limit {limit}:\n{t}"
+        );
+        assert_eq!(
+            t.contains("the pin build runs 2 jobs wide, not 4"),
+            width == "2",
+            "a narrowed build says so, and only that:\n{t}"
+        );
+    }
+}
+
+/// A FAILED SHARED BUILD DOES NOT WIDEN THE NEXT ONE (review b13669b8, F1).
+/// Its listing is handed to nobody, so each set below compiles its own —
+/// the same test binaries in the same container, at the same width. Three
+/// sets of one package each here, so four compiles in all.
+#[test]
+fn every_build_after_a_failed_shared_one_keeps_its_width() {
+    let tree = all_three_sets("fallback-width");
+    boss_testing::write_exec(
+        &tree.dir.join("bin/cargo.listing"),
+        &format!(
+            "#!/usr/bin/env bash\n{}",
+            LISTING.replace("${0%/bin/cargo}", "${0%/bin/cargo.listing}")
+        ),
+    );
+    // Only the first `--no-run`, the shared one, fails.
+    boss_testing::write_exec(
+        &tree.dir.join("bin/cargo"),
+        "#!/usr/bin/env bash\n\
+         case \" $* \" in *' --no-run '*) ;; *) exit 0 ;; esac\n\
+         log=\"${0%/bin/cargo}/jobs.log\"; first=; [ -e \"$log\" ] || first=1\n\
+         echo \"built at ${CARGO_BUILD_JOBS:-unset}\" >> \"$log\"\n\
+         [ -z \"$first\" ] || exit 101\n\
+         bash \"$0.listing\" \"$@\"\n",
+    );
+    tree.pin_exe("echo \"ran at ${CARGO_BUILD_JOBS:-unset}\" >> \"${0%/exe/*}/jobs.log\"\n");
+    let file = tree.dir.join("memory.max");
+    boss_testing::write_file(&file, "17179869184\n");
+    let out = tree.run_with(
+        "--lint",
+        &[
+            ("CARGO_BUILD_JOBS", "4"),
+            ("WT_MEMORY_LIMIT_FILE", &file.display().to_string()),
+        ],
+    );
+    let t = text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the shared build's failure still reds the run:\n{t}"
+    );
+    let log = std::fs::read_to_string(tree.dir.join("jobs.log")).unwrap_or_default();
+    let lines = |prefix: &str| -> Vec<String> {
+        log.lines()
+            .filter_map(|l| l.strip_prefix(prefix).map(str::to_string))
+            .collect()
+    };
+    assert_eq!(
+        lines("built at "),
+        ["2", "2", "2", "2"],
+        "the shared build, then each set's own:\n{log}\n{t}"
+    );
+    assert_eq!(
+        lines("ran at "),
+        ["4", "4", "4", "4"],
+        "the runs keep the width they had:\n{log}\n{t}"
+    );
+}
 
 /// ONE BUILD, IN ONE FEATURE RESOLUTION (backlog e06ae1eb). Measured
 /// 2026-11-27 over 11 retained gate logs: a scoped car gate's tree-wide

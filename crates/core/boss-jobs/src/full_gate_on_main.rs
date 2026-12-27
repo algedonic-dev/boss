@@ -692,7 +692,7 @@ pub fn red_item_body(
         "owner_id": owner,
         "status": "open",
         "tags": [],
-        "priority": "urgent",
+        "priority": "critical",
         "metadata": {
             "input_channel": "pipeline-failure",
             "source": {"kind": "gate-run", "id": run},
@@ -1238,7 +1238,7 @@ mod tests {
             &stray,
             "emp-x",
         );
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["metadata"]["input_channel"], "pipeline-failure");
         assert_eq!(
             body["metadata"]["source"],

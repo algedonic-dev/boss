@@ -1,10 +1,13 @@
 # Every hour, each HELD car whose review stands at a CHANGES verdict is
-# judged again: its item's build goes back to the car's builder seat by
-# the same judgement and the same writes the verdict's own rule makes —
-# one return, this its backstop, never a second route (be65f8ef). A
-# build returned before the seat, or whose nomination was refused, and
-# still ready and nobody's, is nominated here. A CHANGES that has stood at the
-# recorded held head for `alarm_hours` files one alarm (205ce78a, 8493ca22).
+# judged again: its item's build goes back to its station, named to
+# nobody, by the same judgement and the same writes the verdict's own
+# rule makes — one return, this its backstop, never a second route. A
+# returned build still ready and nobody's is left as it is (efe5454e:
+# at 01:00Z on 2026-12-18 this sweep named the four repairs 79a3f319,
+# d13c6642, 4d416279 and 70c640ba to a seat switched off since 17:57Z
+# the day before, after a hand had returned them). A CHANGES that has
+# stood at the recorded held head for `alarm_hours` files one alarm
+# (205ce78a, 8493ca22), naming nobody.
 #
 # THE CASE. Measured 2026-11-21 16:14-16:30Z (triage run 85bad576, 15
 # held CHANGES cars read whole): 11 were stranded. Seven had been
@@ -38,11 +41,11 @@ passed at the reviewed head of this held car" or "the run this build
 waited on closed". Its event twin acts only on the verdict's own write.
 Measured 2026-11-21 (backlog 205ce78a): 11 of 15 held CHANGES cars
 stranded, the oldest eight days, four of them on a build active on a
-closed run. It returns a build to the car's builder seat exactly as the
-verdict rule would (be65f8ef: nominated, through the conditional door,
-to the seat that built the car) and files one urgent alarm per
-unrepaired car, owned by the platform owner, assigned to nobody; it
-claims nothing.
+closed run. It returns a build to its station exactly as the verdict
+rule would (efe5454e): a released build waits unassigned for an eligible
+builder, and a build already ready keeps any standing assignment. It
+files one urgent alarm per unrepaired car, owned by the platform owner
+and assigned to nobody.
 """
 version = 3
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

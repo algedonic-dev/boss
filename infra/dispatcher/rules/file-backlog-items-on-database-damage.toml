@@ -1,0 +1,27 @@
+# A damaged index or table, or a check that did not finish, is one urgent
+# item each (backlog 8eb77136, design 61132475).
+#
+# infra/postgres/database-integrity.py prints a bounded set of RED lines for
+# damaged objects, an overflow alarm with counts, and an alarm when coverage
+# is incomplete. boss-chore.sh keeps those on the packet's run step. A check
+# that died before reporting files the declared route instead.
+[[rule]]
+name = "file-backlog-items-on-database-damage"
+why = """
+A CROSS-PROTOCOL REACTOR: maintenance-database-integrity -> backlog-item,
+which no Workflow consequence can express, because the check's protocol
+records its own run and cannot open another kind's packet. On 2026-12-24 a
+damaged index dropped three hours of rule firings and no alarm was filed;
+a session reading logs found it (backlog 8eb77136). No authority is widened:
+the handler is the one the crawl and the deposit already use. It files one
+backlog-item per recorded RED route while none is open for it, and one note
+on the check's packet. Critical, because a damaged index loses writes until
+someone acts.
+"""
+on_event = "jobs.job.closed"
+when = 'kind = "maintenance-database-integrity" AND outcome = "failed"'
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+[[rule.do]]
+handler = "maintenance.chore.file_reds"
+args = { step = "\"run\"", design = "\"61132475\"", area = "\"postgres\"", priority = "\"critical\"", no_red_failure_route = "\"check:died\"" }

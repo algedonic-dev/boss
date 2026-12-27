@@ -212,11 +212,28 @@ async fn patch_metadata(
     job_id: &str,
     body: &str,
 ) -> axum::http::Response<Body> {
+    write_job(
+        app,
+        user,
+        "PATCH",
+        &format!("/api/jobs/{job_id}/metadata"),
+        body,
+    )
+    .await
+}
+
+async fn write_job(
+    app: &Router,
+    user: &User,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
     app.clone()
         .oneshot(
             Request::builder()
-                .method("PATCH")
-                .uri(format!("/api/jobs/{job_id}/metadata"))
+                .method(method)
+                .uri(uri)
                 .header("content-type", "application/json")
                 .header("x-boss-user", serde_json::to_string(user).unwrap())
                 .body(Body::from(body.to_string()))
@@ -224,6 +241,118 @@ async fn patch_metadata(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn car_operator_stop_is_reserved_at_admission() {
+    use boss_jobs::car::OPERATOR_STOP;
+    use serde_json::json;
+
+    let (app, jobs) = build_app(Arc::new(
+        FakePolicyClient::builder()
+            .allow("service-tech", Action::Create, Resource::job(), Scope::All)
+            .build(),
+    ));
+    let user = filer("emp-1");
+    let mut car = job_with_metadata(
+        "00000000-0000-0000-0000-000000000093",
+        &user.id,
+        json!({(OPERATOR_STOP): true}),
+    );
+    car.kind = "ship-a-change".into();
+    let response = write_job(
+        &app,
+        &user,
+        "POST",
+        "/api/jobs",
+        &serde_json::to_string(&car).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("car-level operator_stop"));
+    assert!(jobs.get_job(&car.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn car_operator_stop_is_reserved_in_both_merges() {
+    use boss_jobs::car::OPERATOR_STOP;
+    use serde_json::json;
+
+    let (app, jobs) = build_app(allow_update());
+    let user = filer("emp-1");
+    let mut car = job_with_metadata(
+        "00000000-0000-0000-0000-000000000093",
+        &user.id,
+        json!({"note": "before"}),
+    );
+    car.kind = "ship-a-change".into();
+    jobs.create_job(&car).await.unwrap();
+    let patch = json!({(OPERATOR_STOP): true, "note": "rejected"});
+    let uri = format!("/api/jobs/{}/metadata", car.id);
+    let command = json!({
+        "contract_version": 2,
+        "idempotency_key": Uuid::new_v4(),
+        "expected": {"note": {"present": true, "value": "before"}},
+        "patch": patch,
+    });
+    for (method, path, body) in [
+        ("PATCH", uri.clone(), patch.to_string()),
+        ("POST", format!("{uri}/conditional"), command.to_string()),
+    ] {
+        let response = write_job(&app, &user, method, &path, &body).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{method} {path}");
+    }
+    assert_eq!(
+        jobs.get_job(&car.id).await.unwrap().unwrap().metadata,
+        car.metadata
+    );
+    let response = patch_metadata(&app, &user, &car.id.to_string(), r#"{"note":"ordinary"}"#).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        jobs.get_job(&car.id).await.unwrap().unwrap().metadata,
+        json!({"note": "ordinary"})
+    );
+}
+
+#[tokio::test]
+async fn car_operator_stop_survives_a_full_replacement_as_stored() {
+    use boss_jobs::car::OPERATOR_STOP;
+    use serde_json::{Value, json};
+
+    let (app, jobs) = build_app(allow_update());
+    let user = filer("emp-1");
+    for (n, stored, sent) in [
+        (0x94, None, Some(json!(true))),
+        (0x95, Some(json!(true)), None),
+    ] {
+        let mut car = job_with_metadata(
+            &Uuid::from_u128(n).to_string(),
+            &user.id,
+            json!({"note": "before"}),
+        );
+        car.kind = "ship-a-change".into();
+        if let Some(marker) = stored.as_ref() {
+            car.metadata[OPERATOR_STOP] = marker.clone();
+        }
+        jobs.create_job(&car).await.unwrap();
+        let replacement_metadata = match sent {
+            Some(marker) => json!({"note": "ordinary", (OPERATOR_STOP): marker}),
+            None => json!({"note": "ordinary"}),
+        };
+        let body = serde_json::to_string(&Job {
+            metadata: replacement_metadata,
+            ..car.clone()
+        })
+        .unwrap();
+        let response = write_job(&app, &user, "PUT", &format!("/api/jobs/{}", car.id), &body).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        let after: Value = jobs.get_job(&car.id).await.unwrap().unwrap().metadata;
+        assert_eq!(after.get(OPERATOR_STOP), stored.as_ref());
+        assert_eq!(after["note"], "ordinary");
+    }
 }
 
 #[tokio::test]

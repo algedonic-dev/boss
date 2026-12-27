@@ -91,11 +91,14 @@ pub async fn record_fact_in_tx(
         // each insert mints a fresh random id.
         _ => Uuid::new_v4(),
     };
+    // No conflict target: the id is derived from the key, so a writer that
+    // meets another at the same instant can clash on the primary key before
+    // the key's own index, and a clash on an index not named is an error.
     let inserted: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO financial_facts \
             (id, kind, happened_on, payload, source_table, source_id, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (kind, source_table, source_id) DO NOTHING \
+         ON CONFLICT DO NOTHING \
          RETURNING id",
     )
     .bind(fact_id)

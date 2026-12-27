@@ -24,7 +24,6 @@ pub trait GenerationAuthority: Send + Sync {
         launch: Uuid,
         intent: Value,
     ) -> Result<(), Refused>;
-    async fn register(&self, launch: Uuid, intent: Value) -> Result<(), Refused>;
     async fn reserve_create(&self, launch: Uuid) -> Result<(), Refused>;
     async fn job_created(&self, launch: Uuid, job: Value) -> Result<Value, Refused>;
     async fn start_delete(
@@ -46,6 +45,10 @@ pub trait GenerationAuthority: Send + Sync {
         reply: Value,
     ) -> Result<(), Refused>;
     async fn created(&self, launch: Uuid, job: Value, pod: Value) -> Result<(), Refused>;
+    /// The launch's collector as this authority keeps it, for a caller that no
+    /// longer holds the originals. None until its Job is pinned; it holds no
+    /// Pod until that is pinned too.
+    async fn collector(&self, launch: Uuid) -> Result<Option<Collector>, Refused>;
     async fn admit(
         &self,
         launch: Uuid,
@@ -183,6 +186,15 @@ struct Launch {
     #[serde(default)]
     deletion: Option<Deletion>,
 }
+impl Launch {
+    fn job(&self) -> Option<&Value> {
+        let pinned = self.originals.as_ref().map(|(job, _)| job);
+        pinned.or(self.original_job.as_ref())
+    }
+    fn pod(&self) -> Option<&Value> {
+        self.originals.as_ref().map(|(_, pod)| pod)
+    }
+}
 /// Private native operation custody, never a token issuance assertion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,7 +249,17 @@ pub struct ComputeGroup {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum GroupResolution {
     CancelledWithoutAttempt,
-    CollectionEnded { permit: Uuid },
+    CollectionEnded {
+        permit: Uuid,
+    },
+    /// The collector was proven gone, by the recorded completion of this
+    /// deletion, and no read of it had finished. This says only that nothing
+    /// can read for the group any more. It is no collection and no verdict on
+    /// the login, whose lease or quarantine is the private store's and is
+    /// ended only there (David, 2026-12-25, 68e53553).
+    CollectorGone {
+        deletion: Uuid,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,9 +269,24 @@ pub struct Collector {
     pub id: Uuid,
     pub intent: Value,
     pub job: Value,
-    pub pod: Value,
+    /// None when the broker lost its collector before that Pod was seen to
+    /// run. No reader is ever admitted for such a launch.
+    pub pod: Option<Value>,
     #[serde(default)]
     pub deletion: Option<Deletion>,
+}
+
+impl Collector {
+    /// Whether what was kept of its deletion says that its own Job, and its
+    /// Pod where one was pinned, are gone.
+    fn proven_gone(&self) -> bool {
+        let deletion = self.deletion.as_ref();
+        deletion
+            .and_then(|deletion| Some((deletion.invocation, deletion.completion.as_ref()?)))
+            .is_some_and(|(invocation, completion)| {
+                proves_gone(completion, invocation, &self.job, self.pod.as_ref())
+            })
+    }
 }
 
 /// This proves the end of accepted endpoint authority. It intentionally has
@@ -307,7 +344,9 @@ impl Closure {
                         || deletion.completion.as_ref().is_none_or(Value::is_null)
                         || deletion.request["preconditions"]["uid"]
                             != collector.job["metadata"]["uid"]
-                })
+                }) || collector.pod.is_none()
+                    && !(is_declared_job(&collector.intent, &collector.job)
+                        && collector.proven_gone())
             })
             || self.completed_admissions.len() > 128
             || self.compute_groups.len() > 64
@@ -334,6 +373,21 @@ impl Closure {
                                                         .is_none_or(Value::is_null)
                                             },
                                         )
+                                })
+                        }
+                        // Cleared by its own collector's recorded end, judged
+                        // here again as it was when it was recorded.
+                        Some(GroupResolution::CollectorGone { deletion }) => {
+                            !group.attempt_started
+                                || group.collector.is_none_or(|id| {
+                                    !group_collectors.insert(id)
+                                        || !self.collectors.iter().any(|collector| {
+                                            collector.id == id
+                                                && collector.deletion.as_ref().is_some_and(
+                                                    |known| known.invocation == *deletion,
+                                                )
+                                                && collector.proven_gone()
+                                        })
                                 })
                         }
                         None => true,
@@ -435,6 +489,125 @@ fn is_jws_shaped(text: &str) -> bool {
             })
         })
 }
+/// Whether `job` is the Job that `intent` declares: the same type, namespace
+/// and name. The one rule for that, for the controller that would delete the
+/// Job and for the generation that keeps it (review 6f4e7314 F1). A uid alone
+/// does not say it: the name and namespace a stop reads are the declared ones.
+pub fn is_declared_job(intent: &Value, job: &Value) -> bool {
+    [
+        "/apiVersion",
+        "/kind",
+        "/metadata/namespace",
+        "/metadata/name",
+    ]
+    .iter()
+    .all(|field| {
+        let known = job.pointer(field).and_then(Value::as_str);
+        known.is_some() && intent.pointer(field).and_then(Value::as_str) == known
+    })
+}
+/// Whether `read` is the cluster's own 404 for the one Job or Pod of this
+/// name, or why it is not. The one rule for that, for the broker that reads it
+/// and for the generation that keeps it (review 6f4e7314 F2).
+///
+/// Read from boss-dev for names that do not exist (v1.36.2, 2026-12-27): the
+/// `details` of a Job's are its name, `batch` and `jobs`, those of a Pod's its
+/// name and `pods` with no group. It names no namespace and no uid. Those are
+/// the kept Job's to say, which is why that is `is_declared_job` first.
+pub fn reads_absent(read: &Value, plural: &str, name: &str) -> Result<(), &'static str> {
+    if read["apiVersion"] != "v1"
+        || read["kind"] != "Status"
+        || read["status"] != "Failure"
+        || read["reason"] != "NotFound"
+        || read["code"] != 404
+    {
+        return Err("the answer is not the cluster's 404");
+    }
+    let details = &read["details"];
+    let group = match plural {
+        "jobs" => details["group"] == "batch",
+        _ => details["group"].is_null(),
+    };
+    if details["name"] != name || details["kind"] != plural || !group {
+        return Err("the 404 does not name the object that was asked for");
+    }
+    Ok(())
+}
+/// Whether `list` is the cluster's whole answer that `job` has no Pod left, or
+/// why it is not.
+///
+/// The cluster answers a list for any uid at all with a whole empty one (read
+/// from boss-dev, v1.36.2, 2026-12-26), so an empty list is evidence only when
+/// the Job itself says that its Pods carry the label they were listed by. A
+/// list that is refused, cut short, or one page of several is not an empty one.
+pub fn no_pods_left(job: &Value, list: &Value) -> Result<(), &'static str> {
+    let uid = &job["metadata"]["uid"];
+    let label = &job["spec"]["selector"]["matchLabels"]["batch.kubernetes.io/controller-uid"];
+    let metadata = &list["metadata"];
+    if uid.as_str().is_none_or(str::is_empty) || label != uid {
+        return Err("the Job does not say that its Pods are listed by its uid");
+    }
+    if list["apiVersion"] != "v1"
+        || list["kind"] != "PodList"
+        || metadata["resourceVersion"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || metadata.get("continue").is_some_and(|more| more != "")
+        || metadata
+            .get("remainingItemCount")
+            .is_some_and(|more| more != 0)
+    {
+        return Err("the answer is not a whole list of the Job's Pods");
+    }
+    match list["items"].as_array().map(Vec::len) {
+        Some(0) => Ok(()),
+        Some(_) => Err("a Pod of the Job is still listed"),
+        None => Err("the answer is not a whole list of the Job's Pods"),
+    }
+}
+/// Whether `completion` says that these originals are gone: named by their own
+/// uids, the Job read as the cluster's 404 for its own name and then its Pod
+/// too, twice.
+///
+/// A launch lost before its Pod was pinned has no Pod to name. In its place
+/// the Job's Pods are listed whole and empty, each time after the Job was read
+/// absent (68e53553, S4). A finished Pod is not pinned instead: a collector's
+/// own `ttlSecondsAfterFinished` has the cluster remove its Job and Pod 300 s
+/// after it ended, and a broker away for longer would find neither.
+fn proves_gone(completion: &Value, invocation: Uuid, job: &Value, pod: Option<&Value>) -> bool {
+    let own = |field: &str, original: &Value| {
+        let uid = &original["metadata"]["uid"];
+        uid.as_str().is_some_and(|uid| !uid.is_empty()) && completion[field] == *uid
+    };
+    let absent = |read: &Value, plural: &str, original: &Value| {
+        let name = original["metadata"]["name"].as_str();
+        name.is_some_and(|name| reads_absent(read, plural, name).is_ok())
+    };
+    completion["invocation"] == invocation.to_string()
+        && own("original_job_uid", job)
+        && match pod {
+            Some(pod) => own("original_pod_uid", pod),
+            None => completion["original_pod_uid"].is_null(),
+        }
+        && completion["absence_rounds"]
+            .as_array()
+            .is_some_and(|rounds| {
+                rounds.len() == 2
+                    && rounds.iter().all(|round| {
+                        let Some([job_read, pod_read]) = round.as_array().map(Vec::as_slice) else {
+                            return false;
+                        };
+                        absent(job_read, "jobs", job)
+                            && match pod {
+                                Some(pod) => absent(pod_read, "pods", pod),
+                                None => {
+                                    pod_read["job_uid"] == job["metadata"]["uid"]
+                                        && no_pods_left(job, &pod_read["pods"]).is_ok()
+                                }
+                            }
+                    })
+            })
+}
 impl Generation {
     /// Marks that this already admitted group has reached its native effect
     /// boundary. This is not permission to retry POST; the per-object journal
@@ -465,6 +638,14 @@ impl Generation {
             _ => Err(Refused),
         }
     }
+    /// Link a launch group to the one collector that reads its login back, and
+    /// keep that collector's intent: one transition, and the only way a launch
+    /// enters a generation (68e53553, S4). A group whose collector is not
+    /// linked never ends, so its generation could never close.
+    ///
+    /// The group says which launch it takes: its intent, kept before any of
+    /// its creates was sent, names the nonce, and no other is linked. The same
+    /// link asked for again is answered and changes nothing.
     pub fn register_group_collector(
         &mut self,
         group: Uuid,
@@ -473,28 +654,44 @@ impl Generation {
     ) -> Result<(), Refused> {
         self.valid()?;
         let known = self.compute_groups.get(&group).ok_or(Refused)?;
-        if let Some(original) = known.collector {
-            return if original == launch {
-                self.register_inner(launch, intent, true)
-            } else {
-                Err(Refused)
+        if launch.is_nil() || known.intent["nonce"] != launch.to_string() {
+            return Err(Refused);
+        }
+        if known.collector == Some(launch) {
+            return match self.launches.get(&launch) {
+                Some(kept) if kept.intent == intent => Ok(()),
+                _ => Err(Refused),
             };
         }
-        if known.resolution.is_some()
+        // A generation asked to close still takes the collector of a group it
+        // already admitted (`compute_groups_closing`); a closing one does not.
+        if known.collector.is_some()
+            || known.resolution.is_some()
             || !known.attempt_started
+            || self.closing
             || self.launches.contains_key(&launch)
             || self
                 .compute_groups
                 .values()
                 .any(|group| group.collector == Some(launch))
+            || self.launches.len() >= 64
         {
             return Err(Refused);
         }
-        self.register_inner(launch, intent, true)?;
         self.compute_groups
             .get_mut(&group)
             .ok_or(Refused)?
             .collector = Some(launch);
+        self.launches.insert(
+            launch,
+            Launch {
+                intent,
+                creation_started: false,
+                original_job: None,
+                originals: None,
+                deletion: None,
+            },
+        );
         Ok(())
     }
     fn completed_compute_group(&self, group: Uuid) -> Result<CompletedGroup, Refused> {
@@ -567,7 +764,9 @@ impl Generation {
             // Ended already, by this reader or by another one a store saved
             // before `admit` allowed one at a time. The first end stands, and
             // this reader's own completion is recorded: that is its answer.
-            Some(GroupResolution::CollectionEnded { .. }) => Ok(()),
+            Some(
+                GroupResolution::CollectionEnded { .. } | GroupResolution::CollectorGone { .. },
+            ) => Ok(()),
             Some(GroupResolution::CancelledWithoutAttempt) => Err(Refused),
         }
     }
@@ -615,44 +814,6 @@ impl Generation {
         if self.installation.is_nil() || self.generation.is_nil() {
             return Err(Refused);
         }
-        Ok(())
-    }
-    pub fn register(&mut self, id: Uuid, intent: Value) -> Result<(), Refused> {
-        self.register_inner(id, intent, false)
-    }
-    fn register_inner(
-        &mut self,
-        id: Uuid,
-        intent: Value,
-        admitted_group: bool,
-    ) -> Result<(), Refused> {
-        self.valid()?;
-        if id.is_nil() {
-            return Err(Refused);
-        }
-        if let Some(known) = self.launches.get(&id) {
-            return if known.intent == intent {
-                Ok(())
-            } else {
-                Err(Refused)
-            };
-        }
-        if self.closing
-            || (self.compute_groups_closing && !admitted_group)
-            || self.launches.len() >= 64
-        {
-            return Err(Refused);
-        }
-        self.launches.insert(
-            id,
-            Launch {
-                intent,
-                creation_started: false,
-                original_job: None,
-                originals: None,
-                deletion: None,
-            },
-        );
         Ok(())
     }
     /// A lost native reply does not restore permission to POST. Only exact
@@ -714,12 +875,25 @@ impl Generation {
         match &launch.originals {
             Some(known) if *known == original => Ok(()),
             Some(_) => Err(Refused),
-            None if self.closure.is_some() => Err(Refused),
+            // Once its stop began, a launch with no Pod pinned is proven gone
+            // by its Job alone. A Pod pinned behind that is one no proof names.
+            None if self.closure.is_some() || launch.deletion.is_some() => Err(Refused),
             None => {
                 launch.originals = Some(original);
                 Ok(())
             }
         }
+    }
+    pub fn collector(&self, id: Uuid) -> Result<Option<Collector>, Refused> {
+        self.valid()?;
+        let launch = self.launches.get(&id).ok_or(Refused)?;
+        Ok(launch.job().map(|job| Collector {
+            id,
+            intent: launch.intent.clone(),
+            job: job.clone(),
+            pod: launch.pod().cloned(),
+            deletion: launch.deletion.clone(),
+        }))
     }
     pub fn start_delete(
         &mut self,
@@ -732,7 +906,10 @@ impl Generation {
             return Err(Refused);
         }
         let launch = self.launches.get_mut(&id).ok_or(Refused)?;
-        let (job, _) = launch.originals.as_ref().ok_or(Refused)?;
+        let job = launch.job().ok_or(Refused)?;
+        if !is_declared_job(&launch.intent, job) {
+            return Err(Refused);
+        }
         let uid = job["metadata"]["uid"]
             .as_str()
             .filter(|uid| !uid.is_empty())
@@ -801,11 +978,12 @@ impl Generation {
         completion: Value,
     ) -> Result<(), Refused> {
         self.valid()?;
-        let deletion = self
-            .launches
-            .get_mut(&id)
-            .and_then(|launch| launch.deletion.as_mut())
-            .ok_or(Refused)?;
+        let launch = self.launches.get_mut(&id).ok_or(Refused)?;
+        let unpinned = launch.pod().is_none();
+        let proven = launch
+            .job()
+            .is_some_and(|job| proves_gone(&completion, invocation, job, launch.pod()));
+        let deletion = launch.deletion.as_mut().ok_or(Refused)?;
         if deletion.invocation != invocation || completion.is_null() {
             return Err(Refused);
         }
@@ -815,6 +993,30 @@ impl Generation {
             } else {
                 Err(Refused)
             };
+        }
+        // With no Pod pinned, this proof is all that lets the launch close.
+        if unpinned && !proven {
+            return Err(Refused);
+        }
+        // A group no finished read has ended is over with its collector, in
+        // this one transition: without it the generation could never close
+        // (68e53553, S4). It takes the proof itself, and no reader still out.
+        let open = self
+            .compute_groups
+            .values_mut()
+            .find(|group| group.collector == Some(id) && group.resolution.is_none());
+        if let Some(group) = open {
+            if !proven
+                || self
+                    .admissions
+                    .values()
+                    .any(|admission| admission.launch == id && admission.completion.is_none())
+            {
+                return Err(Refused);
+            }
+            group.resolution = Some(GroupResolution::CollectorGone {
+                deletion: invocation,
+            });
         }
         deletion.completion = Some(completion);
         Ok(())
@@ -980,12 +1182,14 @@ impl Generation {
             return Err(Refused);
         }
         self.closing = true;
-        if self.launches.values().any(|l| l.originals.is_none())
-            || self.launches.values().any(|launch| {
-                launch
-                    .deletion
-                    .as_ref()
-                    .is_some_and(|deletion| deletion.completion.is_none())
+        // A launch is unresolved until its Pod was pinned, or it was proven
+        // gone without one, and while its deletion is not known to be over.
+        if self
+            .launches
+            .values()
+            .any(|launch| match (&launch.deletion, launch.pod()) {
+                (Some(deletion), _) => deletion.completion.is_none(),
+                (None, pod) => pod.is_none(),
             })
             || self.admissions.values().any(|a| a.completion.is_none())
         {
@@ -1006,15 +1210,12 @@ impl Generation {
             collectors: self
                 .launches
                 .iter()
-                .map(|(id, l)| {
-                    let (job, pod) = l.originals.clone().unwrap_or_default();
-                    Collector {
-                        id: *id,
-                        intent: l.intent.clone(),
-                        job,
-                        pod,
-                        deletion: l.deletion.clone(),
-                    }
+                .map(|(id, l)| Collector {
+                    id: *id,
+                    intent: l.intent.clone(),
+                    job: l.job().cloned().unwrap_or_default(),
+                    pod: l.pod().cloned(),
+                    deletion: l.deletion.clone(),
                 })
                 .collect(),
             completed_admissions: self
@@ -1048,13 +1249,122 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
+    impl Generation {
+        /// A launch with no group, as a store could keep one before every
+        /// launch was linked to its group (68e53553). Nothing but a test makes
+        /// one now. A test that judges a launch alone starts from one, because
+        /// an unfinished group would hold each seal before the launch does.
+        pub(super) fn unlinked(&mut self, launch: Uuid, intent: Value) {
+            self.launches.insert(
+                launch,
+                Launch {
+                    intent,
+                    creation_started: false,
+                    original_job: None,
+                    originals: None,
+                    deletion: None,
+                },
+            );
+        }
+    }
+    /// A group admitted for `launch`'s nonce and sent.
+    fn started_group(state: &mut Generation, launch: Uuid) -> Uuid {
+        let group = Uuid::new_v4();
+        state
+            .register_compute_group(group, json!({"run":group,"nonce":launch}))
+            .unwrap();
+        state.start_compute_group(group).unwrap();
+        group
+    }
+
+    /// One group, one collector (68e53553, S4). Every refusal leaves the
+    /// generation as it was.
+    #[test]
+    fn a_group_is_linked_once_to_the_collector_its_own_intent_names() {
+        let launch = Uuid::new_v4();
+        let job = || json!({"kind":"Job"});
+        let refused = |what: &str, change: &dyn Fn(&mut Generation, Uuid)| {
+            let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+            let group = started_group(&mut state, launch);
+            change(&mut state, group);
+            let before = serde_json::to_value(&state).unwrap();
+            assert_eq!(
+                state.register_group_collector(group, launch, job()),
+                Err(Refused),
+                "{what}"
+            );
+            assert_eq!(serde_json::to_value(&state).unwrap(), before, "{what}");
+        };
+        type Change = fn(&mut ComputeGroup);
+        for (what, change) in [
+            ("not sent", (|g| g.attempt_started = false) as Change),
+            ("no nonce", |g| g.intent = json!({})),
+            ("another nonce", |g| {
+                g.intent["nonce"] = json!(Uuid::from_u128(1))
+            }),
+            ("another collector", |g| {
+                g.collector = Some(Uuid::from_u128(1))
+            }),
+            ("ended", |g| {
+                let permit = Uuid::from_u128(1);
+                g.resolution = Some(GroupResolution::CollectionEnded { permit })
+            }),
+            ("linked, its launch lost", |g| {
+                g.collector = serde_json::from_value(g.intent["nonce"].clone()).unwrap()
+            }),
+        ] {
+            refused(what, &|state, group| {
+                change(state.compute_groups.get_mut(&group).unwrap())
+            });
+        }
+        refused("no such group", &|state, _| state.compute_groups.clear());
+        refused("closing", &|state, _| state.closing = true);
+        refused("linked to another group", &|state, group| {
+            let mut other = state.compute_groups[&group].clone();
+            other.collector = Some(launch);
+            state.compute_groups.insert(Uuid::from_u128(2), other);
+        });
+        refused("a launch already kept", &|state, _| {
+            state.unlinked(launch, job())
+        });
+        refused("full", &|state, _| {
+            (1..=64).for_each(|n| state.unlinked(Uuid::from_u128(n), job()))
+        });
+
+        let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        let group = started_group(&mut state, launch);
+        let other = started_group(&mut state, launch);
+        let nil = started_group(&mut state, Uuid::nil());
+        assert_eq!(
+            state.register_group_collector(nil, Uuid::nil(), job()),
+            Err(Refused)
+        );
+        // Asked to close, it takes no new group and still this collector.
+        assert_eq!(state.seal(&policy(), &clock(1000)), Err(Refused));
+        state
+            .register_group_collector(group, launch, job())
+            .unwrap();
+        assert_eq!(state.compute_groups[&group].collector, Some(launch));
+        let linked = serde_json::to_value(&state).unwrap();
+        // Again is the same link; another intent, or another group reserved
+        // under the same nonce, is refused.
+        state
+            .register_group_collector(group, launch, job())
+            .unwrap();
+        for (group, intent) in [(group, json!({"kind":"Pod"})), (other, job())] {
+            assert_eq!(
+                state.register_group_collector(group, launch, intent),
+                Err(Refused)
+            );
+        }
+        assert_eq!(serde_json::to_value(&state).unwrap(), linked);
+    }
+
     #[test]
     fn legacy_group_free_closure_retains_its_original_serialized_shape() {
         let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
         let launch = Uuid::new_v4();
-        state
-            .register(launch, json!({"legacy":"original intent"}))
-            .unwrap();
+        state.unlinked(launch, json!({"legacy":"original intent"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1103,24 +1413,18 @@ pub(super) mod tests {
     fn pending_compute_drains_through_its_original_collection_route_before_seal() {
         let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
         let group = Uuid::new_v4();
-        state
-            .register_compute_group(group, json!({"original":"group"}))
-            .unwrap();
+        let launch = Uuid::new_v4();
+        let intent = json!({"original":"group","nonce":launch});
+        state.register_compute_group(group, intent.clone()).unwrap();
         state.start_compute_group(group).unwrap();
         assert!(state.completed_compute_group(group).is_err());
         assert!(state.seal(&policy(), &clock(1000)).is_err());
-        assert!(
-            state
-                .register(Uuid::new_v4(), json!({"new":"unlinked collector"}))
-                .is_err()
-        );
         let mut state: Generation =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(
             state.cancel_compute_group(group).is_err(),
             "an unknown native attempt cannot disappear through cancellation"
         );
-        let launch = Uuid::new_v4();
         state
             .register_group_collector(group, launch, json!({"collector":"original"}))
             .unwrap();
@@ -1154,7 +1458,7 @@ pub(super) mod tests {
         assert_eq!(completed.group(), group);
         assert_eq!(completed.collector(), launch);
         assert_eq!(completed.permit(), permit);
-        assert_eq!(completed.intent(), &json!({"original":"group"}));
+        assert_eq!(completed.intent(), &intent);
         assert_eq!(completed.completion()["invocation"], json!(permit));
         assert!(state.completed_compute_group(Uuid::new_v4()).is_err());
         let mut corrupt = state.clone();
@@ -1202,6 +1506,497 @@ pub(super) mod tests {
         );
         assert!(state.start_compute_group(group).is_err());
         assert!(state.cancel_compute_group(group).is_err());
+    }
+
+    /// What a launch declares of its collector's Job, and that Job as the
+    /// cluster keeps it: under its own uid, with the label it lists its Pods by.
+    pub(in crate::credentials) fn declared() -> Value {
+        json!({"apiVersion":"batch/v1","kind":"Job",
+            "metadata":{"name":"the-collector","namespace":"boss-dev"}})
+    }
+    pub(in crate::credentials) fn native_job(uid: &str) -> Value {
+        let mut job = declared();
+        job["metadata"]["uid"] = json!(uid);
+        job["spec"] =
+            json!({"selector":{"matchLabels":{"batch.kubernetes.io/controller-uid":uid}}});
+        job
+    }
+    pub(in crate::credentials) fn native_pod(uid: &str) -> Value {
+        json!({"metadata":{"name":"the-collector-x7k2p","uid":uid}})
+    }
+    /// The cluster's 404 for each of the two, as boss-dev answered a name that
+    /// does not exist (v1.36.2, read 2026-12-27). A core Pod has no group.
+    fn job_404() -> Value {
+        json!({"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",
+            "message":"jobs.batch \"the-collector\" not found","reason":"NotFound",
+            "details":{"name":"the-collector","group":"batch","kind":"jobs"},"code":404})
+    }
+    fn pod_404() -> Value {
+        json!({"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",
+            "message":"pods \"the-collector-x7k2p\" not found","reason":"NotFound",
+            "details":{"name":"the-collector-x7k2p","kind":"pods"},"code":404})
+    }
+    /// The completion `stop` records: each original, and both names read
+    /// absent twice.
+    pub(super) fn gone(invocation: Uuid, job: &str, pod: &str) -> Value {
+        let round = json!([job_404(), pod_404()]);
+        json!({"schema":1,"invocation":invocation,"original_job_uid":job,"original_pod_uid":pod,
+            "absence_rounds":[round,round]})
+    }
+    /// A 404 that is not the cluster's own for the one object it was asked
+    /// for: each field of it wrong, or not there.
+    const FOREIGN_404: [(&str, &str); 7] = [
+        ("details/name", "another"),
+        ("details/kind", "secrets"),
+        ("details/group", "apps"),
+        ("apiVersion", "v2"),
+        ("kind", "Job"),
+        ("status", "Success"),
+        ("reason", "Forbidden"),
+    ];
+    /// `proof` with each of those in place of the 404 at `read`. No group is
+    /// what a Pod's 404 has, so there only another one is wrong.
+    fn with_foreign_404(proof: &Value, read: &str) -> Vec<(String, Value)> {
+        let mut proofs = Vec::new();
+        for (field, wrong) in FOREIGN_404 {
+            for word in [json!(wrong), Value::Null] {
+                let mut less = proof.clone();
+                let status = less.pointer_mut(read).unwrap();
+                let pod = status["details"]["kind"] == "pods";
+                let (at, last) = field.rsplit_once('/').map_or(("", field), |(a, b)| (a, b));
+                let at = if at.is_empty() {
+                    status
+                } else {
+                    &mut status[at]
+                };
+                match (&word, pod && last == "group") {
+                    (Value::Null, true) => continue,
+                    (Value::Null, false) => {
+                        at.as_object_mut().unwrap().remove(last).unwrap();
+                    }
+                    _ => at[last] = word.clone(),
+                }
+                proofs.push((format!("{read}/{field} {word}"), less));
+            }
+        }
+        proofs
+    }
+    pub(super) fn delete_of(job: &str) -> Value {
+        json!({"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":job},"propagationPolicy":"Foreground"})
+    }
+
+    /// A collector that ended without a finished read ends its group once it
+    /// is proven gone, in the transition that keeps the proof (68e53553, S4).
+    /// Nothing less ends it, and it is never read as a collection.
+    #[test]
+    fn a_collector_proven_gone_ends_its_group_without_a_collection() {
+        let launch = Uuid::new_v4();
+        let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        let group = started_group(&mut state, launch);
+        state
+            .register_group_collector(group, launch, declared())
+            .unwrap();
+        state.reserve_create(launch).unwrap();
+        assert!(state.collector(launch).unwrap().is_none());
+        assert!(state.collector(Uuid::new_v4()).is_err());
+        let (job, pod) = (native_job("job"), native_pod("pod"));
+        state.created(launch, job.clone(), pod.clone()).unwrap();
+        let kept = state.collector(launch).unwrap().unwrap();
+        assert_eq!((kept.id, kept.job, kept.pod), (launch, job, Some(pod)));
+        assert!(kept.deletion.is_none());
+
+        let invocation = Uuid::new_v4();
+        let refused = |state: &mut Generation, completion: Value, what: &str| {
+            let before = serde_json::to_value(&*state).unwrap();
+            assert_eq!(
+                state.finish_delete(launch, invocation, completion),
+                Err(Refused),
+                "{what}"
+            );
+            assert_eq!(serde_json::to_value(&*state).unwrap(), before, "{what}");
+        };
+        let proof = gone(invocation, "job", "pod");
+        refused(&mut state, proof.clone(), "no DELETE was reserved");
+        state
+            .start_delete(launch, invocation, delete_of("job"))
+            .unwrap();
+        assert_eq!(state.seal(&policy(), &clock(1000)), Err(Refused));
+        for (pointer, word) in [
+            ("/invocation", json!(Uuid::from_u128(1))),
+            ("/original_job_uid", json!("another")),
+            ("/original_pod_uid", json!("another")),
+            ("/absence_rounds", json!([])),
+            // One whole round is one look, and nothing says it stayed so
+            // (review b374044a N4).
+            ("/absence_rounds", json!([proof["absence_rounds"][0]])),
+            ("/absence_rounds/1", json!([])),
+            ("/absence_rounds/0/0/code", json!(200)),
+            ("/absence_rounds/1/1/code", json!(503)),
+            ("/absence_rounds/1/1/reason", json!("Forbidden")),
+            ("/absence_rounds/0/1/details/kind", json!("jobs")),
+        ] {
+            let mut less = proof.clone();
+            *less.pointer_mut(pointer).unwrap() = word;
+            refused(&mut state, less, pointer);
+        }
+        for read in ["/absence_rounds/0/0", "/absence_rounds/1/1"] {
+            for (what, less) in with_foreign_404(&proof, read) {
+                refused(&mut state, less, &what);
+            }
+        }
+        // A reader still holding the login's route is no end, whoever kept it.
+        let mut read = state.clone();
+        read.admissions.insert(
+            Uuid::new_v4(),
+            Admission {
+                launch,
+                authentication_original: json!({}),
+                authorization_invocation: Uuid::from_u128(1),
+                reader: None,
+                completion: None,
+            },
+        );
+        refused(&mut read, proof.clone(), "a reader is outstanding");
+
+        for _ in 0..2 {
+            state
+                .finish_delete(launch, invocation, proof.clone())
+                .unwrap();
+        }
+        let kept = serde_json::to_value(&state.compute_groups[&group]).unwrap();
+        assert_eq!(
+            kept["resolution"],
+            json!({"CollectorGone":{"deletion":invocation}})
+        );
+        assert!(state.completed_compute_group(group).is_err());
+        assert!(state.start_compute_group(group).is_err());
+        assert!(state.cancel_compute_group(group).is_err());
+        state.seal(&policy(), &clock(1001)).unwrap();
+        let closure = state.closure().unwrap();
+        closure.validate_bound(&policy()).unwrap();
+
+        // A closure read back clears the group only by that collector's own
+        // recorded end.
+        let forged = |what: &str, change: &dyn Fn(&mut Closure)| {
+            let mut forged = closure.clone();
+            change(&mut forged);
+            assert!(forged.validate_bound(&policy()).is_err(), "{what}");
+        };
+        forged("no recorded end", &|c| c.collectors[0].deletion = None);
+        forged("another end", &|c| {
+            c.collectors[0].deletion.as_mut().unwrap().invocation = Uuid::from_u128(1)
+        });
+        for read in ["/absence_rounds/1/0", "/absence_rounds/0/1"] {
+            for (what, less) in with_foreign_404(&proof, read) {
+                forged(&what, &|c| {
+                    c.collectors[0].deletion.as_mut().unwrap().completion = Some(less.clone())
+                });
+            }
+        }
+        forged("not sent", &|c| {
+            c.compute_groups.get_mut(&group).unwrap().attempt_started = false
+        });
+        forged("no collector", &|c| {
+            c.compute_groups.get_mut(&group).unwrap().collector = None
+        });
+        forged("one end for two groups", &|c| {
+            let twice = c.compute_groups[&group].clone();
+            c.compute_groups.insert(Uuid::from_u128(2), twice);
+        });
+    }
+
+    /// The completion `stop` records for a collector whose broker was lost
+    /// before its Pod was pinned: the Job read absent and its Pods listed whole
+    /// and empty, twice.
+    pub(super) fn unpinned_gone(invocation: Uuid, job: &str) -> Value {
+        let round = json!([job_404(),
+            {"job_uid":job,"pods":{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"9"},"items":[]}}]);
+        json!({"schema":1,"invocation":invocation,"original_job_uid":job,"original_pod_uid":null,
+            "absence_rounds":[round,round]})
+    }
+
+    /// A Job whose Pod was never pinned names no Pod to prove gone, and its
+    /// group stayed open for ever (68e53553, S4). It ends on two whole empty
+    /// lists of that Job's Pods, each read after the Job was read absent, and
+    /// on nothing less. No reader was admitted for it, and none is after.
+    #[test]
+    fn a_collector_whose_pod_was_never_pinned_ends_its_group_on_two_empty_lists() {
+        let launch = Uuid::new_v4();
+        let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        let group = started_group(&mut state, launch);
+        state
+            .register_group_collector(group, launch, declared())
+            .unwrap();
+        state.reserve_create(launch).unwrap();
+        let invocation = Uuid::new_v4();
+        assert!(
+            state.collector(launch).unwrap().is_none()
+                && state
+                    .start_delete(launch, invocation, delete_of("job"))
+                    .is_err(),
+            "a CREATE whose Job was never seen may still land"
+        );
+        state.job_created(launch, native_job("job")).unwrap();
+        let kept = state.collector(launch).unwrap().unwrap();
+        assert_eq!((kept.job, kept.pod), (native_job("job"), None));
+        assert!(
+            state
+                .start_delete(launch, invocation, delete_of("another"))
+                .is_err()
+        );
+
+        // The Pod pinned after the stop read that there was none: that Pod is
+        // the one to prove gone, and an empty list says nothing of it.
+        let mut raced = state.clone();
+        raced
+            .created(launch, native_job("job"), native_pod("pod"))
+            .unwrap();
+        raced
+            .start_delete(launch, invocation, delete_of("job"))
+            .unwrap();
+        let proof = unpinned_gone(invocation, "job");
+        assert!(
+            raced
+                .finish_delete(launch, invocation, proof.clone())
+                .is_err()
+        );
+        raced
+            .finish_delete(launch, invocation, gone(invocation, "job", "pod"))
+            .unwrap();
+
+        state
+            .start_delete(launch, invocation, delete_of("job"))
+            .unwrap();
+        let refused = |state: &mut Generation, completion: Value, what: &str| {
+            let before = serde_json::to_value(&*state).unwrap();
+            assert_eq!(
+                state.finish_delete(launch, invocation, completion),
+                Err(Refused),
+                "{what}"
+            );
+            assert_eq!(state.seal(&policy(), &clock(1000)), Err(Refused), "{what}");
+            let mut after = serde_json::to_value(&*state).unwrap();
+            after["compute_groups_closing"] = before["compute_groups_closing"].clone();
+            assert_eq!(after, before, "{what}");
+        };
+        let less = |pointer: &str, word: Value| {
+            let mut less = proof.clone();
+            match pointer.rsplit_once('/') {
+                Some((parent, field)) if less.pointer(pointer).is_none() => {
+                    less.pointer_mut(parent).unwrap()[field] = word
+                }
+                _ => *less.pointer_mut(pointer).unwrap() = word,
+            }
+            less
+        };
+        let pod = native_pod("pod");
+        for (pointer, word) in [
+            ("/invocation", json!(Uuid::from_u128(1))),
+            ("/original_job_uid", json!("another")),
+            ("/original_pod_uid", json!("pod")),
+            ("/absence_rounds", json!([])),
+            ("/absence_rounds", json!([proof["absence_rounds"][0]])),
+            ("/absence_rounds/0/0/code", json!(200)),
+            ("/absence_rounds/1/0/details/kind", json!("pods")),
+            ("/absence_rounds/0/1/job_uid", json!("another")),
+            ("/absence_rounds/1/1/job_uid", json!(null)),
+            ("/absence_rounds/0/1/pods/items", json!([pod])),
+            ("/absence_rounds/1/1/pods/items", json!([pod, pod])),
+            ("/absence_rounds/1/1/pods/items", json!(null)),
+            ("/absence_rounds/1/1/pods", json!({"items":[]})),
+            ("/absence_rounds/1/1/pods/kind", json!("JobList")),
+            ("/absence_rounds/1/1/pods/apiVersion", json!("v2")),
+            (
+                "/absence_rounds/1/1/pods/metadata/resourceVersion",
+                json!(""),
+            ),
+            ("/absence_rounds/1/1/pods/metadata/continue", json!("more")),
+            (
+                "/absence_rounds/1/1/pods/metadata/remainingItemCount",
+                json!(1),
+            ),
+        ] {
+            refused(&mut state, less(pointer, word), pointer);
+        }
+        // Nor is it gone by a 404 that is of something else, or that does not
+        // say of what it is (review 6f4e7314 F2).
+        for read in ["/absence_rounds/0/0", "/absence_rounds/1/0"] {
+            for (what, less) in with_foreign_404(&proof, read) {
+                refused(&mut state, less, &what);
+            }
+        }
+        refused(
+            &mut state,
+            gone(invocation, "job", "pod"),
+            "a Pod nothing pinned",
+        );
+        // An empty list says nothing of a Job whose Pods carry another label.
+        for selector in [json!(null), json!({"matchLabels":{"job-name":"job"}})] {
+            let mut other = state.clone();
+            other
+                .launches
+                .get_mut(&launch)
+                .unwrap()
+                .original_job
+                .as_mut()
+                .unwrap()["spec"]["selector"] = selector;
+            refused(&mut other, proof.clone(), "listed by another label");
+        }
+        // Its stop began, so no Pod is pinned any more, and no reader enters.
+        assert!(
+            state
+                .created(launch, native_job("job"), native_pod("pod"))
+                .is_err()
+        );
+        let admit = |state: &mut Generation| {
+            let permit = Uuid::new_v4();
+            state.admit(launch, permit, json!({"invocation":permit,"serving_policy":policy(),"authentication_clock":clock(900)}))
+        };
+        assert_eq!(admit(&mut state), Err(Refused));
+
+        for _ in 0..2 {
+            state
+                .finish_delete(launch, invocation, proof.clone())
+                .unwrap();
+        }
+        let kept = serde_json::to_value(&state.compute_groups[&group]).unwrap();
+        assert_eq!(
+            kept["resolution"],
+            json!({"CollectorGone":{"deletion":invocation}})
+        );
+        assert_eq!(admit(&mut state), Err(Refused));
+        assert!(state.completed_compute_group(group).is_err());
+        state.seal(&policy(), &clock(1001)).unwrap();
+        let closure = state.closure().unwrap();
+        closure.validate_bound(&policy()).unwrap();
+        let collector = &closure.collectors[0];
+        assert_eq!(
+            (&collector.job, &collector.pod),
+            (&native_job("job"), &None)
+        );
+        // A closure read back holds such a collector only by its whole proof.
+        for pointer in ["/absence_rounds/1", "/absence_rounds/1/1/pods/items"] {
+            let mut forged = closure.clone();
+            let deletion = forged.collectors[0].deletion.as_mut().unwrap();
+            deletion.completion = Some(less(pointer, json!(null)));
+            assert!(forged.validate_bound(&policy()).is_err(), "{pointer}");
+        }
+        for (what, less) in with_foreign_404(&proof, "/absence_rounds/1/0") {
+            let mut forged = closure.clone();
+            let deletion = forged.collectors[0].deletion.as_mut().unwrap();
+            deletion.completion = Some(less);
+            assert!(forged.validate_bound(&policy()).is_err(), "{what}");
+        }
+        for (field, wrong) in OTHER_JOB {
+            let mut forged = closure.clone();
+            *forged.collectors[0].job.pointer_mut(field).unwrap() = json!(wrong);
+            assert!(forged.validate_bound(&policy()).is_err(), "{field}");
+        }
+
+        // A launch no group holds, as an older store could keep one, is not
+        // taken as gone on less either.
+        let mut alone = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        alone.unlinked(launch, declared());
+        alone.job_created(launch, native_job("job")).unwrap();
+        alone
+            .start_delete(launch, invocation, delete_of("job"))
+            .unwrap();
+        assert_eq!(
+            alone.finish_delete(launch, invocation, json!({"original":"proof"})),
+            Err(Refused)
+        );
+        alone
+            .finish_delete(launch, invocation, proof.clone())
+            .unwrap();
+        alone.seal(&policy(), &clock(1000)).unwrap();
+        // Nor is it read back as gone on less, with no group to say so.
+        let closure = alone.closure().unwrap();
+        closure.validate_bound(&policy()).unwrap();
+        for (what, less) in with_foreign_404(&proof, "/absence_rounds/0/0") {
+            let mut forged = closure.clone();
+            let deletion = forged.collectors[0].deletion.as_mut().unwrap();
+            deletion.completion = Some(less);
+            assert!(forged.validate_bound(&policy()).is_err(), "{what}");
+        }
+    }
+
+    /// What makes a Job another one than the launch declared.
+    const OTHER_JOB: [(&str, &str); 4] = [
+        ("/metadata/namespace", "elsewhere"),
+        ("/metadata/name", "another"),
+        ("/apiVersion", "batch/v2"),
+        ("/kind", "CronJob"),
+    ];
+
+    /// A 404 names no namespace, so nothing read later can tell a kept Job of
+    /// another one. Its deletion is not reserved, with a Pod pinned or without
+    /// (review 6f4e7314 F1).
+    #[test]
+    fn a_kept_job_its_launch_did_not_declare_reserves_no_deletion() {
+        for pinned in [false, true] {
+            for (field, wrong) in OTHER_JOB {
+                for word in [json!(wrong), Value::Null] {
+                    let what = format!("{field} {word}, Pod pinned: {pinned}");
+                    let mut job = native_job("job");
+                    *job.pointer_mut(field).unwrap() = word;
+                    let launch = Uuid::new_v4();
+                    let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+                    state.unlinked(launch, declared());
+                    if pinned {
+                        state.created(launch, job, native_pod("pod")).unwrap();
+                    } else {
+                        state.job_created(launch, job).unwrap();
+                    }
+                    let before = serde_json::to_value(&state).unwrap();
+                    let asked = state.start_delete(launch, Uuid::new_v4(), delete_of("job"));
+                    assert!(asked.is_err(), "{what}");
+                    assert_eq!(serde_json::to_value(&state).unwrap(), before, "{what}");
+                }
+            }
+        }
+        // Two that say nothing of a name are not the same one.
+        let launch = Uuid::new_v4();
+        let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        state.unlinked(launch, json!({"kind":"Job"}));
+        let nameless = json!({"kind":"Job","metadata":{"uid":"job"}});
+        state.job_created(launch, nameless).unwrap();
+        let asked = state.start_delete(launch, Uuid::new_v4(), delete_of("job"));
+        assert!(asked.is_err());
+    }
+
+    /// The end of a collection stands. The collector's later removal is kept
+    /// beside it and does not take its place.
+    #[test]
+    fn a_collector_gone_after_its_read_leaves_the_collection_as_the_end() {
+        let launch = Uuid::new_v4();
+        let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
+        let group = started_group(&mut state, launch);
+        state
+            .register_group_collector(group, launch, declared())
+            .unwrap();
+        state.reserve_create(launch).unwrap();
+        state
+            .created(launch, native_job("job"), native_pod("pod"))
+            .unwrap();
+        let permit = Uuid::new_v4();
+        state.admit(launch, permit, json!({"invocation":permit,"serving_policy":policy(),"authentication_clock":clock(900)})).unwrap();
+        state.begin(launch, permit, permit).unwrap();
+        state.finish(permit, json!({"invocation":permit})).unwrap();
+        let ended = state.compute_groups[&group].clone();
+        let invocation = Uuid::new_v4();
+        state
+            .start_delete(launch, invocation, delete_of("job"))
+            .unwrap();
+        state
+            .finish_delete(launch, invocation, gone(invocation, "job", "pod"))
+            .unwrap();
+        assert!(state.compute_groups[&group] == ended);
+        assert_eq!(
+            state.completed_compute_group(group).unwrap().permit(),
+            permit
+        );
+        state.seal(&policy(), &clock(1000)).unwrap();
+        state.closure().unwrap().validate_bound(&policy()).unwrap();
     }
 
     #[test]
@@ -1267,13 +2062,9 @@ pub(super) mod tests {
     fn an_unknown_native_delete_holds_the_seal_and_preserves_its_original_owner() {
         let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
         let run = Uuid::new_v4();
-        state.register(run, json!({"kind":"Job"})).unwrap();
+        state.unlinked(run, declared());
         state
-            .created(
-                run,
-                json!({"metadata":{"uid":"original-job"}}),
-                json!({"metadata":{"uid":"original-pod"}}),
-            )
+            .created(run, native_job("original-job"), native_pod("original-pod"))
             .unwrap();
         let invocation = Uuid::new_v4();
         let request = json!({"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"original-job"},"propagationPolicy":"Foreground"});
@@ -1332,7 +2123,10 @@ pub(super) mod tests {
         let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
         let run = Uuid::new_v4();
         let intent = json!({"kind":"Job"});
-        state.register(run, intent.clone()).unwrap();
+        let group = started_group(&mut state, run);
+        let link =
+            |state: &mut Generation| state.register_group_collector(group, run, intent.clone());
+        link(&mut state).unwrap();
         state.reserve_create(run).unwrap();
         let mut missing = serde_json::to_value(&state).unwrap();
         missing["launches"][run.to_string()]
@@ -1345,7 +2139,7 @@ pub(super) mod tests {
         );
         let mut reopened: Generation =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        reopened.register(run, intent).unwrap();
+        link(&mut reopened).unwrap();
         assert!(reopened.reserve_create(run).is_err());
         assert!(reopened.seal(&policy(), &clock(1000)).is_err());
     }
@@ -1354,7 +2148,7 @@ pub(super) mod tests {
     fn original_job_receipt_is_pinned_before_its_pod_exists() {
         let mut state = Generation::new(Uuid::new_v4(), Uuid::new_v4());
         let run = Uuid::new_v4();
-        state.register(run, json!({"kind":"Job"})).unwrap();
+        state.unlinked(run, json!({"kind":"Job"}));
         state.reserve_create(run).unwrap();
         let original = json!({"kind":"Job","metadata":{"uid":"original"}});
         state.job_created(run, original.clone()).unwrap();
@@ -1382,9 +2176,7 @@ pub(super) mod tests {
     fn a_seal_cannot_lose_granted_body_authority_or_an_unacknowledged_create() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1400,7 +2192,11 @@ pub(super) mod tests {
             .finish(permit, json!({"invocation":permit,"retained":true}))
             .unwrap();
         state.seal(&policy(), &clock(1000)).unwrap();
-        assert!(state.register(uuid::Uuid::new_v4(), json!({})).is_err());
+        assert!(
+            state
+                .register_compute_group(uuid::Uuid::new_v4(), json!({}))
+                .is_err()
+        );
         assert!(
             state
                 .admit(launch, uuid::Uuid::new_v4(), json!({}))
@@ -1429,11 +2225,13 @@ pub(super) mod tests {
     fn lost_create_acknowledgement_blocks_closure_and_sealing_never_reopens() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         assert!(state.seal(&policy(), &clock(1000)).is_err());
-        assert!(state.register(uuid::Uuid::new_v4(), json!({})).is_err());
+        assert!(
+            state
+                .register_compute_group(uuid::Uuid::new_v4(), json!({}))
+                .is_err()
+        );
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1463,9 +2261,7 @@ pub(super) mod tests {
     fn a_policy_change_cannot_rebind_previously_granted_body_authority() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1483,9 +2279,7 @@ pub(super) mod tests {
     fn a_reversed_authentication_clock_cannot_shorten_the_seal_bound() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1501,9 +2295,7 @@ pub(super) mod tests {
     fn an_authorized_body_slot_can_be_started_once_while_the_generation_drains() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();
@@ -1530,7 +2322,7 @@ pub(super) mod tests {
         for second in [900, 901] {
             let (group, launch) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
             state
-                .register_compute_group(group, json!({"group":second}))
+                .register_compute_group(group, json!({"group":second,"nonce":launch}))
                 .unwrap();
             state.start_compute_group(group).unwrap();
             state
@@ -1549,9 +2341,7 @@ pub(super) mod tests {
     fn an_old_authorization_future_cannot_finish_a_different_active_body_reader() {
         let mut state = Generation::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let launch = uuid::Uuid::new_v4();
-        state
-            .register(launch, json!({"intent":"original"}))
-            .unwrap();
+        state.unlinked(launch, json!({"intent":"original"}));
         state
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
             .unwrap();

@@ -21,6 +21,10 @@ use thiserror::Error;
 // Invocation context — what a handler gets when it fires
 // ---------------------------------------------------------------------------
 
+/// The runner's placeholder for an envelope with no string id.
+/// Handlers that require event identity must treat it as missing evidence.
+pub const MISSING_TRIGGERING_EVENT_ID: &str = "unknown";
+
 /// Per-invocation context. Carries the actor provenance the
 /// audit_log shape established in the design doc: every
 /// dispatcher-fired write signs `actor = rule:<rule-name>`, caused by

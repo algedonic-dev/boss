@@ -184,12 +184,7 @@ pub fn judge(rows: &[StationSpec], among: &[StationSpec]) -> Vec<String> {
             out.extend(problems.iter().map(ToString::to_string));
         }
     }
-    let standing = crate::station_tree::validate_station_tree(&before, &[]);
-    out.extend(
-        crate::station_tree::validate_station_tree(&after, &[])
-            .into_iter()
-            .filter(|p| !standing.contains(p)),
-    );
+    out.extend(crate::station_tree::added_failures(&before, &after, &[]));
     out
 }
 

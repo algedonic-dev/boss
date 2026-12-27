@@ -40,6 +40,105 @@ use uuid::Uuid;
 
 const NOW: &str = "2026-09-19T12:00:00Z";
 
+#[tokio::test]
+async fn shop_floor_reports_registered_account_slots_by_model_class() {
+    use boss_core::actor::ActorId;
+    use boss_core::publish::PublishMode;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::agents::{AgentsRegistry, InMemoryAgents};
+    use boss_jobs::pools::{InMemoryPools, PoolRegistry};
+
+    let actor = ActorId::Automation("yard-regions-test".into());
+    let agents = Arc::new(InMemoryAgents::new());
+    let agent = |id: &str, class: &str| {
+        serde_json::from_value(json!({
+            "id": id, "display_name": id, "default_model": "opus-5-5", "model_class": class
+        }))
+        .unwrap()
+    };
+    agents
+        .publish(
+            &[
+                agent("agent-claude", "opus"),
+                agent("agent-claude-b", "opus"),
+                agent("agent-codex", "sol"),
+            ],
+            PublishMode::InsertIfAbsent,
+            &EventStamp::new("jobs", actor.clone()),
+        )
+        .await
+        .unwrap();
+    let pools = Arc::new(InMemoryPools::default());
+    for (name, amount, draws) in [
+        ("account:anthropic:one", "3", vec!["agent-claude"]),
+        ("account:anthropic:two", "2", vec!["agent-claude-b"]),
+        ("account:openai:one", "4", vec!["agent-codex"]),
+        ("account:openai:idle", "9", vec![]),
+        ("robots:opus", "6", vec![]),
+        ("robots:sol", "8", vec![]),
+    ] {
+        pools
+            .publish_declared(
+                serde_json::from_value(json!({
+                    "name": name, "version": 1, "status": "active", "unit": "slot",
+                    "kind": "flow", "shape": "capacity", "draws": draws,
+                    "capacity": {"state": "configured", "amount": amount},
+                }))
+                .unwrap(),
+                &actor,
+                t(NOW),
+            )
+            .await
+            .unwrap();
+    }
+    let policy = FakePolicyClient::builder()
+        .allow("operator", Action::Read, Resource::job(), Scope::All)
+        .allow("sales", Action::Read, Resource::job(), Scope::Self_)
+        .build();
+    let bus = RecordingEventBus::new();
+    let app = router(JobsApiState {
+        agent_budget: Some(Arc::new(boss_jobs::agent_budget::BudgetDoor {
+            agents,
+            runs: Arc::new(boss_jobs::agent_runs::InMemoryAgentRuns::new(vec![])),
+        })),
+        pools: Some(pools),
+        ..JobsApiState::minimal(
+            Arc::new(InMemoryJobs::new()),
+            bus.clone(),
+            DomainPublisher::new(bus, "jobs"),
+            Arc::new(policy),
+            fixture_clock(t(NOW)),
+        )
+    });
+    for (role, expected) in [
+        (
+            "operator",
+            vec![("opus account slots", 5.0), ("sol account slots", 4.0)],
+        ),
+        ("sales", vec![]),
+    ] {
+        let (status, map) = get(&app, role, "/api/yard/regions").await;
+        assert_eq!(status, StatusCode::OK);
+        let floor = map["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "shop-floor")
+            .unwrap();
+        let slot_kpis: Vec<_> = floor["kpi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|kpi| {
+                let name = kpi["name"].as_str()?;
+                name.ends_with(" account slots")
+                    .then(|| (name, kpi["value"].as_f64().unwrap()))
+            })
+            .collect();
+        assert_eq!(slot_kpis, expected, "account slot KPIs for {role}");
+    }
+}
+
 fn t(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339).unwrap().into()
 }
@@ -591,6 +690,48 @@ async fn receiving_counts_every_inbound_packet_past_one_page() {
     assert_eq!(status, StatusCode::OK, "{v}");
     let receiving = region(&v, "receiving");
     assert_eq!(receiving["count"], PAST_ONE_PAGE, "{receiving}");
+}
+
+/// WHO HAS LOOKED INTO AN ALARM (feedback 67ad35e5, design 1ef7c771): an
+/// open packet naming an alarmed station is that station's plan. Read on
+/// `sensors`, the card the handler replaces AFTER the regions pass, so a
+/// join made too early fails here. A caller who reads only some packets
+/// is told nothing, never that nobody has looked.
+#[tokio::test]
+async fn an_alarmed_station_carries_the_plan_an_open_packet_names_for_it() {
+    let (app, jobs) = app_with_intake();
+    let id = "a1a40000-0000-4000-8000-000000000067";
+    let plan = job(
+        "backlog-item",
+        id,
+        "the sensors cannot be read",
+        JobStatus::Open,
+        json!({
+            "alarm_region": "sensors",
+            "owner": "agent-claude",
+            "eta_utc": "2026-09-19T14:00:00Z",
+        }),
+    );
+    jobs.create_job_at(&plan, t(NOW), &[]).await.unwrap();
+
+    let (status, v) = get(&app, "operator", "/api/yard/regions").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let sensors = region(&v, "sensors");
+    assert_eq!(sensors["state"], "troubled", "{sensors}");
+    assert_eq!(
+        sensors["plan"],
+        json!({
+            "plans": 1,
+            "packet": id,
+            "owner": "agent-claude",
+            "eta_utc": "2026-09-19T14:00:00Z",
+            "eta_ok": true,
+        })
+    );
+    assert!(region(&v, "arrivals").get("plan").is_none(), "{v}");
+
+    let (_, narrowed) = get(&app, "sales", "/api/yard/regions").await;
+    assert!(region(&narrowed, "sensors").get("plan").is_none());
 }
 
 /// THE CROSSING INTO MARSHALLING IS THE INTAKE, END TO END (design

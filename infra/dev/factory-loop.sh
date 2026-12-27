@@ -319,6 +319,26 @@ case $kind in
     ;;
 esac
 
+# Read only the billing column again (acbbf67f). The seat and its actor
+# were bound at startup, so a row with a different identity cannot set
+# the running seat's choice. Older rows ask for login by default.
+declared_claude_billing() {
+  awk -v seat="$seat_name" -v actor="$seat_actor" '
+    { sub(/[[:space:]]*#.*/, "") }
+    $1 == seat {
+      matches++
+      if ($2 == "claude" && $3 == actor && NF <= 8) {
+        if (NF < 8 || $8 == "login") mode = "login"
+        if ($8 == "credits") mode = "credits"
+      }
+    }
+    END {
+      if (matches != 1 || mode == "") exit 1
+      print mode
+    }
+  ' "$seats" 2>/dev/null
+}
+
 cli=${FACTORY_CLI:-$kind}
 prompt_file=${FACTORY_PROMPT_FILE:-$seat_prompt}
 log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
@@ -552,6 +572,127 @@ own_session() {
   fi
 }
 
+# What a claude turn is billed to (backlog acbbf67f; design cb5cc751 Q1;
+# David 2026-12-25, decision 2afcab3c: a turn uses only its own account,
+# says which one paid, and spends credits only under the payer rule,
+# subscription first). Read before every pass. The DECLARATION is never a
+# reason to run no turn: a `credits` or unreadable one used to pause the
+# seat, and claude-b lost 6.5 hours on 2026-12-18 while its subscription
+# had room. A sign-in source ahead of the login is one (ahead_of_login).
+#
+# EVERY TURN RUNS ON THE SEAT'S LOGIN. This file hands no turn a token
+# or a profile, and no token for the provider is projected into the pod:
+# a `credits` seat is told the first thing that stops it, and the last
+# of those is that no credits launch is activated. The car that adds the
+# launch replaces that last line, and nothing before it.
+#
+# WHOSE ACCOUNT. The seat's actor is one row of the agents registry; the
+# account is the one active `account:anthropic:` pool that `draws` that
+# agent; the credits are the one active pool whose `provider_grant`
+# names that account. Each is a published record, an agent has at most
+# one account and an account one agent (boss-jobs pools.rs), so another
+# account's credits are never looked at. None, two, or a read that did
+# not answer is the login.
+billing_verdict='
+  def instant: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+  def refusal($account; $pools):
+    [$pools[] | select(.status == "active" and .provider_grant.account? == $account.name)] as $own
+    | if ($own | length) != 1 then "no one active credits pool names \($account.name)" else
+      $own[0] as $c
+      | (try ($c | if .unit != "USD" then error("unit") else . end | {
+            from: (.provider_grant.granted_at | instant), to: (.provider_grant.expires_at | instant),
+            left: (.api_credit_balance.remaining | tonumber),
+            read: (.api_credit_balance.read_at | instant),
+            of: (.api_credit_balance.expires_at | instant)}) catch null) as $g
+      | (try ($account.subscription_weekly_usage | {
+            used: (.used_percent / 100), read: (.read_at | instant), reset: (.resets_at | instant)})
+          catch null) as $w
+      | if $g == null then "\($c.name) cannot be read"
+        elif $now < $g.from or $now >= $g.to then "the grant of \($c.name) is not in its period"
+        elif $g.of != $g.to or $g.read < $g.from or $g.read > $now
+          then "the balance of \($c.name) was not read in this grant"
+        elif $g.left <= 0 then "the balance of \($c.name) is spent"
+        elif $w == null or $w.read > $now or $w.read <= $now - 86400 or $w.reset <= $now
+          then "the subscription pays first: \($account.name) has no weekly reading from the last day"
+        elif $w.used <= 1 - ($w.reset - $w.read) / 604800
+          then "the subscription pays first: \($account.name) is within its weekly pace"
+        else "no credits launch is activated for this seat" end
+      end;
+  .[0].data as $agents | .[1] as $pools
+  | [$agents[] | select(.id == $actor or ((.aliases // []) | index($actor)) != null) | .id] as $me
+  | if ($me | length) != 1 then {account: null, reason: "no one agent row names the seat"} else
+    [$pools[] | select(.status == "active" and (.name | startswith("account:anthropic:"))
+      and ((.draws // []) | index($me[0])) != null)] as $accounts
+    | if ($accounts | length) != 1
+      then {account: null, reason: "no one active account pool draws \($me[0])"}
+      else {account: $accounts[0].name}
+        + (if $requested == "credits" then {reason: refusal($accounts[0]; $pools)} else {} end) end
+    end'
+
+# What Claude Code would use AHEAD of the login of this home, by name
+# and never by value (its authentication precedence, read 2026-12-27):
+# claude-b's home held an `apiKeyHelper` from 2026-12-17, so a turn on
+# "the login" was in fact paid from credits.
+#
+# NO TURN IS LAUNCHED BESIDE ONE (review 67dc5cf7 F1). A variable is
+# taken out of this process once, before the first pass, so no turn
+# inherits it. A file is not this loop's to edit and Claude Code reads
+# it for itself, so while one names a source the seat holds, before it
+# takes work, and the billing beat says which. It is read again on the
+# next pass.
+login_rivals='CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID'
+drop_login_rivals() {
+  local name
+  for name in $login_rivals; do
+    [ -n "${!name+set}" ] || continue
+    unset "$name"
+    say "$name is dropped from this seat's environment: its turns run on the login"
+  done
+}
+
+# The first file that names such a source. Prints nothing when none
+# does; a settings file that cannot be read is one.
+ahead_of_login() {
+  local file found
+  for file in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" .claude/settings.json \
+    .claude/settings.local.json /etc/claude-code/managed-settings.json; do
+    [ -e "$file" ] || continue
+    found=$(jq -r --arg names "$login_rivals" '
+      if has("apiKeyHelper") then "apiKeyHelper"
+      else ([(.env // {} | keys[]) as $k | select($names | split(" ") | index($k) != null) | $k][0]) // "none" end
+    ' "$file" 2>/dev/null) && [ -n "$found" ] || found='unreadable settings'
+    [ "$found" = none ] || { printf '%s\n' "$found"; return; }
+  done
+  file=${ANTHROPIC_CONFIG_DIR:-$HOME/.config/anthropic}
+  if [ -e "$file/active_config" ] || [ -e "$file/configs/default.json" ]; then
+    echo 'an active Anthropic profile'
+  fi
+}
+
+# Sets billing_json, which both of the turn's beats carry, and
+# billing_held, the reason this pass launches no turn. `payer` is what
+# the turn was LAUNCHED on, as `basis` says: the CLI does not name who
+# paid and no provider reading is taken here. A held pass has no payer.
+judge_billing() {
+  local requested agents pools verdict ahead
+  requested=$(declared_claude_billing) || requested=invalid
+  if ! agents=$(boss-api GET /api/agents 2>/dev/null) ||
+    ! pools=$(boss-api GET /api/pools 2>/dev/null) ||
+    ! verdict=$(jq -ces --arg actor "$actor" --arg requested "$requested" \
+      --argjson now "$(date -u +%s)" "$billing_verdict" <<<"$agents $pools" 2>/dev/null) ||
+    [ -z "$verdict" ]; then
+    verdict='{"account":null,"reason":"the account records could not be read"}'
+  fi
+  ahead=$(ahead_of_login)
+  billing_held=${ahead:+$ahead would be used ahead of the login}
+  billing_json=$(jq -nc --arg requested "$requested" --arg held "$billing_held" --argjson v "$verdict" '
+    {requested: $requested, payer: "subscription-login", basis: "launch"} + $v
+    | if $requested == "invalid" then .reason = "the billing declaration is invalid or unreadable" else . end
+    | if $held == "" then . else .payer = null | .held = $held end') &&
+    [ -n "$billing_json" ] || billing_json=null
+  say "turn $turn billing: $billing_json"
+}
+
 # The end of a claude seat's conversation ends its packet: session-end.sh
 # with the seat's mark taken off, the one end that hook does not keep
 # open. Best-effort, like every write here; a packet this cannot end is
@@ -614,12 +755,14 @@ heartbeat() {
   # so does an end beat's outcome (2d79f0f3).
   jq -n --arg at "$now" --arg phase "$phase" --argjson turn "$turn" --arg by "$actor" \
     --arg seat "$seat_name" --arg pull "$pull_outcome" --arg run "$pull_run" \
+    --argjson billing "$billing_json" \
     --argjson conv "$conv_json" --arg failed "$failed_reason" --arg resets_at "$resets_at" \
     '{last_active_at: $at,
       factory_turn: {turn: $turn, phase: $phase, seat: $seat, at: $at, by: ($by + " factory-loop")}}
       | if $pull == "" then . else
           .factory_turn.pull = ({outcome: $pull} + (if $run == "" then {} else {run: $run} end)) end
       | if $conv == null then . else .factory_turn.conversation = $conv end
+      | if $billing == null or $phase == "pull" then . else .factory_turn.billing = $billing end
       | if $phase != "end" then .
         elif $failed == "" then .factory_turn.outcome = "clean"
         else del(.last_active_at)
@@ -1183,12 +1326,34 @@ if [ "$kind" = claude ]; then
   trap 'stop TERM 15' TERM
 fi
 
+# Set while a held pass has named a conversation no turn has begun.
+session_unbegun=''
+[ "$kind" != claude ] || drop_login_rivals
+
 while :; do
   turn=$((turn + 1))
   rotate_log
-  turn_from=$prompt_file
   pull_outcome=''
   pull_run=''
+  billing_json=null
+  if [ "$kind" = claude ]; then
+    judge_billing
+    if [ -n "$billing_held" ]; then
+      # Before any work is taken, and on the record: a cold seat's packet
+      # is opened for the conversation its first launched turn begins.
+      if [ -z "$session" ]; then
+        session=$(cat /proc/sys/kernel/random/uuid)
+        session_unbegun=yes
+      fi
+      own_session
+      heartbeat billing
+      say "pass $turn: $billing_held; no turn for $seat_name, next check in ${pause}s"
+      wait_s=$pause
+      end_pass
+      continue
+    fi
+  fi
+  turn_from=$prompt_file
   if [ "$seat_pull" = next ]; then
     pull_pass
     if [ -z "$turn_from" ]; then
@@ -1201,15 +1366,17 @@ while :; do
     standing_prompt
   fi
   resumed=$session
+  [ -z "$session_unbegun" ] || resumed=''
   if [ "$kind" = claude ]; then
     # The loop names the conversation itself, so the id is known before
     # the turn prints anything: a fresh turn creates it, every later one
     # resumes it. `auto` is the permission mode the interactive seats
     # run under; -p has nobody to answer a prompt either.
-    if [ -n "$session" ]; then
+    if [ -n "$resumed" ]; then
       cmd=("$cli" -p --permission-mode auto --resume "$session")
     else
-      session=$(cat /proc/sys/kernel/random/uuid)
+      [ -n "$session_unbegun" ] || session=$(cat /proc/sys/kernel/random/uuid)
+      session_unbegun=''
       cmd=("$cli" -p --permission-mode auto --session-id "$session")
     fi
   elif [ -n "$session" ]; then

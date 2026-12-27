@@ -353,9 +353,9 @@ pub trait Settle {
 
 /// One robot, as the launcher must start it: `pull`, then `run` fed the
 /// brief `pull` printed, both in [`RobotCommand::environment`] and nothing
-/// else: the launcher clears its own environment first (`env_clear`), so
-/// no name the runner carries reaches a robot unless it is allowlisted
-/// (review 650f860c F3).
+/// else but the launcher's own mark of the start: the launcher clears its
+/// own environment first (`env_clear`), so no name the runner carries
+/// reaches a robot unless it is allowlisted (review 650f860c F3).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RobotCommand {
     pub attempt: u64,

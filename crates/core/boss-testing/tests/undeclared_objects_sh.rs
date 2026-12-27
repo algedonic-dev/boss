@@ -1970,6 +1970,86 @@ fn the_lint_refuses_a_tree_whose_history_git_cannot_read() {
     );
 }
 
+/// THE CHECK LANE'S FETCH HAS TO BRING WHAT THIS LINT READS (item 7bfa8db1,
+/// run 31908d27). The lane checks a branch out without old file contents and
+/// its check container has no credential to ask for one. `git show` of a
+/// deleted manifest then answers nothing, which this lint reads as a file
+/// that declared nothing, and it says OK. So a pre-flight's fetch brings the
+/// whole history. The first leg is that false pass: without it the second
+/// proves nothing.
+#[test]
+fn the_lint_sees_a_deleted_manifest_in_the_tree_a_pre_flight_is_fetched_into() {
+    let c = LintCase::new("lint-check-lane", &[("Service", "boss", "gone", "")]);
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let out = Command::new("git")
+            .args(who)
+            .args(args)
+            .current_dir(&c.c.tree)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let gone = "infra/cluster/manifests/gone.yaml";
+    std::fs::write(c.c.tree.join(gone), doc("Service", "boss", "gone")).unwrap();
+    git(&["add", gone]);
+    git(&["commit", "-qm", "declare it"]);
+    git(&["rm", "-q", gone]);
+    git(&["commit", "-qm", "delete it"]);
+    git(&["checkout", "-qb", "feat/x"]);
+    // As the forge answers a fetch that asks for no file contents.
+    git(&["config", "uploadpack.allowFilter", "true"]);
+    let forge = c.c.root.join("forge");
+    std::fs::write(&forge, format!("file://{}\n", c.c.tree.display())).unwrap();
+
+    let fetched = |kind: &str| {
+        let work = c.c.root.join(format!("work-{kind}"));
+        std::fs::create_dir_all(&work).unwrap();
+        let out = Command::new("bash")
+            .arg(repo_root().join("infra/check-lane/fetch.sh"))
+            .env("CHECK_BRANCH", "feat/x")
+            .env("CHECK_KIND", kind)
+            .env("CHECK_WORK", &work)
+            .env("CHECK_FORGE_TOKEN", c.c.root.join("no-token"))
+            .env("CHECK_FORGE_REPOSITORY", &forge)
+            .output()
+            .expect("the fetch stage runs");
+        assert!(out.status.success(), "{out:?}");
+        let handed = std::fs::read_to_string(work.join("source.json")).unwrap();
+        assert!(handed.contains(r#""reason":"""#), "{handed}");
+        work.join("src")
+    };
+    let trees = ["tests", "pre-flight"].map(fetched);
+    // The check container cannot ask the forge for what it was not given.
+    std::fs::rename(&c.c.tree, c.c.root.join("forge-out-of-reach")).unwrap();
+    let [without, whole] = trees.map(|tree| {
+        let c = LintCase {
+            c: Case {
+                root: c.c.root.clone(),
+                tree,
+                kubectl: c.c.kubectl.clone(),
+                live: c.c.live.clone(),
+            },
+            bin: c.bin.clone(),
+        };
+        c.run(&[])
+    });
+    assert!(
+        !without.1.contains("was declared in"),
+        "the tests' tree holds old file contents now, so this shows nothing:\n{}",
+        without.1
+    );
+    assert_ne!(whole.0, 0, "{}", whole.1);
+    names_all(
+        &whole.1,
+        &[
+            "Service/gone",
+            "was declared in infra/cluster/manifests/gone.yaml",
+        ],
+        "the lint over a pre-flight's tree",
+    );
+}
+
 /// A pair this credential cannot list is not a clean pair, and the lint
 /// is the surface a human reads — so the server's own words have to reach
 /// it. They come from the derivation's sweep now, which means the lint's

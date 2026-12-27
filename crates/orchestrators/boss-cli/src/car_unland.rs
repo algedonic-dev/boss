@@ -53,7 +53,7 @@
 //! calls it through this verb. Neither has a second copy of the writes.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_jobs::car;
@@ -66,7 +66,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::car_retire::{Door, Http, apply_via, read_via};
-use crate::git_auth::ForgeAuth;
+use crate::git_auth::{ForgeAuth, Git};
 
 pub(crate) mod removed;
 
@@ -105,7 +105,7 @@ impl MainReading {
 /// merge-lost arm never judged (backlog cb3d8952, 2026-09-26). With no
 /// token file — `boss car unland` on the dev pod — it is a plain git and
 /// the clone's own credential helper answers, as before.
-fn git_command(repo: &Path, auth: Option<&ForgeAuth>) -> Command {
+fn git_command(repo: &Path, auth: Option<&ForgeAuth>) -> Git {
     let mut cmd = crate::git_auth::command_with(auth);
     cmd.arg("-C").arg(repo);
     cmd
@@ -1053,6 +1053,7 @@ pub(crate) async fn unland(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::process::Command;
 
     pub(crate) fn git_in(root: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

@@ -74,7 +74,7 @@ pub(super) async fn raise_unreadable(
         return Ok(());
     };
     let priority = if state["consecutive_failed_ticks"] == 2 {
-        "urgent"
+        "critical"
     } else {
         "standard"
     };
@@ -115,16 +115,20 @@ pub(super) async fn raise_unreadable(
         && priority_owed(alarm, priority)
     {
         let id = alarm["id"].as_str().unwrap_or_default();
-        write_json(client, reqwest::Method::PUT, &format!("{jobs_base}/api/jobs/{id}/priority"), &json!({"priority":priority,"why":format!("{}: {} consecutive failed observed tick(s), ending {}; each read retried once. First tick is standard; two are urgent.", ctx.rule_name, state["consecutive_failed_ticks"], state["last_failed_tick"])}), &ctx.rule_name).await?;
+        write_json(client, reqwest::Method::PUT, &format!("{jobs_base}/api/jobs/{id}/priority"), &json!({"priority":priority,"why":format!("{}: {} consecutive failed observed tick(s), ending {}; each read retried once. First tick is standard; two are critical.", ctx.rule_name, state["consecutive_failed_ticks"], state["last_failed_tick"])}), &ctx.rule_name).await?;
     }
     Ok(())
 }
 
 /// Whether an open alarm's priority must move to `to`: it reads as
-/// another level, or as none. Read as served, word or number (design
-/// 67f17da0 D3), so an alarm served `800` already stands at `urgent`.
+/// another NUMBER, or as none. Both sides go through the one reader,
+/// word, number or band name (design 67f17da0 D3/D4), so an alarm served
+/// `800` already stands at `urgent` and at `critical` alike. It compared
+/// spellings until 2026-12-17 (review c74399ea A2), which would have owed
+/// a move on every tick once the writers car names the level `critical`.
 fn priority_owed(alarm: &Json, to: &str) -> bool {
-    boss_core::priority::spelt(&alarm["priority"]).as_deref() != Some(to)
+    let to = boss_core::priority::on_wire(&json!(to));
+    boss_core::priority::on_wire(&alarm["priority"]).is_none_or(|at| Some(at) != to)
 }
 
 pub(super) async fn recovered(
@@ -215,6 +219,20 @@ mod tests {
         assert!(priority_owed(&json!({"priority": 200}), "urgent"));
         assert!(priority_owed(&json!({"priority": 650}), "urgent"));
         assert!(priority_owed(&json!({}), "standard"));
+    }
+    /// Readers before writers (design 67f17da0 D4; review c74399ea A2,
+    /// 2026-12-17): the level a tick owes is judged as a NUMBER, so the
+    /// writers car can name it `critical` without every tick moving an
+    /// alarm that already stands at 800. Compared as spellings,
+    /// `critical` matched no served priority and was owed on every tick.
+    #[test]
+    fn the_owed_level_is_judged_by_its_number_whatever_names_it() {
+        assert!(!priority_owed(&json!({"priority": 800}), "critical"));
+        assert!(!priority_owed(&json!({"priority": "urgent"}), "critical"));
+        assert!(!priority_owed(&json!({"priority": 200}), "standard"));
+        assert!(priority_owed(&json!({"priority": 850}), "critical"));
+        assert!(priority_owed(&json!({"priority": 500}), "critical"));
+        assert!(priority_owed(&json!({"priority": 800}), "standard"));
     }
     #[test]
     fn recovered_malformed_and_foreign_state_cannot_certify_continuity() {

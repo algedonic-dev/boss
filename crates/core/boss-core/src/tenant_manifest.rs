@@ -66,6 +66,40 @@ pub struct TenantGateway {
     pub public_reads: Vec<String>,
 }
 
+/// Paths a tenant may declare under `[gateway] public_reads`. A gateway
+/// test pins these to its route table, which also holds the mount details.
+pub const DECLARABLE_PUBLIC_READS: &[&str] = &[
+    "/api/workflows",
+    "/api/jobs/live",
+    "/api/events/public-tail",
+];
+
+/// Resolve the declaration in first-occurrence order, naming the first
+/// path the gateway cannot serve without a session.
+pub fn resolve_public_reads(declared: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut resolved = Vec::new();
+    for path in declared {
+        let trimmed = path.trim();
+        let Some(declarable) = DECLARABLE_PUBLIC_READS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == trimmed)
+        else {
+            let allowed = DECLARABLE_PUBLIC_READS.join(", ");
+            return Err(format!(
+                "[gateway] public_reads names `{path}`, which is not a read the gateway \
+                 can answer without a session; the declarable reads are: {allowed}. A \
+                 declaration chooses among these; it cannot open a new door or make a \
+                 write public."
+            ));
+        };
+        if !resolved.contains(&declarable) {
+            resolved.push(declarable);
+        }
+    }
+    Ok(resolved)
+}
+
 /// The whole file as the platform reads it. Every section is
 /// optional and unknown sections are ignored, which is what lets the
 /// simulator's sections ride in the same file.

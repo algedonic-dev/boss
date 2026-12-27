@@ -28,6 +28,15 @@
 # refuses to launch one whose intake is unfinished
 # (boss_jobs::testing_frame::waits_on_intake).
 #
+# THE DUTIES ARE ANSWERED ONCE FOR THE WHOLE LINE. Engineering, development
+# and the dock ask the same five (make-a-change, develop-a-change,
+# load-a-change), so the first four declare `answered_on_record`
+# (README.md), with the same `while_same` pointers as theirs: an answer
+# carries only from a frame that recorded them. A duty whose row leaves one
+# possible answer states it (`answered_when`), and nobody judges it. The
+# fifth, `record-return`, only states one: another station's admission of a
+# bundle is not this one's.
+#
 # WHO SAYS WHY (design 79a93644 Q1, David 2026-12-16). `unjudged` is the
 # one producer of `return_output.reason`, and normally the gate-run fills
 # it. A change the intake returned has no gate-run, so its
@@ -173,7 +182,7 @@ ready_when = "true"
 title_template = "Decide whether the packet belongs here"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Decide whether Testing tests this packet: a single change or an assembled train, naming in `metadata.branch` a branch that is pushed and not yet on main. Record `disposition`, and in `reason` what decided it; for not-here, name the station whose work it is (`boss-api GET /api/stations`)." }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", answered_on_record = { judged_at = "this-station", passes = ["here"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Decide whether Testing tests this packet: a single change or an assembled train, naming in `metadata.branch` a branch that is pushed and not yet on main. Record `disposition`, and in `reason` what decided it; for not-here, name the station whose work it is (`boss-api GET /api/stations`)." }
 fields = [
   { name = "disposition", field_type = "here|not-here", required = true },
   { name = "reason", field_type = "string", required = true },
@@ -187,7 +196,7 @@ ready_when = 'steps.belongs-here.done AND steps.belongs-here.metadata.dispositio
 title_template = "Check for a matching open packet"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Compare this change with every open car and train, paging until the rows you hold equal `.total`: a duplicate carries the same branch, or the same change under another name. A repeat visit of this packet is not one. Record `disposition`, and in `evidence` the total you read and the near matches you ruled out; for duplicate, the id of the packet it matches. The older packet is the one that stays." }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", answered_on_record = { judged_at = "any-station", passes = ["unique"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Compare this change with every open car and train, paging until the rows you hold equal `.total`: a duplicate carries the same branch, or the same change under another name. A repeat visit of this packet is not one. Record `disposition`, and in `evidence` the total you read and the near matches you ruled out; for duplicate, the id of the packet it matches. The older packet is the one that stays." }
 fields = [
   { name = "disposition", field_type = "unique|duplicate", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -203,7 +212,7 @@ ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.dispos
 title_template = "Check priority and required tags"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority and, for a kind that declares tag kinds, those it lacks (`absent`) or carries with an unknown value (`unregistered`). A kind that declares none reads `not-declared-for-kind`, which is no lack. It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", answered_when = [{ when = 'steps.check-priority-and-tags.metadata.measured_at_admission.tag_kinds.read = "not-declared-for-kind"', answer = { disposition = "present", evidence = "The kind of this packet declares no tag kinds, so it lacks none." } }], answered_on_record = { judged_at = "any-station", passes = ["present"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority and, for a kind that declares tag kinds, those it lacks (`absent`) or carries with an unknown value (`unregistered`). A kind that declares none reads `not-declared-for-kind`, which is no lack. It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
 fields = [
   { name = "disposition", field_type = "present|missing", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -218,7 +227,7 @@ ready_when = 'steps.check-priority-and-tags.done AND steps.check-priority-and-ta
 title_template = "Check for related ready packets to bundle"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Record `disposition`: bundle for an assembled train, single for a change tested alone. In `evidence` name the cars the train carries, or any open change this one can only pass beside. Testing tests what arrives and assembles nothing itself." }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", answered_on_record = { judged_at = "any-station", passes = ["single"], while_same = ["/title", "/priority", "/metadata/branch", "/metadata/area", "/metadata/company_outcome", "/metadata/input_channel"] }, procedure = "Record `disposition`: bundle for an assembled train, single for a change tested alone. In `evidence` name the cars the train carries, or any open change this one can only pass beside. Testing tests what arrives and assembles nothing itself." }
 fields = [
   { name = "disposition", field_type = "single|bundle", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -238,7 +247,7 @@ OR steps.consider-bundle.done
 title_template = "Record the admission or return reason"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", procedure = "Record `admit` when every duty before this one passed, and the change waits for its gate. Record `return` when one of them stopped it. In `reason` name the duty that decided it and what it found: for a return, BOSS copies this text to the packet as why it was refused." }
+metadata_defaults = { at = "a426acd5-4c77-4ec9-9686-c96cd59b53d7", answered_when = [{ when = 'steps.consider-bundle.done AND steps.consider-bundle.metadata.disposition = "single"', answer = { disposition = "admit", reason = "Every duty before this one passed." } }], procedure = "Record `admit` when every duty before this one passed, and the change waits for its gate. Record `return` when one of them stopped it. In `reason` name the duty that decided it and what it found: for a return, BOSS copies this text to the packet as why it was refused." }
 fields = [
   { name = "disposition", field_type = "admit|return", required = true },
   { name = "reason", field_type = "string", required = true },

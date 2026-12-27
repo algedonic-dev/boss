@@ -272,6 +272,7 @@ describe('a by-reference exhibit on the review-design surface', () => {
     const calls: { url: string; init?: Record<string, unknown> }[] = [];
     const fetchImpl: FetchFn = (url, init) => {
       calls.push({ url, init });
+      if (url === '/api/jobs/job-1') return Promise.resolve(Response.json({ metadata: {} }));
       return Promise.resolve(new Response(body, { status }));
     };
     return { calls, fetchImpl };
@@ -281,7 +282,7 @@ describe('a by-reference exhibit on the review-design surface', () => {
     const { calls, fetchImpl } = serving(BIG);
     const { container } = await mountWith(byRef(), fetchImpl);
 
-    expect(calls.map((c) => c.url)).toEqual(['/api/files/f-123']);
+    expect(calls.map((c) => c.url)).toEqual(['/api/files/f-123', '/api/jobs/job-1']);
     expect(calls[0]!.init?.credentials).toBe('same-origin');
 
     const frames = walk(container).filter((n) => n.tagName === 'IFRAME');

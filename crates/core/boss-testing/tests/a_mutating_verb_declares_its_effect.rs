@@ -631,6 +631,24 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
         "grant-lifecycle-observer",
         "grant-lifecycle-observer: FAILED — the grant door acknowledged CREATING the grant on this run's second POST (HTTP 201 granted, approved by emp-david), so it is recorded as created, but it is NOT proven: reading it back answered nothing, transport exit 7, where a standing grant of automation:observer:factory-loop for factory-loop answers HTTP 200 already-granted naming them. This run's first POST answered nothing, transport exit 7",
     ),
+    // publish-factory-seats (backlog 37e71bb1): the plan-still-holds line, the
+    // door's own word that it published, and a read-back that found nothing.
+    (
+        "publish-factory-seats",
+        "publish-factory-seats: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — publishing",
+    ),
+    (
+        "publish-factory-seats",
+        "the door answered HTTP 200: revision 4 published",
+    ),
+    (
+        "publish-factory-seats",
+        "the door answered the second POST HTTP 200: the first did not land and this one published; reading it back",
+    ),
+    (
+        "publish-factory-seats",
+        "publish-factory-seats: FAILED — the publication is NOT proven: reading it back answered nothing, transport exit 7 (), where a published revision answers HTTP 409 naming a newest revision at or past 4. This run's POST answered HTTP 200",
+    ),
     // reboot-node (backlog 1695feb6): the plan-still-holds line before the
     // reboot, talosctl's acceptance (what a verb reading its exit code
     // alone would call success), and the read-back's refusals — a reboot

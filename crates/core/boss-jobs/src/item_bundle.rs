@@ -695,6 +695,10 @@ pub fn plan_bundle_left(
         .ok_or("the bundle parent has no recorded build step")?;
     let arrival = &build["metadata"]["arrived_from"];
     let car_metadata = &car["metadata"];
+    let names_parent = car_metadata[crate::car::BACKLOG_ITEM] == parent_id
+        || car_metadata[crate::car::ALSO_ANSWERS]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|id| id == parent_id));
     if build["status"] != "completed"
         || build["completed_by"] != format!("automation:rule:{ARRIVAL_RULE}")
         || arrival["by_rule"] != ARRIVAL_RULE
@@ -703,10 +707,13 @@ pub fn plan_bundle_left(
         || car["kind"] != "ship-a-change"
         || car["status"] != "closed"
         || car_metadata["outcome"] != "merged"
-        || car_metadata[crate::car::BACKLOG_ITEM] != parent_id
+        || !names_parent
         || !crate::car::is_landed(car)
     {
         return Err("the parent has no qualifying arrival from this merged car".into());
+    }
+    if car_metadata[crate::car::BACKLOG_ITEM] == member_id {
+        return Err("the car's primary delivery edge contradicts the leave".into());
     }
     if let Some(answers) = car_metadata.get(crate::car::ALSO_ANSWERS)
         && answers.as_array().is_none_or(|answers| {

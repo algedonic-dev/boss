@@ -229,10 +229,18 @@ fn station_machines(inputs: &RegionInputs<'_>) -> Vec<Machine> {
                         )
                     ),
                 ),
+                // Finished steps the station keeps on record: nothing there
+                // waits, so nothing was due to leave (backlog 065e41fe).
+                (Some(0), _) if held > 0 && !super::marshalling::not_draining(s) => (
+                    MachineState::Idle,
+                    format!("{held} standing on record, every step there finished — no work waits"),
+                ),
                 // Nothing served: judged on what stands there, by the
                 // region's own rule (backlog 6254e602) — a station whose
                 // every step waits on its named owner inside its declared
-                // bound is not a failed machine, only a quiet one.
+                // bound — or whose packet waits on the open packet it is
+                // blocked by, which dispatch passes over (backlog
+                // 59dfc67e) — is not a failed machine, only a quiet one.
                 (Some(0), _) if held > 0 => match super::marshalling::station_wait(
                     s,
                     inputs.internal_protocols,
@@ -241,7 +249,7 @@ fn station_machines(inputs: &RegionInputs<'_>) -> Vec<Machine> {
                     Ok(waits) => (
                         MachineState::Idle,
                         format!(
-                            "{held} standing and nothing served in the window — waiting on named owners inside their declared bounds: {}",
+                            "{held} standing and nothing served in the window — waiting, each packet on a named owner inside its declared bound or on the open packet it is blocked by: {}",
                             super::marshalling::waits_text(&waits)
                         ),
                     ),
@@ -958,6 +966,7 @@ mod tests {
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
             StationReading {
                 name: "backlog".into(),
@@ -969,6 +978,7 @@ mod tests {
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
             StationReading {
                 name: "quiet".into(),
@@ -980,6 +990,7 @@ mod tests {
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             },
         ];
         let out = regions(&inputs(&status, &[], &[], &[], &[], Some(&[]), Some(&rows)));

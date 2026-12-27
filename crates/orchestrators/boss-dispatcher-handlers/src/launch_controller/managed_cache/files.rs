@@ -11,6 +11,7 @@ const CACHE_LIMIT: usize = 256 * 1024;
 const STATE_LIMIT: usize = 32 * 1024;
 
 pub(crate) mod publication;
+mod selection;
 
 /// Supported account/format verification stays inside the private broker;
 /// private provider output must never become a diagnostic. No native verifier
@@ -581,8 +582,7 @@ impl<V: PrivateVerifier + 'static> Store for FileStore<V> {
             return Ok(true);
         }
         if let State::Ready(installed) = expected {
-            let original = read_private(&self.root, "installed.auth", self.owner, CACHE_LIMIT)?;
-            self.verifier.verify(&original, &installed.principal)?;
+            self.check_selected(installed)?;
         }
         let raw = serde_json::to_vec(next).map_err(|_| CacheError::InvalidBinding)?;
         if raw.len() > STATE_LIMIT {
@@ -689,23 +689,9 @@ mod tests {
         let root = boss_testing::scratch_dir("managed-cache-durable");
         // mode-bits-ok: private fixture directory traversal, never an executable file
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store =
+        let mut store =
             FileStore::open(&root, rustix::process::geteuid().as_raw(), FixtureVerifier).unwrap();
-        let initial = State::Ready(super::super::Installed::from_binding(&binding).unwrap());
-        retain_once(
-            &store.root,
-            "state.json",
-            &serde_json::to_vec(&initial).unwrap(),
-            store.owner,
-        )
-        .unwrap();
-        retain_once(
-            &store.root,
-            "installed.auth",
-            b"synthetic private cache",
-            store.owner,
-        )
-        .unwrap();
+        store.plant(&binding, b"synthetic private cache");
         (root, store)
     }
     fn collected(store: &mut FileStore<FixtureVerifier>) -> Lease {
@@ -739,6 +725,31 @@ mod tests {
             workspace_retained: true,
             observations: vec![],
         }
+    }
+
+    /// Ready metadata beside some login bytes says nothing about who enrolled
+    /// them. Such a store is an unknown installation, so it stays unavailable
+    /// (68e53553 acceptance 1).
+    #[test]
+    fn a_login_without_its_enrollment_record_is_never_leased() {
+        let (prepared, binding, _, _) = super::super::tests::fixture();
+        let root = boss_testing::scratch_dir("managed-cache-unknown-installation");
+        // mode-bits-ok: private fixture directory traversal, never an executable file
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store =
+            FileStore::open(&root, rustix::process::geteuid().as_raw(), FixtureVerifier).unwrap();
+        let ready = State::Ready(super::super::Installed::from_binding(&binding).unwrap());
+        for (name, bytes) in [
+            ("state.json", serde_json::to_vec(&ready).unwrap()),
+            ("installed.auth", b"synthetic private cache".to_vec()),
+        ] {
+            retain_once(&store.root, name, &bytes, store.owner).unwrap();
+        }
+        assert!(
+            super::super::acquire(&prepared, &binding, uuid::Uuid::new_v4(), &mut store).is_err(),
+            "a login nobody is recorded as enrolling was leased"
+        );
+        assert_eq!(store.state().unwrap(), ready);
     }
 
     #[test]
@@ -797,10 +808,15 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
     }
+    /// The files a publication wrote. The first login has a generation file
+    /// too, and an install wrote that one.
     fn published_names(root: &Path) -> Vec<String> {
+        let (_, binding, _, _) = super::super::tests::fixture();
+        let first = format!("generation-{}.auth", binding.storage_generation);
         names(root)
             .into_iter()
             .filter(|n| n.starts_with("publication-") || n.starts_with("generation-"))
+            .filter(|n| *n != first)
             .collect()
     }
 
@@ -1125,7 +1141,8 @@ mod tests {
         let (mut expected, provider, bytes) = super::super::verification::tests::provider_fixture();
         let (store, lease) = stopped_with(&mut expected, &bytes);
         let note = serde_json::json!({"schema":1});
-        retain_once(&store.root, "installed.auth", &bytes, store.owner).unwrap();
+        let first = || Place::Installed(Id::parse("first").unwrap());
+        retain_once(&store.root, &first().file(), &bytes, store.owner).unwrap();
         for phase in ["authorize", "before", "after"] {
             store.retain_upload_guard(&lease, phase, &note).unwrap();
         }
@@ -1164,7 +1181,7 @@ mod tests {
             .collect();
         let n = lease.nonce;
         let places = [
-            Place::Installed(Id::parse("first").unwrap()),
+            first(),
             Place::Uploaded(n),
             Place::RenewalInput(n),
             Place::RefreshResponse(n),

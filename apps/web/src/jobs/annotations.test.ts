@@ -55,7 +55,7 @@ describe('jobAnnotations — order', () => {
   });
 
   test('the alarm key list is the one the normal-operations rule names', () => {
-    expect([...ALARM_KEYS]).toEqual(['owner', 'plan_of_action', 'eta_utc', 'needs_david', 'steps_for_david']);
+    expect([...ALARM_KEYS]).toEqual(['owner', 'plan_of_action', 'eta_utc', 'alarm_region', 'needs_david', 'steps_for_david']);
   });
 
   test('an absent or empty metadata answers no annotations', () => {

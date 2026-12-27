@@ -175,6 +175,10 @@ pub enum Cmd {
         /// Why it must not ride yet. Recorded verbatim; the yard shows it.
         #[arg(long)]
         reason: String,
+        /// Put a car-level stop on a car that has already recorded its
+        /// separate Release. The Release stays on the record.
+        #[arg(long, conflicts_with = "releaser")]
+        car_stop: bool,
         /// Reserve the car's release for this actor (e.g. emp-david):
         /// written as `releaser` on the review step, where the release
         /// door's judge reads it. The release rule — which lifts a review
@@ -197,6 +201,10 @@ pub enum Cmd {
     Release {
         /// The car: its branch, or 8+ characters of its id.
         car: String,
+        /// Lift the car-level stop through its judged door. The existing
+        /// Release and any hold on its step are left in place.
+        #[arg(long, conflicts_with_all = ["diagnosis_file", "review"])]
+        car_stop: bool,
         /// Clear the car's red-train strikes on this written diagnosis.
         /// It must name at least one failed train's gate-run the car rode by
         /// its FULL id; it is recorded verbatim with who looked and when.
@@ -405,6 +413,12 @@ pub enum StepAction {
         /// and lands as a hole (backlog 2376b89e).
         #[arg(long)]
         why: String,
+        /// On a held car's review step: take this review run's standing
+        /// verdict off it as well, by the run's FULL id. Without it the
+        /// server refuses a release that would undo a review (backlog
+        /// d13c6642). To let the car board, `boss release` the CAR instead.
+        #[arg(long, value_name = "RUN")]
+        detach_verdict: Option<String>,
     },
     /// Hand READY steps named to one agent back to their station's queue, unassigned.
     ///
@@ -542,12 +556,25 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Hold {
             car,
             reason,
+            car_stop: true,
+            ..
+        } => write_car_stop(&wire, &car, Some(&reason)).await,
+        Cmd::Hold {
+            car,
+            reason,
             releaser,
+            car_stop: false,
         } => hold_reserved(&wire, &car, &reason, releaser.as_deref()).await,
+        Cmd::Release {
+            car,
+            car_stop: true,
+            ..
+        } => write_car_stop(&wire, &car, None).await,
         Cmd::Release {
             car,
             diagnosis_file: None,
             review: Some(review),
+            car_stop: false,
         } => {
             crate::review_verdict::release(
                 &wire,
@@ -562,6 +589,7 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
             car,
             diagnosis_file: None,
             review: None,
+            car_stop: false,
         } => hold_as(&wire, &car, None, &Releaser::from_env()).await,
         Cmd::Review {
             car,
@@ -662,9 +690,12 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
                 why,
             } => nominate_step(&wire, &packet, &step, &assignee, &why).await,
             StepAction::AskHuman(args) => ask_human::ask_human(&wire, &args).await,
-            StepAction::Release { packet, step, why } => {
-                release_step(&wire, &packet, &step, &why).await
-            }
+            StepAction::Release {
+                packet,
+                step,
+                why,
+                detach_verdict,
+            } => release_step(&wire, &packet, &step, &why, detach_verdict.as_deref()).await,
             StepAction::Unname(args) => {
                 let done = unname_steps(&wire, &args).await?;
                 print_unnamed(&args, &done);
@@ -679,6 +710,55 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
         },
     }
 }
+
+async fn write_car_stop(wire: &Wire, car: &str, reason: Option<&str>) -> Result<()> {
+    wire.caller_id()
+        .context("a car operator stop change must name its operator")?;
+    let packet = wire.car(car).await?;
+    let id = crate::envelope::job_id(&packet).context("the car has no id")?;
+    let body = match reason {
+        Some(reason) => json!({"action": "place", "reason": reason}),
+        None => {
+            let stop = packet["metadata"][boss_jobs::car::OPERATOR_STOP]["id"]
+                .as_str()
+                .context("the car has no readable operator stop identity to lift")?;
+            json!({"action": "lift", "stop": stop})
+        }
+    };
+    let receipt = wire
+        .call(
+            reqwest::Method::POST,
+            &format!("/api/jobs/{id}/operator-stop"),
+            Some(body),
+        )
+        .await?
+        .context("the car stop door returned no receipt")?;
+    let event = receipt["event_id"]
+        .as_str()
+        .context("the car stop door returned no event identity")?;
+    println!("{}", car_stop_line(id, reason.is_some(), event));
+    Ok(())
+}
+
+/// What a car stop's success line says. A placed one names what it cannot
+/// know: a train writes down its consist only once it is assembled, so one
+/// being assembled now may already carry the car, and the conductor's last
+/// look then stops that whole train (review f2a36c58 F6).
+fn car_stop_line(id: &str, placed: bool, event: &str) -> String {
+    if placed {
+        format!(
+            "car {id}: operator stop placed, event {event}. A train being assembled now may \
+             already carry this car; that whole train then waits until the stop is lifted or \
+             the train is cancelled"
+        )
+    } else {
+        format!("car {id}: operator stop lifted, event {event}")
+    }
+}
+
+#[cfg(test)]
+#[path = "steps_car_stop_tests.rs"]
+mod car_stop_tests;
 
 // ----------------------------------------------------------------------
 // The pure core: which step, which fields, what body, what standing.
@@ -3040,6 +3120,7 @@ pub(crate) async fn release_step(
     packet_ref: &str,
     slug: &str,
     why: &str,
+    detach_verdict: Option<&str>,
 ) -> Result<()> {
     if why.trim().is_empty() {
         bail!(
@@ -3049,6 +3130,11 @@ pub(crate) async fn release_step(
         );
     }
     let packet = wire.resolve(packet_ref, None).await?;
+    if detach_verdict.is_some()
+        && (kind_of(&packet), slug) != ("ship-a-change", boss_jobs::car::REVIEW_SLUG)
+    {
+        bail!("--detach-verdict takes a verdict off a car's `review` step; nothing was written");
+    }
     let step = releasable(&packet, slug).map_err(|e| anyhow!("{e}"))?;
     let jid = crate::envelope::job_id(&packet).context("the packet has no id")?;
     let sid = step_id(step)?;
@@ -3059,22 +3145,43 @@ pub(crate) async fn release_step(
     // The record stamp through the one sanctioned wall source
     // (`boss_clock_client::wall_now`), never a second Utc::now() of
     // this module's own — the rule `no-wallclock` states.
-    let patch = release_patch(
+    let mut patch = release_patch(
         step,
         why,
         wire.caller_id(),
         &boss_clock_client::wall_now().to_rfc3339(),
     );
+    if let Some(run) = detach_verdict {
+        patch[boss_jobs::detached_verdict::KEY] = json!({ "run": run.trim() });
+    }
     wire.patch_step_metadata(jid, sid, patch).await?;
     // A claimed step is freed only by a PUT naming its claim (backlog
     // 7b5195ea); the clear above writes no claim key, so the id read
     // with the step is still the one it holds.
-    wire.put_step(
-        jid,
-        sid,
-        boss_jobs::flow_resources::exiting(step, release_status()),
-    )
-    .await?;
+    let freed = wire
+        .put_step(
+            jid,
+            sid,
+            boss_jobs::flow_resources::exiting(step, release_status()),
+        )
+        .await;
+    // The merge has landed, so its failure is never only the PUT's (review
+    // b10a6b8c F3; builder rule 21.7): name what landed and what is left.
+    if let Err(e) = freed {
+        let detached = detach_verdict
+            .map(|run| format!(", and detached the verdict of review run {}", run.trim()))
+            .unwrap_or_default();
+        bail!(
+            "boss step release: PARTIAL — the merge landed on step `{slug}` of {}: its \
+             `released` record, the cleared `{}`{detached}. The status write that hands it back \
+             did not: {e:#}. The step may still read {} and held by {held_by}. Run the same \
+             `boss step release` again to finish it: the server reads the record it already \
+             holds and changes nothing more.",
+            short(&packet),
+            boss_jobs::agent_runs::EDGE_KEY,
+            status_of(step),
+        );
+    }
 
     let after = wire.packet(jid).await?;
     confirm_released(step_after(&after, sid)?, why).map_err(|e| anyhow!("{e}"))?;
@@ -3401,6 +3508,10 @@ pub(crate) async fn unname_steps(wire: &Wire, args: &UnnameArgs) -> Result<Unnam
                 Ok(true) => {
                     done.unnamed.push(label);
                     touched.push(sid.clone());
+                }
+                // A verdict that stands is the car's, not a failed write.
+                Err(e) if format!("{e:#}").contains(boss_jobs::detached_verdict::REFUSED) => {
+                    done.refused.push(format!("{label}: {e:#}"));
                 }
                 Ok(false) => done.refused.push(format!(
                     "{label} moved between the read and the write — nothing landed over it; \
@@ -4792,6 +4903,14 @@ mod tests {
                 puts.lock().unwrap().push((rest.to_string(), sent.clone()));
                 if dropping {
                     return ("204 No Content", String::new());
+                }
+                // A status write the server refuses after a merge landed
+                // (review b10a6b8c F3).
+                if protocol.definition.get("refuse_step_put") == Some(&json!(true)) {
+                    return (
+                        "503 Service Unavailable",
+                        "the status write was refused".into(),
+                    );
                 }
                 let Some(p) = packets.iter_mut().find(|p| p["id"] == jid) else {
                     return ("404 Not Found", "no such job".into());
@@ -9022,6 +9141,7 @@ mod tests {
             "bd93d2be",
             "build",
             "the run that claimed it died (e871febf)",
+            None,
         )
         .await
         .expect("released");
@@ -9066,11 +9186,11 @@ mod tests {
     async fn a_blank_reason_and_an_unheld_step_are_refused_before_the_first_write() {
         let s = stub(vec![held_packet(claimed("ready", None))]).await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        let err = release_step(&wire, "bd93d2be", "build", "   ")
+        let err = release_step(&wire, "bd93d2be", "build", "   ", None)
             .await
             .expect_err("blank");
         assert!(err.to_string().contains("--why is blank"), "{err}");
-        let err = release_step(&wire, "bd93d2be", "build", "a reason")
+        let err = release_step(&wire, "bd93d2be", "build", "a reason", None)
             .await
             .expect_err("nobody holds it");
         assert!(err.to_string().contains("nothing to release"), "{err}");
@@ -9121,7 +9241,7 @@ mod tests {
 
         let s = stub(vec![held_packet(held)]).await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        release_step(&wire, "bd93d2be", "build", "the run died (7b5195ea)")
+        release_step(&wire, "bd93d2be", "build", "the run died (7b5195ea)", None)
             .await
             .expect("the claimed step is released");
         assert_eq!(
@@ -9144,7 +9264,7 @@ mod tests {
 
         let s = stub(vec![held_packet(claimed("active", Some(HELD_RUN)))]).await;
         let wire = Wire::at(s.base.clone(), named()).unwrap();
-        release_step(&wire, "bd93d2be", "build", "a reason")
+        release_step(&wire, "bd93d2be", "build", "a reason", None)
             .await
             .expect("released");
         assert_eq!(

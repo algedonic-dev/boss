@@ -791,6 +791,63 @@ fn a_plan_stderr_that_is_not_utf8_is_named_by_its_count_and_hash() {
     assert_eq!(patch["body"]["plan"], PLAN, "{patch}");
 }
 
+#[test]
+fn a_plan_stderr_over_cap_is_named_without_loading_it_into_jq() {
+    needs_tools!();
+    let figures = FIGURES.repeat(4);
+    let stderr = format!("{figures}plan-sha256: {}\n", sha256_hex(PLAN.as_bytes()));
+
+    for (case, cap, expected_read) in [
+        ("at-cap", stderr.len(), true),
+        ("above-cap", stderr.len() - 1, false),
+    ] {
+        let f = Fixture::new(&format!("plan-stderr-{case}"));
+        let context = f.root.join("figures.txt");
+        std::fs::write(&context, &figures).unwrap();
+        // Observe raw-file access even if the final JSON was already bounded.
+        // Forward every call to real jq, so the assertions cover its actual output.
+        boss_testing::write_exec(
+            &f.root.join("bin/jq"),
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        */plan-err) printf 'read\n' >> "$STUB_DIR/plan-err-reads" ;;
+    esac
+done
+PATH=${PATH#*:}
+export PATH
+exec jq "$@"
+"#,
+        );
+        f.packet(declaring_plan_stderr(
+            job("ready", approve_meta(None), json!([]), "pending"),
+            Some(boss_jobs::runner_credential::PRINCIPAL),
+        ));
+
+        let (out, writes) = f.run(&[
+            ("PLAN_CONTEXT_FILE", context.to_str().unwrap()),
+            ("OPS_OUTPUT_CAP", &cap.to_string()),
+        ]);
+        let patch = approve_patch(&writes, &out);
+        assert_eq!(patch["body"]["plan"], PLAN, "{case}: {patch}");
+        let expected = if expected_read {
+            stderr.clone()
+        } else {
+            format!(
+                "the plan verb printed {} bytes on stderr (sha256 {}), not shown here: more than OPS_OUTPUT_CAP={cap}",
+                stderr.len(),
+                sha256_hex(stderr.as_bytes())
+            )
+        };
+        assert_eq!(patch["body"]["plan_stderr"], expected, "{case}: {patch}");
+        assert_eq!(
+            f.root.join("plan-err-reads").exists(),
+            expected_read,
+            "{case}: jq payload access"
+        );
+    }
+}
+
 /// A refusal is printed LAST (finding F3 of review 43b607db): a 5-disk
 /// replica-move refusal started at byte 3,102 and the runner kept the
 /// first 2,000. The refusal now keeps both ends and names what is

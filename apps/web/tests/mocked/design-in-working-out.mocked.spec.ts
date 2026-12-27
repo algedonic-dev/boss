@@ -102,6 +102,42 @@ test('WORKING and OUT render what the decided station holds', async ({ page }) =
   await expect(settled).toContainText('docs/architecture-decisions.md §Design docs');
 });
 
+test('question-free records keep their own fold and settled labels', async ({ page }) => {
+  await mocks(page, (r) => json(r, DECIDED));
+  await page.route(/\/api\/stations\/design-review\/queue/, (r) => json(r, {
+    ...IN,
+    lens: { ...IN.lens, panels: ['queue', 'decided', 'recorded'] },
+  }));
+  await page.route(/\/api\/stations\/design-recorded\/queue/, (r) => json(r, {
+    station: 'design-recorded',
+    discipline: ['recency'],
+    terminal_window_days: 7,
+    total: 2,
+    data: [
+      D('record-fold', 'A recorded design waiting to fold', 'open'),
+      D('record-done', 'A published decision record', 'closed', {
+        closed_on: '2026-09-23',
+        metadata: { outcome: 'published' },
+      }),
+    ],
+    steps: {
+      'record-fold': [review('r3', 'pending', [], []), fold('f3', 'ready')],
+      'record-done': [review('r4', 'pending', [], []), fold('f4', 'completed', {
+        folded_into: 'docs/architecture-decisions.md §Decisions',
+      })],
+    },
+  }));
+  await page.goto('/engineering/design');
+
+  await expect(page.getByText('Recorded without questions, being folded (1)')).toBeVisible();
+  await expect(page.getByText('Settled decision records in the last 7 days (1)')).toBeVisible();
+  const waiting = page.getByRole('row').filter({ hasText: 'A recorded design waiting to fold' });
+  const published = page.getByRole('row').filter({ hasText: 'A published decision record' });
+  await expect(waiting).toContainText('waiting for a builder');
+  await expect(published).toContainText('docs/architecture-decisions.md §Decisions');
+  await expect(page.getByText('Decided, being folded (1)')).toBeVisible();
+});
+
 test('a failed decided read says so, and the review queue still renders', async ({ page }) => {
   await mocks(page, (r) => json(r, 'down', 503));
   await page.goto('/engineering/design');

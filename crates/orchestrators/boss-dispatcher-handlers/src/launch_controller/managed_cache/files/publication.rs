@@ -89,10 +89,10 @@ impl Publication {
         private_name(self.request.lease.nonce)
     }
 }
-fn private_name(nonce: uuid::Uuid) -> String {
+pub(super) fn private_name(nonce: uuid::Uuid) -> String {
     format!("generation-{nonce}.auth")
 }
-fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CacheError> {
+pub(super) fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CacheError> {
     let bytes = serde_json::to_vec(value).map_err(|_| CacheError::Unavailable)?;
     // The bound its own reader enforces, judged before anything is written.
     if bytes.len() > STATE_LIMIT {
@@ -100,12 +100,17 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CacheError> {
     }
     Ok(bytes)
 }
-fn optional(root: &File, name: &str, owner: u32) -> Result<Option<Vec<u8>>, CacheError> {
+pub(super) fn optional(
+    root: &File,
+    name: &str,
+    owner: u32,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, CacheError> {
     match rustix::fs::statat(root, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => Ok(None),
         // An unreadable name is unknown, never absent.
         Err(_) => Err(CacheError::Unavailable),
-        Ok(_) => read_private(root, name, owner, STATE_LIMIT).map(Some),
+        Ok(_) => read_private(root, name, owner, limit).map(Some),
     }
 }
 
@@ -214,7 +219,12 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
     /// refusal, never a reason to write that evidence again.
     pub(crate) fn publish(&mut self, lease: &Lease) -> Result<Receipt, CacheError> {
         let publication = self.publication(lease)?;
-        match optional(&self.root, &publication.receipt_name(), self.owner)? {
+        match optional(
+            &self.root,
+            &publication.receipt_name(),
+            self.owner,
+            STATE_LIMIT,
+        )? {
             Some(original) if original != publication.receipt_bytes => {
                 return Err(CacheError::Conflict);
             }

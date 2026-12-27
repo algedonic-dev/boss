@@ -29,11 +29,13 @@ use crate::step_registry::StepRegistry;
 
 mod borders;
 mod car_editor;
+mod car_stop;
 mod census;
 mod claims_console;
 mod delivery_evidence;
 mod evidence_receipt;
 mod externalise;
+mod factory_seats;
 mod file_an_ops_request;
 mod file_the_request;
 mod flags;
@@ -56,6 +58,7 @@ mod reservation;
 mod routes;
 mod rule_firings;
 mod run_closure;
+mod run_progress;
 mod sensor_regions;
 #[path = "operating_rule_show.rs"]
 mod show_operating_rule;
@@ -239,10 +242,6 @@ pub struct JobsApiState<R: JobsRepository, B: EventBus> {
     /// The same telemetry port the existing sensor doors serve. Reads preserve
     /// their Operator/Auditor boundary; absent data is an unread map station.
     pub sensors: Option<Arc<dyn crate::sensors::Sensors>>,
-    /// NEXT UP's scheduled rules (design ea906603 Q3): the dispatcher's
-    /// `GET /api/dispatcher/schedule`, read as the viewer. `None` → the
-    /// scheduled rules show as unread on the board.
-    pub dispatcher_schedule: Option<Arc<dyn crate::dispatcher_schedule::DispatcherSchedule>>,
     pub map_readings: Arc<MapReadings>,
 }
 
@@ -273,6 +272,22 @@ impl<R: JobsRepository + 'static, B: EventBus> JobsApiState<R, B> {
                 .entry(crate::item_awaits_its_car::NAME.into())
                 .or_insert_with(|| {
                     Arc::new(crate::item_awaits_its_car::ItemAwaitsItsCar {
+                        jobs: self.jobs.clone(),
+                    })
+                });
+            contracts
+                .entry(crate::item_awaits_its_car::BUILD_EVIDENCE.into())
+                .or_insert_with(|| {
+                    Arc::new(crate::item_awaits_its_car::BuildEvidence(
+                        crate::item_awaits_its_car::ItemAwaitsItsCar {
+                            jobs: self.jobs.clone(),
+                        },
+                    ))
+                });
+            contracts
+                .entry(crate::backlog_draft_duplicate::NAME.into())
+                .or_insert_with(|| {
+                    Arc::new(crate::backlog_draft_duplicate::DraftDuplicate {
                         jobs: self.jobs.clone(),
                     })
                 });
@@ -347,7 +362,6 @@ impl<R: JobsRepository, B: EventBus> JobsApiState<R, B> {
             yard_moves: None,
             credentials: None,
             sensors: None,
-            dispatcher_schedule: None,
             map_readings: Arc::new(MapReadings::new()),
         }
     }
@@ -520,6 +534,18 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             "/api/agent-runs/{id}/closure",
             get(run_closure::get::<R, B>),
         )
+        // What the run says while it works: it sends its lines out, and a
+        // browser follows them (feedback a4e440f3, design 5763e2ca).
+        .route(
+            "/api/agent-runs/{id}/progress",
+            post(run_progress::post::<R, B>).layer(axum::extract::DefaultBodyLimit::max(
+                run_progress::MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/api/agent-runs/{id}/stream",
+            get(run_progress::stream::<R, B>),
+        )
         .route("/api/jobs/{id}", put(update_job::<R, B>))
         // The packet's own slice of the audit log — who flipped each
         // step and when, one read from the step (c17871fe).
@@ -560,6 +586,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         // the one door `boss release --review` and the yard's Release
         // control share (backlog ed8e5c85, `car_release`).
         .route("/api/jobs/{id}/release", post(release_car::<R, B>))
+        .route(
+            "/api/jobs/{id}/operator-stop",
+            post(car_stop::write::<R, B>),
+        )
         .route(
             "/api/jobs/{id}/review-transfer",
             post(release::transfer_review::<R, B>),
@@ -702,8 +732,8 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             get(get_station_version::<R, B>),
         )
         .route(
-            "/api/stations/{name}/publish",
-            post(publish_station::<R, B>),
+            "/api/stations/{name}/versions/{version}/publish",
+            post(publish_station_version::<R, B>),
         )
         .route("/api/stations/{name}/retire", post(retire_station::<R, B>))
         // The live pools door (backlog f399458f): a pool row changes
@@ -720,6 +750,28 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
             post(pools::publish_pool::<R, B>),
         )
         .route("/api/pools/{name}/retire", post(pools::retire_pool::<R, B>))
+        .route(
+            "/api/factory-seats/drafts",
+            post(factory_seats::save_draft::<R, B>).layer(axum::extract::DefaultBodyLimit::max(
+                crate::factory_seats::MAX_DOCUMENT_BYTES,
+            )),
+        )
+        .route(
+            "/api/factory-seats/published",
+            get(factory_seats::read_newest::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/published/{revision}",
+            get(factory_seats::read_revision::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/drafts/{revision}/{digest}",
+            get(factory_seats::read_draft::<R, B>),
+        )
+        .route(
+            "/api/factory-seats/drafts/{revision}/{digest}/publish",
+            post(factory_seats::publish_draft::<R, B>),
+        )
         .route(
             "/api/rules/_validate",
             post(operating_rules::validate_operating_rule::<R, B>).layer(
@@ -755,6 +807,11 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
                 .layer(axum::middleware::from_fn(without_persisted_refusal)),
         )
         .route(
+            "/api/jobs/{id}/steps/{step_id}/retire-changes-alarm",
+            post(retire_changes_alarm::<R, B>)
+                .layer(axum::middleware::from_fn(without_persisted_refusal)),
+        )
+        .route(
             "/api/jobs/{id}/steps/{step_id}/nominate-if-unassigned",
             post(nominate_if_unassigned::<R, B>),
         )
@@ -765,6 +822,10 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         .route(
             "/api/jobs/{id}/steps/{step_id}/version",
             get(get_step_version::<R, B>),
+        )
+        .route(
+            "/api/jobs/{id}/steps/{step_id}/completion-check",
+            get(step_completion_check::<R, B>),
         )
         // Top-level metadata merge — the step-side twin of the job
         // route above, and the same contract: `null` removes; status
@@ -891,6 +952,9 @@ pub fn router_shared<R: JobsRepository + 'static, B: EventBus + 'static>(
         )
         .with_state(shared)
         .layer(tag_kinds)
+        .layer(Extension(crate::agent_runs::progress::ProgressBoard::new(
+            boss_clock_client::wall_now(),
+        )))
         .layer(refusals)
 }
 

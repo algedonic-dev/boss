@@ -372,7 +372,7 @@ pub fn alarm_body(i: &Idle, owner: &str, now: DateTime<Utc>, rule: &str) -> Json
         ),
         "subject": {"subject_kind": "custom", "id": "factory"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(sent.len(), 2, "one alarm and one message: {sent:?}");
         assert_eq!(sent[0].0, "POST /api/jobs");
         let alarm = &sent[0].1;
-        assert_eq!(alarm["priority"], "urgent");
+        assert_eq!(alarm["priority"], "critical");
         assert_eq!(alarm["owner_id"], "emp-owner");
         let m = &alarm["metadata"];
         assert_eq!(m[EPISODE_KEY], "2026-11-17T06:31:25Z");

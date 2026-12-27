@@ -196,7 +196,7 @@ impl Handler for DispatchRefusalRate {
                 alarm,
                 json!({"kind":"backlog-item", "title":format!("Dispatch refusal rate exceeded at {}: {} on {}", config.station, config.reason, config.pool),
                     "subject":{"subject_kind":"custom", "id":format!("{}:dispatch-refusal-rate", config.station)},
-                    "owner_id":owner, "priority":"urgent", "status":"open", "tags":[],
+                    "owner_id":owner, "priority":"critical", "status":"open", "tags":[],
                     "metadata":{ "input_channel":lane_label(InputChannel::Telemetry), "area":"dispatcher", (STATION_KEY):config.station,
                         "description":evidence, "reporter":HANDLER,
                         "dispatch_refusal_rate":{"pool":config.pool, "reason":config.reason, "count":count,

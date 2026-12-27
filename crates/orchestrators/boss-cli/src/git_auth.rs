@@ -18,13 +18,14 @@
 //! HOW. git reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
 //! `GIT_CONFIG_VALUE_n` from the environment as configuration of the
 //! highest precedence — the same precedence as `git -c`, above every
-//! file. [`command`] returns a `git` `Command` carrying the header as
+//! file. [`command`] returns a [`Git`] that is run carrying the header as
 //! exactly that, scoped to the forge URL (`http.<forge>/.extraHeader`,
-//! so the token never rides to another host), computed from the token
-//! file each time. Nothing is written anywhere; a fresh pod has the
-//! credential the moment it has the token file; an operator's own git
-//! config is never touched. A parent that already exports
-//! `GIT_CONFIG_COUNT` keeps its entries — ours is appended after them.
+//! so a request git addresses to another host carries none), computed
+//! from the token file each time. Nothing is written anywhere; a fresh
+//! pod has the credential the moment it has the token file; an
+//! operator's own git config is never touched. A parent that already
+//! exports `GIT_CONFIG_COUNT` keeps its entries — ours is appended after
+//! them.
 //!
 //! NO PROXY. Beside the header goes an EMPTY `http.<forge>/.proxy`,
 //! scoped the same way. git's curl otherwise reads the proxy from
@@ -39,6 +40,22 @@
 //! the conductor's runtime image (`debian:bookworm-slim`) installs, by
 //! a test that runs git against a recording proxy.
 //!
+//! NO REDIRECT. That scope is judged once, on the URL git was asked for.
+//! By default git follows a redirect of its first request
+//! (`http.followRedirects=initial`), takes the server it was sent on to as
+//! the repository's from then on, and puts the header on what it asks that
+//! server next: the `POST` of a clone, a fetch and a push alike (measured
+//! with git 2.39.5, backlog 8d5b4c47). So a git here is told to follow
+//! none, in general ([`NO_REDIRECT`]) and for the forge's URL
+//! ([`ForgeAuth::redirect_switch`]). git takes the most specific entry that
+//! matches, so one naming a repository under the forge, or a user of it,
+//! still beats both. Saying it is therefore not enough: before a [`Git`]
+//! is given the credential, git is asked, offline and as that command will
+//! read it, what the setting comes to at every such URL, and a git that
+//! would follow one is not run. A forge that answers with a redirect is
+//! then a failed command. A git with no credential from here carries the
+//! general switch alone and is asked nothing.
+//!
 //! NO HOOK. git hands its whole environment to every hook it runs, and a
 //! hook here is tree code (`infra/git-hooks/pre-push` runs the pre-flight
 //! of the tree being pushed), so a hook of a git built here could read
@@ -49,10 +66,14 @@
 //!
 //! Best-effort by design: no token file, or an empty one, means the
 //! command runs anonymous and fails loudly at the next remote op rather
-//! than silently pretending to be configured.
+//! than silently pretending to be configured. So does a git whose
+//! configuration could not be read, which says so on stderr.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::process::Command;
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 use crate::train::env_or;
 
@@ -80,7 +101,42 @@ impl ForgeAuth {
     pub(crate) fn proxy_key(&self) -> String {
         format!("http.{}.proxy", self.forge)
     }
+
+    /// `http.<forge>/.followRedirects=false`, for argv. It beats the same
+    /// key in every file, and the general one anywhere (backlog 8d5b4c47).
+    pub(crate) fn redirect_switch(&self) -> String {
+        format!("http.{}.followRedirects=false", self.forge)
+    }
+
+    /// The URL at the forge that a git config entry scoped to `scope`
+    /// speaks for: the forge's own host with that entry's user and path.
+    /// Put on the forge's host whatever host the entry names, because one
+    /// with a `*` in it can match the forge as closely as its own name
+    /// does. Asked there, an entry for another server answers as if it
+    /// were not set. No password: the URL goes on argv and in an error.
+    fn url_under(&self, scope: &str) -> Option<String> {
+        let (_, rest) = scope.split_once("://")?;
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (scheme, forge) = self.forge.split_once("://")?;
+        let host = forge.split('/').next()?;
+        let user = authority
+            .rsplit_once('@')
+            .map_or(String::new(), |(who, _)| {
+                format!("{}@", who.split(':').next().unwrap_or_default())
+            });
+        Some(format!("{scheme}://{user}{host}{path}"))
+    }
+
+    /// `text` with the token taken out, for a git's words that go on a
+    /// record: a server can send back what it was sent.
+    pub(crate) fn taken_out_of(&self, text: &str) -> String {
+        let token = self.value.strip_prefix(TOKEN_HEADER);
+        text.replace(token.unwrap_or(&self.value), "[the forge credential]")
+    }
 }
+
+/// What the header line says before the token.
+const TOKEN_HEADER: &str = "Authorization: token ";
 
 /// The credential from the environment the conductor runs in, or None
 /// when there is no usable token file.
@@ -102,7 +158,7 @@ pub(crate) fn forge_auth_from(token_file: &str, forge_url: &str) -> Option<Forge
     }
     Some(ForgeAuth {
         forge: format!("{}/", forge_url.trim_end_matches('/')),
-        value: format!("Authorization: token {token}"),
+        value: format!("{TOKEN_HEADER}{token}"),
     })
 }
 
@@ -119,26 +175,231 @@ const NO_HOOKS: [&str; 4] = [
     "core.fsmonitor=false",
 ];
 
+/// The switch that keeps a git at the server it was asked for. On argv for
+/// the reason [`NO_HOOKS`] is: a parent's `git -c` would win over a
+/// `GIT_CONFIG_*` entry. A git config that names the forge's own URL wins
+/// over this one, so a git with the credential carries a second, for that
+/// URL, and is asked what the two come to: see [`Git`].
+const NO_REDIRECT: [&str; 2] = ["-c", "http.followRedirects=false"];
+
+/// A `git` command of this module: a [`Command`] that is given the forge
+/// credential as it is run, once git has said that it would follow no
+/// redirect at the forge with it (backlog 8d5b4c47).
+///
+/// Asked at the run and not when it is built because the repository is the
+/// caller's to name, and that repository's own config is one of the places
+/// an entry can stand. The credential is on the command nowhere else, so a
+/// way to run it that skips the question is a git without one.
+pub(crate) struct Git {
+    cmd: Command,
+    auth: Option<ForgeAuth>,
+}
+
+impl Git {
+    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.cmd.arg(arg);
+        self
+    }
+
+    pub(crate) fn args(&mut self, args: impl IntoIterator<Item: AsRef<OsStr>>) -> &mut Self {
+        self.cmd.args(args);
+        self
+    }
+
+    pub(crate) fn env(&mut self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
+        self.cmd.env(name, value);
+        self
+    }
+
+    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.cmd.current_dir(dir);
+        self
+    }
+
+    pub(crate) fn stdin(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.cmd.stdin(to);
+        self
+    }
+
+    pub(crate) fn stdout(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.cmd.stdout(to);
+        self
+    }
+
+    pub(crate) fn stderr(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.cmd.stderr(to);
+        self
+    }
+
+    /// The command under it, without the credential, for a helper that sets
+    /// a [`Command`] up. Run from here it is an anonymous git.
+    pub(crate) fn bare(&mut self) -> &mut Command {
+        &mut self.cmd
+    }
+
+    pub(crate) fn output(&mut self) -> io::Result<Output> {
+        self.with_credential()?.output()
+    }
+
+    pub(crate) fn status(&mut self) -> io::Result<ExitStatus> {
+        self.with_credential()?.status()
+    }
+
+    pub(crate) fn spawn(&mut self) -> io::Result<Child> {
+        self.with_credential()?.spawn()
+    }
+
+    /// The same git for tokio to run. Last, after every argument: what was
+    /// asked is what the command said when it was turned into this.
+    pub(crate) fn into_async(mut self) -> io::Result<tokio::process::Command> {
+        self.with_credential()?;
+        Ok(self.cmd.into())
+    }
+
+    /// The command as it runs: with the credential if there is one, git's
+    /// answer about redirects permitting. A redirect it would follow is an
+    /// error and nothing is run. No answer is no credential, and the run
+    /// itself then says what is wrong: a caller may be asking exactly
+    /// whether this is a repository git can read.
+    fn with_credential(&mut self) -> io::Result<&mut Command> {
+        let Some(auth) = self.auth.clone() else {
+            return Ok(&mut self.cmd);
+        };
+        match self.followed_redirect(&auth) {
+            Ok(None) => {
+                let base = std::env::var("GIT_CONFIG_COUNT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                apply_at(&mut self.cmd, &auth, base);
+                // A clone copies a template's config into the repository it
+                // makes, after the question and before the forge is asked.
+                self.cmd.env("GIT_TEMPLATE_DIR", "");
+            }
+            Ok(Some(url)) => {
+                return Err(io::Error::other(format!(
+                    "git was not run: a git config entry has it follow a redirect at {url}, which \
+                     would hand the forge credential to another server. Remove that \
+                     http.<url>.followRedirects entry: `git config -l` lists it, and it stands in \
+                     the repository's, the user's or the system's git config, or in a parent's \
+                     `git -c`"
+                )));
+            }
+            Err(why) => eprintln!(
+                "boss: this git runs without the forge credential, because git did not say \
+                 whether it follows a redirect: {why}"
+            ),
+        }
+        Ok(&mut self.cmd)
+    }
+
+    /// The first URL at the forge where this git would follow a redirect,
+    /// by git's own reading of the configuration it will have. Every entry
+    /// scoped to a URL is listed, and git is asked what the setting comes to
+    /// at the URL each speaks for: the entry that wins at any repository
+    /// also wins there. One that says `false` need not be asked about. The
+    /// switch this command carries is in that list or the list is not of
+    /// this command.
+    fn followed_redirect(&self, auth: &ForgeAuth) -> Result<Option<String>, String> {
+        let listed = self.config(&["--null", "--get-regexp", SCOPED_REDIRECTS])?;
+        let said = String::from_utf8_lossy(&listed.stderr);
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let ours = format!("http.{}.followredirects\nfalse", auth.forge);
+        if !listed.split('\0').any(|entry| entry == ours) {
+            return Err(format!("its own switch is not listed. {}", said.trim()));
+        }
+        for entry in listed.split('\0') {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            let scope = key
+                .strip_prefix("http.")
+                .and_then(|key| key.strip_suffix(".followredirects"));
+            let Some(url) = scope.and_then(|scope| auth.url_under(scope)) else {
+                continue;
+            };
+            if value == "false" {
+                continue;
+            }
+            // `initial` is no boolean, so git's answer to it is an error:
+            // like any other answer that is not `false`, it is a redirect.
+            let ask = [
+                "--type=bool",
+                "--get-urlmatch",
+                "http.followRedirects",
+                &url,
+            ];
+            if self.config(&ask)?.stdout != b"false\n" {
+                return Ok(Some(url));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What `git config <args>` answers where this command would run: its
+    /// directory, its environment, and the words before its subcommand,
+    /// which name the repository and carry every `-c`. It reads files only.
+    fn config(&self, args: &[&str]) -> Result<Output, String> {
+        let mut ask = Command::new("git");
+        let mut words = self.cmd.get_args();
+        while let Some(word) = words.next() {
+            if !word.as_encoded_bytes().starts_with(b"-") {
+                break;
+            }
+            ask.arg(word);
+            if TAKES_A_WORD.iter().any(|option| word == *option) {
+                ask.args(words.next());
+            }
+        }
+        for (name, value) in self.cmd.get_envs() {
+            match value {
+                Some(value) => ask.env(name, value),
+                None => ask.env_remove(name),
+            };
+        }
+        if let Some(dir) = self.cmd.get_current_dir() {
+            ask.current_dir(dir);
+        }
+        // `git config` alone reads this one, and then no other file.
+        ask.env_remove("GIT_CONFIG")
+            .arg("config")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("git config could not run: {e}"))
+    }
+}
+
+/// Every `http.<url>.followRedirects`, as `git config` spells a key.
+const SCOPED_REDIRECTS: &str = r"^http\..*\.followredirects$";
+
+/// git's own options whose value is the next word, not after an `=`.
+const TAKES_A_WORD: [&str; 6] = [
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+];
+
 /// A `git` command carrying the forge credential, if there is one, and
-/// running no hook either way.
-pub(crate) fn command() -> Command {
+/// running no hook and following no redirect either way.
+pub(crate) fn command() -> Git {
     command_with(forge_auth().as_ref())
 }
 
 /// A `git` command carrying `auth`, if given — [`command`] with the
 /// credential passed in, so a caller can pin that its git carries one
 /// without writing the process environment (backlog cb3d8952).
-pub(crate) fn command_with(auth: Option<&ForgeAuth>) -> Command {
+pub(crate) fn command_with(auth: Option<&ForgeAuth>) -> Git {
     let mut cmd = Command::new("git");
-    cmd.args(NO_HOOKS);
+    cmd.args(NO_HOOKS).args(NO_REDIRECT);
     if let Some(auth) = auth {
-        let base = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        apply_at(&mut cmd, auth, base);
+        cmd.args(["-c", &auth.redirect_switch()]);
     }
-    cmd
+    Git {
+        cmd,
+        auth: auth.cloned(),
+    }
 }
 
 /// [`command`] for a push to `url`, which carries the credential only to
@@ -147,7 +408,7 @@ pub(crate) fn command_with(auth: Option<&ForgeAuth>) -> Command {
 /// it drops the `GIT_CONFIG_COUNT` and the `-c`s above on the way, but
 /// leaves each `GIT_CONFIG_VALUE_n` (measured with git 2.39.5, backlog
 /// 954b9a08). The header is read only over http, so nothing is lost.
-pub(crate) fn command_to(url: &str) -> Command {
+pub(crate) fn command_to(url: &str) -> Git {
     command_with(forge_auth().filter(|_| is_http(url)).as_ref())
 }
 
@@ -269,6 +530,11 @@ mod tests {
         assert_eq!(cmd_env(&cmd, "GIT_CONFIG_COUNT").as_deref(), Some("3"));
     }
 
+    /// A git this module did not build, run through the same helpers.
+    fn plain(cmd: Command) -> Git {
+        Git { cmd, auth: None }
+    }
+
     fn cmd_env(cmd: &Command, name: &str) -> Option<String> {
         cmd.get_envs()
             .find(|(k, _)| *k == name)
@@ -318,30 +584,34 @@ mod tests {
             );
         }
         let hooks = hooks.to_str().unwrap();
-        let in_repo = |mut cmd: Command| {
+        let in_repo = |mut cmd: Git| {
             cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
                     "GIT_CONFIG_PARAMETERS",
                     format!("'core.hooksPath'='{hooks}'"),
                 )
-                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_NAME"), "t")))
-                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_EMAIL"), "t@t")))
                 .arg("-C")
                 .arg(&repo);
+            cmd.bare()
+                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_NAME"), "t")))
+                .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_EMAIL"), "t@t")));
             cmd
         };
-        let ok = |mut cmd: Command| assert!(cmd.output().unwrap().status.success());
-        let run = |cmd: Command, args: &[&str]| {
+        let ok = |mut cmd: Git| assert!(cmd.output().unwrap().status.success());
+        let run = |cmd: Git, args: &[&str]| {
             let mut cmd = in_repo(cmd);
             cmd.args(args);
             ok(cmd);
         };
-        run(Command::new("git"), &["init", "-q"]);
-        run(Command::new("git"), &["config", "core.hooksPath", hooks]);
+        run(plain(Command::new("git")), &["init", "-q"]);
+        run(
+            plain(Command::new("git")),
+            &["config", "core.hooksPath", hooks],
+        );
         let fsmonitor = format!("{hooks}/fsmonitor");
         run(
-            Command::new("git"),
+            plain(Command::new("git")),
             &["config", "core.fsmonitor", &fsmonitor],
         );
         let acts: [&[&str]; 2] = [&["status"], &["commit", "-q", "--allow-empty", "-m", "c"]];
@@ -350,7 +620,7 @@ mod tests {
         for act in acts {
             let mut control = Command::new("git");
             apply_at(&mut control, &auth, 0);
-            run(control, act);
+            run(plain(control), act);
         }
         let control = fs::read_to_string(&seen).unwrap_or_default();
         for hook in ["pre-commit", "fsmonitor"] {
@@ -410,7 +680,7 @@ mod tests {
     /// the suite-runner's own), so no other test in this binary sees
     /// them and this test needs no binary of its own.
     fn ls_remote_under_a_proxy(
-        git_for: impl FnOnce(&str) -> Command,
+        git_for: impl FnOnce(&str) -> Git,
     ) -> (Option<String>, Option<String>) {
         let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let forge_url = format!("http://{}", forge.local_addr().unwrap());
@@ -419,7 +689,7 @@ mod tests {
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         let proxy_saw = record_once(proxy);
         let mut cmd = git_for(&forge_url);
-        boss_testing::without_proxy(&mut cmd);
+        boss_testing::without_proxy(cmd.bare());
         // The first six of the one list are the proxies themselves; the
         // last two are the exemptions, left removed by the helper.
         for var in &boss_testing::PROXY_VARS[..6] {
@@ -459,7 +729,7 @@ mod tests {
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", auth.header_key())
                 .env("GIT_CONFIG_VALUE_0", auth.value);
-            cmd
+            plain(cmd)
         });
         assert_eq!(
             forge, None,
@@ -482,5 +752,360 @@ mod tests {
             forge.as_deref().is_some_and(|h| h.contains(TOKEN)),
             "the forge did not receive the credentialed request directly: {forge:?}"
         );
+    }
+
+    /// Answer every request on `listener` with what `answer` makes of its
+    /// path (a status with any header lines, and a body), recording each
+    /// head before it is answered. The thread is left to the binary's end.
+    fn record_all(
+        listener: std::net::TcpListener,
+        answer: impl Fn(&str) -> (String, String) + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{BufRead, BufReader, Write};
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().map_while(Result::ok) {
+                let head: String = BufReader::new(&sock)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .map(|line| line + "\n")
+                    .collect();
+                let (status, body) = answer(head.split(' ').nth(1).unwrap_or_default());
+                let _ = tx.send(head);
+                let length = body.len();
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\
+                         connection: close\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        rx
+    }
+
+    /// A repository's first answer over git's http protocol, holding one
+    /// branch no clone here has, so git goes on to ask for more: that next
+    /// request is the one the header rides on. Any other path is a 404.
+    fn advertised(path: &str) -> (String, String) {
+        let Some((_, service)) = path.split_once("/info/refs?service=") else {
+            return ("404 Not Found".into(), String::new());
+        };
+        let line = |text: String| format!("{:04x}{text}", text.len() + 4);
+        let (named, sha) = (line(format!("# service={service}\n")), "1".repeat(40));
+        let branch = line(format!("{sha} refs/heads/main\0report-status\n"));
+        (
+            format!("200 OK\r\ncontent-type: application/x-{service}-advertisement"),
+            format!("{named}0000{branch}0000"),
+        )
+    }
+
+    /// What the forge and the server it redirects to were each sent by one
+    /// `git <args> <forge>/r.git <last>`, and whether that git succeeded.
+    /// Each head is recorded before it is answered, so by the time git has
+    /// ended, whatever it sent is here.
+    fn sent_under_a_redirect(
+        mut cmd: Git,
+        forge: std::net::TcpListener,
+        global: &std::path::Path,
+        args: &[&str],
+        last: &str,
+    ) -> (String, String, std::io::Result<std::process::Output>) {
+        let other = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let other_url = format!("http://{}", other.local_addr().unwrap());
+        let other_saw = record_all(other, advertised);
+        let forge_url = format!("http://{}", forge.local_addr().unwrap());
+        let forge_saw = record_all(forge, move |path| {
+            let found = format!("302 Found\r\nlocation: {other_url}{path}");
+            (found, String::new())
+        });
+        boss_testing::without_proxy(cmd.bare());
+        let out = cmd
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .arg(format!("{forge_url}/r.git"))
+            .arg(last)
+            .output();
+        (
+            forge_saw.try_iter().collect(),
+            other_saw.try_iter().collect(),
+            out,
+        )
+    }
+
+    /// The three commands that take the credential to the forge, each with
+    /// what follows the URL.
+    const REMOTE_ACTS: [(&str, &str); 3] = [
+        ("clone", "into"),
+        ("fetch", "main"),
+        ("push", "HEAD:refs/heads/x"),
+    ];
+
+    /// A repository holding one commit, under a scratch directory of `name`.
+    fn repo_with_a_commit(name: &str) -> std::path::PathBuf {
+        let repo = boss_testing::scratch_dir(name).join("repo");
+        boss_testing::create_dir(&repo);
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "c"],
+        ] {
+            let mut git = Command::new("git");
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args);
+            assert!(git.output().unwrap().status.success(), "{args:?}");
+        }
+        repo
+    }
+
+    /// Backlog 8d5b4c47 (found by run 839f432c). The header is scoped to
+    /// the forge's URL, and git sent it on to whatever server the forge's
+    /// answer named.
+    #[test]
+    fn a_git_built_here_follows_no_redirect() {
+        const TOKEN: &str = "synthetic-redirect-credential";
+        let f = token_file(TOKEN);
+        let token_path = f.path().to_str().unwrap();
+        let repo = repo_with_a_commit("git-auth-no-redirect");
+        let repo = repo.to_str().unwrap();
+        let acts = REMOTE_ACTS.map(|(act, last)| (["-C", repo, act, "-q"], last));
+        let none = std::path::Path::new("/dev/null");
+
+        let mut followed = Vec::new();
+        for (args, last) in acts {
+            let act = args[2];
+            let forge = || {
+                let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", forge.local_addr().unwrap());
+                (forge, forge_auth_from(token_path, &url).unwrap())
+            };
+
+            // The control: a git handed the same credential and nothing
+            // against a redirect gives it to the second server, so the
+            // fixture is one that catches the leak.
+            let (listener, auth) = forge();
+            let mut control = Command::new("git");
+            apply_at(&mut control, &auth, 0);
+            let (_, other, _) = sent_under_a_redirect(plain(control), listener, none, &args, last);
+            assert!(
+                other.contains(TOKEN),
+                "{act}: the control's second server did not see the token: {other}"
+            );
+
+            // As every git here is built, and again under a parent that
+            // asked for every redirect to be followed.
+            for parent in [None, Some("'http.followRedirects'='true'")] {
+                let (listener, auth) = forge();
+                let mut cmd = command_with(Some(&auth));
+                if let Some(parent) = parent {
+                    cmd.env("GIT_CONFIG_PARAMETERS", parent);
+                }
+                let (forge, other, out) = sent_under_a_redirect(cmd, listener, none, &args, last);
+                assert!(
+                    forge.contains(TOKEN),
+                    "{act}: the forge was not asked with the credential: {forge}"
+                );
+                assert!(
+                    !out.unwrap().status.success(),
+                    "{act}: a redirect is a failure, not an empty answer"
+                );
+                if !other.is_empty() {
+                    followed.push(format!("{act}, parent {parent:?}: {other}"));
+                }
+            }
+
+            // And without a credential, which a helper could still supply.
+            let (listener, _) = forge();
+            let (forge, other, _) =
+                sent_under_a_redirect(command_with(None), listener, none, &args, last);
+            assert!(!forge.is_empty(), "{act}: the forge was not asked");
+            if !other.is_empty() {
+                followed.push(format!("{act}, no credential: {other}"));
+            }
+        }
+        assert!(
+            followed.is_empty(),
+            "a git built here followed a redirect:\n{}",
+            followed.join("\n")
+        );
+    }
+
+    /// Review 5b272677 of car 100b5529: the general switch loses to a git
+    /// config that names the forge's own URL. One for the whole forge is
+    /// beaten, and the forge is asked with a credential that goes no
+    /// further. One for the repository would win, so git is not run and
+    /// not even the forge is asked.
+    #[test]
+    fn a_git_config_for_the_forges_url_does_not_put_redirects_back() {
+        const TOKEN: &str = "synthetic-scoped-redirect-credential";
+        let f = token_file(TOKEN);
+        let repo = repo_with_a_commit("git-auth-scoped-redirect");
+        let global = repo.with_file_name("gitconfig");
+        let template = repo.with_file_name("template");
+        boss_testing::create_dir(&template);
+        let templated = format!("[init]\n\ttemplateDir = {}\n", template.display());
+        let mut leaked = Vec::new();
+        for (act, last) in REMOTE_ACTS {
+            for (under, from_template, runs) in [
+                ("/", false, true),
+                ("/r.git", false, false),
+                // Nothing to ask about until a clone has copied it in.
+                ("/r.git", true, true),
+            ] {
+                let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", forge.local_addr().unwrap());
+                let auth = forge_auth_from(f.path().to_str().unwrap(), &url).unwrap();
+                let hostile = format!("[http \"{url}{under}\"]\n\tfollowRedirects = true\n");
+                if from_template {
+                    boss_testing::write_file(&template.join("config"), &hostile);
+                    boss_testing::write_file(&global, &templated);
+                } else {
+                    boss_testing::write_file(&global, &hostile);
+                }
+                let args = ["-C", repo.to_str().unwrap(), act, "-q"];
+                let cmd = command_with(Some(&auth));
+                let (asked, other, out) = sent_under_a_redirect(cmd, forge, &global, &args, last);
+                if !other.is_empty() {
+                    leaked.push(format!("{act}, config for {under}: {other}"));
+                }
+                assert_eq!(asked.contains(TOKEN), runs, "{act} {under}: {asked}");
+                match out {
+                    Ok(out) => assert!(runs && !out.status.success(), "{act} {under}"),
+                    Err(why) => {
+                        let why = why.to_string();
+                        assert!(!runs && asked.is_empty(), "{act} {under}: {why}");
+                        assert!(why.contains(&format!("{url}{under}")), "{why}");
+                    }
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "the second server was asked: {leaked:?}");
+    }
+
+    /// What a git with the credential does under a configuration, offline:
+    /// it reads the header back, or it is not run.
+    fn header_read_back(cmd: &mut Git, auth: &ForgeAuth) -> Result<bool, String> {
+        let out = cmd
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["config", "--get", &auth.header_key()])
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&out.stdout).contains(&auth.value))
+    }
+
+    fn offline_auth() -> ForgeAuth {
+        ForgeAuth {
+            forge: "http://127.0.0.1:9/".into(),
+            value: format!("{TOKEN_HEADER}synthetic-offline-credential"),
+        }
+    }
+
+    /// The setting git ends with at the forge decides, not the one written
+    /// here: each entry is one an operator's or a repository's config can
+    /// hold, and only one that would win at the forge stops the git.
+    #[test]
+    fn the_credential_waits_for_the_setting_git_ends_with() {
+        let auth = offline_auth();
+        let global = boss_testing::scratch_dir("git-auth-effective").join("gitconfig");
+        let password = "synthetic-url-word";
+        let with_password = format!("http://someone:{password}@127.0.0.1:9/");
+        for (scope, value, carried) in [
+            ("http://127.0.0.1:9/", " = true", true),
+            ("http://127.0.0.1:9", " = true", true),
+            ("https://elsewhere.test/", " = true", true),
+            ("http://127.0.0.1:10/r.git", " = true", true),
+            ("not a url", " = true", true),
+            // A `*` that matches the forge less closely than its name does.
+            ("http://*:9/r.git", " = true", true),
+            ("http://127.0.0.1:9/r.git", " = false", true),
+            ("http://127.0.0.1:9/r.git", " = no", true),
+            ("http://127.0.0.1:9/r.git", " = true", false),
+            ("http://127.0.0.1:9/r.git", " = initial", false),
+            // A key with no value is true to git.
+            ("http://127.0.0.1:9/r.git", "", false),
+            ("http://127.0.0.1:9/owner", " = true", false),
+            ("HTTP://127.0.0.1:9/%72.git", " = true", false),
+            (with_password.as_str(), " = true", false),
+            // And one that matches it as closely, so the path decides.
+            ("http://127.*.0.1:9/r.git", " = true", false),
+        ] {
+            let entry = format!("[http \"{scope}\"]\n\tfollowRedirects{value}\n");
+            boss_testing::write_file(&global, &entry);
+            let mut cmd = command_with(Some(&auth));
+            cmd.env("GIT_CONFIG_GLOBAL", &global);
+            let read = header_read_back(&mut cmd, &auth);
+            assert_eq!(read.is_ok(), carried, "{entry}{read:?}");
+            match read {
+                Ok(header) => assert!(header, "{entry}"),
+                Err(why) => {
+                    assert!(why.contains("git was not run"), "{why}");
+                    assert!(!why.contains(password), "{why}");
+                    assert!(!why.contains("synthetic-offline-credential"), "{why}");
+                }
+            }
+        }
+    }
+
+    /// Asked as the command itself reads it: an entry in the repository it
+    /// names, in the one it stands in, and in a parent's `git -c`.
+    #[test]
+    fn the_setting_is_asked_where_the_git_will_run() {
+        let auth = offline_auth();
+        let repo = repo_with_a_commit("git-auth-asked-there");
+        let entry = format!("http.{}r.git.followRedirects", auth.forge);
+        let mut set = Command::new("git");
+        set.arg("-C").arg(&repo).args(["config", &entry, "true"]);
+        assert!(set.status().unwrap().success());
+        let elsewhere = boss_testing::scratch_dir("git-auth-asked-elsewhere");
+        let git = |at: &Path| {
+            let mut cmd = command_with(Some(&auth));
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CEILING_DIRECTORIES", at.parent().unwrap())
+                .current_dir(at);
+            cmd
+        };
+        assert_eq!(header_read_back(&mut git(&elsewhere), &auth), Ok(true));
+
+        assert!(header_read_back(&mut git(&repo), &auth).is_err());
+        let mut named = git(&elsewhere);
+        named.arg("--no-replace-objects").arg("-C").arg(&repo);
+        assert!(header_read_back(&mut named, &auth).is_err());
+        let mut dir = git(&elsewhere);
+        dir.arg("--git-dir").arg(repo.join(".git"));
+        assert!(header_read_back(&mut dir, &auth).is_err());
+        // `git config` would read this file instead of the repository's.
+        let only = elsewhere.join("only");
+        boss_testing::write_file(
+            &only,
+            &format!("[http \"{}\"]\n\tfollowRedirects = false\n", auth.forge),
+        );
+        let mut other_file = git(&repo);
+        other_file.env("GIT_CONFIG", &only);
+        assert!(header_read_back(&mut other_file, &auth).is_err());
+        let mut parent = git(&elsewhere);
+        parent.env("GIT_CONFIG_PARAMETERS", format!("'{entry}'='true'"));
+        assert!(header_read_back(&mut parent, &auth).is_err());
+    }
+
+    /// No answer is not a yes: a git whose configuration cannot be read is
+    /// run, so that it says why, and is given no credential.
+    #[test]
+    fn a_git_that_cannot_be_asked_is_given_no_credential() {
+        let auth = offline_auth();
+        let global = boss_testing::scratch_dir("git-auth-unreadable").join("gitconfig");
+        boss_testing::write_file(&global, "[http\n");
+        let mut cmd = command_with(Some(&auth));
+        cmd.env("GIT_CONFIG_GLOBAL", &global);
+        let out = cmd.args(["config", "--list"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bad config"));
+        assert_eq!(cmd_env(cmd.bare(), "GIT_CONFIG_COUNT"), None);
     }
 }

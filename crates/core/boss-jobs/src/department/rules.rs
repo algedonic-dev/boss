@@ -13,8 +13,8 @@
 //! told they are withheld — and this adapter sent no `x-boss-user`, so
 //! it arrived as the identity-less caller that scope refuses: every
 //! department's rules part would have read "withheld" for the operator.
-//! It signs the way the schedule read beside it already did
-//! (`dispatcher_schedule`), so the dispatcher judges the person asking.
+//! It sends the caller's own identity, so the dispatcher judges the
+//! person asking.
 
 use async_trait::async_trait;
 use boss_policy_client::User;

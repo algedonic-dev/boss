@@ -211,6 +211,7 @@ fn place_one(
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             })
             .collect()
     } else {

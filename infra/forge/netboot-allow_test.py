@@ -235,6 +235,43 @@ class NetbootAllow(unittest.TestCase):
                 self.assertIn("2 read(s), 1 of them read again after", str(tally))
                 self.assertIn("/api/workflows/join-a-node", str(tally))
 
+    def test_retry_diagnostics_bound_both_packet_outcomes(self):
+        def reply(status, body):
+            return subprocess.CompletedProcess(
+                ["curl"], 0, body + b"\n" + str(status).encode(), b"")
+
+        self.module.PAUSE_SECONDS = 0
+        first = reply(503, ("é" * 512 + "first-body-tail").encode())
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                if recovered:
+                    later = [reply(200, json.dumps(self.control).encode()),
+                             reply(200, b'{"total": 0, "data": []}')]
+                else:
+                    later = [reply(500, ("界" * 512 + "last-body-tail").encode())]
+                out, err = io.StringIO(), io.StringIO()
+                argv = ["netboot-allow.py", "--base", "http://fixture.invalid",
+                        "--reader", json.dumps({"id": "fixture-netboot", "role": "audit-readonly"})]
+                with unittest.mock.patch.object(sys, "argv", argv), \
+                        unittest.mock.patch.object(subprocess, "run", side_effect=[first, *later]), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = self.module.main()
+
+                diagnostic = err.getvalue()
+                self.assertEqual(status, 0 if recovered else 1)
+                self.assertEqual(out.getvalue(), "\n" if recovered else "")
+                self.assertIn("/api/workflows/join-a-node: HTTP 503", diagnostic)
+                self.assertNotIn("first-body-tail", diagnostic)
+                self.assertEqual(diagnostic.count("[truncated]"), 1 if recovered else 2)
+                if recovered:
+                    self.assertIn("netboot: allowlist read in 3 read(s), 1 of them read again", diagnostic)
+                    self.assertLessEqual(len(diagnostic.encode()), 480)
+                else:
+                    self.assertIn("netboot: allowlist DOWN — /api/workflows/join-a-node: HTTP 500", diagnostic)
+                    self.assertIn("answering nobody", diagnostic)
+                    self.assertNotIn("last-body-tail", diagnostic)
+                    self.assertLessEqual(len(diagnostic.encode()), 900)
+
     def test_a_real_refusal_is_never_read_again(self):
         for fault in (301, 400, 401, 403, 404, 409, 429, 500, (200, b"not json")):
             with self.subTest(fault=fault):

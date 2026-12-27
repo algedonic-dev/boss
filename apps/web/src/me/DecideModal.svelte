@@ -19,6 +19,7 @@
   // and one that grows a new required field never has a second copy of
   // that rule to drift (CLAUDE.md 9a).
   import StepSurface from '../steps/StepSurface.svelte';
+  import { carReviewStepId } from '../steps/heldCar';
   import { navigate } from '../router';
   import { stepFocusHref } from './decideHref';
   import HumanPresentation from './HumanPresentation.svelte';
@@ -47,6 +48,8 @@
 
   let job = $state<{ title: string; metadata?: Record<string, unknown> } | null>(null);
   let step = $state<Step | null>(null);
+  /// Is `step` its packet's car review (backlog d13c6642)?
+  let carReview = $state(false);
   const human = $derived(humanPresentation(step?.metadata));
   const heading = $derived(step?.title ?? 'Loading…');
   let error = $state<string | null>(null);
@@ -72,12 +75,14 @@
       if (!r.ok) throw new Error(`job: HTTP ${r.status}`);
       const body = (await r.json()) as {
         title?: string;
+        kind?: string;
         metadata?: Record<string, unknown>;
         steps?: Step[];
       };
       job = { title: body.title ?? 'Packet', metadata: body.metadata };
       const found = (body.steps ?? []).find((s) => s.id === stepId) ?? null;
       if (!found) throw new Error('this step is no longer part of the packet');
+      carReview = carReviewStepId(body) === found.id;
       step = found;
       return true;
     } catch (e) {
@@ -173,7 +178,7 @@
         {#if human.kind === 'ready'}
           <HumanPresentation metadata={step.metadata} {jobId} {stepId} />
         {/if}
-        <StepSurface step={surfaceStep(step)} {jobId} onUpdate={onSurfaceUpdate} />
+        <StepSurface step={surfaceStep(step)} {jobId} onUpdate={onSurfaceUpdate} {carReview} />
       {:else}
         <p class="dm-quiet">Loading the step…</p>
       {/if}

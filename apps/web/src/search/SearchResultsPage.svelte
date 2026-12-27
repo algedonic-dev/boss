@@ -86,99 +86,101 @@
   );
 </script>
 
-<PageHeader
-  title="Search"
-  subtitle={q ? `Results for “${q}”` : 'Type in the search box above'}
-/>
+<div class="theme-exec">
+  <PageHeader
+    title="Search"
+    subtitle={q ? `Results for “${q}”` : 'Type in the search box above'}
+  />
 
-{#if loading}
-  <p class="sr-msg">Searching…</p>
-{:else if error}
-  <p class="sr-msg load-failed" role="alert">{error}</p>
-{:else if !q.trim()}
-  <p class="sr-msg">Nothing to search for yet.</p>
-{:else if total === 0}
-  <p class="sr-msg">No matches for “{q}”.</p>
-{:else if results}
-  {#each results.subjects as s (s.subject_kind + s.subject_id)}
-    {@const to = pathFor(s.subject_kind, s.subject_id)}
-    <!-- That {@const} sits directly under the {#each}, not inside the
-         section: svelte refuses it there (const_tag_invalid_placement). -->
+  {#if loading}
+    <p class="sr-msg">Searching…</p>
+  {:else if error}
+    <p class="sr-msg load-failed" role="alert">{error}</p>
+  {:else if !q.trim()}
+    <p class="sr-msg">Nothing to search for yet.</p>
+  {:else if total === 0}
+    <p class="sr-msg">No matches for “{q}”.</p>
+  {:else if results}
+    {#each results.subjects as s (s.subject_kind + s.subject_id)}
+      {@const to = pathFor(s.subject_kind, s.subject_id)}
+      <!-- That {@const} sits directly under the {#each}, not inside the
+           section: svelte refuses it there (const_tag_invalid_placement). -->
 
-    <section class="sr-subject">
-      {#snippet head()}
-        <span class="sr-kind">{s.subject_kind}</span>
-        <span class="sr-title">{s.title}</span>
-        <span class="sr-id">{s.subject_id}</span>
-      {/snippet}
-      {#if to !== null}
-        <a class="sr-subject-head" href={safeLinkHref(to)}>{@render head()}</a>
-      {:else}
-        <div class="sr-subject-head" data-pageless={s.subject_kind}>{@render head()}</div>
-      {/if}
+      <section class="sr-subject">
+        {#snippet head()}
+          <span class="sr-kind">{s.subject_kind}</span>
+          <span class="sr-title">{s.title}</span>
+          <span class="sr-id">{s.subject_id}</span>
+        {/snippet}
+        {#if to !== null}
+          <a class="sr-subject-head" href={safeLinkHref(to)}>{@render head()}</a>
+        {:else}
+          <div class="sr-subject-head" data-pageless={s.subject_kind}>{@render head()}</div>
+        {/if}
 
-      {#if s.jobs.length > 0 || s.event_count > 0}
-        <div class="sr-panes">
-          <div class="sr-pane">
-            <div class="sr-pane-label">
-              Work ({s.jobs.length})
-            </div>
-            {#each s.jobs as j (j.ref_id)}
-              <a class="sr-line" href={`/ux/jobs/${j.ref_id}`}>
-                <span class="sr-line-title">{j.title}</span>
-                <span class="sr-line-sub">{j.body}</span>
-              </a>
-            {:else}
-              <p class="sr-none">No jobs</p>
-            {/each}
-          </div>
-
-          <div class="sr-pane">
-            <div class="sr-pane-label">
-              History ({s.events.length} of {s.event_count})
-            </div>
-            {#each s.events as e (e.ref_id)}
-              <div class="sr-line sr-line-static">
-                <span class="sr-line-title">{e.title}</span>
-                <span class="sr-line-sub">
-                  {e.occurred_at ? formatDate(e.occurred_at) : ''}
-                </span>
+        {#if s.jobs.length > 0 || s.event_count > 0}
+          <div class="sr-panes">
+            <div class="sr-pane">
+              <div class="sr-pane-label">
+                Work ({s.jobs.length})
               </div>
-            {:else}
-              <p class="sr-none">No events</p>
-            {/each}
+              {#each s.jobs as j (j.ref_id)}
+                <a class="sr-line" href={`/ux/jobs/${j.ref_id}`}>
+                  <span class="sr-line-title">{j.title}</span>
+                  <span class="sr-line-sub">{j.body}</span>
+                </a>
+              {:else}
+                <p class="sr-none">No jobs</p>
+              {/each}
+            </div>
+
+            <div class="sr-pane">
+              <div class="sr-pane-label">
+                History ({s.events.length} of {s.event_count})
+              </div>
+              {#each s.events as e (e.ref_id)}
+                <div class="sr-line sr-line-static">
+                  <span class="sr-line-title">{e.title}</span>
+                  <span class="sr-line-sub">
+                    {e.occurred_at ? formatDate(e.occurred_at) : ''}
+                  </span>
+                </div>
+              {:else}
+                <p class="sr-none">No events</p>
+              {/each}
+            </div>
           </div>
-        </div>
-      {/if}
-    </section>
-  {/each}
+        {/if}
+      </section>
+    {/each}
 
-  {#if results.jobs.length > 0}
-    <section class="sr-group">
-      <h3 class="sr-group-title">Jobs ({results.jobs.length})</h3>
-      {#each results.jobs as j (j.ref_id)}
-        <a class="sr-line" href={`/ux/jobs/${j.ref_id}`}>
-          <span class="sr-line-title">{j.title}</span>
-          <span class="sr-line-sub">{j.body}</span>
-        </a>
-      {/each}
-    </section>
-  {/if}
+    {#if results.jobs.length > 0}
+      <section class="sr-group">
+        <h3 class="sr-group-title">Jobs ({results.jobs.length})</h3>
+        {#each results.jobs as j (j.ref_id)}
+          <a class="sr-line" href={`/ux/jobs/${j.ref_id}`}>
+            <span class="sr-line-title">{j.title}</span>
+            <span class="sr-line-sub">{j.body}</span>
+          </a>
+        {/each}
+      </section>
+    {/if}
 
-  {#if results.events.length > 0}
-    <section class="sr-group">
-      <h3 class="sr-group-title">Events ({results.events.length})</h3>
-      {#each results.events as e (e.ref_id)}
-        <div class="sr-line sr-line-static">
-          <span class="sr-line-title">{e.title}</span>
-          <span class="sr-line-sub">
-            {e.subject_kind ?? ''} {e.subject_id ?? ''}
-          </span>
-        </div>
-      {/each}
-    </section>
+    {#if results.events.length > 0}
+      <section class="sr-group">
+        <h3 class="sr-group-title">Events ({results.events.length})</h3>
+        {#each results.events as e (e.ref_id)}
+          <div class="sr-line sr-line-static">
+            <span class="sr-line-title">{e.title}</span>
+            <span class="sr-line-sub">
+              {e.subject_kind ?? ''} {e.subject_id ?? ''}
+            </span>
+          </div>
+        {/each}
+      </section>
+    {/if}
   {/if}
-{/if}
+</div>
 
 <style>
   .sr-msg {

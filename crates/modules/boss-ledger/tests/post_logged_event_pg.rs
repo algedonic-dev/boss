@@ -36,6 +36,7 @@ use uuid::Uuid;
 mod reopening;
 
 const DOOR: &str = "/api/ledger/financial-facts/post-logged-event";
+const ASK: &str = "/api/ledger/financial-facts/would-post";
 const CONTRIBUTION: &str = "finance.owner.contributed";
 const REASON: &str = "September was locked when the owner recorded the deposit; it is open now";
 
@@ -123,6 +124,10 @@ async fn happen(db: &TestDb, event: &Event) -> Vec<String> {
 }
 
 async fn call(db: &TestDb, body: Value) -> (StatusCode, String) {
+    call_at(db, DOOR, body).await
+}
+
+async fn call_at(db: &TestDb, door: &str, body: Value) -> (StatusCode, String) {
     let app: Router = router(LedgerApiState {
         pool: db.pool.clone(),
         publisher: None,
@@ -133,7 +138,7 @@ async fn call(db: &TestDb, body: Value) -> (StatusCode, String) {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(DOOR)
+                .uri(door)
                 .header("content-type", "application/json")
                 .header("x-boss-user", SIGNER)
                 .body(Body::from(body.to_string()))
@@ -451,6 +456,69 @@ async fn two_calls_at_once_post_one_entry() {
     assert_eq!(records(&db).await.len(), 1);
 }
 
+/// One fact recorded by several writers at the same instant is recorded
+/// once, and the others are told it stands (backlog 5b1ef4ed). The row's id
+/// is derived from its key, so a writer can clash on either; when the insert
+/// named only the key, the loser could be answered "duplicate key value
+/// violates unique constraint" for a fact that was safely written. The
+/// moment is narrow, so it is met many times over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_fact_from_many_writers_at_once_is_recorded_once() {
+    // Fewer than the fixture pool holds, or the barrier would wait for ever.
+    const WRITERS: usize = 4;
+    const ROUNDS: usize = 1000;
+    let db = db().await;
+    let mut writers = Vec::new();
+    let gate = Arc::new(tokio::sync::Barrier::new(WRITERS));
+    for _ in 0..WRITERS {
+        let (pool, gate) = (db.pool.clone(), gate.clone());
+        writers.push(tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut inserted = 0;
+            let mut refused = Vec::new();
+            for round in 0..ROUNDS {
+                let source_id = format!("round-{round}");
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+                gate.wait().await;
+                let recorded = boss_ledger::record_fact_in_tx(
+                    &mut tx,
+                    boss_ledger::FactWrite {
+                        kind: CONTRIBUTION,
+                        happened_on: "2026-10-02".parse().unwrap(),
+                        payload: &json!({}),
+                        source_table: Some("jobs"),
+                        source_id: Some(&source_id),
+                        created_by: "test",
+                    },
+                )
+                .await;
+                match recorded {
+                    Ok(fact) => {
+                        inserted += usize::from(fact.inserted);
+                        tx.commit().await.unwrap();
+                    }
+                    Err(e) => refused.push(e.to_string()),
+                }
+            }
+            (inserted, refused)
+        }));
+    }
+    let mut inserted = 0;
+    let mut refused = Vec::new();
+    for writer in writers {
+        let (n, said) = writer.await.unwrap();
+        inserted += n;
+        refused.extend(said);
+    }
+    assert!(
+        refused.is_empty(),
+        "{} refused: {}",
+        refused.len(),
+        refused[0]
+    );
+    assert_eq!(inserted, ROUNDS);
+}
+
 /// A lock that is being taken as the door is called wins: the door waits
 /// for it and refuses. Judging the month without holding it would put an
 /// entry in a month whose checksum was already taken.
@@ -557,4 +625,117 @@ async fn it_refuses_what_the_log_does_not_owe_and_writes_nothing() {
         before
     );
     assert!(records(&db).await.is_empty());
+}
+
+// --- would it post? (design a62c9eac D1, backlog 4aac7fa7) ----------------
+
+/// Every row a post could leave behind, and every event it could record.
+async fn footprint(db: &TestDb) -> Vec<i64> {
+    let mut counts = Vec::new();
+    for table in [
+        "financial_facts",
+        "gl_journal_entries",
+        "gl_journal_lines",
+        "gl_account_daily",
+        "gl_periods",
+        "event_outbox",
+        "audit_log",
+    ] {
+        counts.push(
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+        );
+    }
+    counts
+}
+
+/// Ask, and hold the asking to its promise: nothing is left behind.
+async fn ask(db: &TestDb, event: &Event) -> Value {
+    let before = footprint(db).await;
+    let (status, body) = call_at(db, ASK, json!(event)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(footprint(db).await, before, "asking wrote something");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// THE CASE (backlog 4aac7fa7): money received in a locked month. Each
+/// refusal the live path gives is given first, in the same words.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_refuses_what_the_live_path_refuses_in_its_words() {
+    let db = db().await;
+    refused_deposit(&db).await;
+    let mut no_amount = contribution("job-no-amount", "2026-11-02", json!("0"));
+    no_amount.payload["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("to_bank_cents");
+    for (event, names) in [
+        (
+            contribution("job-locked", "2026-09-24", json!("100000")),
+            "is locked",
+        ),
+        (no_amount, "to_bank_cents"),
+        (
+            contribution("job-words", "2026-11-02", json!("a lot")),
+            "to_bank_cents",
+        ),
+        (
+            contribution("job-undated", "24 September", json!("100000")),
+            "24 September",
+        ),
+    ] {
+        let answer = ask(&db, &event).await;
+        assert_eq!(answer["facts"], json!([]), "{answer}");
+        let refused = happen(&db, &event).await;
+        assert_eq!(answer["refused"], json!(refused), "the live path's words");
+        assert!(
+            refused.len() == 1 && refused[0].contains(names),
+            "{refused:?}"
+        );
+    }
+}
+
+/// What would post is named whole, then posts exactly so; asked again it
+/// stands. The month asked about has no period yet, and gains none.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_names_the_entry_the_live_path_then_writes() {
+    let db = db().await;
+    let deposit = contribution("job-open", "2026-11-02", json!("100000"));
+    let answer = ask(&db, &deposit).await;
+    assert_eq!(answer["refused"], json!([]));
+    assert_eq!(answer["facts"][0]["standing"], json!(false));
+    assert_eq!(answer["facts"][0]["happened_on"], json!("2026-11-02"));
+
+    assert!(happen(&db, &deposit).await.is_empty());
+    let posted: Vec<Value> = lines(&db)
+        .await
+        .into_iter()
+        .map(|(_, _, _, account_code, debit_cents, credit_cents)| {
+            json!({"account_code": account_code, "debit_cents": debit_cents, "credit_cents": credit_cents})
+        })
+        .collect();
+    assert!(!posted.is_empty());
+    assert_eq!(answer["facts"][0]["lines"], json!(posted));
+    assert_eq!(answer["facts"][0]["fact_id"], json!(facts(&db).await[0].0));
+
+    let again = ask(&db, &deposit).await;
+    assert_eq!(again["facts"][0]["standing"], json!(true));
+    assert_eq!(again["facts"][0]["lines"], json!(posted));
+
+    // An event no rule projects posts nothing and is refused nothing.
+    let mut other = deposit;
+    other.payload["spec_slug"] = json!("thank");
+    assert_eq!(ask(&db, &other).await, json!({"facts": [], "refused": []}));
+}
+
+/// A check that could not be made is an error, never a yes or a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_a_dark_database_is_an_error() {
+    let db = db().await;
+    let deposit = contribution("job-dark", "2026-11-02", json!("100000"));
+    db.pool.close().await;
+    let (status, body) = call_at(&db, ASK, json!(deposit)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }

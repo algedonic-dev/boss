@@ -121,12 +121,9 @@ impl Workers for Published {
         let root = tokio::fs::canonicalize(root)
             .await
             .context("resolving the run's source worktree")?;
-        let output = tokio::process::Command::from(crate::git_auth::command())
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .await?;
+        let mut git = crate::git_auth::command();
+        git.arg("-C").arg(&root).args(["rev-parse", "HEAD"]);
+        let output = git.into_async()?.output().await?;
         if !output.status.success() {
             bail!(
                 "reading the run's source head: {}",

@@ -189,3 +189,167 @@ fn a_refused_alert_backs_off_and_is_moved_aside_while_the_rest_are_filed() {
         );
     }
 }
+
+/// `alert` and `alert_replay` run against a stub that records each body:
+/// one alert is filed at once, one is kept while the API is dark and
+/// filed by the replay, and one was kept by a copy of this lib from
+/// before 2026-12-26, whose body says `urgent` (a host runs its old copy
+/// until its next converge, and what that copy kept outlives it).
+const PRIORITY_FIXTURE: &str = r#"#!/usr/bin/env bash
+set -uo pipefail
+export ALERT_SPOOL="$CELL/spool" JOBS_API="http://stub" BOSS_PLATFORM_OWNER=emp-fixture
+export BOSS_MACHINE_TOKEN_DIR=/nonexistent/no-machine-token BOSS_SOR_ENV=/nonexistent/no-sor.env
+unset BOSS_JOBS_URL BOSS_MACHINE_TOKEN_HOSTS
+. "$REPO/infra/forge/alert-lib.sh"
+curl() {
+    local body; body=$(cat)
+    [ "$(cat "$CELL/api")" = 201 ] || { printf 000; return 7; }
+    printf 'body %s\n' "$body" >&3
+    printf 201
+}
+exec 3>&1
+echo 201 > "$CELL/api"
+alert 'filed at once' d 2> /dev/null
+echo 000 > "$CELL/api"
+alert 'kept while dark' d 2> /dev/null
+sed 's/"priority":"[a-z]*"/"priority":"urgent"/; s/kept while dark/kept by the old copy/' \
+    "$ALERT_SPOOL"/*.json > "$ALERT_SPOOL/2026-01-01T00:00:00Z-1-1-1.json"
+echo "kept: $(alert_count)"
+echo 201 > "$CELL/api"
+alert_replay 2> /dev/null; echo "replay: rc=$? waiting=$(alert_count) refused=$(alert_refused_count)"
+"#;
+
+/// Every body the lib writes names its priority by its band, and is stored
+/// as 800, the number `urgent` migrated to: filed at once, and filed from
+/// the spool with no API in reach when it was raised (backlog 9ca42fe5,
+/// design 67f17da0 D4). A body an older copy kept is still read as 800
+/// today. THE CAR THAT REFUSES THE OLD WORDS TURNS THAT LAST LINE RED, and
+/// owes those bodies an answer: refused, each is moved aside at its fifth
+/// 422 and never filed.
+#[test]
+fn an_alert_is_stored_at_eight_hundred_filed_now_or_from_the_spool() {
+    let stdout = run_fixture("an-alert-names-its-band", PRIORITY_FIXTURE);
+    for line in ["kept: 2", "replay: rc=0 waiting=0 refused=0"] {
+        assert!(stdout.lines().any(|l| l == line), "{line:?}\n{stdout}");
+    }
+    let bodies: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("body "))
+        .map(|l| serde_json::from_str(l).expect("an alert body is JSON"))
+        .collect();
+    let read: Vec<(&str, &str, u16)> = bodies
+        .iter()
+        .map(|b| {
+            let wire: boss_core::job::Priority = serde_json::from_value(b["priority"].clone())
+                .unwrap_or_else(|e| panic!("the wire refuses this priority: {e}\n{b}"));
+            (
+                b["title"].as_str().expect("a title"),
+                b["priority"].as_str().expect("a priority by name"),
+                wire.number(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("filed at once", "critical", 800),
+            ("kept by the old copy", "urgent", 800),
+            ("kept while dark", "critical", 800),
+        ],
+        "{stdout}"
+    );
+}
+
+/// `alert_spool_counts` against spools it can read and spools it cannot.
+/// Each line is `<case> <the JSON it printed>`, with the scratch path
+/// taken out.
+const COUNTS_FIXTURE: &str = r#"#!/usr/bin/env bash
+set -uo pipefail
+export JOBS_API="http://stub" BOSS_PLATFORM_OWNER=emp-fixture
+export BOSS_MACHINE_TOKEN_DIR=/nonexistent/no-machine-token BOSS_SOR_ENV=/nonexistent/no-sor.env
+unset BOSS_JOBS_URL BOSS_MACHINE_TOKEN_HOSTS
+. "$REPO/infra/forge/alert-lib.sh"
+curl() { cat > /dev/null; printf 000; return 7; }
+say() { printf '%s %s\n' "$1" "$(alert_spool_counts | sed "s|$CELL|CELL|g")"; }
+at() { ALERT_SPOOL="$CELL/$1"; }
+
+at never-made; say never-made
+at no/parent; say no-parent
+at empty; mkdir "$ALERT_SPOOL"; say empty
+
+# Two bodies as this lib keeps them, one an older copy kept, a back-off
+# file, and two moved aside with their answers.
+at held
+alert 'one' 'quotes "priority":"critical" in its prose' 2> /dev/null; alert 'two' d 2> /dev/null
+sed 's/"priority":"[a-z]*"/"priority":"urgent"/' "$(ls "$ALERT_SPOOL"/*.json | sed -n 1p)" > "$ALERT_SPOOL/2026-01-01T00:00:00Z-1-1-1.json"
+echo '1 0' > "$ALERT_SPOOL/2026-01-01T00:00:00Z-1-1-1.json.tries"
+mkdir "$ALERT_SPOOL/refused"
+for n in a b; do echo '{}' > "$ALERT_SPOOL/refused/$n.json"; echo why > "$ALERT_SPOOL/refused/$n.json.why"; done
+say held
+
+at a-file; : > "$ALERT_SPOOL"; say a-file
+at dangling; ln -s "$CELL/nowhere" "$ALERT_SPOOL"; say dangling
+at closed; mkdir "$ALERT_SPOOL"; echo '{}' > "$ALERT_SPOOL/a.json"; chmod 0000 "$ALERT_SPOOL"; say closed; chmod 0700 "$ALERT_SPOOL"
+mkdir "$CELL/shut"; at shut/spool; chmod 0000 "$CELL/shut"; say shut-parent; chmod 0700 "$CELL/shut"
+at refused-is-a-file; mkdir "$ALERT_SPOOL"; : > "$ALERT_SPOOL/refused"; say refused-is-a-file
+at body-closed; mkdir "$ALERT_SPOOL"; echo '{}' > "$ALERT_SPOOL/a.json"; chmod 0000 "$ALERT_SPOOL/a.json"; say body-closed
+at body-is-a-pipe; mkdir "$ALERT_SPOOL"; mkfifo "$ALERT_SPOOL/a.json"; say body-is-a-pipe
+at 'quote"d'; : > "$ALERT_SPOOL"; say quoted
+"#;
+
+/// The forge's two runs put these numbers on their packets so a reader of
+/// the record can say the spools are empty, or hold nothing an older copy
+/// of the lib wrote, before the jobs API refuses the old priority words
+/// (backlog 9ca42fe5). So a spool that was not read says why and carries
+/// no number: `alert_count` answers 0 there.
+#[test]
+fn the_spools_counts_are_numbers_or_say_why_they_were_not_read() {
+    let stdout = run_fixture("the-spools-counts", COUNTS_FIXTURE);
+    let said = |case: &str| -> serde_json::Value {
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(case)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("no line for {case}\n{stdout}"));
+        serde_json::from_str(line).unwrap_or_else(|e| panic!("{case}: {e}: {line}\n{stdout}"))
+    };
+    for (case, kept, kept_not_critical, refused) in [
+        ("never-made", 0, 0, 0),
+        ("empty", 0, 0, 0),
+        ("held", 3, 1, 2),
+    ] {
+        assert_eq!(
+            said(case),
+            serde_json::json!({
+                "spool": format!("CELL/{case}"),
+                "kept": kept,
+                "kept_not_critical": kept_not_critical,
+                "refused": refused,
+            }),
+            "{case}\n{stdout}"
+        );
+    }
+    for (case, spool, why) in [
+        ("no-parent", "no/parent", "its parent CELL/no cannot be"),
+        ("a-file", "a-file", "listed as a directory"),
+        ("dangling", "dangling", "listed as a directory"),
+        ("closed", "closed", "listed as a directory"),
+        (
+            "shut-parent",
+            "shut/spool",
+            "its parent CELL/shut cannot be",
+        ),
+        ("refused-is-a-file", "refused-is-a-file", "its refused/"),
+        ("body-closed", "body-closed", "a kept body"),
+        ("body-is-a-pipe", "body-is-a-pipe", "a kept body"),
+        ("quoted", "quote\"d", "listed as a directory"),
+    ] {
+        let said = said(case);
+        let unread = said["unread"].as_str().unwrap_or_default();
+        assert!(unread.contains(why), "{case}: {said}\n{stdout}");
+        assert_eq!(
+            said,
+            serde_json::json!({ "spool": format!("CELL/{spool}"), "unread": unread }),
+            "{case}: a spool that was not read carries no number\n{stdout}"
+        );
+    }
+}

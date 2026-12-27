@@ -46,7 +46,7 @@
 #      target, never on a set something computed a moment ago.
 #   3. The apply set contains the system of record's storage: the
 #      `postgres` and `nats` StatefulSets and the PVCs under them
-#      (`boss-auth`, `boss-backups`, `pgdata-postgres-0`,
+#      (`boss-auth`, `boss-backups-2`, `pgdata-postgres-0`,
 #      `jsdata-nats-0`). A mis-scoped prune there is not an outage, it is
 #      data loss on Longhorn volumes holding the audit log.
 #   4. The work being automated is rare. A manifest deletion has

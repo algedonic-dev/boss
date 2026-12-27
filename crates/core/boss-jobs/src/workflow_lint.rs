@@ -136,11 +136,11 @@ impl std::fmt::Display for WorkflowLintError {
 /// spec before any station row is seeded. Every publish door judges it,
 /// through [`gate_active_at`].
 pub fn validate_workflow(spec: &WorkflowSpec, registry: &StepRegistry) -> Vec<WorkflowLintError> {
-    validate_workflow_against(spec, registry, None, ReturnContractCheck::Prospective)
+    validate_workflow_against(spec, registry, None, DeclarationCheck::Prospective)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReturnContractCheck {
+enum DeclarationCheck {
     Historical,
     Prospective,
 }
@@ -149,7 +149,7 @@ fn validate_workflow_against(
     spec: &WorkflowSpec,
     registry: &StepRegistry,
     stations: Option<&[StationSpec]>,
-    return_check: ReturnContractCheck,
+    declaration_check: DeclarationCheck,
 ) -> Vec<WorkflowLintError> {
     let mut errs = Vec::new();
     // The same inert reader serves authoring and every publication door.
@@ -157,7 +157,11 @@ fn validate_workflow_against(
     if let Err(why) = crate::packet_translation::declaration::read(spec, registry) {
         errs.push(err(spec, "", why));
     }
-    check_station_return_contract(spec, return_check, &mut errs);
+    check_station_return_contract(spec, declaration_check, &mut errs);
+    if declaration_check == DeclarationCheck::Prospective {
+        check_admission_tag_requirements(spec, &mut errs);
+        check_duplicate_fold(spec, &mut errs);
+    }
     // Phase 0 — metadata default value shapes.
     for step in &spec.steps {
         check_field_types_are_known(spec, step, &mut errs);
@@ -170,6 +174,12 @@ fn validate_workflow_against(
                     "{parent_route_wait} is written by the station return transaction and cannot be a metadata default"
                 ),
             ));
+        }
+        if let Err(why) = crate::admission_record::declared(step) {
+            errs.push(err(spec, &step.title, why));
+        }
+        if let Err(why) = crate::admission_record::stated(spec, step) {
+            errs.push(err(spec, &step.title, why));
         }
         if step
             .metadata_defaults
@@ -700,7 +710,7 @@ fn gate_active_against(
     stations: Option<&[StationSpec]>,
 ) -> Result<(), Vec<WorkflowLintError>> {
     let mut errs =
-        validate_workflow_against(spec, registry, stations, ReturnContractCheck::Prospective);
+        validate_workflow_against(spec, registry, stations, DeclarationCheck::Prospective);
     errs.extend(scratch_binding_problems(spec));
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -714,7 +724,7 @@ pub(crate) fn gate_viability_at(
         spec,
         &StepRegistry::v1(),
         stations,
-        ReturnContractCheck::Historical,
+        DeclarationCheck::Historical,
     );
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -723,8 +733,31 @@ pub(crate) fn gate_viability_at(
 /// and exact replays keep the declaration recorded with their version.
 pub(crate) fn new_durable_declaration_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
     let mut problems = scratch_binding_problems(spec);
-    check_station_return_contract(spec, ReturnContractCheck::Prospective, &mut problems);
+    check_station_return_contract(spec, DeclarationCheck::Prospective, &mut problems);
+    check_admission_tag_requirements(spec, &mut problems);
+    check_duplicate_fold(spec, &mut problems);
     problems
+}
+
+/// An invalid required set would refuse every arrival at a station
+/// using the workflow. Catch it before a new version goes active
+/// (review b8d87d1b of 1742886c).
+fn check_admission_tag_requirements(spec: &WorkflowSpec, errs: &mut Vec<WorkflowLintError>) {
+    if let Some(required) = spec
+        .metadata
+        .get(crate::tag_kinds::REQUIRED_ADMISSION_TAG_KINDS)
+        && let Err(why) = crate::tag_kinds::validate_requirements(required)
+    {
+        errs.push(err(spec, "", why));
+    }
+}
+
+/// A fold declaration the frame's return could not read would hold every
+/// packet a station admits on it (631e65d8).
+fn check_duplicate_fold(spec: &WorkflowSpec, errs: &mut Vec<WorkflowLintError>) {
+    if let Err(why) = crate::duplicate_fold::declared(spec) {
+        errs.push(err(spec, "", why));
+    }
 }
 
 fn scratch_binding_problems(spec: &WorkflowSpec) -> Vec<WorkflowLintError> {
@@ -774,7 +807,7 @@ fn err(spec: &WorkflowSpec, step: &str, reason: impl Into<String>) -> WorkflowLi
 
 fn check_station_return_contract(
     spec: &WorkflowSpec,
-    return_check: ReturnContractCheck,
+    declaration_check: DeclarationCheck,
     errs: &mut Vec<WorkflowLintError>,
 ) {
     use crate::station_frames::{AT_STATION, hand_off_guarantees_return_field};
@@ -826,7 +859,7 @@ fn check_station_return_contract(
             let guaranteed = outputs.iter().any(|output| {
                 &output.packet_field == field
                     && completed.contains(output.producer.title.as_str())
-                    && (return_check == ReturnContractCheck::Historical
+                    && (declaration_check == DeclarationCheck::Historical
                         || output.producer.kind != AT_STATION
                         || hand_off_guarantees_return_field(output.field))
             });
@@ -1143,9 +1176,12 @@ fn check_fork_coverage(
                             &fork.title,
                             Some((field, Value::String(v.clone()))),
                         );
-                        let covered = successors
-                            .iter()
-                            .any(|s| eval_pred(&s.ready_when, &payload) == Some(true));
+                        let covered = successors.iter().any(|s| {
+                            eval_pred(&s.ready_when, &payload) == Some(true)
+                                || (s.terminal.is_some()
+                                    && eval_pred(&s.ready_when, &marked(&s.ready_when, &payload))
+                                        == Some(true))
+                        });
                         if !covered {
                             errs.push(err(
                                 spec,
@@ -1327,6 +1363,45 @@ fn synth_fork_payload(
         "job": { "metadata": {} },
         "steps": Value::Object(steps),
     })
+}
+
+/// `payload` with the marks `src` waits for set: each
+/// `job.metadata.<key> = "<value>"` it states.
+///
+/// A TERMINAL MAY WAIT FOR A MARK (see `check_terminals_hold_on_create`),
+/// so an outcome that leads to one is handled: `admit` at the loading dock
+/// leads to `boarded` once the packet is marked `merged` (4d416279). A mark
+/// only. `job.returned`, `job.unheld` and the rest are not things a packet
+/// is marked with, so a fork whose successors read those still has to say
+/// where it goes when none of them is as hoped.
+fn marked(src: &str, payload: &Value) -> Value {
+    fn marks(expr: &boss_expr::Expr, found: &mut serde_json::Map<String, Value>) {
+        use boss_expr::{BinaryOp, Expr};
+        match expr {
+            Expr::BinaryOp(BinaryOp::Eq, path, value) => {
+                if let (Expr::Identifier(path), Expr::Literal(boss_expr::Value::String(value))) =
+                    (path.as_ref(), value.as_ref())
+                    && let [job, metadata, key] = path.as_slice()
+                    && job == "job"
+                    && metadata == "metadata"
+                {
+                    found.insert(key.clone(), Value::String(value.clone()));
+                }
+            }
+            Expr::BinaryOp(BinaryOp::And | BinaryOp::Or, left, right) => {
+                marks(left, found);
+                marks(right, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = serde_json::Map::new();
+    if let Ok(expr) = boss_expr::parse(src) {
+        marks(&expr, &mut found);
+    }
+    let mut payload = payload.clone();
+    payload["job"]["metadata"] = Value::Object(found);
+    payload
 }
 
 fn eval_pred(src: &str, payload: &Value) -> Option<bool> {
@@ -2052,6 +2127,64 @@ mod tests {
     fn minimal_viable_jobkind_passes() {
         let reg = StepRegistry::v1();
         assert!(validate_workflow(&viable_spec("ok"), &reg).is_empty());
+    }
+
+    #[test]
+    fn publication_validates_declared_admission_tag_kinds() {
+        let registry = StepRegistry::v1();
+        let mut spec = viable_spec("tag-requirements-fixture");
+        spec.steps[1].title = "check-priority-and-tags".into();
+        assert_eq!(gate_active(&spec), Ok(()));
+
+        spec.metadata = json!({"required_admission_tag_kinds": ["area", "source-lane"]});
+        assert_eq!(gate_active(&spec), Ok(()));
+        assert!(new_durable_declaration_problems(&spec).is_empty());
+
+        for invalid in [
+            json!("area"),
+            json!([]),
+            json!(["unregistered-fixture"]),
+            json!(["area", 1]),
+            json!(["area", "area"]),
+            json!(null),
+        ] {
+            spec.metadata["required_admission_tag_kinds"] = invalid.clone();
+            for problems in [
+                validate_workflow(&spec, &registry),
+                gate_active_at(&spec, &[]).expect_err("invalid tag declaration"),
+                new_durable_declaration_problems(&spec),
+            ] {
+                assert_eq!(problems.len(), 1, "{invalid}: {problems:?}");
+                assert!(
+                    problems[0].reason.contains("required_admission_tag_kinds"),
+                    "{invalid}: {problems:?}"
+                );
+            }
+            assert_eq!(gate_viability_at(&spec, None), Ok(()));
+        }
+    }
+
+    #[test]
+    fn publication_refuses_a_fold_declaration_no_return_can_read() {
+        let mut spec = viable_spec("fold-fixture");
+        spec.metadata = json!({ "fold_duplicates": true });
+        for problems in [
+            validate_workflow(&spec, &StepRegistry::v1()),
+            gate_active_at(&spec, &[]).expect_err("no step names the match"),
+            new_durable_declaration_problems(&spec),
+        ] {
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].reason.contains("find-duplicate"));
+        }
+        spec.steps[1].ready_when = "steps.find-duplicate.done".into();
+        spec.steps.push(StepSpec {
+            title: "find-duplicate".into(),
+            kind: "task".into(),
+            ready_when: "steps.start.done".into(),
+            ..Default::default()
+        });
+        assert_eq!(gate_active(&spec), Ok(()));
+        assert!(new_durable_declaration_problems(&spec).is_empty());
     }
 
     #[test]
@@ -3252,6 +3385,70 @@ mod tests {
                     && e.reason.contains("changes-requested")),
             "expected changes-requested orphan, got: {errs:?}"
         );
+    }
+
+    /// `decide` answers `admit` or `return`; `admit` leads to one successor.
+    fn admitted_to(ready_when: &str, terminal: bool) -> Vec<WorkflowLintError> {
+        let ended = |outcome: &str| {
+            Some(Terminal {
+                outcome: outcome.into(),
+            })
+        };
+        let step = |title: &str, ready_when: &str| StepSpec {
+            title: title.into(),
+            kind: "task".into(),
+            ready_when: ready_when.into(),
+            ..Default::default()
+        };
+        let spec = WorkflowSpec::platform_seed(
+            "dock",
+            "dock",
+            "test",
+            vec!["asset".into()],
+            vec![
+                StepSpec {
+                    fields: vec![boss_core::job::StepField {
+                        required: true,
+                        ..boss_core::job::StepField::new("disposition", "admit|return")
+                    }],
+                    ..step("decide", "true")
+                },
+                StepSpec {
+                    terminal: terminal.then(|| ended("boarded")).flatten(),
+                    ..step("boarded", ready_when)
+                },
+                StepSpec {
+                    terminal: ended("refused"),
+                    ..step("refused", "steps.decide.metadata.disposition = \"return\"")
+                },
+            ],
+        );
+        validate_workflow(&spec, &StepRegistry::v1())
+            .into_iter()
+            .filter(|e| e.reason.contains("orphan outcome"))
+            .collect()
+    }
+
+    #[test]
+    fn an_outcome_that_leads_to_a_terminal_waiting_for_a_mark_is_handled() {
+        let admitted = "steps.decide.metadata.disposition = \"admit\"";
+        let merged = format!("{admitted} AND job.metadata.merged = \"true\"");
+        assert_eq!(admitted_to(&merged, true), vec![]);
+        // Work that waits for a mark is not an end the packet reaches, and
+        // no other fact of the job is a mark.
+        assert_eq!(admitted_to(&merged, false).len(), 1);
+        for fact in [
+            "job.returned.outcome = \"green\"",
+            "job.unheld",
+            "NOT (job.metadata.merged = \"true\") AND job.metadata.merged = \"true\"",
+        ] {
+            let waits = format!("{admitted} AND {fact}");
+            assert_eq!(admitted_to(&waits, true).len(), 1, "{fact}");
+        }
+        // The mark does not answer for the outcome itself.
+        let other =
+            "steps.decide.metadata.disposition = \"return\" AND job.metadata.merged = \"true\"";
+        assert_eq!(admitted_to(other, true).len(), 1);
     }
 
     #[test]

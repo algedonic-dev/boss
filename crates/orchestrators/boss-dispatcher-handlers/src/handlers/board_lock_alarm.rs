@@ -176,7 +176,7 @@ impl Handler for BoardLockAlarm {
                 // RECOVERED is a relapse appended to it, never a second item.
                 let owner = owner_for_filing(self.owner.as_ref(), rule).await;
                 let body = json!({"kind":"backlog-item","title":format!("BOARDING HELD: {name} lost the conductor lock {n} consecutive times"),
-                    "subject":{"subject_kind":"custom","id":name},"owner_id":owner,"priority":"urgent","status":"open","tags":[],
+                    "subject":{"subject_kind":"custom","id":name},"owner_id":owner,"priority":"critical","status":"open","tags":[],
                     "metadata":{"input_channel":super::common::lane_label(boss_jobs::channels::InputChannel::Telemetry),"area":"delivery","board_lock_rule":name,
                     "description":format!("At {at}, the newest {n} completed firings each found the conductor lock held with dock depth at least {depth} (one newest pending claim may be set aside). The complete firing evidence below names the holder and waited time; no board ran. Investigate the holder and its runtime; do not hand remove the lock."),
                     "board_lock_evidence":rows,"dock_depth_observed":current_depth,"track_clear_observed":track_clear,"reporter":HANDLER}});

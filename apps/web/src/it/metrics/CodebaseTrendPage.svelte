@@ -131,7 +131,7 @@
   );
 </script>
 
-<div class="ct-root">
+<div class="theme-exec ct-root">
   <PageHeader
     eyebrow="IT · Codebase · what the tree is, and which way it is going"
     title="Codebase"
@@ -413,7 +413,6 @@
 </div>
 
 <style>
-  .ct-root { padding: 0 32px 32px; }
   .ct-section {
     font-family: var(--font-mono);
     font-size: 12px; letter-spacing: var(--ls-eyebrow);

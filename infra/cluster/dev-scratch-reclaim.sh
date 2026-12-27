@@ -214,6 +214,8 @@ CLI_ANCESTORS="${BOSS_CLI_ANCESTORS:-5}"
 # it is running.
 BUILD_FLOOR_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/build-floor.env"
 . "${BUILD_FLOOR_FILE%/*}/lib/jq.sh"
+# shellcheck source=../dev/wt-target-dir.sh
+. "${BUILD_FLOOR_FILE%/*}/dev/wt-target-dir.sh"
 build_floor() {
     awk -F= -v k="$1" '$1 == k {v = $2} END {print v}' "$BUILD_FLOOR_FILE" 2>/dev/null
 }
@@ -286,8 +288,17 @@ git() {
 WORKTREES_DIR="${WORKTREES_DIR:-$REPO_DIR/.claude/worktrees}"
 TARGET_DIR="${CARGO_TARGET_DIR:-/scratch/target}"
 SCRATCH_MOUNT="${SCRATCH_MOUNT:-/scratch}"
+# A trailing slash made the sibling walks miss the seed exemption
+# (c8f49a77 F3). Keep one spelling before measuring or walking the mount.
+while [ "$SCRATCH_MOUNT" != / ] && [[ "$SCRATCH_MOUNT" == */ ]]; do
+    SCRATCH_MOUNT="${SCRATCH_MOUNT%/}"
+done
 WORK_MOUNT="${WORK_MOUNT:-/work}"
 PROC_ROOT="${PROC_ROOT:-/proc}"
+# The hourly pass still gets the legacy primary from the pod environment.
+# wt-cargo takes its reflink seed from this main checkout's own target.
+# Both can hold useful artifacts even when their mtimes are old (f70400e3).
+SHARED_SEED_DIR=$(wt_target_dir "${SCRATCH_MOUNT%/}" "$REPO_DIR")
 
 for name in SCRATCH_FLOOR_PCT LIVE_TARGET_MIN WORK_FLOOR_GB WORKTREE_MAX_AGE_H STALE_TARGET_H WORKTREE_GRACE_H WORKTREE_IDLE_H CLI_IMAGE_WAIT CLI_IMAGE_POLL CLI_ANCESTORS; do
     case "${!name}" in
@@ -1102,13 +1113,12 @@ audit_home_client_config() {
 # reason beside it, counted as a problem so the packet is filed
 # (result=incomplete). A skipped pass is a finding, not silence.
 #
-# WHAT GOES WITH IT: the per-worktree cargo target. wt-cargo names it
-# `$WT_TARGET_ROOT/target-<basename of the worktree>` (infra/dev/
-# wt-cargo), so `worktree_target` derives the same name here — one
-# shape in two files, pinned by the test at each end; the primary
-# $TARGET_DIR is never a candidate. A `.seeding` sibling wt-cargo left
-# from a killed copy goes too. The local BRANCH is left alone: it
-# costs nothing, and deleting refs is a different decision.
+# WHAT GOES WITH IT: the per-worktree cargo target, named by the same
+# helper as wt-cargo. The configured primary and shared reflink seed
+# are excluded even when a worktree has the checkout's basename.
+# A `.seeding` sibling wt-cargo left from a killed copy goes too.
+# The local BRANCH is left alone: it costs nothing, and deleting refs
+# is a different decision.
 
 # Newest git activity in a worktree, as epoch seconds: its HEAD
 # commit's time, the mtimes of the worktree's own HEAD and of its
@@ -1667,14 +1677,18 @@ named_lock_released() {
     LOCK_RELEASED_WHY="its lock names agent-run ${id:0:8}, whose own record names this worktree as its tree, closed at least ${WORKTREE_GRACE_H}h ago, and git has been quiet in it ${WORKTREE_MAX_AGE_H}h"
 }
 
-worktree_target() { echo "$SCRATCH_MOUNT/target-$(basename "$1")"; }
+worktree_target() { wt_target_dir "${SCRATCH_MOUNT%/}" "$1"; }
+
+protected_target() {
+    [ "$1" = "${TARGET_DIR%/}" ] || [ "$1" = "$SHARED_SEED_DIR" ]
+}
 
 remove_worktree_target() {
     local target t kb
     target=$(worktree_target "$1")
     for t in "$target" "$target.seeding"; do
         [ -d "$t" ] || continue
-        [ "$t" = "$TARGET_DIR" ] && continue
+        protected_target "$t" && continue
         kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
         if remove_tree "$t"; then
             log "  removed target $t ($((${kb:-0} / 1024))MiB, its worktree is gone)"
@@ -2462,6 +2476,21 @@ reclaim_work() {
 # ---------------------------------------------------------------------
 # SCRATCH: the regenerable incremental cache under CARGO_TARGET_DIR.
 # ---------------------------------------------------------------------
+report_scratch_floor_unmet() {
+    local gb="$1" floor="$2" primary="$3"
+    local seed_kb seed_detail="shared seed $SHARED_SEED_DIR (size unavailable)"
+    if [ ! -L "$SHARED_SEED_DIR" ] && [ -d "$SHARED_SEED_DIR" ] &&
+        seed_kb=$(du -skx -- "$SHARED_SEED_DIR" 2>/dev/null | awk 'NR == 1 {print $1}'); then
+        case ${seed_kb:-empty} in
+            empty | *[!0-9]*) ;;
+            *) seed_detail="shared seed $SHARED_SEED_DIR ($((seed_kb / 1024))MiB)" ;;
+        esac
+    fi
+    log "SCRATCH FLOOR UNMET — ${gb}GB free < ${floor}GB after eligible cache reclaim." >&2
+    log "  $seed_detail; $primary. An operator decides what to reclaim next." >&2
+    problem scratch-floor-unmet "$SCRATCH_MOUNT ${gb}GB free < ${floor}GB floor (${SCRATCH_FLOOR_RULE}) after sibling reclaim; $seed_detail; $primary"
+}
+
 reclaim_scratch() {
     local kb gb SCRATCH_FLOOR_GB
     kb=$(free_kb "$SCRATCH_MOUNT")
@@ -2480,7 +2509,7 @@ reclaim_scratch() {
     # The siblings first: every builder's own target, least recently
     # touched first, until the floor is met. They hold the bulk (the
     # 2026-09-23 sawtooth was ~450 GB of them), each is regenerable
-    # (wt-cargo reseeds one from the primary), and each carries its own
+    # (wt-cargo reseeds one from the shared seed), and each carries its own
     # liveness in its mtime — so no build_running() guard, which would
     # see some builder's cargo on a busy pod and defer forever.
     reclaim_targets_to_floor "$SCRATCH_FLOOR_GB"
@@ -2491,7 +2520,9 @@ reclaim_scratch() {
     fi
 
     if [ ! -d "$TARGET_DIR" ]; then
-        log "$TARGET_DIR does not exist — nothing to reclaim"
+        # The dev pod lacks the configured primary (c8f49a77 F1).
+        # With siblings exhausted, the known deficit still needs a verdict.
+        report_scratch_floor_unmet "$gb" "$SCRATCH_FLOOR_GB" "primary target absent at $TARGET_DIR"
         return 0
     fi
 
@@ -2519,17 +2550,15 @@ reclaim_scratch() {
     gb=$((kb / 1024 / 1024))
     log "build-cache reclaim: dropped $n incremental cache dir(s) — $SCRATCH_MOUNT now ${gb}GB free"
     if [ "$gb" -lt "$SCRATCH_FLOOR_GB" ]; then
-        log "SCRATCH FLOOR UNMET — ${gb}GB free < ${SCRATCH_FLOOR_GB}GB after dropping every incremental cache." >&2
-        log "  The remainder is linked artifacts under $TARGET_DIR/*/deps. Reclaiming those is a" >&2
-        log "  full rebuild's worth of cost — run \`cargo clean\` deliberately, or an operator decides." >&2
-        problem scratch-floor-unmet "$SCRATCH_MOUNT ${gb}GB free < ${SCRATCH_FLOOR_GB}GB floor (${SCRATCH_FLOOR_RULE}) after every idle sibling target and $n incremental cache dir(s); the remainder is linked artifacts under $TARGET_DIR or space this pod does not hold"
+        report_scratch_floor_unmet "$gb" "$SCRATCH_FLOOR_GB" "$n incremental cache dir(s) dropped from primary $TARGET_DIR"
     fi
 }
 
 # Under the floor: sibling target dirs, least recently touched first,
 # until free space reaches $1 GB. A dir touched inside LIVE_TARGET_MIN
-# is a build in flight and is never taken; the primary TARGET_DIR is
-# the incremental trim's and never removed whole.
+# is a build in flight and is never taken. The configured primary
+# stays available to the incremental trim, and the shared seed stays
+# available to wt-cargo.
 reclaim_targets_to_floor() {
     local floor="$1" d kb gb n=0 mib=0 cutoff
     cutoff="@$(( $(date +%s) - LIVE_TARGET_MIN * 60 ))"
@@ -2551,10 +2580,10 @@ reclaim_targets_to_floor() {
             problem target-not-removed "$d (idle, under the scratch floor): $REMOVE_WHY"
         fi
     done < <(
-        for d in "$SCRATCH_MOUNT"/*/; do
+        for d in "${SCRATCH_MOUNT%/}"/*/; do
             d="${d%/}"
             [ -d "$d" ] || continue
-            [ "$d" = "$TARGET_DIR" ] && continue
+            protected_target "$d" && continue
             [ -f "$d/CACHEDIR.TAG" ] || [ -d "$d/debug" ] || [ -d "$d/release" ] || continue
             # The newest mtime at depth <= 3 is when a build last wrote.
             printf '%s\t%s\n' "$(find "$d" -maxdepth 3 -printf '%T@\n' 2>/dev/null | sort -n | tail -n1)" "$d"
@@ -2575,8 +2604,8 @@ reclaim_targets_to_floor() {
 # not have fired anyway at 304 GB free: a dead cache is not a headroom
 # problem, it is an AGE problem, so this pass runs on age regardless of
 # free space. A target dir is one that carries cargo's CACHEDIR.TAG or
-# a debug/ or release/ profile; the primary $TARGET_DIR is never a
-# candidate (the floor pass owns it, and only ever trims incremental/).
+# a debug/ or release/ profile. The configured primary and the shared
+# seed are exempt from whole-target removal.
 #
 # NO build_running() GUARD HERE, on purpose: a build in progress writes
 # to its target continuously, so a dir untouched for STALE_TARGET_H
@@ -2587,10 +2616,10 @@ reclaim_stale_targets() {
     local d n=0 kb since
     [ -d "$SCRATCH_MOUNT" ] || return 0
     since="@$(( $(date +%s) - STALE_TARGET_H * 3600 ))"
-    for d in "$SCRATCH_MOUNT"/*/; do
+    for d in "${SCRATCH_MOUNT%/}"/*/; do
         d="${d%/}"
         [ -d "$d" ] || continue
-        [ "$d" = "$TARGET_DIR" ] && continue
+        protected_target "$d" && continue
         if [ ! -f "$d/CACHEDIR.TAG" ] && [ ! -d "$d/debug" ] && [ ! -d "$d/release" ]; then
             continue
         fi
@@ -2610,7 +2639,7 @@ reclaim_stale_targets() {
             problem target-not-removed "$d (untouched for more than ${STALE_TARGET_H}h): $REMOVE_WHY"
         fi
     done
-    log "stale-target pass: $n stale target dir(s) reclaimed under $SCRATCH_MOUNT (age > ${STALE_TARGET_H}h, $TARGET_DIR exempt)"
+    log "stale-target pass: $n stale target dir(s) reclaimed under $SCRATCH_MOUNT (age > ${STALE_TARGET_H}h; primary $TARGET_DIR and shared seed $SHARED_SEED_DIR exempt)"
     STALE_TARGETS_RECLAIMED=$n
 }
 
@@ -3358,6 +3387,7 @@ reclaim_launch_refs() {
 # cannot place (no Deployment-shaped name of its own, a workstation,
 # another Deployment) keeps the worker, as before.
 WORKERS_RETIRED=0; WORKERS_KEPT_OPEN=0; WORKERS_KEPT_UNREAD=0; WORKER_PUBLICATIONS=0
+WORKERS_KEPT_BUSY=0
 WORKERS_OBSERVED=0; WORKER_RETIREMENT_FAILED=0; WORKER_PUBLICATION_PENDING=0
 WORKERS_HOST_GONE=0
 # The agent-run terminals a closed run's worker is retired on. Any other
@@ -3413,7 +3443,7 @@ worker_problem() {
     problem "$1" "$2"
 }
 reclaim_terminal_workers() {
-    local controller cursor_dir cursor retired_cursor inventory run reply receipt patch readback next said rc url api here temporary host
+    local controller cursor_dir cursor retired_cursor inventory run reply receipt patch readback next said busy_state rc url api here temporary host
     case "$DEV_CONTROL_STATE" in 'on at '*) ;; *) return 0 ;; esac
     controller="$DEV_CONTROL_STORE/dev-build"
     cursor_dir="$WORK_MOUNT/telemetry/terminal-workers"
@@ -3431,12 +3461,32 @@ reclaim_terminal_workers() {
     here="$(dirname "$(readlink -f "$0")")"
     api="$here/../boss-api-curl.sh"; [ -x "$api" ] || api=boss-api-curl.sh
     url="${BOSS_JOBS_URL:-$(head -n1 "$here/../dev/sor-url" 2>/dev/null || true)}"
+    local attribution
+    local -a request_route=()
+    # Older loaded controllers accept the original argv and return a
+    # receipt without request provenance. That receipt can still be copied.
+    if [ "$(jq -r '.retirement_request_route == true' <<<"$inventory")" = true ]; then
+        request_route=(--requested-via reclaim)
+    fi
     while IFS= read -r run; do
         WORKERS_OBSERVED=$((WORKERS_OBSERVED + 1))
         if ! [[ "$run" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             worker_problem worker-invalid-handle 'controller returned a noncanonical run handle'; continue
         fi
         said=$(jq -r --arg run "$run" '.runs[] | select(.run == $run) | .error // empty' <<<"$inventory")
+        busy_state=$(jq -r --arg run "$run" '
+            .runs[] | select(.run == $run and has("busy"))
+            | if .busy == true and (.error | type == "string" and length > 0)
+              then "busy" else "invalid" end
+        ' <<<"$inventory") || busy_state=invalid
+        case "$busy_state" in
+            busy)
+                WORKERS_KEPT_BUSY=$((WORKERS_KEPT_BUSY + 1))
+                log "worker $run kept: controller run lock busy"; continue
+                ;;
+            '') ;;
+            *) said=${said:-invalid controller busy inventory row} ;;
+        esac
         if [ -n "$said" ]; then
             WORKERS_KEPT_UNREAD=$((WORKERS_KEPT_UNREAD + 1))
             worker_problem worker-owner-unread "run $run kept: controller ownership unread: $said"; continue
@@ -3465,7 +3515,7 @@ reclaim_terminal_workers() {
             WORKERS_KEPT_UNREAD=$((WORKERS_KEPT_UNREAD + 1))
             worker_problem worker-terminal-invalid "run $run kept: closure lacks a known terminal outcome and stamp"; continue
         fi
-        receipt=$(timeout 180 "$controller" stop-run "$run" 2>&1) && rc=0 || rc=$?
+        receipt=$(timeout 180 "$controller" stop-run "$run" "${request_route[@]}" 2>&1) && rc=0 || rc=$?
         if [ "$rc" != 0 ] || ! jq_doc_text "$receipt" || ! jq -e --arg run "$run" '.run == $run and ((.retirement | type == "object") or .state == "not-admitted")' <<<"$receipt" >/dev/null 2>&1; then
             WORKER_RETIREMENT_FAILED=$((WORKER_RETIREMENT_FAILED + 1))
             worker_problem worker-retirement-failed "run $run retirement refused (exit $rc): $receipt"; continue
@@ -3479,13 +3529,22 @@ reclaim_terminal_workers() {
             WORKER_PUBLICATION_PENDING=$((WORKER_PUBLICATION_PENDING + 1))
             worker_problem worker-publication-conflict "run $run retains a different retirement receipt; original and controller evidence kept, nothing overwritten"; continue
         fi
-        WORKERS_RETIRED=$((WORKERS_RETIRED + 1))
+        # The terminal proof (car 943da2e4) reads actor as the requester.
+        # An earlier CLI receipt, a legacy receipt, or a resumed native
+        # retirement can be published here without crediting that attempt
+        # to reclaim (840f127b F2).
+        attribution=$(jq -c '{publisher:"automation:dev-scratch-reclaim"} +
+            (if .retirement_requested_via == "reclaim" and .retirement_preexisting == false
+             then {actor:"automation:dev-scratch-reclaim"} else {} end)' <<<"$receipt")
+        if [ "$(jq -r 'has("actor")' <<<"$attribution")" = true ]; then
+            WORKERS_RETIRED=$((WORKERS_RETIRED + 1))
+        fi
         if [ -n "$host" ]; then
-            patch=$(jq -c --argjson receipt "$receipt" --arg generation "${DEV_CONTROL_STATE#on at }" --arg observed "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pod "$DEV_POD_NAME" \
-                '. as $run | {worker_retirement:$receipt,worker_host_gone:{actor:"automation:dev-scratch-reclaim",run:$run.id,run_status:$run.status,host:$run.metadata.host,this_pod:$pod,observed_at:$observed,controller_generation:$generation,physical_gc:"not observed"}}' <<<"$reply")
+            patch=$(jq -c --argjson receipt "$receipt" --argjson attribution "$attribution" --arg generation "${DEV_CONTROL_STATE#on at }" --arg observed "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pod "$DEV_POD_NAME" \
+                '. as $run | {worker_retirement:$receipt,worker_host_gone:($attribution + {run:$run.id,run_status:$run.status,host:$run.metadata.host,this_pod:$pod,observed_at:$observed,controller_generation:$generation,physical_gc:"not observed"})}' <<<"$reply")
         else
-            patch=$(jq -c --argjson receipt "$receipt" --arg generation "${DEV_CONTROL_STATE#on at }" --arg observed "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-                '. as $run | {worker_retirement:$receipt,worker_terminal_cleanup:{actor:"automation:dev-scratch-reclaim",run:$run.id,outcome:$run.metadata.outcome,closed_at:$run.metadata.closed_at,observed_at:$observed,controller_generation:$generation,physical_gc:"not observed"}}' <<<"$reply")
+            patch=$(jq -c --argjson receipt "$receipt" --argjson attribution "$attribution" --arg generation "${DEV_CONTROL_STATE#on at }" --arg observed "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                '. as $run | {worker_retirement:$receipt,worker_terminal_cleanup:($attribution + {run:$run.id,outcome:$run.metadata.outcome,closed_at:$run.metadata.closed_at,observed_at:$observed,controller_generation:$generation,physical_gc:"not observed"})}' <<<"$reply")
         fi
         # The header stays a file, as in sor_read; neither credential nor
         # caller-provided API destination enters a native controller argv.
@@ -3505,7 +3564,12 @@ reclaim_terminal_workers() {
     done < <(jq -r '.runs[].run' <<<"$inventory")
     next=$(jq -c '{active:.next,retired:(.retired_next // "")}' <<<"$inventory")
     temporary=$(mktemp "$cursor_dir/cursor.XXXXXX") || { worker_problem worker-cursor 'cannot retain next worker inventory cursor'; return; }
-    printf '%s' "$next" > "$temporary" && mv "$temporary" "$cursor_dir/cursor"
+    # Keep the previous page on either failure and let record_pass carry
+    # the problem instead of letting errexit end the pass here (840f127b).
+    if ! said=$({ printf '%s' "$next" > "$temporary" && mv -fT -- "$temporary" "$cursor_dir/cursor"; } 2>&1); then
+        worker_problem worker-cursor "cannot publish next worker inventory cursor. Previous cursor kept: $said"
+        rm -f -- "$temporary" || worker_problem worker-cursor 'cannot remove unpublished worker inventory cursor'
+    fi
 }
 
 # ---------------------------------------------------------------------
@@ -3666,6 +3730,7 @@ record_pass() {
             "workers_observed=$WORKERS_OBSERVED" "worker_retirement_failed=$WORKER_RETIREMENT_FAILED" \
             "worker_publication_pending=$WORKER_PUBLICATION_PENDING" \
             "workers_kept_open=$WORKERS_KEPT_OPEN" "workers_kept_unread=$WORKERS_KEPT_UNREAD" \
+            "workers_kept_busy=$WORKERS_KEPT_BUSY" \
             "workers_host_gone=$WORKERS_HOST_GONE" \
             "cli_sha=$CLI_SHA" "cli_result=$CLI_RESULT" "dev_control=$DEV_CONTROL_STATE" \
             "tenant_ff=$TENANT_FF" \
@@ -3749,7 +3814,7 @@ fi
 
 # Hold before the hourly pass's remaining checkout reads: the memory
 # watch below, the token's address in infra/dev/sor-url and git (backlog
-# c19ee02b; comment correction 9d616caa). This script, lib/jq.sh and
+# c19ee02b; comment correction 9d616caa). This script, its helpers and
 # build-floor.env have already been read during startup. The --cli and
 # --scratch-floor modes exit above without running this hold; they rely
 # on the checkout modes left by an earlier hourly pass.

@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use boss_clock_client::{ClockClient, ClockNow, InMemoryClockClient, WallClockClient};
 use boss_core::port::EventBus;
 use boss_core::publish::PublishMode;
 use boss_core::publisher::{DomainPublisher, EventStamp};
@@ -43,6 +44,7 @@ use boss_jobs::InMemoryJobs;
 use boss_jobs::agents::{AgentsRegistry, InMemoryAgents};
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::pools::{InMemoryPools, PoolRegistry, PoolSpec};
+use boss_jobs::{StationRegistry, StationSpec};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
@@ -76,7 +78,24 @@ fn app() -> (axum::Router, Arc<InMemoryPools>) {
 }
 
 fn app_with_agents(agents: Option<Arc<dyn AgentsRegistry>>) -> (axum::Router, Arc<InMemoryPools>) {
-    let pools = Arc::new(InMemoryPools::default());
+    app_with_ports(agents, Arc::new(WallClockClient))
+}
+
+fn app_with_ports(
+    agents: Option<Arc<dyn AgentsRegistry>>,
+    record_clock: Arc<dyn ClockClient>,
+) -> (axum::Router, Arc<InMemoryPools>) {
+    app_beside(boss_jobs::InMemoryStations::new(), agents, record_clock)
+}
+
+/// The same app beside `stations`, which its pools are bound to.
+fn app_beside(
+    stations: boss_jobs::InMemoryStations,
+    agents: Option<Arc<dyn AgentsRegistry>>,
+    record_clock: Arc<dyn ClockClient>,
+) -> (axum::Router, Arc<InMemoryPools>) {
+    let stations = Arc::new(stations);
+    let pools = Arc::new(InMemoryPools::default().with_stations(&stations));
     let policy: Arc<dyn PolicyClient> = Arc::new(
         FakePolicyClient::builder()
             .allow("platform-admin", Action::Read, Resource::pool(), Scope::All)
@@ -103,14 +122,15 @@ fn app_with_agents(agents: Option<Arc<dyn AgentsRegistry>>) -> (axum::Router, Ar
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
         pools: Some(pools.clone() as Arc<dyn PoolRegistry>),
-        stations: Some(Arc::new(boss_jobs::InMemoryStations::new())),
+        stations: Some(stations),
+        claims_history_clock: record_clock,
         agents,
         ..JobsApiState::minimal(
             Arc::new(InMemoryJobs::new()),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
-            Arc::new(boss_clock_client::WallClockClient),
+            Arc::new(WallClockClient),
         )
     };
     (router(state), pools)
@@ -209,6 +229,87 @@ async fn a_publish_lands_the_declared_version_and_bumps_the_lineage() {
 }
 
 #[tokio::test]
+async fn live_pools_only_serve_available_api_credit_balances() {
+    let clock_at = |now: &str| ClockNow {
+        now: now.parse().expect("fixture instant"),
+        simulated: false,
+        epoch_start: None,
+        epoch_end: None,
+        paused: false,
+        restart_in_progress: false,
+        warp_factor: None,
+    };
+    let read_at = "2026-12-17T17:00:00Z";
+    let expires_at = "2027-01-17T00:00:00Z";
+    let before = clock_at("2026-12-17T16:59:59Z");
+    let clock = Arc::new(InMemoryClockClient::new(before));
+    let (app, pools) = app_with_ports(None, clock.clone());
+    let balance = json!({
+        "remaining": "0", "read_at": read_at, "expires_at": expires_at,
+        "source": "provider-console"
+    });
+    let mut spec = json!({
+        "name": "credits:example:api", "version": 1, "status": "active",
+        "unit": "USD", "kind": "stock", "shape": "stock",
+        "capacity": {"state": "configured", "amount": "200"},
+        "provider_grant": {
+            "account": "account:example:api", "basis": "example plan, one billing cycle",
+            "granted_at": "2026-12-17T00:00:00Z", "expires_at": expires_at,
+            "evidence": "the provider's billing page, read by a person"
+        },
+        "api_credit_balance": balance,
+    });
+    let actor = boss_core::actor::ActorId::automation("pools-door-test");
+    pools
+        .publish_declared(
+            serde_json::from_value(spec.clone()).unwrap(),
+            &actor,
+            before.now,
+        )
+        .await
+        .unwrap();
+    spec["name"] = json!("credits:unread:api");
+    spec.as_object_mut().unwrap().remove("api_credit_balance");
+    pools
+        .publish_declared(serde_json::from_value(spec).unwrap(), &actor, before.now)
+        .await
+        .unwrap();
+
+    for (instant, available) in [
+        ("2026-12-17T16:59:59Z", false),
+        (read_at, true),
+        ("2027-01-16T23:59:59Z", true),
+        (expires_at, false),
+        ("2027-01-17T00:00:01Z", false),
+    ] {
+        clock.set(clock_at(instant));
+        let (status, rows) = call(&app, "GET", "/api/pools", "platform-admin", None).await;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        assert_eq!(rows[0]["name"], "credits:example:api");
+        assert_eq!(rows[0]["capacity"]["amount"], "200");
+        if available {
+            assert_eq!(rows[0]["api_credit_balance"], balance, "{instant}");
+        } else {
+            assert!(rows[0].get("api_credit_balance").is_none(), "{instant}");
+        }
+        assert_eq!(rows[1]["name"], "credits:unread:api");
+        assert!(rows[1].get("api_credit_balance").is_none(), "{instant}");
+    }
+
+    let (status, history) = call(
+        &app,
+        "GET",
+        "/api/pools/credits:example:api/versions",
+        "platform-admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history[0]["api_credit_balance"], balance);
+    assert_eq!(kinds(&pools), vec![boss_jobs::pools::PUBLISHED; 2]);
+}
+
+#[tokio::test]
 async fn a_version_not_above_the_newest_is_409_and_writes_nothing() {
     let (app, pools) = app();
     let admin = "platform-admin";
@@ -275,6 +376,47 @@ async fn a_body_that_disagrees_with_its_path_or_names_an_unknown_key_is_400() {
         "points at the retire door: {body}"
     );
     assert!(kinds(&pools).is_empty(), "a refusal writes nothing");
+}
+
+/// Review 8e146810, F1: the dry run reads the stations the router serves,
+/// and the write reads those its pools are bound to. They are one registry,
+/// so a pool at a standing station passes both and lands.
+#[tokio::test]
+async fn a_pool_at_a_standing_station_passes_the_dry_run_and_lands() {
+    let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let stations = boss_jobs::InMemoryStations::new();
+    stations
+        .publish_declared(
+            StationSpec {
+                version: 1,
+                ..StationSpec::draft(
+                    "door-desk",
+                    "The desk a pool is declared at",
+                    boss_jobs::StationKind::Group,
+                    boss_jobs::station_queue::StationPredicate {
+                        kind: Some("ship-a-change".into()),
+                        ..Default::default()
+                    },
+                    now,
+                )
+            },
+            &boss_core::actor::ActorId::Automation("pools-door-test".into()),
+            now,
+        )
+        .await
+        .expect("a standing station");
+    let (app, pools) = app_beside(stations, None, Arc::new(WallClockClient));
+    let mut stationed = row(1, "4");
+    stationed["station"] = json!("door-desk");
+    for (path, wanted) in [
+        ("/api/pools/_validate", StatusCode::OK),
+        ("/api/pools/robots:door/publish", StatusCode::OK),
+    ] {
+        let body = Some(stationed.clone());
+        let (st, said) = call(&app, "POST", path, "platform-admin", body).await;
+        assert_eq!(st, wanted, "{path}: {said}");
+    }
+    assert_eq!(kinds(&pools), ["jobs.pool.published"]);
 }
 
 #[tokio::test]

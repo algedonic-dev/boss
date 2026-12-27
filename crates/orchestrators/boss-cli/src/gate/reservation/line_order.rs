@@ -33,7 +33,7 @@
 //!     age.
 //!
 //! Within a tier the order is the one it always was: original acceptance,
-//! then packet id.
+//! then the packet accepted (`gate_move::LineKey`, a moved request's too).
 use boss_core::job::Priority;
 use serde_json::Value;
 
@@ -79,26 +79,27 @@ pub(crate) enum GateQueueAge<'a> {
 
 /// The oldest live wait by the yard's measured age (d2535fc2). A priority
 /// position can move ahead of an older request. An unread queue or age
-/// cannot establish which wait is oldest, even among measured rows.
+/// cannot establish which wait is oldest, even among measured rows. Each
+/// row comes with the id a tie is broken by (`gate_move::tie_breaker`).
 pub(crate) fn gate_queue_age<'a>(
-    queue: Option<&[&'a boss_jobs::yard::QueuedGate]>,
+    queue: Option<&[(&'a boss_jobs::yard::QueuedGate, String)]>,
     bound_mins: Option<i64>,
 ) -> GateQueueAge<'a> {
     let Some(queue) = queue else {
         return GateQueueAge::Unread;
     };
-    let mut oldest: Option<(&str, i64)> = None;
-    for gate in queue {
+    let mut oldest: Option<(&str, &str, i64)> = None;
+    for (gate, tie) in queue {
         let Some(seconds) = gate.waiting_seconds.filter(|seconds| *seconds >= 0) else {
             return GateQueueAge::Unread;
         };
-        if oldest.is_none_or(|(packet, age)| {
-            seconds > age || (seconds == age && gate.packet_id.as_str() < packet)
-        }) {
-            oldest = Some((&gate.packet_id, seconds));
+        if oldest
+            .is_none_or(|(_, first, age)| seconds > age || (seconds == age && tie.as_str() < first))
+        {
+            oldest = Some((&gate.packet_id, tie, seconds));
         }
     }
-    let Some((packet, seconds)) = oldest else {
+    let Some((packet, _, seconds)) = oldest else {
         return GateQueueAge::Empty;
     };
     let Some(bound_mins) = bound_mins.filter(|bound| *bound > 0) else {

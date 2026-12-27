@@ -202,6 +202,15 @@
 //!   (`boss_jobs::gate_handoff::EVIDENCE_ID`, the key `boss gate`'s
 //!   hand-off writes). Guard 3 reads the same key.
 //!
+//! ## A gate moved to another host (backlog 7fe00359)
+//!
+//! - `unless_moved = "true"` — a closing gate-run whose own record says it
+//!   was withdrawn for its successor on another host
+//!   (`boss_jobs::gate_move::departed_as`) completes nothing: the
+//!   successor carries the same run, and its verdict is the run's. The
+//!   linked packet gets the note naming it. A move that does not read is
+//!   refused, never taken as an ending. Absent, every rule is as it was.
+//!
 //! ## A design answered otherwise (backlog 541db596)
 //!
 //! - `judged_step = "<slug>"` — that step of the closing packet, a
@@ -728,6 +737,24 @@ impl Handler for JobsCompleteLinkedStep {
 
         let closing = self.get_job(closing_id, &ctx.rule_name).await?;
         let raw_meta = closing.get("metadata").cloned().unwrap_or(json!({}));
+        let moved_to = match arg(args, "unless_moved") {
+            None => None,
+            Some(Value::String(on)) if on == "true" => {
+                let gate = uuid::Uuid::parse_str(closing_id).map_err(|error| {
+                    HandlerError::Permanent(format!("the closing packet's id: {error}"))
+                })?;
+                // A move that ended with no successor submitted leaves the
+                // run no other gate to wait for: an ending like any other.
+                boss_jobs::gate_move::departed_as(gate, &raw_meta)
+                    .map_err(HandlerError::Permanent)?
+                    .filter(|moved| !boss_jobs::gate_move::ended_unsent(moved, &closing))
+            }
+            _ => {
+                return Err(HandlerError::Permanent(
+                    "unless_moved must be \"true\" or absent".into(),
+                ));
+            }
+        };
         let closing_meta = match arg(args, "metadata_envelope") {
             None => raw_meta,
             Some(Value::String(envelope)) if !envelope.is_empty() => {
@@ -806,6 +833,19 @@ impl Handler for JobsCompleteLinkedStep {
             }
             _ => primary.into_iter().collect(),
         };
+
+        if let Some(moved) = moved_to {
+            let why = format!(
+                "gate-run {closing_id} was moved from {} to {} as gate-run {}, which carries \
+                 this packet's gate; its verdict is the one owed here",
+                moved.from_node, moved.to_node, moved.to
+            );
+            for target_id in &items {
+                self.note_noop(target_id, "packet", closing_id, &why, &ctx.rule_name)
+                    .await?;
+            }
+            return Ok(());
+        }
 
         let close = Close {
             id: closing_id,
@@ -1374,9 +1414,9 @@ impl AnswerSpec {
 /// required vocabulary, `{branch}`/`{car}`/`{title}` substituted — and
 /// let the fork open the branch `steps` then completes. A rule row
 /// carries one per kind (v4, 1c704bb8).
-struct Route {
-    kind: String,
-    step: String,
+pub struct Route {
+    pub kind: String,
+    pub step: String,
     metadata: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -1415,24 +1455,9 @@ fn parse_routes(args: &[(String, Value)], rule: &str) -> Vec<Route> {
     let Some(Value::String(src)) = arg(args, "route") else {
         return Vec::new();
     };
-    let entries = match serde_json::from_str::<serde_json::Value>(src) {
-        Ok(serde_json::Value::Array(list)) => list,
-        Ok(one @ serde_json::Value::Object(_)) => vec![one],
-        _ => Vec::new(),
-    };
-    let routes: Option<Vec<Route>> = entries
-        .iter()
-        .map(|v| {
-            Some(Route {
-                kind: v.get("kind")?.as_str()?.to_string(),
-                step: v.get("step")?.as_str()?.to_string(),
-                metadata: v.get("metadata")?.as_object()?.clone(),
-            })
-        })
-        .collect();
-    match routes {
-        Some(routes) if !routes.is_empty() => routes,
-        _ => {
+    match parse_route_literal(src) {
+        Some(routes) => routes,
+        None => {
             tracing::warn!(
                 rule = %rule,
                 "route is not a JSON object (or a non-empty array of objects) with \
@@ -1441,6 +1466,27 @@ fn parse_routes(args: &[(String, Value)], rule: &str) -> Vec<Route> {
             Vec::new()
         }
     }
+}
+
+/// Decode the rule's literal route for both invocation and tenant check.
+/// A single object is a list of one. An empty list or a malformed entry
+/// makes the entire literal unreadable.
+pub fn parse_route_literal(src: &str) -> Option<Vec<Route>> {
+    let entries = match serde_json::from_str::<serde_json::Value>(src).ok()? {
+        serde_json::Value::Array(list) if !list.is_empty() => list,
+        one @ serde_json::Value::Object(_) => vec![one],
+        _ => return None,
+    };
+    entries
+        .iter()
+        .map(|v| {
+            Some(Route {
+                kind: v.get("kind")?.as_str()?.to_string(),
+                step: v.get("step")?.as_str()?.to_string(),
+                metadata: v.get("metadata")?.as_object()?.clone(),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn is_open(step: &serde_json::Value) -> bool {
@@ -1835,7 +1881,7 @@ pub(crate) fn failure_alert_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": {
@@ -4564,6 +4610,131 @@ mod tests {
             "{puts:?}"
         );
         assert_eq!(puts[0].1["metadata"]["gate_run"]["branch"], "fix/x");
+    }
+
+    /// A MOVED REQUEST'S WITHDRAWAL IS NOT ITS RUN'S ENDING (backlog
+    /// 7fe00359, design ba7d80d1). The original of a move closes
+    /// `withdrawn` while its successor waits under the same run, so the
+    /// withdrawn rule, read from its file, leaves that run open and says
+    /// on it where its gate went. A move only written, not bound, and one
+    /// naming another original are read as errors and end nothing.
+    #[tokio::test]
+    async fn a_gate_withdrawn_for_its_successor_leaves_its_run_waiting() {
+        use boss_dispatcher::rules::expr::NoHelpers;
+        use boss_dispatcher::rules::registry::{Registry, match_event};
+        use boss_jobs::gate_move;
+        let path = boss_testing::dispatcher_rules_dir()
+            .join("agent-run-is-refused-on-gate-withdrawn.toml");
+        let toml = std::fs::read_to_string(path).expect("the rule file reads");
+        let reg = Registry::from_toml(&toml).expect("the rule file parses");
+        let close = json!({ "id": GATE, "kind": "gate-run", "outcome": "withdrawn",
+                            "closed_on": "2026-12-26", "parent_step_id": null });
+        let matched = match_event(&reg, "jobs.job.closed", &close, &NoHelpers).matched;
+        let args = &matched[0].invocations[0].args;
+        let edge = |from: uuid::Uuid| {
+            json!({"contract_version": 1, "from": from, "from_node": "w-1",
+                "to": gate_move::successor_of(from), "to_node": "w-4",
+                "accepted_at": "2026-12-14T19:17:00Z"})
+        };
+        let own: uuid::Uuid = GATE.parse().unwrap();
+        for (moved_to, bound, ends) in [
+            (Some(edge(own)), true, Some(false)),
+            (None, true, Some(true)),
+            (Some(edge(own)), false, None),
+            (Some(edge(uuid::Uuid::from_u128(7))), true, None),
+        ] {
+            let mut receipt = json!({"verdict": "withdrawn"});
+            if let Some(edge) = moved_to {
+                receipt[gate_move::MOVED_TO] = edge;
+            }
+            let claim = json!({"contract_version": 1, "verdict_receipt": receipt});
+            let mut meta = json!({ "agent_run": RUN, "branch": "fix/x",
+                "gate_orphan_claim": claim });
+            if bound {
+                meta["_immutable_metadata"] = json!({ "gate_orphan_claim": claim });
+            }
+            let (base, puts, patches) = mock_jobs(vec![green_gate(meta), run("ready")]).await;
+            let handler = JobsCompleteLinkedStep::with_client(
+                crate::handlers::common::api_client(),
+                base,
+                test_owner(),
+            );
+            let answer = handler.invoke(args, &ctx(close.clone())).await;
+            let puts = puts.lock().unwrap().len();
+            match ends {
+                Some(true) => assert_eq!((answer.is_ok(), puts), (true, 1)),
+                None => {
+                    assert!(
+                        matches!(answer, Err(HandlerError::Permanent(_))),
+                        "{answer:?}"
+                    );
+                    assert_eq!(puts, 0);
+                }
+                Some(false) => {
+                    answer.expect("a move is not an error");
+                    assert_eq!(puts, 0, "the run still waits on its verdict");
+                    let patches = format!("{:?}", patches.lock().unwrap());
+                    let to = gate_move::successor_of(own).to_string();
+                    assert!(patches.contains(&to), "{patches}");
+                }
+            }
+        }
+    }
+
+    /// A MOVE THAT SUBMITTED NO SUCCESSOR ENDS ITS OPEN RUN (review
+    /// f9ba86f5 A1). No other gate answers it, so it is refused like any
+    /// withdrawn gate's. Only the completed verdict of this same move says
+    /// so; anything else leaves the run waiting, as a finished move does.
+    #[tokio::test]
+    async fn a_move_that_submitted_no_successor_ends_its_open_run() {
+        use boss_dispatcher::rules::expr::NoHelpers;
+        use boss_dispatcher::rules::registry::{Registry, match_event};
+        use boss_jobs::gate_move::{MOVED_TO, NOT_SUBMITTED, successor_of};
+        let path = boss_testing::dispatcher_rules_dir()
+            .join("agent-run-is-refused-on-gate-withdrawn.toml");
+        let reg = Registry::from_toml(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let close = json!({ "id": GATE, "kind": "gate-run", "outcome": "withdrawn",
+                            "closed_on": "2026-12-27", "parent_step_id": null });
+        let matched = match_event(&reg, "jobs.job.closed", &close, &NoHelpers).matched;
+        let args = &matched[0].invocations[0].args;
+        let own: uuid::Uuid = GATE.parse().unwrap();
+        let moved = json!({"contract_version": 1, "from": own, "from_node": "w-1",
+            "to": successor_of(own), "to_node": "w-4", "accepted_at": "2026-12-14T19:17:00Z"});
+        let claim = json!({"contract_version": 1,
+            "verdict_receipt": {"verdict": "withdrawn", MOVED_TO: moved}});
+        let mut elsewhere = moved.clone();
+        elsewhere["to_node"] = json!("w-5");
+        let receipt = |why: serde_json::Value, moved: &serde_json::Value| {
+            json!({"verdict": "withdrawn", MOVED_TO: moved, NOT_SUBMITTED: why}).to_string()
+        };
+        let said = json!("original source parent p is closed");
+        for (text, status, ends) in [
+            (receipt(said.clone(), &moved), "completed", true),
+            (receipt(json!(null), &moved), "completed", false),
+            (receipt(json!(""), &moved), "completed", false),
+            (receipt(said.clone(), &elsewhere), "completed", false),
+            (receipt(said, &moved), "ready", false),
+            ("not a receipt".into(), "completed", false),
+        ] {
+            let mut gate = green_gate(json!({ "agent_run": RUN, "branch": "fix/x",
+                "gate_orphan_claim": claim,
+                "_immutable_metadata": {"gate_orphan_claim": claim} }));
+            gate["steps"] = json!([{"id": "g-verdict", "spec_slug": "record-verdict",
+                "title": "Record the receipt", "status": status,
+                "metadata": {"verdict": "withdrawn", "receipt": text}}]);
+            let (base, puts, patches) = mock_jobs(vec![gate, run("ready")]).await;
+            let handler = JobsCompleteLinkedStep::with_client(
+                crate::handlers::common::api_client(),
+                base,
+                test_owner(),
+            );
+            handler.invoke(args, &ctx(close.clone())).await.unwrap();
+            assert_eq!(puts.lock().unwrap().len(), usize::from(ends), "{text}");
+            let wrote = format!("{:?} {:?}", puts.lock().unwrap(), patches.lock().unwrap());
+            let told = wrote.contains("carries this packet's gate");
+            assert_eq!(told, !ends, "{text}: {wrote}");
+            assert_eq!(wrote.contains("gate-withdrawn"), ends, "{wrote}");
+        }
     }
 
     /// A GATE-RUN IS NAMED AS A GATE-RUN, NOT AS A CAR (backlog 65d7de09).

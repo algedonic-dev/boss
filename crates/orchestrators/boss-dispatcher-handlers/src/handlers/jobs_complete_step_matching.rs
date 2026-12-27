@@ -140,7 +140,9 @@ use super::common::{
 use super::jobs_complete_linked_step::{is_open, is_unset, step_by_slug, template_arg};
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
-use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg, arg_string};
+use boss_dispatcher::rules::handler::{
+    Handler, HandlerError, InvocationContext, MISSING_TRIGGERING_EVENT_ID, arg, arg_string,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -294,7 +296,7 @@ fn trigger<'a>(payload: &'a serde_json::Value, event_id: &'a str) -> Option<Trig
         return Some(Trigger::Packet(id));
     }
     match event_id {
-        "" | "unknown" => None,
+        "" | MISSING_TRIGGERING_EVENT_ID => None,
         id => Some(Trigger::Event(id)),
     }
 }
@@ -1349,7 +1351,7 @@ args = { kind = "\"publish-a-blog-post\"", step = "\"live\"", match_step = "\"pu
             Some(Trigger::Event(LOCK_EVENT))
         );
         assert_eq!(trigger(&lock_marker(), ""), None);
-        assert_eq!(trigger(&lock_marker(), "unknown"), None);
+        assert_eq!(trigger(&lock_marker(), MISSING_TRIGGERING_EVENT_ID), None);
         assert_eq!(
             trigger(&json!({ "id": 7 }), LOCK_EVENT),
             Some(Trigger::Event(LOCK_EVENT)),

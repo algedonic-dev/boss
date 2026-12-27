@@ -333,6 +333,22 @@ pub fn has_operator_stop(review_md: &Value) -> bool {
     review_md.get(OPERATOR_STOP).is_some()
 }
 
+/// The stop on the car itself, said once for the boarding check and the
+/// dock: who placed it and why, as the stop door records them. A shape that
+/// says neither is a stop all the same.
+pub fn car_stop(car_md: &Value) -> Option<String> {
+    let stop = car_md.get(OPERATOR_STOP)?;
+    let said = |value: &Value| {
+        let words = value.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(words.to_owned())
+    };
+    let by = said(&stop["by"]).map_or(String::new(), |by| format!(" ({by})"));
+    let why = said(stop)
+        .or_else(|| said(&stop["reason"]))
+        .map_or(String::new(), |why| format!(": {why}"));
+    Some(format!("car is stopped by an operator{by}{why}"))
+}
+
 /// The review-step key the release rule records why it LEFT a held car
 /// under: `{review, outcome, why, by, at}`, the release door's refusal
 /// as the door said it (backlog 0cfc57e6). A rule that declines and says

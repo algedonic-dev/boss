@@ -1,0 +1,30 @@
+# Author-owned decision records have their own view. The fold is their
+# work, while design-decided continues to read completed human reviews.
+# The same seven-day terminal window keeps the two histories comparable.
+[[station]]
+name = "design-recorded"
+version = 1
+id = "f5dd9ce8-9b3f-4b13-99d1-d5450cf261ef"
+parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+mode = "standing"
+status = "active"
+title = "Designs recorded without questions"
+kind = "group"
+discipline = ["recency"]
+terminal_window_days = 7
+
+[station.predicate]
+kind = "design-doc"
+
+[station.predicate.metadata_equals]
+no_open_questions = "true"
+
+[station.predicate.step]
+slug = "fold"
+status_in = ["ready", "active", "completed"]
+
+[station.lens]
+eyebrow = "Design station"
+title = "Designs recorded without questions"
+subtitle = "Decision records at fold or settled in the last week"
+with_steps = true

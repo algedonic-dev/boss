@@ -115,6 +115,51 @@ describe('the review-design bundle with nothing to review', () => {
     expect(kind).toBe('review-design');
   });
 
+  test('reads the answered feedback and displays recorded decisions alongside its questions', async () => {
+    const step = {
+      id: 'step-1',
+      kind: 'review-design',
+      status: 'ready',
+      metadata: {
+        markdown: '# Account names',
+        questions: [{ anchor: 'Q1', title: 'Which label should we publish?' }],
+      },
+    };
+    const feedback = '61366e5a-d15f-472c-a667-f4cc007ef8f8';
+    const { mount } = loadBundle((url) => {
+      if (url === '/api/jobs/job-1') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ metadata: { answers: feedback } }),
+        });
+      }
+      if (url === `/api/jobs/${feedback}`) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            id: feedback,
+            kind: 'user-feedback',
+            title: 'The two billing labels look identical',
+            metadata: {
+              message: 'Keep both plans, and change the display label.',
+              decided_20261218_source: 'Existing account names are <b>unchanged</b>.',
+            },
+          }),
+        });
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const container = new FakeNode();
+    mount(container, { step, jobId: 'job-1', onUpdate() {} });
+    await settled();
+
+    const text = allText(container);
+    expect(text).toContain('The two billing labels look identical');
+    expect(text).toContain('Keep both plans, and change the display label.');
+    expect(text).toContain('Existing account names are <b>unchanged</b>.');
+    expect(text).toContain('Which label should we publish?');
+  });
+
   test('a pointer-only packet names the pointer and never fetches a docs API', async () => {
     // The packet carries `doc_path` and nothing else. Until 2026-09-10
     // this fetched the corpus index; now there is no service to ask, so

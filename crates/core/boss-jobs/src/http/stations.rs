@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::extract::{Path, Query};
 
 use crate::JobsError;
-use crate::selection_phases::Phase;
+use crate::selection_phases::{Phase, PullEnd, PullLine};
+use crate::station_claim::EmptyPullWrite;
 use crate::station_projection::derived_stations;
 use crate::station_queue::{StationQueue, evaluate_station};
 use crate::station_routes::StationRouteSet;
@@ -69,12 +70,51 @@ pub(super) struct ClaimNextRequest {
 pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path(name): Path<String>,
-    CurrentUser(mut user): CurrentUser,
+    CurrentUser(user): CurrentUser,
     caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
     ingress: Option<axum::Extension<crate::station_claim::AuthenticatedSelectionIngress>>,
     estate: Option<axum::Extension<boss_core::machine_gate::VerifiedEstate>>,
     mode: Option<axum::Extension<boss_core::machine_gate::RequestModeObservation>>,
     Json(request): Json<ClaimNextRequest>,
+) -> Response {
+    // A resolved runner keeps its credential-bound identity. Otherwise the
+    // estate gate's actual match admits the named machine caller, whose
+    // registry row and policy are consumed by the native owner below.
+    let ingress = ingress.map(|extension| extension.0).or_else(|| {
+        let estate = estate.as_ref()?;
+        let mode = mode.as_ref()?;
+        crate::station_claim::AuthenticatedSelectionIngress::from_machine(&user, &estate.0, mode.0)
+    });
+    // Held across the whole pull, so a caller that hangs up, whose handler
+    // is dropped where it waits, leaves its line too (backlog 312c9917).
+    let line = match &ingress {
+        Some(ingress) => ingress.closing_line(request.request_id),
+        None => PullLine::without_ingress(request.request_id),
+    };
+    let response = judge_claim_next(state, name, user, caller, ingress, request).await;
+    line.answered(pull_outcome(&response));
+    response
+}
+
+/// How the pull this answers ended. An answer that claimed a step, copied
+/// an original or found the station empty is marked where it is made, in an
+/// extension no wire carries; what is left is a refusal, told from a
+/// failure by its status.
+fn pull_outcome(response: &Response) -> PullEnd {
+    match response.extensions().get::<PullEnd>() {
+        Some(outcome) => *outcome,
+        None if response.status().is_server_error() => PullEnd::Failed,
+        None => PullEnd::Refused,
+    }
+}
+
+async fn judge_claim_next<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: Arc<JobsApiState<R, B>>,
+    name: String,
+    mut user: boss_policy_client::types::User,
+    caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
+    ingress: Option<crate::station_claim::AuthenticatedSelectionIngress>,
+    request: ClaimNextRequest,
 ) -> Response {
     if request.declined.len() > crate::station_claim::MAX_DECLINED {
         return (
@@ -87,15 +127,6 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         )
             .into_response();
     }
-    // A resolved runner keeps its credential-bound identity. Otherwise the
-    // estate gate's actual match admits the named machine caller, whose
-    // registry row and policy are consumed by the native owner below.
-    let ingress = ingress.or_else(|| {
-        let estate = estate.as_ref()?;
-        let mode = mode.as_ref()?;
-        crate::station_claim::AuthenticatedSelectionIngress::from_machine(&user, &estate.0, mode.0)
-            .map(axum::Extension)
-    });
     if state.jobs.native_selection_requires_ingress() && ingress.is_none() {
         return (
             StatusCode::UNAUTHORIZED,
@@ -103,7 +134,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         )
             .into_response();
     }
-    let admitted_ingress = ingress.as_ref().map(|extension| extension.0.clone());
+    let admitted_ingress = ingress.clone();
     let preparation = admitted_ingress.as_ref();
     let enter = |phase| {
         if let Some(ingress) = preparation {
@@ -114,12 +145,12 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     let native_read = match ingress.as_ref() {
         Some(ingress) => match state
             .jobs
-            .native_selection_read(&ingress.0, request.request_id, &name)
+            .native_selection_read(ingress, request.request_id, &name)
             .await
         {
             Ok(read) => read,
             Err(error) => {
-                let error = ingress.0.name_phases(error);
+                let error = ingress.name_phases(error);
                 return (StatusCode::CONFLICT, error.to_string()).into_response();
             }
         },
@@ -128,7 +159,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     if let Some(read) = &native_read {
         user = read.user.clone();
         if let Some(original) = &read.original {
-            return selection_receipt_response(original.clone());
+            return selection_receipt_response(original.clone(), PullEnd::Replayed);
         }
     }
     let scope = if let Some(read) = &native_read {
@@ -156,7 +187,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
             // replay identity above (actor, station, request) is its whole
             // bound, as at the receipt door (design ecc45bb1 Q1).
             if receipt.is_empty_pull() {
-                return selection_receipt_response(receipt);
+                return selection_receipt_response(receipt, PullEnd::Replayed);
             }
             let id = receipt
                 .pointer("/selected/job_id")
@@ -170,7 +201,9 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                     .into_response();
             };
             return match state.jobs.get_job(&id).await {
-                Ok(Some(job)) if scope.admits(&job) => selection_receipt_response(receipt),
+                Ok(Some(job)) if scope.admits(&job) => {
+                    selection_receipt_response(receipt, PullEnd::Replayed)
+                }
                 Ok(_) => (
                     StatusCode::FORBIDDEN,
                     "selection receipt packet is outside current read scope",
@@ -189,7 +222,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
     let mut native_authority = match ingress {
         Some(ingress) if native_read.is_some() => match state
             .jobs
-            .prepare_native_selection(ingress.0, request.request_id, &name)
+            .prepare_native_selection(ingress, request.request_id, &name)
             .await
         {
             Ok(Some(observation)) if observation.user == user => Some(Arc::new(observation)),
@@ -274,7 +307,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Arc::make_mut(authority).population = Some(prepared.clone());
     }
     let packets = population.packets();
-    let tree_selection = if station.id.is_some() {
+    let mut tree_selection = if station.id.is_some() {
         enter(Phase::TreeInputsRead);
         let prepared = async {
             let stations = registry
@@ -325,12 +358,14 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
                         .await
                         .map_err(|error| JobsError::SelectionConflict(error.to_string()))?,
                 ),
+                repair_reviewers: repair_reviewers(&state, packets).await,
                 ..executor
             };
             Ok::<_, JobsError>(crate::station_claim::TreeSelection {
                 inputs: crate::station_claim::TreePullInputs {
                     stations,
                     protocols,
+                    feed_stop: None,
                     declined: request.declined.clone(),
                 },
                 executor,
@@ -362,16 +397,48 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         .stamp_with_actor(state.publisher.default_actor())
         .await
         .timestamp;
-    let selected = match &tree_selection {
-        Some(tree) => crate::station_claim::head_in_tree(
-            &station,
-            &scope,
-            &active,
-            packets,
-            &tree.inputs,
-            &tree.executor,
-            now,
-        ),
+    let selected = match &mut tree_selection {
+        Some(tree) => {
+            let select = |tree: &crate::station_claim::TreeSelection| {
+                crate::station_claim::head_in_tree(
+                    &station,
+                    &scope,
+                    &active,
+                    packets,
+                    &tree.inputs,
+                    &tree.executor,
+                    now,
+                )
+            };
+            let first = select(tree);
+            if native_authority.is_some() && matches!(first, Err(JobsError::WithheldForUrgent(_))) {
+                // Pay for the compact runs only when urgency actually left
+                // this native station with no offer. The locked transaction
+                // will decide whether the feed still stops a fresh builder.
+                let mut constraints = crate::station_feed::native_pull_constraints(
+                    &scope,
+                    &tree.inputs.stations,
+                    &active,
+                )
+                .peekable();
+                if constraints.peek().is_some()
+                    && let Ok(runs) = prepare_selection!(preparation, open_runs(&state, &scope))
+                {
+                    tree.inputs.feed_stop = crate::station_feed::confirmed_pull_stop(
+                        constraints,
+                        &tree.inputs.stations,
+                        &tree.inputs.protocols,
+                        packets,
+                        &runs,
+                    );
+                }
+            }
+            if tree.inputs.feed_stop.is_some() {
+                select(tree)
+            } else {
+                first
+            }
+        }
         None => crate::station_claim::head(&station, &scope, &active, packets, now),
     };
     let candidate = match selected {
@@ -395,6 +462,7 @@ pub(super) async fn claim_next_at_station<R: JobsRepository + 'static, B: EventB
         Err(JobsError::WithheldForUrgent(withheld)) => {
             return (
                 StatusCode::CONFLICT,
+                axum::Extension(PullEnd::WithheldForUrgent),
                 Json(withheld.answer(request.request_id)),
             )
                 .into_response();
@@ -460,7 +528,7 @@ async fn empty_pull_response<R: JobsRepository, B: EventBus>(
     let (receipt, event) =
         match crate::station_claim::empty_pull(station, &user.id, request_id, declined, &stamp) {
             Ok(Some(written)) => written,
-            Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(None) => return empty_answer(PullEnd::Empty),
             Err(error) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -480,22 +548,28 @@ async fn empty_pull_response<R: JobsRepository, B: EventBus>(
         .record_empty_pull(ingress, request_id, receipt, event)
         .await
     {
-        Ok(original) if original.is_empty_pull() => {
+        Ok(written) => {
+            let (original, end) = match written {
+                EmptyPullWrite::Recorded(receipt) => (receipt, PullEnd::Empty),
+                EmptyPullWrite::Replayed(receipt) => (receipt, PullEnd::Replayed),
+            };
+            // Another answer committed under this request first. Its
+            // packet's read scope is the receipt door's to judge.
+            if !original.is_empty_pull() {
+                return (
+                    StatusCode::CONFLICT,
+                    format!(
+                        "request {request_id} already holds a claimed or refused original; read it at \
+                         GET /api/stations/claims/{request_id}"
+                    ),
+                )
+                    .into_response();
+            }
             match crate::station_claim::replay(&original, &user.id, name, request_id) {
-                Ok(()) => selection_receipt_response(original),
+                Ok(()) => selection_receipt_response(original, end),
                 Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
             }
         }
-        // Another answer committed under this request first; its packet's
-        // read scope is the receipt door's to judge, not this one's.
-        Ok(_) => (
-            StatusCode::CONFLICT,
-            format!(
-                "request {request_id} already holds a claimed or refused original; read it at \
-                 GET /api/stations/claims/{request_id}"
-            ),
-        )
-            .into_response(),
         Err(error) => {
             let error = match ingress {
                 Some(ingress) => ingress.name_phases(error),
@@ -545,6 +619,41 @@ async fn selection_population<R: JobsRepository, B: EventBus>(
     resolved_open_packets(state, scope.clone(), &BTreeMap::new())
         .await
         .map(Population::Listed)
+}
+
+/// The reviewers each ready repair in `packets` is barred from, by build
+/// step id, read by the claim door's own reader (review 96385ebe of car
+/// 8d5b521c). Only a step a CHANGES return left its note on costs a read.
+/// One that cannot be judged is kept as unreadable and named in the log:
+/// the door refuses it to every seat, and one bad note must not stop the
+/// station for all of them.
+async fn repair_reviewers<R, B>(
+    state: &JobsApiState<R, B>,
+    packets: &[crate::selection_population::Packet],
+) -> BTreeMap<String, Option<Vec<String>>>
+where
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+{
+    let mut barred = BTreeMap::new();
+    for (job, steps) in packets {
+        for step in steps.iter().filter(|step| step.status == StepStatus::Ready) {
+            match super::steps::changes_repair_reviewers(state, job, step).await {
+                Ok(reviewers) if reviewers.is_empty() => {}
+                Ok(reviewers) => {
+                    barred.insert(step.id.to_string(), Some(reviewers));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        packet = %job.id, step = %step.id, %error,
+                        "a station pull passes over a CHANGES repair whose reviewer cannot be verified"
+                    );
+                    barred.insert(step.id.to_string(), None);
+                }
+            }
+        }
+    }
+    barred
 }
 
 /// The agent of the run each candidate review's car names, by car id
@@ -606,20 +715,16 @@ pub(super) fn reviewer_refusal_body(
     body
 }
 
+/// The protocols a pull's packets are pinned to, in one read of the
+/// registry. A known missing exact version leaves its packets ineligible.
 async fn prepare_tree_protocols(
     kinds: &dyn WorkflowRegistry,
     pins: BTreeSet<(String, i32)>,
 ) -> Result<Vec<WorkflowSpec>, JobsError> {
-    let mut protocols = Vec::with_capacity(pins.len());
-    for (kind, version) in pins {
-        match kinds.get_version(&kind, version).await {
-            Ok(protocol) => protocols.push(protocol),
-            // A known missing exact version leaves its packets ineligible.
-            Err(WorkflowError::NotFound(_)) => {}
-            Err(error) => return Err(JobsError::SelectionConflict(error.to_string())),
-        }
-    }
-    Ok(protocols)
+    kinds
+        .get_versions(&pins)
+        .await
+        .map_err(|error| JobsError::SelectionConflict(error.to_string()))
 }
 
 /// THE RECEIPT DOOR — what the store holds for one station pull's request
@@ -726,13 +831,14 @@ pub(super) async fn station_claim_receipt_read<R: JobsRepository, B: EventBus>(
 
 pub(super) fn selection_receipt_response(
     receipt: crate::station_claim::SelectionReceipt,
+    outcome: PullEnd,
 ) -> Response {
     // A replayed Empty original answers as its pull did, 204, so a pull
     // whose answer was lost ends where it would have; its original is the
     // receipt door's to serve (design ecc45bb1 Q1, item 2ae53ee2). A 201
     // would read as a claim to a CLI, which asks it for a claimed step.
     if receipt.is_empty_pull() {
-        return StatusCode::NO_CONTENT.into_response();
+        return empty_answer(outcome);
     }
     (
         if receipt["outcome"] == "resource-refused" {
@@ -741,9 +847,14 @@ pub(super) fn selection_receipt_response(
             StatusCode::CREATED
         },
         [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::Extension(outcome),
         receipt.into_json(),
     )
         .into_response()
+}
+
+fn empty_answer(outcome: PullEnd) -> Response {
+    (StatusCode::NO_CONTENT, axum::Extension(outcome)).into_response()
 }
 
 #[allow(
@@ -937,13 +1048,32 @@ pub(super) async fn effective_stations<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     reg: &Arc<dyn StationRegistry>,
 ) -> Result<Vec<StationSpec>, Response> {
+    station_listing(state, reg).await.map(|(rows, _)| rows)
+}
+
+// Keep the fallback beside the list. The station row is an authored
+// declaration and is also read by clients that reject new row fields.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum DefaultAdmission {
+    Active { kind: &'static str, version: i32 },
+    Absent,
+    Unavailable,
+}
+
+async fn station_listing<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    reg: &Arc<dyn StationRegistry>,
+) -> Result<(Vec<StationSpec>, DefaultAdmission), Response> {
+    use crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+
     let authored = reg.list_active().await.map_err(station_err_response)?;
 
     // No workflow registry wired: the same explicit seam every other
     // optional adapter keeps. There are no protocols to project from,
     // so the authored rows ARE the registry — not a degraded view of it.
     let Some(kinds) = state.kind_registry.as_ref() else {
-        return Ok(authored);
+        return Ok((authored, DefaultAdmission::Unavailable));
     };
     let workflows = kinds.list_active(None).await.map_err(|e| {
         (
@@ -953,12 +1083,20 @@ pub(super) async fn effective_stations<R: JobsRepository, B: EventBus>(
             .into_response()
     })?;
 
+    let default_admission =
+        crate::stations::active_admission_workflow(DEFAULT_ADMISSION_WORKFLOW, &workflows).map_or(
+            DefaultAdmission::Absent,
+            |workflow| DefaultAdmission::Active {
+                kind: DEFAULT_ADMISSION_WORKFLOW,
+                version: workflow.version,
+            },
+        );
     let names: Vec<String> = authored.iter().map(|s| s.name.clone()).collect();
     let now = boss_clock_client::now_from(&state.clock).await;
     let mut all = authored;
     all.extend(derived_stations(&workflows, &names, now));
     all.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(all)
+    Ok((all, default_admission))
 }
 
 /// One station by name, resolved the way EVERY reader of a station
@@ -995,6 +1133,13 @@ pub(super) async fn station_by_name<R: JobsRepository, B: EventBus>(
 /// station read shares ([`readable_predicate`]: a caller who may read
 /// no packets is refused, not shown an empty registry).
 ///
+/// The envelope's `default_admission` names the active fallback for a
+/// station identified by the tree with no declared `admits_with`
+/// (631e65d8). A draft leaves it absent, and an unwired workflow registry
+/// leaves it unavailable. A configured registry that fails to read still
+/// fails the request. This field does not decide whether a hand-off is
+/// allowed.
+///
 /// `?under=<id or name>` is THE TREE READ (T2+T5 of design 4b27a65a,
 /// backlog 3f58c823): see [`station_tree_read`].
 pub(super) async fn list_stations<R: JobsRepository + 'static, B: EventBus + 'static>(
@@ -1009,12 +1154,17 @@ pub(super) async fn list_stations<R: JobsRepository + 'static, B: EventBus + 'st
     if let Err(r) = readable_predicate(&state, &user).await {
         return r;
     }
-    match effective_stations(&state, reg).await {
-        Ok(rows) => match query.under {
-            Some(under) => station_tree_read(&state, &user, &rows, &under).await,
+    match station_listing(&state, reg).await {
+        Ok((rows, default_admission)) => match query.under {
+            Some(under) => station_tree_read(&state, &user, &rows, &under, default_admission).await,
             None => {
                 let total = rows.len();
-                Json(serde_json::json!({ "data": rows, "total": total })).into_response()
+                Json(serde_json::json!({
+                    "data": rows,
+                    "total": total,
+                    "default_admission": default_admission,
+                }))
+                .into_response()
             }
         },
         Err(r) => r,
@@ -1047,6 +1197,7 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
     user: &boss_policy_client::User,
     rows: &[StationSpec],
     under: &str,
+    default_admission: DefaultAdmission,
 ) -> Response {
     // A station's machines are the automation rows that name it (backlog
     // 096a4354). A registry this read cannot reach is a named gap, and
@@ -1147,6 +1298,7 @@ async fn station_tree_read<R: JobsRepository + 'static, B: EventBus + 'static>(
         "machines_unavailable": machines_unavailable,
         "hosts_without_pool": hosts_without_pool,
         "outside_tree": outside_tree,
+        "default_admission": default_admission,
     }))
     .into_response()
 }
@@ -1545,7 +1697,7 @@ async fn open_runs<R: JobsRepository, B: EventBus>(
 }
 
 /// Every held car of `packets` the yard reads owed a repair
-/// ([`crate::yard::held_car_owed`] on the run its review step names), for
+/// ([`crate::yard::held_car_owed`] on the run whose verdict stands), for
 /// the feeds to name beside their count, never in it (backlogs f70c4726,
 /// 6e5570d0): whole, or why it was not. A reviewer run the record does not
 /// hold makes the list unread, never a car not owed.
@@ -1564,7 +1716,7 @@ async fn owed_repairs<R: JobsRepository, B: EventBus>(
         })
         .filter_map(|car| match car {
             Ok(car) if crate::car_release::held_review(&car).is_some() => {
-                let run = crate::car_release::dispatched_reviewer(&car).and_then(parse_job_id)?;
+                let run = crate::car_release::reviewer_of_record(&car).and_then(parse_job_id)?;
                 Some(Ok((car, run)))
             }
             Ok(_) => None,
@@ -1585,30 +1737,35 @@ async fn owed_repairs<R: JobsRepository, B: EventBus>(
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<_, _>>()?;
-    held.iter()
-        .filter_map(|(car, run)| {
-            let car_id = car.get("id").and_then(serde_json::Value::as_str)?;
-            let Some(run) = runs.get(&run.to_string()) else {
-                return Some(Err(format!(
-                    "car {car_id}: its reviewer run {run} is not in the record"
-                )));
-            };
-            (crate::yard::held_car_owed(car, run) == Some(crate::yard::HeldCarOwed::Repair)).then(
-                || {
-                    let text = |key: &str| {
-                        car.pointer(&format!("/metadata/{key}"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    };
-                    Ok(crate::station_feed::OwedRepair {
-                        car: car_id.to_string(),
-                        item: crate::car::build_packet(car).map(str::to_string),
-                        branch: text("branch"),
-                    })
-                },
-            )
-        })
-        .collect()
+    let mut owed = Vec::new();
+    for (car, run) in &held {
+        let Some(car_id) = car.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let of_record = runs
+            .get(&run.to_string())
+            .ok_or_else(|| format!("car {car_id}: its reviewer run {run} is not in the record"))?;
+        // This caller reads every packet ([`whole`]), so every run of the
+        // car's review is readable. Only a run that ended without a verdict
+        // costs the history read (backlog 44e257f0).
+        let standing =
+            super::release::standing_review_run(state.jobs.as_ref(), car, of_record, |_, _| true)
+                .await
+                .map_err(|e| format!("car {car_id}: its review history: {e:#}"))?;
+        if crate::yard::held_car_owed(car, Some(&standing))
+            == Some(crate::yard::HeldCarOwed::Repair)
+        {
+            owed.push(crate::station_feed::OwedRepair {
+                car: car_id.to_string(),
+                item: crate::car::build_packet(car).map(str::to_string),
+                branch: car
+                    .pointer("/metadata/branch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    Ok(owed)
 }
 
 /// The window `GET /api/stations/flow` counts over when the caller
@@ -2064,19 +2221,35 @@ pub(super) async fn at_station<R: JobsRepository, B: EventBus>(
     ))
 }
 
-/// `GET /api/stations/{name}/queue` — the station's evaluated,
+/// What a queue read may ask. Any other parameter is refused: `limit` was
+/// ignored in silence until backlog 527fd56d, so a read for one row was
+/// answered with all 1713 of the build station's, 8.7 MB.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QueueQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/stations/{name}/queue?limit=N` — the station's evaluated,
 /// ordered queue: derived membership (the predicate, bound to the
 /// caller, over their policy-scoped packets), data-declared
 /// discipline, and the complete membership count in the envelope.
+/// `limit` keeps the first N members and what is said of them; `total`
+/// is the whole count either way. The dock's `release_phase` rows are
+/// not members, so a limit does not cut them.
 pub(super) async fn station_queue<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
     Path(name): Path<String>,
+    Query(query): Query<QueueQuery>,
 ) -> Response {
-    let read = match evaluate_queue(&state, &user, &name).await {
+    let mut read = match evaluate_queue(&state, &user, &name).await {
         Ok(read) => read,
         Err(r) => return r,
     };
+    if let Some(limit) = query.limit {
+        read.queue.keep_first(limit);
+    }
     let role_steps = role_queue_steps(&read.spec, &read.queue, &read.steps, &state.step_registry);
     let held_for_resources = held_steps(&read.queue, &read.steps);
     let aboard = aboard_members(&read.queue);
@@ -2210,32 +2383,33 @@ async fn evaluate_queue<R: JobsRepository + 'static, B: EventBus + 'static>(
     } else {
         BTreeMap::new()
     };
-    let mut packets = Vec::with_capacity(jobs.len());
+    let population = if needs_steps {
+        // Read steps for every scoped candidate in one batch. Membership
+        // still needs the whole population, even when the caller asks
+        // for a short head. A failed step read refuses the whole queue
+        // (c11e9d3c).
+        super::yard::rows_with_steps(state.jobs.as_ref(), jobs)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "cannot evaluate station {name} — candidate packet steps unreadable: {e}"
+                    ),
+                )
+                    .into_response()
+            })?
+    } else {
+        jobs.into_iter().map(|job| (job, Vec::new())).collect()
+    };
+    let mut packets = Vec::with_capacity(population.len());
     // The steps AS RECORDED, for a lens that draws them: the resolution
     // decides membership, it is never shown as what the packet holds.
     let mut recorded: BTreeMap<String, Vec<boss_core::job::Step>> = BTreeMap::new();
     let mut protocols = BTreeMap::new();
     let mut release_phase = Vec::new();
-    for job in jobs {
+    for (job, steps) in population {
         let steps = if needs_steps {
-            // A failed read is NOT an empty step list. Taken as one
-            // (`unwrap_or_default()`, until 2026-09-23), the step clause
-            // could not match, so the packet silently left the queue and
-            // the 200 reported one member fewer (backlog c11e9d3c). The
-            // whole answer fails instead, naming the packet.
-            let steps = match state.jobs.list_steps(&job.id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!(
-                            "cannot evaluate station {name} — steps of packet {} unreadable: {e}",
-                            job.id
-                        ),
-                    )
-                        .into_response());
-                }
-            };
             if name == "loading-dock"
                 && let Some(row) = crate::yard::dock_release_row_for(&spec.predicate, &job, &steps)
             {
@@ -2245,7 +2419,7 @@ async fn evaluate_queue<R: JobsRepository + 'static, B: EventBus + 'static>(
             recorded.insert(job.id.to_string(), steps);
             resolved
         } else {
-            Vec::new()
+            steps
         };
         // The claim door asks this same function (1e7f5372).
         if at_station(state, &spec, inside.as_ref(), &job, &steps, &mut protocols).await? {
@@ -2418,7 +2592,10 @@ pub(super) async fn create_station<R: JobsRepository + 'static, B: EventBus + 's
     if let Err(r) = station_policy_check(&state, &user, controls::CREATE_WORKFLOW).await {
         return r;
     }
-    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
+    let Some(actor) = user.ambient_actor() else {
+        return (StatusCode::FORBIDDEN, "station drafts require an author").into_response();
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
     match reg.create_draft(spec, &actor, now).await {
         Ok(stored) => (StatusCode::CREATED, Json(stored)).into_response(),
         Err(e) => station_err_response(e),
@@ -2438,7 +2615,7 @@ pub(super) async fn stage_station_routing_draft<
     Json(draft): Json<StationRouteSet>,
 ) -> Response {
     let actor = match routing_admin_seat(&state, user, estate.is_some(), "routing drafts").await {
-        Ok(actor) => actor,
+        Ok((actor, _)) => actor,
         Err(response) => return response,
     };
     let reg = match stations_or_503(&state) {
@@ -2454,15 +2631,16 @@ pub(super) async fn stage_station_routing_draft<
     }
 }
 
-/// The canonical actor of a registered platform-admin seat over verified
-/// estate ingress with unrestricted workflow update. The caller's asserted
+/// The canonical actor, and the user its registry row makes it, of a
+/// registered platform-admin seat over verified estate ingress with
+/// unrestricted workflow update. The caller's asserted
 /// role never counts: the seat's role is read from the current registry.
 async fn routing_admin_seat<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &JobsApiState<R, B>,
     user: boss_policy_client::User,
     verified_estate: bool,
     what: &str,
-) -> Result<boss_core::actor::ActorId, Response> {
+) -> Result<(boss_core::actor::ActorId, boss_policy_client::User), Response> {
     use boss_core::actor::ActorId;
     use boss_core::role_of_record::RoleLookupError;
     use boss_core::roles::PLATFORM_ADMIN_ROLE;
@@ -2521,7 +2699,7 @@ async fn routing_admin_seat<R: JobsRepository + 'static, B: EventBus + 'static>(
     match state.policy.ask(&user, controls::UPDATE_WORKFLOW).await {
         Ok(Decision::Allow {
             scope: boss_policy_client::Scope::All,
-        }) => Ok(actor),
+        }) => Ok((actor, user)),
         Ok(Decision::Allow { .. }) => refuse(
             StatusCode::FORBIDDEN,
             format!("{what} require unrestricted workflow update"),
@@ -2548,9 +2726,10 @@ pub(super) async fn publish_station_routing<R: JobsRepository + 'static, B: Even
     Path((parent, version)): Path<(String, i32)>,
     Json(body): Json<PublishStationRouting>,
 ) -> Response {
-    let actor =
+    // `reader` carries the registry's role, never the one the caller asserted.
+    let (actor, reader) =
         match routing_admin_seat(&state, user, estate.is_some(), "routing publications").await {
-            Ok(actor) => actor,
+            Ok(seat) => seat,
             Err(response) => return response,
         };
     let reg = match stations_or_503(&state) {
@@ -2565,7 +2744,7 @@ pub(super) async fn publish_station_routing<R: JobsRepository + 'static, B: Even
         Ok(event_id) => Json(serde_json::json!({
             "state": "live",
             "event_id": event_id,
-            "standing_without_route": standing_without_route(&state, &parent).await,
+            "standing_without_route": standing_without_route(&state, &reader, &parent).await,
         }))
         .into_response(),
         Err(error) => station_err_response(error),
@@ -2577,11 +2756,34 @@ pub(super) async fn publish_station_routing<R: JobsRepository + 'static, B: Even
 /// points 3 and 4): the publication moved none of them, so the publisher
 /// is told which. Read after the set is live, so a failed read cannot
 /// take the publication back; it says the set is live and the read
-/// failed, never that nobody stands there.
+/// failed, never that nobody stands there. Publishing routes is not
+/// reading packets: the names go only to a caller who may read every
+/// packet, and anyone else is told they were withheld (e8ff389d).
 async fn standing_without_route<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &JobsApiState<R, B>,
+    reader: &boss_policy_client::User,
     parent: &str,
 ) -> serde_json::Value {
+    let whole = match state.policy.scope_of(reader, controls::READ_JOB).await {
+        Ok(predicate) => JobScope::from_predicate(reader, &predicate) == JobScope::All,
+        Err(error) => {
+            return serde_json::json!({
+                "read_failed": format!(
+                    "the route set is live; what {} may read was not answered: {error}",
+                    reader.id
+                ),
+            });
+        }
+    };
+    if !whole {
+        return serde_json::json!({
+            "withheld": format!(
+                "the route set is live; {} may not read every packet, so who stands at \
+                 `{parent}` is not named here",
+                reader.id
+            ),
+        });
+    }
     match state.jobs.standing_without_route(parent).await {
         Ok(standing) => serde_json::to_value(standing).unwrap_or_else(|error| {
             serde_json::json!({"read_failed": format!("could not render the read: {error}")})
@@ -2692,6 +2894,7 @@ pub(super) async fn release_station_routing_publication<
     if let Err(response) = station_policy_check(&state, &user, controls::UPDATE_WORKFLOW).await {
         return response;
     }
+    let reader = user.clone();
     let Some(actor) = user.ambient_actor() else {
         return (StatusCode::FORBIDDEN, "routing releases need a named actor").into_response();
     };
@@ -2719,7 +2922,7 @@ pub(super) async fn release_station_routing_publication<
             "state": "live",
             "event_id": event_id,
             "released_by": released_by,
-            "standing_without_route": standing_without_route(&state, &parent).await,
+            "standing_without_route": standing_without_route(&state, &reader, &parent).await,
         }))
         .into_response(),
         Ok(RoutingRelease::NotApproved(why)) => (
@@ -2737,12 +2940,14 @@ pub(super) async fn release_station_routing_publication<
 }
 
 /// `POST /api/stations/_validate` — author-time dry run. Lints a spec
-/// WITHOUT persisting, calling the same `stations::gate_publish` the
-/// publish path enforces, so an editor showing "no problems"
-/// publishes cleanly and a refused publish shows the same list.
+/// without persisting, using the same row viability check as publication.
 ///
-/// Always 200: lint failures are data, not an HTTP error. The 422 on
-/// publish and this 200 carry the same body.
+/// The 200 carries the row problems a publish would answer with a 422.
+/// A viable draft declaring a station id also gets an advisory
+/// `tree_preview` from current station and pool registry reads: the tree
+/// failures this row would ADD, which are the ones publish refuses (review
+/// aee80c64, A1). A failure already standing is not this row's. The
+/// writer checks row viability on the draft present in its transaction.
 pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2777,7 +2982,36 @@ pub(super) async fn validate_station<R: JobsRepository + 'static, B: EventBus + 
             Err(e) => return station_err_response(e),
         }
     }
-    (StatusCode::OK, Json(lint_result_json(&problems))).into_response()
+    let mut body = lint_result_json(&problems);
+    if problems.is_empty() && spec.id.is_some() {
+        body["tree_preview"] = station_tree_preview(&state, &user, &spec, &active).await;
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn station_tree_preview<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    spec: &StationSpec,
+    active: &[StationSpec],
+) -> serde_json::Value {
+    for control in [controls::READ_WORKFLOW, controls::READ_POOL] {
+        if station_policy_check(state, user, control).await.is_err() {
+            return serde_json::json!({
+                "ok": null,
+                "unavailable": "station tree preview requires read access to the active station and pool registries",
+            });
+        }
+    }
+    let Ok(pools) = state.jobs.active_resource_pools().await else {
+        return serde_json::json!({
+            "ok": null,
+            "unavailable": "the active pool registry could not be read",
+        });
+    };
+    let after = crate::stations::stations_after_publish(spec, active);
+    let problems = crate::station_tree::added_failures(active, &after, &pools);
+    serde_json::json!({"ok": problems.is_empty(), "problems": problems})
 }
 
 /// `GET /api/stations/{name}/versions` — every version of one name,
@@ -2840,20 +3074,48 @@ pub(super) async fn get_station_version<R: JobsRepository + 'static, B: EventBus
     }
 }
 
-/// `POST /api/stations/{name}/publish` — promote the latest draft to
-/// ACTIVE, retiring the incumbent.
+/// The tree check the seed, the pools door and the dry run's preview run,
+/// asked of a publish or a retirement under its own write locks (backlog
+/// 2e49ef93), with the pools that stand there: it answers for the failures
+/// it adds and for no other. A pool that names the station leaving
+/// ([`crate::pools::validate_pool_stations`]) is one of them.
+fn tree_judge(
+    before: &[StationSpec],
+    after: &[StationSpec],
+    pools: &[crate::pools::PoolSpec],
+) -> Result<(), String> {
+    let mut added = crate::station_tree::added_failures(before, after, pools);
+    let standing = crate::pools::validate_pool_stations(pools, before);
+    added.extend(
+        crate::pools::validate_pool_stations(pools, after)
+            .into_iter()
+            .filter(|failure| !standing.contains(failure)),
+    );
+    if added.is_empty() {
+        Ok(())
+    } else {
+        Err(added.join("; "))
+    }
+}
+
+/// `POST /api/stations/{name}/versions/{version}/publish` — promote the
+/// authenticated author's own draft, the newest version of the name, to
+/// ACTIVE, retiring the incumbent. THE ONE STATION PUBLISH ROUTE (backlog
+/// 2e49ef93): the latest-draft route beside it promoted whatever draft was
+/// newest and let protected fields change.
 ///
-/// The viability gate (`stations::gate_publish`: the row's lint, its
-/// edges against the active rows and its automaton against the
-/// automations registry) runs inside `StationRegistry::publish`,
-/// against the draft row the transaction actually promotes — not against
-/// a copy re-read here, which could race a concurrent author. An
-/// unviable draft comes back as `StationError::Unviable` and leaves as
-/// 422 + the problem list.
-pub(super) async fn publish_station<R: JobsRepository + 'static, B: EventBus + 'static>(
+/// Every guard runs inside the write, against the draft row the
+/// transaction actually promotes — not against a copy re-read here, which
+/// could race a concurrent author. A changed protected field and a row
+/// the viability gate refuses (`stations::gate_publish`: the row's lint,
+/// its edges against the active rows and its automaton against the
+/// automations registry) leave as 422 + the problem list. The station
+/// tree is judged in the same write ([`tree_judge`]), and a draft that
+/// breaks it leaves as 409, as another author's draft does.
+pub(super) async fn publish_station_version<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
-    Path(name): Path<String>,
+    Path((name, version)): Path<(String, i32)>,
 ) -> Response {
     let reg = match stations_or_503(&state) {
         Ok(r) => r,
@@ -2862,15 +3124,27 @@ pub(super) async fn publish_station<R: JobsRepository + 'static, B: EventBus + '
     if let Err(r) = station_policy_check(&state, &user, controls::UPDATE_WORKFLOW).await {
         return r;
     }
-    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    match reg.publish(&name, &actor, now).await {
+    let Some(actor) = user.ambient_actor() else {
+        return (
+            StatusCode::FORBIDDEN,
+            "station publication requires an author",
+        )
+            .into_response();
+    };
+    let now = boss_clock_client::now_from(&state.clock).await;
+    match reg
+        .publish_draft_judged(&name, version, &actor, now, &tree_judge)
+        .await
+    {
         Ok(spec) => Json(spec).into_response(),
         Err(e) => station_err_response(e),
     }
 }
 
 /// `POST /api/stations/{name}/retire` — close the station. Idempotent:
-/// retiring an already-retired name is a 204 that records nothing.
+/// retiring an already-retired name is a 204 that records nothing. A
+/// station the tree still stands on, a child's parent or the station a pool
+/// names, leaves as 409 and keeps its row ([`tree_judge`]).
 pub(super) async fn retire_station<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2884,7 +3158,7 @@ pub(super) async fn retire_station<R: JobsRepository + 'static, B: EventBus + 's
         return r;
     }
     let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    match reg.retire(&name, &actor, now).await {
+    match reg.retire_judged(&name, &actor, now, &tree_judge).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => station_err_response(e),
     }

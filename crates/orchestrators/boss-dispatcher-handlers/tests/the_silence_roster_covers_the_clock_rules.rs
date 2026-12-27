@@ -313,15 +313,6 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          healthy reading. Its request is metadata on the item and a released step returns to its queue.",
     ),
     (
-        "untriaged-backlog-is-nominated-to-its-seat-hourly",
-        "runs `jobs.nominate_untriaged_batch`, which nominates the oldest backlog items whose \
-         triage step is ready and held by nobody to the one agent seated at the backlog's \
-         owning station, topping that seat's held triage steps up to the declared batch \
-         (backlog 69461314). It opens no packet: it writes an assignee on existing steps, and \
-         an hour with the seat's batch full or no item untriaged writes NOTHING, which is the \
-         healthy reading.",
-    ),
-    (
         "ready-folds-are-offered-as-one-batch-hourly",
         "runs `jobs.offer_ready_batch`, which nominates up to ten ready design folds to the \
          seat that holds the folding station's work, when five are ready or the oldest has \
@@ -492,6 +483,15 @@ const SPAWNS_NOTHING_ON_PURPOSE: &[(&str, &str)] = &[
          On an hour with no such car it produces NOTHING, and that zero is the healthy \
          reading; what it files is an alarm keyed by car, not a packet of a kind a sweep could \
          count. It is itself the watch on a repair no event reports as missing.",
+    ),
+    (
+        "a-superseded-changes-alarm-is-retired",
+        "runs `jobs.changes_alarm_retirement` over alarms opened by the repair watch \
+         (backlog 0ad0a353). It records a stale disposition for an existing alarm when \
+         its car has a different held head, a later release, or a merged or abandoned \
+         terminal. It opens no packet, and a healthy tick can retire zero alarms. \
+         Counting backlog items measures filings by the repair watch without measuring \
+         whether the retirement rule ran.",
     ),
     (
         "work-session-ends-when-silent",

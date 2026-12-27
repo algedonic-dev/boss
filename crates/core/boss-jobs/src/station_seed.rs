@@ -296,11 +296,7 @@ async fn publish_pair(
                     .clone()
             })
             .collect();
-        let standing = crate::station_tree::validate_station_tree(&before, pools);
-        let added: Vec<String> = crate::station_tree::validate_station_tree(proposed, pools)
-            .into_iter()
-            .filter(|failure| !standing.contains(failure))
-            .collect();
+        let added = crate::station_tree::added_failures(&before, proposed, pools);
         if added.is_empty() {
             Ok(())
         } else {

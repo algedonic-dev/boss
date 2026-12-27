@@ -319,7 +319,7 @@ impl Handler for JobsHeldReviewAgeWatch {
             "title": "HELD REVIEW BACKLOG: the oldest pre-board review is past its age bound",
             "subject": {"subject_kind": "custom", "id": station},
             "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
-            "priority": "urgent",
+            "priority": "critical",
             "status": "open",
             "tags": [],
             "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -445,6 +445,40 @@ mod tests {
         let sent = stub.sent();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1["metadata"]["car"], "freed");
+    }
+
+    /// A car held again after its release waits for a fresh review, so its
+    /// wait has an age (backlog 8493ca22). `named` in the test above is the
+    /// same car before any release was given, and is not counted.
+    #[tokio::test]
+    async fn a_car_held_again_after_its_release_is_counted_as_waiting() {
+        let stub = listing_stub::serve(vec![
+            (
+                OPEN,
+                listing(vec![packet(
+                    "reheld",
+                    "ready",
+                    json!({
+                "hold": true, "hold_sha": "h", "agent_run": "gave-it",
+                "release": {"sha": "h", "review": "gave-it"}}),
+                )]),
+            ),
+            (
+                QUEUE_AGE,
+                listing(vec![age("reheld", "ready", "2026-11-23T06:00:00Z")]),
+            ),
+            (
+                "/api/jobs/gave-it",
+                json!({"id": "gave-it", "kind": "agent-run", "metadata": {
+                "review": {"car": "reheld", "reviewed_sha": "h", "verdict": "release"}}}),
+            ),
+            (ALARMS, listing(vec![])),
+        ])
+        .await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1["metadata"]["car"], "reheld");
     }
 
     #[tokio::test]
@@ -575,7 +609,7 @@ mod tests {
         assert_eq!(sent[0].1["recovered_by"], HANDLER);
         assert_eq!(sent[0].1["held_days"], 7);
         assert_eq!(sent[1].0, "PUT /api/jobs/already-open/priority");
-        assert_eq!(sent[1].1["priority"], "scheduled");
+        assert_eq!(sent[1].1["priority"], 100);
     }
 
     /// An alarm already told it recovered, inside its window, is not

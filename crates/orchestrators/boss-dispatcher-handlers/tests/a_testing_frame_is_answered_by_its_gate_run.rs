@@ -179,30 +179,57 @@ impl Floor {
     }
 
     /// Answer the frame's duties through the step doors, in order: each
-    /// must be ready when its turn comes.
+    /// must be ready when its turn comes, or answered already, by its row
+    /// or this change's own earlier visit, with the same word.
     async fn intake(&self, car: JobId, answers: &[(&str, Value)]) {
         for (duty, fields) in answers {
             let step = self.newest(car, duty).await;
+            if step.status == StepStatus::Completed {
+                assert_eq!(
+                    step.metadata["disposition"], fields["disposition"],
+                    "{duty}"
+                );
+                continue;
+            }
             assert_eq!(step.status, StepStatus::Ready, "{duty}");
             self.complete(car, step.id, Some(fields)).await;
         }
     }
 
+    /// Merge `fields` into the packet's own metadata, through its door.
+    async fn mark(&self, car: JobId, fields: &Value) {
+        let answer = reqwest::Client::new()
+            .patch(format!("{}/api/jobs/{car}/metadata", self.base))
+            .header("x-boss-user", ANALYST)
+            .json(fields)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+    }
+
     /// The step doors as an analyst uses them: evidence, then status.
     async fn complete(&self, car: JobId, step: StepId, fields: Option<&Value>) {
-        let path = format!("{}/api/jobs/{car}/steps/{step}", self.base);
-        let http = reqwest::Client::new();
-        let done = json!({"status": "completed"});
-        let writes = [
-            fields.map(|f| http.patch(format!("{path}/metadata")).json(f)),
-            Some(http.put(&path).json(&done)),
-        ];
-        for write in writes.into_iter().flatten() {
-            let answer = write.header("x-boss-user", ANALYST).send().await.unwrap();
-            let status = answer.status();
-            let said = answer.text().await.unwrap();
-            assert!(status.is_success(), "{status}: {said}");
+        if let Some(fields) = fields {
+            self.write(car, step, fields).await;
         }
+        let path = format!("{}/api/jobs/{car}/steps/{step}", self.base);
+        let done = json!({"status": "completed"});
+        self.sent(reqwest::Client::new().put(path).json(&done))
+            .await;
+    }
+
+    async fn write(&self, car: JobId, step: StepId, fields: &Value) {
+        let path = format!("{}/api/jobs/{car}/steps/{step}/metadata", self.base);
+        self.sent(reqwest::Client::new().patch(path).json(fields))
+            .await;
+    }
+
+    async fn sent(&self, write: reqwest::RequestBuilder) {
+        let answer = write.header("x-boss-user", ANALYST).send().await.unwrap();
+        let status = answer.status();
+        let said = answer.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {said}");
     }
 
     /// The newest step of the packet with this name.
@@ -577,29 +604,43 @@ async fn a_verdict_that_is_not_the_changes_own_answers_nothing() {
 /// on the step it was copied to, and the parent routes the same `refused`
 /// it always did. No gate starts at any point of it, and the repair is
 /// tested on its next visit with nothing left of the first.
+///
+/// A car's kind declares no tags, so it lacks none and BOSS records that
+/// duty itself. A backlog item's does, and a judge may still stop one there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
     let f = floor().await;
     let found = |disposition: &str| json!({"disposition": disposition, "evidence": "read"});
     let elsewhere = json!({"disposition": "not-here", "reason": "no branch"});
-    let mut visits = 0;
     let car = f.car_under_test().await;
-    let first = f.launch(car, BRANCH, H1).await;
-    f.record(first, "lost", &json!("node bounced")).await;
-    f.deliver(first).await.unwrap();
-    f.settle(car).await.unwrap();
+    let tagged = f.under_test("backlog-item").await;
+    for (packet, stated) in [(car, true), (tagged, false)] {
+        let first = f.launch(packet, BRANCH, H1).await;
+        f.record(first, "lost", &json!("node bounced")).await;
+        f.deliver(first).await.unwrap();
+        f.settle(packet).await.unwrap();
+        let tags = f.newest(packet, "check-priority-and-tags").await;
+        let by_boss = tags.completed_by == Some(ActorId::automation("jobs"));
+        assert_eq!(by_boss, stated, "{:?}", tags.metadata);
+    }
 
-    for (stopped, answer, word) in [
-        (Some(0), elsewhere, "return"),
-        (Some(1), found("duplicate"), "return"),
-        (Some(2), found("missing"), "return"),
-        // Returned though every duty before it passed.
-        (None, json!({}), "return"),
+    for (visit, (car, stopped, answer, word)) in [
+        (car, Some(0), elsewhere, "return"),
+        (car, Some(1), found("duplicate"), "return"),
+        (tagged, Some(2), found("missing"), "return"),
+        // Returned though every duty before it passed: the reason is on the
+        // step before BOSS could record the admission.
+        (car, None, json!({}), "return"),
         // The duty that stopped it decides, whichever word follows.
-        (Some(1), found("duplicate"), "admit"),
-    ] {
-        visits += 1;
-        let why = format!("visit {visits}: not tested here");
+        (car, Some(1), found("duplicate"), "admit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = f.outcomes(car).await.len();
+        let why = format!("visit {visit}: not tested here");
+        // Another change each time, so no duty keeps its earlier answer.
+        f.mark(car, &json!({"area": why})).await;
         f.push_frame(car).await;
         let launch = async |when: &str| {
             let served = f.served(car).await;
@@ -609,13 +650,16 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
         launch("before any duty").await;
         let mut answers = admitted();
         answers.pop();
+        let decided = json!({"disposition": word, "reason": why});
         if let Some(at) = stopped {
             answers.truncate(at + 1);
             answers[at].1 = answer;
+        } else {
+            let last = f.newest(car, "record-return").await;
+            f.write(car, last.id, &decided).await;
         }
         f.intake(car, &answers).await;
         launch("before the decision is recorded").await;
-        let decided = json!({"disposition": word, "reason": why});
         f.intake(car, &[("record-return", decided)]).await;
 
         let intake = f.newest(car, "record-return").await;
@@ -650,7 +694,7 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
         assert_eq!(done.0, 1, "its completion is recorded once");
 
         f.settle(car).await.unwrap();
-        assert_eq!(f.outcomes(car).await.len(), visits + 1);
+        assert_eq!(f.outcomes(car).await.len(), before + 1);
         assert_eq!(f.outcomes(car).await.last().unwrap(), "refused");
         assert_eq!(f.held(car).await, json!({"reason": why}));
         // The return delivered again returns nothing again.
@@ -658,7 +702,7 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
         let terminal = f.newest(car, "refused").await;
         f.complete(car, terminal.id, None).await;
         assert_eq!(f.served(car).await["metadata"], stands["metadata"]);
-        assert_eq!(f.outcomes(car).await.len(), visits + 1);
+        assert_eq!(f.outcomes(car).await.len(), before + 1);
     }
 
     f.admit(car).await;
@@ -689,7 +733,10 @@ async fn an_admitted_changes_intake_reason_never_reaches_the_packet() {
         answered.metadata.get("intake_return"),
         unjudged.metadata.get("intake_return")
     );
-    assert_ne!(answered.metadata["reason"], "every duty passed");
+    let admitted = f.newest(car, "record-return").await;
+    assert_eq!(admitted.metadata["disposition"], "admit");
+    assert!(admitted.metadata["reason"].is_string());
+    assert_ne!(answered.metadata["reason"], admitted.metadata["reason"]);
     f.settle(car).await.unwrap();
     assert_eq!(f.outcomes(car).await, ["lost"]);
 }

@@ -483,7 +483,7 @@ pub fn alarm_body(sensor: &SensorRow, alarm: &Alarm, owner: &str) -> Json {
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -1577,7 +1577,7 @@ mod tests {
             "sensor_unreadable:stripe-sponsorships"
         );
         assert_eq!(b["metadata"]["area"], "estate");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert!(
             b["metadata"]["detail"]
                 .as_str()
@@ -2788,7 +2788,7 @@ mod tests {
         );
         assert_eq!(b["metadata"]["external_id"], "ch_1");
         assert_eq!(b["metadata"]["opens_kind"], "receive-a-sponsorship");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         let reason = b["metadata"]["reason"].as_str().unwrap();
         assert!(reason.contains("400"), "{reason}");
         assert!(

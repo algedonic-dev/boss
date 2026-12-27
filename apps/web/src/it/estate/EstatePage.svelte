@@ -98,7 +98,7 @@
   {/each}
 {/snippet}
 
-<div class="estate-root">
+<div class="theme-exec estate-root">
   <PageHeader
     eyebrow="IT · Hardware"
     title="The estate"
@@ -556,7 +556,6 @@
 </div>
 
 <style>
-  .estate-root { padding: 0 32px 32px; }
   .estate-section {
     font-family: var(--font-mono);
     font-size: 12px; letter-spacing: var(--ls-eyebrow);

@@ -45,9 +45,26 @@ through `boss_jobs::station_seed::seed_stations`:
 
 The refusal is the point: a file edited without a version bump would
 otherwise disagree silently with every deployment that already has
-the row. Live authoring (`POST /api/stations/{name}/publish`) is
-untouched — an operator's later version supersedes the file's, and the
-seed reports it rather than rewriting it.
+the row. Live authoring is untouched — an operator's later version
+supersedes the file's, and the seed reports it rather than rewriting it.
+
+**A feed limit or a queue order goes live without a car**:
+`boss station publish <name> --feed-limit 8 --over v12` (or
+`--discipline priority,age`, or `--no-feed-limit`), and
+`boss station revert <name> --to v12 --over v13` puts the prior values
+back as a new version. `--dry-run` checks and writes nothing. Every other
+field still changes by a car, in this directory. One route publishes a
+draft, `POST /api/stations/<name>/versions/<v>/publish`, for the draft's own
+author. It refuses a draft that moves a protected field of a live row (its
+place, who may claim there, and what it holds; the list is
+`checked_station_publish_incumbent` in `crates/core/boss-jobs/src/stations.rs`),
+judges the station tree inside the write, and refuses a failure the row adds. A new station's first
+version goes through it too; a retired station comes back only by a car.
+While a station has no feed limit, that route refuses every station that
+feeds it. A draft it refuses has spent its version number: the seed reports a
+bundle row at that number as superseded and skips it, so the next car takes a
+higher one. No limit is too high to publish: the count includes the
+station's own line, which no pool or bay bounds.
 
 Parsed by `boss_jobs::seed_loader::load_stations`, which runs every row
 through the same viability gate an API publish passes and refuses a
@@ -169,14 +186,22 @@ may hold at once, and each station whose work enters that feed declares
 station that feeds it plus the applicable part of its queue depth. For
 `gates`, this includes waiting and running car gates and excludes train
 and main gates. An owed repair enters the count when its builder run
-starts. Change the limit on the constraint's row with a version bump.
-Add a feeding station on its own row. The viability
+starts. Change the limit with `boss station publish` (above): it is live in
+minutes, with no car. Then bring the constraint's file level: the next car
+that edits it takes a version above the live newest and carries every live
+value, or it puts the old limit back when it lands. `boss orient` names a
+file that is behind its live row; nothing checks that a file which jumps
+ahead carries the live values.
+Add a feeding station on its own row, by a car. The viability
 lint refuses a limit below one or on an `actor` row, a feed named twice,
 and either field on a row with no `id`; the seed and the live publish
 door refuse a feed naming a station that is not active or declares no
 limit, and a station whose feeds lead back to itself
-(`validate_station_feeds`). They are capacity fields: they change by a
-car, and a tenant's row may carry neither. `GET /api/stations/load` serves
+(`validate_station_feeds`). Both are capacity fields, and a tenant's row may
+carry neither. Of the capacity fields only `feed_limit` changes by the verb.
+`feeds`, `bays`, `capacity`, `allocation`, `host_budgets` and `borrow_limit`
+still change only by a car, and the publish route refuses a draft that moves
+one on a live row. `GET /api/stations/load` serves
 each limited row's `feed` (the count, the limit, the room, and the runs and
 the depth it counted, or what could not be read) and `boss orient` prints
 it in one line (f8ae2894). An ordinary start has room only below the limit.
@@ -228,3 +253,14 @@ re-pull at once. `build` declares it (build.toml v9). The same number also
 sets when the pool runner asks again after the station refused its pull a
 resource: that many minutes after the refusal was judged (design cccd9440
 D1, item 6175feff), so tuning it for empty pulls moves both.
+
+**`gate_move_after_minutes`** is how long an accepted gate request may wait
+on a host with no free bay before it may move, once, to a host that has one
+(design ba7d80d1, backlog 7fe00359). A row that declares none moves nothing.
+`gates` declares none as of 2026-12-27, so the resident pass, which holds the
+move (`gate/reservation/host_move.rs` in `boss-cli`), makes none. The
+request's run, hold and park intent go with it. Its car does not follow yet,
+so a request whose car is already filed stays where it is. The
+viability lint refuses 0, more than a day (1440), and a row that is not
+`equipment`. It is protected: exact publication of a draft may not change
+it, so a declaration ships as this directory's row.

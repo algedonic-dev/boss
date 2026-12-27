@@ -266,12 +266,66 @@ A step of a station's own protocol, the frame a station admits with, may
 wait on two facts more than a packet's own steps can (backlog 4d416279).
 `job.returned.station` (an id) and `job.returned.outcome` are the last
 station to return into that frame, or the return its parent routed there.
-`job.unheld` is true while no open step of the packet carries a `hold`.
+`job.unheld` is true while no open step of the packet carries a `hold` or
+an operator's stop. A car that was held for a review, or whose protocol has
+a Release step, also needs a release recorded at its gated head: clearing
+the hold is not a release (backlog 9d7a6b57).
 All are absent, so false, in a packet's own protocol.
 A terminal that a parent's `return` route completes names the return it
 waits for: `outcome` markers are completed as soon as they are ready, so
 one that names only the parent's own steps would return the parent while
 its child still stands.
+
+A duty of a station's admission protocol can be answered from the
+packet's own record, so a change that visits several stations is not
+judged afresh at each (backlog 4d416279). Its row says what may be
+carried, in `metadata_defaults`:
+`answered_on_record = { judged_at, passes, while_same }`. `judged_at` is
+`any-station` for a question that reads the same wherever it is asked,
+and `this-station` for one about the station, which only its own earlier
+answer serves. `passes` lists the words of `disposition` that let the
+packet on. `while_same` lists JSON pointers into the packet (`/title`,
+`/metadata/branch`); the answer stands while each reads as it did when
+the judging frame was admitted. The jobs service copies the newest
+judgement and signs the step `automation:jobs`; under the same key the
+step then names the station, frame and step it came from, who decided and
+when. Anything else leaves the duty for a judge: no earlier answer, a
+word that did not pass, a corrected step, a packet that changed, or an
+earlier duty of this frame that now says otherwise. An answer carries only
+from a frame whose own protocol declared the same pointers, because that
+frame's admission is what recorded them. Four rows declare it, with one
+list of pointers: `make-a-change`, `test-a-change`, `develop-a-change` and
+`load-a-change`, the frames of engineering, gates, development and the
+loading dock (`the_line_asks_the_defaults_duties_once` holds them equal).
+Development's `consider-bundle` names one more, the gate receipt it judges
+a red by, so each new verdict asks it again.
+Gates and the dock take any station's word that a change stands alone, and
+judge a bundle themselves. No row carries `record-return`: each station
+admits for itself.
+
+A duty's row can also state the answer, where the frame's own record leaves
+only one: `answered_when = [{ when, answer }]` in `metadata_defaults`. The
+first `when` that holds is recorded with its `answer`, signed
+`automation:jobs`, and under the same key the step then names the predicate
+that held. `when` is written as a `ready_when` is, over the steps of this
+protocol, `job.returned` and `job.unheld`. It may not read `job.metadata`,
+which the packet's filer writes. It is no judgement: the step says
+`judged = false` beside the predicate, and no other frame carries it. State
+an answer only where the fact leaves no other. Where the procedure asks for
+a second fact, or the fact is absent, the duty waits for a judge. The same
+four rows declare it for a packet whose kind declares no tags and for an
+intake every duty passed; Development's also for a change its gate judged,
+and for a green one that needs no other. A `bundle` leaves the admission to
+a judge at every station, whatever an earlier one admitted, for such a change
+may have to become one car first. The dock's row
+does not say that a change belongs there: a held one may have reached main
+another way. A clean
+change is then judged five times on its way to a train
+(`a_first_green_is_judged_five_times_and_not_twenty`). What stopped a change
+is still a judge's to write. A frame keeps the version it was admitted
+under, so one that already stood is judged as before.
+Engineering's frame stands while the change goes round the other three on
+Engineering's routes. No route is live, so none of them admits a packet.
 
 Operations places a step an automation runs where that automation is
 provisioned (the first operations sweep of design c0ae096f, backlog

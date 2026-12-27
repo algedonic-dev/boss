@@ -154,7 +154,7 @@ pub(crate) fn assemble(
                         && s.id.is_some()
                         && (s.id.as_deref() == Some(name) || s.name == name)
                 })
-                .ok_or_else(|| storage(format!("station {name} is not an active tree row")))
+                .ok_or_else(|| JobsError::InvalidCapacityStation(name.to_owned()))
         })
         .transpose()?;
     if let Some(row) = selected {

@@ -51,15 +51,46 @@ fn behind_of(holds: &[&crate::car::EdgeHold], kind: &str) -> Vec<String> {
 
 /// The held cars counted by the brake that holds each, in a fixed order:
 /// "2 on an operator's hold, 1 on a red re-gate". Empty when none is
-/// held.
+/// held. A brake whose cars carry what each is owed says that too
+/// ([`held_by_owed`]): "21 on an operator's hold: 15 owed a re-review, 3
+/// owed a repair, 3 not judged".
 fn held_by_kind(held: &[crate::yard::HeldCar]) -> String {
     use crate::yard::CarHoldKind;
     [CarHoldKind::Operator, CarHoldKind::RegateRed]
         .into_iter()
         .filter_map(|kind| {
-            let n = held.iter().filter(|h| h.kind == kind).count();
-            (n > 0).then(|| format!("{n} {}", kind.label()))
+            let cars: Vec<&crate::yard::HeldCar> = held.iter().filter(|h| h.kind == kind).collect();
+            let n = cars.len();
+            (n > 0).then(|| match held_by_owed(&cars) {
+                owed if owed.is_empty() => format!("{n} {}", kind.label()),
+                owed => format!("{n} {}: {owed}", kind.label()),
+            })
         })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Held cars counted by what each is OWED ([`crate::yard::held_car_owed`],
+/// backlog 8493ca22), in [`crate::yard::HeldCarOwed::ALL`]'s order, and
+/// the cars no judgement reached counted as "not judged" — never folded
+/// into a class, since an unread run is not a car owed nothing. Empty
+/// when no car carries a judgement: the pure read-model, a red re-gate,
+/// or a caller who read none of them, which keeps the count it had.
+fn held_by_owed(cars: &[&crate::yard::HeldCar]) -> String {
+    let named: Vec<String> = crate::yard::HeldCarOwed::ALL
+        .into_iter()
+        .filter_map(|owed| {
+            let n = cars.iter().filter(|h| h.owed == Some(owed)).count();
+            (n > 0).then(|| format!("{n} {}", owed.label()))
+        })
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    let unjudged = cars.iter().filter(|h| h.owed.is_none()).count();
+    named
+        .into_iter()
+        .chain((unjudged > 0).then(|| format!("{unjudged} not judged")))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -597,6 +628,69 @@ mod tests {
         assert!(
             dock.why.contains(
                 "3 held — awaiting release (2 on an operator's hold, 1 on a red re-gate)"
+            ),
+            "{}",
+            dock.why
+        );
+    }
+
+    /// THE DOCK COUNTS ITS HELD CARS BY WHAT EACH IS OWED (backlog
+    /// 8493ca22). On 2026-11-27 the kpi read "21 cars cannot board (21 on
+    /// an operator's hold)" while 15 of them were owed a re-review and 3 a
+    /// repair, and every seat read the hold as "awaiting repair". Once the
+    /// map's read fills what each car is owed, the count says it, and a
+    /// car no judgement reached is counted as not judged, never as owed
+    /// nothing.
+    #[test]
+    fn the_dock_counts_its_held_cars_by_what_each_is_owed() {
+        use crate::yard::HeldCarOwed;
+        let operator_hold = |branch: &str| {
+            let (j, mut s) = parked(branch, json!({}));
+            s[0].metadata = json!({ "hold": "review required" });
+            (j, s)
+        };
+        let dock_cars: Vec<_> = ["fix/a", "fix/b", "fix/c", "fix/d", "fix/e"]
+            .into_iter()
+            .map(operator_hold)
+            .collect();
+        let mut status = build_status_for(
+            YardInputs {
+                dock_cars: &dock_cars,
+                now: Some(t(NOW)),
+                ..Default::default()
+            },
+            Reading::Read,
+            BoardingReadings::default(),
+        );
+        assert_eq!(status.held_cars.len(), 5, "the yard's own held lane");
+        for (held, owed) in status.held_cars.iter_mut().zip([
+            Some(HeldCarOwed::ReReview),
+            Some(HeldCarOwed::ReReview),
+            Some(HeldCarOwed::Repair),
+            Some(HeldCarOwed::FirstReview),
+            None,
+        ]) {
+            held.owed = owed;
+        }
+        let out = regions(&inputs(
+            &status,
+            &[],
+            &[],
+            &dock_cars,
+            &[],
+            Some(&[]),
+            Some(&[]),
+        ));
+        let dock = by_name(&out, "dock");
+        assert_eq!(
+            dock.kpi[0].text,
+            "5 cars cannot board (5 on an operator's hold: 1 owed a repair, 2 owed a \
+             re-review, 1 owed a first review, 1 not judged)"
+        );
+        assert!(
+            dock.why.contains(
+                "5 held — awaiting release (5 on an operator's hold: 1 owed a repair, 2 owed \
+                 a re-review, 1 owed a first review, 1 not judged)"
             ),
             "{}",
             dock.why

@@ -188,11 +188,24 @@
 # red, refused or lost. No protocol routes one here yet, so this admits
 # nothing on deploy. Who is in the queue is unchanged (the open gate-runs
 # below), and so are the bays, the hosts and the feed.
+#
+# Version 13 has no car (backlog 2e49ef93): `boss station publish`
+# published it live on 2026-12-26 at 00:40:42Z, `feed_limit` 6 -> 8 and
+# nothing else. David asked for the raise on 2026-12-17. EIGHT is an
+# estimate from that day's 72 h: about 4.6 car gates an hour fit after the
+# trains and main, so 3 building, 3 at the gates and 2 waiting.
+#
+# Version 14 (backlog 2e49ef93; bumped from the LIVE newest, v13, read
+# 2026-12-26 16:32Z on GET /api/stations/gates/versions): v13 again, value
+# for value, so publishing it changes no live value. It is written because
+# this file still said v12 and six: the next car to edit it and declare a
+# version over v13 would have put six back without a word. A limit
+# published by the verb after this is brought level here the same way.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "gates"
-version = 12
+version = 14
 id = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
@@ -203,7 +216,7 @@ title = "Gates — branches waiting for a bay or in one"
 kind = "equipment"
 automaton = "automation:gate-runner"
 admits_with = "test-a-change"
-feed_limit = 6
+feed_limit = 8
 discipline = ["age"]
 edges = ["loading-dock"]
 

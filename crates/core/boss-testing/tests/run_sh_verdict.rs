@@ -192,6 +192,113 @@ fn an_unreported_verdict_fails_the_run_with_its_own_exit_code() {
 const SUM_BEGIN: &str = "# --- receipt summary (begin) ---";
 const SUM_END: &str = "# --- receipt summary (end) ---";
 
+/// Exercise the runner's shipped gate invocation and receipt precedence
+/// with an inert gate command. The fixture never launches a runner.
+#[test]
+fn gate_precheck_refusal_without_a_receipt_is_carried_as_refused() {
+    let source = run_sh();
+    let invocation = source
+        .split_once("\nRECEIPT=/gate-target/receipt.json\n")
+        .expect("runner has a receipt path")
+        .1
+        .split_once("\nsetup_mark checks-end\n")
+        .expect("runner marks the end of checks")
+        .0;
+    let receipt_verdict = source
+        .split_once("\n# THE VERDICT COMES FROM THE RECEIPT")
+        .expect("runner documents receipt precedence")
+        .1
+        .split_once("\nif [ -s \"$RECEIPT\" ]; then")
+        .expect("runner reads the receipt verdict")
+        .1
+        .split_once("\ntrap - ERR")
+        .expect("runner ends the verdict selection")
+        .0;
+    let early_receipt = source
+        .split_once("\nearly_receipt()")
+        .expect("runner can synthesize an early receipt")
+        .1
+        .split_once("\n# Such an end, delivered")
+        .expect("early receipt helper end")
+        .0;
+    let dir = boss_testing::scratch_dir("runner-receiptless-precheck");
+    let infra = dir.join("infra");
+    std::fs::create_dir(&infra).expect("make fixture's infra");
+    boss_testing::write_exec(
+        &infra.join("gate.sh"),
+        "#!/usr/bin/env bash\n\
+         if [ -n \"${TEST_RECEIPT+x}\" ]; then printf '%s' \"$TEST_RECEIPT\" > \"$BOSS_GATE_RECEIPT\"; fi\n\
+         echo 'fixture precheck diagnostic' >&2\nexit \"$TEST_EXIT\"\n",
+    );
+    let receipt_path = dir.join("receipt.json");
+    let invocation = invocation.replace("/gate-target/", "./");
+    for (exit, written, word, stored) in [
+        (2, None, "refused", "refused"),
+        (2, Some(""), "refused", "refused"),
+        (2, Some("invalid"), "failed", "unreadable"),
+        (
+            2,
+            Some(r#"{"verdict":"failed","detail":"gate's receipt"}"#),
+            "failed",
+            "failed",
+        ),
+        (
+            1,
+            Some(r#"{"verdict":"refused","refused_because":"gate's receipt"}"#),
+            "refused",
+            "refused",
+        ),
+        (1, None, "failed", "unreadable"),
+        (0, Some(r#"{"verdict":"green"}"#), "green", "green"),
+    ] {
+        if receipt_path.exists() {
+            std::fs::remove_file(&receipt_path).expect("reset fixture's receipt");
+        }
+        let harness = format!(
+            "set -euo pipefail\nsetup_mark() {{ :; }}\ntrap ':' ERR\nHEAD_SHA=exact-head\nRECEIPT=./receipt.json\n\
+             early_receipt(){early_receipt}\n{invocation}\n\
+             if [ -s \"$RECEIPT\" ]; then{receipt_verdict}\ntrap - ERR\n\
+             {}\nprintf '%s\\n%s\\n' \"$VERDICT\" \"$SUMMARY\"\n",
+            summary_block(),
+        );
+        let mut cmd = std::process::Command::new("bash");
+        cmd.env_remove("TEST_RECEIPT")
+            .env("TEST_EXIT", exit.to_string());
+        if let Some(receipt) = written {
+            cmd.env("TEST_RECEIPT", receipt);
+        }
+        let out = cmd
+            .args(["-c", &harness])
+            .current_dir(&dir)
+            .output()
+            .expect("execute isolated runner blocks");
+        let stdout = String::from_utf8(out.stdout).expect("runner emits UTF-8");
+        assert!(
+            out.status.success(),
+            "exit {exit}, receipt {written:?}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (got_word, summary) = stdout.split_once('\n').expect("verdict and receipt");
+        let got: serde_json::Value = serde_json::from_str(summary).expect("parse summary");
+        assert_eq!(got_word, word, "exit {exit}, receipt {written:?}");
+        assert_eq!(got["verdict"], stored, "exit {exit}, receipt {written:?}");
+        if exit == 2 && written.is_none_or(str::is_empty) {
+            assert_eq!(got["head"], "exact-head");
+            assert!(
+                got["refused_because"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("fixture precheck diagnostic"))
+            );
+        } else if let Some(original) = written {
+            assert_eq!(
+                std::fs::read_to_string(&receipt_path).expect("original receipt"),
+                original,
+                "runner must preserve a nonempty gate receipt"
+            );
+        }
+    }
+}
+
 /// The summary block, lifted out of `run.sh` exactly as it ships, so the
 /// test exercises the reduction rather than asserting it was written.
 fn summary_block() -> String {

@@ -59,6 +59,8 @@ pub(super) const PAYLOAD_KEYS: &[&str] = &[
     "capacity_from",
     "draws",
     "subscription_weekly_usage",
+    "provider_grant",
+    "api_credit_balance",
     // The station that keeps a pool (backlog 42cd9a83).
     "keeper",
     "claim",
@@ -416,7 +418,8 @@ async fn advance_native(
 mod tests {
     use super::{PAYLOAD_KEYS, RetentionPace};
     use crate::pools::{
-        PoolCapacity, PoolKind, PoolSpec, RosterDeclaration, SubscriptionWeeklyUsage,
+        ApiCreditBalance, ApiCreditBalanceSource, PoolCapacity, PoolKind, PoolSpec, ProviderGrant,
+        RosterDeclaration, SubscriptionWeeklyUsage,
     };
 
     /// Backlog b8622460: refusals in a row wait longer each time, to two
@@ -473,6 +476,19 @@ mod tests {
                 used_percent: 52.25,
                 resets_at: chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::days(4),
                 read_at: chrono::DateTime::UNIX_EPOCH,
+            }),
+            provider_grant: Some(ProviderGrant {
+                account: "account:anthropic:claude-a".into(),
+                basis: "a plan".into(),
+                granted_at: chrono::DateTime::UNIX_EPOCH,
+                expires_at: chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::days(7),
+                evidence: "a billing page".into(),
+            }),
+            api_credit_balance: Some(ApiCreditBalance {
+                remaining: 120.into(),
+                expires_at: chrono::DateTime::UNIX_EPOCH + chrono::TimeDelta::days(7),
+                read_at: chrono::DateTime::UNIX_EPOCH,
+                source: ApiCreditBalanceSource::RecordedUsage,
             }),
             capacity_from: Some("the agents registry".into()),
             created_at: chrono::Utc::now(),

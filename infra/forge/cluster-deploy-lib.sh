@@ -145,6 +145,15 @@ standalone_pvc_preserve() {
             '{outcomes:[{state:"recording_debt",reason:"writeback helper failed; no recording claimed",observations:$observations[0]}],transport_records:[]}' > "$writeback"
         echo 'standalone-pvc: write-back recording debt remains; staged claim preservation is independent' >&2
     fi
+    if declare -F run_summary_note >/dev/null; then
+        local debt
+        while IFS= read -r debt; do
+            run_summary_note "$debt"
+        done < <(jq -r '.outcomes[] |
+            select(.state == "recording_debt" and .observation.affected_claims_complete == false) |
+            .observation as $claim | $claim.rendered_roster_refusals[]? |
+            "standalone PVC write-back deferred for \($claim.namespace)/\($claim.claim) with unreadable rendered instance \(.instance)"' "$writeback")
+    fi
     if declare -F run_summary_json_file >/dev/null; then
         local all="$APPLY_DIR/standalone-pvc-all.json"
         if jq -s 'add' "$APPLY_DIR"/standalone-pvc-*.receipt.json > "$all"; then
@@ -1317,6 +1326,22 @@ replay_kept_alerts() {
     return 0
 }
 
+# record_alert_spool — how many alerts this converge's spool holds, kept
+#   and refused, on its packet as `alert_spool` (alert-lib.sh
+#   alert_spool_counts says what each number means; backlog 9ca42fe5).
+#   Called from the exit trap, so every run that ends says it, after the
+#   replay and after any alert the run itself kept. In a subshell for the
+#   same reason as tenant_check_alert: the door's own refusals exit. A
+#   count that did not happen is said as `unread`, never left out and
+#   never 0, and it cannot change how the converge ends.
+record_alert_spool() {
+    local counts uncounted=""
+    counts=$(. "$(dirname "${BASH_SOURCE[0]}")/alert-lib.sh" && alert_spool_counts) || uncounted=1
+    [ -z "$uncounted" ] && [ -n "$counts" ] || counts='{"unread":"the alert library did not answer, so nothing was counted; this run'"'"'s journal says why"}'
+    run_summary_json alert_spool "$counts"
+    return 0
+}
+
 # tenant_check_alert TITLE DETAIL — the refusal as a PACKET for the
 #   platform owner, through the door the watchdog files with
 #   (alert-lib.sh: filed when the API answers, KEPT in the spool and
@@ -1556,6 +1581,9 @@ site_reach() {
     printf '%s\n' "$addr"
 }
 
+# EVERY READ HERE NAMES ITSELF with `x-boss-own-check`, so the gateway
+# does not count it as a visit (boss-gateway visits.rs, item e3a18892).
+#
 # site_read ADDR SITE NS — one GET of `/` at ADDR with `Host: SITE`,
 #   bounded to ten seconds, the body to a file. Prints ONE JSON object:
 #     {host, namespace, http_status, bytes, hash, observed_at}   an answer
@@ -1566,7 +1594,7 @@ site_read() {
     body=$(mktemp -t site-body.XXXXXX)
     observed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     code=$(curl -q -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -H "Host: $site" "http://$addr/" 2>"$body.err") || rc=$?
+        -H "x-boss-own-check: converge" -H "Host: $site" "http://$addr/" 2>"$body.err") || rc=$?
     if [ "$rc" -ne 0 ]; then
         why=$(tr '\n' ' ' <"$body.err" | sed 's/[[:space:]]*$//')
         jq -nc --arg h "$site" --arg n "$ns" --arg u "${why:-curl exited $rc}" --arg t "$observed_at" \
@@ -1613,7 +1641,7 @@ site_page() {
         return 0
     }
     code=$(curl -q -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -H "Host: $site" "http://$addr$path" 2>"$body.err") || rc=$?
+        -H "x-boss-own-check: converge" -H "Host: $site" "http://$addr$path" 2>"$body.err") || rc=$?
     if [ "$rc" -ne 0 ]; then
         why=$(tr '\n' ' ' <"$body.err" | sed 's/[[:space:]]*$//')
         out=$(jq -nc --arg u "${why:-curl exited $rc}" '{unreachable: $u}')

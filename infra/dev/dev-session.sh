@@ -240,6 +240,8 @@ seat_rename_peer() {
   case "$1:$2" in
     conductor:claude@algedonic.dev) echo claude-factory ;;
     claude-factory:claude@algedonic.dev) echo conductor ;;
+    conductor:agent-claude) echo claude-factory ;;
+    claude-factory:agent-claude) echo conductor ;;
     *) return 1 ;;
   esac
 }

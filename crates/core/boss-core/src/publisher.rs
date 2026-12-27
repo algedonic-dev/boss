@@ -271,6 +271,22 @@ pub fn inject_actor(mut payload: serde_json::Value, actor: &ActorId) -> serde_js
     })
 }
 
+/// Every key a stamp adds to an object payload ([`inject_actor`],
+/// [`inject_partition`]): who acted and in which partition, never what
+/// the domain wrote.
+pub const ENVELOPE_KEYS: [&str; 3] = ["_actor", "_partition", "_simulated"];
+
+/// `payload` as its domain wrote it, without the [`ENVELOPE_KEYS`]. What a
+/// rebuilder compares a live row against, which was written before the
+/// stamp. A non-object payload passes through unchanged.
+pub fn strip_envelope(payload: &serde_json::Value) -> serde_json::Value {
+    let mut out = payload.clone();
+    if let Some(map) = out.as_object_mut() {
+        map.retain(|key, _| !ENVELOPE_KEYS.contains(&key.as_str()));
+    }
+    out
+}
+
 /// The enrichment envelope for in-transaction (outbox) event
 /// recording. Resolved once per request — via
 /// [`DomainPublisher::stamp_with_actor`] when a publisher (and
@@ -360,6 +376,28 @@ impl EventStamp {
 #[cfg(test)]
 mod inject_tests {
     use super::*;
+
+    /// Backlog 95381528: `_partition` joined the stamp and the ledger's own
+    /// list of its keys never heard. A key added to the stamp and not to
+    /// [`ENVELOPE_KEYS`] fails here.
+    #[test]
+    fn a_stamped_payload_strips_back_to_what_the_domain_wrote() {
+        for payload in [
+            serde_json::json!({"id": "inv-9", "amount_cents": 12345, "_note": "kept"}),
+            serde_json::json!({}),
+        ] {
+            let event = EventStamp::new("ledger", ActorId::Human("emp-1".into()))
+                .with_partition(Partition::Real)
+                .event("ledger.manual_entry.submitted", payload.clone());
+            for key in ENVELOPE_KEYS {
+                assert!(event.payload.get(key).is_some(), "{key} is stamped");
+            }
+            assert_eq!(strip_envelope(&event.payload), payload);
+        }
+        for bare in [serde_json::json!([1, 2]), serde_json::json!("x")] {
+            assert_eq!(strip_envelope(&bare), bare);
+        }
+    }
 
     #[test]
     fn injects_into_object_payload() {

@@ -1585,7 +1585,14 @@ fn every_concurrent_index_declares_its_long_transaction_phase_and_debt_owner() {
                 !sql.contains("SET lock_timeout"),
                 "{name}: BOOT CIC cannot cancel its old-snapshot wait"
             ),
-            "post-start" => assert_eq!(name, "20261031231300-last-firings-walk-their-order.sql"),
+            "post-start" => assert!(
+                matches!(
+                    name,
+                    "20261031231300-last-firings-walk-their-order.sql"
+                        | "20261226230537-index-held-gate-runs.sql"
+                ),
+                "{name}: unexpected post-start index"
+            ),
             other => panic!("unknown phase {other} for {name}"),
         }
     }

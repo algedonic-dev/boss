@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 
+use boss_core::job::{Job, JobStatus};
 use serde_json::{Value, json};
 
 use crate::conditional_metadata::{Command, Expected};
@@ -52,6 +53,8 @@ pub const WAITING_ON_BY: &str = "waiting_on_by";
 pub const WAITING_ON_AT: &str = "waiting_on_at";
 /// The last block that ended: `{job, step, blocked_why, why, by, at}`.
 pub const WAITING_ON_CLEARED: &str = "waiting_on_cleared";
+/// The recorded deferral decision (design d77b448d).
+pub const WAITING_UNTIL: &str = "waiting_until";
 
 /// The longest why a block records. A why is a sentence or a short
 /// paragraph; anything longer belongs on the item's own description,
@@ -88,6 +91,79 @@ pub fn describe(metadata: &Value) -> Option<String> {
         Some(step) => format!("{job8}:{step}"),
         None => job8,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Withheld {
+    Open,
+    Waits(String),
+    Deferred(String),
+}
+
+/// Judge backlog deferrals and sequencing waits together for pulls.
+/// Readers of a sequencing edge alone still use `describe` or `waits_on`.
+pub fn withheld(job: &Job) -> Withheld {
+    if let Some(line) = deferral(job) {
+        Withheld::Deferred(line)
+    } else {
+        describe(&job.metadata).map_or(Withheld::Open, Withheld::Waits)
+    }
+}
+
+fn deferral(job: &Job) -> Option<String> {
+    if job.kind != "backlog-item" || job.status != JobStatus::Open {
+        return None;
+    }
+    let record = job.metadata.get(WAITING_UNTIL)?;
+    let read = || {
+        let until = non_empty(record, "until")?;
+        let why = non_empty(record, "why").filter(|why| why.chars().count() <= WHY_MAX_CHARS)?;
+        let decided_by = non_empty(record, "decided_by")?;
+        let by = non_empty(record, "by")?;
+        chrono::DateTime::parse_from_rfc3339(non_empty(record, "at")?).ok()?;
+        if decided_by != by {
+            non_empty(record, "said_in")?;
+        }
+        Some((until, why, decided_by))
+    };
+    // Only an ordinary deferral qualifies for Q2's urgency exception.
+    // A reserved record a reader cannot establish must never make work ready.
+    if record
+        .get("stop")
+        .is_some_and(|stop| stop != &Value::Bool(false))
+    {
+        return Some("the waiting_until record is not an ordinary deferral".into());
+    }
+    let Some((until, why, decided_by)) = read() else {
+        return Some("the waiting_until deferral is unreadable".into());
+    };
+    let priority = job.priority;
+    if boss_core::priority::is_urgent(priority) || boss_core::priority::is_emergency(priority) {
+        return None;
+    }
+    Some(format!(
+        "{decided_by} deferred this item until {until}: {why}"
+    ))
+}
+
+/// The direct claim door adds only the deferral refusal. Its sequencing,
+/// recovery and authorization rules keep their existing judgments.
+pub(crate) fn admit_claim(job: &Job) -> Result<(), crate::port::JobsError> {
+    match deferral(job) {
+        Some(line) => Err(crate::port::JobsError::Deferral(line)),
+        None => Ok(()),
+    }
+}
+
+/// Reserve the key while the readers roll out. Ordinary writes have no
+/// authority to install, replace or remove a recorded decision.
+pub(crate) fn preserve_deferral(before: &Value, after: &Value) -> Result<(), String> {
+    if before.get(WAITING_UNTIL) != after.get(WAITING_UNTIL) {
+        return Err(format!(
+            "{WAITING_UNTIL} is reserved for recorded deferrals"
+        ));
+    }
+    Ok(())
 }
 
 /// Does a completed step `slug` of the blocker end this waiter's block?
@@ -350,5 +426,51 @@ mod tests {
             json!({ "job": BLOCKER, "step": "merged", "blocked_why": "after the pull seat",
                     "why": "b13b8de9:merged completed", "by": "rule:x", "at": "t1" })
         );
+    }
+
+    #[test]
+    fn a_deferral_and_a_sequencing_wait_keep_distinct_judgments() {
+        use boss_core::job::{Job, JobStatus, Priority, Subject};
+
+        let mut job = Job::new(
+            "backlog-item",
+            Subject::new("custom", "/engineering"),
+            "Deferred work",
+            "emp-owner",
+            Priority::Standard,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.date_naive(),
+        );
+        job.status = JobStatus::Open;
+        job.metadata = json!({
+            "waiting_on": BLOCKER,
+            "waiting_until": {
+                "until": "2026-01-01T00:00:00Z",
+                "why": "after the owner reviews the result",
+                "decided_by": "emp-owner",
+                "by": "agent-a",
+                "said_in": BLOCKER,
+                "at": "2026-01-02T00:00:00Z"
+            }
+        });
+        assert!(matches!(
+            withheld(&job),
+            Withheld::Deferred(line) if line.contains("emp-owner") && line.contains("2026-01-01")
+        ));
+        assert_eq!(describe(&job.metadata).as_deref(), Some("b13b8de9"));
+        assert!(
+            clear_patch(&job.metadata, "the blocker closed", "agent-a", None)
+                .get("waiting_until")
+                .is_none()
+        );
+        job.priority = Priority::Urgent;
+        assert!(matches!(withheld(&job), Withheld::Waits(_)));
+        job.metadata["waiting_on"] = json!("");
+        assert!(matches!(withheld(&job), Withheld::Open));
+
+        job.metadata["waiting_until"]["said_in"] = Value::Null;
+        assert!(matches!(
+            withheld(&job),
+            Withheld::Deferred(line) if line.contains("unreadable")
+        ));
     }
 }

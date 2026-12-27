@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { REGION_NAMES, regionHref, type Region, type Regions } from './regions';
-import { alarmsOf } from './alarms';
+import { parseRegions, REGION_NAMES, regionHref, type AlarmPlan, type Region, type Regions } from './regions';
+import { alarmsOf, planText } from './alarms';
 
 // The alarms board's rule, moved out of transit.ts when the transit map
 // retired (R3, backlog 23a4b4d7). The order is the declared regions'
@@ -29,8 +29,6 @@ const read = (regions: ReadonlyArray<Region>): Regions => ({
   thirds: [],
   machines: null,
   plant: [],
-  outranks: { kind: 'rows', rows: [] },
-  next_up: { kind: 'rows', rows: [] },
 });
 
 const OVER: Readonly<Record<string, Partial<Region>>> = {
@@ -80,5 +78,44 @@ describe('the alarms board', () => {
 
   it('is empty when every station is clear', () => {
     expect(alarmsOf(read(REGION_NAMES.map((n) => region(n))))).toEqual([]);
+  });
+});
+
+// WHO HAS LOOKED INTO IT, AND BY WHEN (feedback 67ad35e5, design 1ef7c771).
+describe('the plan on an alarm', () => {
+  const NOW = Date.parse('2026-10-23T12:00:00Z');
+  const plan = (over: Partial<AlarmPlan> = {}): AlarmPlan => ({
+    plans: 1, packet: 'p1', owner: 'agent-claude', eta_utc: '2026-10-23T14:00:00Z', eta_ok: true, ...over,
+  });
+
+  it('says the ETA, a passed ETA, an unreadable one, and that nobody has looked', () => {
+    expect(planText(plan(), NOW)).toEqual({ tone: 'ok', text: 'ETA 23 Oct 14:00Z · agent-claude' });
+    expect(planText(plan({ eta_utc: '2026-10-23T09:00:00Z' }), NOW)).toEqual({ tone: 'err', text: 'ETA passed 3h ago · agent-claude' });
+    expect(planText(plan({ eta_utc: 'tomorrow', eta_ok: false }), NOW)).toEqual({ tone: 'err', text: 'ETA unreadable: “tomorrow” · agent-claude' });
+    expect(planText(plan({ eta_utc: null, eta_ok: false }), NOW)).toEqual({ tone: 'err', text: 'no ETA given · agent-claude' });
+    expect(planText(plan({ plans: 0, packet: null, owner: null, eta_utc: null, eta_ok: false }), NOW)).toEqual({ tone: 'muted', text: 'not looked into' });
+  });
+
+  it('counts the other plans, and says when no owner is named', () => {
+    expect(planText(plan({ plans: 2 }), NOW).text).toBe('ETA 23 Oct 14:00Z · agent-claude · +1 plan');
+    expect(planText(plan({ plans: 3, owner: null }), NOW).text).toBe('ETA 23 Oct 14:00Z · no owner named · +2 plans');
+  });
+
+  it('a plan the server did not read is said, never "not looked into"', () => {
+    expect(planText(null, NOW)).toEqual({ tone: 'muted', text: 'plan not read' });
+  });
+
+  it('is parsed once and carried to the board, for attention as for troubled', () => {
+    const wire = (name: string, state: string, p?: unknown) => ({ ...region(name), state, ...(p === undefined ? {} : { plan: p }) });
+    const alarms = alarmsOf(parseRegions({
+      ...read([]),
+      regions: REGION_NAMES.map((n) =>
+        n === 'gates' ? wire(n, 'troubled', plan()) : n === 'dock' ? wire(n, 'attention', { plans: 0 }) : n === 'shed' ? wire(n, 'attention') : wire(n, 'clear')),
+    }));
+    expect(alarms.map((a) => [a.name, a.plan])).toEqual([
+      ['gates', plan()],
+      ['dock', { plans: 0, packet: null, owner: null, eta_utc: null, eta_ok: false }],
+      ['shed', null],
+    ]);
   });
 });

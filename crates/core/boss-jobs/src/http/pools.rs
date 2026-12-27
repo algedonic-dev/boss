@@ -126,24 +126,31 @@ async fn lint_context<R: JobsRepository, B: EventBus>(
     Ok((pools, stations, workflows))
 }
 
-/// The active pools with `name` replaced by `with` (or removed, for a
-/// retire).
-fn changed(active: &[PoolSpec], name: &str, with: Option<&PoolSpec>) -> Vec<PoolSpec> {
-    active
-        .iter()
-        .filter(|p| p.name != name)
-        .chain(with)
-        .cloned()
-        .collect()
+/// The cross-registry lint, asked again under the write's own lock with the
+/// stations that stand there (backlog 2e49ef93). The protocols are the ones
+/// the door read, which no station write changes.
+fn change_judge(
+    workflows: &[WorkflowSpec],
+) -> impl Fn(&[PoolSpec], &[PoolSpec], &[crate::stations::StationSpec]) -> Result<(), String>
++ Send
++ Sync
++ '_ {
+    move |before, after, stations| match crate::pools::registry_change_failures(
+        before, after, stations, workflows,
+    ) {
+        added if added.is_empty() => Ok(()),
+        added => Err(added.join("; ")),
+    }
 }
 
 /// Every problem a publish of `given` would be refused for: the row's
 /// own (as the seed's loader reads a file), then the cross-registry lint.
+/// With none, the protocols it was judged by, for [`change_judge`].
 async fn publish_problems<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     reg: &Arc<dyn PoolRegistry>,
     given: &serde_json::Value,
-) -> Result<Result<PoolSpec, Vec<String>>, Response> {
+) -> Result<Result<Vec<WorkflowSpec>, Vec<String>>, Response> {
     let spec = match crate::pools::authored_row(given) {
         Ok(spec) => spec,
         Err(e) => return Ok(Err(vec![e.to_string()])),
@@ -151,7 +158,7 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
     let (active, stations, workflows) = lint_context(state, reg).await?;
     let mut failures = crate::pools::registry_change_failures(
         &active,
-        &changed(&active, &spec.name, Some(&spec)),
+        &crate::pools::pools_after(&active, &spec.name, Some(&spec)),
         &stations,
         &workflows,
     );
@@ -170,13 +177,13 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
         failures.extend(crate::pools::validate_draw_claimants(&spec, &agents));
     }
     Ok(if failures.is_empty() {
-        Ok(spec)
+        Ok(workflows)
     } else {
         Err(failures)
     })
 }
 
-/// `GET /api/pools` — the active rows.
+/// `GET /api/pools` — the active rows with available API credit observations.
 pub(super) async fn list_pools<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -189,7 +196,17 @@ pub(super) async fn list_pools<R: JobsRepository + 'static, B: EventBus + 'stati
         Err(r) => return r,
     };
     match reg.list_active().await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(mut rows) => {
+            // Provider grants expire in operational time, independent of tenant time.
+            let now = state.claims_history_clock.now().await.now;
+            for row in &mut rows {
+                row.api_credit_balance = row
+                    .api_credit_balance
+                    .take()
+                    .filter(|reading| reading.read_at <= now && now < reading.expires_at);
+            }
+            Json(rows).into_response()
+        }
         Err(e) => pool_err_response(e),
     }
 }
@@ -248,11 +265,11 @@ pub(super) struct PublishQuery {
 }
 
 /// `POST /api/pools/{name}/publish` — land the row at its declared
-/// version over the active one, through
-/// [`PoolRegistry::publish_declared`] (or [`PoolRegistry::publish_over`]
-/// when `?over=` names the signed baseline), whose transaction holds the
-/// version bound, the signed baseline and the outstanding-allocation
-/// fence.
+/// version over the active one, through [`PoolRegistry::publish_judged`],
+/// whose transaction holds the version bound, the signed baseline `?over=`
+/// names, the outstanding-allocation fence and the lint again, against the
+/// stations as they stand when the row lands: 409 when that adds a failure
+/// the lint above did not see.
 pub(super) async fn publish_pool<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -283,19 +300,18 @@ pub(super) async fn publish_pool<R: JobsRepository + 'static, B: EventBus + 'sta
         )
             .into_response();
     }
-    match publish_problems(&state, reg, &given).await {
-        Ok(Ok(_)) => {}
+    let workflows = match publish_problems(&state, reg, &given).await {
+        Ok(Ok(workflows)) => workflows,
         Ok(Err(problems)) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(lint_body(&problems))).into_response();
         }
         Err(r) => return r,
-    }
-    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    let written = match query.over {
-        Some(over) => reg.publish_over(spec, over, &actor, now).await,
-        None => reg.publish_declared(spec, &actor, now).await,
     };
-    match written {
+    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
+    match reg
+        .publish_judged(spec, query.over, &actor, now, &change_judge(&workflows))
+        .await
+    {
         Ok(written) => Json(written).into_response(),
         Err(e) => pool_err_response(e),
     }
@@ -322,7 +338,7 @@ pub(super) async fn retire_pool<R: JobsRepository + 'static, B: EventBus + 'stat
     };
     let problems = crate::pools::registry_change_failures(
         &active,
-        &changed(&active, &name, None),
+        &crate::pools::pools_after(&active, &name, None),
         &stations,
         &workflows,
     );
@@ -330,7 +346,10 @@ pub(super) async fn retire_pool<R: JobsRepository + 'static, B: EventBus + 'stat
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(lint_body(&problems))).into_response();
     }
     let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    match reg.retire(&name, &actor, now).await {
+    match reg
+        .retire_judged(&name, &actor, now, &change_judge(&workflows))
+        .await
+    {
         Ok(Some(retired)) => Json(retired).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,

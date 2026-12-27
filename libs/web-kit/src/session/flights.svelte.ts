@@ -3,7 +3,7 @@
 //
 // A fork in source names its flight by code:
 //
-//   {#if flightOn('it-map-motion')} new path {:else} old path {/if}
+//   {#if flightOn('<code>')} new path {:else} old path {/if}
 //
 // The string is the flight's identity, not its state. The state lives
 // only in the flight's packet, and the server resolves it for this

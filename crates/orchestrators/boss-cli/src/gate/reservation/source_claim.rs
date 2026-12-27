@@ -127,6 +127,26 @@ async fn other_requests(
     }
 }
 
+/// The first binding of `run` as the server retained it for `actor`.
+async fn retained_binding(
+    http: &Doors<'_>,
+    run: &str,
+    actor: &str,
+    command: Uuid,
+) -> Result<Receipt> {
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/api/jobs/{run}/metadata/conditional/{command}",
+        http.jobs_base
+    ))?;
+    url.query_pairs_mut().append_pair("actor", actor);
+    let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+    let value = api(http, reqwest::Method::GET, &path, None)
+        .await
+        .context("original binding receipt is unreadable")?
+        .context("the run carries no retained binding receipt")?;
+    serde_json::from_value(value).context("source gate binding receipt is unreadable")
+}
+
 /// The retained first command is the binding, not its mutable projection
 /// on the run. A different packet cannot reuse that operation identity;
 /// an exact retry reads the first receipt without writing a second fact.
@@ -183,16 +203,9 @@ pub(super) async fn bind_request(
     let receipt = match apply_on(http, run, &command).await {
         Ok(receipt) => receipt,
         Err(error) if format!("{error:#}").contains("409") => {
-            let mut url = reqwest::Url::parse(&format!(
-                "{}/api/jobs/{run}/metadata/conditional/{}",
-                http.jobs_base, command.idempotency_key
-            ))?;
-            url.query_pairs_mut().append_pair("actor", actor);
-            let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-            let value = api(http, reqwest::Method::GET, &path, None).await
-                    .with_context(|| format!("source gate binding refused ({error:#}); original binding receipt is unreadable"))?
-                    .context("source gate binding refused and carries no retained receipt")?;
-            serde_json::from_value(value).context("source gate binding receipt is unreadable")?
+            retained_binding(http, run, actor, command.idempotency_key)
+                .await
+                .with_context(|| format!("source gate binding refused ({error:#})"))?
         }
         Err(error) => return Err(error),
     };
@@ -370,6 +383,24 @@ impl std::fmt::Display for SourceRunEnded {
 }
 impl std::error::Error for SourceRunEnded {}
 
+/// The exact parent named by a source run is terminal. Keep the ordinary
+/// refusal for callers that do not settle an already begun move.
+#[derive(Debug)]
+pub(super) struct SourceParentEnded {
+    pub run: String,
+    pub packet: String,
+    pub status: String,
+    pub read: Value,
+}
+
+impl std::fmt::Display for SourceParentEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "original source parent is no longer open")
+    }
+}
+
+impl std::error::Error for SourceParentEnded {}
+
 pub(super) async fn read_claim(
     http: &Doors<'_>,
     source: &Value,
@@ -453,10 +484,22 @@ pub(super) async fn read_claim(
         }
     }
     let parent = read_on(http, packet).await?;
-    reads.push(read_digest("original-source-parent", &parent));
-    if parent.get("id").and_then(Value::as_str) != Some(packet)
-        || parent.get("status").and_then(Value::as_str) != Some("open")
-    {
+    let read = read_digest("original-source-parent", &parent);
+    reads.push(read.clone());
+    let parent_status = parent.get("status").and_then(Value::as_str);
+    if parent.get("id").and_then(Value::as_str) != Some(packet) {
+        bail!("original source parent is no longer open");
+    }
+    if let Some(status @ ("closed" | "cancelled")) = parent_status {
+        return Err(SourceParentEnded {
+            run: run.to_owned(),
+            packet: packet.to_owned(),
+            status: status.to_owned(),
+            read,
+        }
+        .into());
+    }
+    if parent_status != Some("open") {
         bail!("original source parent is no longer open");
     }
     let step = one_step(&parent, slug)?;
@@ -660,4 +703,106 @@ pub(super) async fn verify(
         }
         _ => bail!("declared source lacks its original immutable claim linkage"),
     }
+}
+
+/// What a submission makes for itself, so a moved request's own differs
+/// from its original's: the move, its reads, the policy row read at
+/// acceptance, and the filing stamps. The claim is compared apart.
+pub(super) const MADE_AFRESH: [&str; 6] = [
+    boss_jobs::gate_move::KEY,
+    "gate_source_claim",
+    "gate_source_reads",
+    "gate_queue_policy",
+    "opened_at",
+    "opened_by",
+];
+
+/// THE CLAIM A MOVED REQUEST CARRIES IS ITS ORIGINAL'S (design ba7d80d1,
+/// backlog 7fe00359). `next` is submitted by the resident, which holds no
+/// source run and may borrow none, and [`bind_request`] admits one gate
+/// per run. Both stand. The run made one claim, for the original, and its
+/// one binding still names the original; the claim answers for `next` only
+/// because the RECORDED MOVE joins the two packets:
+///
+/// - the original's guarded negative claim withdrew it for this very
+///   successor, so it can never launch and one gate runs for the run;
+/// - `next` is the same request, key for key, except what every
+///   submission makes afresh, so no hold, park intent or head is lost or
+///   changed on the way;
+/// - the claim still stands, judged now by [`verify`] under the actor who
+///   submitted the original.
+///
+/// Answers the original's claim, for `next` to carry unchanged.
+pub(super) async fn carried(
+    http: &Doors<'_>,
+    next: &model::Submission,
+    reads: &mut Vec<Value>,
+) -> Result<Option<Value>> {
+    use boss_jobs::gate_move;
+    let moved = gate_move::arrived(next)
+        .map_err(anyhow::Error::msg)?
+        .context("the request records no move")?;
+    let from = moved.from.to_string();
+    let (original, receipt, row) = submission::accepted_on(http, &from).await?;
+    reads.push(read_digest("moved-original-source", &row));
+    if receipt.applied_at != moved.accepted_at {
+        bail!(
+            "gate-run {from} was accepted at {}, not at the {} its move records",
+            receipt.applied_at,
+            moved.accepted_at
+        );
+    }
+    if original.source.contains_key(gate_move::KEY) {
+        bail!("gate-run {from} itself arrived by a move, and a request moves once");
+    }
+    let row: boss_core::job::Job =
+        serde_json::from_value(row).context("the moved original is unreadable")?;
+    gate_move::confirmed(&moved, &row).map_err(anyhow::Error::msg)?;
+    let (was, is) = (&original.intent, &next.intent);
+    if (&was.head, &was.mode, &was.namespace) != (&is.head, &is.mode, &is.namespace) {
+        bail!("the successor of gate-run {from} asks for another head, mode or namespace");
+    }
+    if let Some(key) = original
+        .source
+        .keys()
+        .chain(next.source.keys())
+        .filter(|key| !MADE_AFRESH.contains(&key.as_str()))
+        .find(|key| original.source.get(*key) != next.source.get(*key))
+    {
+        bail!("the successor of gate-run {from} is not the same request: `{key}` differs");
+    }
+    let claim = original.source.get("gate_source_claim").cloned();
+    if let Some(claim) = &claim {
+        let run = claim
+            .get("run")
+            .and_then(Value::as_str)
+            .context("original source claim names no run")?;
+        let binding = binding_command(run, &from).idempotency_key;
+        let binding = retained_binding(http, run, &original.submitted_by, binding).await?;
+        let gate = receipt_gate(run, &original.submitted_by, &binding)?;
+        if gate != from {
+            bail!("source run {run} is bound to gate {gate}, not to the moved original {from}");
+        }
+    }
+    let submitted_by = original.submitted_by.clone();
+    verify(http, &Value::Object(original.source), &submitted_by, reads).await?;
+    Ok(claim)
+}
+
+/// [`verify`] for an accepted request as it stands: one that arrived by a
+/// move is judged on its original's claim, which it must carry unchanged.
+pub(super) async fn verify_on(
+    http: &Doors<'_>,
+    accepted: &model::Submission,
+    reads: &mut Vec<Value>,
+) -> Result<()> {
+    if !accepted.source.contains_key(boss_jobs::gate_move::KEY) {
+        let source = Value::Object(accepted.source.clone());
+        return verify(http, &source, &accepted.submitted_by, reads).await;
+    }
+    let claim = carried(http, accepted, reads).await?;
+    if accepted.source.get("gate_source_claim") != claim.as_ref() {
+        bail!("the moved request's source claim is not its original's");
+    }
+    Ok(())
 }

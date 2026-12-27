@@ -209,23 +209,26 @@ agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "med
 # so the author now decides those and asks only the five classes named.
 # Pinned with page-audit's sites by
 # the_author_decides_from_the_company_frame.rs.
-metadata_defaults = { procedure = "File the design-doc that answers this item: `boss design <title> --markdown-file <file> --question 'Qn|title|proposal' ... --answers <this packet>`. The verb writes the design's id here as design_id and completes this step; the founder's design-review opens on it, asking for that design on its own packet page. A design filed with --no-questions asks nothing, so the verb records this step `recorded` instead: no review opens for anyone, and the build goes ahead as the design decides (backlog ac141c99). ALREADY ANSWERED (backlog 2d3cbeb2): when a design that already exists answers this item, file no second one — complete this step with `boss step complete <this packet> --step draft-design --field design_id=<that design's FULL id> --field disposition=duplicate`. The item closes on its duplicate terminal naming that design, and no review opens, because the decision it would ask for belongs to that design. DIED WHILE IT WAITED (backlog 7c0fd1e3): when your measurement before drafting finds that origin/main or the live system no longer carries the claim, or that it holds and is not worth a design, file no design. Write what you measured — the origin/main sha (`git rev-parse origin/main`), when (`date -u`), and the commit or read that shows it — to a file in your run directory and complete this step with `boss step complete <this packet> --step draft-design --field disposition=stale --field-file evidence=<PATH>`, or `--field disposition=decline` with the reason in that file. Those two values, and no others, owe no design_id; the item closes on its `stale` or `declined` terminal and no review opens.\n\nDECIDE WHAT THE FRAME DECIDES; ASK ONLY WHAT IT CANNOT (backlog 4f71e608). A --question goes to David, and David, 2026-09-24: \"I do sort of think you are pushing too many questions to me that you could answer on your own. Remember we are building a company, run by one person plus agents, that is going to run a hosting business based on its open source release.\" That frame, he said, is the common-sense guide to our audits' gap analysis and to clearing out, then cleaning up, the demo tenant's leftover pieces. And: \"I can always provide feedback later too as our software is designed for making low cost changes.\" So every choice that frame answers — one person plus agents; a hosting business on the open-source release; our instance runs only the modules it uses and the rest stay for the example tenants; the demo tenant's leftovers cleared out, then cleaned up — is DECIDED in the markdown with its reason, and recorded on this item as `decided_<date>_<source>` once the design is filed (`boss job patch <this packet> <file.json>` with the object {\"decided_2026-09-24_1a2b3c4d\": \"<the decision> — because <the reason>\"}, the date read from `date -u +%F`, never typed, and the source the first eight characters of the design's id, which `boss design` just wrote here as design_id, copied). The source in the name is what makes the patch safe: it merges top-level keys and REPLACES one of the same name, so a key named only by its date let two decisions on one item on one day overwrite each other, the first surviving only in the event log (backlog 46b55136). Several decisions from one design ride in that one key's value, one per line, and a reader finds every decision an item carries as every metadata key that begins `decided_`. Only strategy or priority trade-offs, trust and security boundaries, credentials, money, and brand or voice may ride as a --question. With none left, file with --no-questions — a doc that records decisions rather than asking for them — and David corrects any of them later through the ordinary cheap-change path." }
+metadata_defaults = { completion_contract = "backlog-draft-duplicate-v1", procedure = "File the design-doc that answers this item: `boss design <title> --markdown-file <file> --question 'Qn|title|proposal' ... --answers <this packet>`. The verb writes the design's id here as design_id and completes this step; the founder's design-review opens on it, asking for that design on its own packet page. A design filed with --no-questions asks nothing, so the verb records this step `recorded` instead: no review opens for anyone, and the build goes ahead as the design decides (backlog ac141c99). ALREADY ANSWERED (backlog 2d3cbeb2): when a design that already exists answers this item, file no second one — complete this step with `boss step complete <this packet> --step draft-design --field design_id=<that design's FULL id> --field disposition=duplicate`. When another open backlog item covers this one, use the same command with --field duplicate_of=<the original item's FULL id> in place of the design_id. The item closes on its duplicate terminal and opens no review. DIED WHILE IT WAITED (backlog 7c0fd1e3): when your measurement before drafting finds that origin/main or the live system no longer carries the claim, or that it holds and is not worth a design, file no design. Write what you measured — the origin/main sha (`git rev-parse origin/main`), when (`date -u`), and the commit or read that shows it — to a file in your run directory and complete this step with `boss step complete <this packet> --step draft-design --field disposition=stale --field-file evidence=<PATH>`, or `--field disposition=decline` with the reason in that file. Those two withdrawals owe no design_id; the item closes on its `stale` or `declined` terminal and no review opens.\n\nDECIDE WHAT THE FRAME DECIDES; ASK ONLY WHAT IT CANNOT (backlog 4f71e608). A --question goes to David, and David, 2026-09-24: \"I do sort of think you are pushing too many questions to me that you could answer on your own. Remember we are building a company, run by one person plus agents, that is going to run a hosting business based on its open source release.\" That frame, he said, is the common-sense guide to our audits' gap analysis and to clearing out, then cleaning up, the demo tenant's leftover pieces. And: \"I can always provide feedback later too as our software is designed for making low cost changes.\" So every choice that frame answers — one person plus agents; a hosting business on the open-source release; our instance runs only the modules it uses and the rest stay for the example tenants; the demo tenant's leftovers cleared out, then cleaned up — is DECIDED in the markdown with its reason, and recorded on this item as `decided_<date>_<source>` once the design is filed (`boss job patch <this packet> <file.json>` with the object {\"decided_2026-09-24_1a2b3c4d\": \"<the decision> — because <the reason>\"}, the date read from `date -u +%F`, never typed, and the source the first eight characters of the design's id, which `boss design` just wrote here as design_id, copied). The source in the name is what makes the patch safe: it merges top-level keys and REPLACES one of the same name, so a key named only by its date let two decisions on one item on one day overwrite each other, the first surviving only in the event log (backlog 46b55136). Several decisions from one design ride in that one key's value, one per line, and a reader finds every decision an item carries as every metadata key that begins `decided_`. Only strategy or priority trade-offs, trust and security boundaries, credentials, money, and brand or voice may ride as a --question. With none left, file with --no-questions — a doc that records decisions rather than asking for them — and David corrects any of them later through the ordinary cheap-change path." }
 # REQUIRED, EXCEPT FOR A CLAIM THAT DIED WAITING (backlog 7c0fd1e3,
 # design 5415496a Q1, David 2026-11-27). b1c03f14, c396d6ed and
 # e2798490 waited here after the surface each was about was retired,
 # and 128 items waited here on 2026-11-26 while the design-queue sweep
 # measured some of them stale: a required `design_id` left a dead claim
 # no exit but filing a design for nothing. `optional_when` lifts the
-# requirement for exactly the two declared `disposition` values below,
-# judged on the candidate metadata before the step completes. `filed`,
-# `recorded`, `duplicate` and an absent disposition still require it,
-# and so does every version before this one, whose row declares no
-# exception.
+# requirement before the step completes. `filed`, `recorded` and an
+# absent disposition still require it. A duplicate must name exactly
+# one of a design or another open backlog item (bundle 5cb8e85d).
 [[workflow.step.fields]]
 name = "design_id"
 field_type = "string"
 required = true
-optional_when = { field = "disposition", values = ["stale", "decline"] }
+optional_when = { field = "disposition", values = ["stale", "decline", "duplicate"] }
+
+[[workflow.step.fields]]
+name = "duplicate_of"
+field_type = "string"
+required = false
 # A DRAFT MAY FIND THE QUESTION ALREADY ANSWERED (backlog 2d3cbeb2,
 # 2026-09-23). The draft-design analyst on f5c1e556 (run 0bb07052)
 # found design bffc0aba already answering it, and the step had no
@@ -237,8 +240,8 @@ optional_when = { field = "disposition", values = ["stale", "decline"] }
 # disposition (6c114a23, 2802ba8c): OPTIONAL, enum-checked at
 # completion, read by the `duplicate` terminal below, and read
 # NEGATIVELY by `design-review`, so a draft that filed a design carries
-# none and opens the review exactly as before. `design_id` stays
-# required: on a duplicate it names the design that covers the item.
+# none and opens the review exactly as before. A draft duplicate names
+# either the design or the open backlog item that covers it.
 #
 # TWO VALUES, AND `filed` IS THE ORDINARY ONE. A one-value type is not
 # an enum to the validator (step_registry.rs `validate_field_type`
@@ -266,7 +269,7 @@ optional_when = { field = "disposition", values = ["stale", "decline"] }
 # claim dead, or alive and not worth a design. They name the triage
 # step's own values and route to the SAME `stale` and `declined`
 # terminals, and `design-review` reads the negative of both, so no
-# empty decision opens. They are the only values that lift `design_id`.
+# empty decision opens.
 [[workflow.step.fields]]
 name = "disposition"
 field_type = "duplicate|filed|recorded|stale|decline"
@@ -394,7 +397,7 @@ title_template = "Build the change"
 # waits on; a proven or closed car does not hold it, so the rule's own
 # completion passes. The predicate is the shed's (`awaiting_proof`);
 # the adapter is crates/core/boss-jobs/src/item_awaits_its_car.rs.
-metadata_defaults = { completion_contract = "item-awaits-its-car-v1" }
+metadata_defaults = { completion_contract = "backlog-build-evidence-v1" }
 authority_role = "platform-admin"
 # HOW AN AGENT RUNS IT, declared once (design c87fb59b car 1, backlog
 # 028891cf). This is the step the executor lane hands to the agent:

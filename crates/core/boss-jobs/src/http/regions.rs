@@ -72,7 +72,7 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
 ) -> Result<serde_json::Value, Response> {
     let mut map = regions::Regions {
         outranks: rows.outranks(now),
-        next_up: Some(read_next_up(&state, &user, rows, now).await),
+        next_up: Some(read_next_up(&state, rows, now).await),
         ..regions::regions(&rows.inputs(now, window_hours))
     };
     let sensor =
@@ -93,6 +93,9 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
                 if r.name == "gates" && main_overdue.is_some() {
                     r.why.push_str("; ");
                     r.why.push_str(crate::full_gate_on_main::OVERDUE_PLACE);
+                }
+                if r.name == "shop-floor" {
+                    r.kpi.extend_from_slice(&rows.account_slot_measures);
                 }
                 r
             }
@@ -171,6 +174,13 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
         .chain(&verdicts)
         .collect();
     let map = regions::automation::with_automation(map, routes.as_ref(), &stepped, &w);
+    // LAST, over the states as they finally stand (design 1ef7c771). A
+    // caller who reads only some packets gets no plan at all: a zero
+    // would say nobody has looked where the packet is only withheld.
+    let map = regions::plans::with_plans(
+        map,
+        rows.inbound.as_deref().filter(|_| rows.reads_every_packet),
+    );
     let mut v = with_now(map, now);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("flow_as_of".to_string(), serde_json::json!(rows.flow_as_of));
@@ -500,6 +510,8 @@ pub(super) struct MapRows {
     agent_runs_whole: bool,
     /// The bound those runs are read against, from the agents registry.
     run_capacity: Option<usize>,
+    /// Display-only capacity by registered model class from account pools.
+    account_slot_measures: Vec<regions::Measure>,
     /// Every id an agent acts as — the agents registry's ids and their
     /// aliases (backlog 8e9d3723): the top board judges a claimed
     /// step's run only where an agent holds it. `None` when the registry
@@ -750,6 +762,7 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
             sessions: Some(Vec::new()),
             publish_packets: Some(Vec::new()),
             run_capacity: None,
+            account_slot_measures: Vec::new(),
             agent_ids: None,
             predecessors: Vec::new(),
             outranking: Some(Vec::new()),
@@ -769,7 +782,7 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
     } else {
         EstateRead::Withheld
     };
-    read_map_as(
+    let mut rows = read_map_as(
         state,
         user,
         scope,
@@ -778,7 +791,12 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
         window_hours,
         StationFlow::Counted,
     )
-    .await
+    .await?;
+    // The dock counts its held cars by what each is OWED (backlog
+    // 8493ca22), read here and not in `read_map_as`: the mover shares
+    // that pass and reads none of it.
+    super::release::with_owed(state, user, &mut rows.read.status).await;
+    Ok(rows)
 }
 
 /// Whether a map read counts each station's flow. It is counted over the
@@ -1156,11 +1174,21 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         Some(door) => door.agents.list().await.ok(),
         None => None,
     };
-    let run_capacity = match state.pools.as_ref() {
+    let pool_rows = match state.pools.as_ref() {
         Some(pools) => pools.list_active().await.ok(),
         None => None,
-    }
-    .and_then(|pools| regions::run_capacity(&pools, agent_rows.as_deref()));
+    };
+    let run_capacity = pool_rows
+        .as_deref()
+        .and_then(|pools| regions::run_capacity(pools, agent_rows.as_deref()));
+    let account_slot_measures = match (
+        reads_every_packet,
+        pool_rows.as_deref(),
+        agent_rows.as_deref(),
+    ) {
+        (true, Some(pools), Some(agents)) => regions::account_slot_measures(pools, agents),
+        _ => Vec::new(),
+    };
     let agent_ids = agent_rows.map(|rows| {
         rows.into_iter()
             .flat_map(|r| std::iter::once(r.id).chain(r.aliases))
@@ -1214,6 +1242,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         sessions,
         publish_packets,
         run_capacity,
+        account_slot_measures,
         agent_ids,
         predecessors,
         outranking,
@@ -1340,25 +1369,22 @@ async fn read_outranking<R: JobsRepository + 'static, B: EventBus + 'static>(
 }
 
 /// NEXT UP (backlog 74569e94, design ea906603 Q3): the yard status this
-/// pass built — the boarding block, the trains, the gates — plus the two
-/// reads that live elsewhere, folded by [`crate::next_up::next_up`].
+/// pass built — the boarding block and the trains — plus the credentials
+/// registry, folded by [`crate::next_up::next_up`].
 ///
-/// The dispatcher's schedule is read AS THE VIEWER (the dispatcher
-/// judges who may read it) and the credentials registry beside it,
-/// concurrently. Either failing, or not wired, is a row saying so —
-/// never a row missing. A caller whose scope reads no packets gets the
-/// empty map's empty row and neither read is made for it: they are not
-/// scoped by packet, so making them would be half a gate (e5f7b51e).
+/// The registry failing, or not wired, is a row saying so — never a row
+/// missing. A caller whose scope reads no packets gets the empty map's
+/// empty row and the registry is not read for it: it is not scoped by
+/// packet, so reading it would be half a gate (e5f7b51e).
 ///
 /// NOR FOR ONE WHOSE SCOPE READS SOME PACKETS BUT NOT ALL (backlog
 /// 0964ba80) — the rule the crossings and the estate hosts keep
-/// (070de88c). The schedule names every rule the dispatcher runs and the
-/// registry every credential and where it is stored; neither narrows to
-/// a caller's packets. Such a caller keeps the rows its own packets
-/// give, and the two sources each stand as a row saying WITHHELD.
+/// (070de88c). The registry names every credential and where it is
+/// stored, and does not narrow to a caller's packets. Such a caller keeps
+/// the rows its own packets give, and the registry stands as a row saying
+/// WITHHELD.
 async fn read_next_up<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
-    user: &boss_policy_client::User,
     rows: &MapRows,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<crate::next_up::NextEvent> {
@@ -1368,39 +1394,28 @@ async fn read_next_up<R: JobsRepository + 'static, B: EventBus + 'static>(
     if !rows.reads_every_packet {
         return crate::next_up::next_up(&crate::next_up::NextUpInputs {
             yard: &rows.read.status,
-            schedule: &Ok(Vec::new()),
             credentials: &Ok(Vec::new()),
             withheld: Some(NEXT_UP_WITHHELD),
             now,
         });
     }
-    let schedule = async {
-        match state.dispatcher_schedule.as_ref() {
-            Some(reader) => reader.schedule(user).await,
-            None => Err("no dispatcher schedule reader is wired to this jobs API".to_string()),
-        }
+    let credentials = match state.credentials.as_ref() {
+        Some(registry) => registry
+            .list()
+            .await
+            .map_err(|e| format!("reading the credentials registry: {e}")),
+        None => Err("no credentials registry is wired to this jobs API".to_string()),
     };
-    let credentials = async {
-        match state.credentials.as_ref() {
-            Some(registry) => registry
-                .list()
-                .await
-                .map_err(|e| format!("reading the credentials registry: {e}")),
-            None => Err("no credentials registry is wired to this jobs API".to_string()),
-        }
-    };
-    let (schedule, credentials) = tokio::join!(schedule, credentials);
     crate::next_up::next_up(&crate::next_up::NextUpInputs {
         yard: &rows.read.status,
-        schedule: &schedule,
         credentials: &credentials,
         withheld: None,
         now,
     })
 }
 
-/// Why NEXT UP withholds the schedule and the credentials registry from
-/// a narrowed scope (backlog 0964ba80).
+/// Why NEXT UP withholds the credentials registry from a narrowed scope
+/// (backlog 0964ba80).
 const NEXT_UP_WITHHELD: &str = "this caller's policy scope does not read every packet, and \
                                 this source is not scoped by packet";
 
@@ -1837,6 +1852,14 @@ async fn marshalling_stations<R: JobsRepository + 'static, B: EventBus + 'static
                     flow_folded: false,
                     opened,
                     standing: standing_steps(&bound.predicate, &packets_here, ready),
+                    // Each member's recorded block, judged against the
+                    // same open-packet read (backlog 59dfc67e).
+                    blocked: packets_here
+                        .iter()
+                        .filter_map(|(job, _)| {
+                            Some((job.id.to_string(), regions::packet_block(job, packets)?))
+                        })
+                        .collect(),
                 })
             })
             .collect(),
@@ -1870,6 +1893,10 @@ fn standing_steps(
                     version: job.workflow_version,
                     title: job.title.clone(),
                     step: step.spec_slug.clone(),
+                    finished: matches!(
+                        step.status,
+                        boss_core::job::StepStatus::Completed | boss_core::job::StepStatus::Skipped
+                    ),
                     assignee: step.assignee_id.clone(),
                     role: step
                         .metadata
@@ -2249,6 +2276,90 @@ mod station_flow_tests {
             "the fixture places a packet in marshalling, or it proves nothing"
         );
         assert_eq!(snapshot(&placed), snapshot(&counted));
+    }
+
+    /// EACH MEMBER'S BLOCK RIDES ITS STATION READING (backlog 59dfc67e),
+    /// judged against the same open-packet read the members came from:
+    /// a block on an open packet holds, naming it; one on a closed packet
+    /// holds nothing; a member with no block is absent.
+    #[tokio::test]
+    async fn a_station_reading_carries_each_members_block_judged_against_the_open_read() {
+        let jobs = Arc::new(InMemoryJobs::new());
+        let now = chrono::Utc::now();
+        let at = now - chrono::Duration::hours(72);
+        let blocker = packet("design-doc", JobStatus::Open);
+        let closed = packet("design-doc", JobStatus::Closed);
+        let mut held = packet("backlog-item", JobStatus::Open);
+        held.metadata =
+            crate::block::block_patch(&blocker.id.to_string(), None, "seats first", "a", "t");
+        let mut stale = packet("backlog-item", JobStatus::Open);
+        stale.metadata = crate::block::block_patch(&closed.id.to_string(), None, "gone", "a", "t");
+        let free = packet("backlog-item", JobStatus::Open);
+        for job in [&blocker, &closed, &held, &stale, &free] {
+            jobs.create_job_at(job, at, &[]).await.unwrap();
+        }
+        for job in [&held, &stale, &free] {
+            let ready = step(job, "build", "task", StepStatus::Ready);
+            jobs.add_step_at(&ready, at, &[]).await.unwrap();
+        }
+        let kinds = Arc::new(crate::registry::InMemoryWorkflows::for_fixture());
+        for spec in crate::registry::seedable_platform_workflows() {
+            kinds.seed(spec).unwrap();
+        }
+        let stations = Arc::new(crate::stations::InMemoryStations::new());
+        stations.seed(task_station()).unwrap();
+        let bus = boss_testing::RecordingEventBus::new();
+        let publisher = DomainPublisher::new(bus.clone() as Arc<dyn EventBus>, "jobs");
+        let state = Arc::new(JobsApiState {
+            stations: Some(stations),
+            kind_registry: Some(kinds as Arc<dyn crate::registry::WorkflowRegistry>),
+            ..JobsApiState::minimal(
+                jobs,
+                bus,
+                publisher,
+                Arc::new(boss_policy_client::FakePolicyClient::builder().build()),
+                Arc::new(boss_clock_client::WallClockClient),
+            )
+        });
+        let actor = boss_policy_client::User {
+            id: super::super::moves::MOVER_ACTOR.into(),
+            role: "automation".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: Vec::new(),
+            direct_report_ids: Vec::new(),
+            department: None,
+        };
+        let rows = read_map_as(
+            &state,
+            &actor,
+            crate::port::JobScope::All,
+            EstateRead::Granted,
+            now,
+            regions::DEFAULT_WINDOW_HOURS,
+            StationFlow::Counted,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let task = rows
+            .stations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "q.platform-admin.task")
+            .unwrap()
+            .clone();
+        assert_eq!(task.members.len(), 3, "{task:?}");
+        assert_eq!(
+            task.blocked[&held.id.to_string()].blocker,
+            Ok("design-doc “a packet”".to_string())
+        );
+        assert_eq!(
+            task.blocked[&held.id.to_string()].why.as_deref(),
+            Some("seats first")
+        );
+        assert!(task.blocked[&stale.id.to_string()].blocker.is_err());
+        assert!(!task.blocked.contains_key(&free.id.to_string()));
     }
 }
 

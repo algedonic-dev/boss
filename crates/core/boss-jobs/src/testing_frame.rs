@@ -33,12 +33,14 @@
 //! that is the gate-run's own word, and a refused change can carry
 //! `failed` there.
 
+use boss_core::job::{Step, StepStatus};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::car::{GATE_RUN, already_done, is_open, same_head};
 use crate::failure_facts::{EQUIPMENT_FAULT, PRODUCT_DEFECT};
 use crate::fulfils::{self, Fulfils};
+use crate::registry::WorkflowSpec;
 use crate::{flake, gate_answers, gate_reservation};
 
 /// The frame's first step after its intake, the one a launch stamps and an
@@ -184,6 +186,31 @@ pub fn launch(
         }),
         expect: Map::from_iter([as_read(GATE_RUN), as_read(GATED_HEAD)]),
     }))
+}
+
+/// PURE: does `patch` put a gate's stamp on a `test` step that nothing has
+/// opened yet? Clearing a stamp is not one, nor is sending back what the
+/// step already carries. The step door asks, for any writer, what
+/// [`launch`] refuses the launchers (backlog 71bfc9f7); whether the step is
+/// a Testing frame's is [`gate_answers_it`]'s, read off the protocol.
+pub fn stamps_unopened(step: &Step, patch: &Map<String, Value>) -> bool {
+    step.status == StepStatus::Pending
+        && step.spec_slug.as_deref() == Some(TEST)
+        && [GATE_RUN, GATED_HEAD].iter().any(|key| {
+            patch
+                .get(*key)
+                .is_some_and(|sent| !sent.is_null() && step.metadata.get(*key) != Some(sent))
+        })
+}
+
+/// PURE: does the protocol a frame is pinned to have a gate-run answer its
+/// `test` step? The step's own `fulfilled_by` says so too, and no writer may
+/// change it, but the protocol is what a door judges by (review c4b5d472 A1).
+pub fn gate_answers_it(frame: &WorkflowSpec) -> bool {
+    frame
+        .steps
+        .iter()
+        .any(|s| s.title == TEST && text(&s.metadata_defaults, "/fulfilled_by") == Some("gate-run"))
 }
 
 /// What the loss of `gate_run` left of the Testing frame it was launched
@@ -476,6 +503,34 @@ mod tests {
             .map(|spec| spec.kind.as_str())
             .collect();
         assert_eq!(shaped, ["test-a-change"]);
+    }
+
+    /// The marker counts on the `test` step alone, and only when it names
+    /// the gate (review 98ef341b F2).
+    #[test]
+    fn a_gate_answers_the_test_step_that_names_it() {
+        let shipped = crate::seed_loader::load_workflows(crate::registry::platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .find(|spec| spec.kind == "test-a-change")
+            .expect("the shipped protocol");
+        assert!(gate_answers_it(&shipped));
+        let with = |on_test: Value, elsewhere: Value| {
+            let mut spec = shipped.clone();
+            for step in &mut spec.steps {
+                step.metadata_defaults = if step.title == TEST {
+                    on_test.clone()
+                } else {
+                    elsewhere.clone()
+                };
+            }
+            gate_answers_it(&spec)
+        };
+        let gate = json!({"fulfilled_by": "gate-run"});
+        assert!(with(gate.clone(), json!({})));
+        assert!(!with(json!({}), json!({})), "no step names it");
+        assert!(!with(json!({}), gate), "every other step names it");
+        assert!(!with(json!({"fulfilled_by": "ops-request"}), json!({})));
     }
 
     /// The launch stamps the open visit's step, judged on the holder it

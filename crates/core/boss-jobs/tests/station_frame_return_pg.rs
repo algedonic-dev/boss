@@ -400,7 +400,10 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     let repo = PgJobs::new(db.pool.clone());
     let stamp = stamp();
     let none_yet = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
-    assert_eq!(json!(none_yet), json!({"packets": [], "read_whole": true}));
+    assert_eq!(
+        json!(none_yet),
+        json!({"packets": [], "total": 0, "read_whole": true})
+    );
 
     // Returned before the parent had any routes: it stands there.
     let (standing, child) = nested_terminal(&repo).await;
@@ -410,6 +413,15 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt.parent_route, None);
+    // The packet itself says so, with no publication to name.
+    let frames = rebuilt(&db, standing).await;
+    let pop = frames[1].returned.clone().unwrap();
+    assert_eq!(
+        step(&repo, child.step_ids[2]).await.metadata["held_for_parent_route"],
+        json!({"station": ROUTING_PARENT, "child": STATION, "outcome": "refused",
+            "pop_event": pop.event_id, "since": stamp.timestamp.to_rfc3339(),
+            "frame": frames[0].id})
+    );
     // Still at work in the child: it stands at the child, not the parent.
     let (working, _) = nested_terminal(&repo).await;
     let before = (ledger(&db, standing).await, ledger(&db, working).await);
@@ -435,7 +447,7 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
     assert_eq!(
         json!(read),
-        json!({"read_whole": true, "packets": [{
+        json!({"read_whole": true, "total": 1, "packets": [{
             "job_id": standing, "child": STATION, "frame": returned.id,
             "outcome": "refused", "pop_event": pop.event_id, "since": pop.at,
         }]})
@@ -443,8 +455,46 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     // The read is the parent's: nobody stands at the child station.
     assert_eq!(
         json!(repo.standing_without_route(STATION).await.unwrap()),
-        json!({"packets": [], "read_whole": true})
+        json!({"packets": [], "total": 0, "read_whole": true})
     );
+}
+
+/// The parent's own protocol may still carry the packet on. Its return
+/// ends the wait, so no finished packet keeps saying that it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_with_no_routes_ends_when_the_parent_returns() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, _) = packet(&repo).await;
+    let parent = repo
+        .admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, child) = admit(&repo, job).await;
+    for id in [child.step_ids[0], child.step_ids[2]] {
+        complete_row(&repo, id).await;
+    }
+    repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let wait = async || {
+        let terminal = step(&repo, child.step_ids[2]).await;
+        terminal.metadata.get("held_for_parent_route").cloned()
+    };
+    assert_eq!(wait().await.unwrap()["station"], ROUTING_PARENT);
+    for id in &parent.step_ids[..2] {
+        complete_row(&repo, *id).await;
+    }
+    repo.return_station_frame_at(&job, parent.step_ids[1], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait().await, None);
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    assert_eq!(read.total, 0);
 }
 
 /// A packet whose outcome the live set does not route stands at the
@@ -463,7 +513,7 @@ async fn a_publication_names_an_unrouted_return_and_not_a_routed_one() {
         .unwrap();
     assert_eq!(
         json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap()),
-        json!({"packets": [], "read_whole": true})
+        json!({"packets": [], "total": 0, "read_whole": true})
     );
 
     // v2 drops the `refused` row (the station's protocol drops the outcome
@@ -506,12 +556,241 @@ async fn a_publication_names_an_unrouted_return_and_not_a_routed_one() {
     let pop = frames[1].returned.as_ref().unwrap();
     assert_eq!(
         json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap()),
-        json!({"read_whole": true, "packets": [{
+        json!({"read_whole": true, "total": 1, "packets": [{
             "job_id": unrouted, "child": STATION, "frame": frames[1].id,
             "outcome": "refused", "pop_event": pop.event_id, "since": pop.at,
             "publication": published, "version": 2,
         }]})
     );
+}
+
+/// A child of `ROUTING_PARENT` returned before the parent had any routes.
+async fn stand(repo: &PgJobs) -> JobId {
+    let (job, child) = nested_terminal(repo).await;
+    repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    job
+}
+
+/// Packets at work in the parent never crowd out the one that stands
+/// there, and a closed one is not named (e8ff389d, A2).
+#[tokio::test(flavor = "multi_thread")]
+async fn packets_at_work_do_not_hide_the_one_that_stands() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let mut jobs = Vec::new();
+    for _ in 0..=boss_jobs::station_frames::STANDING_READ_BOUND {
+        let (job, _) = packet(&repo).await;
+        repo.admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        jobs.push(job);
+    }
+    // The last by id: the read used to stop before reaching it.
+    let last = jobs
+        .into_iter()
+        .max_by_key(|job| *job.inner().as_uuid())
+        .unwrap();
+    let (_, child) = admit(&repo, last).await;
+    complete_row(&repo, child.step_ids[0]).await;
+    complete_row(&repo, child.step_ids[2]).await;
+    repo.return_station_frame_at(&last, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let closed = stand(&repo).await;
+    sqlx::query("UPDATE jobs SET status = 'cancelled' WHERE id = $1")
+        .bind(*closed.inner().as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let read = json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap());
+    assert_eq!(read["packets"].as_array().unwrap().len(), 1, "{read}");
+    assert_eq!(read["packets"][0]["job_id"], json!(last));
+    assert_eq!(read["total"], 1);
+    assert_eq!(read["read_whole"], true);
+}
+
+/// More standing than one read judges: the answer lists the bound and
+/// counts them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_past_its_bound_says_how_many_stand() {
+    use boss_jobs::station_frames::STANDING_READ_BOUND;
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    for _ in 0..=STANDING_READ_BOUND {
+        stand(&repo).await;
+    }
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    assert_eq!(read.packets.len(), STANDING_READ_BOUND);
+    assert_eq!(read.total, STANDING_READ_BOUND + 1);
+    assert!(!read.read_whole);
+}
+
+/// One packet whose frame evidence is damaged is named as unread, and
+/// the others are still answered (e8ff389d, A4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_packet_is_named_unread_and_hides_no_other() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let damaged = stand(&repo).await;
+    let sound = stand(&repo).await;
+    sqlx::query(
+        "UPDATE event_outbox SET dead_lettered_at = now()
+          WHERE kind = 'jobs.job.station_frame_popped' AND payload->>'job_id' = $1",
+    )
+    .bind(damaged.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    let named: Vec<JobId> = read.packets.iter().map(|packet| packet.job_id).collect();
+    assert_eq!(named, [sound]);
+    let [unread] = read.unread.as_slice() else {
+        panic!("the damaged packet must be named: {read:?}");
+    };
+    assert_eq!(unread.job_id, damaged);
+    assert!(unread.why.contains("undeliverable"), "{}", unread.why);
+    assert_eq!((read.total, read.read_whole), (2, false));
+}
+
+/// A hand-off the return resumes leaves nobody standing and no wait; one
+/// that was skipped resumes nothing, so its packet stands and says so
+/// (e8ff389d, A5).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_hand_off_that_resumed_takes_the_packet_on() {
+    use boss_jobs::station_frames::{AT_STATION, HandOff};
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    for skipped in [false, true] {
+        let (job, _) = packet(&repo).await;
+        repo.admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut own = Step::new(job, AT_STATION, "Hand off", 90);
+        own.spec_slug = Some("hand-off".into());
+        own.status = StepStatus::Ready;
+        own.metadata = json!({"station": STATION});
+        repo.add_step(&own).await.unwrap();
+        let HandOff::Admitted(child) = repo
+            .hand_off_to_station_at(&job, own.id, &stamp())
+            .await
+            .unwrap()
+        else {
+            panic!("the hand-off was refused");
+        };
+        if skipped {
+            sqlx::query("UPDATE steps SET status = 'skipped' WHERE id = $1")
+                .bind(*own.id.inner().as_uuid())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        complete_row(&repo, child.step_ids[0]).await;
+        complete_row(&repo, child.step_ids[2]).await;
+        repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+        let named: Vec<JobId> = read.packets.iter().map(|packet| packet.job_id).collect();
+        let expected: Vec<JobId> = skipped.then_some(job).into_iter().collect();
+        assert_eq!((named, read.total), (expected.clone(), expected.len()));
+        let wait = &step(&repo, child.step_ids[2]).await.metadata["held_for_parent_route"];
+        assert_eq!(wait.is_object(), skipped, "{wait}");
+    }
+}
+
+/// A RETURN IN FLIGHT IS NEVER MISSED (e8ff389d, A1). The return read "no
+/// live routes" and has not committed when the publication starts: the
+/// publication waits for it, so its answer names the packet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_waits_for_a_return_that_read_no_routes() {
+    let db = TestDb::new().await;
+    let draft = routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, child) = nested_terminal(&repo).await;
+    let stations = PgStations::new(db.pool.clone());
+    let staged = stations
+        .stage_routing_draft(&draft, &stamp())
+        .await
+        .unwrap();
+    // Hold the return open between its read of the routes and its commit.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_the_pop() RETURNS trigger AS $$ BEGIN
+             IF NEW.kind = 'jobs.job.station_frame_popped' THEN
+                 PERFORM pg_advisory_xact_lock(424242);
+             END IF; RETURN NEW; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER aaa_hold_the_pop BEFORE INSERT ON event_outbox
+             FOR EACH ROW EXECUTE FUNCTION hold_the_pop();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(424242)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Backends of THIS database waiting for an advisory lock.
+    let waiting = async |expected: i64| {
+        for _ in 0..500 {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if now == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    let popping = tokio::spawn({
+        let repo = PgJobs::new(db.pool.clone());
+        let terminal = child.step_ids[2];
+        async move { repo.return_station_frame_at(&job, terminal, &stamp()).await }
+    });
+    assert!(waiting(1).await, "the return never reached its pop");
+    let publishing = tokio::spawn({
+        let stations = PgStations::new(db.pool.clone());
+        let version = draft.version;
+        async move {
+            stations
+                .publish_routing(ROUTING_PARENT, version, staged, &stamp())
+                .await
+        }
+    });
+    assert!(
+        waiting(2).await,
+        "the publication did not wait for the return"
+    );
+    assert!(
+        stations
+            .live_routing(ROUTING_PARENT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    gate.commit().await.unwrap();
+    let popped = popping.await.unwrap().unwrap().unwrap();
+    publishing.await.unwrap().unwrap();
+    assert_eq!(popped.parent_route, None);
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    let named: Vec<JobId> = read.packets.iter().map(|packet| packet.job_id).collect();
+    assert_eq!(named, [job]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

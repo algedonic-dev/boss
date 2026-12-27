@@ -75,3 +75,115 @@ async fn postgres_batch_is_one_statement_and_preserves_the_port_rows() {
         .unwrap();
     assert!(repo.list_steps_for_jobs(&ids).await.is_err());
 }
+
+#[tokio::test]
+async fn postgres_batch_reads_a_full_backlog_without_a_disk_sort() {
+    let db = TestDb::new().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            (*db.pool.connect_options())
+                .clone()
+                .options([("work_mem", "4MB")]),
+        )
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id, status, priority, opened_on)
+           SELECT md5(g::text)::uuid, 'ship-a-change', 'custom', g::text, 'car', 'emp-1', 'open',
+                  'standard', DATE '2026-10-23' FROM generate_series(1, 1800) g;
+         INSERT INTO steps (id, job_id, kind, title, sort_order, metadata)
+           SELECT md5(j.id::text || n::text)::uuid, j.id, 'task', 'step', n / 2,
+                  jsonb_build_object('procedure', (
+                      SELECT string_agg(md5(j.id::text || n::text || k::text), '')
+                      FROM generate_series(1, 45) k))
+           FROM jobs j CROSS JOIN generate_series(0, 9) n;
+         ANALYZE steps;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM jobs ORDER BY id DESC")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1800);
+    let ids: Vec<JobId> = ids.into_iter().map(JobId::from_uuid).collect();
+    let temp_bytes = "SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database()";
+    let before: i64 = sqlx::query_scalar(temp_bytes)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let repo = PgJobs::new(pool.clone());
+    let start = std::time::Instant::now();
+    let got = repo.list_steps_for_jobs(&ids).await.unwrap();
+    let elapsed = start.elapsed();
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after: i64 = sqlx::query_scalar(temp_bytes)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    eprintln!(
+        "1800 packets: {elapsed:?}, {} temporary bytes",
+        after - before
+    );
+
+    let expected: Vec<(Uuid, i32, Uuid)> =
+        sqlx::query_as("SELECT job_id, sort_order, id FROM steps ORDER BY job_id, sort_order, id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let order: Vec<_> = got
+        .iter()
+        .map(|step| {
+            (
+                *step.job_id.inner().as_uuid(),
+                step.sort_order,
+                *step.id.inner().as_uuid(),
+            )
+        })
+        .collect();
+    assert_eq!(order.len(), 18_000);
+    assert_eq!(order, expected);
+    assert_eq!(after - before, 0, "the batch spilled to disk");
+}
+
+#[tokio::test]
+async fn postgres_batch_names_the_packet_and_step_when_a_row_is_unreadable() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (ids, steps) = seed(&repo).await;
+    let bad = &steps[0];
+    sqlx::raw_sql(
+        "ALTER TABLE steps DROP CONSTRAINT steps_status_check;
+         ALTER TABLE steps ALTER COLUMN title DROP NOT NULL",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (mutation, reason) in [
+        ("UPDATE steps SET status = 'bogus' WHERE id = $1", "bogus"),
+        (
+            "UPDATE steps SET status = 'pending', title = NULL WHERE id = $1",
+            "title",
+        ),
+    ] {
+        sqlx::query(mutation)
+            .bind(*bad.id.inner().as_uuid())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = repo
+            .list_steps_for_jobs(&ids)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains(&bad.job_id.to_string()), "{error}");
+        assert!(error.contains(&bad.id.to_string()), "{error}");
+    }
+}

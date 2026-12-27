@@ -141,7 +141,7 @@
   }
 </style>
 
-<div class="catalog">
+<div class="catalog theme-exec">
   <PageHeader
     eyebrow="Auth admin"
     title="Onboard + reset"

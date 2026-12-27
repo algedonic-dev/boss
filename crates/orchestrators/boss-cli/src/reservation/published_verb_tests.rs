@@ -125,23 +125,14 @@ impl Estate {
         }
     }
 
-    /// Run one `boss reservation …` line as clap reads it. The whole CLI's
-    /// parser is larger in a debug build than what a test thread's stack
-    /// has left under an async test, so it parses on a thread of its own.
+    /// Run one `boss reservation …` line as clap reads it.
     async fn boss(&self, args: &[&str]) -> Result<String> {
-        let line: Vec<String> = ["boss", "reservation"]
-            .iter()
-            .chain(args)
-            .map(ToString::to_string)
-            .collect();
-        let action = std::thread::Builder::new()
-            .stack_size(16 << 20)
-            .spawn(move || match crate::Cli::try_parse_from(line)?.command {
-                crate::Commands::Reservation(Cmd::Reservation { action }) => anyhow::Ok(action),
-                _ => bail!("the line is not a reservation verb"),
-            })?
-            .join()
-            .expect("the line parses")?;
+        let line = ["boss", "reservation"].iter().chain(args);
+        let crate::Commands::Reservation(Cmd::Reservation { action }) =
+            crate::Cli::try_parse_from(line)?.command
+        else {
+            bail!("the line is not a reservation verb")
+        };
         Box::pin(run(&self.wire, action)).await
     }
 

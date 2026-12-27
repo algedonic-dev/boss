@@ -154,18 +154,8 @@ async fn gate_supervision<R: JobsRepository + 'static, B: EventBus + 'static>(
         unread["last_successful"] = serde_json::json!({"state":"unknown","reason":"cadence history is unreadable or withheld"});
         return unread;
     };
-    let mut latest = Vec::new();
-    let mut latest_readable = true;
-    for rule in rules
-        .iter()
-        .filter(|r| crate::gate_queue_observation::participates(&r.verb))
-    {
-        match repo.last_firing(&rule.name).await {
-            Ok(Some(row)) => latest.push((rule.name.clone(), row)),
-            Ok(None) => {}
-            Err(_) => latest_readable = false,
-        }
-    }
+    let (latest, latest_readable) =
+        crate::gate_queue_observation::latest(repo.as_ref(), rules).await;
     let mut supervision =
         crate::gate_queue_observation::project(rules, &latest, latest_readable, Some(now));
     let history = crate::gate_queue_observation::history(repo.as_ref(), rules, now, 50, 20).await;
@@ -350,15 +340,22 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // stranded once their rows aged past it (d59c4a37). A failed page
     // cannot prove absence, so it refuses the request like train reads.
     // The dock's membership still comes from its station queue below.
+    // Of each car's metadata it asks for the three keys the yard reads
+    // (backlog aad6c5db): whole, these were 136 MB on 2026-12-27.
     let cars = {
         let filter = JobFilter {
             kind: Some("ship-a-change".to_string()),
             scope: scope.clone(),
             ..Default::default()
         };
-        crate::list_every::list_every(state.jobs.as_ref(), &filter, MAX_LIMIT)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?
+        crate::list_every::list_every_keeping(
+            state.jobs.as_ref(),
+            &filter,
+            Some(&yard::CAR_KEYS),
+            MAX_LIMIT,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?
     };
     let branch_of = |c: &Job| {
         c.metadata
@@ -532,16 +529,28 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // the five 400-row pages did (three of 1000 for 2358 holds on
     // 2026-10-20); the set's growth is the retire door's to bound
     // (1fb357f4), not a cap's to hide.
-    let held_runs =
-        crate::list_every::list_every(state.jobs.as_ref(), &gate_run(Some("hold")), MAX_LIMIT)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("yard: the held gate-run read could not finish: {e}"),
-                )
-                    .into_response()
-            })?;
+    //
+    // It asks for the runs still owed, not for the whole history (backlog
+    // aad6c5db). Every run ever gated on hold keeps the key, so on
+    // 2026-12-27 this was six pages, 5909 rows of about 17 KB, to keep 182.
+    // The query leaves out only what a row settles by itself
+    // (`yard::unawaited_on_its_row`), and the two whole rules below still
+    // judge every row it returns, so the kept set is the one they name.
+    let claimed = car_branches.iter().map(String::as_str).collect();
+    let settled = settled_car_branches.iter().map(String::as_str).collect();
+    let held = JobFilter {
+        unawaited_gate_runs: Some(yard::spent_branches(&claimed, &settled)),
+        ..gate_run(Some("hold"))
+    };
+    let held_runs = crate::list_every::list_every(state.jobs.as_ref(), &held, MAX_LIMIT)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("yard: the held gate-run read could not finish: {e}"),
+            )
+                .into_response()
+        })?;
     lap.mark("held_runs");
     // Resident requests do not expire with a client heartbeat or recency window.
     let open_runs = crate::list_every::list_every(
@@ -554,8 +563,6 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let claimed = car_branches.iter().map(String::as_str).collect();
-    let settled = settled_car_branches.iter().map(String::as_str).collect();
     let gate_runs = {
         let mut rows: Vec<boss_core::job::Job> =
             Vec::with_capacity(recent_runs.len() + held_runs.len());
@@ -596,6 +603,34 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     };
 
     lap.mark("gate_runs");
+
+    // The items the garage's reds were built for (backlog 730c3985): a
+    // red whose item has closed is settled by that close and drawn apart
+    // (`yard::garage_and_settled`). One batch read, and every row judged
+    // with this caller's scope, since a by-id read is not scoped. A read
+    // that fails settles nothing — every red stays rework, which is what
+    // the garage said before it read items at all — and says so in the
+    // log rather than hiding a red on a guess.
+    let red_items = {
+        let ids: Vec<boss_core::job::JobId> =
+            yard::garage_item_ids(&gate_runs, &settled_car_branches)
+                .iter()
+                .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+                .map(boss_core::job::JobId::from_uuid)
+                .collect();
+        if ids.is_empty() {
+            Vec::new()
+        } else {
+            match state.jobs.get_jobs(&ids).await {
+                Ok(items) => items.into_iter().filter(|j| scope.admits(j)).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "yard: the garage reds' items could not be read");
+                    Vec::new()
+                }
+            }
+        }
+    };
+    lap.mark("red_items");
 
     // The arrived population the in-flight ETA is measured against — a
     // read of its OWN, narrowed in SQL on `metadata.outcome`.
@@ -674,6 +709,7 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
             gate_acceptances: &gate_acceptances,
             car_branches: &car_branches,
             settled_car_branches: &settled_car_branches,
+            red_items: &red_items,
             arrived_trains: &arrived_trains,
             now: Some(now),
             cars: &cars,

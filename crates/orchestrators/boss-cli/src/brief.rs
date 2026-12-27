@@ -2818,6 +2818,13 @@ where
             (Some((car, RepairRead::Unread(why))), _) => {
                 Err(crate::dispatch::unread_repair_line(&car, &why))
             }
+            (Some((_, RepairRead::RepairIn(why))), _) => {
+                Err(format!("{why}\nThis brief carries no REPAIR section."))
+            }
+            (Some((_, RepairRead::ReviewPending { repair, review })), _) => Err(format!(
+                "{} This brief carries no REPAIR section.",
+                crate::dispatch::pending_repair_line(&repair.car, &review),
+            )),
             // The open partial cars could not be read in full (review
             // 2170bf0a B1): said, as the dispatch refuses it unforced.
             (_, Some(why)) => Err(crate::dispatch::unread_partials_line(id, &why)),
@@ -5922,6 +5929,38 @@ tenant_repo = \"acme/no-ref\"
             Ok(None),
             "a released car is owed no repair, so the brief names none — and says nothing"
         );
+    }
+
+    /// A REPAIR THAT IS IN IS SAID (item 3221560c). The held car's changes
+    /// were answered at a head no review has read, and the brief said
+    /// nothing, so it read as if a build were owed. The dispatch refused
+    /// the same packet with the sentence the builder needed.
+    #[tokio::test]
+    async fn a_hand_run_brief_says_when_the_repair_is_already_in() {
+        let repaired = "2".repeat(40);
+        let store = held_car_store("changes", None);
+        let fetch = |path: String| {
+            let car = path == format!("/api/jobs/{REPAIR_CAR}");
+            let read = store(path);
+            let repaired = repaired.clone();
+            async move {
+                let mut row = read.await?;
+                if let (true, Some(row)) = (car, row.as_mut()) {
+                    row["steps"][0]["metadata"]["hold_sha"] = json!(repaired);
+                }
+                Ok(row)
+            }
+        };
+        let said = repair_for(&repair_packet(), fetch, |_| Ok("2".repeat(40)))
+            .await
+            .expect_err("a repair that is in is said, never taken for nothing owed");
+        for want in [
+            "the repair is in and owes a review of that head, not another build",
+            &format!("boss dispatch {REPAIR_CAR} --step review"),
+            "no REPAIR section",
+        ] {
+            assert!(said.contains(want), "{want:?} in {said}");
+        }
     }
 
     /// A FAILED READ IS NOT "NOT OWED" (backlog f2b4385a, review 097cb662

@@ -130,16 +130,19 @@ async fn station_trust_boundary_survives_authored_versions_and_legacy_rows() {
     let db = TestDb::new().await;
     let registry = PgStations::new(db.pool.clone());
     let legacy = StationSpec::draft(
-        &declared.name,
+        "an-unmarked-target",
         &declared.title,
         declared.kind,
         declared.predicate.clone(),
         declared.created_at,
     );
     let now = legacy.created_at;
-    registry.create_draft(legacy, &author(), now).await.unwrap();
+    registry
+        .create_draft(legacy.clone(), &author(), now)
+        .await
+        .unwrap();
     let active = registry
-        .publish(&declared.name, &author(), now)
+        .publish(&legacy.name, &author(), now)
         .await
         .unwrap();
     assert!(
@@ -153,9 +156,9 @@ async fn station_trust_boundary_survives_authored_versions_and_legacy_rows() {
         .create_draft(declared.clone(), &author(), now)
         .await
         .unwrap();
-    assert_eq!(draft.version, 2);
+    assert_eq!(draft.version, 1);
     assert_eq!(
-        marked(registry.get_version(&declared.name, 2).await.unwrap()),
+        marked(registry.get_version(&declared.name, 1).await.unwrap()),
         "credentials"
     );
     registry
@@ -168,7 +171,7 @@ async fn station_trust_boundary_survives_authored_versions_and_legacy_rows() {
     );
 
     declared = load("money").unwrap().remove(0);
-    declared.version = 3;
+    declared.version = 2;
     registry
         .publish_declared(declared.clone(), &author(), now)
         .await
@@ -178,7 +181,7 @@ async fn station_trust_boundary_survives_authored_versions_and_legacy_rows() {
         "money"
     );
     assert_eq!(
-        marked(registry.get_version(&declared.name, 2).await.unwrap()),
+        marked(registry.get_version(&declared.name, 1).await.unwrap()),
         "credentials"
     );
     let raw: serde_json::Value = sqlx::query_scalar(
@@ -1179,6 +1182,52 @@ async fn a_linked_publication_waits_for_a_station_write_in_flight() {
         .expect("the pair is judged with the sidecar in its tree");
 }
 
+/// An authored publish waits for a station write in flight too (backlog
+/// 2e49ef93), so two rows that each fit a pool alone cannot both land and
+/// overdraw it: the second is judged beside the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authored_publication_is_judged_beside_the_station_write_in_flight() {
+    let db = TestDb::new().await;
+    let registry = PgStations::new(db.pool.clone());
+    let now = chrono::Utc::now();
+    registry
+        .create_draft(spec("authored"), &author(), now)
+        .await
+        .unwrap();
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO stations (name, version, status, title, kind, predicate)
+         VALUES ('sidecar', 1, 'active', 'Sidecar', 'group',
+                 '{\"tags_any\": [\"station:sidecar\"]}')",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let landing = async {
+        lock_waiters(&db, "stations", "ShareRowExclusiveLock", 1).await;
+        other.commit().await.unwrap();
+    };
+    let who = author();
+    let judge =
+        |before: &[StationSpec], after: &[StationSpec], _: &[boss_jobs::pools::PoolSpec]| {
+            let beside = |tree: &[StationSpec]| tree.iter().any(|row| row.name == "sidecar");
+            if beside(before) && beside(after) {
+                Err("judged beside the row in flight".to_string())
+            } else {
+                Ok(())
+            }
+        };
+    let publishing = registry.publish_draft_judged("authored", 1, &who, now, &judge);
+    let (published, ()) = tokio::join!(publishing, landing);
+    let refused = published.unwrap_err();
+    assert!(
+        matches!(&refused, StationError::Conflict(why)
+            if why.contains("judged beside the row in flight")),
+        "{refused}"
+    );
+    assert!(registry.get_active("authored").await.is_err());
+}
+
 /// An equipment row's automaton and bays survive the Pg adapter, and
 /// the table refuses what the viability lint refuses even to a write
 /// that never passes a door (item 0a78f8f8, register entry
@@ -1582,7 +1631,7 @@ async fn pg_writes_stage_their_events_in_the_outbox() {
         .expect("seeded active dock");
     let next = seeded.version + 1;
     let draft = registry
-        .create_draft(spec("loading-dock"), &author(), now)
+        .create_draft(seeded.clone(), &author(), now)
         .await
         .expect("draft the next version");
     assert_eq!(draft.version, next);
@@ -1651,8 +1700,9 @@ async fn the_dock_brake_migration_lands_on_a_hand_published_row() {
     );
 
     // Now the live cluster's shape: a later version published by hand
-    // that knows nothing about the clause.
-    let by_hand = StationSpec::draft(
+    // that knows nothing about the clause. A draft may not change what
+    // enters a live station (2e49ef93), so it lands as a declared row.
+    let mut by_hand = StationSpec::draft(
         "loading-dock",
         "Loading dock — parked ship-a-change cars",
         StationKind::Group,
@@ -1673,12 +1723,9 @@ async fn the_dock_brake_migration_lands_on_a_hand_published_row() {
         },
         now,
     );
-    registry
-        .create_draft(by_hand, &author(), now)
-        .await
-        .expect("draft a hand-authored version");
+    by_hand.version = seeded.version + 1;
     let hand_published = registry
-        .publish("loading-dock", &author(), now)
+        .publish_declared(by_hand, &author(), now)
         .await
         .expect("publish it");
     assert!(brake(&hand_published).is_empty(), "the hazard is set up");
@@ -2650,6 +2697,94 @@ async fn held_routing_publication_revalidates_the_exact_draft_and_records_once()
     assert_eq!(outbox_kinds(&db).await, before);
 }
 
+/// The publish answer names packets only to a seat whose REGISTERED role
+/// reads every packet, whatever role it asserts, and says so otherwise;
+/// a read that fails is said too. The set is live each time (e8ff389d).
+#[tokio::test(flavor = "multi_thread")]
+async fn who_stands_there_is_told_only_to_a_seat_that_reads_every_packet() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use boss_core::machine_gate::{MachineGate, Mode, Reading, Slots, gated};
+    use boss_core::publisher::{DomainPublisher, EventStamp};
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_policy_client::role_reader::RegistryRoles;
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+    use boss_testing::{RecordingEventBus, TestRequest};
+
+    const TOKEN: &str = "stations-pg-standing-read-fixture";
+    let shut = TestDb::new().await;
+    shut.pool.close().await;
+    // The role that reads packets, and the field the answer then holds.
+    for (reads_jobs, answers) in [
+        ("all-reader", "withheld"),
+        ("platform-admin", "read_failed"),
+    ] {
+        let db = TestDb::new().await;
+        let registry = Arc::new(PgStations::new(db.pool.clone()));
+        let draft = routing_draft_fixture(&registry).await;
+        let event = registry
+            .stage_routing_draft(&draft, &EventStamp::new("jobs", author()))
+            .await
+            .unwrap();
+        let roles = RegistryRoles::from_sources(
+            serde_json::json!({"total": 0, "data": []}),
+            serde_json::json!({"total": 0, "data": []}),
+            serde_json::json!([{"id": "emp-cto", "role": "platform-admin", "status": "active"}]),
+        )
+        .unwrap();
+        let bus = RecordingEventBus::new();
+        let policy = FakePolicyClient::builder()
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::workflow(),
+                Scope::All,
+            )
+            .allow(reads_jobs, Action::Read, Resource::job(), Scope::All)
+            .build();
+        let app = gated(
+            router(JobsApiState {
+                stations: Some(registry.clone()),
+                routing_draft_roles: Some(Arc::new(roles)),
+                ..JobsApiState::minimal(
+                    Arc::new(boss_jobs::PgJobs::new(shut.pool.clone())),
+                    bus.clone(),
+                    DomainPublisher::new(bus, "jobs"),
+                    Arc::new(policy),
+                    Arc::new(boss_clock_client::WallClockClient),
+                )
+            }),
+            Arc::new(MachineGate::new(
+                "jobs",
+                &[],
+                Reading::new(Mode::Report, Slots::new(Some(TOKEN.into()), None, None)),
+            )),
+        );
+        let response = TestRequest::post(format!(
+            "/api/stations/routing-drafts/{}/{}/publish",
+            draft.parent, draft.version
+        ))
+        .header(boss_core::machine_token::HEADER, TOKEN)
+        .json(&serde_json::json!({"draft_event": event}))
+        .as_user("emp-cto", "all-reader")
+        .send(&app)
+        .await;
+        response.assert_status(StatusCode::OK);
+        let receipt: serde_json::Value = response.assert_json();
+        assert_eq!(receipt["state"], "live");
+        let told = receipt["standing_without_route"].as_object().unwrap();
+        assert_eq!(told.keys().collect::<Vec<_>>(), [answers], "{told:?}");
+        assert!(
+            registry
+                .live_routing(&draft.parent)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 /// aae79d4d: a platform-admin seat publishes an ordinary parent route set
 /// and it goes live; the parent serves its live set, a stale or older
 /// version cannot replace it, and a set naming a protected destination is
@@ -2705,6 +2840,7 @@ async fn an_admin_seat_publishes_ordinary_parent_routes_and_they_go_live() {
                         Resource::workflow(),
                         Scope::All,
                     )
+                    .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
                     .allow("reader", Action::Read, Resource::workflow(), Scope::All)
                     .allow(
                         "workflow-editor",
@@ -2801,7 +2937,7 @@ async fn an_admin_seat_publishes_ordinary_parent_routes_and_they_go_live() {
     // route (design a46cd727 point 4); this repository holds no frames.
     assert_eq!(
         receipt["standing_without_route"],
-        serde_json::json!({"packets": [], "read_whole": true})
+        serde_json::json!({"packets": [], "total": 0, "read_whole": true})
     );
     let mut expected = outbox.clone();
     expected.push("jobs.station.routing_published".into());
@@ -2995,6 +3131,7 @@ async fn a_held_route_set_goes_live_only_on_davids_passkey_release() {
             DomainPublisher::new(bus, "jobs"),
             Arc::new(
                 FakePolicyClient::builder()
+                    .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
                     .allow(
                         "platform-admin",
                         Action::Update,
@@ -3125,7 +3262,7 @@ async fn a_held_route_set_goes_live_only_on_davids_passkey_release() {
     assert_eq!(receipt["released_by"], serde_json::json!(["emp-david"]));
     assert_eq!(
         receipt["standing_without_route"],
-        serde_json::json!({"packets": [], "read_whole": true})
+        serde_json::json!({"packets": [], "total": 0, "read_whole": true})
     );
     let mut expected = outbox.clone();
     expected.push("jobs.station.routing_published".into());
@@ -3758,12 +3895,11 @@ async fn an_accepted_contract_change_records_the_routes_that_accepted_it() {
     assert_eq!(event["metadata"]["returns"]["version"], 2);
     assert_eq!(
         event["_accepted_by"],
-        serde_json::json!({
+        serde_json::json!([{
             "parent": CONTRACT_PARENT,
             "children": [CONTRACT_CHILD],
-            "routes_version": 2,
-            "publication": publication.to_string(),
-        })
+            "routes": {"version": 2, "publication": publication.to_string()},
+        }])
     );
 
     // The same contract again: nothing to accept, nothing recorded.
@@ -3773,6 +3909,123 @@ async fn an_accepted_contract_change_records_the_routes_that_accepted_it() {
         .unwrap();
     let event = last_published(&db).await;
     assert!(event.get("_accepted_by").is_none(), "{event}");
+}
+
+/// Backlog d2dd1fe0: the default protocol is shared, so a new outcome of
+/// it is judged against EVERY station that declares no protocol. Each of
+/// their parents that has live routes must route it; one that has
+/// published none routes nothing today and is recorded so. Until this the
+/// change was refused because no parent was found at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_outcome_of_the_shared_default_is_judged_against_every_parent_that_uses_it() {
+    use boss_core::job::JobId;
+    use boss_core::publisher::EventStamp;
+    use boss_jobs::registry::{PgWorkflows, WorkflowError, WorkflowRegistry};
+    use boss_jobs::station_routes::StationRouteSet;
+
+    const KIND: &str = boss_jobs::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+    const OTHER: &str = "contract-other";
+    const OTHER_CHILD: &str = "contract-other-child";
+    let db = TestDb::new().await;
+    let stations = contract_fixture(&db).await;
+    standing_station(&stations, OTHER, None).await;
+    standing_station(&stations, OTHER_CHILD, Some(OTHER)).await;
+    let default = |version: u32, outcomes: &[&str]| {
+        let mut spec = contract_protocol(version, outcomes);
+        spec.kind = KIND.into();
+        spec.metadata.as_object_mut().unwrap().remove("owner");
+        spec
+    };
+    PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(&[default(1, &["done"])], &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let workflows = PgWorkflows::guarded(db.pool.clone(), std::sync::Arc::new(OneAdmin));
+    let publish = |spec| {
+        let workflows = &workflows;
+        async move {
+            workflows
+                .publish_authored(spec, JobId::new(), &author(), chrono::Utc::now())
+                .await
+        }
+    };
+    let stamp = EventStamp::new("jobs", author());
+    let route = |parent: &'static str, version: i32, rules: serde_json::Value| {
+        let (stations, stamp) = (&stations, &stamp);
+        async move {
+            let set: StationRouteSet = serde_json::from_value(
+                serde_json::json!({"parent": parent, "version": version, "rules": rules}),
+            )
+            .unwrap();
+            let staged = stations.stage_routing_draft(&set, stamp).await.unwrap();
+            stations
+                .publish_routing(parent, version, staged, stamp)
+                .await
+                .unwrap()
+        }
+    };
+    let to_child = |outcome: &str| serde_json::json!({"from": CONTRACT_SIBLING, "outcome": outcome, "to": CONTRACT_CHILD});
+    let from_child = |outcome: &str| serde_json::json!({"from": CONTRACT_CHILD, "outcome": outcome, "to": CONTRACT_SIBLING});
+
+    // The parent with live routes does not route the new outcome yet; the
+    // one with none is not what the change waits for.
+    let refusal = publish(default(2, &["done", "held"])).await.unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains(CONTRACT_PARENT) && why.contains(CONTRACT_SIBLING)
+                && !why.contains(OTHER)),
+        "{refusal}"
+    );
+
+    let publication = route(
+        CONTRACT_PARENT,
+        2,
+        serde_json::json!([
+            from_child("done"),
+            from_child("held"),
+            to_child("done"),
+            to_child("held")
+        ]),
+    )
+    .await;
+    publish(default(2, &["done", "held"])).await.unwrap();
+    let event: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM event_outbox
+          WHERE kind = 'jobs.kind.published' AND payload->>'kind' = $1
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(KIND)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        event["_accepted_by"],
+        serde_json::json!([
+            {"parent": OTHER, "children": [OTHER_CHILD], "routes": null},
+            {"parent": CONTRACT_PARENT, "children": [CONTRACT_SIBLING],
+             "routes": {"version": 2, "publication": publication.to_string()}},
+        ])
+    );
+
+    // Once the other parent routes too, both answer, and each that does
+    // not route a new outcome is named.
+    route(
+        OTHER,
+        1,
+        serde_json::json!([
+            {"from": OTHER_CHILD, "outcome": "done", "to": OTHER_CHILD},
+            {"from": OTHER_CHILD, "outcome": "held", "to": OTHER_CHILD},
+        ]),
+    )
+    .await;
+    let refusal = publish(default(3, &["done", "held", "refused"]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, WorkflowError::Conflict(why)
+            if why.contains("`contract-parent`") && why.contains("`contract-other`")),
+        "{refusal}"
+    );
 }
 
 async fn standing_station(registry: &PgStations, name: &str, parent: Option<&str>) {
@@ -3979,4 +4232,317 @@ async fn station_event_kinds_are_registered() {
             boss_jobs::events::STATION_SELECTION_EVIDENCE.to_string(),
         ]
     );
+}
+
+/// The station door and the pools door over one database, as an operator
+/// reaches them.
+fn one_tree_doors(db: &TestDb) -> axum::Router {
+    use boss_jobs::http::{JobsApiState, router};
+    use boss_policy_client::{Action, FakePolicyClient, Resource, Scope};
+    use std::sync::Arc;
+
+    let bus = boss_testing::RecordingEventBus::new();
+    router(JobsApiState {
+        stations: Some(Arc::new(PgStations::new(db.pool.clone()))),
+        pools: Some(Arc::new(boss_jobs::pools::PgPools::new(db.pool.clone()))),
+        ..JobsApiState::minimal(
+            Arc::new(boss_jobs::PgJobs::new(db.pool.clone())),
+            bus.clone(),
+            boss_core::publisher::DomainPublisher::new(bus, "jobs"),
+            Arc::new(
+                FakePolicyClient::builder()
+                    .allow("ceo", Action::Update, Resource::workflow(), Scope::All)
+                    .allow("ceo", Action::Publish, Resource::pool(), Scope::All)
+                    .allow("ceo", Action::Retire, Resource::pool(), Scope::All)
+                    .build(),
+            ),
+            Arc::new(boss_clock_client::WallClockClient),
+        )
+    })
+}
+
+fn tree_pool(name: &str, version: i32, amount: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "version": version, "status": "active", "unit": "slot",
+        "kind": "flow", "capacity": {"state": "configured", "amount": amount},
+        "capacity_from": "the one-tree fixture",
+    })
+}
+
+/// A company holding `desk`, `desk` holding `shelf`, and `lone` beside
+/// them; two pools of 5, one of which `desk` holds 2 of.
+async fn one_tree(db: &TestDb) -> (PgStations, [StationSpec; 4]) {
+    use boss_jobs::pools::PoolRegistry;
+
+    let now = chrono::Utc::now();
+    let pools = boss_jobs::pools::PgPools::new(db.pool.clone());
+    for name in ["robots:held", "robots:spare"] {
+        let spec = boss_jobs::pools::authored_row(&tree_pool(name, 1, "5")).unwrap();
+        pools.publish_declared(spec, &author(), now).await.unwrap();
+    }
+    let stand = |name: &str, id: &str, parent: Option<&str>| StationSpec {
+        id: Some(id.into()),
+        parent: parent.map(Into::into),
+        mode: Some(StationMode::Standing),
+        version: 1,
+        ..spec(name)
+    };
+    let company = "4e708191-8909-4ceb-863f-16a891b67695";
+    let desk = "ff3884b7-0192-42b3-a8ff-9b74eb855b96";
+    let mut rows = [
+        stand("one-tree-company", company, None),
+        stand("one-tree-desk", desk, Some(company)),
+        stand(
+            "one-tree-shelf",
+            "095645c3-4d41-4237-b8ab-ee5297836cca",
+            Some(desk),
+        ),
+        stand(
+            "one-tree-lone",
+            "0b1d8a36-1f5c-4a36-9c5e-6d8f0f3f2a11",
+            Some(company),
+        ),
+    ];
+    rows[1].allocation.insert(
+        "robots:held".into(),
+        boss_jobs::resources::Quantity::parse("2").unwrap(),
+    );
+    let registry = PgStations::new(db.pool.clone());
+    for row in &rows {
+        registry
+            .publish_declared(row.clone(), &author(), now)
+            .await
+            .unwrap();
+    }
+    (registry, rows)
+}
+
+/// Send `request` while `beside`, another writer's open transaction, holds
+/// what it wrote; commit that writer once the request waits for `mode` on
+/// `relation`, or has answered without waiting; and hand back the answer.
+async fn answered_beside(
+    db: &TestDb,
+    beside: sqlx::Transaction<'static, sqlx::Postgres>,
+    relation: &str,
+    mode: &str,
+    request: boss_testing::TestRequest,
+) -> boss_testing::TestResponse {
+    let app = one_tree_doors(db);
+    let answer = tokio::spawn(async move { request.as_user("emp-cto", "ceo").send(&app).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND mode = $2 AND NOT granted",
+        )
+        .bind(relation)
+        .bind(mode)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting > 0 || answer.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write neither waited for {mode} on {relation} nor answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    beside.commit().await.unwrap();
+    answer.await.unwrap()
+}
+
+/// Backlog 2e49ef93, review aee80c64 A2. The door read the pools before the
+/// write's lock, so a pool retired beside the publish left a live station
+/// holding a pool nobody declares. The pools are read under the lock now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_station_publish_is_judged_by_the_pools_that_stand_when_it_lands() {
+    let db = TestDb::new().await;
+    let (registry, [_, _, _, lone]) = one_tree(&db).await;
+    let mut third = lone.clone();
+    third.name = "one-tree-third".into();
+    third.id = Some("6b1b3a52-93b2-4d57-8a94-0d6f8c3a7b22".into());
+    third.allocation.insert(
+        "robots:spare".into(),
+        boss_jobs::resources::Quantity::parse("1").unwrap(),
+    );
+    registry
+        .create_draft(third.clone(), &author(), chrono::Utc::now())
+        .await
+        .unwrap();
+
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE resource_pools SET status = 'retired' WHERE name = 'robots:spare'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let answer = answered_beside(
+        &db,
+        other,
+        "resource_pools",
+        "ShareLock",
+        boss_testing::TestRequest::post("/api/stations/one-tree-third/versions/1/publish"),
+    )
+    .await;
+    answer.assert_status(axum::http::StatusCode::CONFLICT);
+    let said = answer.body_text();
+    assert!(
+        said.contains("`robots:spare`, which no active pool row declares"),
+        "{said}"
+    );
+    assert!(registry.get_active("one-tree-third").await.is_err());
+}
+
+/// The mirror image, at both pool writes: the stations were read before the
+/// pool's lock, so an allocation landing beside a pool change was left with
+/// no pool, or with more of one than it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_change_is_judged_by_the_stations_that_stand_when_it_lands() {
+    for (path, body, says) in [
+        (
+            "/api/pools/robots:spare/retire",
+            None,
+            "`robots:spare`, which no active pool row declares",
+        ),
+        (
+            "/api/pools/robots:spare/publish",
+            Some(tree_pool("robots:spare", 2, "1")),
+            "robots:spare",
+        ),
+    ] {
+        let db = TestDb::new().await;
+        one_tree(&db).await;
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE stations SET allocation = '{\"robots:spare\": \"4\"}'
+             WHERE name = 'one-tree-lone' AND status = 'active'",
+        )
+        .execute(&mut *other)
+        .await
+        .unwrap();
+        let mut request = boss_testing::TestRequest::post(path);
+        if let Some(body) = &body {
+            request = request.json(body);
+        }
+        let answer = answered_beside(&db, other, "stations", "ShareLock", request).await;
+        answer.assert_status(axum::http::StatusCode::CONFLICT);
+        let said = answer.body_text();
+        assert!(
+            said.contains(says) && said.contains("one-tree-"),
+            "{path}: {said}"
+        );
+        let live: Vec<i32> = sqlx::query_scalar(
+            "SELECT version FROM resource_pools WHERE name = 'robots:spare' AND status = 'active'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, [1], "{path}: nothing was written");
+    }
+}
+
+/// A judged pool write waits for the stations BEFORE it takes its pool's
+/// lineage. A native claim holds `stations` SHARE and then waits for a
+/// pool's lineage, and a station publish waits for that claim: a pool write
+/// holding the lineage while it queued behind the publish would close the
+/// ring.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_write_waiting_for_the_stations_holds_no_lineage() {
+    for (path, body) in [
+        ("/api/pools/robots:spare/retire", None),
+        (
+            "/api/pools/robots:spare/publish",
+            Some(tree_pool("robots:spare", 2, "4")),
+        ),
+    ] {
+        let db = TestDb::new().await;
+        one_tree(&db).await;
+        let mut publisher = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE stations IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *publisher)
+            .await
+            .unwrap();
+        let app = one_tree_doors(&db);
+        let mut request = boss_testing::TestRequest::post(path).as_user("emp-cto", "ceo");
+        if let Some(body) = &body {
+            request = request.json(body);
+        }
+        let answer = tokio::spawn(async move { request.send(&app).await });
+        lock_waiters(&db, "stations", "ShareLock", 1).await;
+        let free: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('resource_pools'), hashtext('robots:spare'))",
+        )
+        .fetch_one(&mut *publisher)
+        .await
+        .unwrap();
+        assert!(
+            free,
+            "{path}: the lineage is held while the stations are awaited"
+        );
+        publisher.commit().await.unwrap();
+        answer
+            .await
+            .unwrap()
+            .assert_status(axum::http::StatusCode::OK);
+    }
+}
+
+/// A retirement is judged against the tree as it stands when it lands
+/// (backlog 2e49ef93): a child moved under the station beside it, or a pool
+/// naming it, is seen, and the station keeps its row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_station_retirement_is_judged_by_the_tree_that_stands_when_it_lands() {
+    for (write, relation, mode, says) in [
+        (
+            "UPDATE stations SET parent = '0b1d8a36-1f5c-4a36-9c5e-6d8f0f3f2a11'
+             WHERE name = 'one-tree-shelf' AND status = 'active'",
+            "stations",
+            "ShareRowExclusiveLock",
+            "station `one-tree-shelf` names parent",
+        ),
+        (
+            "UPDATE resource_pools SET spec = spec || '{\"station\": \"one-tree-lone\"}'
+             WHERE name = 'robots:spare' AND status = 'active'",
+            "resource_pools",
+            "ShareLock",
+            "pool `robots:spare` names station `one-tree-lone`",
+        ),
+    ] {
+        let db = TestDb::new().await;
+        let (registry, _) = one_tree(&db).await;
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query(write).execute(&mut *other).await.unwrap();
+        let answer = answered_beside(
+            &db,
+            other,
+            relation,
+            mode,
+            boss_testing::TestRequest::post("/api/stations/one-tree-lone/retire"),
+        )
+        .await;
+        let said = answer.body_text();
+        assert_eq!(answer.status, 409, "beside {write}: {said}");
+        assert!(said.contains(says), "{said}");
+        registry
+            .get_active("one-tree-lone")
+            .await
+            .expect("a refused retirement writes nothing");
+        assert!(
+            !outbox_kinds(&db)
+                .await
+                .contains(&STATION_RETIRED.to_string())
+        );
+    }
+
+    // Beside nothing, the same leaf retires.
+    let db = TestDb::new().await;
+    let (registry, _) = one_tree(&db).await;
+    boss_testing::TestRequest::post("/api/stations/one-tree-lone/retire")
+        .as_user("emp-cto", "ceo")
+        .send(&one_tree_doors(&db))
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+    assert!(registry.get_active("one-tree-lone").await.is_err());
 }

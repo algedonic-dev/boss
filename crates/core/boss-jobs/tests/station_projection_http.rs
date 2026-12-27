@@ -115,6 +115,13 @@ fn authored_dock() -> StationSpec {
 fn app(extra: Option<StationSpec>) -> axum::Router {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     kinds.seed(bill_kind()).unwrap();
+    app_with_registry(extra, Some(kinds))
+}
+
+fn app_with_registry(
+    extra: Option<StationSpec>,
+    kinds: Option<Arc<InMemoryWorkflows>>,
+) -> axum::Router {
     let stations = Arc::new(InMemoryStations::new());
     stations.seed(authored_dock()).unwrap();
     if let Some(s) = extra {
@@ -130,7 +137,7 @@ fn app(extra: Option<StationSpec>) -> axum::Router {
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
         stations: Some(stations as Arc<dyn StationRegistry>),
-        kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
+        kind_registry: kinds.map(|registry| registry as Arc<dyn WorkflowRegistry>),
         ..JobsApiState::minimal(
             Arc::new(InMemoryJobs::new()),
             bus,
@@ -192,6 +199,65 @@ async fn post_bill_with_metadata(app: &axum::Router, id: &str, metadata: serde_j
 
 fn row<'a>(v: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
     v["data"].as_array()?.iter().find(|s| s["name"] == name)
+}
+
+#[tokio::test]
+async fn station_lists_name_the_live_default_without_rewriting_declarations() {
+    use boss_jobs::registry::WorkflowStatus;
+    use serde_json::json;
+
+    let kinds = Arc::new(InMemoryWorkflows::for_fixture());
+    let mut default = bill_kind();
+    default.kind = "default-station-admission".into();
+    default.status = WorkflowStatus::Draft;
+    default.version = 2;
+    kinds.seed(default.clone()).unwrap();
+
+    let mut explicit = authored_dock();
+    explicit.name = "testing".into();
+    explicit.id = Some(uuid::Uuid::new_v4().to_string());
+    explicit.admits_with = Some("vendor-bill".into());
+    let app = app_with_registry(Some(explicit), Some(kinds.clone()));
+
+    let (status, before) = get_json(&app, "/api/stations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["default_admission"], json!({"status": "absent"}));
+
+    // A later draft must not hide the earlier live version.
+    default.version = 1;
+    default.status = WorkflowStatus::Active;
+    kinds.seed(default).unwrap();
+    let (status, after) = get_json(&app, "/api/stations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after["default_admission"],
+        json!({"status": "active", "kind": "default-station-admission", "version": 1})
+    );
+    assert_eq!(
+        row(&after, "testing").unwrap()["admits_with"],
+        "vendor-bill"
+    );
+    assert!(
+        row(&after, "loading-dock")
+            .unwrap()
+            .get("admits_with")
+            .is_none()
+    );
+    let _: Vec<StationSpec> = serde_json::from_value(after["data"].clone()).unwrap();
+
+    let (status, subtree) = get_json(&app, "/api/stations?under=testing").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(subtree["default_admission"], after["default_admission"]);
+}
+
+#[tokio::test]
+async fn station_lists_distinguish_an_unwired_workflow_registry() {
+    let (status, body) = get_json(&app_with_registry(None, None), "/api/stations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["default_admission"],
+        serde_json::json!({"status": "unavailable"})
+    );
 }
 
 /// The listing carries a station no `stations` row declares.

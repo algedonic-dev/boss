@@ -1,7 +1,16 @@
 //! A read of the latest resident supervision, never a substitute for it.
 use crate::cadence::{CadenceRuleRow, LastFiring};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde_json::{Value, json};
+
+/// How many rules are read at once, which is how many connections one
+/// reading can hold: each read takes one for its own statement, and the
+/// newest firings are read before the histories, never beside them. It
+/// was one at a time, which made the phase the sum of its rules (backlog
+/// aad6c5db). Four is every rule that takes part today, and a fifth of
+/// the jobs API's pool of twenty.
+const RULES_AT_ONCE: usize = 4;
 
 pub fn participates(verb: &str) -> bool {
     matches!(verb, "reconcile" | "board" | "run" | "refresh")
@@ -10,6 +19,99 @@ pub fn unknown(reason: &str) -> Value {
     json!({"contract_version":1,"state":"unknown","reason":reason})
 }
 
+/// The newest firing of every rule that takes part, in the rules' order,
+/// and whether every one of them could be read.
+pub async fn latest(
+    repo: &dyn crate::cadence::CadenceRepository,
+    rules: &[CadenceRuleRow],
+) -> (Vec<(String, LastFiring)>, bool) {
+    let asked: Vec<_> = rules
+        .iter()
+        .filter(|r| participates(&r.verb))
+        .map(|rule| async move { (rule.name.clone(), repo.last_firing(&rule.name).await) })
+        .collect();
+    let mut answers = futures::stream::iter(asked).buffered(RULES_AT_ONCE);
+    let mut newest = Vec::new();
+    let mut readable = true;
+    while let Some((name, answer)) = answers.next().await {
+        match answer {
+            Ok(Some(firing)) => newest.push((name, firing)),
+            Ok(None) => {}
+            Err(_) => readable = false,
+        }
+    }
+    (newest, readable)
+}
+
+/// What one rule's history gave: the pages read, the newest qualified
+/// record among them, and why the rule could not be settled, if it could not.
+struct RuleHistory {
+    reads: Vec<Value>,
+    qualified: Option<crate::cadence::NewFiring>,
+    settled: Result<(), String>,
+}
+
+async fn rule_history(
+    repo: &dyn crate::cadence::CadenceRepository,
+    rule: &CadenceRuleRow,
+    now: DateTime<Utc>,
+    page_size: usize,
+    max_pages: usize,
+) -> RuleHistory {
+    let mut reads = Vec::new();
+    let mut qualified = None;
+    let settled = async {
+        let mut cursor: Option<(DateTime<Utc>, String)> = None;
+        for _ in 0..max_pages {
+            let rows = repo.firing_history(&rule.name, Some("gate_queue"), cursor.clone(), page_size)
+                .await.map_err(|error| format!("history read for {} failed: {error}",rule.name))?;
+            reads.push(json!({"rule":rule.name,"before":cursor,"rows":rows}));
+            if rows.len() > page_size { return Err("history exceeded its requested page bound".into()); }
+            let mut previous = cursor.clone();
+            for row in &rows {
+                let key = (row.fired_at, row.firing_id.clone());
+                if row.rule_name != rule.name || row.firing_id.is_empty()
+                    || row.fired_at > now || previous.as_ref().is_some_and(|p| key >= *p) {
+                    return Err("history returned an invalid identity, future timestamp, or nonexclusive order".into());
+                }
+                previous = Some(key);
+                if row.detail.pointer("/observations/gate_queue").is_none() {
+                    return Err("history omitted the requested named observation".into());
+                }
+            }
+            for row in &rows {
+                let Some(observation) = row.detail.pointer("/observations/gate_queue") else {
+                    return Err("history omitted the requested named observation".into());
+                };
+                if row.detail.get("rc").and_then(Value::as_i64) == Some(0)
+                    && participates(&row.verb)
+                    && observation.get("contract_version").and_then(Value::as_u64) == Some(1)
+                    && observation.get("state").and_then(Value::as_str) == Some("completed")
+                    && observation.get("error") == Some(&Value::Null)
+                    && observation.get("report").is_some_and(Value::is_object)
+                    && observation.get("source_build").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                    && observation.get("observed_at").and_then(Value::as_str).and_then(crate::gate_reservation::instant)
+                        .is_some_and(|at| at >= row.fired_at && at <= now) {
+                    qualified = Some(row.clone());
+                    return Ok(());
+                }
+            }
+            if rows.len() < page_size { return Ok(()); }
+            cursor = previous;
+        }
+        Err(format!("history read budget exhausted for {}; no complete last-success claim",rule.name))
+    }.await;
+    RuleHistory {
+        reads,
+        qualified,
+        settled,
+    }
+}
+
+/// The rules are read together and judged in their own order, so the
+/// answer is the one a read in turn gives: the first rule that cannot be
+/// settled ends it, and no page of a later rule is listed. Reads already
+/// out for later rules are then dropped.
 pub async fn history(
     repo: &dyn crate::cadence::CadenceRepository,
     rules: &[CadenceRuleRow],
@@ -19,57 +121,32 @@ pub async fn history(
 ) -> Value {
     let mut reads = Vec::new();
     let mut best: Option<crate::cadence::NewFiring> = None;
-    let result: Result<(), String> = async {
-        if !(1..=500).contains(&page_size) || max_pages == 0 || max_pages > 1000 {
-            return Err("history read budget is invalid".into());
-        }
-        for rule in rules.iter().filter(|r| participates(&r.verb)) {
-            let mut cursor: Option<(DateTime<Utc>, String)> = None;
-            let mut finished = false;
-            for _ in 0..max_pages {
-                let rows = repo.firing_history(&rule.name, Some("gate_queue"), cursor.clone(), page_size)
-                    .await.map_err(|error| format!("history read for {} failed: {error}",rule.name))?;
-                reads.push(json!({"rule":rule.name,"before":cursor,"rows":rows}));
-                if rows.len() > page_size { return Err("history exceeded its requested page bound".into()); }
-                let mut previous = cursor.clone();
-                for row in &rows {
-                    let key = (row.fired_at, row.firing_id.clone());
-                    if row.rule_name != rule.name || row.firing_id.is_empty()
-                        || row.fired_at > now || previous.as_ref().is_some_and(|p| key >= *p) {
-                        return Err("history returned an invalid identity, future timestamp, or nonexclusive order".into());
-                    }
-                    previous = Some(key);
-                    if row.detail.pointer("/observations/gate_queue").is_none() {
-                        return Err("history omitted the requested named observation".into());
-                    }
-                }
-                for row in &rows {
-                    let Some(observation) = row.detail.pointer("/observations/gate_queue") else {
-                        return Err("history omitted the requested named observation".into());
-                    };
-                    if row.detail.get("rc").and_then(Value::as_i64) == Some(0)
-                        && participates(&row.verb)
-                        && observation.get("contract_version").and_then(Value::as_u64) == Some(1)
-                        && observation.get("state").and_then(Value::as_str) == Some("completed")
-                        && observation.get("error") == Some(&Value::Null)
-                        && observation.get("report").is_some_and(Value::is_object)
-                        && observation.get("source_build").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-                        && observation.get("observed_at").and_then(Value::as_str).and_then(crate::gate_reservation::instant)
-                            .is_some_and(|at| at >= row.fired_at && at <= now) {
-                        if best.as_ref().is_none_or(|b| (&row.fired_at,&row.firing_id,&row.rule_name) > (&b.fired_at,&b.firing_id,&b.rule_name)) {
-                            best = Some(row.clone());
-                        }
-                        finished = true;
-                        break;
-                    }
-                }
-                if finished || rows.len() < page_size { finished = true; break; }
-                cursor = previous;
+    let mut result: Result<(), String> = Ok(());
+    if !(1..=500).contains(&page_size) || max_pages == 0 || max_pages > 1000 {
+        result = Err("history read budget is invalid".into());
+    } else {
+        let asked: Vec<_> = rules
+            .iter()
+            .filter(|r| participates(&r.verb))
+            .map(|rule| rule_history(repo, rule, now, page_size, max_pages))
+            .collect();
+        let mut answers = futures::stream::iter(asked).buffered(RULES_AT_ONCE);
+        while let Some(answer) = answers.next().await {
+            reads.extend(answer.reads);
+            if answer.settled.is_err() {
+                result = answer.settled;
+                break;
             }
-            if !finished { return Err(format!("history read budget exhausted for {}; no complete last-success claim",rule.name)); }
+            if let Some(row) = answer.qualified
+                && best.as_ref().is_none_or(|b| {
+                    (&row.fired_at, &row.firing_id, &row.rule_name)
+                        > (&b.fired_at, &b.firing_id, &b.rule_name)
+                })
+            {
+                best = Some(row);
+            }
         }
-        Ok(())
-    }.await;
+    }
     match result {
         Err(reason) => json!({"state":"unknown","reason":reason,"reads":reads}),
         Ok(()) => match best {

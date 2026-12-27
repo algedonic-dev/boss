@@ -50,7 +50,8 @@ impl Fingerprint {
 /// renewal that wrote it, so no caller supplies a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// The login a stream started with; its id is its own, not a nonce.
+    /// The login a stream started with; its id is the enrollment that put it
+    /// there, not a nonce (files/selection.rs).
     Installed(Id),
     Uploaded(Uuid),
     RenewalInput(Uuid),
@@ -62,7 +63,7 @@ pub(crate) enum Place {
 impl Place {
     pub(crate) fn file(&self) -> String {
         match self {
-            Self::Installed(_) => "installed.auth".into(),
+            Self::Installed(first) => format!("generation-{}.auth", first.0),
             Self::Uploaded(n) => format!("upload-{n}-original.private"),
             Self::RenewalInput(n) => format!("renew-{n}-original.private"),
             Self::RefreshResponse(n) => format!("renew-{n}-refresh-response.private"),

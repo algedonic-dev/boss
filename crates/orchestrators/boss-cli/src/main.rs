@@ -18,6 +18,8 @@ mod car_unland;
 mod census;
 mod channels;
 mod check;
+mod check_ask;
+mod check_host;
 mod classify;
 mod cli_inputs;
 mod company_outcomes;
@@ -93,6 +95,7 @@ mod owed_review;
 mod own_temp;
 mod owner;
 mod park;
+mod parse_stack;
 mod pool;
 mod pool_runners;
 #[cfg(test)]
@@ -128,7 +131,9 @@ mod sor_client;
 mod source_backfill;
 mod stage_timing;
 mod start_inputs;
+mod station_publish;
 mod station_pull;
+mod station_route;
 mod steps;
 mod strike_release;
 mod tenant;
@@ -164,8 +169,13 @@ mod worktree_release;
     // backup script, retired with that path on 2026-09-18 (e109bd71).
     after_help = "Backups: the cluster's boss-pg-backup CronJob is the backup (infra/cluster/manifests/boss-backup.yaml); there is no `boss backup` verb."
 )]
-struct Cli {
+struct Tree {
     #[command(subcommand)]
+    command: Commands,
+}
+
+/// A `boss` command line. `parse_stack` reads it, on a stack of its own.
+struct Cli {
     command: Commands,
 }
 
@@ -216,7 +226,64 @@ enum StationAction {
     /// GET only. Claims, files, releases and writes nothing, and ends no
     /// entry (backlog b1b5c0aa, design 73e6ed27). Exits 1 when the
     /// server's evidence is unavailable or contradictory.
-    Pending,
+    Pending {
+        /// Retire that entry instead, if the server shows its attempt
+        /// settled: read by GET under the journal's lock, its bytes kept
+        /// beside the journal. It claims, files and releases nothing, and
+        /// pulls nothing afterwards: a pull is a separate command. Exits 1,
+        /// keeping the entry, on anything less.
+        #[arg(long)]
+        reconcile: bool,
+    },
+    /// Put a station's feed limit or queue order live, without a car: the
+    /// live row with only the named values changed, dry-run, drafted,
+    /// published and read back. Every other field still changes by a car.
+    #[command(group(clap::ArgGroup::new("value").required(true).multiple(true)
+        .args(["feed_limit", "no_feed_limit", "discipline"])))]
+    Publish {
+        /// The station's name, e.g. `gates`.
+        name: String,
+        /// The most work this station's feed may hold at once.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        feed_limit: Option<i32>,
+        /// Remove the feed limit: no feeding station is held back for it,
+        /// and none of them can be published live until it has one again.
+        #[arg(long, conflicts_with = "feed_limit")]
+        no_feed_limit: bool,
+        /// The queue order, first key first, e.g. `priority,age`.
+        #[arg(long, value_delimiter = ',', value_parser = ["priority", "age", "due", "recency"])]
+        discipline: Option<Vec<String>>,
+        /// The live version you judged this against; refused if it moved.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        over: i32,
+        /// Check and report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Make a parent station's routes live from its reviewed file, e.g.
+    /// `infra/platform/station-routes/engineering.toml`: judged against the
+    /// live stations and protocols, saved, published and read back. Refused
+    /// when a route leads into a protected station: that is David's release.
+    Route {
+        file: std::path::PathBuf,
+        /// Check and report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Put a published version's feed limit and queue order live again, as
+    /// a new version. Refused when that version differs in any other field.
+    Revert {
+        name: String,
+        /// The published version whose values to restore.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        to: i32,
+        /// The live version you judged this against; refused if it moved.
+        #[arg(long, value_name = "VERSION", value_parser = rule::positive_version)]
+        over: i32,
+        /// Check and report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// `large_enum_variant` is allowed deliberately. This enum is the
@@ -390,7 +457,7 @@ enum Commands {
             requires = "superseded_by",
             conflicts_with_all = [
                 "branch", "withdraw", "reason", "reason_file", "wait", "submit", "mode",
-                "manifest", "rebase", "hold", "force_regate", "stale_base_anyway", "park_file",
+                "manifest", "rebase", "hold", "measurement_only", "force_regate", "stale_base_anyway", "park_file",
                 "namespace", "park_summary", "park_excludes", "park_test", "park_verified",
                 "park_backlog_item", "park_partial_item", "park_no_item", "park_design",
                 "park_after", "park_also_answers", "park_bundle_leaves", "park_probe",
@@ -427,7 +494,7 @@ enum Commands {
             value_name = "GATE-RUN",
             conflicts_with_all = [
                 "branch", "wait", "submit", "mode", "manifest", "rebase", "hold",
-                "force_regate", "stale_base_anyway", "park_file",
+                "force_regate", "stale_base_anyway", "park_file", "measurement_only",
             ]
         )]
         withdraw: Option<String>,
@@ -741,6 +808,13 @@ enum Commands {
         /// cap 150) or C (4 x 4, cap 100). Needs --trial.
         #[arg(long, value_name = "A|B|C", requires = "trial")]
         arm: Option<String>,
+        /// Gate for the reading alone, saying why: the green delivers no
+        /// change, so nothing counts it as one stuck between testing and
+        /// shipping (backlog 68c9d3b7). Recorded on the gate-run as
+        /// `measurement_only`. Refused with --park-* or --hold; under
+        /// BOSS_AGENT_RUN the gate-run does not name the run.
+        #[arg(long, value_name = "REASON")]
+        measurement_only: Option<String>,
     },
     /// Park a gated branch as a car, carrying its receipt.
     ///
@@ -2455,6 +2529,9 @@ enum JobAction {
         /// its value (e.g. `--has estate_finding`). One key per run.
         #[arg(long, value_name = "KEY")]
         has: Vec<String>,
+        /// Only jobs with an unassigned ready step of this exact slug.
+        #[arg(long, value_name = "SLUG")]
+        unassigned_ready_step: Option<String>,
     },
     /// Read a batch of oldest aged-triage candidates in one area as JSON.
     /// This read leaves every job and claim as it found it.
@@ -2483,7 +2560,11 @@ enum JobAction {
         /// and the record (backlog 6f1e9b99). Exclusive with --title.
         #[arg(long, conflicts_with = "title")]
         title_file: Option<std::path::PathBuf>,
-        /// standard | urgent (default standard).
+        /// A number 0..=1000, or a priority band's name
+        /// (infra/platform/priority-bands/), which files at that band's
+        /// default; the stored words emergency, urgent and scheduled still
+        /// read until the writers car (design 67f17da0 D4). Default
+        /// standard.
         #[arg(long)]
         priority: Option<String>,
         /// JSON file for the packet's metadata.
@@ -2626,7 +2707,10 @@ enum JobAction {
     Priority {
         /// Full uuid, 8+ characters of the id, or the car's branch.
         job: String,
-        /// emergency | urgent | standard | scheduled
+        /// A number 0..=1000, or a priority band's name
+        /// (infra/platform/priority-bands/), which sets that band's
+        /// default; the stored words emergency, urgent and scheduled still
+        /// read until the writers car (design 67f17da0 D4).
         priority: String,
         /// Why it moves — recorded beside who moved it. Single-quote it.
         #[arg(long, required_unless_present = "why_file")]
@@ -3031,7 +3115,8 @@ async fn main() -> Result<()> {
                 limit,
                 wheres,
                 has,
-            } => job::list(kind, status, limit, wheres, has).await,
+                unassigned_ready_step,
+            } => job::list(kind, status, limit, wheres, has, unassigned_ready_step).await,
             JobAction::AgedTriage {
                 area,
                 batch,
@@ -3223,8 +3308,40 @@ async fn main() -> Result<()> {
                 },
         } => no_room_exits(dispatch::next(station, None, model, budget, effort).await),
         Commands::Station {
-            action: StationAction::Pending,
+            action: StationAction::Pending { reconcile: false },
         } => station_pull::show_pending(chrono::Utc::now).await,
+        Commands::Station {
+            action: StationAction::Pending { reconcile: true },
+        } => station_pull::reconcile_pending().await,
+        Commands::Station {
+            action:
+                StationAction::Publish {
+                    name,
+                    feed_limit,
+                    no_feed_limit,
+                    discipline,
+                    over,
+                    dry_run,
+                },
+        } => {
+            let change = station_publish::Change {
+                feed_limit: no_feed_limit.then_some(None).or(feed_limit.map(Some)),
+                discipline,
+            };
+            station_publish::publish(&name, change, over, dry_run).await
+        }
+        Commands::Station {
+            action: StationAction::Route { file, dry_run },
+        } => station_route::publish(&file, dry_run).await,
+        Commands::Station {
+            action:
+                StationAction::Revert {
+                    name,
+                    to,
+                    over,
+                    dry_run,
+                },
+        } => station_publish::revert(&name, to, over, dry_run).await,
         Commands::Dispatch {
             next: true,
             station,
@@ -3641,6 +3758,7 @@ async fn main() -> Result<()> {
             despite_hold,
             trial,
             arm,
+            measurement_only,
         } => {
             // clap requires each of --trial and --arm beside the other.
             let trial = match (trial, arm) {
@@ -3717,6 +3835,7 @@ async fn main() -> Result<()> {
                 chrono::Utc::now(),
                 trial,
                 expected_head.as_deref(),
+                measurement_only.as_deref(),
             )
             .await;
             // A wait that lost the record judged nothing, so it does not
@@ -3869,6 +3988,30 @@ async fn cmd_emit(kind: String, payload: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_list_accepts_an_unassigned_ready_step_filter() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "job",
+            "list",
+            "--kind",
+            "approval",
+            "--unassigned-ready-step",
+            "decide",
+        ])
+        .expect("the CLI can request the server's exact ready unassigned step filter");
+        assert!(matches!(
+            cli.command,
+            Commands::Job {
+                action: JobAction::List {
+                    kind: Some(kind),
+                    unassigned_ready_step: Some(slug),
+                    ..
+                }
+            } if kind == "approval" && slug == "decide"
+        ));
+    }
+
     #[test]
     fn reservation_correction_requires_an_explicit_approval() {
         let car = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
@@ -4641,6 +4784,31 @@ mod tests {
         }
     }
 
+    /// A gate that only measures says so at launch (backlog 68c9d3b7), and
+    /// the two doors that launch nothing refuse the flag by name.
+    #[test]
+    fn a_gate_can_be_declared_a_measurement() {
+        let flag = ["--measurement-only", "Time the web phase"];
+        Cli::try_parse_from(["boss", "gate", "exp/x"].into_iter().chain(flag))
+            .unwrap_or_else(|e| panic!("a measurement gate parses: {e}"));
+        for door in [
+            &["boss", "gate", "--withdraw", "02686d0a", "--reason", "why"][..],
+            &[
+                "boss",
+                "gate",
+                "--retire",
+                "02686d0a",
+                "--superseded-by",
+                "feat/x-2",
+            ],
+        ] {
+            let error = Cli::try_parse_from(door.iter().copied().chain(flag))
+                .err()
+                .expect("a door that launches nothing takes no launch flag");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
     /// A retirement launches nothing and files no car, so a park or
     /// namespace flag beside it is REFUSED by name, never dropped in
     /// silence (F4 of review 10cfcb8b, backlog 1fb357f4) — and
@@ -5213,8 +5381,12 @@ mod tests {
         // owns the native pull and, since design 73e6ed27 (backlog
         // b1b5c0aa), the view of a pull still pending — which reads the
         // caller's own journal entry and what the server holds for it, and
-        // is no second reader of a station or a packet: it takes no
-        // argument, so it can be asked about neither.
+        // is no second reader of a station or a packet: it names neither,
+        // and takes only `--reconcile`. `publish` and `revert`
+        // (backlog 2e49ef93) write a station's feed limit or queue order,
+        // and `route` (backlog 4d416279) publishes a station's routes from
+        // a reviewed file; none is a reader, so `boss job station` stays
+        // the one way to read a station.
         let top: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
         let station = cmd
             .get_subcommands()
@@ -5225,15 +5397,19 @@ mod tests {
                 .get_subcommands()
                 .map(|c| c.get_name())
                 .collect::<Vec<_>>(),
-            vec!["pull", "pending"]
+            vec!["pull", "pending", "publish", "route", "revert"]
         );
         let pending = station
             .find_subcommand("pending")
             .expect("the pending pull view");
         assert_eq!(
-            pending.get_arguments().count(),
-            0,
-            "`boss station pending` takes no station and no packet"
+            pending
+                .get_arguments()
+                .map(|argument| argument.get_id().as_str())
+                .collect::<Vec<_>>(),
+            vec!["reconcile"],
+            "`boss station pending` takes no station and no packet: only the switch from \
+             showing the caller's one pending pull to reconciling it"
         );
         assert!(
             !top.contains(&"show"),

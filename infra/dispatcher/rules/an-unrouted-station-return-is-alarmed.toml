@@ -16,7 +16,9 @@
 # pinned to an OLDER protocol version can still return an outcome the
 # newer routes no longer name (station_frame_return_pg.rs,
 # an_unmatched_pinned_outcome_names_the_parent_wait_once). The next
-# packet pinned to that version meets the same gap, so it is urgent.
+# packet pinned to that version meets the same gap, so it is critical
+# (`urgent` until version 2; the number stored is 800 either way, backlog
+# 9ca42fe5).
 #
 # WHAT IT CANNOT SEE. A frame admitted by an `at-station` hand-off step
 # also completes that step on return, whatever the routes say, so the
@@ -32,6 +34,10 @@
 # ONE ITEM PER RETURN, AT ANY REDELIVERY. A frame returns once, so
 # `id_from = frame_id` names the same item however often the event is
 # delivered, and an item someone closed is not filed again.
+#
+# THE OUTCOME IS NAMED `returned_outcome`. The create door refuses a packet
+# admitted with an `outcome`, its own word for how a packet ended, so
+# versions 1 and 2 could never file (backlog 6c394e59).
 #
 # NO parent_route, NO ALARM. A return under a parent that has published
 # no routes omits the key; an absent operand compares false and the rule
@@ -52,8 +58,8 @@ the route should be stays with a platform-admin seat and the publish door.
 """
 on_event = "jobs.job.station_frame_popped"
 when = 'parent_route.destination.kind = "unrouted"'
-version = 1
+version = 3
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 [[rule.do]]
 handler = "jobs.spawn"
-args = { kind = "\"backlog-item\"", id_from = "frame_id", subject_kind = "\"custom\"", subject = "job_id", priority = "\"urgent\"", title = "\"A station returned a packet with an outcome its parent does not route\"", "metadata.input_channel" = "\"telemetry/monitoring\"", "metadata.area" = "\"jobs\"", "metadata.job_id" = "job_id", "metadata.step_id" = "terminal_step_id", "metadata.frame_id" = "frame_id", "metadata.outcome" = "outcome", "metadata.parent_station" = "parent_route.parent", "metadata.publication" = "parent_route.publication", "metadata.route_version" = "parent_route.version", "metadata.description" = "\"A station finished with the packet named in job_id and returned the outcome named in outcome, and the routes its parent station has live (parent_station, at route_version) name no destination for it. BOSS chose no default: the packet was sent to no station. The returned step named in step_id carries the wait under held_for_parent_route, with the child station that returned it. Decide at triage: read the packet's open frames and steps first, since a hand-off step in the parent's own protocol resumes on any outcome and may already have carried the packet on. If it still stands, say here how it should continue. A platform-admin seat can publish a parent route set that names this outcome, which covers later returns from packets pinned to the same version; it does not move this packet, because its return is already recorded.\"" }
+args = { kind = "\"backlog-item\"", id_from = "frame_id", subject_kind = "\"custom\"", subject = "job_id", priority = "\"critical\"", title = "\"A station returned a packet with an outcome its parent does not route\"", "metadata.input_channel" = "\"telemetry/monitoring\"", "metadata.area" = "\"jobs\"", "metadata.job_id" = "job_id", "metadata.step_id" = "terminal_step_id", "metadata.frame_id" = "frame_id", "metadata.returned_outcome" = "outcome", "metadata.parent_station" = "parent_route.parent", "metadata.publication" = "parent_route.publication", "metadata.route_version" = "parent_route.version", "metadata.description" = "\"A station finished with the packet named in job_id and returned the outcome named in returned_outcome, and the routes its parent station has live (parent_station, at route_version) name no destination for it. BOSS chose no default: the packet was sent to no station. The returned step named in step_id carries the wait under held_for_parent_route, with the child station that returned it. Decide at triage: read the packet's open frames and steps first, since a hand-off step in the parent's own protocol resumes on any outcome and may already have carried the packet on. If it still stands, say here how it should continue. A platform-admin seat can publish a parent route set that names this outcome, which covers later returns from packets pinned to the same version; it does not move this packet, because its return is already recorded.\"" }

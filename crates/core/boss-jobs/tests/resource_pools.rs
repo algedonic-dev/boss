@@ -3,6 +3,7 @@ mod unmarked_stations;
 
 use boss_core::actor::ActorId;
 use boss_jobs::pools::{InMemoryPools, PgPools, PoolRegistry, PoolSpec, seed_pools};
+use boss_jobs::{InMemoryStations, StationRegistry, StationSpec};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
@@ -58,11 +59,40 @@ async fn seed_contract(registry: &dyn PoolRegistry) {
     );
 }
 
+/// The one station both adapters stand a judged write beside.
+fn suite_desk() -> StationSpec {
+    StationSpec {
+        version: 1,
+        ..StationSpec::draft(
+            "suite-pool-desk",
+            "The desk a pool write is judged beside",
+            boss_jobs::StationKind::Group,
+            boss_jobs::station_queue::StationPredicate {
+                kind: Some("ship-a-change".into()),
+                ..Default::default()
+            },
+            DateTime::<Utc>::UNIX_EPOCH,
+        )
+    }
+}
+
+async fn stand_the_desk(stations: &dyn StationRegistry) {
+    let actor = ActorId::Automation("pools-door-test".into());
+    stations
+        .publish_declared(suite_desk(), &actor, DateTime::<Utc>::UNIX_EPOCH)
+        .await
+        .expect("stand the desk");
+}
+
 // One statement of the port contract, executed against both adapters.
 // The adapter-specific tests below additionally inspect each event store.
 boss_testing::adapters_agree! {
     adapters {
-        in_memory => (InMemoryPools::default(), ()),
+        in_memory => {
+            let stations = InMemoryStations::new();
+            stand_the_desk(&stations).await;
+            (InMemoryPools::default().with_stations(&stations), ())
+        },
         postgres => {
             let db = boss_testing::TestDb::new().await;
             sqlx::raw_sql(
@@ -72,6 +102,7 @@ boss_testing::adapters_agree! {
             .execute(&db.pool)
             .await
             .expect("use a locale that puts collation-ab before collation-a-z");
+            stand_the_desk(&boss_jobs::PgStations::new(db.pool.clone())).await;
             (PgPools::new(db.pool.clone()), db)
         },
     }
@@ -80,7 +111,249 @@ boss_testing::adapters_agree! {
         both_adapters_publish_and_retire_through_the_live_door,
         both_adapters_hold_a_signed_publish_to_its_baseline_inside_the_write,
         active_pools_are_ordered_by_name_bytes,
+        a_judged_pool_write_is_shown_what_it_changes_and_a_refusal_writes_nothing,
     }
+}
+
+/// Backlog 2e49ef93: the door's writes ask their judge from inside the
+/// write, so it is handed the pools before and after and the stations that
+/// stand there. A refusal is a `Conflict` naming the pool and why.
+async fn a_judged_pool_write_is_shown_what_it_changes_and_a_refusal_writes_nothing<
+    R: PoolRegistry,
+>(
+    registry: &R,
+    adapter: &str,
+) {
+    use boss_jobs::pools::PoolError;
+    use boss_jobs::registry::WorkflowStatus::{Active, Retired};
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let actor = ActorId::Automation("pools-door-test".into());
+    let live = |pools: &[PoolSpec]| {
+        pools
+            .iter()
+            .find(|p| p.name == "robots:door")
+            .map(|p| p.version)
+    };
+    let judge = |leaves: Option<i32>| {
+        move |before: &[PoolSpec], after: &[PoolSpec], stations: &[StationSpec]| {
+            assert_eq!(live(before), Some(1));
+            assert_eq!(live(after), leaves);
+            assert!(stations.iter().any(|s| s.name == "suite-pool-desk"));
+            Err("a desk with no pool".to_string())
+        }
+    };
+    let refused = |refusal: Option<PoolError>| match refusal {
+        Some(PoolError::Conflict(why)) => assert!(
+            why.contains("pool robots:door") && why.contains("a desk with no pool"),
+            "{adapter}: {why}"
+        ),
+        other => panic!("{adapter}: a judged refusal is a conflict: {other:?}"),
+    };
+    registry
+        .publish_declared(pool("robots:door", 1), &actor, now)
+        .await
+        .expect("v1");
+    refused(
+        registry
+            .publish_judged(pool("robots:door", 2), None, &actor, now, &judge(Some(2)))
+            .await
+            .err(),
+    );
+    refused(
+        registry
+            .retire_judged("robots:door", &actor, now, &judge(None))
+            .await
+            .err(),
+    );
+    let lineage = async || {
+        registry
+            .list_versions("robots:door")
+            .await
+            .expect("lineage")
+            .iter()
+            .map(|p| (p.version, p.status))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lineage().await, [(1, Active)], "{adapter}: nothing written");
+
+    let agree =
+        |_: &[PoolSpec], _: &[PoolSpec], _: &[StationSpec]| -> Result<(), String> { Ok(()) };
+    registry
+        .publish_judged(pool("robots:door", 2), Some(1), &actor, now, &agree)
+        .await
+        .expect("a judge that agrees lets it land");
+    registry
+        .retire_judged("robots:door", &actor, now, &agree)
+        .await
+        .expect("and leave");
+    assert_eq!(lineage().await, [(1, Retired), (2, Retired)], "{adapter}");
+}
+
+/// A peer's write begun while a judge runs, on a thread of its own. The
+/// answer is whether it landed before the judge did, and its end.
+fn begun(
+    write: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (bool, std::sync::mpsc::Receiver<()>) {
+    let (landed, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(write);
+        let _ = landed.send(());
+    });
+    let early = end
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .is_ok();
+    (early, end)
+}
+
+/// Review 8e146810, F1: each in-memory registry holds the other still
+/// through a judged write, as the Postgres pair does by its table locks.
+/// Read before the write's own lock, the peer could change after the judge
+/// was shown it. All four judged writes, each with a peer's write begun
+/// inside its judge.
+#[tokio::test]
+async fn the_in_memory_pair_hold_each_other_still_through_a_judged_write() {
+    use std::sync::{Arc, Mutex};
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let actor = || ActorId::Automation("pools-door-test".into());
+    let pools = InMemoryPools::default();
+    let stations = Arc::new(InMemoryStations::new().with_pools(&pools));
+    let pools = Arc::new(pools.with_stations(&stations));
+    let desk = |version| StationSpec {
+        version,
+        ..suite_desk()
+    };
+    pools
+        .publish_declared(pool("robots:door", 1), &actor(), now)
+        .await
+        .expect("v1");
+    stations
+        .create_draft(desk(1), &actor(), now)
+        .await
+        .expect("draft");
+
+    let peer = Mutex::new(None);
+    let a_pool_write = |version| {
+        let (pools, actor) = (pools.clone(), actor());
+        *peer.lock().unwrap() = Some(begun(async move {
+            let next = pool("robots:peer", version);
+            pools.publish_declared(next, &actor, now).await.unwrap();
+        }));
+        Ok(())
+    };
+    let a_station_write = |version| {
+        let (stations, actor) = (stations.clone(), actor());
+        *peer.lock().unwrap() = Some(begun(async move {
+            let mut next = suite_desk();
+            next.name = "suite-peer-desk".into();
+            next.version = version;
+            stations.publish_declared(next, &actor, now).await.unwrap();
+        }));
+        Ok(())
+    };
+    let waited = |write: &str| {
+        let (early, end) = peer.lock().unwrap().take().expect("the judge was asked");
+        assert!(!early, "{write}: the peer changed under the judge");
+        end.recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{write}: the peer's write never landed after it"));
+    };
+
+    stations
+        .publish_draft_judged("suite-pool-desk", 1, &actor(), now, &|_, _, _| {
+            a_pool_write(1)
+        })
+        .await
+        .expect("publish the station");
+    waited("a station publish");
+    pools
+        .publish_judged(
+            pool("robots:door", 2),
+            Some(1),
+            &actor(),
+            now,
+            &|_, _, _| a_station_write(1),
+        )
+        .await
+        .expect("publish the pool");
+    waited("a pool publish");
+    pools
+        .retire_judged("robots:door", &actor(), now, &|_, _, _| a_station_write(2))
+        .await
+        .expect("retire the pool");
+    waited("a pool retirement");
+    stations
+        .retire_judged("suite-pool-desk", &actor(), now, &|_, _, _| a_pool_write(2))
+        .await
+        .expect("retire the station");
+    waited("a station retirement");
+}
+
+/// Review 8e146810, F1: bound to no peer, a judged write is refused and
+/// names the binding it lacks; it never judges against an empty registry.
+/// The unjudged writes ask for no peer.
+#[tokio::test]
+async fn an_unbound_in_memory_registry_judges_nothing_and_says_what_it_lacks() {
+    let now = DateTime::<Utc>::UNIX_EPOCH;
+    let actor = ActorId::Automation("pools-door-test".into());
+    let (stations, pools) = (InMemoryStations::new(), InMemoryPools::default());
+    stations
+        .create_draft(suite_desk(), &actor, now)
+        .await
+        .expect("draft");
+    pools
+        .publish_declared(pool("robots:door", 1), &actor, now)
+        .await
+        .expect("v1");
+    let mut said = Vec::new();
+    said.extend(
+        stations
+            .publish_draft_judged("suite-pool-desk", 1, &actor, now, &|_, _, _| Ok(()))
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+            .err(),
+    );
+    stations
+        .publish("suite-pool-desk", &actor, now)
+        .await
+        .expect("unjudged");
+    said.extend(
+        stations
+            .retire_judged("suite-pool-desk", &actor, now, &|_, _, _| Ok(()))
+            .await
+            .map_err(|e| e.to_string())
+            .err(),
+    );
+    said.extend(
+        pools
+            .publish_judged(pool("robots:door", 2), None, &actor, now, &|_, _, _| Ok(()))
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+            .err(),
+    );
+    said.extend(
+        pools
+            .retire_judged("robots:door", &actor, now, &|_, _, _| Ok(()))
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+            .err(),
+    );
+    let lacks = [
+        "InMemoryStations::with_pools",
+        "InMemoryStations::with_pools",
+        "InMemoryPools::with_stations",
+        "InMemoryPools::with_stations",
+    ];
+    assert_eq!(said.len(), lacks.len(), "{said:?}");
+    for (why, lack) in said.iter().zip(lacks) {
+        assert!(why.contains(lack), "{why}");
+    }
+    assert_eq!(stations.list_active().await.unwrap().len(), 1);
+    assert_eq!(pools.list_active().await.unwrap()[0].version, 1);
 }
 
 async fn active_pools_are_ordered_by_name_bytes<R: PoolRegistry>(registry: &R, adapter: &str) {
