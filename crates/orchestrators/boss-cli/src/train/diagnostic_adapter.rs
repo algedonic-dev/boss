@@ -1693,6 +1693,14 @@ mod tests {
             request.to_string()
         );
         assert_eq!(alarm_ref["metadata"]["operation_version"], 2);
+        assert_eq!(alarm_ref["priority"], "critical");
+        // The number the create door reads it as: `urgent`'s own.
+        assert_eq!(
+            serde_json::from_value::<boss_core::job::Priority>(alarm_ref["priority"].clone())
+                .unwrap()
+                .number(),
+            800
+        );
         assert_eq!(
             alarm_ref["metadata"]["newest_record"]["at"],
             chunk_at.to_rfc3339()

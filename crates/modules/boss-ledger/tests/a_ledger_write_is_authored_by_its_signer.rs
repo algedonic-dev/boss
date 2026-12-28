@@ -228,6 +228,60 @@ async fn a_manual_entry_is_authored_by_its_signer_and_rebuilds_so() {
     assert_eq!(fact_rows(&db, "finance.manual.entry").await, live);
 }
 
+/// The service as it runs: a publisher whose probe says the clock is
+/// real, so every event it stamps carries `_partition` and `_simulated`.
+struct RealClock;
+
+#[async_trait::async_trait]
+impl boss_core::publisher::SimulatedProbe for RealClock {
+    async fn simulated(&self) -> bool {
+        false
+    }
+}
+
+/// Backlog 95381528: the nightly check stayed red on a correct entry,
+/// because the rebuilt fact kept the `_partition` its event was stamped
+/// with and the live one never had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_entry_replays_without_a_divergence() {
+    let db = TestDb::new().await;
+    let publisher = boss_core::publisher::DomainPublisher::new(RecordingEventBus::new(), "ledger")
+        .with_sim_probe(Arc::new(RealClock));
+    let app = router(LedgerApiState {
+        pool: db.pool.clone(),
+        publisher: Some(Arc::new(publisher)),
+        clock: Arc::new(boss_clock_client::WallClockClient),
+        policy: Arc::new(boss_policy_client::PermissivePolicyClient),
+    });
+    let (status, body) = send_as(
+        app,
+        "POST",
+        Some("emp-cfo"),
+        "/api/ledger/journal-entries",
+        manual_entry(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "manual entry: {body}");
+    drain(&db).await;
+    let stamped: Value = sqlx::query_scalar(
+        "SELECT payload FROM audit_log WHERE kind = 'ledger.manual_entry.submitted'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stamped["_partition"], "real", "stamped as production does");
+
+    let report = boss_ledger::replay_check_from_audit_log(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!((report.facts_in_live, report.facts_in_replay), (1, 1));
+    assert!(
+        report.fact_divergences.is_empty(),
+        "{:?}",
+        report.fact_divergences
+    );
+}
+
 /// The Reverse button's shape: `created_by: null` is no claim at all,
 /// so the reversal is credited to whoever pressed it — not to `admin`.
 #[tokio::test(flavor = "multi_thread")]

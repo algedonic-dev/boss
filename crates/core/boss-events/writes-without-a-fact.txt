@@ -48,6 +48,7 @@ not-a-fact file crates/core/boss-calendar/src/rebuild.rs -- projection rebuilder
 not-a-fact file crates/core/boss-classes/src/rebuild.rs -- projection rebuilder: replays class.declared, class.updated and class.retired from audit_log onto the migration-seeded classes rows
 not-a-fact file crates/core/boss-content/src/files/rebuild.rs -- projection rebuilder: replays content.file.* events from audit_log into file_refs
 not-a-fact file crates/core/boss-content/src/rebuild.rs -- projection rebuilder: replays content.bulletin.* events from audit_log into bulletins and dismissals
+not-a-fact file crates/core/boss-events/src/log_counts.rs -- projection rebuilder: audit_log_hours and audit_log_counted are a count of audit_log's own rows (backlog aad6c5db)
 not-a-fact file crates/core/boss-jobs/src/agent_runs/rebuild.rs -- projection rebuilder: replays agents.run.recorded from audit_log into agent_runs
 not-a-fact fn crates/core/boss-jobs/src/credentials/rebuild.rs::rebuild_credentials -- projection rebuilder: restores credential declarations, original phase receipts and Installed timestamps from complete audit_log history; emitting a new fact would duplicate the original event
 not-a-fact file crates/core/boss-jobs/src/rebuild.rs -- projection rebuilder: replays jobs.* events from audit_log into jobs and steps
@@ -111,6 +112,9 @@ not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::recor
 not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::maybe_prune -- bookkeeping retention: prunes the dispatcher's firing ledger
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::ensure_cursor -- bookkeeping: the dispatcher's read cursor into audit_log
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::advance -- bookkeeping: advances the dispatcher's read cursor into audit_log
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::owe -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::lose -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::settle -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
 not-a-fact fn crates/core/boss-dispatcher/src/rules/schedule_runner.rs::ScheduleRunner::save_cursor -- bookkeeping: the scheduled-rule runner's clock cursor
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::create_prediction -- telemetry: a model's inference output is a reading, not work; the work it prompts is recorded where it is done
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::upsert_model -- boot reference data: the model catalogue is re-derived from the binary at every service start (bootstrap.rs)

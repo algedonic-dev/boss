@@ -8,7 +8,8 @@
 //! is taken later, at the send, against those same bytes
 //! (`reservation::create_judged_on`). So the node cannot be chosen at the
 //! send. It is chosen when the request is rendered: the declared gate
-//! host with the most free capacity then, ties to the first declared
+//! host with the most free capacity then, less the requests already
+//! waiting for it (backlog 7fe00359), ties to the first declared
 //! (w-1). The request carries it — a required `kubernetes.io/hostname`
 //! match on every required node-selector term, and that host's claim on
 //! the gate volume — and the reservation then takes only that host's

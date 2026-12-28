@@ -1,0 +1,6 @@
+# test-a-change's contract version 2 returns `turned-away`, an outcome
+# Engineering's live routes must name first (backlog 4d416279). A TIMING
+# hold: no person is needed to publish this row, only the order.
+drift_publish = "held"
+lifts = 'backlog 4d416279: `boss station route` makes infra/platform/station-routes/engineering.toml version 2 live, and GET /api/workflows/make-a-change reads back a version whose refused step names turned-away; then the deliberate publish of this row, then a car that deletes this file.'
+why = '''The publish door refuses a changed return contract until the parent station's live routes name every outcome of it, and version 1 of Engineering's routes does not name turned-away. An unattended drift publish after a converge would be refused, and the draft it leaves would block every later check of this row. A deploy publishes no routes, so nothing would put the two in order by itself.'''

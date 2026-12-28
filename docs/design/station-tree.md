@@ -184,6 +184,7 @@ hands "give me a machine, a credential or a fix" to Operations.
 | `host:w-2` (the utility worker) | capacity | *measure* | same |
 | `host:boss-gcp` | capacity | *measure* | same |
 | `people:platform-admin` | capacity | 1 | the roster (`employees.json`); never set by hand |
+| `credits:<name>` | **stock** in USD, renewed by its provider | the amount granted, on the provider's evidence | the provider; an observation no station reserves and no step draws (decision ba92070d Q1) |
 | `robots:<model>` | **rate** ($/day) and concurrency | a daily ceiling (set); per-step `budget_usd` is already in the workflows | tenant seed; `model-slot:<class>` until T5 renamed it (backlog 84f570a1, 2026-11-07: `robots:opus`, `robots:sol`, the <model> being the family an agent row's `model_class` names). The rows carry concurrency today; the rate draws on `budget:robots` |
 
 There is one pool per box rather than one summed vCPU pool, because a

@@ -327,10 +327,30 @@ pub const RELEASER_CORRECTION: &str = "releaser_correction";
 /// Only an explicit authorized release clears it. Any present shape is a
 /// brake; the supported writer records `true` and the merge door deletes null.
 pub const OPERATOR_STOP: &str = "operator_stop";
+/// Last audited lift of the separate Release's car-level stop. The
+/// immutable event records earlier lifts, so this projection stays bounded.
+pub const OPERATOR_STOP_LIFTED: &str = "operator_stop_lifted";
+pub const CAR_OPERATOR_STOP_KEYS: [&str; 2] = [OPERATOR_STOP, OPERATOR_STOP_LIFTED];
 
 /// Recognize the brake independently of its prose; an unread shape is not release permission.
 pub fn has_operator_stop(review_md: &Value) -> bool {
     review_md.get(OPERATOR_STOP).is_some()
+}
+
+/// The stop on the car itself, said once for the boarding check and the
+/// dock: who placed it and why, as the stop door records them. A shape that
+/// says neither is a stop all the same.
+pub fn car_stop(car_md: &Value) -> Option<String> {
+    let stop = car_md.get(OPERATOR_STOP)?;
+    let said = |value: &Value| {
+        let words = value.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(words.to_owned())
+    };
+    let by = said(&stop["by"]).map_or(String::new(), |by| format!(" ({by})"));
+    let why = said(stop)
+        .or_else(|| said(&stop["reason"]))
+        .map_or(String::new(), |why| format!(": {why}"));
+    Some(format!("car is stopped by an operator{by}{why}"))
 }
 
 /// The review-step key the release rule records why it LEFT a held car

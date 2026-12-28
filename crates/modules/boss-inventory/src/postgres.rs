@@ -1671,23 +1671,17 @@ async fn insert_dedup_fact(
     source_table: &str,
     source_id: &str,
 ) -> Result<(), InventoryError> {
-    sqlx::query(
-        "INSERT INTO financial_facts \
-            (id, kind, happened_on, payload, source_table, source_id, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'inventory') \
-         ON CONFLICT (kind, source_table, source_id) DO NOTHING",
+    boss_ledger::record_fact_in_tx(
+        tx,
+        boss_ledger::FactWrite {
+            kind,
+            happened_on,
+            payload,
+            source_table: Some(source_table),
+            source_id: Some(source_id),
+            created_by: "inventory",
+        },
     )
-    .bind(boss_ledger::deterministic_fact_id(
-        kind,
-        source_table,
-        source_id,
-    ))
-    .bind(kind)
-    .bind(happened_on)
-    .bind(payload)
-    .bind(source_table)
-    .bind(source_id)
-    .execute(&mut **tx)
     .await
     .map_err(|e| InventoryError::Storage(e.to_string()))?;
     Ok(())
@@ -1708,39 +1702,22 @@ async fn insert_fact(
     source_table: &str,
     source_id: &str,
 ) -> Result<bool, InventoryError> {
-    let result = sqlx::query(
-        "INSERT INTO financial_facts \
-            (id, kind, happened_on, payload, source_table, source_id, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'inventory') \
-         ON CONFLICT (kind, source_table, source_id) DO NOTHING",
+    let recorded = boss_ledger::record_fact_in_tx(
+        tx,
+        boss_ledger::FactWrite {
+            kind,
+            happened_on,
+            payload,
+            source_table: Some(source_table),
+            source_id: Some(source_id),
+            created_by: "inventory",
+        },
     )
-    .bind(boss_ledger::deterministic_fact_id(
-        kind,
-        source_table,
-        source_id,
-    ))
-    .bind(kind)
-    .bind(happened_on)
-    .bind(payload)
-    .bind(source_table)
-    .bind(source_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| InventoryError::Storage(e.to_string()))?;
-
-    let (fact_id,): (Uuid,) = sqlx::query_as(
-        "SELECT id FROM financial_facts \
-         WHERE kind = $1 AND source_table = $2 AND source_id = $3",
-    )
-    .bind(kind)
-    .bind(source_table)
-    .bind(source_id)
-    .fetch_one(&mut **tx)
     .await
     .map_err(|e| InventoryError::Storage(e.to_string()))?;
 
     let fact_ref = boss_ledger::FactRef {
-        id: fact_id,
+        id: recorded.id,
         kind,
         happened_on,
         payload,
@@ -1767,7 +1744,7 @@ async fn insert_fact(
             }
             e => InventoryError::Storage(format!("ledger post failed: {e}")),
         })?;
-    Ok(result.rows_affected() > 0)
+    Ok(recorded.inserted)
 }
 
 pub(crate) fn po_status_str(s: &PoStatus) -> &str {

@@ -36,6 +36,8 @@ fn launch_of(invocation: u128) -> LaunchRecord {
 struct Records {
     list: Mutex<Result<Vec<Uuid>, LaunchRefusal>>,
     slow: Mutex<StdDuration>,
+    /// How many pages the list arrives in, each after `slow`.
+    pages: usize,
 }
 
 impl Records {
@@ -43,6 +45,7 @@ impl Records {
         let records = Self {
             list: Mutex::new(Ok(vec![])),
             slow: Mutex::default(),
+            pages: 1,
         };
         records.now_list(invocations);
         records
@@ -62,8 +65,12 @@ impl RecordedFactoryLaunches for &Records {
 
 #[async_trait]
 impl UnfinishedFactoryLaunches for &Records {
-    async fn unfinished(&self) -> Result<Vec<Uuid>, LaunchRefusal> {
+    async fn unfinished(&self, paged: &(dyn Fn() + Sync)) -> Result<Vec<Uuid>, LaunchRefusal> {
         let slow = *self.slow.lock().unwrap();
+        for _ in 1..self.pages {
+            sleep(slow).await;
+            paged();
+        }
         sleep(slow).await;
         self.list.lock().unwrap().clone()
     }
@@ -141,6 +148,7 @@ impl AttestationDoor for &Door<'_> {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Told {
+    Paged,
     Listed(usize),
     Unlisted(LaunchRefusal),
     Started(Uuid),
@@ -163,6 +171,7 @@ async fn ran(
             || door.now(),
             |report: Report<'_>| {
                 let owned = match report {
+                    Report::Paged => Told::Paged,
                     Report::Listed(launches) => Told::Listed(launches),
                     Report::Unlisted(why) => Told::Unlisted(why.clone()),
                     Report::Started(invocation) => Told::Started(invocation),
@@ -431,4 +440,49 @@ fn the_program_is_not_built_without_a_credential_or_over_plain_http() {
     let plain = built("fixture-credential-value");
     assert!(matches!(plain, ProgramUnbuilt::Cluster(_)), "{plain}");
     assert!(!plain.to_string().contains("fixture-credential"), "{plain}");
+}
+
+/// The review of car ef74fcf6, F1: sixty pages, each just inside its own
+/// deadline, take four times the two minutes the pod's liveness probe
+/// allows. Every page is told as it arrives, so the pod is not restarted
+/// into the same list, and the list is still read whole once.
+#[tokio::test(start_paused = true)]
+async fn a_list_longer_than_the_probes_patience_is_told_page_by_page() {
+    let page = i64::try_from(OBSERVER_REQUEST_DEADLINE_SECONDS).unwrap() - 1;
+    let mut records = Records::listing(&[2]);
+    records.pages = 60;
+    *records.slow.lock().unwrap() = secs(page.unsigned_abs());
+    let cluster = Cluster::default();
+    cluster.shows(2, running());
+    let intake = Intake::default();
+    let door = Door::to(&intake, secs(0));
+    let whole = 60 * page;
+    assert!(whole > 120, "{whole}");
+    let told = ran(&records, &cluster, &door, secs(whole.unsigned_abs() + 5)).await;
+    let pages: Vec<i64> = (1..60).map(|nth| nth * page).collect();
+    assert_eq!(when(&told, &Told::Paged)[..59], pages);
+    assert_eq!(when(&told, &Told::Listed(1)), [whole]);
+    assert_eq!(when(&told, &Told::Started(id(2))), [whole]);
+}
+
+/// The other half of it: a page that never arrives tells nothing at all, so
+/// the beat grows old and the probe sees a stuck process. What was already
+/// watched goes on being watched meanwhile, and no launch is let go.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_stops_arriving_tells_nothing() {
+    let records = Records::listing(&[2]);
+    let cluster = Cluster::default();
+    cluster.shows(2, running());
+    let intake = Intake::default();
+    let door = Door::to(&intake, secs(0));
+    let (told, ()) = tokio::join!(ran(&records, &cluster, &door, secs(300)), async {
+        sleep(secs(5)).await;
+        *records.slow.lock().unwrap() = secs(100_000);
+    });
+    let of_a_list = told
+        .iter()
+        .filter(|(_, said)| matches!(said, Told::Paged | Told::Listed(_) | Told::Unlisted(_)));
+    assert_eq!(of_a_list.map(|(at, _)| *at).collect::<Vec<_>>(), [0]);
+    assert!(rounds(&told, 2).iter().any(|at| *at > 250));
+    assert_eq!(when(&told, &Told::Ended(id(2))), [300]);
 }

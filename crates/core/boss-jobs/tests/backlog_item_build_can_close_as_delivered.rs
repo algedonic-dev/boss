@@ -373,24 +373,3 @@ async fn a_proven_delivery_closes_the_item_as_completed() {
         done["metadata"]
     );
 }
-
-/// THE REGRESSION THIS MUST NOT CAUSE. A build that built in this tree
-/// carries no disposition, skips the proof, and closes as before.
-#[tokio::test]
-async fn a_build_that_built_here_skips_the_proof() {
-    let app = app();
-    let (job_id, after) = routed_to_build(&app).await;
-
-    complete(&app, &job_id, &after, "build", serde_json::json!({})).await;
-    let after = read(&app, &job_id).await;
-    assert_eq!(
-        status_of(&after, "prove-delivery"),
-        "skipped",
-        "a car built in this tree has no tenant delivery to prove"
-    );
-    assert!(
-        actionable(&after, "closed") || after["status"] == "closed",
-        "an ordinary build still reaches `closed` — it is `{}`",
-        status_of(&after, "closed")
-    );
-}

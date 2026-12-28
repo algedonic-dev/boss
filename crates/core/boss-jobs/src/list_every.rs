@@ -32,12 +32,23 @@ pub async fn list_every<R: JobsRepository + ?Sized>(
     filter: &JobFilter,
     page: i64,
 ) -> Result<Vec<Job>, JobsError> {
+    list_every_keeping(repo, filter, None, page).await
+}
+
+/// [`list_every`] with each row's metadata cut to `keys`
+/// ([`JobsRepository::list_jobs_keeping`]).
+pub async fn list_every_keeping<R: JobsRepository + ?Sized>(
+    repo: &R,
+    filter: &JobFilter,
+    keys: Option<&[&str]>,
+    page: i64,
+) -> Result<Vec<Job>, JobsError> {
     let page = page.max(1);
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut rows: Vec<Job> = Vec::new();
     let mut offset: i64 = 0;
     loop {
-        let (batch, total) = repo.list_jobs(filter, page, offset).await?;
+        let (batch, total) = repo.list_jobs_keeping(filter, keys, page, offset).await?;
         let got = i64::try_from(batch.len()).unwrap_or(i64::MAX);
         rows.extend(batch.into_iter().filter(|j| seen.insert(j.id.to_string())));
         offset = offset.saturating_add(got);

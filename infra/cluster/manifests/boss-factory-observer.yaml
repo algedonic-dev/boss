@@ -45,9 +45,17 @@
 # when it changes, stops the program between its cycles and builds it
 # again on the new value (boss_jobs ...::cycle::pod::serve), so a rotation
 # needs no restart of the pod. Until the broker's first mint the slot is
-# empty: the process says so once and builds nothing. As of 2026-12-16
+# empty: the process says so once a heartbeat and builds nothing. As of 2026-12-16
 # nothing is minted and no grant is recorded (next_action step 5, each
 # David's passkey), so this pod waits.
+#
+# WHEN IT HANGS. Every round, waiting or observing, the process dates the
+# file named below. The liveness probe restarts the container once that
+# file is two minutes old, twelve rounds of ten seconds. A missing file
+# passes: the process exits 1 if it cannot write it at the start, so a
+# running pod without one runs a build older than the file, as after a
+# rollback, and restarting that forever would observe nothing (review
+# 33812434 A2).
 #
 # ITS IMAGE is the boss image, which carries every workspace binary
 # (infra/oss-quickstart/Dockerfile). The converge pins the tag below to
@@ -148,14 +156,27 @@ spec:
             # Where the seats' pods are (design b1a57de0 decision 3).
             - {name: BOSS_OBSERVER_NAMESPACE, value: boss-dev}
             - {name: BOSS_OBSERVER_CREDENTIAL_DIR, value: /etc/boss/observer-credential}
+            - {name: BOSS_OBSERVER_BEAT_FILE, value: /run/boss-factory-observer/beat}
             - {name: RUST_LOG, value: info}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - '[ ! -e "$BOSS_OBSERVER_BEAT_FILE" ] || [ -n "$(find "$BOSS_OBSERVER_BEAT_FILE" -mmin -2)" ]'
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 2
           volumeMounts:
+            - {name: beat, mountPath: /run/boss-factory-observer}
             - {name: observer-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
             - {name: observer-credential, mountPath: /etc/boss/observer-credential, readOnly: true}
           resources:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {cpu: 200m, memory: 128Mi}
       volumes:
+        - name: beat
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
         # The pod's own token, CA and namespace at the in-cluster paths
         # ApiServerPods reads, the token re-read on every request because
         # the kubelet rotates it in place.

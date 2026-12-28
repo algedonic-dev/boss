@@ -690,3 +690,110 @@ async fn the_mover_places_packets_without_reading_the_flow() {
         "the mover reads no flow: {status:?}"
     );
 }
+
+/// A packet of `kind` that closed yesterday, with one completed step.
+async fn closed_packet(jobs: &InMemoryJobs, kind: &str, metadata: Value) -> JobId {
+    let now = Utc::now();
+    let packet = Job {
+        status: JobStatus::Closed,
+        closed_on: Some((now - Duration::hours(20)).date_naive()),
+        metadata,
+        ..Job::new(
+            kind,
+            Subject::new("custom", "bosspipeline"),
+            "a packet that closed yesterday",
+            "emp-david",
+            Priority::Standard,
+            (now - Duration::hours(30)).date_naive(),
+        )
+    };
+    jobs.create_job_at(&packet, now - Duration::hours(30), &[])
+        .await
+        .unwrap();
+    let done = Step {
+        status: StepStatus::Completed,
+        ..Step::new(packet.id, "task", "done", 0)
+    };
+    jobs.add_step_at(&done, now - Duration::hours(30), &[])
+        .await
+        .unwrap();
+    packet.id
+}
+
+/// The packets only a map's own lists carry, two of each: closed cars,
+/// closed inbound items, arrived trains and closed publish packets.
+async fn closed_packets(jobs: &InMemoryJobs) -> Vec<(&'static str, JobId)> {
+    let mut out = Vec::new();
+    for (kind, metadata) in [
+        ("ship-a-change", serde_json::json!({})),
+        ("backlog-item", serde_json::json!({})),
+        ("pr-train", serde_json::json!({ "outcome": "arrived" })),
+        (
+            boss_jobs::regions::PUBLISH_KIND,
+            serde_json::json!({ "outcome": "published" }),
+        ),
+    ] {
+        for _ in 0..2 {
+            out.push((kind, closed_packet(jobs, kind, metadata.clone()).await));
+        }
+    }
+    out
+}
+
+/// ONE STATEMENT FOR ALL THEIR STEPS (backlog aad6c5db). Read packet by
+/// packet, one map of a benchmark database took 1,679 statements, and the
+/// number grows with every packet that closes.
+#[tokio::test]
+async fn a_map_reads_no_packets_steps_on_their_own() {
+    let (state, jobs) = state().await;
+    let packets = closed_packets(&jobs).await;
+    let app = router_shared(state);
+    get(&app, "/api/yard/regions?window=24h").await;
+    for (kind, id) in packets {
+        assert!(
+            jobs.steps_reads(&id) > 0,
+            "the map reads the {kind}'s steps"
+        );
+        assert_eq!(
+            jobs.steps_reads_alone(&id),
+            0,
+            "the {kind}'s steps are read among the others'"
+        );
+    }
+}
+
+/// ONE SLOW LIST HOLDS UP ITS OWN LANE ONLY (backlog aad6c5db). With one
+/// lane's list held open, the map still lists what the other two lanes
+/// carry, and answers once the held list does. Each kind here is listed
+/// by one lane alone.
+#[tokio::test]
+async fn a_slow_list_does_not_hold_up_the_maps_other_lanes() {
+    let lanes = ["ship-a-change", "backlog-item", "agent-run"];
+    for held in lanes {
+        let (state, jobs) = state().await;
+        let mut packets = std::collections::HashMap::new();
+        for lane in lanes {
+            packets.insert(
+                lane,
+                closed_packet(&jobs, lane, serde_json::json!({})).await,
+            );
+        }
+        let read = |lane: &str| jobs.times_listed(&packets[lane]) > 0;
+        let app = router_shared(state);
+        let hold = jobs.hold_jobs_list(held);
+        let asked = tokio::spawn(async move { get(&app, "/api/yard/regions?window=24h").await });
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            while !lanes.iter().all(|lane| *lane == held || read(lane)) {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{held} is slow and another lane waits for it"));
+        assert!(!read(held), "{held} is still held");
+        assert!(!asked.is_finished(), "the map waits for the {held} list");
+        drop(hold);
+        let map = tokio::time::timeout(StdDuration::from_secs(5), asked).await;
+        let map = map.expect("the map answers once the list does").unwrap();
+        assert!(map["map_as_of"].is_string(), "{held}: {map}");
+    }
+}

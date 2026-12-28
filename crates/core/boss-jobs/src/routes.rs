@@ -158,7 +158,8 @@ impl State {
 
 /// The values the walk tries: for each step's metadata key and each job
 /// metadata key some predicate compares, the literals it is compared
-/// with plus [`SEED`] (a value equal to none of them).
+/// with plus a value equal to none of them: [`SEED`], or for a step's
+/// field one its protocol takes ([`Declared::unnamed`]).
 #[derive(Debug, Default)]
 struct Candidates {
     step: BTreeMap<String, BTreeMap<String, Vec<Value>>>,
@@ -175,6 +176,61 @@ fn literal(v: &boss_expr::Value) -> Option<Value> {
     }
 }
 
+/// The step types a completion is validated against beside the step's
+/// own fields, as the completion door reads them.
+static KINDS: std::sync::LazyLock<crate::step_registry::StepRegistry> =
+    std::sync::LazyLock::new(crate::step_registry::StepRegistry::v1);
+
+/// What the protocol declares for one key a step records: the type of the
+/// step's own field and of its kind's, both of which a completion must
+/// pass. No type when neither declares the key, which then takes any value.
+struct Declared<'a> {
+    key: &'a str,
+    types: Vec<&'a str>,
+    required: bool,
+}
+
+impl<'a> Declared<'a> {
+    fn of(spec: &'a WorkflowSpec, slug: &str, key: &'a str) -> Self {
+        let step = spec.steps.iter().find(|s| s.title == slug);
+        let own = step.and_then(|s| s.fields.iter().find(|f| f.name == key));
+        let kind = step
+            .and_then(|s| KINDS.get(&s.kind))
+            .and_then(|k| k.fields.iter().find(|f| f.name == key));
+        Declared {
+            key,
+            types: own
+                .map(|f| f.field_type.as_str())
+                .into_iter()
+                .chain(kind.map(|f| f.field_type))
+                .collect(),
+            required: own.is_some_and(|f| f.required) || kind.is_some_and(|f| f.required),
+        }
+    }
+
+    fn takes(&self, v: &Value) -> bool {
+        self.types
+            .iter()
+            .all(|t| crate::step_registry::validate_field_type(self.key, t, v).is_ok())
+    }
+
+    /// A value this field takes that is none of `named`. A closed list
+    /// answers with a member no predicate names; when they are all named,
+    /// a field that may be left out is ([`Value::Null`]), and a required
+    /// one has nothing more to try. Until backlog bcb56bcd every field was
+    /// tried with [`SEED`], so a gate-run "recorded" a verdict no gate can
+    /// write, matched no terminal, and drew a gates -> marshalling route
+    /// that vouched for every kind of packet.
+    fn unnamed(&self, named: &[Value]) -> Option<Value> {
+        let closed = self.types.iter().find(|t| t.contains('|'));
+        let declared = closed.or(self.types.first()).copied();
+        let pool = samples(declared.unwrap_or("string"), named.len() + 1);
+        pool.into_iter()
+            .find(|v| self.takes(v) && !named.contains(v))
+            .or((!self.required).then_some(Value::Null))
+    }
+}
+
 impl Candidates {
     fn of(spec: &WorkflowSpec) -> Self {
         let mut out = Candidates::default();
@@ -183,17 +239,18 @@ impl Candidates {
                 out.collect(&expr);
             }
         }
+        for (slug, keys) in &mut out.step {
+            for (key, vals) in keys {
+                let unnamed = Declared::of(spec, slug, key).unnamed(vals);
+                vals.extend(unnamed);
+            }
+        }
         let seed = Value::String(SEED.to_string());
-        let with_seed = |vals: &mut Vec<Value>| {
+        for vals in out.job.values_mut() {
             if !vals.contains(&seed) {
                 vals.push(seed.clone());
             }
-        };
-        out.step
-            .values_mut()
-            .flat_map(|m| m.values_mut())
-            .for_each(with_seed);
-        out.job.values_mut().for_each(with_seed);
+        }
         out
     }
 
@@ -252,14 +309,18 @@ impl Candidates {
     }
 }
 
-/// A placeholder for a required field of `field_type`.
-fn seed_of(field_type: &str) -> Value {
+/// Values a field of `field_type` takes: every member of a closed list,
+/// both booleans, `n` numbers, else one placeholder.
+fn samples(field_type: &str, n: usize) -> Vec<Value> {
     match field_type {
-        "number" | "integer" => Value::from(1),
-        "boolean" | "bool" => Value::Bool(true),
-        "array" => Value::Array(Vec::new()),
-        "object" => Value::Object(Map::new()),
-        _ => Value::String(SEED.to_string()),
+        "number" | "integer" => (1..=n).map(Value::from).collect(),
+        "boolean" => vec![Value::Bool(true), Value::Bool(false)],
+        "array" => vec![Value::Array(Vec::new())],
+        "object" => vec![Value::Object(Map::new())],
+        "date" => vec![Value::from("2026-01-01")],
+        "date-time" => vec![Value::from("2026-01-01T00:00:00Z")],
+        closed if closed.contains('|') => closed.split('|').map(Value::from).collect(),
+        _ => vec![Value::from(SEED)],
     }
 }
 
@@ -310,7 +371,8 @@ fn settle(spec: &WorkflowSpec, st: &mut State, now: Instant) {
     st.closed_on = Some(slug);
 }
 
-/// Complete step `i` with `branch`'s values and its required fields.
+/// Complete step `i` with `branch`'s values and its required fields; a
+/// null in `branch` leaves its key out.
 fn complete(
     spec: &WorkflowSpec,
     st: &State,
@@ -328,12 +390,17 @@ fn complete(
         .unwrap_or_default();
     let step = &mut next.steps[i];
     for f in fields.iter().filter(|f| f.required) {
-        if step.metadata.get(&f.name).is_none_or(Value::is_null) {
-            set(&mut step.metadata, &f.name, seed_of(&f.field_type));
+        if step.metadata.get(&f.name).is_none_or(Value::is_null)
+            && let Some(v) = samples(&f.field_type, 1).into_iter().next()
+        {
+            set(&mut step.metadata, &f.name, v);
         }
     }
     for (k, v) in branch {
-        set(&mut step.metadata, k, v.clone());
+        match step.metadata.as_object_mut() {
+            Some(md) if v.is_null() => drop(md.remove(k)),
+            _ => set(&mut step.metadata, k, v.clone()),
+        }
     }
     step.status = StepStatus::Completed;
     step.completed_at = Some(now);
@@ -492,11 +559,10 @@ pub fn walk(
                 } else {
                     let said: Vec<String> = branch
                         .iter()
-                        .map(|(k, v)| {
-                            format!(
-                                "{k}={}",
-                                v.as_str().map_or_else(|| v.to_string(), str::to_string)
-                            )
+                        .map(|(k, v)| match v {
+                            Value::Null => format!("{k} left out"),
+                            Value::String(v) => format!("{k}={v}"),
+                            v => format!("{k}={v}"),
                         })
                         .collect();
                     format!("completed, {}", said.join(", "))
@@ -1468,6 +1534,149 @@ mod tests {
                 "{from:?} -> {to} is the mover's reading, fixed in moves::moves, not a route"
             );
         }
+    }
+
+    /// A PACKET NO REGION CLAIMS STANDS IN MARSHALLING, AND THE WALK STANDS
+    /// IT THERE TOO (backlog c7b94734). The moves record of 2026-12-26
+    /// 19:35Z to 12-27 19:35Z had 42 moves on these routes with no source:
+    /// a car filed while it is built (out to the dock),
+    /// a landed car that is proven and owes its review (x17 in, x11 out).
+    #[test]
+    fn a_building_car_and_one_owing_its_landed_review_are_walked_through_marshalling() {
+        let map = tree_routes();
+        for (from, to) in [("marshalling", "dock"), ("shed", "marshalling")] {
+            assert!(map.declares(Some(from), Some(to)), "{from} -> {to}");
+        }
+        assert!(
+            map.judges(
+                Some("marshalling"),
+                None,
+                Some("ship-a-change"),
+                Some("merged")
+            ),
+            "a car whose review was the last thing owed leaves from marshalling"
+        );
+    }
+
+    /// What a source's `via` says the completion wrote: the step that
+    /// completed, and each key with its value (`None` when left out).
+    fn recorded(step: &str, via: &str) -> Option<(String, Vec<(String, Option<String>)>)> {
+        let (done, how) = match via.strip_prefix("closed, after ") {
+            Some(rest) => rest.split_once(' ')?,
+            None => (step, via),
+        };
+        let said = how.strip_prefix("completed, ")?;
+        let keys = said
+            .split(", ")
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (kv.trim_end_matches(" left out").to_string(), None),
+            })
+            .collect();
+        Some((done.to_string(), keys))
+    }
+
+    /// NO DECLARED ROUTE RESTS ON A VALUE ITS PROTOCOL REFUSES (backlog
+    /// bcb56bcd). The walk tried a placeholder at every compared field, a
+    /// closed list included, so a gate-run "recorded" a verdict no gate
+    /// can write, matched no terminal, and drew gates -> marshalling for
+    /// every kind of packet. Each value a source names is asked of the
+    /// one validator a completion is asked of, against both declarations
+    /// the door reads: the step's own field and its kind's.
+    #[test]
+    fn no_declared_route_rests_on_a_value_its_protocol_refuses() {
+        let (specs, _) = tree();
+        let kinds = crate::step_registry::StepRegistry::v1();
+        let mut refused = Vec::new();
+        let mut asked = 0;
+        for r in tree_routes().routes {
+            for s in &r.sources {
+                let Source::Workflow {
+                    workflow,
+                    version,
+                    step,
+                    via,
+                } = s
+                else {
+                    continue;
+                };
+                let Some((done, keys)) = recorded(step, via) else {
+                    continue;
+                };
+                let row = specs
+                    .iter()
+                    .find(|w| &w.kind == workflow && w.version == *version)
+                    .and_then(|w| w.steps.iter().find(|st| st.title == done))
+                    .unwrap_or_else(|| panic!("{workflow} v{version} has no step `{done}`"));
+                for (key, value) in keys {
+                    let own = row.fields.iter().find(|f| f.name == key);
+                    let types = own.map(|f| f.field_type.as_str()).into_iter().chain(
+                        kinds
+                            .get(&row.kind)
+                            .and_then(|k| k.fields.iter().find(|f| f.name == key))
+                            .map(|f| f.field_type),
+                    );
+                    asked += 1;
+                    let takes = match &value {
+                        None => own.is_none_or(|f| !f.required),
+                        Some(v) => types.into_iter().all(|t| {
+                            [Some(Value::String(v.clone())), serde_json::from_str(v).ok()]
+                                .into_iter()
+                                .flatten()
+                                .any(|v| {
+                                    crate::step_registry::validate_field_type(&key, t, &v).is_ok()
+                                })
+                        }),
+                    };
+                    if !takes {
+                        refused.push(format!(
+                            "{:?} -> {:?}: {workflow} v{version} `{step}` by {via}",
+                            r.from, r.to
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(asked > 50, "the tree's sources name values: {asked}");
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    /// A GATE-RUN NEVER WALKS TO MARSHALLING: each verdict it can record
+    /// closes it. The route is real for one packet, the car auto-park
+    /// files on the green, which stands there while the handler writes
+    /// its first steps (x3 from 2026-12-26 to 12-28, 5 to 8 s each), and
+    /// it is that rule's hand-off which declares it (backlog bcb56bcd).
+    #[test]
+    fn only_the_car_auto_park_files_goes_from_the_gates_to_marshalling() {
+        let map = tree_routes();
+        let r = route(&map, Some("gates"), Some("marshalling"));
+        let sources = r.map(|r| r.sources.clone()).unwrap_or_default();
+        assert!(
+            matches!(
+                sources.as_slice(),
+                [Source::HandOff { by, from: Some(from), to: Some(to), .. }]
+                    if by == "rule:auto-park-on-gate-green"
+                        && from == "gate-run@record-verdict"
+                        && to == "ship-a-change@scope"
+            ),
+            "{sources:#?}"
+        );
+    }
+
+    /// A FIELD THAT MAY BE LEFT OUT IS LEFT OUT where every value it takes
+    /// is named: a feedback's build closes it by completing with no
+    /// disposition at all, which is how most of them close.
+    #[test]
+    fn a_build_that_records_no_disposition_still_closes_its_feedback() {
+        let map = tree_routes();
+        let out = route(&map, Some("marshalling"), None).expect("marshalling serves exits");
+        assert!(
+            out.sources.iter().any(|s| matches!(s,
+                Source::Workflow { workflow, step, via, .. }
+                    if workflow == "user-feedback" && step == "closed"
+                        && via == "closed, after build completed, disposition left out")),
+            "{out:#?}"
+        );
     }
 
     /// A GATE THAT DIES IN LINE LEAVES THE GATES FOR THE GARAGE (backlog

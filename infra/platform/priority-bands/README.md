@@ -133,9 +133,9 @@ as the Rust region does (backlog cff9ba35). What reads the directory:
 The rest of the plan (D7) is owed on backlog 9ca42fe5, as of
 2026-12-13:
 
-- the string writers that say `urgent` (handlers and scripts) move to
-  band names or numbers — the wire reads both as of 2026-12-17 — then
-  the doors refuse the old words (D4);
+- the doors refuse the old words (D4). The string writers that said
+  `urgent` (handlers, CLI, scripts, one rule row) name a band as of
+  2026-12-26, held by `a_written_priority_is_a_band_never_a_legacy_word`;
 - the variant-named consts are deleted, keeping the word each number was
   recorded under (`boss_core::priority::word`), which a bounded close's
   digest is reproduced with;

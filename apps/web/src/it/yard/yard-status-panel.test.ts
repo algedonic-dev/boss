@@ -44,8 +44,11 @@ describe('the yard status panel draws the held-cars lane', () => {
   // row shows what that release rests on. The button is offered on the
   // server's own `releasable`, never on a rule of the page's.
   it('offers Release on the server’s decision, through the one release door', () => {
-    expect(src).toContain('/release`');
-    expect(src).toContain("method: 'POST'");
+    // The door is asked in one place for every page that offers it.
+    expect(src).toContain('await postRelease(h)');
+    const asks = readFileSync(join(import.meta.dir, 'yard-status.ts'), 'utf8');
+    expect(asks).toContain('/release`');
+    expect(asks).toContain("method: 'POST'");
     const lane = markup.slice(markup.indexOf('{#each s.held_cars as'));
     for (const cell of ['d.verdict', 'd.reviewed_sha', 'd.head', 'd.safe_line', 'd.model', 'd.refusal']) {
       expect(lane, `the held-cars row shows ${cell}`).toContain(cell);

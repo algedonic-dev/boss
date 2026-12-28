@@ -13,12 +13,19 @@
   import Section from '@boss/web-kit/ui/Section.svelte';
   import {
     DECIDED_STATION,
+    RECORDED_STATION,
     decidedRows,
     foldLabel,
     relTime,
     stationQueuePath,
     type DecidedRow,
   } from './designLens';
+
+  let { station = DECIDED_STATION }: Readonly<{
+    station?: typeof DECIDED_STATION | typeof RECORDED_STATION;
+  }> = $props();
+  const recorded = $derived(station === RECORDED_STATION);
+  const feed = $derived(recorded ? 'designs recorded without questions' : 'decided designs');
 
   type Panel =
     | { kind: 'loading' }
@@ -40,13 +47,13 @@
     try {
       // decidedRows throws on a 200 that is not the envelope (67825067),
       // and that throw is this panel's failure line, not its empty one.
-      const resp = await fetch(stationQueuePath(DECIDED_STATION));
+      const resp = await fetch(stationQueuePath(station));
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const body: unknown = await resp.json();
       const days = (body as { terminal_window_days?: unknown } | null)?.terminal_window_days;
       panel = {
         kind: 'ready',
-        ...decidedRows(body),
+        ...decidedRows(body, station),
         windowDays: typeof days === 'number' ? days : null,
       };
     } catch (e) {
@@ -58,39 +65,40 @@
     void load();
   });
 
+  const settledLabel = $derived(recorded ? 'Settled decision records' : 'Settled');
   const settledTitle = $derived(
     panel.kind === 'ready'
       ? panel.windowDays === null
-        ? `Settled (${panel.settled.length})`
-        : `Settled in the last ${panel.windowDays} days (${panel.settled.length})`
-      : 'Settled',
+        ? `${settledLabel} (${panel.settled.length})`
+        : `${settledLabel} in the last ${panel.windowDays} days (${panel.settled.length})`
+      : settledLabel,
   );
 </script>
 
 {#if panel.kind === 'loading'}
-  <p class="empty">Loading the decided designs…</p>
+  <p class="empty">Loading the {feed}…</p>
 {:else if panel.kind === 'failed'}
   <div class="decided-failed">
-    <p class="load-failed" role="alert">Could not read the decided designs: {panel.why}</p>
+    <p class="load-failed" role="alert">Could not read the {feed}: {panel.why}</p>
     <button
       class="btn btn-sm"
       type="button"
-      aria-label="Retry the decided designs"
+      aria-label={`Retry the ${feed}`}
       onclick={() => void load()}
     >
       Retry
     </button>
   </div>
 {:else}
-  <Section title={`Decided, being folded (${panel.working.length})`} wide>
+  <Section title={`${recorded ? 'Recorded without questions, being folded' : 'Decided, being folded'} (${panel.working.length})`} wide>
     {#if panel.working.length === 0}
-      <p class="empty">Nothing decided is waiting to be folded.</p>
+      <p class="empty">{recorded ? 'No question-free records are waiting to be folded.' : 'Nothing decided is waiting to be folded.'}</p>
     {:else}
       <table class="decided-table">
         <thead>
           <tr>
             <th>Packet</th>
-            <th>Decided</th>
+            {#if !recorded}<th>Decided</th>{/if}
             <th>Fold</th>
           </tr>
         </thead>
@@ -98,7 +106,7 @@
           {#each panel.working as row (row.id)}
             <tr>
               <td><a href={`/jobs/${row.id}`}><strong>{row.title}</strong></a></td>
-              <td class="decided-when">{row.decided_on ? relTime(row.decided_on) : '—'}</td>
+              {#if !recorded}<td class="decided-when">{row.decided_on ? relTime(row.decided_on) : '—'}</td>{/if}
               <td class="decided-status">{foldLabel(row.fold_status)}</td>
             </tr>
           {/each}

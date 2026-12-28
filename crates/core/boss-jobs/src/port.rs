@@ -2,16 +2,22 @@
 //! persistence. Adapters (in-memory for tests, Postgres for prod)
 //! implement this trait.
 
+use std::num::NonZeroU64;
+
 use async_trait::async_trait;
 use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus};
 use boss_core::partition::Partition;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::factory_seats::{FactorySeatDraft, SeatDraftError};
+
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
     #[error("recovery hold refused: {0}")]
     RecoveryHold(String),
+    #[error("backlog deferral refused: {0}")]
+    Deferral(String),
     #[error("resource claim refused: {0}")]
     ResourceRefused(crate::flow_resources::Refusal),
     #[error("immutable metadata refused: {0}")]
@@ -26,6 +32,10 @@ pub enum JobsError {
     StepNotFound(StepId),
     #[error("storage failure: {0}")]
     Storage(String),
+    #[error("open gate-run {0} already owns this branch and head; nothing was filed")]
+    GateRunAlreadyOpen(JobId),
+    #[error("station {0} is not an active tree row")]
+    InvalidCapacityStation(String),
     /// A claim lost its race (or targeted an unclaimable step). The
     /// loser learns the current holder and status so the queue lens
     /// can say "taken by X" instead of failing blankly.
@@ -218,6 +228,56 @@ pub(crate) fn spent_nonce(
 /// compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StepVersion(i64);
+
+/// What a completion copied from the record was judged on: the packet, and
+/// the version of every step it had, the one completed among them.
+#[derive(Debug, Clone, Copy)]
+pub struct JudgedOn<'a> {
+    pub packet: &'a Job,
+    pub steps: &'a std::collections::HashMap<StepId, StepVersion>,
+}
+
+impl JudgedOn<'_> {
+    /// PURE: whether the record still reads so, given the packet and its
+    /// steps' versions as they stand under the lock of the write to `step`.
+    pub(crate) fn stands(
+        &self,
+        step: &StepId,
+        packet: Option<&Job>,
+        steps: &std::collections::HashMap<StepId, StepVersion>,
+    ) -> Result<(), JobsError> {
+        if packet != Some(self.packet) {
+            return Err(JobsError::JobChanged { id: self.packet.id });
+        }
+        if steps != self.steps {
+            return Err(JobsError::StepChanged { id: *step });
+        }
+        Ok(())
+    }
+}
+
+/// What a whole-row step write is judged on beside the row itself, under
+/// the same lock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum While<'a> {
+    /// This step of the same packet is open (backlog 130ecb26).
+    Open(&'a StepId),
+    /// The record an answer is copied from reads as it did.
+    Judged(JudgedOn<'a>),
+}
+
+/// The growth budget on a copied completion's state event, against the
+/// metadata `found` on the row.
+pub(crate) fn admit_copy(
+    events: &[boss_core::event::Event],
+    found: &serde_json::Value,
+) -> Result<(), JobsError> {
+    events
+        .iter()
+        .filter(|event| event.kind == crate::events::STEP_UPDATED)
+        .try_for_each(|event| crate::packet_budget::admit_against(event, found))
+        .map_err(JobsError::OverBudget)
+}
 
 impl StepVersion {
     pub(crate) fn new(raw: i64) -> Self {
@@ -577,6 +637,21 @@ pub struct JobFilter {
     /// refuses anything that is not a plain identifier so a dotted key
     /// cannot silently match nothing.
     pub metadata_has: Option<String>,
+    /// Leave out the gate-runs whose own row shows that no yard lane
+    /// awaits them, judged by [`crate::yard::unawaited_on_its_row`]
+    /// against these branches ([`crate::yard::spent_branches`]). `None`
+    /// is no filter; an empty list still leaves out the train gates it
+    /// can judge.
+    ///
+    /// Why it is in the query (backlog aad6c5db): a held run keeps its
+    /// `hold` for life, so on 2026-12-27 the yard fetched 5909 of them,
+    /// about 17 KB each, on every status and map read to keep 182. It
+    /// leaves out only what the row settles; the yard still applies its
+    /// two whole rules to what comes back.
+    pub unawaited_gate_runs: Option<Vec<String>>,
+    /// Only ship-a-change packets that answer this exact item through
+    /// `backlog_item` or a member of `also_answers`.
+    pub answering_item: Option<JobId>,
     /// Keep backlog items with this effective `metadata.company_outcome`.
     /// A missing or unreadable tag is upkeep. None leaves all kinds eligible.
     pub company_outcome: Option<String>,
@@ -1514,6 +1589,9 @@ pub(crate) fn node_declared_event_with_disk(
     Ok(stamp.event(NODE_DECLARED, payload))
 }
 
+/// The page [`JobsRepository::open_packets`] takes of the list at a time.
+const OPEN_PACKETS_PAGE: i64 = 1000;
+
 /// Persistence port for jobs and steps.
 ///
 /// **Timestamp threading.** The four mutation methods come in two
@@ -1614,8 +1692,8 @@ pub trait JobsRepository: Send + Sync {
         _parent: &str,
     ) -> Result<crate::station_frames::StandingAtParent, JobsError> {
         Ok(crate::station_frames::StandingAtParent {
-            packets: Vec::new(),
             read_whole: true,
+            ..Default::default()
         })
     }
 
@@ -1653,6 +1731,8 @@ pub trait JobsRepository: Send + Sync {
 
     /// Complete current reservation ledger, or an explicit unavailable result.
     /// Adapters must read the same facts as their claim writer in one snapshot.
+    /// A selector absent from the active station tree in that snapshot returns
+    /// `InvalidCapacityStation`.
     async fn resource_occupancy(
         &self,
         _station: Option<&str>,
@@ -2182,6 +2262,21 @@ pub trait JobsRepository: Send + Sync {
         ))
     }
 
+    /// Bounded receipts for one writer of a field. A page that reaches
+    /// the limit is insufficient to establish a complete lineage.
+    async fn conditional_field_receipts(
+        &self,
+        id: &JobId,
+        actor: &str,
+        field: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::conditional_metadata::Receipt>, JobsError> {
+        let _ = (id, actor, field, limit);
+        Err(JobsError::Storage(
+            "conditional field receipt history is unsupported by this adapter".into(),
+        ))
+    }
+
     async fn conditional_job_metadata_decision_at(
         &self,
         id: &JobId,
@@ -2574,6 +2669,18 @@ pub trait JobsRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<boss_core::event::Event>, JobsError>;
 
+    /// A packet and its steps' bounded audit history only when the
+    /// judged packet still matches and there are no unrelayed facts in
+    /// the same snapshot. None is insufficient coverage.
+    async fn drained_events_for_job(
+        &self,
+        judged: &Job,
+        limit: i64,
+    ) -> Result<Option<Vec<boss_core::event::Event>>, JobsError> {
+        let _ = (judged, limit);
+        Ok(None)
+    }
+
     /// Number of distinct packets whose full state history names this agent run
     /// as their builder. Includes events that have committed but await relay.
     /// A storage backend without that history cannot establish a zero.
@@ -2632,13 +2739,13 @@ pub trait JobsRepository: Send + Sync {
     /// inserted one — recorded as JOB_UPDATED, a STEP_UPDATED per
     /// rewritten row and a STEP_CREATED per inserted one (the state the
     /// rebuild replays), and the `jobs.job.repinned` marker carrying
-    /// `record`. Each re-projected row is written only at the version the
-    /// plan read it at ([`crate::repin::Reprojected::read`]), judged under
-    /// the row's lock: a row anything wrote since — a claim, a release, a
-    /// completion — refuses the whole move with
+    /// `record`. The move is written only while every step of the packet
+    /// stands at the version the plan read it at, rewritten or not
+    /// ([`crate::repin::RepinPlan::read`]), judged under the rows' locks: a
+    /// step anything wrote or added since — a claim, a completion, a
+    /// station's admission — refuses the whole move with
     /// [`JobsError::StepChanged`], nothing written, and the caller plans
-    /// again from a fresh read (third review 85c11887 B1: the move had
-    /// erased a first claim's mark). A completed row the plan read as
+    /// again from a fresh read. A completed row the plan read as
     /// completed still keeps everything but its `sort_order`.
     async fn repin_workflow_version_at(
         &self,
@@ -2657,6 +2764,41 @@ pub trait JobsRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Job>, i64), JobsError>;
+
+    /// [`JobsRepository::list_jobs`] with each row's metadata cut to
+    /// `keys`: the same rows, order and total, the filter judged on the
+    /// whole packet, and of its metadata only the named top-level keys it
+    /// carries, a null among them. `None` keeps every key.
+    ///
+    /// For a reader of many packets that asks each one little. The yard
+    /// reads every car ever built for three keys, and on 2026-12-27 those
+    /// 4353 rows were 136 MB, 79 MB of it gate receipts (backlog aad6c5db).
+    ///
+    /// A row cut this way is a reading, never the base of a whole-row
+    /// write: the keys left out would be erased.
+    ///
+    /// This default is the rule; the Postgres adapter asks it in SQL, so
+    /// the keys left out are not sent. Case `the_named_metadata_keys` of
+    /// `the_adapters_agree_on_every_list_filter_pg.rs` holds the two equal.
+    async fn list_jobs_keeping(
+        &self,
+        filter: &JobFilter,
+        keys: Option<&[&str]>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Job>, i64), JobsError> {
+        let (mut jobs, total) = self.list_jobs(filter, limit, offset).await?;
+        if let Some(keys) = keys {
+            for job in &mut jobs {
+                job.metadata = keys
+                    .iter()
+                    .filter_map(|key| Some((key.to_string(), job.metadata.get(*key)?.clone())))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+        }
+        Ok((jobs, total))
+    }
 
     // ----- Steps -----
 
@@ -2779,6 +2921,21 @@ pub trait JobsRepository: Send + Sync {
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError>;
 
+    /// Complete the alarm step and its outbox only if the recorded car
+    /// and review still establish this particular retirement reason.
+    async fn retire_changes_alarm_step_at(
+        &self,
+        _step: &Step,
+        _read: StepVersion,
+        _guard: &crate::changes_alarm_retirement::Retirement,
+        _now: DateTime<Utc>,
+        _events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        Err(JobsError::Storage(
+            "adapter cannot judge a CHANGES alarm under its write".into(),
+        ))
+    }
+
     /// [`JobsRepository::update_step_if_unchanged_at`], landing only while
     /// step `open` — another step of the SAME packet — is still Pending,
     /// Ready or Active, judged under the same lock as the write: the
@@ -2800,6 +2957,34 @@ pub trait JobsRepository: Send + Sync {
         let _ = (step, read, open, now, events);
         Err(JobsError::Storage(
             "adapter cannot judge a watched step under its write".into(),
+        ))
+    }
+
+    /// [`JobsRepository::update_step_if_unchanged_at`] for a completion
+    /// COPIED from what the packet's own record holds
+    /// ([`crate::admission_record`]), landing only while all of `judged`
+    /// still reads as it did, under the same lock as the write (review
+    /// 2f18e2a1): a packet that moved is refused with
+    /// [`JobsError::JobChanged`], a step of it with
+    /// [`JobsError::StepChanged`]. The caller reads both again and judges
+    /// again.
+    ///
+    /// The state event meets the growth budget, as a metadata merge's does
+    /// ([`JobsError::OverBudget`]): the answer is written by no caller who
+    /// could be told to shorten it.
+    ///
+    /// An adapter that cannot judge the record under its write refuses,
+    /// never falls back to the unjudged write.
+    async fn complete_step_from_record_at(
+        &self,
+        step: &Step,
+        judged: JudgedOn<'_>,
+        now: DateTime<Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let _ = (step, judged, now, events);
+        Err(JobsError::Storage(
+            "adapter cannot judge the packet's record under its write".into(),
         ))
     }
 
@@ -3033,8 +3218,8 @@ pub trait JobsRepository: Send + Sync {
     /// ([`crate::station_claim::empty_pull`]), as the original for
     /// `request_id`, with `event` conserving it, in one transaction (design
     /// ecc45bb1 Q1, item 2ae53ee2). A request that already has an original
-    /// keeps it: the stored original is returned and nothing is written,
-    /// so the caller judges a replay against what the store holds.
+    /// keeps it: the stored original is returned as `Replayed` and nothing
+    /// is written, so the caller judges a replay against what the store holds.
     ///
     /// `ingress` is the pull's own, when it has one: the write spends what
     /// is left of its budget and no more, and one that cannot start its
@@ -3045,7 +3230,7 @@ pub trait JobsRepository: Send + Sync {
         request_id: uuid::Uuid,
         receipt: crate::station_claim::SelectionReceipt,
         event: boss_core::event::Event,
-    ) -> Result<crate::station_claim::SelectionReceipt, JobsError> {
+    ) -> Result<crate::station_claim::EmptyPullWrite, JobsError> {
         let _ = (ingress, request_id, receipt, event);
         Err(JobsError::Storage(
             "adapter does not support durable station selection".into(),
@@ -3077,6 +3262,37 @@ pub trait JobsRepository: Send + Sync {
     ) -> Result<Option<crate::station_claim::NativeAuthorityObservation>, JobsError> {
         let _ = (ingress, request_id, station);
         Ok(None)
+    }
+
+    /// Every open packet `scope` admits with its steps as stored, in the
+    /// list's order: the one population a station's queue, the station load
+    /// and the yard map judge (backlog 527fd56d). It is the record at this
+    /// read; an adapter may keep rows between reads only if it proves on
+    /// each read that they have not moved. A step read that fails is an
+    /// error, never a packet with no steps, which would match no step
+    /// clause and drop out of a count in silence.
+    async fn open_packets(
+        &self,
+        scope: &JobScope,
+    ) -> Result<Vec<std::sync::Arc<crate::selection_population::Packet>>, JobsError> {
+        let filter = JobFilter {
+            status: Some(JobStatus::Open),
+            scope: scope.clone(),
+            ..Default::default()
+        };
+        let jobs = crate::list_every::list_every(self, &filter, OPEN_PACKETS_PAGE).await?;
+        let ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
+        let mut by_job = std::collections::HashMap::<_, Vec<_>>::new();
+        for step in self.list_steps_for_jobs(&ids).await? {
+            by_job.entry(step.job_id).or_default().push(step);
+        }
+        Ok(jobs
+            .into_iter()
+            .map(|job| {
+                let steps = by_job.remove(&job.id).unwrap_or_default();
+                std::sync::Arc::new((job, steps))
+            })
+            .collect())
     }
 
     /// Every open packet `scope` admits with its steps, each row with the
@@ -3204,6 +3420,40 @@ pub trait JobsRepository: Send + Sync {
         _stamp: &boss_core::publisher::EventStamp,
     ) -> Result<serde_json::Value, crate::operating_rules::WriteError> {
         Err(crate::operating_rules::WriteError::Unavailable)
+    }
+
+    async fn save_factory_seat_draft(
+        &self,
+        _input: &str,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    async fn read_factory_seat_draft(
+        &self,
+        _revision: NonZeroU64,
+        _digest: &str,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    /// The newest published factory seat revision, or the one named.
+    async fn read_published_factory_seats(
+        &self,
+        _revision: Option<NonZeroU64>,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
+    }
+
+    async fn publish_factory_seat_draft(
+        &self,
+        _revision: NonZeroU64,
+        _digest: &str,
+        _approval: Option<uuid::Uuid>,
+        _stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<FactorySeatDraft, SeatDraftError> {
+        Err(SeatDraftError::Unavailable)
     }
 
     /// Atomically retain the first comparison of one immutable observation.
@@ -3500,7 +3750,7 @@ pub trait JobsRepository: Send + Sync {
         &self,
         _since: DateTime<Utc>,
         _scope: &JobScope,
-    ) -> Result<Vec<crate::station_window::WindowPacket>, JobsError> {
+    ) -> Result<Vec<std::sync::Arc<crate::station_window::WindowPacket>>, JobsError> {
         Err(JobsError::Storage(
             "this store records no step stamps to count a station window from".into(),
         ))

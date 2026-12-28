@@ -679,7 +679,7 @@ impl SchedulingAlarm {
         let owner = owner_for_filing(self.owner.as_ref(), rule).await;
         let mut body = json!({"kind": "backlog-item", "title": raised.title,
             "subject": {"subject_kind": "custom", "id": format!("pod-scheduling-{}", obs.node)},
-            "owner_id": owner, "priority": "urgent", "status": "open", "tags": [],
+            "owner_id": owner, "priority": "critical", "status": "open", "tags": [],
             "metadata": {"input_channel": lane_label(InputChannel::Telemetry), "area": "platform",
                 "defect_class": raised.defect_class, ALARM_KEY: turn.key,
                 "description": raised.description, "reporter": HANDLER}});
@@ -1570,7 +1570,7 @@ mod tests {
         let filed = alarms(&store);
         assert_eq!(filed.len(), 1, "one alarm: {filed:?}");
         let a = &filed[0];
-        assert_eq!(a["priority"], "urgent");
+        assert_eq!(a["priority"], "critical");
         assert_eq!(a["metadata"][ALARM_KEY], "capacity:w-1");
         assert_eq!(a["metadata"]["input_channel"], "telemetry/monitoring");
         assert_eq!(a["metadata"][alarm_item::LAST_SEEN], OPENED);

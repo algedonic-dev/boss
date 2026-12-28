@@ -67,11 +67,17 @@
 # marks are the borders' own: the car's `gate` step, and the train's
 # `collect`, once per car aboard, unless the train closed on anything but
 # `arrived` (a cancelled train's cars came back). Nothing else changed.
+#
+# Version 13 (backlog 4d416279 slice (b2), design ac03ddee; bumped from the
+# LIVE newest, v12, read 2026-12-25): `admits_with`, the dock's own
+# admission protocol, load-a-change. Nothing hands a packet to this station
+# yet, so nothing is admitted by it, and the queue above still reads the
+# car's own `review` step. Nothing else changed.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "loading-dock"
-version = 12
+version = 13
 id = "22b829b6-30d0-42b4-acf4-85617326aa89"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
@@ -82,6 +88,7 @@ title = "Loading dock — parked ship-a-change cars"
 kind = "equipment"
 automaton = "automation:train-conductor"
 bays = 1
+admits_with = "load-a-change"
 discipline = ["priority", "age"]
 edges = ["probe-shed", "landed-review"]
 

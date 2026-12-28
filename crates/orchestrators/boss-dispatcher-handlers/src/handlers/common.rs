@@ -1876,7 +1876,7 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
             return None;
         }
         return Some(serde_json::json!({
-            "priority": "scheduled",
+            "priority": scheduled,
             "why": format!(
                 "{marker}: out of the pull while its window runs, so nobody hand-closes it; \
                  a relapse or work taking it restores {priority}."
@@ -1918,7 +1918,7 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
         "priority": from,
         "why": format!("{HOLD_LOWERING}: restored to {from}: {because}."),
         "expected": {
-            "priority": "scheduled",
+            "priority": scheduled,
             "metadata": {PRIORITY_CHANGES_KEY: stored},
         },
     }))
@@ -2490,6 +2490,37 @@ mod tests {
         }
     }
 
+    /// The band-name half of the comment above (design 67f17da0 D4;
+    /// review c74399ea A2, 2026-12-17): a producer moved onto band names
+    /// files `critical` or `high`, and the wire stores each band's
+    /// default. Read through a reader that took only a number or a word,
+    /// the baseline was unreadable, so every such finding was held open
+    /// with "missing or unreadable" though nobody had touched it.
+    #[test]
+    fn a_finding_filed_under_a_band_name_is_withdrawn_at_its_default() {
+        for (served, filed) in [
+            (json!(800), json!("critical")),
+            (json!(500), json!("high")),
+            (json!(200), json!("standard")),
+        ] {
+            assert_eq!(
+                withdrawal(
+                    &untouched_finding(served.clone(), filed.clone()),
+                    &judges_own()
+                ),
+                Recovery::Close {
+                    step_id: "s-triage".into()
+                },
+                "served {served}, filed {filed}"
+            );
+        }
+        let moved = withdrawal(&untouched_finding(json!(650), json!("high")), &judges_own());
+        assert!(
+            matches!(&moved, Recovery::Note { why_open } if why_open.contains("differs")),
+            "{moved:?}"
+        );
+    }
+
     /// Fail closed: a priority that moved keeps the finding open, and so
     /// does one that cannot be read on either side — an unreadable value
     /// is never taken for the one filed, nor for standard.
@@ -2840,7 +2871,7 @@ mod tests {
     #[test]
     fn a_held_alarm_is_lowered_to_scheduled_once_guarded_on_what_it_read() {
         let body = hold_priority_move(&held_urgent()).expect("lowered");
-        assert_eq!(body["priority"], "scheduled");
+        assert_eq!(body["priority"], 100);
         assert!(
             body["why"]
                 .as_str()
@@ -2889,7 +2920,7 @@ mod tests {
         let relapsed = with_note(&lowered(held_urgent()), &relapse_patch());
         let body = hold_priority_move(&relapsed).expect("restored on relapse");
         assert_eq!(body["priority"], 800);
-        assert_eq!(body["expected"]["priority"], "scheduled");
+        assert_eq!(body["expected"]["priority"], 100);
         assert_eq!(
             body["expected"]["metadata"]["priority_changes"],
             relapsed["metadata"]["priority_changes"]
@@ -2971,7 +3002,7 @@ mod tests {
         let mut between = held_urgent();
         between["priority"] = json!(150);
         let body = hold_priority_move(&between).expect("150 is above scheduled");
-        assert_eq!(body["priority"], "scheduled");
+        assert_eq!(body["priority"], 100);
         assert_eq!(body["expected"]["priority"], json!(150));
 
         let relapsed = with_note(&lowered(between), &relapse_patch());
@@ -3293,9 +3324,12 @@ mod lane_pin {
         // since `jobs.station_feed_alarm` (22d20e93), a gate feed and
         // terminal-packet observation stamped `Telemetry`. Thirty-five
         // since `jobs.claims_retention_watch` (604eae6d), a claims-history
-        // retention reading stamped `Telemetry`.
+        // retention reading stamped `Telemetry`. Thirty-six since
+        // `estate.alarm`'s memory alarm (a954fcb4), a node whose kernel
+        // logged memory errors, stamped `Telemetry` like the estate alarms
+        // beside it.
         assert_eq!(
-            filings, 35,
+            filings, 36,
             "the number of machine filing sites changed. That is fine — but check the new \
              one stamps a lane, then update this count, which exists so a filing that \
              DISAPPEARS from the scan (a renamed key, a reshaped body) cannot read as \

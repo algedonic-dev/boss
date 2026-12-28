@@ -1295,6 +1295,17 @@ fn filer_field_misses(
     if filer_value_missing(value) {
         return vec![field.name.clone()];
     }
+    // The two types a row opts in to whose name IS the shape: a blank
+    // `non-empty-string` is no reason given, and an array where one
+    // `object` is owed is several things where the protocol takes one
+    // (design 71f1113a D2, one privilege change per packet). Completion
+    // would refuse both, on the person signing; the filer can fix them.
+    if matches!(field.field_type.as_str(), "non-empty-string" | "object")
+        && let Some(value) = value
+        && crate::step_registry::validate_field_type(&field.name, &field.field_type, value).is_err()
+    {
+        return vec![format!("{} (not of type {})", field.name, field.field_type)];
+    }
     if field.item_keys.is_empty() && field.item_one_of.is_empty() {
         return Vec::new();
     }
@@ -1730,9 +1741,12 @@ fn packet_view(job_metadata: &serde_json::Value) -> serde_json::Value {
 ///   one that waited only on the parent's own steps would return the
 ///   parent while its child stood open; a station's route completes a
 ///   terminal only when its `ready_when` holds.
-/// - `job.unheld`: no open step of the packet carries a `hold`, as a held
-///   car's `review` does. A released hold is written
-///   `false` and reads as none ([`crate::stranded::marked`]).
+/// - `job.unheld`: no open step of the packet carries a `hold` or an
+///   operator's stop, as a held car's `review` does, and a car owes no
+///   release ([`crate::car_release::owes_a_release`]). A released hold is
+///   written `false` and reads as none ([`crate::stranded::marked`]), but
+///   so is one cleared with no release, and a frame that moved on that
+///   cannot be moved back when the dock holds the car again (9d7a6b57).
 ///
 /// An absent fact is false, so each is named for the side that lets a
 /// packet go: read where it is not given, it holds. It is not given to
@@ -1743,10 +1757,14 @@ fn frame_view(
     frame: &crate::station_frames::StationFrame,
     steps: &[Step],
 ) -> serde_json::Value {
-    let unheld = !steps.iter().any(|step| {
+    let braked = steps.iter().any(|step| {
         !matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
-            && crate::stranded::marked(&step.metadata, "hold").is_some()
+            && (crate::stranded::marked(&step.metadata, "hold").is_some()
+                || crate::car::has_operator_stop(&step.metadata))
     });
+    let owes_a_release = job.kind == crate::regions::CAR_KIND
+        && crate::car_release::owes_a_release(&crate::regions::packet_value(job, steps));
+    let unheld = !braked && !owes_a_release;
     serde_json::json!({
         "metadata": job.metadata,
         "returned": frame.last_return,
@@ -1778,6 +1796,53 @@ pub fn reevaluate_station_frame(
     spec: &WorkflowSpec,
     steps: &mut [Step],
 ) -> Result<Vec<usize>, FrameReadinessError> {
+    let pairing = pair_frame(job, frame, spec, steps)?;
+    let view = frame_view(job, frame, steps);
+    Ok(advance(spec, steps, &pairing, &job.subject, &view))
+}
+
+/// [`read_step`] for a step a station frame admitted (backlog 71bfc9f7),
+/// as [`reevaluate_station_frame`] would judge it: the frame's own pairing
+/// and what a frame's steps read of their packet ([`frame_view`]).
+pub fn read_frame_step(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    step_id: &StepId,
+) -> Result<ProtocolReading, FrameReadinessError> {
+    let pairing = pair_frame(job, frame, spec, steps)?;
+    let view = frame_view(job, frame, steps);
+    let ctx = build_context(spec, steps, &pairing, &job.subject, &view);
+    Ok(read_paired(spec, steps, &pairing, &ctx, step_id))
+}
+
+/// Whether `when` holds over what the steps of `frame` read
+/// ([`frame_view`]). A frame that cannot be judged by `spec`, and a
+/// predicate that answers no yes or no, hold nothing.
+pub(crate) fn frame_holds(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    when: &str,
+) -> bool {
+    let Ok(pairing) = pair_frame(job, frame, spec, steps) else {
+        return false;
+    };
+    let view = frame_view(job, frame, steps);
+    let ctx = build_context(spec, steps, &pairing, &job.subject, &view);
+    eval_ready_when(when, &ctx) == Some(true)
+}
+
+/// Pair each step of `spec` with the row `frame` admitted for it, by step
+/// id, or say why this frame cannot be judged by it.
+fn pair_frame(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+) -> Result<Vec<Option<usize>>, FrameReadinessError> {
     let admitted = &frame.admitted;
     if admitted.job_id != job.id {
         return Err(FrameReadinessError::PacketMismatch);
@@ -1815,8 +1880,7 @@ pub fn reevaluate_station_frame(
     if let Some(index) = pairing.iter().position(Option::is_none) {
         return Err(FrameReadinessError::StepIdentity(admitted.step_ids[index]));
     }
-    let view = frame_view(job, frame, steps);
-    Ok(advance(spec, steps, &pairing, &job.subject, &view))
+    Ok(pairing)
 }
 
 /// The engine's own fixpoint, with no report of the shape it ran over:
@@ -1883,26 +1947,43 @@ pub fn moves_owed(
     subject: &Subject,
     job_metadata: &serde_json::Value,
 ) -> Vec<OwedMove> {
-    let pairing = pair_steps(spec, steps);
+    let view = packet_view(job_metadata);
+    owed_by(spec, steps, &pair_steps(spec, steps), subject, &view)
+}
+
+/// [`moves_owed`] for the steps a station frame admitted (backlog
+/// 71bfc9f7): what [`reevaluate_station_frame`] would move, on a copy.
+pub fn frame_moves_owed(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+) -> Result<Vec<OwedMove>, FrameReadinessError> {
+    let pairing = pair_frame(job, frame, spec, steps)?;
+    let view = frame_view(job, frame, steps);
+    Ok(owed_by(spec, steps, &pairing, &job.subject, &view))
+}
+
+fn owed_by(
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    pairing: &[Option<usize>],
+    subject: &Subject,
+    view: &serde_json::Value,
+) -> Vec<OwedMove> {
     let mut judged = steps.to_vec();
-    advance(
-        spec,
-        &mut judged,
-        &pairing,
-        subject,
-        &packet_view(job_metadata),
-    )
-    .into_iter()
-    .map(|step| OwedMove {
-        step,
-        to: judged[step].status,
-        ready_when: pairing
-            .iter()
-            .position(|p| *p == Some(step))
-            .map(|i| spec.steps[i].ready_when.clone())
-            .unwrap_or_default(),
-    })
-    .collect()
+    advance(spec, &mut judged, pairing, subject, view)
+        .into_iter()
+        .map(|step| OwedMove {
+            step,
+            to: judged[step].status,
+            ready_when: pairing
+                .iter()
+                .position(|p| *p == Some(step))
+                .map(|i| spec.steps[i].ready_when.clone())
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// What a packet's protocol says about ONE of its steps, read against
@@ -1935,6 +2016,17 @@ pub fn read_step(
     step_id: &boss_core::job::StepId,
 ) -> ProtocolReading {
     let pairing = pair_steps(spec, steps);
+    let ctx = build_context(spec, steps, &pairing, subject, &packet_view(job_metadata));
+    read_paired(spec, steps, &pairing, &ctx, step_id)
+}
+
+fn read_paired(
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    pairing: &[Option<usize>],
+    ctx: &serde_json::Value,
+    step_id: &StepId,
+) -> ProtocolReading {
     let Some(spec_step) = steps
         .iter()
         .position(|s| &s.id == step_id)
@@ -1943,9 +2035,8 @@ pub fn read_step(
     else {
         return ProtocolReading::Unpaired;
     };
-    let ctx = build_context(spec, steps, &pairing, subject, &packet_view(job_metadata));
     let ready_when = spec_step.ready_when.clone();
-    match eval_ready_when(&ready_when, &ctx) {
+    match eval_ready_when(&ready_when, ctx) {
         Some(true) => ProtocolReading::Holds { ready_when },
         _ => ProtocolReading::Waits { ready_when },
     }
@@ -2158,6 +2249,26 @@ pub trait WorkflowRegistry: Send + Sync {
     /// job convert --to vN` refuses a draft target outright.
     /// `get_version_serves_a_draft` (both adapters) pins this read.
     async fn get_version(&self, kind: &str, version: i32) -> Result<WorkflowSpec, WorkflowError>;
+
+    /// The rows of these exact `(kind, version)` pins, in the pins' order,
+    /// each as [`Self::get_version`] serves it. A pin no row answers is left
+    /// out; any other failure refuses the whole read. The default asks once
+    /// per pin; Postgres asks once (backlog 312c9917: a station pull reads
+    /// about 48 pins inside one deadline).
+    async fn get_versions(
+        &self,
+        pins: &std::collections::BTreeSet<(String, i32)>,
+    ) -> Result<Vec<WorkflowSpec>, WorkflowError> {
+        let mut specs = Vec::with_capacity(pins.len());
+        for (kind, version) in pins {
+            match self.get_version(kind, *version).await {
+                Ok(spec) => specs.push(spec),
+                Err(WorkflowError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(specs)
+    }
 
     /// List every active spec, optionally filtered by category, ordered
     /// by kind in byte order on every adapter.
@@ -2578,38 +2689,38 @@ impl StationRoster {
     /// those children's stable ids: who must accept a changed contract.
     fn admitting_parents(&self, kind: &str) -> BTreeMap<String, Vec<String>> {
         let mut parents = BTreeMap::<String, Vec<String>>::new();
-        if let Self::Rows(rows) = self {
-            for row in crate::station_tree::tree_rows(rows)
-                .into_iter()
-                .filter(|row| row.admits_with.as_deref() == Some(kind))
-            {
-                if let (Some(parent), Some(child)) = (row.parent.as_deref(), row.id.as_deref()) {
-                    parents
-                        .entry(parent.to_owned())
-                        .or_default()
-                        .push(child.to_owned());
-                }
+        for row in self.admitting_rows(kind) {
+            if let (Some(parent), Some(child)) = (row.parent.as_deref(), row.id.as_deref()) {
+                parents
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(child.to_owned());
             }
         }
         parents
     }
 
     /// The active stations admitting with `kind`, by stable id: whose own
-    /// live `return` rows name outcomes of its contract (aae79d4d). A row
-    /// that declares no protocol admits with the default one.
+    /// live `return` rows name outcomes of its contract (aae79d4d).
     fn admitting_stations(&self, kind: &str) -> Vec<String> {
+        self.admitting_rows(kind)
+            .into_iter()
+            .filter_map(|row| row.id.clone())
+            .collect()
+    }
+
+    /// The rows of the active stations admitting with `kind`, by
+    /// [`crate::stations::StationSpec::admission_kind`], for their parent's
+    /// acceptance as much as for their own routes (backlog d2dd1fe0: the
+    /// two readers each filtered the roster, and only one knew that a
+    /// station may be on the default).
+    fn admitting_rows(&self, kind: &str) -> Vec<&crate::stations::StationSpec> {
         let Self::Rows(rows) = self else {
             return Vec::new();
         };
         crate::station_tree::tree_rows(rows)
             .into_iter()
-            .filter(|row| {
-                row.admits_with
-                    .as_deref()
-                    .unwrap_or(crate::station_frames::DEFAULT_ADMISSION_WORKFLOW)
-                    == kind
-            })
-            .filter_map(|row| row.id.clone())
+            .filter(|row| row.admission_kind() == Some(kind))
             .collect()
     }
 
@@ -2650,11 +2761,11 @@ impl StationRoster {
     }
 
     /// The stations whose live routes a changed contract of `kind` is
-    /// judged against: its one admitting parent, and the stations that
+    /// judged against: every admitting parent, and the stations that
     /// return the contract themselves.
     fn routes_to_read(&self, kind: &str) -> std::collections::BTreeSet<String> {
-        self.parent_to_read(kind)
-            .into_iter()
+        self.admitting_parents(kind)
+            .into_keys()
             .chain(self.admitting_stations(kind))
             .collect()
     }
@@ -2682,60 +2793,76 @@ impl StationRoster {
             })
     }
 
-    /// The parent whose live routes a publication of `kind` reads: the
-    /// roster's one admitting parent, the one case a changed contract can
-    /// be accepted in. Two or more admitting parents stay refused.
-    fn parent_to_read(&self, kind: &str) -> Option<String> {
-        let parents = self.admitting_parents(kind);
-        match parents.len() {
-            1 => parents.into_keys().next(),
-            _ => None,
-        }
-    }
-
     /// A publication may change the station's internals while the parent
     /// still sees the same versioned interface (ac03ddee D9).
     /// These baselines have already been read under the publication fence,
     /// and `routes` holds the admitting parents' live route sets read
-    /// under it too: a changed interface is accepted when its parent's
-    /// live routes route every outcome of the new contract from the child
-    /// (aae79d4d, build point 4). An accepted change answers which
-    /// parent, route set version and publication accepted it, for the
-    /// publication's record (review 154383f8 F2).
+    /// under it too: a changed interface is accepted when EVERY admitting
+    /// parent's live routes route every outcome of the new contract from
+    /// its children (aae79d4d, build point 4; backlog d2dd1fe0). An
+    /// accepted change answers which parents, route set versions and
+    /// publications accepted it, for the publication's record (review
+    /// 154383f8 F2).
+    ///
+    /// A FIRST contract asks them too (backlog a1c64196): until it is live
+    /// the stations on the protocol return nothing, and from then on they
+    /// return outcomes a parent with live routes must send somewhere. Only
+    /// a parent that has published no routes is not asked. It routes
+    /// nothing yet, and its first route set is judged against this contract.
+    /// The platform seed asks no parent ([`Self::Unjudged`]): it runs at
+    /// boot, before the stations it ships exist, and a refusal would stop
+    /// the boot.
     fn gate_return_transition(
         &self,
         baselines: &[WorkflowSpec],
         candidate: &WorkflowSpec,
         routes: &ParentRoutes,
-    ) -> Result<Option<ContractAcceptance>, WorkflowError> {
+    ) -> Result<Vec<ContractAcceptance>, WorkflowError> {
         use crate::station_returns::ReturnContract;
 
         let kind = &candidate.kind;
-        let Some(baseline) = baselines.iter().find(|row| &row.kind == kind) else {
-            return Ok(None);
+        let previous = baselines
+            .iter()
+            .find(|row| &row.kind == kind)
+            .map(ReturnContract::read)
+            .transpose()
+            .map_err(|why| {
+                WorkflowError::Conflict(format!(
+                    "{kind} has an unreadable published return contract: {why}"
+                ))
+            })?
+            .flatten();
+        let next = ReturnContract::read(candidate).map_err(WorkflowError::Invalid)?;
+        let next = match (&previous, next) {
+            (None, None) => return Ok(Vec::new()),
+            (Some(previous), None) => {
+                return Err(WorkflowError::Conflict(format!(
+                    "{kind} cannot remove the published return contract v{}",
+                    previous.version
+                )));
+            }
+            (_, Some(next)) => next,
         };
-        let Some(previous) = ReturnContract::read(baseline).map_err(|why| {
-            WorkflowError::Conflict(format!(
-                "{kind} has an unreadable published return contract: {why}"
-            ))
-        })?
-        else {
-            return Ok(None);
-        };
-        let Some(next) = ReturnContract::read(candidate).map_err(WorkflowError::Invalid)? else {
-            return Err(WorkflowError::Conflict(format!(
-                "{kind} cannot remove the published return contract v{}",
-                previous.version
-            )));
-        };
-        if next.version == previous.version && next.same_interface(&previous) {
-            return Ok(None);
-        }
-        if next.version <= previous.version {
-            return Err(WorkflowError::Conflict(format!(
-                "{kind} requires a return contract version greater than {} for this change",
-                previous.version
-            )));
+        match (&previous, self) {
+            (Some(previous), _) => {
+                if next.version == previous.version && next.same_interface(previous) {
+                    return Ok(Vec::new());
+                }
+                if next.version <= previous.version {
+                    return Err(WorkflowError::Conflict(format!(
+                        "{kind} requires a return contract version greater than {} for this change",
+                        previous.version
+                    )));
+                }
+            }
+            (None, Self::Unavailable(why)) => {
+                return Err(WorkflowError::StationsUnavailable(format!(
+                    "`{kind}` declares its first return contract, which the parents of the \
+                     stations admitting with it route, and the station roster could not be read: \
+                     {why}"
+                )));
+            }
+            (None, _) => {}
         }
 
         let parents = self.admitting_parents(kind);
@@ -2749,7 +2876,7 @@ impl StationRoster {
         // every raise (review 154383f8 F1). The road to withdraw a field
         // is a new outcome name, which the parent must then route. Added
         // fields and dropped outcomes weaken no guarantee.
-        for prior in &previous.outcomes {
+        for prior in previous.iter().flat_map(|previous| &previous.outcomes) {
             let Some(kept) = next.outcomes.iter().find(|o| o.outcome == prior.outcome) else {
                 continue;
             };
@@ -2758,54 +2885,80 @@ impl StationRoster {
                 .iter()
                 .find(|field| !kept.required_fields.contains(field))
             {
-                let parent = match parents.first_key_value() {
-                    Some((parent, _)) => format!("parent station `{parent}`"),
-                    None => "its parent".to_owned(),
+                let routed_by = if parents.is_empty() {
+                    "its parent".to_owned()
+                } else {
+                    let ids: Vec<_> = parents.keys().map(|id| format!("`{id}`")).collect();
+                    format!("parent station {}", ids.join(", "))
                 };
                 return Err(WorkflowError::Conflict(format!(
                     "{kind} return contract v{} withdraws required field `{field}` from \
-                     outcome `{}`, which {parent} routes on; withdraw it under a new \
-                     outcome name the parent routes",
+                     outcome `{}`, which is routed on by {routed_by}; withdraw it under a \
+                     new outcome name the parent routes",
                     next.version, prior.outcome
                 )));
             }
         }
 
-        // A changed interface waits for the parent's recorded routing
+        // A changed interface waits for each parent's recorded routing
         // decision: its live route set, which may route a forthcoming
         // contract's outcomes before that contract is published
         // (`StationRouteSet::validate`).
-        let reason = match (parents.first_key_value(), parents.len()) {
-            (Some((parent, children)), 1) => {
-                match parent_accepts(parent, children, &next, routes.get(parent)) {
-                    // Its parent answers for the station above; the rows the
-                    // station itself returns by are judged beside it.
-                    Ok(accepted) => {
-                        return match self.live_row_losing_its_outcome(kind, &next, routes) {
-                            None => Ok(Some(accepted)),
-                            Some(why) => Err(WorkflowError::Conflict(format!(
-                                "{kind} return contract v{} drops an outcome: {why}",
-                                next.version
-                            ))),
-                        };
-                    }
-                    Err(why) => format!(
-                        "{kind} return contract v{} awaits acceptance by parent station \
-                         `{parent}`: {why}",
-                        next.version
-                    ),
-                }
+        //
+        // The shared default may be used by top-level stations alone, and
+        // then no parent routes what it returns (backlog 57be6bf1). Only a
+        // roster that LISTS such a user says so: one that was not read, or
+        // that lists none, has no parent to name either, and is refused.
+        let shared = kind == crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+        let top_level_only = shared && !self.admitting_stations(kind).is_empty();
+        if previous.is_some() && parents.is_empty() && !top_level_only {
+            return Err(WorkflowError::Conflict(format!(
+                "{kind} return contract v{} requires parent acceptance and no admitting parent \
+                 could be read",
+                next.version
+            )));
+        }
+        // THE DEFAULT IS SHARED (backlog d2dd1fe0): every station that
+        // declares no protocol uses it, under parents that have published
+        // no routes at all. Such a parent routes no outcome today, so a new
+        // one takes nothing from it, and waiting for its first route set
+        // would let any one of them hold every other's contract. It is
+        // recorded as having no routes. A protocol a station names itself
+        // still waits for its parent's first route set, but for its own
+        // first contract: before that the station returned nothing at all.
+        let mut accepted = Vec::new();
+        let mut waiting = Vec::new();
+        for (parent, children) in &parents {
+            let live = routes.get(parent);
+            if (shared || previous.is_none()) && matches!(live, Some(Ok(None))) {
+                accepted.push(ContractAcceptance {
+                    parent: parent.clone(),
+                    children: children.clone(),
+                    routes: None,
+                });
+                continue;
             }
-            (None, _) => format!(
-                "{kind} return contract v{} requires parent acceptance and no admitting parent could be read",
+            match parent_accepts(parent, children, &next, live) {
+                Ok(by) => accepted.push(by),
+                Err(why) => waiting.push(format!("parent station `{parent}`: {why}")),
+            }
+        }
+        if !waiting.is_empty() {
+            return Err(WorkflowError::Conflict(format!(
+                "{kind} return contract v{} awaits acceptance by {}",
+                next.version,
+                waiting.join("; ")
+            )));
+        }
+        // Its parents answer for the stations above; the rows the stations
+        // themselves return by are judged beside them.
+        match self.live_row_losing_its_outcome(kind, &next, routes) {
+            None => Ok(accepted),
+            Some(why) => Err(WorkflowError::Conflict(format!(
+                "{kind} return contract v{} lacks an outcome: {why}",
                 next.version
-            ),
-            (Some(_), count) => format!(
-                "{kind} return contract v{} requires acceptance by {count} admitting parents",
-                next.version
-            ),
-        };
-        Err(WorkflowError::Conflict(reason))
+            ))),
+        }
     }
 }
 
@@ -2827,16 +2980,25 @@ pub(crate) type ParentRoutes = BTreeMap<String, Result<Option<LiveRoutes>, Strin
 /// live, as `StationRegistry::live_routing` serves it.
 pub(crate) type LiveRoutes = (uuid::Uuid, crate::station_routes::StationRouteSet);
 
-/// Which parent's live routes accepted a raised return contract: the
-/// parent, the admitting children, the route set version and the
-/// publication event that made it live. Recorded as `_accepted_by` on the
-/// `jobs.kind.published` event, as the frame pop pins `parent_route`
-/// (review 154383f8 F2). Bounded: one parent, its admitting children.
+/// One parent's answer to a raised return contract: the parent, the
+/// admitting children, and the live route set that accepted it, or none
+/// for a parent of the shared default, or of a protocol's first contract,
+/// that has published no routes. Each
+/// parent's is an entry of `_accepted_by` on the `jobs.kind.published`
+/// event, as the frame pop pins `parent_route` (review 154383f8 F2).
+/// Bounded by the roster: each admitting station is named once.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct ContractAcceptance {
     parent: String,
     children: Vec<String>,
-    routes_version: i32,
+    routes: Option<AcceptingRoutes>,
+}
+
+/// The route set version that accepted, and the publication event that
+/// made it live.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct AcceptingRoutes {
+    version: i32,
     publication: uuid::Uuid,
 }
 
@@ -2845,9 +3007,9 @@ pub(crate) struct ContractAcceptance {
 /// beside `_actor`: WorkflowSpec readers ignore unknown keys.
 fn record_acceptance(
     mut event: boss_core::event::Event,
-    accepted: Option<&ContractAcceptance>,
+    accepted: &[ContractAcceptance],
 ) -> boss_core::event::Event {
-    if let (Some(accepted), Some(payload)) = (accepted, event.payload.as_object_mut()) {
+    if let (false, Some(payload)) = (accepted.is_empty(), event.payload.as_object_mut()) {
         payload.insert(
             "_accepted_by".into(),
             serde_json::to_value(accepted).unwrap_or_default(),
@@ -2886,8 +3048,10 @@ fn parent_accepts(
     Ok(ContractAcceptance {
         parent: parent.to_owned(),
         children: children.to_vec(),
-        routes_version: live.version,
-        publication,
+        routes: Some(AcceptingRoutes {
+            version: live.version,
+            publication,
+        }),
     })
 }
 
@@ -3256,6 +3420,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
             }
         }
         let snapshot = self.publication_coverage.read().await?;
+        let routes = self.parent_routes(&stations, &spec.kind).await;
         // The publication fence, as every other writer of an Active row
         // takes it — the guarded publishes, `retire` and
         // `bootstrap_reconcile`, the last two since backlog c00f305a
@@ -3294,15 +3459,20 @@ impl WorkflowRegistry for InMemoryWorkflows {
             .collect::<Vec<_>>();
         judge_publication(snapshot.as_ref(), &active, &spec)?;
         stations.gate_admission_duties(&active, &spec)?;
+        // The kind has no row, so a contract it declares is its first.
+        let accepted = stations.gate_return_transition(&[], &spec, &routes)?;
         spec.version = 1;
         spec.status = WorkflowStatus::Active;
         spec.created_at = now;
         spec.authoring_job_id = Some(*authoring_job_id.inner().as_uuid());
-        let event = crate::events::workflow_registry_event_at(
-            crate::events::WORKFLOW_PUBLISHED,
-            actor,
-            &spec,
-            now,
+        let event = record_acceptance(
+            crate::events::workflow_registry_event_at(
+                crate::events::WORKFLOW_PUBLISHED,
+                actor,
+                &spec,
+                now,
+            ),
+            &accepted,
         );
         let mut recorded = self.recorded.lock().map_err(|_| {
             WorkflowError::Storage("conditional workflow event lock is poisoned".into())
@@ -3467,7 +3637,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
                 actor,
                 &promoted,
             ),
-            accepted.as_ref(),
+            &accepted,
         ));
         Ok(promoted)
     }
@@ -3701,7 +3871,7 @@ impl WorkflowRegistry for InMemoryWorkflows {
 
         self.record(record_acceptance(
             crate::events::workflow_registry_event(crate::events::WORKFLOW_PUBLISHED, actor, &spec),
-            accepted.as_ref(),
+            &accepted,
         ));
         Ok(spec)
     }
@@ -3992,15 +4162,57 @@ mod pg {
         where
             E: sqlx::Executor<'e, Database = sqlx::Postgres>,
         {
-            let names_station_or_contract = crate::workflow_lint::names_a_station(spec)
-                || spec.metadata.get("returns").is_some();
-            if !self.publication_coverage.requires_stations() || !names_station_or_contract {
+            if !self.reads_stations_for(spec) {
                 return StationRoster::Unjudged;
             }
             match crate::stations::active_station_rows_in(exec).await {
                 Ok(rows) => StationRoster::Rows(rows),
                 Err(e) => StationRoster::Unavailable(e.to_string()),
             }
+        }
+
+        fn reads_stations_for(&self, spec: &WorkflowSpec) -> bool {
+            self.publication_coverage.requires_stations()
+                && (crate::workflow_lint::names_a_station(spec)
+                    || spec.metadata.get("returns").is_some())
+        }
+
+        /// [`Self::station_roster`] for a publication: read once no
+        /// station write is in flight, and true until the publication
+        /// commits. Both doors read it unlocked, so a station committing
+        /// while they waited was missed, and its parent was neither asked
+        /// to accept a raised contract nor recorded (backlog 57be6bf1).
+        async fn held_station_roster(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            spec: &WorkflowSpec,
+        ) -> StationRoster {
+            if !self.reads_stations_for(spec) {
+                return StationRoster::Unjudged;
+            }
+            hold_the_stations_in(tx).await
+        }
+    }
+
+    /// Hold the station rows still until `tx` ends, and read them. SHARE
+    /// waits for every station write in flight and holds off the next.
+    ///
+    /// THE ORDER is `workflows` and then `stations`, the one the native
+    /// claim keeps: a caller holds [`publication_fence`] and has not yet
+    /// written an active `workflows` row. A station publication holds
+    /// `stations` and then asks FOR SHARE on active `workflows` rows
+    /// (`stations::judge_admission_in`), which the fence admits, so it
+    /// always ends and so does this wait.
+    async fn hold_the_stations_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> StationRoster {
+        let held = sqlx::query("LOCK TABLE stations IN SHARE MODE")
+            .execute(&mut **tx)
+            .await;
+        if let Err(e) = held {
+            return StationRoster::Unavailable(e.to_string());
+        }
+        match crate::stations::active_station_rows_in(&mut **tx).await {
+            Ok(rows) => StationRoster::Rows(rows),
+            Err(e) => StationRoster::Unavailable(e.to_string()),
         }
     }
 
@@ -4009,9 +4221,9 @@ mod pg {
         /// publication's transaction reads under its fence. A fixture is
         /// unjudged; the trusted seed is not, because it inserts a missing
         /// default beside live protocols its own bundle does not describe.
-        /// The roster is read only when the duties bind something, so a
-        /// publication costs no read and no lock while the default is not
-        /// live; when they do, SHARE on `stations` holds station writes off
+        /// This gate reads the roster only when the duties bind something,
+        /// so it costs no read and no lock while the default is not live;
+        /// when they do, SHARE on `stations` holds station writes off
         /// until this publication commits, so a station cannot go live on
         /// the protocols this one replaces.
         async fn gate_admission_duties_in(
@@ -4025,15 +4237,9 @@ mod pg {
             {
                 return Ok(());
             }
-            sqlx::query("LOCK TABLE stations IN SHARE MODE")
-                .execute(&mut **tx)
+            hold_the_stations_in(tx)
                 .await
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-            let roster = match crate::stations::active_station_rows_in(&mut **tx).await {
-                Ok(rows) => StationRoster::Rows(rows),
-                Err(e) => StationRoster::Unavailable(e.to_string()),
-            };
-            roster.gate_admission_duties(active, candidate)
+                .gate_admission_duties(active, candidate)
         }
 
         /// The same gate for one reconciled default: false, and logged,
@@ -4058,7 +4264,8 @@ mod pg {
 
     /// The live route sets `spec`'s changed contract is judged against,
     /// read in the publication's transaction under its fence, when `spec`
-    /// raises its return contract's version over `baselines` (aae79d4d);
+    /// raises its return contract's version over `baselines` (aae79d4d) or
+    /// declares its first (a1c64196);
     /// no other publication reads one, so a failed read cannot abort its
     /// transaction. A route set goes live only behind the same fence
     /// (`PgStations::publish_routing`), so a contract change and a route
@@ -4083,18 +4290,21 @@ mod pg {
     }
 
     /// Whether publishing `candidate` over `baselines` raises its return
-    /// contract's version: the one transition that needs its parent's
-    /// acceptance (`StationRoster::gate_return_transition`).
+    /// contract's version, or gives it its first contract: the transitions
+    /// that need its parent's acceptance
+    /// (`StationRoster::gate_return_transition`).
     fn raises_return_contract(baselines: &[WorkflowSpec], candidate: &WorkflowSpec) -> bool {
         use crate::station_returns::ReturnContract;
 
-        let Some(baseline) = baselines.iter().find(|row| row.kind == candidate.kind) else {
+        let Ok(Some(next)) = ReturnContract::read(candidate) else {
             return false;
         };
-        matches!(
-            (ReturnContract::read(baseline), ReturnContract::read(candidate)),
-            (Ok(Some(previous)), Ok(Some(next))) if next.version > previous.version
-        )
+        let baseline = baselines.iter().find(|row| row.kind == candidate.kind);
+        match baseline.map(ReturnContract::read) {
+            None | Some(Ok(None)) => true,
+            Some(Ok(Some(previous))) => next.version > previous.version,
+            Some(Err(_)) => false,
+        }
     }
 
     async fn publication_fence(
@@ -4353,17 +4563,26 @@ mod pg {
             judge_publication(snapshot.as_ref(), &active, &spec)?;
             self.gate_admission_duties_in(&mut tx, &active, &spec)
                 .await?;
+            // The kind has no row, so a contract it declares is its first,
+            // judged as the other two doors judge one: by the stations and
+            // routes this transaction holds still (backlog a1c64196).
+            let stations = self.held_station_roster(&mut tx, &spec).await;
+            let routes = parent_routes_in(&mut tx, &stations, &[], &spec).await;
+            let accepted = stations.gate_return_transition(&[], &spec, &routes)?;
             spec.version = 1;
             spec.status = WorkflowStatus::Active;
             // PostgreSQL stores microseconds. The fact payload must carry
             // the exact durable row; the event time remains the supplied clock.
             spec.created_at = chrono::SubsecRound::trunc_subsecs(now, 6);
             spec.authoring_job_id = Some(*authoring_job_id.inner().as_uuid());
-            let event = crate::events::workflow_registry_event_at(
-                crate::events::WORKFLOW_PUBLISHED,
-                actor,
-                &spec,
-                now,
+            let event = record_acceptance(
+                crate::events::workflow_registry_event_at(
+                    crate::events::WORKFLOW_PUBLISHED,
+                    actor,
+                    &spec,
+                    now,
+                ),
+                &accepted,
             );
             insert_authored(&mut tx, &spec, authoring_job_id, &event).await?;
             tx.commit()
@@ -4398,6 +4617,27 @@ mod pg {
             row.map(row_to_spec)
                 .transpose()?
                 .ok_or_else(|| WorkflowError::NotFound(format!("{kind}@v{version}")))
+        }
+
+        async fn get_versions(
+            &self,
+            pins: &std::collections::BTreeSet<(String, i32)>,
+        ) -> Result<Vec<WorkflowSpec>, WorkflowError> {
+            let (kinds, versions): (Vec<String>, Vec<i32>) = pins.iter().cloned().unzip();
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT kind, version, status, label, description, category,
+                        subject_kinds, steps, metadata_schema, entitlements, metadata,
+                        on_complete_create, owning_team, authoring_job_id, created_at
+                 FROM workflows
+                 WHERE (kind, version) IN (SELECT * FROM UNNEST($1::text[], $2::int4[]))
+                 ORDER BY kind COLLATE \"C\", version",
+            )
+            .bind(kinds)
+            .bind(versions)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+            rows.into_iter().map(row_to_spec).collect()
         }
 
         async fn list_active(
@@ -4584,7 +4824,7 @@ mod pg {
             // The publish gate, inside the transaction and against
             // the row we are about to promote — not against whatever
             // a caller happened to hand us.
-            let stations = self.station_roster(&mut *tx, &promoted).await;
+            let stations = self.held_station_roster(&mut tx, &promoted).await;
             stations.gate(&promoted)?;
 
             // The guard reads the same rows, under the same table lock
@@ -4640,7 +4880,7 @@ mod pg {
                     actor,
                     &promoted,
                 ),
-                accepted.as_ref(),
+                &accepted,
             );
             boss_events::outbox::record_event_in_tx(&mut tx, &event)
                 .await
@@ -4955,7 +5195,7 @@ mod pg {
             // read before the fence could accept a child on the routes
             // of a parent it had left while this publication waited
             // (review 154383f8 F3).
-            let stations = self.station_roster(&mut *tx, &spec).await;
+            let stations = self.held_station_roster(&mut tx, &spec).await;
             stations.gate(&spec)?;
 
             let active = active_in_tx(&mut tx).await?;
@@ -4994,7 +5234,7 @@ mod pg {
                     actor,
                     &spec,
                 ),
-                accepted.as_ref(),
+                &accepted,
             );
             insert_authored(&mut tx, &spec, authoring_job_id, &event).await?;
 
@@ -5861,6 +6101,38 @@ mod tests {
         assert!(missing_filer_fields(std::slice::from_ref(&step)).is_empty());
     }
 
+    /// Backlog dfe749f9: a blank reason and two changes sent as one were
+    /// both admitted, and refused only when the person signing completed.
+    #[test]
+    fn missing_filer_fields_refuses_a_blank_reason_and_a_list_where_one_object_is_owed() {
+        use boss_core::job::{FilledBy, StepField};
+        let mut step = Step::new(JobId::new(), "sign-off", "Sign it", 0);
+        step.spec_slug = Some("authorise".into());
+        step.fields = [("reason", "non-empty-string"), ("after", "object")]
+            .map(|(name, kind)| StepField {
+                required: true,
+                filled_by: FilledBy::Filer,
+                ..StepField::new(name, kind)
+            })
+            .to_vec();
+        step.metadata = serde_json::json!({ "reason": "  ", "after": [{"a": 1}, {"b": 2}] });
+        assert_eq!(
+            missing_filer_fields(std::slice::from_ref(&step)),
+            vec![
+                (
+                    "authorise".to_string(),
+                    "reason (not of type non-empty-string)".to_string()
+                ),
+                (
+                    "authorise".to_string(),
+                    "after (not of type object)".to_string()
+                ),
+            ]
+        );
+        step.metadata = serde_json::json!({ "reason": "why", "after": {"a": 1} });
+        assert!(missing_filer_fields(std::slice::from_ref(&step)).is_empty());
+    }
+
     /// `item_one_of` at admission (design 26a89f11's file_refs arm): a
     /// required filer field whose element carries NONE of its one-of
     /// keys is missing its one choice, named as the alternatives. One
@@ -6296,7 +6568,6 @@ mod tests {
         child.parent = Some("parent-station".into());
         child.mode = Some(StationMode::Standing);
         child.admits_with = Some("station-return-test".into());
-        stations.seed(child.clone()).unwrap();
         let registry = InMemoryWorkflows::for_fixture().with_stations(stations.clone());
         let actor = test_actor();
         let spec = return_contract_workflow(1, "held");
@@ -6304,6 +6575,7 @@ mod tests {
             .publish_authored(spec.clone(), JobId::new(), &actor, Utc::now())
             .await
             .unwrap();
+        stations.seed(child.clone()).unwrap();
         registry
             .retire(&spec.kind, &actor, Utc::now())
             .await
@@ -6331,8 +6603,11 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(refusal, WorkflowError::Conflict(why)
-                if why.contains("2 admitting parents") && !why.contains("parent-station")));
+        assert!(
+            matches!(&refusal, WorkflowError::Conflict(why)
+                if why.contains("`parent-station`") && why.contains("`second-parent`")),
+            "every parent that has not accepted is named: {refusal}"
+        );
         let legacy = seed_spec(&spec.kind);
         let refusal = registry
             .publish_authored(legacy, JobId::new(), &actor, Utc::now())
@@ -6347,6 +6622,317 @@ mod tests {
             WorkflowStatus::Retired
         );
         assert_eq!(registry.recorded_events().len(), events_before);
+    }
+
+    /// Backlog d2dd1fe0: a station that declares no protocol uses the
+    /// default, so its parent answers for a changed default contract. It
+    /// was counted for no parent, and the change was refused for want of
+    /// one, whatever any parent routed. Its FIRST contract is judged by
+    /// the same parents, at each of the three publication doors (backlog
+    /// a1c64196): this adapter can read no live routes, so it refuses.
+    #[tokio::test]
+    async fn a_changed_default_contract_waits_for_the_parents_of_its_users() {
+        use crate::station_queue::StationPredicate;
+        use crate::stations::{InMemoryStations, StationKind, StationMode, StationSpec};
+
+        let stations = Arc::new(InMemoryStations::new());
+        let registry = InMemoryWorkflows::for_fixture().with_stations(stations.clone());
+        let actor = test_actor();
+        let default = |version, outcome| {
+            let mut spec = return_contract_workflow(version, outcome);
+            spec.kind = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW.into();
+            spec
+        };
+        let publish = |spec| registry.publish_authored(spec, JobId::new(), &actor, Utc::now());
+        publish(default(1, "held")).await.unwrap();
+
+        for (name, parent) in [("one", "first"), ("two", "second")] {
+            let mut row = StationSpec::draft(
+                name,
+                name,
+                StationKind::Group,
+                StationPredicate::default(),
+                Utc::now(),
+            );
+            row.status = WorkflowStatus::Active;
+            row.id = Some(name.into());
+            row.parent = Some(parent.into());
+            row.mode = Some(StationMode::Standing);
+            stations.seed(row).unwrap();
+        }
+
+        let mut relabelled = default(1, "held");
+        relabelled.label = "Default admission, reworded".into();
+        assert_eq!(publish(relabelled).await.unwrap().version, 2);
+
+        let refusal = publish(default(2, "refused")).await.unwrap_err();
+        assert!(
+            matches!(&refusal, WorkflowError::Conflict(why)
+                if why.contains("`first`") && why.contains("`second`")),
+            "{refusal}"
+        );
+
+        for door in ["draft", "authored", "if-absent"] {
+            let empty = InMemoryWorkflows::for_fixture().with_stations(stations.clone());
+            let (first, now) = (default(1, "held"), Utc::now());
+            let judged = match door {
+                "draft" => {
+                    let kind = first.kind.clone();
+                    empty.create_draft(first, &actor, now).await.unwrap();
+                    empty.publish(&kind, &actor, now).await
+                }
+                "authored" => {
+                    empty
+                        .publish_authored(first, JobId::new(), &actor, now)
+                        .await
+                }
+                _ => {
+                    empty
+                        .publish_authored_if_absent(first, JobId::new(), &actor, now)
+                        .await
+                }
+            };
+            assert!(
+                matches!(&judged, Err(WorkflowError::Conflict(why))
+                    if why.contains("`first`") && why.contains("`second`")),
+                "{door}: {judged:?}"
+            );
+            assert!(empty.list_active(None).await.unwrap().is_empty(), "{door}");
+        }
+    }
+
+    /// Backlog 6f709551: which protocol a station admits with has one
+    /// answer. The frame it admits, the routes its parent owes it and the
+    /// roster a changed contract is judged against give it alike.
+    #[test]
+    fn the_frame_the_routes_and_the_roster_agree_on_what_a_station_admits_with() {
+        use crate::station_queue::StationPredicate;
+        use crate::stations::{StationKind, StationMode, StationSpec};
+
+        const DEFAULT: &str = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+        const OWN: &str = "own";
+        let protocol = |kind: &str| {
+            let step = StepSpec {
+                title: "work".into(),
+                kind: "task".into(),
+                ready_when: "true".into(),
+                ..Default::default()
+            };
+            let mut spec =
+                WorkflowSpec::platform_seed(kind, kind, "test", vec!["custom".into()], vec![step]);
+            spec.metadata = serde_json::json!({
+                "owner": "child",
+                "returns": {"version": 1, "outcomes": [{"outcome": format!("{kind}-outcome")}]}
+            });
+            spec
+        };
+        let workflows = [protocol(OWN), protocol(DEFAULT)];
+        let row = |id: &str| {
+            let mut row = StationSpec::draft(
+                id,
+                id,
+                StationKind::Group,
+                StationPredicate::default(),
+                Utc::now(),
+            );
+            row.status = WorkflowStatus::Active;
+            row.id = Some(id.into());
+            row.mode = Some(StationMode::Standing);
+            row
+        };
+        let job = boss_core::job::Job {
+            status: boss_core::job::JobStatus::Open,
+            ..boss_core::job::Job::new(
+                "a-packet",
+                boss_core::job::Subject::new("custom", "agree"),
+                "Agree",
+                "emp-test",
+                boss_core::job::Priority::Standard,
+                Utc::now().date_naive(),
+            )
+        };
+
+        let standing = Some(StationMode::Standing);
+        for (why, mode, id, admits_with, expected) in [
+            ("its own", standing, Some("child"), Some(OWN), Some(OWN)),
+            ("standing", standing, Some("child"), None, Some(DEFAULT)),
+            (
+                "ad-hoc",
+                Some(StationMode::AdHoc),
+                Some("child"),
+                None,
+                None,
+            ),
+            ("no mode", None, Some("child"), None, None),
+            ("no id", standing, None, None, None),
+            ("blank id", standing, Some(" "), None, None),
+        ] {
+            let mut child = row("child");
+            child.parent = Some("parent".into());
+            child.mode = mode;
+            child.id = id.map(str::to_owned);
+            child.admits_with = admits_with.map(str::to_owned);
+
+            let live = workflows
+                .iter()
+                .find(|spec| spec.kind == admits_with.unwrap_or(DEFAULT));
+            let frame = crate::station_frames::plan_admission(
+                &child,
+                live,
+                &job,
+                &[],
+                Utc::now(),
+                boss_core::job::StepId::new,
+            )
+            .unwrap_or_else(|refused| panic!("{why}: {refused}"));
+            assert_eq!(
+                frame.map(|plan| plan.frame.workflow_kind).as_deref(),
+                expected,
+                "the frame of {why}"
+            );
+
+            let none: crate::station_routes::StationRouteSet =
+                serde_json::from_value(serde_json::json!({
+                    "parent": "parent", "version": 1, "rules": []
+                }))
+                .unwrap();
+            let owed = none.validate(&[row("parent"), child.clone()], &workflows);
+            match expected {
+                None => assert_eq!(owed, Ok(()), "the routes of {why}"),
+                Some(kind) => assert!(
+                    matches!(&owed, Err(said) if said.contains(&format!("`{kind}-outcome`"))),
+                    "the routes of {why}: {owed:?}"
+                ),
+            }
+
+            let roster = StationRoster::Rows(vec![child]);
+            let listed: Vec<_> = [OWN, DEFAULT]
+                .into_iter()
+                .filter(|kind| !roster.admitting_rows(kind).is_empty())
+                .collect();
+            assert_eq!(listed, Vec::from_iter(expected), "the roster of {why}");
+        }
+    }
+
+    /// Backlog 57be6bf1: a roster that LISTS the default's users, every
+    /// one top-level, has no parent to ask. A roster that was not read,
+    /// or that lists no user, answers the same empty set of parents and
+    /// stays refused: silence is not acceptance. So does a top-level
+    /// user's own route set that was not read, and a protocol a station
+    /// names itself.
+    #[test]
+    fn only_a_roster_that_lists_top_level_users_excuses_the_default_from_a_parent() {
+        use crate::station_queue::StationPredicate;
+        use crate::stations::{StationKind, StationMode, StationSpec};
+
+        let default = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
+        let row = |admits_with: Option<&str>| {
+            let mut row = StationSpec::draft(
+                "root",
+                "root",
+                StationKind::Group,
+                StationPredicate::default(),
+                Utc::now(),
+            );
+            row.status = WorkflowStatus::Active;
+            row.id = Some("root".into());
+            row.mode = Some(StationMode::Standing);
+            row.admits_with = admits_with.map(str::to_owned);
+            row
+        };
+        let raise = |roster: StationRoster, kind: &str, routes: &ParentRoutes| {
+            let of = |version, outcome| {
+                let mut spec = return_contract_workflow(version, outcome);
+                spec.kind = kind.into();
+                spec
+            };
+            roster.gate_return_transition(&[of(1, "held")], &of(2, "refused"), routes)
+        };
+        let read = ParentRoutes::from([("root".to_owned(), Ok(None))]);
+
+        // A first contract asks each listed parent that has live routes
+        // (a1c64196). One with none is recorded and not asked, for a
+        // station's own protocol too, and with no parent listed there is
+        // none to ask. What could not be read is refused.
+        let mut first = return_contract_workflow(1, "held");
+        first.kind = "own".into();
+        let child = || {
+            let mut child = row(Some("own"));
+            (child.name, child.id) = ("child".into(), Some("child".into()));
+            child.parent = Some("root".into());
+            vec![child]
+        };
+        let of = |root: Result<Option<LiveRoutes>, String>| {
+            ParentRoutes::from([("root".to_owned(), root), ("child".to_owned(), Ok(None))])
+        };
+        for (why, roster, routes, accepted) in [
+            (
+                "roster unread",
+                StationRoster::Unavailable("dark".into()),
+                of(Ok(None)),
+                None,
+            ),
+            ("unjudged", StationRoster::Unjudged, of(Ok(None)), Some(0)),
+            (
+                "top-level",
+                StationRoster::Rows(vec![row(Some("own"))]),
+                of(Ok(None)),
+                Some(0),
+            ),
+            (
+                "a parent with no routes",
+                StationRoster::Rows(child()),
+                of(Ok(None)),
+                Some(1),
+            ),
+            (
+                "a parent whose routes could not be read",
+                StationRoster::Rows(child()),
+                of(Err("dark".into())),
+                None,
+            ),
+        ] {
+            let judged = roster.gate_return_transition(&[], &first, &routes);
+            let asked = judged.as_ref().ok().map(Vec::len);
+            assert_eq!(asked, accepted, "{why}: {judged:?}");
+        }
+
+        let accepted = raise(StationRoster::Rows(vec![row(None)]), default, &read);
+        assert_eq!(accepted.unwrap(), Vec::new());
+
+        for (why, roster, kind, routes) in [
+            ("unjudged", StationRoster::Unjudged, default, &read),
+            (
+                "unread",
+                StationRoster::Unavailable("dark".into()),
+                default,
+                &read,
+            ),
+            ("empty", StationRoster::Rows(vec![]), default, &read),
+            (
+                "no user",
+                StationRoster::Rows(vec![row(Some("own"))]),
+                default,
+                &read,
+            ),
+            (
+                "own protocol",
+                StationRoster::Rows(vec![row(Some("own"))]),
+                "own",
+                &read,
+            ),
+            (
+                "routes unread",
+                StationRoster::Rows(vec![row(None)]),
+                default,
+                &ParentRoutes::new(),
+            ),
+        ] {
+            assert!(
+                matches!(raise(roster, kind, routes), Err(WorkflowError::Conflict(_))),
+                "{why} was accepted"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7293,6 +7879,7 @@ mod tests {
                 workflow_kind: spec.kind.clone(),
                 workflow_version: spec.version,
                 step_ids: frame_steps.iter().map(|step| step.id).collect(),
+                packet: Default::default(),
             },
             returned: None,
             last_return: None,
@@ -7346,6 +7933,117 @@ mod tests {
         steps[1].status = StepStatus::Ready;
         steps[1].metadata = serde_json::json!({ "hold": false });
         assert!(unheld(&steps));
+    }
+
+    /// A CLEARED MARKER IS NOT A RELEASE (backlog 9d7a6b57). A bare release
+    /// or a metadata merge takes `hold` off a car the dock will hold again,
+    /// and a frame that moved in between cannot be moved back. So a car once
+    /// held for a review, or once released, is let go only by a release at
+    /// the head its gate vouches for, as the dock's own judge reads it.
+    #[test]
+    fn a_frame_reads_a_judged_car_unheld_only_on_a_release_at_its_gated_head() {
+        let (h1, h2) = ("1".repeat(40), "2".repeat(40));
+        let (mut job, _, frame, mut steps) = frame_fixture();
+        job.kind = crate::regions::CAR_KIND.into();
+        job.metadata = serde_json::json!({ "regate_receipt": { "head": h1 } });
+        steps[1].spec_slug = Some(crate::car::REVIEW_SLUG.into());
+        steps[1].status = StepStatus::Ready;
+        let release =
+            |sha: &str| serde_json::json!({ "sha": sha, "review": "run-r", "verdict": "release" });
+        let unheld = |job: &Job, steps: &mut [Step], review: serde_json::Value| {
+            steps[1].metadata = review;
+            frame_view(job, &frame, steps)["unheld"] == true
+        };
+
+        let mut other_verdict = release(&h1);
+        other_verdict["verdict"] = "changes".into();
+        let mut no_review = release(&h1);
+        no_review["review"] = "".into();
+        for (review, want, why) in [
+            (serde_json::json!({}), true, "a car nothing ever held"),
+            (
+                serde_json::json!({ "hold_sha": h1 }),
+                false,
+                "a review hold cleared bare",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "hold": null, "bare_release": {"by": "a"} }),
+                false,
+                "the bare release's own record is not a verdict",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": release(&h1) }),
+                true,
+                "released at its gated head",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h2, "release": release(&h1) }),
+                true,
+                "a release the dock's replay carried leaves the held head behind",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h2, "release": release(&h2) }),
+                false,
+                "released at another head",
+            ),
+            (
+                serde_json::json!({ "release": release(&h2) }),
+                false,
+                "a red-train hold cleared after the head moved",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": other_verdict }),
+                false,
+                "a record that is no release",
+            ),
+            (
+                serde_json::json!({ "hold_sha": h1, "release": no_review }),
+                false,
+                "a release that names no review",
+            ),
+            (
+                serde_json::json!({ "release": release(&h1), "hold": "judged red" }),
+                false,
+                "held again after its release",
+            ),
+            (
+                serde_json::json!({ "release": release(&h1), "operator_stop": true }),
+                false,
+                "stopped by an operator",
+            ),
+        ] {
+            assert_eq!(unheld(&job, &mut steps, review), want, "{why}");
+        }
+
+        // A head nobody can read vouches for nothing.
+        let released = serde_json::json!({ "hold_sha": h1, "release": release(&h1) });
+        job.metadata = serde_json::json!({});
+        assert!(!unheld(&job, &mut steps, released));
+        assert!(unheld(&job, &mut steps, serde_json::json!({})));
+    }
+
+    /// A car whose protocol declares its own Release step waits for that
+    /// step's release, whether or not anything holds it (backlog 74515a2c).
+    #[test]
+    fn a_frame_reads_a_phased_car_unheld_only_once_its_release_step_records_one() {
+        let h1 = "1".repeat(40);
+        let (mut job, _, frame, mut steps) = frame_fixture();
+        job.kind = crate::regions::CAR_KIND.into();
+        job.metadata = serde_json::json!({ "regate_receipt": { "head": h1 } });
+        steps[1].spec_slug = Some(crate::car::REVIEW_SLUG.into());
+        steps[1].status = StepStatus::Completed;
+        steps[2].spec_slug = Some(crate::eligibility::RELEASE_STEP.into());
+        steps[2].status = StepStatus::Ready;
+        steps[2].metadata = serde_json::json!({});
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == false);
+        steps[2].metadata = serde_json::json!({
+            "hold_sha": h1,
+            "release": { "sha": h1, "review": "run-r", "verdict": "release" },
+        });
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == true);
+        // The review reopened: its release is not one of a finished review.
+        steps[1].status = StepStatus::Ready;
+        assert!(frame_view(&job, &frame, &steps)["unheld"] == false);
     }
 
     #[test]

@@ -45,6 +45,15 @@ const DROPPED: &str = "\
 2026-10-22T16:31:47.000000000Z 2026-10-22T16:31:47.000Z  INFO boss_gateway: bye
 ";
 
+/// The pod's whole log before the roll: three station pulls, one of them
+/// coloured as production's log is (`selection_phases.rs`, PullLine).
+const BEFORE: &str = "\
+2026-10-22T15:30:02.000000000Z ==> launching 31 children
+2026-10-22T15:41:00.000000000Z  INFO boss_jobs::selection_phases: station pull closed: claimed request_id=00000000-0000-4000-8000-000000000001 total_ms=900 phases=x
+2026-10-22T15:52:00.000000000Z \u{1b}[32m INFO\u{1b}[0m station pull closed: expired \u{1b}[3mrequest_id\u{1b}[0m\u{1b}[2m=\u{1b}[0m00000000-0000-4000-8000-000000000002 \u{1b}[3mtotal_ms\u{1b}[0m=5040
+2026-10-22T16:31:16.000000000Z  INFO station pull closed: expired request_id=00000000-0000-4000-8000-000000000003 total_ms=5001
+";
+
 struct Case {
     root: PathBuf,
     kubectl: PathBuf,
@@ -58,6 +67,7 @@ impl Case {
     fn new(name: &str, pod: &str, logs: &str, logs_rc: i32) -> Self {
         let root = scratch_dir(&format!("outgoing-last-words-{name}"));
         std::fs::write(root.join("fixture"), logs).unwrap();
+        std::fs::write(root.join("whole"), BEFORE).unwrap();
         let kubectl = root.join("kubectl");
         write_exec(
             &kubectl,
@@ -67,11 +77,16 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) kubectl $*" >> "$STUB_LOG"
 case "$*" in
   *"get deploy boss"*) echo "{REGISTRY}:running-before" ;;
   *"get pods"*) printf '%s' '{pod}' ;;
-  "logs "*)
+  "logs "*" -f "*)
     if [ -n "${{STUB_LOGS_HANG:-}}" ]; then exec sleep 30; fi
     cat "$STUB_FIXTURE"
+    if [ -n "${{STUB_FOLLOW_HANG:-}}" ]; then exec sleep 30; fi
     [ {logs_rc} -eq 0 ] || echo 'Error from server (NotFound): pods "{pod}" not found' >&2
     exit {logs_rc} ;;
+  "logs "*)
+    if [ -n "${{STUB_LOGS_HANG:-}}" ]; then cat "$STUB_WHOLE"; exec sleep 30; fi
+    cat "$STUB_WHOLE"
+    exit "${{STUB_WHOLE_RC:-0}}" ;;
 esac
 exit 0
 "#
@@ -113,6 +128,7 @@ exit 0
             .arg(&script)
             .env("STUB_LOG", self.root.join("calls"))
             .env("STUB_FIXTURE", self.root.join("fixture"))
+            .env("STUB_WHOLE", self.root.join("whole"))
             .env("KUBECTL", &self.kubectl)
             .env("FAILED", self.root.join("failed"))
             .env("BOSS_RUN_SUMMARY_FILE", &self.summary)
@@ -161,7 +177,7 @@ fn a_roll_records_what_the_outgoing_pod_said_on_its_way_out() {
     let calls = c.calls();
     let follow = calls
         .iter()
-        .find(|l| l.contains(" kubectl logs "))
+        .find(|l| l.contains(" kubectl logs ") && l.contains(" -f "))
         .unwrap_or_else(|| panic!("the outgoing pod's log was never followed: {calls:?}"));
     let patch = calls
         .iter()
@@ -303,7 +319,11 @@ fn a_follower_that_never_ends_costs_its_bound_and_no_more() {
     let start = Instant::now();
     let (rc, err) = c.roll(
         "boss",
-        &[("STUB_LOGS_HANG", "1"), ("BOSS_OUTGOING_FOLLOW_S", "1")],
+        &[
+            ("STUB_LOGS_HANG", "1"),
+            ("BOSS_OUTGOING_FOLLOW_S", "1"),
+            ("BOSS_OUTGOING_READ_S", "1"),
+        ],
     );
     assert_eq!(rc, 0, "{err}");
     assert!(
@@ -316,4 +336,135 @@ fn a_follower_that_never_ends_costs_its_bound_and_no_more() {
         said["follow_rc"], 124,
         "timeout's own exit says it was cut: {said}"
     );
+    // The read before the roll was cut too, with three pulls already seen.
+    assert_eq!(
+        said["station_pulls"],
+        serde_json::json!({"read": false, "why": "the log read before the roll ended 124"}),
+        "a cut read gives no count: {said}"
+    );
+}
+
+/// Backlog 312c9917: how often a station pull expires is counted over days,
+/// and the only record of a pull is a line in a log that goes with its pod.
+#[test]
+fn a_roll_counts_the_station_pulls_the_outgoing_pod_answered() {
+    // The follow starts a moment before the read, so both hold pull 3; the
+    // pod answered pull 4 while it was being stopped.
+    let follow = "\
+2026-10-22T16:31:16.000000000Z  INFO station pull closed: expired request_id=00000000-0000-4000-8000-000000000003 total_ms=5001
+2026-10-22T16:31:17.190000000Z ==> launcher SIGTERM — stopping 31 children
+2026-10-22T16:31:18.000000000Z  INFO station pull closed: abandoned request_id=00000000-0000-4000-8000-000000000004 total_ms=20
+";
+    let c = Case::new("pulls", "boss-6d4f9c-x2x7q", follow, 0);
+    let (rc, err) = c.roll("boss", &[]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        c.summary()["outgoing_pod_boss"]["station_pulls"],
+        serde_json::json!({
+            "read": true,
+            "from": "2026-10-22T15:30:02.000000000Z",
+            "total": 4,
+            "by_ending": {"claimed": 1, "expired": 2, "abandoned": 1},
+        })
+    );
+    // The whole log is read before the patch, while the pod still has one.
+    let calls = c.calls();
+    let at = |what: &str| calls.iter().position(|l| l.contains(what)).unwrap();
+    let whole = calls
+        .iter()
+        .position(|l| l.contains(" kubectl logs ") && !l.contains(" -f "))
+        .expect("the whole log is read");
+    assert!(whole < at("patch deploy boss"), "{calls:?}");
+}
+
+#[test]
+fn a_log_with_no_pull_is_a_count_of_zero_and_an_unread_one_is_no_count() {
+    let quiet = Case::new("quiet", "boss-quiet", DROPPED, 0);
+    std::fs::write(
+        quiet.root.join("whole"),
+        "2026-10-22T15:30:02.000000000Z ==> launching 31 children\n",
+    )
+    .unwrap();
+    let (rc, err) = quiet.roll("boss", &[]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        quiet.summary()["outgoing_pod_boss"]["station_pulls"],
+        serde_json::json!({
+            "read": true, "from": "2026-10-22T15:30:02.000000000Z", "total": 0, "by_ending": {},
+        })
+    );
+
+    for (name, whole, code, ended) in [("unread", BEFORE, "1", 1), ("empty", "", "0", 0)] {
+        let c = Case::new(name, "boss-unread", DROPPED, 0);
+        std::fs::write(c.root.join("whole"), whole).unwrap();
+        let (rc, err) = c.roll("boss", &[("STUB_WHOLE_RC", code)]);
+        assert_eq!(rc, 0, "an unread log never fails the roll: {err}");
+        let said = &c.summary()["outgoing_pod_boss"];
+        assert_eq!(
+            said["station_pulls"],
+            serde_json::json!({
+                "read": false, "why": format!("the log read before the roll ended {ended}"),
+            }),
+            "{name}"
+        );
+        assert_eq!(
+            said["sigterm_seen"], true,
+            "the last words are kept: {said}"
+        );
+    }
+}
+
+/// Car 958bc949's review: a good read before the roll hid a follow that was
+/// cut, so a count that missed the pod's last pulls said it was whole.
+#[test]
+fn a_follow_that_did_not_reach_the_pods_end_gives_no_count() {
+    // Two pulls more than the read before the roll saw; the pod may have
+    // answered others after the follow stopped.
+    let before_the_stop = "\
+2026-10-22T16:31:16.500000000Z  INFO station pull closed: claimed request_id=00000000-0000-4000-8000-000000000004 total_ms=20
+2026-10-22T16:31:16.700000000Z  INFO station pull closed: expired request_id=00000000-0000-4000-8000-000000000005 total_ms=5001
+";
+    let hang: &[(&str, &str)] = &[("STUB_FOLLOW_HANG", "1"), ("BOSS_OUTGOING_FOLLOW_S", "2")];
+    for (name, follow, code, env, follow_rc, why) in [
+        // Cut by the bound after the pod was told to stop.
+        (
+            "cut",
+            DROPPED,
+            0,
+            hang,
+            124,
+            "the follow of the roll ended 124",
+        ),
+        // kubectl's own failure part way.
+        (
+            "broken",
+            DROPPED,
+            1,
+            &[],
+            1,
+            "the follow of the roll ended 1",
+        ),
+        // A stream that closed early ends 0 too.
+        (
+            "early",
+            before_the_stop,
+            0,
+            &[],
+            0,
+            "the follow of the roll ended before the pod was told to stop",
+        ),
+    ] {
+        let c = Case::new(&format!("follow-{name}"), "boss-6d4f9c-x2x7q", follow, code);
+        let (rc, err) = c.roll("boss", env);
+        assert_eq!(rc, 0, "{name}: a cut follow never fails the roll: {err}");
+        let said = &c.summary()["outgoing_pod_boss"];
+        assert_eq!(said["follow_rc"], follow_rc, "{name}: {said}");
+        // `read` is what a sum over days takes a count by, and there is no
+        // total beside it to take by mistake.
+        assert_eq!(
+            said["station_pulls"],
+            serde_json::json!({"read": false, "why": why}),
+            "{name}"
+        );
+    }
 }

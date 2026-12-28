@@ -239,7 +239,7 @@ pub(crate) fn unanswered(err: &anyhow::Error) -> bool {
 }
 
 /// The status in an `api_once` refusal, `"{method} {path}: HTTP {status}: {body}"`.
-fn refusal_status(text: &str) -> Option<u16> {
+pub(super) fn refusal_status(text: &str) -> Option<u16> {
     const MARK: &str = ": HTTP ";
     let at = text.find(MARK)? + MARK.len();
     let digits = text.get(at..at + 3)?;
@@ -804,16 +804,57 @@ where
     F: Fn(usize) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
 {
+    let mut remaining_bytes = MAX_INVENTORY_BYTES;
+    let charge = |body: &Value| charge_census_json(body, &mut remaining_bytes);
+    list_whole(fetch, PAGE_LIMIT, charge, |row| row).await
+}
+
+/// How many rows [`list_history`] asks for at a time. A packet's own row
+/// is one the outbox could stage (under 1 MiB, `MAX_STAGED_EVENT_BYTES`),
+/// so a page of the largest fits [`MAX_INVENTORY_BYTES`]. A `full` row
+/// carries its steps' metadata as well: a gate-run's was 110 KB in all on
+/// 2026-12-17.
+pub(crate) const HISTORY_PAGE: usize = 16;
+
+/// Every row of a list that ONLY GROWS, as `keep` leaves it, judged page
+/// by page as [`list_original_attempts`] judges its own. The byte bound is
+/// each page's and never the sum: past a bound on the sum such a list is
+/// refused at every later read, and no retry recovers it (review ed721157
+/// F1). `keep` drops what the caller does not read before the next page
+/// is asked for.
+pub(crate) async fn list_history<F, Fut>(
+    fetch: F,
+    keep: impl Fn(Value) -> Value,
+) -> Result<Vec<Value>>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    let charge = |body: &Value| charge_census_json(body, &mut { MAX_INVENTORY_BYTES });
+    list_whole(fetch, HISTORY_PAGE, charge, keep).await
+}
+
+/// The whole of a list read `limit` rows at a time, or an error: a missing
+/// or moving total, a cut page and a repeated row each refuse it.
+async fn list_whole<F, Fut>(
+    fetch: F,
+    limit: usize,
+    mut charge: impl FnMut(&Value) -> Result<()>,
+    keep: impl Fn(Value) -> Value,
+) -> Result<Vec<Value>>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
     let mut out = Vec::new();
     let mut expected_total = None;
     let mut identities = std::collections::HashSet::new();
-    let mut remaining_bytes = MAX_INVENTORY_BYTES;
     loop {
         let body = fetch(out.len())
             .await?
             .ok_or_else(|| anyhow!("empty original-attempt list response"))?;
         let total = list_total(&body)?;
-        charge_census_json(&body, &mut remaining_bytes)?;
+        charge(&body)?;
         if expected_total.is_some_and(|expected| total != expected) {
             bail!("original-attempt total changed during pagination");
         }
@@ -822,7 +863,7 @@ where
         let remaining = total
             .checked_sub(out.len())
             .ok_or_else(|| anyhow!("original-attempt census exceeds total"))?;
-        if page.len() != remaining.min(PAGE_LIMIT) {
+        if page.len() != remaining.min(limit) {
             bail!("original-attempt page is truncated or exceeds its requested bound");
         }
         for row in &page {
@@ -831,7 +872,7 @@ where
                 bail!("original-attempt census has missing or repeated identity");
             }
         }
-        out.extend(page);
+        out.extend(page.into_iter().map(&keep));
         if out.len() == total {
             return Ok(out);
         }
@@ -1665,11 +1706,11 @@ pub(crate) fn verdict_to_bury(run: &Value, now: DateTime<Utc>) -> Option<(String
         return None;
     }
     // Main's full gate gates main itself: "landed" is always true of it,
-    // and its red is answered by its own item (backlog 77596188).
-    if run
-        .get("metadata")
-        .is_some_and(boss_jobs::full_gate_on_main::is_main_gate)
-    {
+    // and its red is answered by its own item (backlog 77596188). A
+    // measurement gated no change, so none went in without it.
+    if run.get("metadata").is_some_and(|md| {
+        boss_jobs::full_gate_on_main::is_main_gate(md) || boss_jobs::stranded::is_measurement(md)
+    }) {
         return None;
     }
     let md = metadata_map(run);
@@ -1979,6 +2020,19 @@ mod burial_tests {
                 "2026-09-04T00:20:43Z",
                 json!({"branch": "main", "main_gate": true}),
             );
+            assert_eq!(verdict_to_bury(&r, now), None, "{v}");
+        }
+    }
+
+    /// Nor a measurement: it gated no change, so none went in without it.
+    #[test]
+    fn a_measurement_is_never_buried() {
+        let now = Utc.with_ymd_and_hms(2026, 9, 5, 17, 0, 0).unwrap();
+        let at = "2026-09-04T00:20:43Z";
+        let head = "6c0e31a34a7659aebd63c07218cfddc1e3542fb9";
+        for v in ["lost", "failed"] {
+            let measured = crate::gate::measurement::accepted("fix/lean-ci-builds", head);
+            let r = run("closed", v, at, measured);
             assert_eq!(verdict_to_bury(&r, now), None, "{v}");
         }
     }

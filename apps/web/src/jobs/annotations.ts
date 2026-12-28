@@ -20,6 +20,9 @@ export const ALARM_KEYS = [
   'owner',
   'plan_of_action',
   'eta_utc',
+  // The station the plan answers for: the alarms board shows this
+  // packet's ETA under it (boss_jobs::regions::ALARM_REGION).
+  'alarm_region',
   'needs_david',
   'steps_for_david',
 ] as const;

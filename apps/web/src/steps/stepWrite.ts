@@ -27,6 +27,7 @@ export {
   type StepWriteResult,
   type WriteOpts,
   WRITE_RETRY,
+  completionRefusal,
   describeWriteFailure,
   mergeStepMetadata,
   putStep,

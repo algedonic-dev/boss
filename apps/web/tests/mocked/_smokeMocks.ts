@@ -351,6 +351,22 @@ export async function servePeopleRows(
   }
 }
 
+/// Answer the check a step page makes before it asks for a passkey
+/// (backlog 4aac7fa7): `refused` is what the step's completion contract
+/// says, null when nothing refuses it. The floor's `[]` is no judgement,
+/// so a spec that completes a step on a passkey says which.
+export async function serveCompletionCheck(
+  page: Page,
+  refused: string | null = null,
+): Promise<{ asked: number }> {
+  const seen = { asked: 0 };
+  await page.route(/\/api\/jobs\/[^/]+\/steps\/[^/]+\/completion-check$/, (r) => {
+    seen.asked += 1;
+    return json(r, { contract: refused === null ? null : 'ledger-accepts-v1', refused });
+  });
+  return seen;
+}
+
 /// A policy answer as a spec states it: a decision, or a status the
 /// check refuses with.
 export type PolicyAnswer = 'allow' | 'deny' | number;

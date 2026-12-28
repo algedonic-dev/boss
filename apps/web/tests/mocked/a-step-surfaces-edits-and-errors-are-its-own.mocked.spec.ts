@@ -19,7 +19,7 @@
 
 import { expect, test, type Locator, type Page, type Route } from './_test';
 import { answerRead, recordPageRequests } from './_helpers';
-import { servePeopleRows } from './_smokeMocks';
+import { serveCompletionCheck, servePeopleRows } from './_smokeMocks';
 
 const JOB_ID = 'job-own-edits-1';
 
@@ -80,6 +80,7 @@ async function server(page: Page, opts: Opts = {}): Promise<Server> {
   };
 
   await page.route('**/api/**', (r) => json(r, []));
+  await serveCompletionCheck(page);
   await page.route(/\/api\/jobs\/live$/, (r) =>
     json(r, { counts: {}, open_total: 0, recent: [], sim_clock: {} }));
   await page.route(new RegExp(`/api/jobs/${JOB_ID}$`), (r) => json(r, {

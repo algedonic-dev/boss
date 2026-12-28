@@ -147,7 +147,7 @@
   let totalRequests = $derived(rows.reduce((s, r) => s + r.count, 0));
 </script>
 
-<div class="theme-exec" style="padding:32px; max-width:1400px; margin:0 auto">
+<div class="theme-exec" style="max-width:1400px; margin:0 auto">
   <div class="exec-header" style="margin-bottom:24px">
     <div>
       <div class="exec-eyebrow">IT · Observability</div>

@@ -188,11 +188,37 @@
 # red, refused or lost. No protocol routes one here yet, so this admits
 # nothing on deploy. Who is in the queue is unchanged (the open gate-runs
 # below), and so are the bays, the hosts and the feed.
+#
+# Version 13 has no car (backlog 2e49ef93): `boss station publish`
+# published it live on 2026-12-26 at 00:40:42Z, `feed_limit` 6 -> 8 and
+# nothing else. David asked for the raise on 2026-12-17. EIGHT is an
+# estimate from that day's 72 h: about 4.6 car gates an hour fit after the
+# trains and main, so 3 building, 3 at the gates and 2 waiting.
+#
+# Version 14 (backlog 2e49ef93; bumped from the LIVE newest, v13, read
+# 2026-12-26 16:32Z on GET /api/stations/gates/versions): v13 again, value
+# for value, so publishing it changes no live value. It is written because
+# this file still said v12 and six: the next car to edit it and declare a
+# version over v13 would have put six back without a word. A limit
+# published by the verb after this is brought level here the same way.
+#
+# Version 15 (design ba7d80d1, backlog 7fe00359; bumped from the LIVE
+# newest, v14, read 2026-12-28 on GET /api/stations/gates/versions):
+# `gate_move_after_minutes` = 10. A request that has waited ten minutes on
+# a full host moves, once, to a host with a free bay and none bound to it.
+# What follows a request (its run, car, hold and park intent) moves with it
+# since car 815428ff. TEN is from the 293 gates of 2026-12-25 23:25Z to
+# 12-28 15:18Z: in those 2.7 days one host had a free bay for 385 minutes
+# while a request waited for the other, and ten would have moved 33 of
+# them, saving at most 509 minutes of waiting (five: 39 and 680; twenty: 21
+# and 293). w-4 is no slower a place to land: its median gate took 30
+# minutes and w-1's 48. To stop all moves, take the line out and bump the
+# version; a move already begun then waits until a bound is declared again.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "gates"
-version = 12
+version = 15
 id = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
 parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 mode = "standing"
@@ -203,7 +229,8 @@ title = "Gates — branches waiting for a bay or in one"
 kind = "equipment"
 automaton = "automation:gate-runner"
 admits_with = "test-a-change"
-feed_limit = 6
+feed_limit = 8
+gate_move_after_minutes = 10
 discipline = ["age"]
 edges = ["loading-dock"]
 

@@ -31,9 +31,16 @@ pub enum LedgerError {
     UnknownAccount(String),
 
     /// A fact's business date falls in a period that has been locked.
-    /// The correct remediation is to emit a correction fact dated in the
-    /// current open period, not to unlock the historical period.
-    #[error("cannot post fact with happened_on={happened_on}: period {period_id} is locked")]
+    /// A correction to what is already on the books is a new fact dated in
+    /// the open period. An event that happened in the locked month and was
+    /// never posted belongs to that month, so it waits for the month to be
+    /// reopened (design a62c9eac D5). The message says so because a person
+    /// reads it before they sign, and the easy way round is a wrong date.
+    #[error(
+        "{} is locked, so an entry dated {happened_on} would not post. Reopen that month to put it \
+         on the books, and do not change the date to make it post (period {period_id})",
+        .happened_on.format("%B %Y")
+    )]
     LockedPeriod {
         period_id: uuid::Uuid,
         happened_on: chrono::NaiveDate,

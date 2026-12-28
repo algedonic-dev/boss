@@ -4,11 +4,17 @@ use super::*;
 use boss_jobs::port::*;
 use std::sync::Mutex;
 
-struct CountedJobs {
-    inner: Arc<InMemoryJobs>,
+pub(super) struct CountedJobs {
+    pub(super) inner: Arc<InMemoryJobs>,
     calls: Mutex<Vec<&'static str>>,
     batches: Mutex<Vec<Vec<JobId>>>,
     close_on_recent: Option<JobId>,
+    /// Answer a read of named metadata keys with the whole rows, as the
+    /// yard read its cars before backlog aad6c5db.
+    whole_cars: bool,
+    /// The keys each such read named, `None` for a list of every car whole.
+    car_reads: Mutex<Vec<Option<Vec<String>>>>,
+    pub(super) flight: super::lanes::Flight,
 }
 #[async_trait::async_trait]
 impl JobsRepository for CountedJobs {
@@ -153,6 +159,7 @@ impl JobsRepository for CountedJobs {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Job>, i64), JobsError> {
+        let _out = self.flight.read(filter).await?;
         if filter.kind.as_deref() == Some("pr-train")
             && filter.closed_since.is_some()
             && let Some(id) = self.close_on_recent
@@ -167,6 +174,23 @@ impl JobsRepository for CountedJobs {
                 .await?;
         }
         self.inner.list_jobs(filter, limit, offset).await
+    }
+    async fn list_jobs_keeping(
+        &self,
+        filter: &JobFilter,
+        keys: Option<&[&str]>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Job>, i64), JobsError> {
+        let _out = self.flight.read(filter).await?;
+        if filter.kind.as_deref() == Some("ship-a-change") && filter.status.is_none() {
+            let named = keys.map(|keys| keys.iter().map(|k| k.to_string()).collect());
+            self.car_reads.lock().unwrap().push(named);
+        }
+        let keys = keys.filter(|_| !self.whole_cars);
+        self.inner
+            .list_jobs_keeping(filter, keys, limit, offset)
+            .await
     }
     async fn add_step_at(
         &self,
@@ -326,7 +350,7 @@ impl JobsRepository for CountedJobs {
     }
 }
 
-fn counted_app(jobs: Arc<CountedJobs>) -> axum::Router {
+pub(super) fn counted_app(jobs: Arc<CountedJobs>) -> axum::Router {
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let stations = Arc::new(boss_jobs::InMemoryStations::new());
@@ -357,7 +381,7 @@ fn counted_app(jobs: Arc<CountedJobs>) -> axum::Router {
     router(state)
 }
 
-async fn population() -> (Arc<CountedJobs>, Vec<Job>) {
+pub(super) async fn population() -> (Arc<CountedJobs>, Vec<Job>) {
     let inner = Arc::new(InMemoryJobs::new());
     let mut rows = Vec::new();
     for n in 0..5 {
@@ -394,9 +418,129 @@ async fn population() -> (Arc<CountedJobs>, Vec<Job>) {
             calls: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
             close_on_recent: None,
+            whole_cars: false,
+            car_reads: Mutex::default(),
+            flight: Default::default(),
         }),
         rows,
     )
+}
+
+/// A train's gate whose submission the server accepted says so in the
+/// bound source, which the held read's query does not judge
+/// (`yard::unawaited_on_its_row`), so its row comes back. No car carries
+/// its branch, so no settled rule drops it either: only the yard's own
+/// train rule keeps its steps, the gate's whole receipt, from being read
+/// (backlog aad6c5db; nothing held that rule until this).
+#[tokio::test]
+async fn a_trains_accepted_gate_is_listed_and_its_steps_are_not_read() {
+    use boss_jobs::registry::{InMemoryWorkflows, WorkflowSpec};
+    let kinds = Arc::new(InMemoryWorkflows::new());
+    let mut spec = WorkflowSpec::platform_seed(
+        "gate-run",
+        "Fixture",
+        "platform",
+        vec!["custom".into()],
+        vec![],
+    );
+    spec.version = 16;
+    spec.metadata_schema = json!({"type":"object", "immutable_fields":["gate_submission"]});
+    kinds.seed(spec).unwrap();
+    let inner = Arc::new(InMemoryJobs::new().with_workflows(kinds));
+
+    let mut ids = Vec::new();
+    for (n, branch, train) in [(1_u128, "train/one", true), (2, "feat/owed", false)] {
+        let mut gate = job(
+            "gate-run",
+            &Uuid::from_u128(0xc000 + n).to_string(),
+            "An accepted gate",
+            JobStatus::Open,
+            json!({"branch":branch, "sha":"abc123", "train_gate":train, "hold":"waits"}),
+        );
+        gate.opened_on = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        inner.create_job_at(&gate, t(NOW), &[]).await.unwrap();
+        let command = serde_json::from_value(json!({
+            "contract_version": 2,
+            "idempotency_key": Uuid::from_u128(n),
+            "expected": {"gate_submission": {"present": false}},
+            "patch": {"gate_submission": {
+                "contract_version": 1,
+                "command": Uuid::from_u128(n),
+                "submitted_by": "automation:train-conductor",
+                "supervisor": "automation:train-conductor",
+                "intent": {
+                    "contract_version": 1,
+                    "packet": gate.id,
+                    "namespace": "boss-gates",
+                    "name": "gate-x",
+                    "head": "abc123",
+                    "mode": "full",
+                    "file_id": "file",
+                    "sha256": "0".repeat(64),
+                    "size_bytes": 1
+                },
+                "source": gate.metadata
+            }},
+            "immutable_keys": ["gate_submission"]
+        }))
+        .unwrap();
+        let stamp = boss_core::publisher::EventStamp::new(
+            "jobs",
+            boss_core::actor::ActorId::automation("train-conductor"),
+        );
+        inner
+            .conditional_job_metadata_at(&gate.id, &command, None, &stamp)
+            .await
+            .unwrap();
+        // Only an open packet takes a submission; the verdict closes it.
+        let mut accepted = inner.get_job(&gate.id).await.unwrap().unwrap();
+        accepted.status = JobStatus::Closed;
+        accepted.closed_on = Some(gate.opened_on);
+        inner
+            .update_job_at(&accepted, JobStatus::Open, t(NOW), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            boss_jobs::stranded::is_train_gate(&accepted.metadata),
+            train,
+            "case error: the word is read off a readable source"
+        );
+        assert!(!boss_jobs::yard::unawaited_on_its_row(&accepted, &[]));
+        ids.push(gate.id);
+    }
+    // Push both past the recency window, which reads whatever it holds.
+    for n in 0..boss_jobs::yard::GATE_RUN_WINDOW {
+        let newer = job(
+            "gate-run",
+            &Uuid::from_u128(0xe000 + u128::from(n.unsigned_abs())).to_string(),
+            "A newer gate",
+            JobStatus::Closed,
+            json!({"branch":"main", "main_gate": true}),
+        );
+        inner.create_job_at(&newer, t(NOW), &[]).await.unwrap();
+    }
+    let jobs = Arc::new(CountedJobs {
+        inner: inner.clone(),
+        calls: Mutex::new(Vec::new()),
+        batches: Mutex::new(Vec::new()),
+        close_on_recent: None,
+        whole_cars: false,
+        car_reads: Mutex::default(),
+        flight: Default::default(),
+    });
+    let (status, body) = get(&counted_app(jobs.clone()), "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let batches = jobs.batches.lock().unwrap();
+    let read = |id| batches.iter().any(|batch| batch.contains(id));
+    let seen: Vec<_> = ids
+        .iter()
+        .map(|id| (inner.times_listed(id), read(id)))
+        .collect();
+    assert_eq!(
+        seen,
+        [(1, false), (1, true)],
+        "both rows come back; only the one no train owns has its steps read"
+    );
 }
 
 #[tokio::test]
@@ -472,6 +616,9 @@ async fn a_train_closing_between_the_two_lists_keeps_its_steps_in_both() {
         calls: Mutex::new(Vec::new()),
         batches: Mutex::new(Vec::new()),
         close_on_recent: Some(train.id),
+        whole_cars: false,
+        car_reads: Mutex::default(),
+        flight: Default::default(),
     });
     let (status, body) = get(&counted_app(jobs.clone()), "operator").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -630,4 +777,151 @@ async fn dock_batch_keeps_candidates_without_steps_until_the_registry_predicate(
             == expected),
         "membership is judged after all scoped candidates' steps are read"
     );
+}
+
+#[tokio::test]
+async fn station_queue_and_summary_read_one_batch_of_scoped_candidate_steps() {
+    let (jobs, _) = population().await;
+    let selected = remaining_population(&jobs).await;
+    let app = counted_app(jobs.clone());
+    let base = "/api/stations/loading-dock/queue";
+    for path in [base.to_string(), format!("{base}/summary?head=1")] {
+        for (role, expected) in [("operator", 3), ("builder", 0)] {
+            jobs.calls.lock().unwrap().clear();
+            jobs.batches.lock().unwrap().clear();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path.as_str())
+                        .header("x-boss-user", user_header(role))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{role} at {path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["total"], expected, "{role} at {path}");
+            let calls = jobs.calls.lock().unwrap();
+            let batches = jobs.batches.lock().unwrap();
+            if role == "operator" {
+                assert_eq!(*calls, ["batch"], "{path} step read calls");
+                let requested: std::collections::BTreeSet<_> =
+                    batches[0].iter().map(ToString::to_string).collect();
+                assert_eq!(
+                    requested,
+                    selected[4].iter().map(ToString::to_string).collect()
+                );
+            } else {
+                assert!(calls.is_empty(), "an empty scope reads no steps at {path}");
+            }
+        }
+    }
+}
+
+/// The yard asks for the three keys it reads of every car, and answers
+/// what it answered when it read the cars whole (backlog aad6c5db): the
+/// same body, over cars that settle a lane by their branch, by a name
+/// they were re-railed off, and that stand on a siding.
+#[tokio::test]
+async fn the_yard_answers_the_same_from_the_cars_it_reads_and_the_whole_cars() {
+    let mut bodies = Vec::new();
+    for whole_cars in [true, false] {
+        let inner = Arc::new(InMemoryJobs::new());
+        seed_full(&inner).await;
+        let car = |n: u128, status, metadata: Value| {
+            let mut metadata = metadata;
+            // What a car carries that the yard reads nothing of.
+            metadata["regate_receipt"] = json!("{\"verdict\":\"green\"}");
+            metadata["summary"] = json!("why");
+            metadata["train"] = json!("11111111-1111-1111-1111-111111111111");
+            job(
+                "ship-a-change",
+                &Uuid::from_u128(0xf000 + n).to_string(),
+                "A car",
+                status,
+                metadata,
+            )
+        };
+        let origins = json!([{"branch": "fix/old-name", "head": "a"}, {"head": "b"}, 7]);
+        let cars = [
+            car(
+                0,
+                JobStatus::Closed,
+                json!({"branch": "fix/landed", "delivery_channel": "config"}),
+            ),
+            car(
+                1,
+                JobStatus::Open,
+                json!({"branch": "fix/new-name", "rerail_origins": origins}),
+            ),
+            car(
+                2,
+                JobStatus::Open,
+                json!({"branch": "fix/reworked", "delivery_channel": "infra"}),
+            ),
+            car(3, JobStatus::Cancelled, json!({"branch": "fix/dropped"})),
+            car(4, JobStatus::Closed, json!({"branch": null})),
+            car(5, JobStatus::Closed, json!({})),
+        ];
+        for car in &cars {
+            inner.create_job_at(car, t(NOW), &[]).await.unwrap();
+        }
+        let train = JobId::from_uuid(Uuid::from_u128(0x11111111111111111111111111111111));
+        let mut train = inner.get_job(&train).await.unwrap().unwrap();
+        train.metadata["boarded_jobs"] = json!([0, 1, 2, 5].map(|n: usize| cars[n].id.to_string()));
+        inner
+            .update_job_at(&train, JobStatus::Open, t(NOW), &[])
+            .await
+            .unwrap();
+        for (n, branch, verdict, held) in [
+            (0, "fix/landed", "failed", false),
+            (1, "fix/old-name", "failed", false),
+            (2, "fix/new-name", "green", true),
+            (3, "fix/reworked", "failed", false),
+            (4, "fix/dropped", "green", false),
+            (5, "fix/nobody", "green", true),
+            (6, "fix/adrift", "green", false),
+        ] {
+            history_gate(&inner, n, branch, verdict, held).await;
+        }
+        let jobs = Arc::new(CountedJobs {
+            inner,
+            calls: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+            close_on_recent: None,
+            whole_cars,
+            car_reads: Mutex::default(),
+            flight: Default::default(),
+        });
+        let (status, mut body) = get(&counted_app(jobs.clone()), "operator").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            *jobs.car_reads.lock().unwrap(),
+            [Some(boss_jobs::yard::CAR_KEYS.map(String::from).to_vec())],
+            "one page of cars, and of each the named keys alone"
+        );
+        body.as_object_mut().unwrap().remove("read_ms");
+        bodies.push(body);
+    }
+    let [whole, named] = &bodies[..] else {
+        unreachable!("two reads")
+    };
+    // The case's own honesty: each key a car is read for moves a lane.
+    let siding: Vec<_> = whole["sidings"].as_array().unwrap().iter().collect();
+    assert_eq!(
+        siding.iter().map(|c| &c["channel"]).collect::<Vec<_>>(),
+        ["config", "software", "infra", "software"],
+        "{whole}"
+    );
+    assert_eq!(siding[0]["branch"], "fix/landed", "{whole}");
+    assert_eq!(
+        lane_branches(whole, "garage"),
+        ["feat/broken", "fix/reworked"],
+        "landed by its own name, or by the one a car moved off: {whole}"
+    );
+    assert_eq!(lane_branches(whole, "held"), ["fix/nobody"], "{whole}");
+    assert_eq!(named, whole);
 }

@@ -160,9 +160,26 @@ pub(crate) fn envelope(
         },
         "owner_id": owner_id,
         "status": "open",
-        "priority": priority.unwrap_or("standard"),
+        "priority": priority.map_or_else(|| json!("standard"), filed_priority),
         "metadata": metadata.unwrap_or_else(|| json!({})),
     })
+}
+
+/// PURE: a `--priority` token as a filing sends it. A decimal token goes
+/// as the JSON NUMBER it is; any other token as the text typed, so a band
+/// name or a stored word reaches the wire exactly as before and a word is
+/// not turned into a number here (that is the writers car's, design
+/// 67f17da0 D4). The wire's typed reader refuses a number in quotes, so
+/// `--priority 650` sent as "650" answered 422 at the create and was
+/// logged on a follow-up as a priority nothing reads (review 48d91cdd
+/// F1, 2026-12-18). Range is the server's to judge: 1001 goes as 1001
+/// and is refused naming the range.
+pub(crate) fn filed_priority(token: &str) -> Value {
+    let t = token.trim();
+    match t.parse::<u64>() {
+        Ok(n) if t.bytes().all(|b| b.is_ascii_digit()) => json!(n),
+        _ => json!(token),
+    }
 }
 
 /// One list line: 8-char id, kind, status, title — cut to `width` so a
@@ -883,6 +900,29 @@ pub(crate) fn list_query(
     Ok(path)
 }
 
+fn with_unassigned_ready_step(path: String, slug: &str) -> String {
+    format!(
+        "{path}&unassigned_ready_step={}",
+        percent_encoding::utf8_percent_encode(slug, QUERY_VALUE)
+    )
+}
+
+fn list_total(body: Option<&Value>, unassigned_ready_step: Option<&str>) -> Result<Option<u64>> {
+    let total = body.and_then(|b| b.get("total")).and_then(Value::as_u64);
+    if let Some(slug) = unassigned_ready_step {
+        let echoed = body
+            .and_then(|b| b.get("unassigned_ready_step"))
+            .and_then(Value::as_str);
+        if echoed != Some(slug) {
+            bail!("--unassigned-ready-step {slug:?}: jobs API did not confirm the exact filter");
+        }
+        if total.is_none() {
+            bail!("--unassigned-ready-step {slug:?}: jobs API did not return the filtered total");
+        }
+    }
+    Ok(total)
+}
+
 /// The list's closing line. When the page is smaller than the answer
 /// it says so — `showing N of TOTAL` — because a truncated page that
 /// looks complete answers a smaller question without telling the
@@ -900,14 +940,16 @@ pub async fn list(
     limit: u32,
     wheres: Vec<String>,
     has: Vec<String>,
+    unassigned_ready_step: Option<String>,
 ) -> Result<()> {
-    let path = list_query(kind.as_deref(), &status, limit, &wheres, &has)?;
+    let slug = unassigned_ready_step.as_deref();
+    let mut path = list_query(kind.as_deref(), &status, limit, &wheres, &has)?;
+    if let Some(slug) = slug {
+        path = with_unassigned_ready_step(path, slug);
+    }
     let http = crate::sor_client::machine_client()?;
     let body = crate::sor_client::api(&http, reqwest::Method::GET, &path, None).await?;
-    let total = body
-        .as_ref()
-        .and_then(|b| b.get("total"))
-        .and_then(Value::as_u64);
+    let total = list_total(body.as_ref(), slug)?;
     let rows = crate::train::rows(body)?;
     let w = width();
     for r in &rows {
@@ -2259,6 +2301,14 @@ pub(crate) mod tests {
         assert_eq!(e["priority"], "urgent");
         assert_eq!(e["subject"]["id"], "boss-dev-0");
         assert_eq!(e["metadata"]["x"], 1);
+
+        // A decimal token is sent as its number, range left to the
+        // server; anything else as typed (review 48d91cdd F1).
+        assert_eq!(filed_priority(" 650 "), json!(650));
+        assert_eq!(filed_priority("1001"), json!(1001));
+        for typed in ["high", "-1", "+5", "6.5", "1e3", ""] {
+            assert_eq!(filed_priority(typed), json!(typed), "{typed}");
+        }
     }
 
     /// The create handler stamps `metadata.opened_at` — the precise
@@ -2816,6 +2866,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn list_query_encodes_the_unassigned_ready_step_as_one_value() {
+        let path = list_query(Some("approval"), "open", 10, &[], &[]).unwrap();
+        assert_eq!(
+            with_unassigned_ready_step(path, "decide&other=+"),
+            "/api/jobs?status=open&limit=10&kind=approval&unassigned_ready_step=decide%26other%3D%2B"
+        );
+    }
+
+    #[test]
+    fn filtered_list_requires_the_unassigned_ready_step_and_total_receipts() {
+        let matches = json!({"data": [], "total": 0, "unassigned_ready_step": "decide"});
+        assert_eq!(list_total(Some(&matches), Some("decide")).unwrap(), Some(0));
+        for unread in [
+            json!({"data": [], "total": 0}),
+            json!({"data": [], "total": 0, "unassigned_ready_step": "other"}),
+            json!({"data": [], "unassigned_ready_step": "decide"}),
+        ] {
+            assert!(
+                list_total(Some(&unread), Some("decide")).is_err(),
+                "{unread}"
+            );
+        }
+        assert_eq!(list_total(None, None).unwrap(), None);
+    }
+
+    #[test]
     fn a_where_value_keeps_everything_after_the_first_equals() {
         let doc = where_object(&["note=a=b".to_string()]).unwrap();
         assert_eq!(doc, json!({"note": "a=b"}));
@@ -3063,6 +3139,30 @@ pub(crate) mod tests {
                 report.contains(AGENT),
                 "the report names the filer: {report}"
             );
+        }
+
+        /// Review 48d91cdd F1 (2026-12-18): `boss job file --priority 650`
+        /// sent the token as the JSON string "650", which the create's
+        /// typed reader refuses (a quoted number is no priority), so the
+        /// number the help offers answered 422. Through the real router, a
+        /// decimal token files as that number.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_number_filed_through_the_verb_is_stored_as_that_number() {
+            let (base, jobs) = serve().await;
+            let at = |priority| Filing {
+                priority: Some(priority),
+                ..filing(None)
+            };
+            let report = file_on(&wire(base.clone()), at("650"), no_origin())
+                .await
+                .expect("a number 0..=1000 files");
+            assert!(report.contains("boss job: filed"), "{report}");
+            let numbers: Vec<u16> = stored(&jobs)
+                .await
+                .iter()
+                .map(|j| j.priority.number())
+                .collect();
+            assert_eq!(numbers, vec![650]);
         }
 
         /// SUPERSEDED AREAS REFUSE NEW ITEMS (backlog f4b0ad41 rule 1),

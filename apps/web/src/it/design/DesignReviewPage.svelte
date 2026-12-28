@@ -37,6 +37,7 @@
     queueRows,
     relTime,
     reviewHref,
+    RECORDED_STATION,
     REVIEW_STATION,
     REVIEW_STEP_KIND,
     stationQueuePath,
@@ -104,96 +105,100 @@
   });
 </script>
 
-<PageHeader eyebrow={header.eyebrow} title={header.title} subtitle={header.subtitle} />
+<div class="theme-exec">
+  <PageHeader eyebrow={header.eyebrow} title={header.title} subtitle={header.subtitle} />
 
-<!-- Each panel is a region that loads and fails on its own (3bbb194a).
-     Until the queue answers there is no lens, and `panelsFor` falls back
-     to every panel this surface ships, so the decided panel mounts and
-     reads at once instead of waiting behind a read it does not need. -->
-{#each panels as panel (panel)}
-  {#if panel === 'queue'}
-    {#if loading}
-      <p class="empty">Loading the review queue…</p>
-    {:else if error}
-      <!-- The shared failure marker (sweep c3e4edcc) draws the failed
-           read's rail; this page's own class keeps only the spacing. -->
-      <div class="design-failed">
-        <p class="design-error load-failed" role="alert">
-          The review queue could not be read: {error}. This is not an empty queue.
-        </p>
-        <button
-          class="btn btn-sm"
-          type="button"
-          aria-label="Retry the review queue"
-          onclick={() => void load()}
-        >
-          Retry
-        </button>
-      </div>
-    {:else}
-      <Section title={`Waiting on a decision (${rows.length})`} wide>
-        {#if rows.length === 0}
-          <p class="empty">
-            Nothing is waiting on a decision. A design doc reaches this
-            queue as a <code>design-doc</code> packet carrying its own
-            prose and questions — <code>boss design</code> files one.
-            Settled material folds into
-            <code>docs/architecture-decisions.md</code>, the one
-            current-truth record.
+  <!-- Each panel is a region that loads and fails on its own (3bbb194a).
+       Until the queue answers there is no lens, and `panelsFor` falls back
+       to every panel this surface ships, so the decided panel mounts and
+       reads at once instead of waiting behind a read it does not need. -->
+  {#each panels as panel (panel)}
+    {#if panel === 'queue'}
+      {#if loading}
+        <p class="empty">Loading the review queue…</p>
+      {:else if error}
+        <!-- The shared failure marker (sweep c3e4edcc) draws the failed
+             read's rail; this page's own class keeps only the spacing. -->
+        <div class="design-failed">
+          <p class="design-error load-failed" role="alert">
+            The review queue could not be read: {error}. This is not an empty queue.
           </p>
-        {:else}
-          <p class="design-lede">
-            In the station's order: priority, then age. The first row is
-            the one it would hand out next.
-          </p>
-          <!-- No Status column (backlog 84d97547). It printed the packet's
-               status, and the station admits only `open` packets, so every
-               row said `open`. The review step's status was no better — the
-               station admits only `ready` or `active`, and Save leaves a
-               review `ready` — so Answers is the column that tells rows
-               apart. -->
-          <table class="design-table">
-            <thead>
-              <tr>
-                <th>Packet</th>
-                <th>Priority</th>
-                <th>Answers</th>
-                <th>Opened</th>
-                <th>Review</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each rows as packet (packet.id)}
+          <button
+            class="btn btn-sm"
+            type="button"
+            aria-label="Retry the review queue"
+            onclick={() => void load()}
+          >
+            Retry
+          </button>
+        </div>
+      {:else}
+        <Section title={`Waiting on a decision (${rows.length})`} wide>
+          {#if rows.length === 0}
+            <p class="empty">
+              Nothing is waiting on a decision. A design doc reaches this
+              queue as a <code>design-doc</code> packet carrying its own
+              prose and questions — <code>boss design</code> files one.
+              Settled material folds into
+              <code>docs/architecture-decisions.md</code>, the one
+              current-truth record.
+            </p>
+          {:else}
+            <p class="design-lede">
+              In the station's order: priority, then age. The first row is
+              the one it would hand out next.
+            </p>
+            <!-- No Status column (backlog 84d97547). It printed the packet's
+                 status, and the station admits only `open` packets, so every
+                 row said `open`. The review step's status was no better — the
+                 station admits only `ready` or `active`, and Save leaves a
+                 review `ready` — so Answers is the column that tells rows
+                 apart. -->
+            <table class="design-table">
+              <thead>
                 <tr>
-                  <td><strong>{packet.title}</strong></td>
-                  <td>{packet.priority ?? 'Unknown'}</td>
-                  <td
-                    class="design-progress"
-                    class:design-saved={packet.progress.kind === 'saved'}
-                  >
-                    {progressLabel(packet.progress)}
-                  </td>
-                  <td class="design-when">{relTime(packet.opened_on)}</td>
-                  <td>
-                    <button
-                      class="wb-btn"
-                      type="button"
-                      onclick={() => enterReview(packet)}
-                    >
-                      Review
-                    </button>
-                  </td>
+                  <th>Packet</th>
+                  <th>Priority</th>
+                  <th>Answers</th>
+                  <th>Opened</th>
+                  <th>Review</th>
                 </tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-      </Section>
+              </thead>
+              <tbody>
+                {#each rows as packet (packet.id)}
+                  <tr>
+                    <td><strong>{packet.title}</strong></td>
+                    <td>{packet.priority ?? 'Unknown'}</td>
+                    <td
+                      class="design-progress"
+                      class:design-saved={packet.progress.kind === 'saved'}
+                    >
+                      {progressLabel(packet.progress)}
+                    </td>
+                    <td class="design-when">{relTime(packet.opened_on)}</td>
+                    <td>
+                      <button
+                        class="wb-btn"
+                        type="button"
+                        onclick={() => enterReview(packet)}
+                      >
+                        Review
+                      </button>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
+        </Section>
+      {/if}
+    {:else if panel === 'decided'}
+      <DecidedDesigns />
+    {:else if panel === 'recorded'}
+      <DecidedDesigns station={RECORDED_STATION} />
     {/if}
-  {:else if panel === 'decided'}
-    <DecidedDesigns />
-  {/if}
-{/each}
+  {/each}
+</div>
 
 <style>
   .design-table {

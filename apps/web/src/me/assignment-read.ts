@@ -68,6 +68,7 @@ function assignment(raw: unknown): AssignmentRow {
     if (step[key] !== undefined && step[key] !== null && typeof step[key] !== 'boolean') throw new Error('invalid step declaration');
   }
   if (step.completion !== undefined && step.completion !== null && typeof step.completion !== 'string') throw new Error('invalid completion declaration');
+  if (step.expected_executor !== undefined && step.expected_executor !== null && typeof step.expected_executor !== 'string') throw new Error('invalid executor declaration');
   return raw as AssignmentRow;
 }
 

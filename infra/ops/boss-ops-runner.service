@@ -52,6 +52,11 @@ Type=oneshot
 # crates/core/boss-testing/tests/ops_runner_unit_keeps_the_host_mount_namespace.rs.
 RuntimeDirectory=boss-ops-runner
 RuntimeDirectoryMode=0700
+# Where a finished verb's answer waits while the system of record cannot
+# take it (backlog 2956a189): /var/lib/boss/ops-runner-answers, kept after
+# the unit stops. It gives the unit no mount namespace.
+StateDirectory=boss/ops-runner-answers
+StateDirectoryMode=0700
 LimitCORE=0
 #
 # No boss-maintenance-wrap pair, deliberately: this fires every minute

@@ -45,6 +45,12 @@ use async_trait::async_trait;
 pub trait RosterLookup: Send + Sync {
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String>;
     async fn is_active_employee(&self, id: &str) -> Result<bool, String>;
+    /// The first active platform-admin hire. This read authorizes an act,
+    /// so a configured filing override or a cache of role holders cannot
+    /// supply its answer.
+    async fn active_platform_owner(&self) -> Result<Option<String>, String> {
+        Err("this roster does not resolve the platform owner".into())
+    }
     /// Every ACTIVE person seated at a station, with the station names
     /// they are seated at in their row's order (design 59728673 D4,
     /// backlog 274148b2 car 2). A person seated nowhere is absent.
@@ -193,6 +199,8 @@ struct EmployeeRow {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    hire_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
     email: Option<String>,
     /// The person's seats (design 59728673 D4), absent when seated nowhere.
     #[serde(default)]
@@ -268,6 +276,23 @@ impl ReqwestRosterLookup {
 
 #[async_trait]
 impl RosterLookup for ReqwestRosterLookup {
+    async fn active_platform_owner(&self) -> Result<Option<String>, String> {
+        let holders = self
+            .fetch_all()
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.role.as_deref() == Some(boss_core::roles::PLATFORM_ADMIN_ROLE)
+                    && row.status.as_deref() == Some("active")
+            })
+            .map(|row| boss_core::platform_owner::Holder {
+                id: row.id,
+                hire_date: row.hire_date,
+            })
+            .collect::<Vec<_>>();
+        Ok(boss_core::platform_owner::first_hire(&holders))
+    }
+
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String> {
         if let Some((at, holders)) = self.cache.lock().unwrap().get(role)
             && at.elapsed() < self.ttl

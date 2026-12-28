@@ -123,6 +123,13 @@ pub struct ProviderLimitPattern {
     reset: Option<Regex>,
     /// What this provider's CLI adds to [`CLI_ERROR_PREFIXES`].
     own_errors: &'static [&'static str],
+    is_claude: bool,
+}
+
+pub struct SeatLimitEvidence {
+    pub limit: bool,
+    pub reset_hints: Vec<String>,
+    pub credit_balance_exhausted: bool,
 }
 
 impl ProviderLimitPattern {
@@ -145,11 +152,11 @@ impl ProviderLimitPattern {
     // A clean turn's prose cannot be used as limit evidence. Keep the
     // provider's own error prefixes pinned apart from the configurable
     // rule (backlog dc14d9a8).
-    fn owns_error(&self, line: &str) -> bool {
+    fn own_error_message<'a>(&self, line: &'a str) -> Option<&'a str> {
         CLI_ERROR_PREFIXES
             .iter()
             .chain(self.own_errors)
-            .any(|prefix| line.starts_with(prefix))
+            .find_map(|prefix| line.strip_prefix(*prefix))
     }
 
     /// Whether a turn's output says its account is at a limit, and the
@@ -162,17 +169,43 @@ impl ProviderLimitPattern {
         output: impl BufRead,
         failed: bool,
     ) -> std::io::Result<(bool, Vec<String>)> {
+        let evidence = self.evidence_with_credit_balance(output, failed)?;
+        Ok((evidence.limit, evidence.reset_hints))
+    }
+
+    /// Read the provider limit and the separate failed-turn credit diagnostic.
+    /// The latter is evidence for billing consumers, never a reset prediction.
+    pub fn evidence_with_credit_balance(
+        &self,
+        output: impl BufRead,
+        failed: bool,
+    ) -> std::io::Result<SeatLimitEvidence> {
         let mut errors = false;
         let mut error_hints = Vec::new();
         let mut tail = VecDeque::with_capacity(TAIL_LINES);
         let mut hints_overflow = false;
+        let mut credit_error = false;
         for line in output.split(b'\n') {
             let line = line?;
             let line = String::from_utf8_lossy(&line);
-            let own = self.owns_error(&line);
+            let own_message = self.own_error_message(&line);
+            let own = own_message.is_some();
             if !own && !failed {
                 continue;
             }
+            // Claude printed a standalone diagnosis on December 18 and
+            // added a funding hint on December 24 (acbbf67f).
+            let credit_exhausted = failed && self.is_claude && {
+                let message = own_message.unwrap_or(&line);
+                let diagnosis = message
+                    .split_once(" · Add funds: ")
+                    .filter(|(_, hint)| !hint.trim().is_empty())
+                    .map_or(message, |(diagnosis, _)| diagnosis);
+                matches!(
+                    diagnosis.trim_end_matches(['.', '\r']),
+                    "Credit balance is too low" | "Credit balance too low"
+                )
+            };
             let matched = self.is_limit(&line);
             let hint = (matched && line.len() <= MAX_RESET_LINE)
                 .then(|| self.reset_hint(&line))
@@ -191,23 +224,31 @@ impl ProviderLimitPattern {
                     }
                 }
             }
+            credit_error |= own && credit_exhausted;
             if failed {
                 if tail.len() == TAIL_LINES {
                     tail.pop_front();
                 }
-                tail.push_back((matched, hint));
+                tail.push_back((matched, hint, credit_exhausted));
             }
         }
-        if errors {
+        let credit_balance_exhausted = credit_error || tail.iter().any(|(_, _, credit)| *credit);
+        let (limit, reset_hints) = if errors {
             if hints_overflow {
                 error_hints.clear();
             }
-            return Ok((true, error_hints));
-        }
-        Ok((
-            tail.iter().any(|(matched, _)| *matched),
-            tail.into_iter().filter_map(|(_, hint)| hint).collect(),
-        ))
+            (true, error_hints)
+        } else {
+            (
+                tail.iter().any(|(matched, _, _)| *matched),
+                tail.into_iter().filter_map(|(_, hint, _)| hint).collect(),
+            )
+        };
+        Ok(SeatLimitEvidence {
+            limit,
+            reset_hints,
+            credit_balance_exhausted,
+        })
     }
 }
 
@@ -456,6 +497,7 @@ fn validate_provider(
         limit: pattern,
         reset,
         own_errors,
+        is_claude: provider == "claude",
     })
 }
 
@@ -572,6 +614,54 @@ mod reader_tests {
         let default = compiled_seat_limit_wordings();
         assert_eq!(serde_json::to_value(&default).unwrap(), authored);
         assert_eq!(default.version, 2);
+    }
+
+    #[test]
+    fn claude_credit_exhaustion_recognizes_the_add_funds_diagnostic() {
+        let default = compiled_seat_limit_wordings();
+        let rule =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &default)
+                .unwrap();
+        let diagnostic = "Credit balance is too low · Add funds: https://example.invalid/billing";
+
+        for output in [
+            diagnostic.to_owned(),
+            format!("API Error: {diagnostic}\n{}", "line\n".repeat(TAIL_LINES)),
+        ] {
+            let evidence = rule
+                .value
+                .claude
+                .evidence_with_credit_balance(output.as_bytes(), true)
+                .unwrap();
+            assert!(evidence.credit_balance_exhausted, "{output}");
+            assert!(!evidence.limit);
+            assert!(evidence.reset_hints.is_empty());
+        }
+
+        for (provider, output, failed) in [
+            (&rule.value.claude, diagnostic, false),
+            (&rule.value.codex, diagnostic, true),
+            (
+                &rule.value.claude,
+                "I saw Credit balance is too low · Add funds: https://example.invalid/billing",
+                true,
+            ),
+            (
+                &rule.value.claude,
+                "Credit balance is too low · Add funds: ",
+                true,
+            ),
+            (
+                &rule.value.claude,
+                "Credit balance is too low · see the instructions",
+                true,
+            ),
+        ] {
+            let evidence = provider
+                .evidence_with_credit_balance(output.as_bytes(), failed)
+                .unwrap();
+            assert!(!evidence.credit_balance_exhausted, "{output}");
+        }
     }
 
     #[test]

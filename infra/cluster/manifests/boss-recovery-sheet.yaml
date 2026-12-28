@@ -88,11 +88,17 @@ spec:
                 nodeSelectorTerms:
                   - matchExpressions:
                       - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+                      # Nor on a build host, for the nightly crawl's reason
+                      # (boss-playground-crawl.yaml; review 3c9c026b F2): no
+                      # station row counts it there, and a full w-1 needs
+                      # its 1Gi for the conductor's consist worker.
+                      - {key: boss.dev/purpose, operator: NotIn, values: ["build"]}
+              # The utility worker first: the other is the data node.
               preferredDuringSchedulingIgnoredDuringExecution:
                 - weight: 100
                   preference:
                     matchExpressions:
-                      - {key: boss.dev/purpose, operator: In, values: ["build"]}
+                      - {key: boss.dev/purpose, operator: In, values: ["utility"]}
           imagePullSecrets:
             - {name: forgejo-registry}
           restartPolicy: Never

@@ -38,6 +38,17 @@
 #           turn runs the prompt alone, as before. Every row is '-' until
 #           a reviewed car turns one on, because a pull seat claims work
 #           unattended (factory_loop_sh.rs holds them off).
+#   billing optional for supervised Claude seats (acbbf67f). The loop
+#           reads the choice before each pass. `login` (also the default
+#           for older rows) uses the seat's existing Claude settings.
+#           `credits` asks for the seat's own account's API credits. No
+#           credits launch is activated (no token is mounted), so that
+#           turn too runs on the login, and so does one whose choice, or
+#           any record or profile it needs, cannot be read: no choice
+#           stops a turn, and each records the request, the account, what
+#           it was launched on and the reason. A settings file or profile
+#           that would pay ahead of the login does hold the seat, and its
+#           beat names it. Interactive sessions do not read this choice.
 #
 # The coordinator is a role, not a CLI (5c58d393). Its row's CLI, actor
 # and twin are one reviewed selection; dev-session verifies that actor
@@ -52,7 +63,7 @@
 # codex-factory, dev-session option 6's command exactly as agent-pane.sh
 # proves it (`boss factory restart`).
 #
-# seat            cli     actor                   prompt                      pause  twin      pull
+# seat            cli     actor                   prompt                      pause  twin      pull  billing
 codex-factory     codex   agent-codex             infra/dev/factory-drain.md  60     codex     -
-claude-b-factory  claude  claude-b@algedonic.dev  infra/dev/factory-drain.md  60     claude-b  -
-conductor         claude  claude@algedonic.dev    infra/dev/drain.md          600    -         -
+claude-b-factory  claude  claude-b@algedonic.dev  infra/dev/factory-drain.md  60     claude-b  -     login
+conductor         claude  claude@algedonic.dev    infra/dev/drain.md          600    -         -     login

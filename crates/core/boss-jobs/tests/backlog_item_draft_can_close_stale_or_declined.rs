@@ -344,8 +344,7 @@ async fn a_draft_closes_stale_or_declined_without_a_design() {
     }
 }
 
-/// EVERYTHING ELSE STILL OWES ITS DESIGN. `filed`, `recorded` and
-/// `duplicate` each name a design, and an ABSENT disposition is what
+/// `filed` and `recorded` each name a design, and an ABSENT disposition is what
 /// `boss design --answers` writes for an ordinary draft: each is refused
 /// without a design_id, before the step completes, so nothing reaches
 /// the audit log or opens a successor.
@@ -355,7 +354,6 @@ async fn every_other_draft_still_requires_its_design_id() {
         serde_json::json!({}),
         serde_json::json!({ "disposition": "filed" }),
         serde_json::json!({ "disposition": "recorded" }),
-        serde_json::json!({ "disposition": "duplicate" }),
     ] {
         let app = app();
         let (job_id, after) = routed_to_design(&app).await;

@@ -5,21 +5,22 @@
 //! are relevant, like the next train departure". Every one of them was
 //! already derivable and none was served: the next board from the
 //! cadence rows, the dock and the last departure; a train's arrival from
-//! the measured transits; the gate line's wait from the measured gates;
-//! the dispatcher's scheduled rules from its runner; a credential's
-//! rotation from the registry. So it is a field on `GET
-//! /api/yard/regions`, computed here once, and `boss orient` prints the
-//! same rows.
+//! the measured transits; a credential's rotation from the registry. So
+//! it is a field on `GET /api/yard/regions`, computed here once, and
+//! `boss orient` prints the same rows.
 //!
-//! ONE DEFINITION EACH. The board, the trains and the gates are read off
+//! THREE EVENTS (design b31eb68e, feedback d0d46f02, David 2026-09-30:
+//! "I don't really care about gate results and frequent rules"). The gate
+//! line and the dispatcher's scheduled rules are not on the board, and the
+//! cut to [`CAP`] is made here, so every surface prints the same three.
+//!
+//! ONE DEFINITION EACH. The board and the trains are read off
 //! the yard status this same pass built ([`YardStatus`]) — its boarding
 //! block is the conductor's decision re-derived and pinned there, its
-//! ETA is the arrivals' own measurement, its gate waits are the floor's
-//! — so this module converts those answers into instants and never
-//! re-decides one. The scheduled rules are the dispatcher's own
-//! `next_due` (car 2's read). A credential's rotation comes from the
-//! registry row, which declares a policy but no period: a `scheduled`
-//! row is listed without a time and says so, because a date the
+//! ETA is the arrivals' own measurement — so this module converts those
+//! answers into instants and never re-decides one. A credential's
+//! rotation comes from the registry row, which declares a policy but no
+//! period: a `scheduled` row is listed without a time and says so, because a date the
 //! registry does not hold would be a belief typed into the board (Q4's
 //! rule for the host windows, applied to rotations).
 //!
@@ -33,26 +34,21 @@
 //!
 //! Pure: the handler reads, this computes.
 
-use boss_core::calendar::Cadence;
 use chrono::{DateTime, Duration, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::credentials::CredentialRow;
-use crate::dispatcher_schedule::ScheduledRule;
-use crate::yard::{
-    BoardingPredicate, Gates, Reading, TrainEta, TrainPhase, TrainStatus, YardStatus,
-};
+use crate::yard::{BoardingPredicate, Reading, TrainEta, TrainPhase, TrainStatus, YardStatus};
 
-/// How many TIMED rows the board carries — the next six, soonest first
-/// (design ea906603 Q3). Rows without a time and unread sources ride
-/// after them uncapped: they are few, and each is a thing to know.
-pub const CAP: usize = 6;
+/// How many events the board carries: the next three, the timed ones
+/// soonest first and then the ones with no time (design b31eb68e). An
+/// unread source rides after them uncounted, because one left off would
+/// read as nothing coming.
+pub const CAP: usize = 3;
 
 /// Where a row came from, in words a reader can follow to the source.
 pub const SOURCE_CADENCE: &str = "cadence registry + loading dock";
 pub const SOURCE_TRAINS: &str = "open trains + measured arrivals";
-pub const SOURCE_GATES: &str = "gate-runs + measured gate durations";
-pub const SOURCE_DISPATCHER: &str = "dispatcher schedule";
 pub const SOURCE_CREDENTIALS: &str = "credentials registry";
 
 /// What kind of event a row is.
@@ -65,10 +61,6 @@ pub enum NextKind {
     TrainWindow,
     /// A train on the track and when it is expected to arrive.
     InTransit,
-    /// The gate line: the next bay to free.
-    Gates,
-    /// A dispatcher scheduled rule's next firing.
-    Scheduled,
     /// A credential whose rotation is scheduled.
     RotationDue,
 }
@@ -103,37 +95,30 @@ pub struct NextEvent {
 
 /// Everything the row is computed from.
 pub struct NextUpInputs<'a> {
-    /// This pass's yard status: the boarding block, the trains, the gates.
+    /// This pass's yard status: the boarding block and the trains.
     pub yard: &'a YardStatus,
-    /// The dispatcher's schedule, or why it could not be read.
-    pub schedule: &'a Result<Vec<ScheduledRule>, String>,
     /// The credentials registry, or why it could not be read.
     pub credentials: &'a Result<Vec<CredentialRow>, String>,
     /// WITHHELD FROM THIS CALLER, and why (backlog 0964ba80): the
-    /// schedule and the registry are not scoped by packet, so a caller
-    /// whose scope does not read every packet is not handed them. Each
-    /// is then one row saying it was withheld — never a missing row,
-    /// which reads as "nothing is coming", and never "could not be
-    /// read", a failure's words for a refusal. `schedule` and
-    /// `credentials` are not consulted.
+    /// registry is not scoped by packet, so a caller whose scope does not
+    /// read every packet is not handed it. It is then one row saying it
+    /// was withheld — never a missing row, which reads as "nothing is
+    /// coming", and never "could not be read", a failure's words for a
+    /// refusal. `credentials` is not consulted.
     pub withheld: Option<&'a str>,
     pub now: DateTime<Utc>,
 }
 
-/// The board's row: timed events soonest first, capped at [`CAP`]; then
-/// the events with no time; then the sources that could not be read.
+/// The board's row: the next [`CAP`] events, timed ones soonest first and
+/// then those with no time; then every source that could not be read.
 pub fn next_up(inputs: &NextUpInputs<'_>) -> Vec<NextEvent> {
     let now = inputs.now;
     let y = inputs.yard;
     let mut rows = board_rows(&y.boarding, &y.trains, now);
     rows.extend(transit_rows(&y.trains, now));
-    rows.extend(gate_row(&y.gates, now));
     match inputs.withheld {
-        Some(why) => rows.extend(withheld_rows(why)),
-        None => {
-            rows.extend(scheduled_rows(inputs.schedule));
-            rows.extend(rotation_rows(inputs.credentials));
-        }
+        Some(why) => rows.push(withheld_row(why)),
+        None => rows.extend(rotation_rows(inputs.credentials)),
     }
 
     let (unread, read): (Vec<NextEvent>, Vec<NextEvent>) =
@@ -143,8 +128,8 @@ pub fn next_up(inputs: &NextUpInputs<'_>) -> Vec<NextEvent> {
     // Soonest first; a tie by kind then title, so two reads of one yard
     // answer in one order.
     timed.sort_by(|a, b| (a.at, a.kind, &a.title).cmp(&(b.at, b.kind, &b.title)));
-    timed.truncate(CAP);
-    timed.into_iter().chain(untimed).chain(unread).collect()
+    let coming = timed.into_iter().chain(untimed).take(CAP);
+    coming.chain(unread).collect()
 }
 
 fn row(kind: NextKind, title: String, source: &str) -> NextEvent {
@@ -168,27 +153,21 @@ fn unread_row(kind: NextKind, title: &str, source: &str, why: String) -> NextEve
     }
 }
 
-/// The two sources not scoped by packet, each one row saying it was
-/// withheld from this caller (backlog 0964ba80). `unread` carries the
-/// reason, so a surface draws it with the unread sources — no time, the
-/// reason beside it — and `basis` says WITHHELD, not a failed read.
-fn withheld_rows(why: &str) -> Vec<NextEvent> {
-    [
-        (NextKind::Scheduled, "scheduled rules", SOURCE_DISPATCHER),
-        (
-            NextKind::RotationDue,
-            "credential rotations",
-            SOURCE_CREDENTIALS,
-        ),
-    ]
-    .into_iter()
-    .map(|(kind, title, source)| NextEvent {
-        basis: format!("the {source} is withheld from this caller"),
+/// The source not scoped by packet, as one row saying it was withheld
+/// from this caller (backlog 0964ba80). `unread` carries the reason, so a
+/// surface draws it with the unread sources — no time, the reason beside
+/// it — and `basis` says WITHHELD, not a failed read.
+fn withheld_row(why: &str) -> NextEvent {
+    NextEvent {
+        basis: format!("the {SOURCE_CREDENTIALS} is withheld from this caller"),
         unread: Some(format!("withheld: {why}")),
         withheld: true,
-        ..row(kind, title.to_string(), source)
-    })
-    .collect()
+        ..row(
+            NextKind::RotationDue,
+            "credential rotations".to_string(),
+            SOURCE_CREDENTIALS,
+        )
+    }
 }
 
 fn cars(n: usize) -> String {
@@ -383,178 +362,6 @@ fn transit_rows(trains: &[TrainStatus], now: DateTime<Utc>) -> Vec<NextEvent> {
         .collect()
 }
 
-/// The gate line: with a queue, the first in line's estimated wait (the
-/// floor's own model); with none, the first running gate's expected
-/// verdict at the measured median. An idle floor has nothing coming.
-fn gate_row(g: &Gates, now: DateTime<Utc>) -> Option<NextEvent> {
-    let unmeasured = "no gate duration was measured in this window, so the wait cannot be \
-                      estimated";
-    if let Some(first) = g.queued.first() {
-        let base = row(
-            NextKind::Gates,
-            format!("{} queued, next bay", g.queued.len()),
-            SOURCE_GATES,
-        );
-        return Some(match first.estimated_wait_seconds {
-            Some(s) => NextEvent {
-                at: Some(now + Duration::seconds(s)),
-                estimate: true,
-                basis: format!(
-                    "{}'s estimated wait: {} bay(s), a median gate of {} min",
-                    first.branch,
-                    g.capacity,
-                    g.typical_seconds.unwrap_or_default() / 60
-                ),
-                ..base
-            },
-            None => NextEvent {
-                basis: unmeasured.to_string(),
-                ..base
-            },
-        });
-    }
-    if g.active.is_empty() {
-        return None;
-    }
-    let base = row(
-        NextKind::Gates,
-        format!("{} running, first verdict", g.active.len()),
-        SOURCE_GATES,
-    );
-    let Some(typical) = g.typical_seconds else {
-        return Some(NextEvent {
-            basis: unmeasured.to_string(),
-            ..base
-        });
-    };
-    // A run whose start cannot be read is taken as just started — the
-    // floor's own rule (`yard::estimated_waits`): over-stating a wait
-    // leaves an operator early.
-    let left = g
-        .active
-        .iter()
-        .map(|a| {
-            let elapsed = DateTime::parse_from_rfc3339(&a.since)
-                .map_or(0, |t| (now - t.with_timezone(&Utc)).num_seconds());
-            (typical - elapsed).max(0)
-        })
-        .min()
-        .unwrap_or(typical);
-    Some(NextEvent {
-        at: Some(now + Duration::seconds(left)),
-        estimate: true,
-        basis: format!(
-            "a median gate of {} min over the runs in the window",
-            typical / 60
-        ),
-        ..base
-    })
-}
-
-/// A cadence that fires hourly or faster: always minutes away, so the
-/// rows fold into one rather than fill the board.
-fn frequent(cadence: &str) -> bool {
-    matches!(
-        Cadence::parse(cadence),
-        Some(Cadence::Hourly | Cadence::EveryNMinutes(_))
-    )
-}
-
-/// Names for a title: all of up to three, else three and a count.
-fn names(rules: &[&ScheduledRule]) -> String {
-    let shown: Vec<&str> = rules.iter().take(3).map(|r| r.name.as_str()).collect();
-    match rules.len() {
-        n if n > 3 => format!("{} and {} more", shown.join(", "), n - 3),
-        _ => shown.join(", "),
-    }
-}
-
-/// The dispatcher's schedule as rows: the rules due at one instant are
-/// one row (the day-boundary rules all fire at midnight UTC), the
-/// hourly-or-faster fold into one row at the soonest of them, and a rule
-/// the dispatcher could give no time is listed with its reason.
-fn scheduled_rows(schedule: &Result<Vec<ScheduledRule>, String>) -> Vec<NextEvent> {
-    let rules = match schedule {
-        Err(why) => {
-            return vec![unread_row(
-                NextKind::Scheduled,
-                "scheduled rules",
-                SOURCE_DISPATCHER,
-                why.clone(),
-            )];
-        }
-        Ok(rules) => rules,
-    };
-    let guard = |group: &[&ScheduledRule]| {
-        let guarded: Vec<&str> = group
-            .iter()
-            .filter(|r| r.when.is_some())
-            .map(|r| r.name.as_str())
-            .collect();
-        if guarded.is_empty() {
-            String::new()
-        } else {
-            format!("; a guard may decline {}", guarded.join(", "))
-        }
-    };
-    let mut out = Vec::new();
-    let (fast, slow): (Vec<&ScheduledRule>, Vec<&ScheduledRule>) =
-        rules.iter().partition(|r| frequent(&r.cadence));
-    let fast_timed: Vec<&ScheduledRule> = fast
-        .iter()
-        .copied()
-        .filter(|r| r.next_due.is_some())
-        .collect();
-    if let Some(soonest) = fast_timed.iter().min_by_key(|r| r.next_due) {
-        out.push(NextEvent {
-            at: soonest.next_due,
-            basis: format!(
-                "the dispatcher's schedule; they fire every hour or faster, so they are one \
-                 row — soonest {} ({}){}",
-                soonest.name,
-                soonest.cadence,
-                guard(&fast_timed)
-            ),
-            ..row(
-                NextKind::Scheduled,
-                format!("{} frequent rules (hourly or faster)", fast_timed.len()),
-                SOURCE_DISPATCHER,
-            )
-        });
-    }
-    let mut by_instant: std::collections::BTreeMap<DateTime<Utc>, Vec<&ScheduledRule>> =
-        std::collections::BTreeMap::new();
-    for r in slow.iter().copied() {
-        if let Some(at) = r.next_due {
-            by_instant.entry(at).or_default().push(r);
-        }
-    }
-    for (at, group) in by_instant {
-        let mut cadences: Vec<&str> = group.iter().map(|r| r.cadence.as_str()).collect();
-        cadences.sort_unstable();
-        cadences.dedup();
-        out.push(NextEvent {
-            at: Some(at),
-            basis: format!(
-                "the dispatcher's schedule ({}){}",
-                cadences.join(", "),
-                guard(&group)
-            ),
-            ..row(NextKind::Scheduled, names(&group), SOURCE_DISPATCHER)
-        });
-    }
-    out.extend(rules.iter().filter(|r| r.next_due.is_none()).map(|r| {
-        NextEvent {
-            basis: r
-                .next_due_why
-                .clone()
-                .unwrap_or_else(|| "the dispatcher gave no next firing and no reason".to_string()),
-            ..row(NextKind::Scheduled, r.name.clone(), SOURCE_DISPATCHER)
-        }
-    }));
-    out
-}
-
 /// The credentials whose rotation is scheduled. The registry declares
 /// the policy and never a period, so a scheduled row has no time and
 /// says so; an on-demand row has nothing coming.
@@ -589,7 +396,7 @@ fn rotation_rows(credentials: &Result<Vec<CredentialRow>, String>) -> Vec<NextEv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::yard::{ActiveGate, BoardHold, QueuedGate};
+    use crate::yard::{ActiveGate, BoardHold, Gates};
 
     fn t(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -649,18 +456,6 @@ mod tests {
         }
     }
 
-    fn rule(name: &str, cadence: &str, next: Option<&str>) -> ScheduledRule {
-        ScheduledRule {
-            name: name.into(),
-            cadence: cadence.into(),
-            next_due: next.map(t),
-            next_due_why: next
-                .is_none()
-                .then(|| "business calendar `us-banking` could not be read".to_string()),
-            when: None,
-        }
-    }
-
     fn cred(id: &str, policy: &str) -> CredentialRow {
         CredentialRow {
             id: id.into(),
@@ -677,14 +472,9 @@ mod tests {
         }
     }
 
-    fn run(
-        y: &YardStatus,
-        schedule: Result<Vec<ScheduledRule>, String>,
-        creds: Result<Vec<CredentialRow>, String>,
-    ) -> Vec<NextEvent> {
+    fn run(y: &YardStatus, creds: Result<Vec<CredentialRow>, String>) -> Vec<NextEvent> {
         next_up(&NextUpInputs {
             yard: y,
-            schedule: &schedule,
             credentials: &creds,
             withheld: None,
             now: t(NOW),
@@ -699,7 +489,7 @@ mod tests {
     /// with 22 minutes left board at 17:30, the 18:05 window after it.
     #[test]
     fn the_next_board_is_when_the_cooldown_clears_and_the_window_is_scheduled() {
-        let rows = run(&yard(boarding(Some(3), Some(22))), Ok(vec![]), Ok(vec![]));
+        let rows = run(&yard(boarding(Some(3), Some(22))), Ok(vec![]));
         let board = of(&rows, NextKind::TrainBoard);
         assert_eq!(board.len(), 1, "{rows:#?}");
         assert_eq!(board[0].at, Some(t("2026-09-27T17:30:00Z")));
@@ -768,7 +558,7 @@ mod tests {
             Some(t(NOW)),
             BoardingReadings::default(),
         );
-        let rows = run(&yard(b), Ok(vec![]), Ok(vec![]));
+        let rows = run(&yard(b), Ok(vec![]));
         let board = of(&rows, NextKind::TrainBoard);
         assert_eq!(board.len(), 1, "{rows:#?}");
         assert_eq!(board[0].at, None, "a refusing board has no time to promise");
@@ -824,7 +614,7 @@ mod tests {
             BoardingReadings::default(),
         );
         assert!(b.hold.board_in_progress, "{b:?}");
-        let rows = run(&yard(b), Ok(vec![]), Ok(vec![]));
+        let rows = run(&yard(b), Ok(vec![]));
         let board = of(&rows, NextKind::TrainBoard);
         assert_eq!(board.len(), 1, "{rows:#?}");
         assert_eq!(board[0].at, None, "{rows:#?}");
@@ -841,7 +631,6 @@ mod tests {
         y.boarding.hold.next_board = "boards on the next tick once the dock reaches 1".into();
         let rows = next_up(&NextUpInputs {
             yard: &y,
-            schedule: &Ok(vec![]),
             credentials: &Ok(vec![]),
             withheld: None,
             now: t("2026-09-27T19:00:00Z"),
@@ -880,7 +669,7 @@ mod tests {
                 overdue: false,
             },
         )];
-        let rows = run(&y, Ok(vec![]), Ok(vec![]));
+        let rows = run(&y, Ok(vec![]));
         let transit = of(&rows, NextKind::InTransit);
         assert_eq!(transit[0].at, Some(t("2026-09-27T17:21:00Z")));
         assert!(transit[0].estimate);
@@ -905,150 +694,38 @@ mod tests {
                 reason: "too little history to measure".into(),
             },
         )];
-        let rows = run(&y, Ok(vec![]), Ok(vec![]));
+        let rows = run(&y, Ok(vec![]));
         let transit = of(&rows, NextKind::InTransit);
         assert_eq!(transit[0].at, None);
         assert_eq!(transit[0].unread, None);
         assert!(transit[0].basis.contains("too little history"));
     }
 
-    /// Queued gates: the first in line's estimated wait is the next bay.
+    /// Design b31eb68e: a gate's verdict is not an event David reads for,
+    /// so a busy gate floor adds no row.
     #[test]
-    fn the_gate_line_is_the_first_in_lines_wait() {
+    fn a_busy_gate_floor_adds_no_row() {
         let mut y = yard(boarding(Some(0), None));
-        y.gates = Gates {
-            capacity: 2,
-            active: vec![
-                ActiveGate {
-                    branch: "feat/a".into(),
-                    packet_id: "p1".into(),
-                    since: "2026-09-27T17:00:00Z".into(),
-                    stale: false,
-                    train: None,
-                    ..Default::default()
-                },
-                ActiveGate {
-                    branch: "feat/b".into(),
-                    packet_id: "p2".into(),
-                    since: "2026-09-27T17:05:00Z".into(),
-                    stale: false,
-                    train: None,
-                    ..Default::default()
-                },
-            ],
-            queued: vec![
-                QueuedGate {
-                    branch: "feat/c".into(),
-                    packet_id: "p3".into(),
-                    next_owner: None,
-                    queued_at: "2026-09-27T17:06:00Z".into(),
-                    position: 1,
-                    waiting_seconds: Some(120),
-                    estimated_wait_seconds: Some(7 * 60),
-                    train: None,
-                },
-                QueuedGate {
-                    branch: "feat/d".into(),
-                    packet_id: "p4".into(),
-                    next_owner: None,
-                    queued_at: "2026-09-27T17:07:00Z".into(),
-                    position: 2,
-                    waiting_seconds: Some(60),
-                    estimated_wait_seconds: Some(12 * 60),
-                    train: None,
-                },
-            ],
-            typical_seconds: Some(15 * 60),
-            floor: None,
-        };
-        let rows = run(&y, Ok(vec![]), Ok(vec![]));
-        let gates = of(&rows, NextKind::Gates);
-        assert_eq!(gates.len(), 1);
-        assert_eq!(gates[0].at, Some(t("2026-09-27T17:15:00Z")));
-        assert!(gates[0].title.contains("2 queued"), "{}", gates[0].title);
-        assert!(gates[0].estimate);
-
-        // No line: the first running gate's expected verdict.
-        y.gates.queued.clear();
-        let rows = run(&y, Ok(vec![]), Ok(vec![]));
-        let gates = of(&rows, NextKind::Gates);
-        assert_eq!(gates[0].at, Some(t("2026-09-27T17:15:00Z")));
-        assert!(gates[0].title.contains("2 running"), "{}", gates[0].title);
-
-        // An idle floor has nothing coming.
-        y.gates.active.clear();
-        assert!(of(&run(&y, Ok(vec![]), Ok(vec![])), NextKind::Gates).is_empty());
+        let idle = run(&y, Ok(vec![]));
+        y.gates.typical_seconds = Some(15 * 60);
+        y.gates.active = vec![ActiveGate {
+            branch: "feat/a".into(),
+            packet_id: "p1".into(),
+            since: "2026-09-27T17:00:00Z".into(),
+            stale: false,
+            train: None,
+            ..Default::default()
+        }];
+        assert_eq!(run(&y, Ok(vec![])), idle);
     }
 
-    /// The dispatcher's rules: those firing at one instant are one row,
-    /// the hourly-or-faster are folded into one row (the next is always
-    /// minutes away), and a rule with no next due is listed with why.
-    #[test]
-    fn scheduled_rules_group_by_instant_and_fold_the_frequent_ones() {
-        let rows = run(
-            &yard(boarding(Some(0), None)),
-            Ok(vec![
-                rule(
-                    "sensors-poll",
-                    "every-5-minutes",
-                    Some("2026-09-27T17:10:00Z"),
-                ),
-                rule("estate-observe", "hourly", Some("2026-09-27T18:00:00Z")),
-                rule("publish-to-github", "daily", Some("2026-09-28T00:00:00Z")),
-                rule(
-                    "cadence-silence-sweep",
-                    "daily",
-                    Some("2026-09-28T00:00:00Z"),
-                ),
-                rule("bank-sweep", "daily", None),
-            ]),
-            Ok(vec![]),
-        );
-        let sched = of(&rows, NextKind::Scheduled);
-        assert_eq!(sched.len(), 3, "{sched:#?}");
-        let frequent = sched.iter().find(|r| r.title.contains("frequent")).unwrap();
-        assert_eq!(frequent.at, Some(t("2026-09-27T17:10:00Z")));
-        assert!(frequent.title.contains("2 frequent"), "{}", frequent.title);
-        assert!(
-            frequent.basis.contains("sensors-poll"),
-            "{}",
-            frequent.basis
-        );
-        let daily = sched
-            .iter()
-            .find(|r| r.title.contains("publish-to-github"))
-            .unwrap();
-        assert_eq!(daily.at, Some(t("2026-09-28T00:00:00Z")));
-        assert!(
-            daily.title.contains("cadence-silence-sweep"),
-            "{}",
-            daily.title
-        );
-        assert!(!daily.estimate);
-        assert_eq!(daily.source, SOURCE_DISPATCHER);
-        let unknown = sched.iter().find(|r| r.title == "bank-sweep").unwrap();
-        assert_eq!(unknown.at, None);
-        assert!(unknown.basis.contains("us-banking"), "{}", unknown.basis);
-    }
-
-    /// UNREAD IS A ROW. The dispatcher dark and the registry unread each
-    /// show as a row with the reason, after every read row.
+    /// UNREAD IS A ROW. The registry unread shows as a row with the
+    /// reason, after every read row.
     #[test]
     fn a_source_that_cannot_be_read_is_an_unread_row_with_its_reason() {
         let rows = run(
             &yard(boarding(Some(0), None)),
-            Err("GET http://dispatcher/api/dispatcher/schedule: connection refused".into()),
             Err("credentials registry: connection reset".into()),
-        );
-        let sched = of(&rows, NextKind::Scheduled);
-        assert_eq!(sched.len(), 1);
-        assert_eq!(sched[0].at, None);
-        assert!(
-            sched[0]
-                .unread
-                .as_deref()
-                .unwrap()
-                .contains("connection refused")
         );
         let rot = of(&rows, NextKind::RotationDue);
         assert_eq!(rot.len(), 1);
@@ -1066,14 +743,14 @@ mod tests {
         // The cadence rows unread: the board is unread, not "nothing boards".
         let mut b = boarding(None, None);
         b.cadence_reading = Reading::Unread;
-        let rows = run(&yard(b), Ok(vec![]), Ok(vec![]));
+        let rows = run(&yard(b), Ok(vec![]));
         let board = of(&rows, NextKind::TrainBoard);
         assert_eq!(board.len(), 1);
         assert!(board[0].unread.is_some(), "{board:#?}");
         assert!(of(&rows, NextKind::TrainWindow).is_empty());
 
         // The dock unread: the depth board is unread.
-        let rows = run(&yard(boarding(None, None)), Ok(vec![]), Ok(vec![]));
+        let rows = run(&yard(boarding(None, None)), Ok(vec![]));
         let board = of(&rows, NextKind::TrainBoard);
         assert!(
             board[0]
@@ -1092,7 +769,6 @@ mod tests {
     fn a_scheduled_rotation_without_a_period_is_listed_without_a_time() {
         let rows = run(
             &yard(boarding(Some(0), None)),
-            Ok(vec![]),
             Ok(vec![
                 cred("boss-dev-forge-token", "on-demand"),
                 cred("cloudflare-tunnel-credentials", "scheduled"),
@@ -1110,24 +786,47 @@ mod tests {
         );
     }
 
-    /// Only the next six timed rows; untimed rows are not cut.
+    /// THREE EVENTS, across the timed and the untimed (design b31eb68e
+    /// Q3): soonest first, then those with no time, and an unread source
+    /// beside them, never counted out.
     #[test]
-    fn the_timed_rows_are_capped_at_the_next_six() {
-        let rules: Vec<ScheduledRule> = (0..9)
-            .map(|h| {
-                rule(
-                    &format!("rule-{h}"),
-                    "daily",
-                    Some(&format!("2026-09-28T0{h}:30:00Z")),
-                )
-            })
-            .collect();
-        let mut rules = rules;
-        rules.push(rule("bank-sweep", "daily", None));
-        let rows = run(&yard(boarding(Some(0), None)), Ok(rules), Ok(vec![]));
-        let timed: Vec<&NextEvent> = rows.iter().filter(|r| r.at.is_some()).collect();
-        assert_eq!(timed.len(), CAP, "{rows:#?}");
-        assert!(timed.windows(2).all(|w| w[0].at <= w[1].at));
-        assert!(rows.iter().any(|r| r.title == "bank-sweep"));
+    fn the_board_holds_three_events_and_every_unread_source() {
+        let eta = |minutes: i64| TrainEta::Estimate {
+            leg: "boarding → arrival".into(),
+            remaining_seconds: minutes * 60,
+            remaining_low_seconds: 0,
+            remaining_high_seconds: 0,
+            sample_size: 10,
+            basis: "median of recent arrivals".into(),
+            overdue: false,
+        };
+        let mut y = yard(boarding(Some(0), None));
+        // One timed (the window) and four with no time: the cut falls
+        // among the untimed.
+        let creds = || {
+            Ok(vec![
+                cred("a", "scheduled"),
+                cred("b", "scheduled"),
+                cred("c", "scheduled"),
+            ])
+        };
+        let rows = run(&y, creds());
+        assert_eq!(rows.len(), CAP, "{rows:#?}");
+        assert_eq!(rows[0].kind, NextKind::TrainWindow);
+        assert!(rows[1..].iter().all(|r| r.at.is_none()), "{rows:#?}");
+
+        // Four timed: the soonest three, and the latest is cut.
+        y.trains = vec![
+            train("third", TrainPhase::Deploying, eta(30)),
+            train("first", TrainPhase::Deploying, eta(10)),
+            train("second", TrainPhase::Deploying, eta(20)),
+        ];
+        let rows = run(&y, Err("connection reset".into()));
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(rows.len(), CAP + 1, "{titles:?}");
+        for (title, name) in titles.iter().zip(["first", "second", "third"]) {
+            assert!(title.starts_with(name), "{titles:?}");
+        }
+        assert_eq!(rows[CAP].unread.as_deref(), Some("connection reset"));
     }
 }

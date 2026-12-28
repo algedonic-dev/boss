@@ -52,10 +52,15 @@
 //! that, and the door asks it first. This decides only what the move
 //! writes. Everything here is pure; the handler does the I/O.
 
+use crate::port::{JobsError, StepVersion};
 use crate::registry::{WorkflowSpec, materialize_steps_at};
+use crate::station_frames::StationFrame;
 use boss_core::job::{Job, JobStatus, Step, StepId, StepStatus};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
+
+/// A step row and the version it was read at.
+pub type VersionedStep = (Step, StepVersion);
 
 /// The reserved job-metadata key the re-pin record is appended to.
 /// Written only by the re-pin door; the generic metadata PATCH refuses
@@ -87,21 +92,6 @@ pub struct Reprojected {
     /// place a terminal row's status moves, and only through this flag:
     /// both adapters otherwise freeze a skipped row as a completed one.
     pub unskipped: bool,
-    /// The version of the row this plan was computed from, carried from
-    /// its read ([`plan_read`], `list_steps_versioned`). Both adapters
-    /// refuse the whole move with [`crate::port::JobsError::StepChanged`]
-    /// when the row stands at any other version under its lock — or when
-    /// this is `None`, since a plan holding no read cannot say which row
-    /// it was computed from (backlog e6b05dd6, third review 85c11887 B1).
-    ///
-    /// WHY. The convert door plans from a read and writes later, and the
-    /// write was the row as planned with no compare. A first claim
-    /// landing in between was erased — its holder and its
-    /// `records_before_claim_closed_at` mark — so a release, a launch
-    /// record and a re-claim forged a launch the run wrote itself. Every
-    /// judged step write already compares; the re-pin was the one that
-    /// did not. A refused move is run again from a fresh read.
-    pub read: Option<crate::port::StepVersion>,
 }
 
 /// Everything one re-pin writes to the step rows.
@@ -109,9 +99,38 @@ pub struct Reprojected {
 pub struct RepinPlan {
     pub reprojected: Vec<Reprojected>,
     pub inserted: Vec<Step>,
+    /// Every row of the packet this move was judged on and the version it
+    /// was read at, a frame's included. [`Self::stands`] holds the write to
+    /// it. Empty on a plan from an unversioned read ([`plan`]), which can
+    /// say of no row that it still stands, so no packet with a step takes
+    /// that plan.
+    pub read: HashMap<StepId, StepVersion>,
 }
 
 impl RepinPlan {
+    /// PURE: whether the packet's rows are the ones this move was judged
+    /// on, each `(sort_order, id, version)` as it stands under the write's
+    /// locks. The first that is not refuses the whole move with
+    /// [`JobsError::StepChanged`]; both adapters ask it before they write a
+    /// step, and a refused move is run again from a fresh read.
+    ///
+    /// WHY EVERY ROW, WRITTEN OR NOT. The convert door judges a read and
+    /// writes later, and each kind of row has been missed once:
+    ///
+    /// - one the move REWRITES: a first claim in between was erased, mark
+    ///   and holder, and the run could forge its own launch (e6b05dd6);
+    /// - one ADDED since: a station's admission left rows inside the longer
+    ///   version, where a settle reads them as the packet's own (6fd57e46);
+    /// - one only READ: `inspect` finished and opened `weigh` under the old
+    ///   version, and the packet closed on the new one with the condition
+    ///   it adds to `weigh` never met (5359f5a5).
+    pub(crate) fn stands(&self, rows: &[(i32, StepId, StepVersion)]) -> Result<(), JobsError> {
+        rows.iter()
+            .filter(|(_, id, version)| self.read.get(id) != Some(version))
+            .min_by_key(|(place, id, _)| (*place, *id.inner().as_uuid()))
+            .map_or(Ok(()), |(_, id, _)| Err(JobsError::StepChanged { id: *id }))
+    }
+
     /// The slugs of the skipped steps this move writes back to pending,
     /// in the target's order — named in the record on their own, so a
     /// skip the move undoes is read off the entry, not diffed out of
@@ -281,7 +300,6 @@ pub fn plan(
                 changed,
                 kept,
                 unskipped,
-                read: None,
             });
         }
     }
@@ -291,24 +309,63 @@ pub fn plan(
     Ok(out)
 }
 
-/// [`plan`] from a VERSIONED read — the one a move is written from. Each
-/// re-projected row carries the version its row was read at
-/// ([`Reprojected::read`]), so the adapter writes it only if nothing
-/// wrote the row since (third review 85c11887 B1).
+/// [`plan`] from a VERSIONED read — the one a move is written from. It
+/// carries the version of every row it was judged on ([`RepinPlan::read`]),
+/// so the adapter writes it only if nothing wrote the packet's steps since.
 pub fn plan_read(
     from: &WorkflowSpec,
     to: &WorkflowSpec,
     job: &Job,
-    rows: &[(Step, crate::port::StepVersion)],
+    rows: &[VersionedStep],
 ) -> Result<RepinPlan, Unplannable> {
     let steps: Vec<Step> = rows.iter().map(|(s, _)| s.clone()).collect();
-    let versions: HashMap<StepId, crate::port::StepVersion> =
-        rows.iter().map(|(s, v)| (s.id, *v)).collect();
-    let mut out = plan(from, to, job, &steps)?;
-    for r in &mut out.reprojected {
-        r.read = versions.get(&r.step.id).copied();
+    Ok(RepinPlan {
+        read: rows.iter().map(|(s, v)| (s.id, *v)).collect(),
+        ..plan(from, to, job, &steps)?
+    })
+}
+
+/// A packet's versioned rows, its own and those its station frames
+/// admitted, returned ones included. A frame's steps belong to the protocol
+/// the frame pinned: no move of the packet judges or rewrites them, and a
+/// step of the same name is not the packet's (backlog 71bfc9f7).
+pub fn own_and_framed(
+    rows: Vec<VersionedStep>,
+    frames: &[StationFrame],
+) -> [Vec<VersionedStep>; 2] {
+    let (framed, own) = rows.into_iter().partition(|(step, _)| {
+        frames
+            .iter()
+            .any(|frame| frame.admitted.step_ids.contains(&step.id))
+    });
+    [own, framed]
+}
+
+impl RepinPlan {
+    /// The plan, with the frames' rows moved past the end of `to` when it
+    /// reaches the first of them, their order kept. A settle tells a
+    /// frame's step from the packet's by its place, so one left inside the
+    /// longer version would read as the packet's own.
+    pub fn past_frames(mut self, to: &WorkflowSpec, framed: &[VersionedStep]) -> Self {
+        self.read
+            .extend(framed.iter().map(|(step, version)| (step.id, *version)));
+        let end = i32::try_from(to.steps.len()).unwrap_or(i32::MAX);
+        let first = framed.iter().map(|(step, _)| step.sort_order).min();
+        let by = first.map_or(0, |first| end.saturating_sub(first));
+        if by > 0 {
+            self.reprojected
+                .extend(framed.iter().map(|(step, _)| Reprojected {
+                    step: Step {
+                        sort_order: step.sort_order.saturating_add(by),
+                        ..step.clone()
+                    },
+                    changed: vec!["sort_order".into()],
+                    kept: Vec::new(),
+                    unskipped: false,
+                }));
+        }
+        self
     }
-    Ok(out)
 }
 
 /// The slugs of the packet's SKIPPED steps that the target's readiness
@@ -1090,11 +1147,10 @@ mod tests {
         assert_eq!(approve.step.metadata["plan"], "PLAN a");
     }
 
-    /// A MOVE CARRIES THE VERSION OF EACH ROW IT WAS PLANNED FROM (third
-    /// review 85c11887 B1): `plan_read` stamps every re-projected row
-    /// with its own row's version, and the pure `plan` with none — which
-    /// both adapters refuse to write, so no plan writes a row it did not
-    /// read.
+    /// A MOVE CARRIES THE VERSION OF EVERY ROW IT WAS JUDGED ON (third
+    /// review 85c11887 B1; backlog 5359f5a5): `plan_read` holds the row it
+    /// rewrites and the row it leaves, and the pure `plan` holds none, so
+    /// [`RepinPlan::stands`] refuses it on any packet with a step.
     #[test]
     fn a_plan_read_carries_each_rows_version() {
         let j = job();
@@ -1103,19 +1159,25 @@ mod tests {
         let v1 = wf(1, vec![step("building"), step("after")]);
         let v2 = wf(2, vec![moved, step("after")]);
         let rows = admitted(&v1, &j, &[]);
-        let versioned: Vec<(Step, crate::port::StepVersion)> = rows
+        let versioned: Vec<VersionedStep> = rows
             .iter()
             .enumerate()
-            .map(|(n, s)| (s.clone(), crate::port::StepVersion::new(40 + n as i64)))
+            .map(|(n, s)| (s.clone(), StepVersion::new(40 + n as i64)))
             .collect();
         let read = plan_read(&v1, &v2, &j, &versioned).expect("planned");
-        assert!(!read.reprojected.is_empty(), "{read:?}");
-        for r in &read.reprojected {
-            let (_, v) = versioned.iter().find(|(s, _)| s.id == r.step.id).unwrap();
-            assert_eq!(r.read, Some(*v), "{r:?}");
-        }
+        assert_eq!(read.reprojected.len(), 1, "`after` is only read: {read:?}");
+        assert_eq!(
+            read.read,
+            versioned.iter().map(|(s, v)| (s.id, *v)).collect()
+        );
+        let standing: Vec<_> = versioned
+            .iter()
+            .map(|(s, v)| (s.sort_order, s.id, *v))
+            .collect();
+        assert!(read.stands(&standing).is_ok());
         let bare = plan(&v1, &v2, &j, &rows).expect("planned");
-        assert!(bare.reprojected.iter().all(|r| r.read.is_none()));
+        assert!(bare.read.is_empty());
+        assert!(bare.stands(&standing).is_err());
     }
 
     /// A LIVE STEP'S BEFORE-CLAIM DECLARATION DOES NOT MOVE (backlog

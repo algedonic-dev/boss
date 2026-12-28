@@ -155,8 +155,8 @@
 # Svelte; *.test.ts excluded), both refused. The two readers,
 # crates/core/boss-core/src/priority.rs and apps/web/src/jobs/priority.ts,
 # are exempt: they are the places the words are allowed to be matched.
-# Shell is not read: the three scripts that write `urgent` are writers,
-# which car 2b-2 moves.
+# Shell is not read: a script only WRITES a priority. The three that wrote
+# `urgent` name the band `critical` since 2026-12-26.
 #
 # Usage: infra/lint/priority-is-read-through-its-reader.sh
 # Exit:  0 no line in either half / 1 a line in either half / 3 git could

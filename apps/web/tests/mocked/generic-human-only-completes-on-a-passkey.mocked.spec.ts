@@ -15,7 +15,7 @@
 // completion honoured only on a ticket a ceremony issued.
 
 import { expect, test, type Page, type Route } from './_test';
-import { servePeopleRows } from './_smokeMocks';
+import { serveCompletionCheck, servePeopleRows } from './_smokeMocks';
 
 const JOB_ID = 'job-gho-1';
 
@@ -47,6 +47,7 @@ async function humanOnlyTask(
   page: Page,
   humanOnly: unknown,
   seeded: Readonly<Record<string, unknown>> = {},
+  refused: string | null = null,
 ): Promise<Seen & { metadata: Record<string, unknown> }> {
   await page.addInitScript(() => {
     setInterval(() => document.querySelector('bun-hmr')?.remove(), 200);
@@ -89,6 +90,7 @@ async function humanOnlyTask(
   const issued: string[] = [];
 
   await page.route('**/api/**', (r) => json(r, []));
+  await serveCompletionCheck(page, refused);
   await page.route(/\/api\/people$/, (r) => json(r, [EMP]));
   await servePeopleRows(page, [EMP]);
   await page.route(/\/api\/session$/, (r) =>
@@ -245,4 +247,30 @@ test('a passkey Complete on a page left open sends no stale answer and the newer
   expect(seen.finishes).toBe(0);
   expect(seen.puts.some((p) => p.ticket)).toBe(false);
   await expect(surface.locator('.step-status')).not.toHaveText('completed');
+});
+
+// Backlog 4aac7fa7, design a62c9eac D5. On 2026-12-16 the owner dated a
+// contribution in a locked month: the step took a passkey, completed, and
+// posted nothing. The page now asks whether the completion would be taken
+// before it asks for the passkey.
+test('a completion its contract refuses says why beside the values, and no passkey is asked for', async ({ page }) => {
+  const words = 'September 2026 is locked, so an entry dated 2026-09-24 would not post. Reopen that month to put it on the books, and do not change the date to make it post';
+  const seen = await humanOnlyTask(page, true, {}, words);
+
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+  const surface = page.locator('.sg-detail');
+  await surface.locator('.step-ask textarea').fill('2026-09-24');
+  await surface.locator('.step-ask').getByRole('button', { name: 'Complete' }).click();
+
+  const said = surface.locator('.step-write-error');
+  await expect(said).toContainText(words);
+  await expect(said).toContainText('your passkey was not asked for');
+  // What was typed is still in its box, and the step is still open.
+  await expect(surface.locator('.step-ask textarea')).toHaveValue('2026-09-24');
+  await expect(surface.locator('.step-status')).not.toHaveText('completed');
+  expect(seen.begins).toEqual([]);
+  expect(await page.evaluate(() => (window as unknown as { __asked: number }).__asked)).toBe(0);
+  expect(seen.puts.filter((p) => p.body.status === 'completed')).toEqual([
+    { ticket: undefined, body: { status: 'completed' } },
+  ]);
 });

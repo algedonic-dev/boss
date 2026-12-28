@@ -1,6 +1,5 @@
-# A held car's review is nominated by rule when its hold is placed
-# (backlog 95f660c1, slice 2 of design 3f6b579f). THE HOLD TWIN of
-# `a-car-review-is-nominated-by-rule-when-it-opens`.
+# Check the staffing of a held car's review when its hold is placed.
+# This is the hold twin of `a-car-review-is-nominated-by-rule-when-it-opens`.
 #
 # A gate's `--hold` reaches its car as a metadata merge onto the
 # `review` step (`jobs.auto_park`'s `hold_write`), after the car is
@@ -11,25 +10,16 @@
 # reads it); `hold` is not, and the handler reads it through
 # `stranded::marked`.
 #
-# Every later write of the same step fires it again. A step someone
-# holds is left off the payload without a read, and a step this handler
-# nominated once is not nominated by it again, so its own write and a
-# stranded-review return both end here — except a return for `builder`:
-# the reviewer it named has since edited the car (L10, be65f8ef), so the
-# review is a new round, nominated again at once to another seat.
+# Later writes can fire it again. A held step is left alone and a
+# previous nomination's normal return stands. A return for `builder`
+# begins a new round with a different editor (L10, be65f8ef).
 [[rule]]
 name = "a-held-car-review-is-nominated-when-its-hold-is-placed"
 why = """
-A CROSS-REGISTRY REACTOR: the same judgement as its step.ready twin, at
-the write that makes a review owed. A hold is a metadata merge onto a
-review that is often ready already, and no Workflow consequence fires
-on a merge or can read the agents registry against the car's builders.
-Measured 2026-11-24 to 2026-11-25 (design 3f6b579f): held cars went 14 to
-24 while reviews moved only on hand orders. It nominates only a ready
-review nobody holds on an open held car, only to a row the review doors
-admit that did not build it, through the conditional nomination door,
-writes no automatic_assignment key, and files one telemetry alarm for a
-car no row may review.
+Run the staffing judgement when the metadata merge makes a ready
+review owed (95f660c1). The review waits unassigned at its station
+whenever an independent agent can claim it (efe5454e, 2026-12-17).
+The handler files one telemetry alarm for a car no agent may review.
 """
 version = 3
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

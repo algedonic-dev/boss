@@ -80,23 +80,26 @@ pub(super) async fn yard_rule_firings<R: JobsRepository + 'static, B: EventBus +
     // words, one fact kept twice in prose (CLAUDE.md 9a). A policy check
     // that failed is a fault, not a refusal, and carries no flag.
     let withheld = asked.is_ok() && scope.is_err();
-    let (firings, firings_error) = split(match &scope {
-        Ok(_) => last_firings(&state).await,
-        Err(why) => Err(why.clone()),
-    });
+    // The three reads owe each other nothing, so they run together: one
+    // after another they were 3.9 to 6.2 s (backlog aad6c5db).
+    //
     // Both kinds of dead-letter or neither: a count missing the half
     // that names no packet would say "none" of a rule failing only on
     // invoice topics (4b175523).
-    let (dead_letters, dead_letters_error) = split(match &scope {
-        Err(why) => Err(why.clone()),
-        Ok(scope) => match (
-            dead_letters(&state, scope.clone(), since).await,
-            unrouted_dead_letters(&state, since).await,
-        ) {
-            (Ok(packets), Ok(unrouted)) => Ok(with_unrouted(packets, &unrouted)),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        },
-    });
+    let (firings, letters) = match &scope {
+        Err(why) => (Err(why.clone()), Err(why.clone())),
+        Ok(scope) => {
+            let (firings, packets, unrouted) = tokio::join!(
+                last_firings(&state),
+                dead_letters(&state, scope.clone(), since),
+                unrouted_dead_letters(&state, since),
+            );
+            let letters = packets.and_then(|packets| Ok(with_unrouted(packets, &unrouted?)));
+            (firings, letters)
+        }
+    };
+    let (firings, firings_error) = split(firings);
+    let (dead_letters, dead_letters_error) = split(letters);
     let mut body = serde_json::json!({
         "now": now,
         // The window both halves answer: the firing record prunes past

@@ -179,7 +179,7 @@ pub fn alarm_body(o: &Orphan, owner: &str, now: &str, rule: &str) -> Json {
         "title": format!("ORPHANED CONTROL: `{}` — no real person holds it", o.control),
         "subject": {"subject_kind": "custom", "id": o.control},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(json!({
@@ -507,7 +507,7 @@ mod tests {
         let (orphans, _) = judge(&coverage(vec![operator_tier()])).unwrap();
         let body = alarm_body(&orphans[0], "emp-owner", NOW, "r");
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         let m = &body["metadata"];
         assert_eq!(m[CONTROL_KEY], "operator-tier");
@@ -780,14 +780,12 @@ mod tests {
             2,
             "still only one short retry"
         );
-        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
-            .expect("urgent is a stored word");
         assert!(
             stub.sent()
                 .iter()
                 .any(|(method, body)| method == "PUT /api/jobs/al-1/priority"
-                    && body["priority"] == urgent),
-            "two distinct failed ticks must become urgent through the priority door: {:?}",
+                    && body["priority"] == "critical"),
+            "two distinct failed ticks must become critical through the priority door: {:?}",
             stub.sent()
         );
         assert!(

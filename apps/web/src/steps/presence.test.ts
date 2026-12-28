@@ -164,6 +164,9 @@ describe('a presence ceremony signs what was shown', () => {
   });
 });
 
+/** The completion check's answer for a step nothing refuses. */
+const ACCEPTED: Answer = { status: 200, body: JSON.stringify({ contract: null, refused: null }) };
+
 // Backlog 3ce3c15f (review of car 5b30ccf9, 2026-09-25): a completion
 // the jobs API refuses for presence — no ticket held after a reload, a
 // held one past its two-minute life, or a step whose sign-offs the user
@@ -187,8 +190,17 @@ describe('completeWithPresence answers a presence refusal once', () => {
 
   /** A jobs API + gateway pair: ceremonies issue `fresh-n`; the step PUT
    *  honours only `accepts`; records what every PUT and begin carried. */
-  const server = (accepts: (ticket: string | null) => boolean, begin?: Answer) => {
-    const seen = { puts: [] as (string | null)[], bodies: [] as unknown[], begins: [] as unknown[] };
+  const server = (
+    accepts: (ticket: string | null) => boolean,
+    begin?: Answer,
+    check: Answer = ACCEPTED,
+  ) => {
+    const seen = {
+      puts: [] as (string | null)[],
+      bodies: [] as unknown[],
+      begins: [] as unknown[],
+      checks: 0,
+    };
     let n = 0;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -201,6 +213,10 @@ describe('completeWithPresence answers a presence refusal once', () => {
       if (url.endsWith('/assert/finish')) {
         n += 1;
         return new Response(JSON.stringify({ ticket: `fresh-${n}` }), { status: 200 });
+      }
+      if (url === `${STEP_PUT}/completion-check` && init?.method === 'GET') {
+        seen.checks += 1;
+        return new Response(check.body, { status: check.status });
       }
       if (url === STEP_PUT && init?.method === 'PUT') {
         const t = new Headers(init.headers).get('x-presence-ticket');
@@ -290,6 +306,8 @@ describe('completeWithPresence answers a presence refusal once', () => {
       if (url.endsWith('/assert/begin')) return new Response(JSON.stringify(BEGIN), { status: 200 });
       if (url.endsWith('/assert/finish'))
         return new Response(JSON.stringify({ ticket: 'fresh-1' }), { status: 200 });
+      if (url.endsWith('/completion-check'))
+        return new Response(ACCEPTED.body, { status: ACCEPTED.status });
       puts += 1;
       return puts === 1
         ? new Response(REFUSAL, { status: 422 })
@@ -298,6 +316,52 @@ describe('completeWithPresence answers a presence refusal once', () => {
     const res = await completeWithPresence('job-1', 'step-1', SHOWN, ON_SCREEN);
     expect(res).toEqual({ kind: 'failed', error: 'sign-offs outstanding: ceo' });
     expect(puts).toBe(2);
+  });
+
+  // Backlog 4aac7fa7, design a62c9eac D5: on 2026-12-16 a date in a locked
+  // month was signed for and posted nothing. What the step's completion
+  // contract refuses is said before the passkey, whole.
+  test('what the completion contract refuses is said in its own words, and no passkey is asked for', async () => {
+    withPasskey();
+    const words = `September 2026 is locked, so an entry dated 2026-09-24 would not post. ${'x'.repeat(300)} end`;
+    const seen = server(() => false, undefined, {
+      status: 200,
+      body: JSON.stringify({ contract: 'ledger-accepts-v1', refused: words }),
+    });
+    const res = await completeWithPresence('job-1', 'step-1', SHOWN, ON_SCREEN);
+    expect(res).toEqual({
+      kind: 'failed',
+      error: `${words}. Nothing was completed, and your passkey was not asked for.`,
+    });
+    expect(seen.checks).toBe(1);
+    expect(seen.begins).toEqual([]);
+    expect(seen.puts).toEqual([null]);
+  });
+
+  test('a check that gave no judgement asks for no passkey either', async () => {
+    withPasskey();
+    const answers: readonly (readonly [Answer, string])[] = [
+      [{ status: 500, body: 'the ledger did not answer' }, 'the ledger did not answer'],
+      [{ status: 200, body: '[]' }, 'not a judgement'],
+      [{ status: 200, body: '<!doctype html>' }, 'not a judgement'],
+    ];
+    for (const [answer, words] of answers) {
+      const seen = server(() => false, undefined, answer);
+      const res = await completeWithPresence('job-1', 'step-1', SHOWN, ON_SCREEN);
+      expect(res.kind).toBe('failed');
+      if (res.kind === 'failed') {
+        expect(res.error).toContain('could not be checked');
+        expect(res.error).toContain(words);
+      }
+      expect(seen.begins).toEqual([]);
+      expect(seen.puts).toEqual([null]);
+    }
+  });
+
+  test('a completion the server takes bare asks no check', async () => {
+    const seen = server((t) => t === null);
+    await completeWithPresence('job-1', 'step-1', SHOWN, ON_SCREEN);
+    expect(seen.checks).toBe(0);
   });
 
   test('a ceremony that fails is named, and the completion is not re-sent', async () => {
@@ -433,6 +497,9 @@ describe('a passkey signs only what the surface put on screen', () => {
         begins += 1;
         return new Response(JSON.stringify(BEGIN), { status: 200 });
       }
+      if (String(input).endsWith('/completion-check')) {
+        return new Response(ACCEPTED.body, { status: ACCEPTED.status });
+      }
       puts.push(new Headers(init?.headers).get('x-presence-ticket'));
       return new Response(JSON.stringify({ required: 'presence' }), { status: 422 });
     }) as unknown as typeof fetch;
@@ -567,6 +634,9 @@ describe('a ceremony whose step leaves the screen mid-flight signs nothing', () 
       if (url.endsWith('/assert/begin')) return new Response(JSON.stringify(BEGIN), { status: 200 });
       if (url.endsWith('/assert/finish')) {
         return new Response(JSON.stringify({ ticket: 'ticket-1' }), { status: 200 });
+      }
+      if (url.endsWith('/completion-check')) {
+        return new Response(ACCEPTED.body, { status: ACCEPTED.status });
       }
       const ticket = new Headers(init?.headers).get('x-presence-ticket');
       return ticket

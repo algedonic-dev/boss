@@ -8,6 +8,8 @@ pub mod gate_evidence_pg;
 #[cfg(feature = "postgres")]
 pub mod integrity;
 #[cfg(feature = "postgres")]
+pub mod log_counts;
+#[cfg(feature = "postgres")]
 pub mod messages_events_pg;
 pub mod original_group;
 #[cfg(feature = "postgres")]

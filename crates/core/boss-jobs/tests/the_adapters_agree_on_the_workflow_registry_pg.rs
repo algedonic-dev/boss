@@ -95,6 +95,7 @@ boss_testing::adapters_agree! {
     cases {
         a_draft_reads_back_as_written,
         get_version_serves_a_draft,
+        get_versions_answers_exactly_the_pins_it_holds,
         publish_promotes_the_newest_draft_and_retires_the_active,
         a_publish_that_lost_its_draft_refuses_and_flips_nothing,
         an_unviable_draft_refuses_publish_and_flips_nothing,
@@ -395,6 +396,36 @@ async fn get_version_serves_a_draft<R: WorkflowRegistry, J: JobsRepository>(
         Err(WorkflowError::NotFound(_)) => {}
         other => panic!("{adapter}: an unwritten version answered {other:?}"),
     }
+}
+
+/// Many pins in one read (backlog 312c9917): each version named and held,
+/// a draft too, in the pins' own order; one never written is left out, and
+/// another version of a named kind is not answered.
+async fn get_versions_answers_exactly_the_pins_it_holds<R: WorkflowRegistry, J: JobsRepository>(
+    w: &World<R, J>,
+    adapter: &str,
+) {
+    let a1 = draft(&w.registry, viable("suite-pinned-a")).await;
+    let a2 = draft(&w.registry, viable("suite-pinned-a")).await;
+    let b1 = draft(&w.registry, viable("suite-pinned-B")).await;
+    let pin = |kind: &str, version| (kind.to_string(), version);
+    let pins = std::collections::BTreeSet::from([
+        pin("suite-pinned-a", a2.version),
+        pin("suite-pinned-a", a2.version + 1),
+        pin("suite-pinned-B", b1.version),
+        pin("suite-never-written", a1.version),
+    ]);
+    let read = w.registry.get_versions(&pins).await.expect("get_versions");
+    let got: Vec<_> = read.iter().map(|s| (s.kind.clone(), s.version)).collect();
+    let held = [
+        pin("suite-pinned-B", b1.version),
+        pin("suite-pinned-a", a2.version),
+    ];
+    assert_eq!(got, held, "{adapter}");
+    let one = w.registry.get_version("suite-pinned-a", a2.version).await;
+    assert_eq!(read[1], one.unwrap(), "{adapter}: the same row either way");
+    let none = w.registry.get_versions(&Default::default()).await;
+    assert_eq!(none.expect("no pins"), vec![], "{adapter}");
 }
 
 /// Publish promotes the NEWEST draft and retires the active row; an

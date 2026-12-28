@@ -641,6 +641,15 @@ async fn fixed_tls_cas_preserves_the_complete_native_reply_and_exact_preconditio
             version: version.into(),
             data: Default::default(),
         };
+        // Review 0ca84c28 A5: the lifecycle's reader refuses the whole
+        // Secret if it holds any key but its six, so a swap that wrote
+        // another would stop the lifecycle. One key sent twice reached the
+        // patch as whichever came last.
+        let foreign = [("anything.else".to_owned(), "synthetic".to_owned())];
+        let twice = [
+            ("tls.next".to_owned(), "synthetic-first".to_owned()),
+            ("tls.next".to_owned(), "synthetic-second".to_owned()),
+        ];
         for (case, invalid, entries) in [
             ("empty uid", with("", &observed.version), &entries[..]),
             (
@@ -658,10 +667,24 @@ async fn fixed_tls_cas_preserves_the_complete_native_reply_and_exact_preconditio
             // as no precondition at all, so the version half of the swap
             // would be lost. A real GET never answers 0.
             ("version zero", with(&observed.uid, "0"), &entries[..]),
+            // Review ce0c9155 B2: the server parses the version as a
+            // number, so "00" and "000" are zero too.
+            ("version 00", with(&observed.uid, "00"), &entries[..]),
+            ("version 000", with(&observed.uid, "000"), &entries[..]),
             (
                 "no entries",
                 with(&observed.uid, &observed.version),
                 &[][..],
+            ),
+            (
+                "a key the lifecycle never reads",
+                with(&observed.uid, &observed.version),
+                &foreign[..],
+            ),
+            (
+                "one key twice",
+                with(&observed.uid, &observed.version),
+                &twice[..],
             ),
         ] {
             assert!(
@@ -747,6 +770,18 @@ fn a_retained_native_reply_reads_back_exactly_within_its_bound() {
     );
     assert!(with_body(encode(NATIVE_BODY_LIMIT + 1)).is_err());
     assert!(with_body(Value::String("not base64!".into())).is_err());
+    // Review 0ca84c28 A7: an encoded body past the bound refuses on its
+    // length, before anything is decoded into memory. Only text that is
+    // not base64 tells that refusal from the decoded-length one behind it.
+    let oversize = "!".repeat(NATIVE_BODY_LIMIT.div_ceil(3) * 4 + 4);
+    let refused = with_body(Value::String(oversize))
+        .err()
+        .expect("an oversize encoded body refuses")
+        .to_string();
+    assert!(
+        refused.contains("exceeds its bound"),
+        "an oversize body must refuse on its encoded length, not after decoding: {refused}"
+    );
     let mut unknown: Value = serde_json::from_slice(&bytes).unwrap();
     unknown["verdict"] = json!("written");
     assert!(serde_json::from_value::<NativeReply>(unknown).is_err());
@@ -803,6 +838,125 @@ async fn an_overflowed_tls_swap_reply_reads_back_and_still_says_it_is_incomplete
     assert_eq!(read.status, Some(200));
     assert_eq!(read.body, reply.body);
     assert_eq!(read.error, Some(error));
+}
+
+// Review ce0c9155 B1: the body was bounded and the headers were not. A
+// header byte is kept as a decimal number, so a full body plus about 21 KB
+// of header values made a record over the bound the protected store reads
+// back at: the reply to a swap that may have landed was kept in a form its
+// own reader refused. The capture keeps whole headers up to their bound,
+// says the reply is incomplete, and the record reads back.
+#[tokio::test]
+async fn a_tls_swap_reply_with_oversize_headers_is_kept_within_its_store_bound() {
+    use axum::{Router, response::IntoResponse};
+    let app = Router::new().fallback(|| async {
+        let large = axum::http::HeaderValue::from_str(&"a".repeat(20_000)).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        for name in ["x-one", "x-two", "x-three", "x-four"] {
+            headers.insert(name, large.clone());
+        }
+        (
+            axum::http::StatusCode::OK,
+            headers,
+            vec![b'7'; NATIVE_BODY_LIMIT],
+        )
+            .into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+    let reader = installation::HttpPodReader::with_timeout(
+        reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+        "synthetic-tls-writer".into(),
+        TEST_WAIT,
+    )
+    .unwrap();
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: Default::default(),
+    };
+    let reply = reader
+        .write_at(
+            &observed,
+            &[("tls.next".into(), "synthetic-private-slot".into())],
+            &base,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(reply.status, Some(200), "{:?}", reply.error);
+    let error = reply
+        .error
+        .clone()
+        .expect("headers cut at their bound say the reply is incomplete");
+    assert!(error.contains("incomplete"), "{error}");
+    let large = reply
+        .headers
+        .iter()
+        .filter(|(_, value)| value.len() == 20_000)
+        .count();
+    assert!(
+        (1..4).contains(&large),
+        "whole headers are kept up to the bound, and no further: {large}"
+    );
+    assert!(serde_json::to_vec(&reply.headers).unwrap().len() <= NATIVE_HEADERS_LIMIT);
+    let bytes = serde_json::to_vec(&reply).unwrap();
+    assert!(
+        bytes.len() <= RETAINED_RECORD_LIMIT,
+        "the kept reply must fit the store's read bound: {} > {RETAINED_RECORD_LIMIT}",
+        bytes.len()
+    );
+    let read: NativeReply = serde_json::from_slice(&bytes).expect("the kept reply reads back");
+    assert_eq!(read.headers, reply.headers);
+    assert_eq!(read.error, Some(error));
+}
+
+// The two capture bounds and the store's read bound are three numbers, and
+// the reply a capture can keep is only readable while the first two fit the
+// third. This pins the sum with the largest reply a capture can keep: a
+// full body, headers at their bound, the longest name a pod can have and an
+// error. A retained file can never hand a reader more headers than the
+// capture could have kept, as with the body.
+#[test]
+fn the_largest_kept_reply_fits_the_bound_the_store_reads_it_back_at() {
+    let one = serde_json::to_vec(&vec![("x-largest".to_owned(), vec![255_u8])])
+        .unwrap()
+        .len();
+    // Each further byte of 255 costs four characters, "255,".
+    let headers = vec![(
+        "x-largest".to_owned(),
+        vec![255_u8; 1 + (NATIVE_HEADERS_LIMIT - one) / 4],
+    )];
+    let kept = serde_json::to_vec(&headers).unwrap().len();
+    assert!(kept <= NATIVE_HEADERS_LIMIT && kept + 4 > NATIVE_HEADERS_LIMIT);
+    let largest = NativeReply {
+        target: Target::BrokerPod("p".repeat(253)),
+        status: Some(200),
+        headers,
+        body: vec![255; NATIVE_BODY_LIMIT],
+        error: Some("native headers exceeded their bound; original is incomplete".into()),
+    };
+    let bytes = serde_json::to_vec(&largest).unwrap();
+    assert!(
+        bytes.len() <= RETAINED_RECORD_LIMIT,
+        "{} > {RETAINED_RECORD_LIMIT}",
+        bytes.len()
+    );
+    let read: NativeReply =
+        serde_json::from_slice(&bytes).expect("the largest kept reply reads back");
+    assert_eq!(read.headers, largest.headers);
+
+    let mut over: Value = serde_json::from_slice(&bytes).unwrap();
+    over["headers"][0][1]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(255));
+    assert!(
+        serde_json::from_value::<NativeReply>(over).is_err(),
+        "headers past their bound must refuse on read"
+    );
 }
 
 // Review 0ca84c28 A2: serde reads an absent Option key as None, so a kept
@@ -1571,4 +1725,163 @@ async fn a_native_read_that_outlives_its_wait_records_that_it_timed_out() {
     let error = original.error.unwrap_or_default();
     assert!(error.contains("timed out"), "{error}");
     server.abort();
+}
+
+/// The Pods of a Job, as this cluster lists them (68e53553 S4): asked for by
+/// the Job's uid and no name, and each item untyped, because a list names its
+/// items' type once.
+#[tokio::test]
+async fn a_jobs_pods_are_listed_by_its_own_uid_and_typed_from_their_list() {
+    use axum::{Router, response::IntoResponse};
+    let job = uuid::Uuid::from_u128(41).to_string();
+    let listed = json!({"apiVersion":"v1","kind":"PodList",
+        "metadata":{"resourceVersion":"7"},
+        "items":[{"metadata":{"name":"agent-pod"}},
+            {"kind":"Other","metadata":{"name":"typed-itself"}}]});
+    let raw = serde_json::to_vec(&listed).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, body) = (asked.clone(), raw.clone());
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let line = format!("{} {}", request.method(), request.uri());
+        seen.lock().unwrap().push(line);
+        let body = body.clone();
+        async move { (axum::http::StatusCode::OK, body).into_response() }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+    let reader = installation::HttpPodReader::with_timeout(
+        reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+        "synthetic-observer".into(),
+        TEST_WAIT,
+    )
+    .unwrap();
+
+    // Only a Job's own uid, spelled as the cluster spells it, is asked for.
+    for refused in [
+        String::new(),
+        uuid::Uuid::nil().to_string(),
+        "agent-job".into(),
+        format!("{job}&limit=500"),
+        format!("{{{job}}}"),
+        uuid::Uuid::from_u128(0xabc).to_string().to_uppercase(),
+    ] {
+        let target = Target::ComputePods(refused.clone());
+        assert!(reader.read_at(target, &base).await.is_err(), "{refused}");
+    }
+    assert!(asked.lock().unwrap().is_empty(), "nothing was sent");
+
+    let target = Target::ComputePods(job.clone());
+    let Ok(reply) = reader.read_at(target.clone(), &base).await else {
+        panic!("a Job's uid is asked for");
+    };
+    server.abort();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [format!(
+            "GET /api/v1/namespaces/boss-dev/pods\
+             ?labelSelector=batch.kubernetes.io%2Fcontroller-uid%3D{job}&limit=2"
+        )]
+    );
+    assert_eq!(reply.body, raw, "the reply is kept as it was sent");
+    // A list is no creation: the CREATE journal has nowhere to send it.
+    assert!(target.create_path().is_err());
+
+    // A kept reply reads back and answers the same.
+    let kept = serde_json::to_vec(&reply).unwrap();
+    let reply: NativeReply = serde_json::from_slice(&kept).unwrap();
+    let mut typed = listed.clone();
+    typed["items"][0]["apiVersion"] = json!("v1");
+    typed["items"][0]["kind"] = json!("Pod");
+    // An item that names any type keeps it, for its reader to refuse.
+    assert_eq!(reply.pods_of(&job).ok(), Some(typed));
+
+    let another = uuid::Uuid::from_u128(42).to_string();
+    assert!(reply.pods_of(&another).is_err(), "another Job's Pods");
+    let refuses = |change: &dyn Fn(&mut NativeReply)| {
+        let mut changed = reply.clone();
+        change(&mut changed);
+        changed.pods_of(&job).is_err()
+    };
+    let says = |pointer: &str, value: serde_json::Value| {
+        let mut changed = listed.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        serde_json::to_vec(&changed).unwrap()
+    };
+    assert!(refuses(&|r| r.status = Some(403)), "a refused read");
+    assert!(refuses(&|r| r.error = Some("cut short".into())), "a part");
+    assert!(refuses(&|r| r.body.truncate(40)), "a body cut short");
+    assert!(refuses(&|r| r.target = Target::ComputeJob(job.clone())));
+    assert!(refuses(&|r| r.body = says("/kind", json!("JobList"))));
+    assert!(refuses(&|r| r.body = says("/apiVersion", json!("v2"))));
+    assert!(refuses(&|r| r.body = says("/items", json!(null))));
+}
+
+// A fence is conditional as the swap is and carries no slot (backlog ea577ba0
+// F2), so nothing it sends can change the Secret's data.
+#[tokio::test]
+async fn a_fence_is_one_conditional_patch_that_carries_no_slot() {
+    use axum::response::IntoResponse;
+    let observed = SecretData {
+        uid: uuid::Uuid::new_v4().to_string(),
+        version: "opaque:original-rv".into(),
+        data: [("tls.next".to_owned(), "synthetic-private-slot".to_owned())].into(),
+    };
+    let mark = uuid::Uuid::new_v4();
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = seen.clone();
+        async move {
+            let line = format!("{} {}", request.method(), request.uri().path());
+            let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap();
+            seen.lock().unwrap().push((line, body));
+            (axum::http::StatusCode::CONFLICT, "moved").into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let public = OpenSslIssuer.mint(Utc::now()).await.unwrap().trust;
+    let reader = installation::HttpPodReader::with_timeout(
+        reqwest::Certificate::from_pem(public.as_bytes()).unwrap(),
+        "synthetic-tls-writer".into(),
+        TEST_WAIT,
+    )
+    .unwrap();
+    let reply = reader
+        .fence_at(&observed, mark, &base)
+        .await
+        .expect("a refused fence is an answer");
+    assert_eq!(reply.status, Some(409));
+    // Without an exact uid and version it would be no fence, and a mark that
+    // is always the same would move nothing the second time.
+    for (uid, version, mark) in [
+        ("not-a-uid", observed.version.as_str(), mark),
+        (&observed.uid, "00", mark),
+        (&observed.uid, &observed.version, uuid::Uuid::nil()),
+    ] {
+        let invalid = SecretData {
+            uid: uid.into(),
+            version: version.into(),
+            data: Default::default(),
+        };
+        assert!(reader.fence_at(&invalid, mark, &base).await.is_err());
+    }
+    server.abort();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [(
+            "PATCH /api/v1/namespaces/boss/secrets/boss-managed-cache-server-tls".to_owned(),
+            serde_json::json!({"metadata": {
+                "uid": observed.uid,
+                "resourceVersion": observed.version,
+                "annotations": {"boss.algedonic.dev/swap-fence": mark},
+            }})
+        )]
+    );
 }

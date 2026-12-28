@@ -147,6 +147,14 @@ impl StepMatch {
     /// RELAXED copy of the clause and must not carry a second copy of
     /// the match (CLAUDE.md §9a).
     pub(crate) fn matches(&self, step: &Step) -> bool {
+        self.matches_as(step, step.status)
+    }
+
+    /// Whether the step would satisfy this clause if its status were
+    /// `status`: a flow count asks that of a step at an earlier instant,
+    /// for every station, and a copy of the step to say so took most of the
+    /// read's time (backlog aad6c5db).
+    pub(crate) fn matches_as(&self, step: &Step, status: StepStatus) -> bool {
         if let Some(slug) = &self.slug
             && step.spec_slug.as_deref() != Some(slug.as_str())
         {
@@ -157,7 +165,7 @@ impl StepMatch {
         {
             return false;
         }
-        if !self.status_in.is_empty() && !self.status_in.contains(&step.status) {
+        if !self.status_in.is_empty() && !self.status_in.contains(&status) {
             return false;
         }
         if let Some(assignee) = &self.assignee_id
@@ -417,10 +425,31 @@ pub fn owed(job: &Job, step: &Step) -> Option<Owed> {
     // its consist now, and the review door refuses it (backlog 5ea4b485).
     let review = slug == Some(crate::car::REVIEW_SLUG)
         && !crate::car::is_unheld_preboarding_review(&job.kind, slug, &step.metadata)
-        && crate::car::aboard(&job.kind, &job.metadata).is_none();
+        && crate::car::aboard(&job.kind, &job.metadata).is_none()
+        && !has_current_changes_mark(&step.metadata);
     (job.kind == crate::regions::CAR_KIND
         && (review || slug == Some(crate::car::LANDED_REVIEW_SLUG)))
     .then_some(Owed::Review)
+}
+
+/// The verdict publication door marks the review step after writing the
+/// run (e72a2609). A CHANGES verdict stays with that run after the claim
+/// is returned. The queue and native pull can use the mark for ranking
+/// when its run and full head still match, without reading another
+/// packet or changing who may claim. An older or unbound hold goes
+/// through the existing ranking and dispatch checks.
+fn has_current_changes_mark(review: &Value) -> bool {
+    let mark = &review[crate::detached_verdict::MARK];
+    mark["verdict"] == "changes"
+        && mark["run"]
+            .as_str()
+            .is_some_and(|run| crate::step_release::last_run(review) == Some(run))
+        && review[crate::car::HOLD_SHA]
+            .as_str()
+            .zip(mark["reviewed_sha"].as_str())
+            .is_some_and(|(held, reviewed)| {
+                crate::car_release::reviewed_head_matches(held, reviewed) == Some(true)
+            })
 }
 
 /// AN APPROVED BUNDLE (backlog 5dd77f43, slice 1, David 2026-12-05): the
@@ -589,6 +618,17 @@ pub struct StationQueue {
     pub steps: BTreeMap<String, Vec<Step>>,
 }
 
+impl StationQueue {
+    /// Keep the first `limit` members in the station's own order, and
+    /// their steps. `total` stays the whole count, so a short read is
+    /// never taken for a short queue.
+    pub fn keep_first(&mut self, limit: usize) {
+        self.data.truncate(limit);
+        let kept: BTreeSet<String> = self.data.iter().map(|job| job.id.to_string()).collect();
+        self.steps.retain(|id, _| kept.contains(id));
+    }
+}
+
 /// A tree queue holds current work at its own address or below it
 /// (5a2556fe). Active work takes precedence over ready successors. A
 /// step with no explicit placement stays with its protocol's owner;
@@ -614,20 +654,17 @@ pub fn addressed_here(
 
 /// The address half of station membership, shared by the queue and the
 /// admission transaction. A predicate match needs no pinned protocol.
-pub(crate) fn matches_addresses(
+/// `claimed` gives the stations the packet's steps stand at
+/// ([`crate::station_tree::ClaimPlaces::claimed`]), asked only when no step
+/// is addressed inside: they are the same whichever station asks, so a read
+/// of many stations keeps them.
+pub(crate) fn matches_addresses<'c>(
     inside: &BTreeSet<String>,
-    stations: &[crate::stations::StationSpec],
     protocol: &crate::registry::WorkflowSpec,
-    job: &Job,
     steps: &[Step],
+    claimed: impl FnOnce() -> std::borrow::Cow<'c, [String]>,
 ) -> bool {
-    addressed_here(inside, protocol, steps)
-        || steps.iter().any(|step| {
-            matches!(step.status, StepStatus::Ready | StepStatus::Active)
-                && crate::station_tree::claim_station(stations, Some(protocol), job, step)
-                    .and_then(|row| row.id.as_ref())
-                    .is_some_and(|id| inside.contains(id))
-        })
+    addressed_here(inside, protocol, steps) || claimed().iter().any(|id| inside.contains(id))
 }
 
 /// Whether ONE step's declared address is inside: its `at`, else its
@@ -1393,6 +1430,33 @@ mod tests {
         assert_eq!(owed(&car, &held), Some(Owed::Review), "left behind");
     }
 
+    #[test]
+    fn a_marked_changes_at_the_held_head_does_not_rank_as_an_owed_review() {
+        let run = "23245678-9abc-4def-8123-123456789abc";
+        let judged_head = "a".repeat(40);
+        let moved_head = "b".repeat(40);
+        let car = job(crate::regions::CAR_KIND, Priority::Standard, 1);
+        let mut review = step(crate::car::REVIEW_SLUG, StepStatus::Ready);
+        review.metadata = serde_json::json!({
+            "hold": "trust-boundary car: waits for its review",
+            "hold_sha": judged_head,
+            "released": { "from_run": run },
+            "verdict_marked": {
+                "run": run, "verdict": "changes", "reviewed_sha": judged_head,
+                "at": "2026-12-25T12:00:00Z"
+            }
+        });
+        assert_eq!(owed(&car, &review), None, "standing CHANGES owes repair");
+        review.metadata["hold_sha"] = serde_json::json!(moved_head);
+        assert_eq!(owed(&car, &review), Some(Owed::Review), "repaired head");
+        review.metadata["hold_sha"] = serde_json::json!(judged_head);
+        review.metadata["agent_run"] = serde_json::json!("33245678-9abc-4def-8123-123456789abc");
+        assert_eq!(owed(&car, &review), Some(Owed::Review), "superseded mark");
+        review.metadata["agent_run"] = serde_json::Value::Null;
+        review.metadata["verdict_marked"]["verdict"] = serde_json::json!("release");
+        assert_eq!(owed(&car, &review), Some(Owed::Review), "freed RELEASE");
+    }
+
     /// AN APPROVED BUNDLE IS PULLED BEFORE FRESH WORK OF ITS RANK (backlog
     /// 5dd77f43, slice 1, David 2026-12-05): its parent, the item whose
     /// `bundle` record the approval wrote, drains ahead of older fresh
@@ -1606,6 +1670,13 @@ mod tests {
             !q.steps.contains_key(&outsider_id),
             "a packet the predicate rejected must not leak its steps"
         );
+
+        // A read cut short keeps the steps of the members it lists.
+        let mut cut = q.clone();
+        cut.keep_first(1);
+        assert_eq!((cut.data.len(), cut.steps.len()), (1, 1));
+        cut.keep_first(0);
+        assert_eq!((cut.total, cut.data.len(), cut.steps.len()), (1, 0, 0));
     }
 
     #[test]

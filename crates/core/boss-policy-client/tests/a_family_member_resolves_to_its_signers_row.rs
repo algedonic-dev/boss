@@ -191,3 +191,29 @@ async fn an_exact_row_wins_over_a_family() {
     let got = roles.role_for("rule:borrowed-name").await.unwrap().unwrap();
     assert_eq!(got.actor_id, "agent-example");
 }
+
+/// Who a rule change reaches, as the signer of a `change-a-privilege`
+/// packet reads it (backlog dfe749f9): every registry's rows, and no
+/// person who has left.
+#[test]
+fn the_holders_of_a_role_are_its_rows_and_no_one_who_has_left() {
+    let agents = json!({"data":[
+        {"id":"agent-example","aliases":["example@a.test"],"role":"platform-admin"}
+    ],"total":1});
+    let people = json!([
+        {"id":"emp-a","status":"active","role":"platform-admin"},
+        {"id":"emp-gone","status":"terminated","role":"platform-admin"},
+        {"id":"emp-b","status":"active","role":"bookkeeper"}
+    ]);
+    let roles = RegistryRoles::from_sources(agents, automations(), people).unwrap();
+    assert_eq!(
+        roles.holders("platform-admin").unwrap(),
+        [
+            "agent-example",
+            "automation:dispatcher",
+            "automation:ops-runner",
+            "emp-a"
+        ]
+    );
+    assert!(roles.holders("no-such-role").unwrap().is_empty());
+}

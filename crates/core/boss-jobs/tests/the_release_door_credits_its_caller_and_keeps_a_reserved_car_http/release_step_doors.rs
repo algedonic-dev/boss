@@ -6,15 +6,240 @@
 use super::*;
 use boss_core::job::Step;
 
+#[path = "car_stop_guards.rs"]
+mod car_stop_guards;
+
 const H2: &str = "2222222222222222222222222222222222222222";
 const RELEASER: &str = "emp-releaser";
 const STRANGER: &str = "agent-stranger";
 const REVIEWER: &str = "agent-reviewer";
 
+fn stop_app() -> (Router, Arc<InMemoryJobs>) {
+    let agents = boss_jobs::agents::InMemoryAgents::new().with_agent(STRANGER, [] as [&str; 0]);
+    app_with_stop_actors(Arc::new(agents))
+}
+
+fn app_with_stop_actors(
+    agents: Arc<dyn boss_jobs::agents::AgentsRegistry>,
+) -> (Router, Arc<InMemoryJobs>) {
+    app_with_race_and_roster(
+        Some(agents),
+        Arc::new(std::sync::Mutex::new(None)),
+        Some(Arc::new(StopRoster)),
+    )
+}
+
+struct StopRoster;
+
+#[async_trait::async_trait]
+impl boss_jobs::owner_resolution::RosterLookup for StopRoster {
+    async fn active_holders(&self, _: &str) -> Result<Vec<String>, String> {
+        Ok(vec!["emp-david".into(), RELEASER.into()])
+    }
+
+    async fn is_active_employee(&self, id: &str) -> Result<bool, String> {
+        Ok(matches!(id, "emp-david" | RELEASER))
+    }
+
+    async fn active_platform_owner(&self) -> Result<Option<String>, String> {
+        Ok(Some("emp-david".into()))
+    }
+}
+
+fn lift_stop(stop: &Value) -> Value {
+    json!({"action":"lift", "stop": stop["id"], "reason":"The check has passed"})
+}
+
+async fn car_stop(app: &Router, actor: &str, car: Uuid, body: Value) -> (StatusCode, Value) {
+    car_stop_as(app, &caller(actor), car, body).await
+}
+
+async fn car_stop_as(app: &Router, who: &str, car: Uuid, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/jobs/{car}/operator-stop"))
+                .header("x-boss-user", who)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into()));
+    (status, value)
+}
+
+#[tokio::test]
+async fn car_operator_stop_and_its_lift_keep_the_release() {
+    let (app, jobs) = stop_app();
+    let (car, review) = phased_car(&jobs, 2120, json!({"releaser": RELEASER}), RELEASER).await;
+    assert_eq!(
+        release(&app, &caller(RELEASER), car, ask(review)).await.0,
+        StatusCode::OK,
+    );
+    let before = release_row(&jobs, car).await;
+    let operator = "emp-david";
+    let (status, receipt) = car_stop(
+        &app,
+        operator,
+        car,
+        json!({"action":"place", "reason":"Wait for the operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(Uuid::parse_str(receipt["event_id"].as_str().unwrap()).is_ok());
+    let stop = &receipt["stop"];
+    assert_eq!(stop["by"], operator);
+    assert_eq!(stop["reason"], "Wait for the operator");
+    let car_id = JobId::from_uuid(car);
+    assert_eq!(
+        &jobs.get_job(&car_id).await.unwrap().unwrap().metadata["operator_stop"],
+        stop
+    );
+    assert_eq!(release_row(&jobs, car).await.metadata, before.metadata);
+    let stopped = jobs.get_job(&car_id).await.unwrap().unwrap();
+    let mut packet = json!(stopped);
+    packet["steps"] = json!(jobs.list_steps(&car_id).await.unwrap());
+    assert_eq!(
+        boss_jobs::car_release::boards_on_its_release(&packet, H1).unwrap_err(),
+        "car is stopped by an operator (emp-david): Wait for the operator"
+    );
+
+    let lift = lift_stop(stop);
+    assert_eq!(
+        car_stop(&app, STRANGER, car, lift.clone()).await.0,
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        car_stop(&app, RELEASER, car, lift.clone()).await.0,
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(car_stop(&app, operator, car, lift).await.0, StatusCode::OK);
+    assert!(
+        jobs.get_job(&car_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .get("operator_stop")
+            .is_none()
+    );
+    let lifted = jobs.get_job(&car_id).await.unwrap().unwrap();
+    assert_eq!(
+        lifted.metadata["operator_stop_lifted"],
+        json!({
+            "id": stop["id"], "by": operator, "reason": "Wait for the operator",
+            "lifted_by": operator, "lift_reason": "The check has passed",
+        })
+    );
+    assert_eq!(release_row(&jobs, car).await.metadata, before.metadata);
+}
+
+#[tokio::test]
+async fn car_operator_stop_refuses_legacy_and_collected_cars() {
+    let (app, jobs) = stop_app();
+    let (legacy, _) = held_car(&jobs, 2121, json!({})).await;
+    let place = json!({"action":"place", "reason":"Wait for the operator"});
+    let (status, body) = car_stop(&app, "emp-david", legacy, place.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.as_str().unwrap().contains("boss hold"));
+
+    let (car, review) = phased_car(&jobs, 2122, json!({}), RELEASER).await;
+    assert_eq!(
+        release(&app, &caller(RELEASER), car, ask(review)).await.0,
+        StatusCode::OK
+    );
+    let train = Uuid::from_u128(0xab21);
+    jobs.create_job_at(
+        &job(
+            "pr-train",
+            train,
+            JobStatus::Open,
+            json!({"boarded_jobs":[car]}),
+        ),
+        t(NOW),
+        &[],
+    )
+    .await
+    .unwrap();
+    let (status, body) = car_stop(&app, "emp-david", car, place).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.as_str().unwrap().contains(&train.to_string()));
+    assert!(
+        jobs.get_job(&JobId::from_uuid(car))
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .get("operator_stop")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_older_judged_car_stop_lift_keeps_a_later_stop() {
+    let (app, jobs) = stop_app();
+    let (car, review) = phased_car(&jobs, 2123, json!({}), RELEASER).await;
+    assert_eq!(
+        release(&app, &caller(RELEASER), car, ask(review)).await.0,
+        StatusCode::OK
+    );
+    let operator = "emp-david";
+    let place = json!({"action":"place", "reason":"Wait for the operator"});
+    let (status, first) = car_stop(&app, operator, car, place.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let lift = lift_stop(&first["stop"]);
+    assert_eq!(
+        car_stop(&app, &format!("rule:{RULE}"), car, lift.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        car_stop(&app, operator, car, place.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        car_stop(&app, operator, car, lift.clone()).await.0,
+        StatusCode::OK
+    );
+    let (status, second) = car_stop(&app, operator, car, place).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(first["stop"]["id"], second["stop"]["id"]);
+    assert_eq!(
+        car_stop(&app, operator, car, lift).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        jobs.get_job(&JobId::from_uuid(car))
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata["operator_stop"],
+        second["stop"]
+    );
+}
+
 /// [`held_car`] with its review completed and the hold on a `release` step
 /// held by `holder`. `mark` is merged onto that step.
 async fn phased_car(jobs: &InMemoryJobs, n: u128, mark: Value, holder: &str) -> (Uuid, Uuid) {
-    let (car, run) = held_car(jobs, n, json!({})).await;
+    phased_car_reviewed(jobs, n, json!({}), mark, holder).await
+}
+
+/// [`phased_car`] with `reviewed` merged onto its review step first: a
+/// finished step takes no metadata.
+async fn phased_car_reviewed(
+    jobs: &InMemoryJobs,
+    n: u128,
+    reviewed: Value,
+    mark: Value,
+    holder: &str,
+) -> (Uuid, Uuid) {
+    let (car, run) = held_car(jobs, n, reviewed).await;
     let mut review = review_row(jobs, car).await;
     let mut md = json!({"hold": HOLD, "hold_sha": H1,
                         "eligibility": ["not-latest-editor", "not-the-reviewer"]});
@@ -75,6 +300,7 @@ async fn pending_transfer(jobs: &impl JobsRepository, n: u128) -> (Uuid, Uuid) {
         jobs,
         n,
         json!({"operator_stop": true, "releaser":"emp-david"}),
+        &[],
     )
     .await
 }
@@ -83,8 +309,9 @@ async fn pending_transfer_with_review(
     jobs: &impl JobsRepository,
     n: u128,
     review_metadata: Value,
+    review_sign_offs: &[&str],
 ) -> (Uuid, Uuid) {
-    let (car, run) = held_car_at(jobs, n, review_metadata).await;
+    let (car, run) = held_car_at(jobs, n, review_metadata, review_sign_offs).await;
     let mut release = Step::new(JobId::from_uuid(car), "task", "release", 1);
     release.spec_slug = Some("release".into());
     release.status = StepStatus::Pending;
@@ -204,6 +431,181 @@ async fn assert_transfer_ready_age(
     assert_eq!(age.since.timestamp_micros(), expected.timestamp_micros());
 }
 
+/// F7 of review 047a657c (backlog 74515a2c): the transfer completes
+/// Review, so every step its pinned protocol readies on that completion
+/// is owed the same promotion an ordinary step write gives it. Until this
+/// car the transfer wrote Review and Release alone and left such a step
+/// pending until some later write on the packet happened to run the
+/// readiness pass. The shape tested: a third step, `board`, whose
+/// `ready_when` is `steps.review.done`, beside phased_spec's two.
+#[tokio::test]
+async fn the_transfer_readies_every_step_its_review_completion_readies() {
+    let mut spec = phased_spec();
+    spec.steps.push(boss_jobs::StepSpec {
+        title: "board".into(),
+        kind: "task".into(),
+        ready_when: "steps.review.done".into(),
+        title_template: "board".into(),
+        ..Default::default()
+    });
+    let (app, jobs) = app_with_protocol(spec);
+    let (car, run) = pending_transfer(jobs.as_ref(), 2470).await;
+    let mut board = Step::new(JobId::from_uuid(car), "task", "board", 2);
+    board.spec_slug = Some("board".into());
+    board.status = StepStatus::Pending;
+    jobs.add_step_at(&board, t(NOW), &[]).await.unwrap();
+    assert_eq!(row(&jobs, car, "board").await.status, StepStatus::Pending);
+
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(review_row(&jobs, car).await.status, StepStatus::Completed);
+    assert_eq!(release_row(&jobs, car).await.status, StepStatus::Ready);
+    assert_eq!(row(&jobs, car, "board").await.status, StepStatus::Ready);
+    let board_ready = |jobs: &InMemoryJobs| {
+        jobs.recorded_events()
+            .iter()
+            .filter(|event| {
+                event.kind == "step.ready.task" && event.payload["step_id"] == board.id.to_string()
+            })
+            .count()
+    };
+    assert_eq!(board_ready(&jobs), 1, "board's ready marker is recorded");
+
+    // A settle the first answer lost is run again by a redelivery, the
+    // way a re-sent step write settles (backlog 17bf6f3e): the receipt
+    // replays and the step the completion readies is promoted.
+    let mut lost = row(&jobs, car, "board").await;
+    lost.status = StepStatus::Pending;
+    jobs.update_step_at(&lost, t(NOW), &[]).await.unwrap();
+    let (status, replay) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["receipt"], body["receipt"]);
+    assert_eq!(row(&jobs, car, "board").await.status, StepStatus::Ready);
+    assert_eq!(board_ready(&jobs), 2);
+}
+
+async fn prior_review_blocker(jobs: &impl JobsRepository, car: Uuid, prior: Uuid) {
+    jobs.create_job_at(
+        &job(
+            "agent-run",
+            prior,
+            JobStatus::Closed,
+            json!({"agent": "agent-prior", "packet": car, "step": "review", "review": {
+                "car": car, "branch": "feat/old-name", "reviewed_sha": H2,
+                "verdict": "changes", "at": "2026-10-18T10:00:00Z",
+                "findings_protocol": "carry-blockers-v1", "findings_items": [{
+                    "id": "F1", "severity": "blocking", "claim": "Keep the earlier brake",
+                    "reproduce": "Read the held review"
+                }]
+            }}),
+        ),
+        t(NOW),
+        &[],
+    )
+    .await
+    .unwrap();
+}
+
+async fn answer_prior(jobs: &impl JobsRepository, run: Uuid, prior: Uuid) {
+    let mut candidate = jobs.get_job(&JobId::from_uuid(run)).await.unwrap().unwrap();
+    candidate.metadata["review"]["findings_prior"] = json!([{
+        "review_run": prior, "id": "F1", "status": "resolved", "note": "Checked the held review"
+    }]);
+    jobs.update_job_at(&candidate, candidate.status, t(NOW), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_station_carries_prior_blockers_before_transferring_review() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer(jobs.as_ref(), 2460).await;
+    let prior = Uuid::from_u128(0x7ca0);
+    prior_review_blocker(jobs.as_ref(), car, prior).await;
+    let review = review_row(&jobs, car).await;
+    let release = release_row(&jobs, car).await;
+    let events = jobs.recorded_events().len();
+    let actor = format!("rule:{RULE}");
+
+    let (status, body) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.as_str().unwrap().contains(&prior.to_string()),
+        "{body}"
+    );
+    assert!(body.as_str().unwrap().contains("F1"), "{body}");
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, release);
+    assert_eq!(jobs.recorded_events().len(), events);
+
+    answer_prior(jobs.as_ref(), run, prior).await;
+    let (status, body) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(review_row(&jobs, car).await.status, StepStatus::Completed);
+    assert_eq!(release_row(&jobs, car).await.status, StepStatus::Ready);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_transfer_judges_the_original_verdict_over_its_projection() {
+    let db = boss_testing::TestDb::new().await;
+    let jobs = Arc::new(boss_jobs::postgres::PgJobs::new(db.pool.clone()));
+    let app = postgres_transfer_app(jobs.clone());
+    let (car, run) = pending_transfer(jobs.as_ref(), 2461).await;
+    let prior = Uuid::from_u128(0x7ca1);
+    prior_review_blocker(jobs.as_ref(), car, prior).await;
+    let prior_id = JobId::from_uuid(prior);
+    let mut prior_row = jobs.get_job(&prior_id).await.unwrap().unwrap();
+    let mut building = Step::new(prior_id, "task", "Building", 0);
+    building.spec_slug = Some("building".into());
+    building.status = StepStatus::Active;
+    jobs.add_step_at(&building, t(NOW), &[]).await.unwrap();
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("fixture-prior-verdict"),
+    )
+    .with_timestamp("2026-10-18T10:00:00Z".parse().unwrap());
+    let original = jobs
+        .record_step_metadata_at(
+            &building.id,
+            boss_jobs::car_release::ORIGINAL_VERDICT_KEY,
+            &prior_row.metadata["review"],
+            &stamp,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        original,
+        boss_jobs::first_record::FirstRecordResult::Recorded(_)
+    ));
+    prior_row.metadata["review"]
+        .as_object_mut()
+        .unwrap()
+        .remove("findings_items");
+    jobs.update_job_at(&prior_row, prior_row.status, t(NOW), &[])
+        .await
+        .unwrap();
+    let car_id = JobId::from_uuid(car);
+    let before = jobs.list_steps(&car_id).await.unwrap();
+    let actor = format!("rule:{RULE}");
+
+    let (status, body) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.as_str().unwrap().contains(&prior.to_string()),
+        "{body}"
+    );
+    assert!(body.as_str().unwrap().contains("F1"), "{body}");
+    assert_eq!(jobs.list_steps(&car_id).await.unwrap(), before);
+
+    answer_prior(jobs.as_ref(), run, prior).await;
+    let (status, body) = transfer(&app, car, run, &actor, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = jobs.list_steps(&car_id).await.unwrap();
+    assert_eq!(after[0].status, StepStatus::Completed);
+    assert_eq!(after[1].status, StepStatus::Ready);
+}
+
 #[tokio::test]
 async fn a_new_head_hold_stop_or_reservation_changes_the_station_judgment() {
     for patch in [
@@ -275,8 +677,65 @@ async fn an_unwritable_release_keeps_review_and_its_events_untouched() {
     assert_eq!(jobs.recorded_events().len(), events);
 }
 
+#[tokio::test]
+async fn review_transfer_preserves_a_review_with_owed_sign_off() {
+    let (app, jobs) = app();
+    let (car, run) =
+        pending_transfer_with_review(jobs.as_ref(), 2457, json!({}), &["platform-admin"]).await;
+    let review = review_row(&jobs, car).await;
+    assert_eq!(review.sign_offs_required, ["platform-admin"]);
+    let release = release_row(&jobs, car).await;
+    let events = jobs.recorded_events().len();
+
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains("additional completion authority"),
+        "{body}"
+    );
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, release);
+    assert_eq!(jobs.recorded_events().len(), events);
+}
+
+#[tokio::test]
+async fn review_transfer_preserves_both_phases_during_recovery_hold() {
+    let (app, jobs) = app();
+    let (car, run) = pending_transfer(jobs.as_ref(), 2458).await;
+    let mut packet = jobs.get_job(&JobId::from_uuid(car)).await.unwrap().unwrap();
+    packet.metadata["held_days"] = json!(1);
+    packet.metadata["recovered_at"] = json!(Utc::now().to_rfc3339());
+    jobs.update_job_at(&packet, packet.status, t(NOW), &[])
+        .await
+        .unwrap();
+    let review = review_row(&jobs, car).await;
+    let release = release_row(&jobs, car).await;
+    let events = jobs.recorded_events().len();
+
+    let (status, body) = transfer(&app, car, run, &format!("rule:{RULE}"), true).await;
+
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.to_string().contains("recovery window runs until"),
+        "{body}"
+    );
+    assert_eq!(review_row(&jobs, car).await, review);
+    assert_eq!(release_row(&jobs, car).await, release);
+    assert_eq!(jobs.recorded_events().len(), events);
+}
+
 #[cfg(feature = "postgres")]
 fn postgres_transfer_app(jobs: Arc<boss_jobs::postgres::PgJobs>) -> Router {
+    postgres_app(jobs, no_aliases(), None)
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_app(
+    jobs: Arc<boss_jobs::postgres::PgJobs>,
+    agents: Arc<dyn boss_jobs::agents::AgentsRegistry>,
+    roster: Option<Arc<dyn boss_jobs::owner_resolution::RosterLookup>>,
+) -> Router {
     let kinds = Arc::new(boss_jobs::InMemoryWorkflows::for_fixture());
     let mut spec = phased_spec();
     spec.steps[1].ready_when = "steps.review.done".into();
@@ -293,7 +752,8 @@ fn postgres_transfer_app(jobs: Arc<boss_jobs::postgres::PgJobs>) -> Router {
     let bus = RecordingEventBus::new();
     router(JobsApiState {
         kind_registry: Some(kinds),
-        agents: Some(no_aliases()),
+        agents: Some(agents),
+        roster,
         ..JobsApiState::minimal(
             jobs.clone(),
             bus.clone(),
@@ -361,6 +821,7 @@ async fn a_review_with_unreadable_resource_claim_does_not_transfer() {
         jobs.as_ref(),
         2455,
         json!({ (boss_jobs::flow_resources::TOKEN_KEY): {} }),
+        &[],
     )
     .await;
     let review = review_row(&jobs, car).await;

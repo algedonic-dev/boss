@@ -142,6 +142,21 @@ pub enum NoEvidence {
     Unproved(#[from] OwnershipError),
 }
 
+impl NoEvidence {
+    /// Whether this observer failed to read what it needed, rather than read
+    /// it and find nothing proved. The first is a fault here and says nothing
+    /// about the root (review 33812434 A2).
+    pub fn is_unread(&self) -> bool {
+        match self {
+            Self::LaunchMissing(_)
+            | Self::LaunchUnreadable(_)
+            | Self::OtherLaunch(_)
+            | Self::Unreadable(_) => true,
+            Self::Absent | Self::AnotherPod | Self::RanAfterStop | Self::Unproved(_) => false,
+        }
+    }
+}
+
 /// What one cycle came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleOutcome {

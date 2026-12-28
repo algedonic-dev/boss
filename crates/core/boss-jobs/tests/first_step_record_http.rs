@@ -515,9 +515,9 @@ async fn a_repin_planned_before_the_first_claim_cannot_erase_its_mark() {
             changed: vec!["title".into()],
             kept: vec![],
             unskipped: false,
-            read: Some(read),
         }],
         inserted: vec![],
+        read: [(step.id, read)].into(),
     };
 
     // The run's FIRST claim lands between the convert's read and its write.

@@ -11,6 +11,7 @@ const CACHE_LIMIT: usize = 256 * 1024;
 const STATE_LIMIT: usize = 32 * 1024;
 
 pub(crate) mod publication;
+mod selection;
 
 /// Supported account/format verification stays inside the private broker;
 /// private provider output must never become a diagnostic. No native verifier
@@ -541,10 +542,11 @@ impl<V: PrivateVerifier + 'static> FileStore<V> {
             self.owner,
             CACHE_LIMIT,
         )?;
+        // Read whole, and not what was collected: that is no failed read.
         if bytes.len() as u64 != witness.bytes
             || crate::launch_controller::hash(&bytes) != witness.sha256
         {
-            return Err(CacheError::Unavailable);
+            return Err(CacheError::Conflict);
         }
         Ok(bytes)
     }
@@ -581,8 +583,7 @@ impl<V: PrivateVerifier + 'static> Store for FileStore<V> {
             return Ok(true);
         }
         if let State::Ready(installed) = expected {
-            let original = read_private(&self.root, "installed.auth", self.owner, CACHE_LIMIT)?;
-            self.verifier.verify(&original, &installed.principal)?;
+            self.check_selected(installed)?;
         }
         let raw = serde_json::to_vec(next).map_err(|_| CacheError::InvalidBinding)?;
         if raw.len() > STATE_LIMIT {
@@ -689,23 +690,9 @@ mod tests {
         let root = boss_testing::scratch_dir("managed-cache-durable");
         // mode-bits-ok: private fixture directory traversal, never an executable file
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store =
+        let mut store =
             FileStore::open(&root, rustix::process::geteuid().as_raw(), FixtureVerifier).unwrap();
-        let initial = State::Ready(super::super::Installed::from_binding(&binding).unwrap());
-        retain_once(
-            &store.root,
-            "state.json",
-            &serde_json::to_vec(&initial).unwrap(),
-            store.owner,
-        )
-        .unwrap();
-        retain_once(
-            &store.root,
-            "installed.auth",
-            b"synthetic private cache",
-            store.owner,
-        )
-        .unwrap();
+        store.plant(&binding, b"synthetic private cache");
         (root, store)
     }
     fn collected(store: &mut FileStore<FixtureVerifier>) -> Lease {
@@ -739,6 +726,31 @@ mod tests {
             workspace_retained: true,
             observations: vec![],
         }
+    }
+
+    /// Ready metadata beside some login bytes says nothing about who enrolled
+    /// them. Such a store is an unknown installation, so it stays unavailable
+    /// (68e53553 acceptance 1).
+    #[test]
+    fn a_login_without_its_enrollment_record_is_never_leased() {
+        let (prepared, binding, _, _) = super::super::tests::fixture();
+        let root = boss_testing::scratch_dir("managed-cache-unknown-installation");
+        // mode-bits-ok: private fixture directory traversal, never an executable file
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store =
+            FileStore::open(&root, rustix::process::geteuid().as_raw(), FixtureVerifier).unwrap();
+        let ready = State::Ready(super::super::Installed::from_binding(&binding).unwrap());
+        for (name, bytes) in [
+            ("state.json", serde_json::to_vec(&ready).unwrap()),
+            ("installed.auth", b"synthetic private cache".to_vec()),
+        ] {
+            retain_once(&store.root, name, &bytes, store.owner).unwrap();
+        }
+        assert!(
+            super::super::acquire(&prepared, &binding, uuid::Uuid::new_v4(), &mut store).is_err(),
+            "a login nobody is recorded as enrolling was leased"
+        );
+        assert_eq!(store.state().unwrap(), ready);
     }
 
     #[test]
@@ -797,10 +809,15 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
     }
+    /// The files a publication wrote. The first login has a generation file
+    /// too, and an install wrote that one.
     fn published_names(root: &Path) -> Vec<String> {
+        let (_, binding, _, _) = super::super::tests::fixture();
+        let first = format!("generation-{}.auth", binding.storage_generation);
         names(root)
             .into_iter()
             .filter(|n| n.starts_with("publication-") || n.starts_with("generation-"))
+            .filter(|n| *n != first)
             .collect()
     }
 
@@ -935,6 +952,266 @@ mod tests {
         let mut store = store.with_verifier(ReplacementVerifier);
         assert_eq!(store.publish(&lease), Err(CacheError::InvalidBinding));
         assert_eq!(published_names(&root), Vec::<String>::new());
+    }
+
+    use publication::{Receipt, Standing, Withheld};
+    /// A store that collected a login, and the publication's four files in
+    /// the order they are written.
+    fn collected_store() -> (
+        std::path::PathBuf,
+        FileStore<FixtureVerifier>,
+        Lease,
+        [(&'static str, std::path::PathBuf); 4],
+    ) {
+        let (root, mut store) = seeded();
+        let lease = collected(&mut store);
+        super::super::finish(&lease, &terminal(), &mut store).unwrap();
+        let nonce = lease.nonce;
+        let parts = [
+            ("intent", format!("publication-{nonce}.json")),
+            ("login", format!("generation-{nonce}.auth")),
+            ("effect", format!("publication-{nonce}-effect.json")),
+            ("receipt", format!("publication-{nonce}-receipt.json")),
+        ]
+        .map(|(part, name)| (part, root.join(name)));
+        (root, store, lease, parts)
+    }
+    fn whole_store(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        names(root)
+            .into_iter()
+            .map(|name| (name.clone(), std::fs::read(root.join(name)).unwrap()))
+            .collect()
+    }
+
+    /// Stopped between any two writes, the disk says which was the last, a
+    /// later broker reads the same, and only the whole of it is a publication.
+    /// The verifier's word then finishes it to the bytes it would have had.
+    #[test]
+    fn a_publication_stopped_between_writes_is_named_and_then_finished() {
+        let (root, mut store, lease, parts) = collected_store();
+        assert_eq!(store.standing(&lease), Ok(Standing::Nothing));
+        let held = store.state().unwrap();
+        let receipt = store.publish_collected(&lease).unwrap();
+        assert_eq!(store.standing(&lease), Ok(Standing::Whole(receipt.clone())));
+        let whole = whole_store(&root);
+        assert_eq!(store.publish_collected(&lease), Ok(receipt.clone()));
+        assert_eq!(whole_store(&root), whole, "publishing twice wrote");
+        drop(store);
+        for written in 0..parts.len() {
+            for (_, path) in &parts[written..] {
+                std::fs::remove_file(path).unwrap();
+            }
+            let left = whole_store(&root);
+            let store = FileStore::open(&root, owner(), AwaitingVerification).unwrap();
+            let stands = match written {
+                0 => Standing::Nothing,
+                _ => Standing::Part(parts[written - 1].0),
+            };
+            assert_eq!(store.standing(&lease), Ok(stands), "{written} written");
+            // A broker that restarted holds no proof, and adds nothing.
+            let mut store = store;
+            assert_eq!(
+                store.publish_collected(&lease),
+                Err(Withheld::Unverified),
+                "{written} written"
+            );
+            assert_eq!(whole_store(&root), left, "{written} written");
+            assert_eq!(store.state().unwrap(), held);
+            let mut store = store.with_verifier(FixtureVerifier);
+            assert_eq!(store.publish_collected(&lease), Ok(receipt.clone()));
+            assert_eq!(whole_store(&root), whole, "{written} written");
+        }
+        // Whole, it is answered to that broker too: it reports a past effect.
+        let mut store = FileStore::open(&root, owner(), AwaitingVerification).unwrap();
+        assert_eq!(store.publish_collected(&lease), Ok(receipt));
+        assert_eq!(whole_store(&root), whole);
+    }
+
+    /// Stopped inside a write, or changed since, a part is not the one this
+    /// login has. It is named, never read as whole and never written over.
+    #[test]
+    fn a_part_cut_short_or_lost_is_named_and_left_as_found() {
+        let (root, mut store, lease, parts) = collected_store();
+        store.publish_collected(&lease).unwrap();
+        let whole = whole_store(&root);
+        for (index, (part, path)) in parts.iter().enumerate() {
+            let bytes = std::fs::read(path).unwrap();
+            for cut in [0, bytes.len() / 2, bytes.len() - 1] {
+                // The crash: this part begun, and no later one there.
+                for (_, later) in &parts[index + 1..] {
+                    std::fs::remove_file(later).unwrap();
+                }
+                std::fs::write(path, &bytes[..cut]).unwrap();
+                let left = whole_store(&root);
+                assert_eq!(
+                    store.standing(&lease),
+                    Ok(Standing::Broken(part)),
+                    "{part} cut to {cut}"
+                );
+                assert_eq!(
+                    store.publish_collected(&lease),
+                    Err(Withheld::Disagrees(part)),
+                    "{part} cut to {cut}"
+                );
+                assert_eq!(whole_store(&root), left, "{part} cut to {cut}");
+                std::fs::remove_file(path).unwrap();
+                store.publish_collected(&lease).unwrap();
+                assert_eq!(whole_store(&root), whole);
+            }
+            if index + 1 < parts.len() {
+                std::fs::remove_file(path).unwrap();
+                let left = whole_store(&root);
+                assert_eq!(
+                    store.publish_collected(&lease),
+                    Err(Withheld::Disagrees(part)),
+                    "{part} lost beneath its receipt"
+                );
+                // Without the receipt it is still not a part of a publication
+                // to go on with: a later one is there.
+                std::fs::remove_file(&parts[3].1).unwrap();
+                let stands = match *part {
+                    "effect" => Standing::Part("login"),
+                    lost => Standing::Broken(lost),
+                };
+                assert_eq!(store.standing(&lease), Ok(stands), "{part} lost");
+                for (name, bytes) in &left {
+                    std::fs::write(root.join(name), bytes).unwrap();
+                }
+                // mode-bits-ok: private publication files, never executable
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::write(path, &bytes).unwrap();
+                for restored in [path, &parts[3].1] {
+                    std::fs::set_permissions(restored, private.clone()).unwrap();
+                }
+                store.publish_collected(&lease).unwrap();
+                assert_eq!(whole_store(&root), whole);
+            }
+        }
+        // There and not readable is neither lost nor changed.
+        for (part, path) in &parts {
+            let open = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(path, open).unwrap();
+            assert_eq!(store.standing(&lease), Err(Withheld::Unread), "{part}");
+            assert_eq!(
+                store.publish_collected(&lease),
+                Err(Withheld::Unread),
+                "{part}"
+            );
+            // mode-bits-ok: a private publication file, never executable
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// Vouches for the login, and before its second answer does `act` to the
+    /// store: something going wrong once the publication has begun.
+    struct Interrupted<F: FnMut() + Send> {
+        asked: usize,
+        act: F,
+    }
+    impl<F: FnMut() + Send> PrivateVerifier for Interrupted<F> {
+        fn verify(&mut self, bytes: &[u8], _: &str) -> Result<Vec<u8>, CacheError> {
+            self.asked += 1;
+            if self.asked == 2 {
+                (self.act)();
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+    /// A failure after the writes began says how far they got, or that it
+    /// cannot be read.
+    #[test]
+    fn a_publication_that_fails_part_way_says_where_it_stopped() {
+        let (_, store, lease, parts) = collected_store();
+        let effect = parts[2].1.clone();
+        let mut store = store.with_verifier(Interrupted {
+            asked: 0,
+            act: move || {
+                std::fs::write(&effect, b"another effect").unwrap();
+                // mode-bits-ok: a private publication file, never executable
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&effect, private).unwrap();
+            },
+        });
+        assert_eq!(
+            store.publish_collected(&lease),
+            Err(Withheld::Stopped(Some(Box::new(Standing::Broken(
+                "effect"
+            )))))
+        );
+        assert!(parts[1].1.exists() && !parts[3].1.exists());
+
+        let (root, store, lease, parts) = collected_store();
+        let lock = root.join("lease.lock");
+        let mut store = store.with_verifier(Interrupted {
+            asked: 0,
+            act: move || std::fs::remove_file(&lock).unwrap(),
+        });
+        assert_eq!(
+            store.publish_collected(&lease),
+            Err(Withheld::Stopped(None))
+        );
+        assert!(parts.iter().all(|(_, path)| !path.exists()));
+    }
+
+    /// What was collected, changed since, is not a collection to publish. One
+    /// that cannot be read is not called changed.
+    #[test]
+    fn a_changed_collection_is_not_an_unreadable_one() {
+        let (root, mut store, lease, _) = collected_store();
+        let login = root.join(format!("collected-{}.auth", lease.nonce));
+        std::fs::write(&login, b"synthetic private changed cache").unwrap();
+        let left = whole_store(&root);
+        for answer in [
+            store.publish_collected(&lease).err(),
+            store.standing(&lease).err(),
+        ] {
+            assert_eq!(answer, Some(Withheld::Disagrees("collection")));
+        }
+        assert_eq!(whole_store(&root), left);
+        std::fs::remove_file(&login).unwrap();
+        for answer in [
+            store.publish_collected(&lease).err(),
+            store.standing(&lease).err(),
+        ] {
+            assert_eq!(answer, Some(Withheld::Unread));
+        }
+    }
+
+    /// The state says whether there is anything to publish, and a locked
+    /// login is told from one still out. Only a sign-in unlocks one.
+    #[test]
+    fn only_a_collected_state_has_a_login_to_publish() {
+        let (root, store, lease, _) = collected_store();
+        assert_eq!(store.collected(), Ok(lease.clone()));
+        let state = root.join("state.json");
+        let ready = State::Ready(lease.installed.clone());
+        for (held, answer) in [
+            (ready, Withheld::NotCollected),
+            (State::Leased(lease.clone()), Withheld::NotCollected),
+            (State::Quarantined(lease), Withheld::Quarantined),
+        ] {
+            std::fs::write(&state, serde_json::to_vec(&held).unwrap()).unwrap();
+            assert_eq!(store.collected(), Err(answer));
+            assert_eq!(store.state().unwrap(), held);
+        }
+        std::fs::write(&state, b"{").unwrap();
+        assert_eq!(store.collected(), Err(Withheld::Unread));
+    }
+    fn owner() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+    /// No answer of a publication carries a byte of the login.
+    #[test]
+    fn a_publication_answer_and_its_records_hold_no_login() {
+        let (_, mut store, lease, parts) = collected_store();
+        let receipt: Receipt = store.publish_collected(&lease).unwrap();
+        let mut said = format!("{:?}", Standing::Whole(receipt));
+        for (part, path) in &parts {
+            if *part != "login" {
+                said += &std::fs::read_to_string(path).unwrap();
+            }
+        }
+        assert!(!said.contains("synthetic private cache"));
     }
 
     struct ReplacementVerifier;
@@ -1125,7 +1402,8 @@ mod tests {
         let (mut expected, provider, bytes) = super::super::verification::tests::provider_fixture();
         let (store, lease) = stopped_with(&mut expected, &bytes);
         let note = serde_json::json!({"schema":1});
-        retain_once(&store.root, "installed.auth", &bytes, store.owner).unwrap();
+        let first = || Place::Installed(Id::parse("first").unwrap());
+        retain_once(&store.root, &first().file(), &bytes, store.owner).unwrap();
         for phase in ["authorize", "before", "after"] {
             store.retain_upload_guard(&lease, phase, &note).unwrap();
         }
@@ -1164,7 +1442,7 @@ mod tests {
             .collect();
         let n = lease.nonce;
         let places = [
-            Place::Installed(Id::parse("first").unwrap()),
+            first(),
             Place::Uploaded(n),
             Place::RenewalInput(n),
             Place::RefreshResponse(n),

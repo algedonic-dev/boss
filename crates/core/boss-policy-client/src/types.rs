@@ -226,6 +226,16 @@ impl Resource {
         Self::new("pool")
     }
 
+    /// Four fields of each active pool and nothing else: its name, the
+    /// active version, its status and the models it lists, which is what
+    /// a recorded car probe needs (backlog 32258e45, design 5c5a76a2).
+    /// Read on [`Resource::pool`] opens the whole rows, billing included,
+    /// and every pool's history. Not shipped and in no default rule: a
+    /// person grants one named reader a user override.
+    pub fn pool_active() -> Self {
+        Self::new("pool-active")
+    }
+
     /// Writing the SubjectKind registry — today its one write, a kind's
     /// metadata merge, which is Update (backlog abc2e9d5, 2026-09-28:
     /// until then the registry had no write door, so a migration UPDATE

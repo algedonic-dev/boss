@@ -4,6 +4,21 @@
 # Signs as audit-readonly today: boss_core::roles::PROBE_READER_ACTOR,
 # through reader_header; every machine gate writes this id over a caller
 # presenting the probe-reader credential (design b35c22b4).
+#
+# ONE GRANT PAST THE ROLE (backlog 32258e45; design 5c5a76a2 Q1, David
+# 2026-11-26): Read on `pool-active`, for which GET /api/pools answers each
+# active pool's name, version, status and models and nothing else, so a
+# probe about a pool can judge which version is live and what it lists.
+# Not `pool`, whose Read opens the whole rows, billing included, and every
+# pool's history; and not a rule for `audit-readonly`, which the auditor,
+# an audit-opted guest and the other machine readers carry.
+# It is a user override, so no converge writes it, and no default rule
+# holds it. A person makes it, as an act of its own (the change-a-privilege
+# protocol, item dfe749f9, once that is live); the policy door it reaches
+# is POST /api/policy/user-overrides, and DELETE
+# /api/policy/user-overrides/{id} takes it back. pools_http.rs reads the
+# request off this line and judges the doors with it.
+#   {"override":{"id":"probe-reader-reads-active-pool-membership","user_id":"automation:run-car-probe-reader","resource":"pool-active","action":"read","scope":"all","reason":"A recorded car probe reads which version of each pool is active and the models it lists, nothing else of the row and no history (design 5c5a76a2 Q1, backlog 32258e45)","expires_at":null}}
 
 [[automation]]
 id = "automation:run-car-probe-reader"

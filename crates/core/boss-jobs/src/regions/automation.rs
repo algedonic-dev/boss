@@ -162,8 +162,15 @@ impl Exit {
 /// Read off the walks that draw the rails, so the reading and the rails
 /// cannot disagree about which crossings leave a region. A declared
 /// hand-off names no step.
+///
+/// ONE CROSSING, ONE EXIT. A step that moves the packet out by itself has
+/// done so before any terminal it is conjoined in closes, so that closing
+/// is not a second exit from here: a proven car stands in marshalling
+/// while it owes its landed review (backlog c7b94734), and leaves the map
+/// from there.
 pub fn completion_exits(map: &crate::routes::RouteMap, region: &str) -> BTreeSet<Exit> {
-    map.routes
+    let exits: BTreeSet<Exit> = map
+        .routes
         .iter()
         .filter(|r| r.from.as_deref() == Some(region) && r.to.as_deref() != Some(region))
         .flat_map(|r| &r.sources)
@@ -179,6 +186,11 @@ pub fn completion_exits(map: &crate::routes::RouteMap, region: &str) -> BTreeSet
             }),
             _ => None,
         })
+        .collect();
+    exits
+        .iter()
+        .filter(|e| e.closes.is_none() || !exits.contains(&Exit::by(&e.workflow, &e.step)))
+        .cloned()
         .collect()
 }
 
@@ -381,9 +393,9 @@ mod tests {
     }
 
     /// THE STEPS WHOSE COMPLETION LEAVES A REGION, on the tree's own
-    /// walks: a completion counts, and so does one that closed the
-    /// packet (named by the step that closed it, with the terminal it
-    /// closed on); a marker, a job key and an aged-out window name no one.
+    /// walks: a completion counts, once, and the terminal that closes on
+    /// it is no second exit; a marker, a job key and an aged-out window
+    /// name no one.
     #[test]
     fn a_regions_completion_exits_are_the_steps_its_crossings_complete() {
         let map = tree_routes();
@@ -392,9 +404,15 @@ mod tests {
             ..Exit::by(k, s)
         };
         let gates = completion_exits(&map, "gates");
+        for verdict in ["green", "refused", "withdrawn"] {
+            assert!(
+                gates.contains(&closes("gate-run", "record-verdict", verdict)),
+                "a verdict leaves the gates by the terminal it closes on: {verdict}: {gates:?}"
+            );
+        }
         assert!(
-            gates.contains(&closes("gate-run", "record-verdict", "green")),
-            "{gates:?}"
+            !gates.contains(&Exit::by("gate-run", "record-verdict")),
+            "no verdict leaves a gate-run open (backlog bcb56bcd): {gates:?}"
         );
         assert!(gates.contains(&Exit::by("pr-train", "merged")), "{gates:?}");
         assert!(
@@ -411,11 +429,11 @@ mod tests {
                 .any(|e| e.workflow == "ship-a-change" && e.step == "review"),
             "a marker moves nobody: {dock:?}"
         );
-        assert!(completion_exits(&map, "shed").contains(&closes(
-            "ship-a-change",
-            "proven",
-            "merged"
-        )));
+        let shed = completion_exits(&map, "shed");
+        assert!(
+            shed.contains(&Exit::by("ship-a-change", "proven")),
+            "{shed:?}"
+        );
         assert!(
             completion_exits(&map, "garage").is_empty(),
             "the garage is left by markers only"
@@ -544,23 +562,20 @@ mod tests {
         (car, steps)
     }
 
-    /// A CONJUNCTIVE TERMINAL'S EXIT IS THE ACT OF WHICHEVER STEP IT
-    /// CONJOINS COMPLETED LAST (backlog 8bc32104). ship-a-change's
-    /// `merged` is ready when `steps.proven.done AND
-    /// (steps.landed-review.done OR …)`, and the tree's walk names the
-    /// shed's crossing `closed, after proven completed` — one order the
-    /// walk tried, not the order the packet lived. Measured 2026-11-13 on
-    /// the last 60 closed cars: 13 had `proven` completed by
-    /// automation:ops-runner hours before an agent's `landed-review`, and
-    /// `merged` closed in that second (d1e01362: proven 03:02:02 by
-    /// ops-runner, landed-review 11:06:51 by agent-codex, merged 11:06:52
-    /// by the marker rule), while the live shed read `machine-moved 100% ·
-    /// 0 hand-moved/day`. Where `proven` IS last the machine moved it; a
-    /// car whose `merged` has not closed has not left the shed at all.
+    /// A CAR LEAVES THE SHED WHEN IT IS PROVEN, whoever completes its
+    /// landed review and whenever. ship-a-change's `merged` waits for both
+    /// (`steps.proven.done AND (steps.landed-review.done OR …)`), and until
+    /// backlog c7b94734 the walk stood a proven car that owed its review
+    /// nowhere, so the shed's exit was read off `merged` and credited to
+    /// the later of the two (backlog 8bc32104: 13 of 60 closed cars were
+    /// proven by automation:ops-runner hours before an agent's review).
+    /// The live partition stands that car in marshalling, 15 times on
+    /// 2026-12-27, so the proof is the shed's exit and the review closes
+    /// the car from marshalling.
     #[test]
-    fn a_conjunctive_terminal_is_credited_to_the_step_that_completed_last() {
+    fn a_proven_car_left_the_shed_by_its_proof_and_marshalling_by_its_review() {
         let shed = completion_exits(&tree_routes(), "shed");
-        // The measured case: the agent's landed-review closed it.
+        // The measured case: proven first, closed by the agent's review.
         let reviewed_last = car(
             &[
                 ("review", "2026-09-19T00:30:00Z", "agent-claude"),
@@ -588,8 +603,8 @@ mod tests {
             ],
             &[],
         );
-        // Proven, still waiting on its landed-review: still in the shed.
-        let still_in_the_shed = car(
+        // Proven, still owing its landed-review: it stands in marshalling.
+        let owes_its_review = car(
             &[
                 ("review", "2026-09-19T01:00:00Z", "agent-claude"),
                 ("proven", "2026-09-19T06:00:00Z", "automation:ops-runner"),
@@ -600,16 +615,32 @@ mod tests {
             ],
         );
         let w = Windows::of(t(NOW), 24);
-        let rows = [&reviewed_last, &proven_last, &still_in_the_shed];
+        let rows = [&reviewed_last, &proven_last, &owes_its_review];
         assert_eq!(
             moved_by(&shed, &rows, &w),
             MovedBy {
-                machine: 1,
-                agent: 1,
+                machine: 3,
+                agent: 0,
                 human: 0,
                 unknown: 0
             },
             "exits read: {shed:?}"
+        );
+        // From marshalling the terminal closes it, credited to the step
+        // behind it that completed last: the agent's review.
+        let closing: BTreeSet<Exit> = completion_exits(&tree_routes(), "marshalling")
+            .into_iter()
+            .filter(|e| e.workflow == "ship-a-change" && e.closes.as_deref() == Some("merged"))
+            .collect();
+        assert_eq!(
+            moved_by(&closing, &[&reviewed_last], &w),
+            MovedBy {
+                machine: 0,
+                agent: 1,
+                human: 0,
+                unknown: 0
+            },
+            "exits read: {closing:?}"
         );
     }
 

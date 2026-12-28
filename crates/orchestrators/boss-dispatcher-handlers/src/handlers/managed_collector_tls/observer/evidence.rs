@@ -11,6 +11,19 @@ mod retirement;
 /// than the capture that wrote it could have kept (68e53553).
 pub(crate) const NATIVE_BODY_LIMIT: usize = 128 * 1024;
 
+/// The most of a native reply's header list a capture keeps, measured as
+/// the JSON the retained record holds it in. A header byte is written as a
+/// decimal number, up to four characters, so the headers, not the body,
+/// decided whether a reply fit its store: a full body plus about 21 KB of
+/// header values made a record its own reader refused (review ce0c9155 B1,
+/// 68e53553). With this bound and the body's, the largest reply a capture
+/// keeps fits RETAINED_RECORD_LIMIT; a test pins that sum.
+pub(crate) const NATIVE_HEADERS_LIMIT: usize = 64 * 1024;
+
+/// The most a retained observation file may hold when the protected store
+/// reads it back.
+pub(crate) const RETAINED_RECORD_LIMIT: usize = 256 * 1024;
+
 #[derive(Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum Target {
     Secret,
@@ -18,12 +31,22 @@ pub enum Target {
     PublicTrust,
     CollectorJob(String),
     CollectorPod(String),
+    /// A launch group's compute Job and its workspace claim, the two objects
+    /// the CREATE journal may POST (68e53553 S4). Each names the object the
+    /// fixed run label derives; a reply naming another is never its creation.
+    ComputeJob(String),
+    Workspace(String),
+    /// The Pods the Job with this uid controls, read by the label its
+    /// controller sets (68e53553 S4). A Job's uid is never used again, so
+    /// a Job made again under the same name answers for none of them.
+    ComputePods(String),
 }
 
 /// Private evidence: deliberately no value-bearing Debug implementation.
 /// It reads back (68e53553) because the native mutation journal judges a
 /// swap from the reply it retained, never from a verdict written beside it;
-/// an unknown field or an oversize body refuses rather than reads.
+/// an unknown field, an oversize body or oversize headers refuse rather
+/// than read.
 ///
 /// `status` and `error` must be present, null or not: serde reads an absent
 /// Option key as None, so a kept 200 whose `error` key was lost read back as
@@ -35,6 +58,7 @@ pub struct NativeReply {
     pub target: Target,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub status: Option<u16>,
+    #[serde(deserialize_with = "headers_within_bound")]
     pub headers: Vec<(String, Vec<u8>)>,
     #[serde(
         serialize_with = "bytes_base64",
@@ -44,11 +68,56 @@ pub struct NativeReply {
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub error: Option<String>,
 }
-fn bytes_base64<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+impl NativeReply {
+    /// The object a reply carries, only from a whole 200 for `target` whose
+    /// body parses. Status and error alone are never the verdict: a 200
+    /// closed early reads with no error (review ce0c9155 B3, 68e53553).
+    pub(crate) fn object_for(&self, target: &Target) -> Result<Value, Refused> {
+        if &self.target != target {
+            return Err(Refused);
+        }
+        native_value(self)
+    }
+    /// The Pods this reply lists for the Job with uid `job`, each carrying
+    /// the type its list names once for them all.
+    /// Whether the list is complete and holds exactly the Job's one Pod is
+    /// `JobBinding`'s to judge.
+    pub(crate) fn pods_of(&self, job: &str) -> Result<Value, Refused> {
+        let list = self.object_for(&Target::ComputePods(job.to_owned()))?;
+        if list["apiVersion"] != "v1" || list["kind"] != "PodList" || !list["items"].is_array() {
+            return Err(Refused);
+        }
+        Ok(crate::launch_controller::typed_by_list(list))
+    }
+    /// Whether the reply is exactly this Secret: uid, version and data.
+    pub(crate) fn matches_secret(&self, observed: &SecretData) -> Result<(), Refused> {
+        same_secret(self, observed)
+    }
+}
+pub(crate) fn bytes_base64<S: serde::Serializer>(
+    value: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     use base64::Engine;
     serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(value))
 }
-fn bytes_from_base64<'de, D: serde::Deserializer<'de>>(
+/// A retained header list is held to the bound its capture kept, measured
+/// as the capture measured it: the length of the list's own JSON (review
+/// ce0c9155 B1). The file it came from is already bounded by the store's
+/// read, so this decode never holds more than that.
+fn headers_within_bound<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, Vec<u8>)>, D::Error> {
+    use serde::Deserialize;
+    let headers = Vec::<(String, Vec<u8>)>::deserialize(deserializer)?;
+    if !serde_json::to_vec(&headers).is_ok_and(|json| json.len() <= NATIVE_HEADERS_LIMIT) {
+        return Err(serde::de::Error::custom(
+            "native original headers exceed their bound",
+        ));
+    }
+    Ok(headers)
+}
+pub(crate) fn bytes_from_base64<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<u8>, D::Error> {
     use base64::Engine;
@@ -87,6 +156,11 @@ pub trait TlsNative: NativeReads {
         observed: &SecretData,
         entries: &[(String, String)],
     ) -> Result<NativeReply, Refused>;
+    /// Move the Secret off exactly the version it was observed at, changing
+    /// no slot: a mark in its metadata, new each time. Any other write that
+    /// was conditional on that version can no longer land, whenever it
+    /// arrives, so an unknown swap can be settled (backlog ea577ba0 F2).
+    async fn fence(&self, observed: &SecretData, mark: uuid::Uuid) -> Result<NativeReply, Refused>;
 }
 
 #[derive(Serialize)]
@@ -256,7 +330,7 @@ impl Capture<'_> {
             .store
             .filesystem(move |root, owner| {
                 installation::retain(root, &name, &bytes, owner)?;
-                if installation::read(root, &name, owner, 256 * 1024)? != bytes {
+                if installation::read(root, &name, owner, RETAINED_RECORD_LIMIT as u64)? != bytes {
                     return Err(Refused);
                 }
                 Ok(())
@@ -473,7 +547,7 @@ impl ProtectedInstallation for ProtectedObserver {
         self.store
             .filesystem(move |root, owner| {
                 installation::retain(root, &name, &bytes, owner)?;
-                if installation::read(root, &name, owner, 256 * 1024)? != bytes {
+                if installation::read(root, &name, owner, RETAINED_RECORD_LIMIT as u64)? != bytes {
                     return Err(Refused);
                 }
                 Ok(())

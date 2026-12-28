@@ -1456,15 +1456,16 @@ mod tests {
                     }
                     "repin" => {
                         step.metadata["writer_control"] = serde_json::json!(true);
+                        let rows = repo.list_steps_versioned(&job.id).await?;
                         let plan = crate::repin::RepinPlan {
                             reprojected: vec![crate::repin::Reprojected {
                                 step,
                                 changed: vec!["writer_control".into()],
                                 kept: vec![],
                                 unskipped: false,
-                                read: Some(version),
                             }],
                             inserted: vec![],
+                            read: rows.iter().map(|(row, at)| (row.id, *at)).collect(),
                         };
                         repo.repin_workflow_version_at(
                             &job.id,
@@ -1822,6 +1823,231 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_downstream_pull_yields_only_for_a_confirmed_feed_stop() {
+        use crate::{JobsRepository, StationRegistry, WorkflowRegistry};
+        use boss_core::job::{JobId, Priority, Step, StepStatus};
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let (fixture, app) = native_tree_http_fixture().await;
+        let stations = crate::PgStations::new(fixture.db.pool.clone());
+        let workflows = crate::PgWorkflows::for_fixture(fixture.db.pool.clone());
+        let root = uuid::Uuid::new_v4().to_string();
+        let build = uuid::Uuid::new_v4().to_string();
+        let gates = uuid::Uuid::new_v4().to_string();
+        for (name, id, parent) in [
+            ("company", &root, None),
+            ("gates", &gates, Some(root.clone())),
+            ("build", &build, Some(root.clone())),
+        ] {
+            let mut row = crate::StationSpec::draft(
+                name,
+                name,
+                crate::StationKind::Group,
+                crate::station_queue::StationPredicate {
+                    kind: (name == "gates").then(|| "gate-run".into()),
+                    tags_any: if name == "gates" {
+                        vec![]
+                    } else {
+                        vec![name.into()]
+                    },
+                    ..Default::default()
+                },
+                fixture.stamp.timestamp,
+            );
+            row.id = Some(id.clone());
+            row.parent = parent;
+            row.mode = Some(crate::stations::StationMode::Standing);
+            if name == "build" {
+                row.feeds.push("gates".into());
+            }
+            if name == "gates" {
+                row.feed_limit = Some(1);
+            }
+            stations
+                .create_draft(row, fixture.stamp.actor(), fixture.stamp.timestamp)
+                .await
+                .unwrap();
+            stations
+                .publish(name, fixture.stamp.actor(), fixture.stamp.timestamp)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE stations SET parent = $1 WHERE name = 'fixture'")
+            .bind(&root)
+            .execute(&fixture.db.pool)
+            .await
+            .unwrap();
+        let protocol = workflows.get_active("fixture").await.unwrap();
+        for (kind, slug, at) in [
+            ("agent-run", "building", &build),
+            ("gate-run", "gate", &gates),
+        ] {
+            let mut row = protocol.clone();
+            row.kind = kind.into();
+            row.steps[0].title = slug.into();
+            row.steps[0].agent = None;
+            row.steps[0].metadata_defaults = json!({"at": at});
+            workflows
+                .create_draft(row, fixture.stamp.actor(), fixture.stamp.timestamp)
+                .await
+                .unwrap();
+            workflows
+                .publish(kind, fixture.stamp.actor(), fixture.stamp.timestamp)
+                .await
+                .unwrap();
+        }
+        let mut standard = fixture.context.validated_step.clone();
+        let settings = protocol.steps[0].agent.as_ref().unwrap();
+        standard.metadata = serde_json::Value::Object(
+            crate::agent_spec::projection(settings)
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        );
+        standard.metadata[crate::agent_spec::PROFILE_KEY] = json!("reviewer");
+        fixture.repo.update_step(&standard).await.unwrap();
+
+        let mut urgent = fixture.context.validated_job.clone();
+        urgent.id = JobId::new();
+        urgent.priority = Priority::Urgent;
+        let mut nominated = fixture.context.validated_step.clone();
+        nominated.id = boss_core::job::StepId::new();
+        nominated.job_id = urgent.id;
+        nominated.assignee_id = Some("agent-machine-native".into());
+        nominated.metadata = standard.metadata.clone();
+        nominated.metadata["at"] = json!(build);
+        nominated.metadata[crate::agent_spec::PROFILE_KEY] = json!("builder");
+        fixture.repo.create_job(&urgent).await.unwrap();
+        fixture.repo.add_step(&nominated).await.unwrap();
+
+        let mut gate = urgent.clone();
+        gate.id = JobId::new();
+        gate.kind = "gate-run".into();
+        gate.workflow_version = workflows.get_active("gate-run").await.unwrap().version;
+        gate.metadata = json!({"branch":"fix/native-pull-feed-fixture"});
+        fixture.repo.create_job(&gate).await.unwrap();
+        let request = |id| {
+            native_machine_request(
+                id,
+                "agent-machine-native",
+                Some("native-machine-fixture-key"),
+                false,
+            )
+        };
+        let free_pass = app
+            .clone()
+            .oneshot(request(uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(free_pass.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(free_pass.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(&nominated.id.to_string()));
+
+        let mut holder = gate.clone();
+        holder.id = JobId::new();
+        holder.kind = "agent-run".into();
+        holder.workflow_version = workflows.get_active("agent-run").await.unwrap().version;
+        holder.metadata = json!({"profile": "builder"});
+        fixture.repo.create_job(&holder).await.unwrap();
+        let mut building = Step::new(holder.id, "task", "Building", 0);
+        building.spec_slug = Some("building".into());
+        building.status = StepStatus::Active;
+        building.metadata = json!({"feed_pass":{"feeds":[{"feed":"gates"}]}});
+        let mut verdict = Step::new(holder.id, "task", "Verdict", 1);
+        verdict.spec_slug = Some("verdict".into());
+        verdict.status = StepStatus::Ready;
+        fixture.repo.add_step(&building).await.unwrap();
+        fixture.repo.add_step(&verdict).await.unwrap();
+
+        // An active building with no placement leaves the whole run count
+        // unread, even though its pass is held and the ordinary gate counts.
+        let unread = app
+            .clone()
+            .oneshot(request(uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(unread.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(unread.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(&nominated.id.to_string()));
+        building.status = StepStatus::Completed;
+        fixture.repo.update_step(&building).await.unwrap();
+
+        // The tenant venue keeps this urgent nomination in the guard.
+        urgent.metadata[crate::agent_spec::TENANT_REPO_KEY] = json!("fixture/tenant");
+        fixture.repo.update_job(&urgent).await.unwrap();
+        let tenant = app
+            .clone()
+            .oneshot(request(uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(tenant.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(tenant.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(&nominated.id.to_string()));
+        urgent
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::agent_spec::TENANT_REPO_KEY);
+        fixture.repo.update_job(&urgent).await.unwrap();
+
+        // A standard builder could use newly opened room after a pull.
+        // Keep it behind the urgent builder even while the feed is full.
+        let mut other_builder = standard.clone();
+        other_builder.metadata[crate::agent_spec::PROFILE_KEY] = json!("builder");
+        fixture.repo.update_step(&other_builder).await.unwrap();
+        let other = app
+            .clone()
+            .oneshot(request(uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(other.status(), axum::http::StatusCode::CONFLICT);
+        fixture.repo.update_step(&standard).await.unwrap();
+
+        let request_id = uuid::Uuid::new_v4();
+        let response = app.clone().oneshot(request(request_id)).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(receipt["selected"]["step_id"], standard.id.to_string());
+        assert_eq!(
+            receipt["owner_consumption"]["population_read"]["urgent_builder_feed"],
+            json!({"feed":"gates","minimum_count":1,"limit":1,"urgent_pass_held_by":holder.id})
+        );
+        let replay = app.oneshot(request(request_id)).await.unwrap();
+        assert_eq!(
+            axum::body::to_bytes(replay.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            body
+        );
+        assert_eq!(
+            fixture
+                .repo
+                .get_step(&nominated.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            StepStatus::Ready
+        );
+    }
+
+    #[tokio::test]
     async fn native_http_robot_root_pull_records_a_countable_legacy_fallback() {
         use tower::ServiceExt;
         let (fixture, app) = native_tree_http_fixture().await;
@@ -1908,6 +2134,7 @@ mod tests {
                 inputs: crate::station_claim::TreePullInputs {
                     stations: stations.list_active().await.unwrap(),
                     protocols: vec![pinned.clone()],
+                    feed_stop: None,
                     declined: Default::default(),
                 },
                 executor: observation.pull_executor(),
@@ -3424,14 +3651,12 @@ mod tests {
                         vec![]
                     },
                 });
+                changed.version += 1;
                 stations
-                    .create_draft(changed, stamp.actor(), stamp.timestamp)
+                    .publish_declared(changed, stamp.actor(), stamp.timestamp)
                     .await
                     .unwrap();
-                context.station = stations
-                    .publish("fixture", stamp.actor(), stamp.timestamp)
-                    .await
-                    .unwrap();
+                context.station = stations.get_active("fixture").await.unwrap();
             }
             let before: i64 = sqlx::query_scalar("SELECT count(*) FROM event_outbox")
                 .fetch_one(&db.pool)
@@ -3615,14 +3840,12 @@ mod tests {
                     .into(),
                 ],
             });
+            changed.version += 1;
             stations
-                .create_draft(changed, stamp.actor(), stamp.timestamp)
+                .publish_declared(changed, stamp.actor(), stamp.timestamp)
                 .await
                 .unwrap();
-            context.station = stations
-                .publish("fixture", stamp.actor(), stamp.timestamp)
-                .await
-                .unwrap();
+            context.station = stations.get_active("fixture").await.unwrap();
             let result = repo
                 .claim_station_head_at(&context, crate::runner_credential::ACTOR, &[], &stamp, &[])
                 .await;

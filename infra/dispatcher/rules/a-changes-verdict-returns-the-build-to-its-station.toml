@@ -1,8 +1,7 @@
-# A reviewer's CHANGES verdict returns its item's build to the car's
-# builder seat at once, as its repair, rechecked at the claim door
+# A reviewer's CHANGES verdict returns its item's build to its station
+# at once, as its repair, named to nobody, rechecked at the claim door
 # (backlog c2b21676, part 2 of eb86a174 "the factory routes stranded
-# work itself"; the seat since be65f8ef). The name still says station:
-# the build stands ready at its station, nominated to that seat.
+# work itself"; named to nobody since efe5454e).
 #
 # WHAT HAPPENED. A CHANGES verdict woke one rule,
 # `release-a-held-car-on-its-reviewer-verdict`, whose release door
@@ -25,25 +24,21 @@
 # car's builder run, at the bound review head when present, and naming its
 # item as `backlog_item` or, for one piece of it, `partial_item`
 # (backlog 390f9e55). Then the item's `build`: an ACTIVE build whose
-# run edge names no OPEN run is released to `ready`, then NOMINATED to
-# the car's builder seat through the conditional nomination door, then
-# given a `returned_for_changes` note naming the review run, the car,
-# the head, its builder and the seat; a build already READY is
-# nominated and noted; one returned already and still nobody's is
-# nominated alone.
+# run edge names no OPEN run is released to `ready`, then given a
+# `returned_for_changes` note naming the review run, the car, the head
+# and its builder; a build already READY is noted with any existing
+# holder. A build already returned for the verdict is left as it is.
 #
-# WHY THE BUILDER'S SEAT, AT ONCE (be65f8ef, design 077a05c6 §4 #1,
-# David 2026-12-12). Until then the build went back nobody's, for any
-# builder to pull: a separate repair dispatch, and over the 61 CHANGES
-# cars landed in the week to 2026-12-12 it cost CHANGES → repair start
-# a median 50 min, a p90 of 8.8 h, 287 h in all. The seat is the car's
-# latest editor (the agent of the run its `agent_run` names, else
-# `built_by`), as the agents registry spells it; a pull seat takes a
-# step nominated to it where it stands. A builder no registry row names
-# is no seat, and its build stays at its station, nobody's, the note
-# saying why. This is not the matchmaker e1eaf72b retired: one step, to
-# the one seat that built the car it repairs, with the reason recorded
-# and no `automatic_assignment` key.
+# WHY NOBODY IS NAMED (backlog efe5454e, David 2026-12-17: "We aren't
+# supposed to be queuing jobs at actors except when they are actually
+# the only possible actor that can complete the job"). From be65f8ef
+# (2026-12-12) to efe5454e this rule nominated the build to the car's
+# builder seat. On 2026-12-17 it sent the four repairs 79a3f319,
+# d13c6642, 4d416279 and 70c640ba to agent-claude, whose seat had been
+# switched off since 17:57Z, while agent-claude-b was free. A repair is
+# work any eligible builder can do: it waits at its station, where the
+# station queue ranks a returned repair ahead of fresh work of its rank
+# and any eligible seat's `boss dispatch --next` takes it.
 #
 # An unbound candidate records requires_forge_head_check: the handler has
 # observed no forge head. Dispatch judges at the matching green when one
@@ -72,11 +67,12 @@ definition can declare it. Measured 2026-11-15 (backlog c2b21676):
 review run cc5a878a asked for changes on car 1d5379b5 at 20:04Z and
 item 76f89301's build stayed active on an actor whose run had closed,
 so the repair the door would admit was reachable only by a conductor
-reading the car. The reaction returns the build to the car's builder
-seat at once, a nomination through the conditional door (be65f8ef,
-design 077a05c6 §4 #1: CHANGES to repair start was p90 8.8 h while the
-build waited at its station for any builder); the repair door (`boss
-dispatch`) judges the repair when the step is pulled. A bound review uses
+reading the car. A build this rule releases waits unassigned at its
+station for an eligible builder (efe5454e: the builder-seat nomination
+of be65f8ef held four repairs on a seat switched off on 2026-12-17).
+A build already ready keeps any existing assignment. The repair door
+(`boss dispatch`) checks reviewer independence when the step is pulled.
+A bound review uses
 hold_sha; an unbound candidate is judged at a matching green, else the
 door's fresh double forge read. The door separately observes and
 rechecks the forge continuation before briefing an owed review repair.

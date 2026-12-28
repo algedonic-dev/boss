@@ -197,6 +197,16 @@ async fn every_scheduled_rule_answers_its_last_firing_and_next_due() {
         "the fixture's firing names a rule the tree still ships: {scheduled:?}"
     );
 
+    // A day whose guard nobody could read, given up on (backlog 14d4b4ca).
+    sqlx::query(
+        "INSERT INTO dispatcher_owed_firings (rule_name, sim_day, owed_since, reason, lost_at) \
+         VALUES ('cadence-silence-sweep-daily', '2026-09-26', '2026-09-26T00:00:00Z', \
+                 'the jobs API did not answer', '2026-09-27T00:00:00Z')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
     let app = router(state(db.pool.clone(), policy()));
     // The two scopes that read every packet: an unrestricted grant, and a
     // department grant held inside its department.
@@ -218,6 +228,9 @@ async fn every_scheduled_rule_answers_its_last_firing_and_next_due() {
         assert_eq!(sweep["cadence"], "daily");
         assert_eq!(sweep["last_fired"]["at"], "2026-09-27T00:00:03Z");
         assert_eq!(sweep["next_due"], "2026-09-28T00:00:00Z");
+        assert_eq!(sweep["owed"]["day"], "2026-09-26", "{role}: {sweep}");
+        assert_eq!(sweep["owed"]["reason"], "the jobs API did not answer");
+        assert_eq!(sweep["owed"]["lost_at"], "2026-09-27T00:00:00Z");
         for r in rows {
             // Never omitted: a last firing or the reason there is none,
             // and a next due or the reason there is none.

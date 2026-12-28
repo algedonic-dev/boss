@@ -4094,17 +4094,45 @@ mod tests {
                 assert!(judged < at(later), "{first} precedes {later} in {fn_start}");
             }
         };
+        let gate = include_str!("gate.rs");
+        let run = &gate[gate.find("pub async fn run(").expect("run")..];
+        let (run, _) = run.split_once("\n}\n").expect("end of gate run");
         order(
-            include_str!("gate.rs"),
+            run,
             "pub async fn run(",
             "crate::mutating_verb::judge(Path::new(\".\"), &base_obs.base, &sha)",
             &[
                 "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false)",
-                "reqwest::Method::POST, \"/api/jobs\", Some(body)",
+                "file_gate_packet(&http, body).await?",
+                "reservation::submit(&http, &intent, &Value::Object(patch))",
             ],
         );
-        let gate = include_str!("gate.rs");
-        let run = &gate[gate.find("pub async fn run(").expect("run")..];
+        // The filing helper crosses the jobs API and submit is the later
+        // write that freezes the hold with the resident's request. Pin both.
+        let file = "async fn file_gate_packet(";
+        let file_body = &gate[gate.find(file).expect("gate filing helper")..];
+        let (file_body, _) = file_body
+            .split_once("\n}\n")
+            .expect("end of gate filing helper");
+        order(
+            file_body,
+            file,
+            "let method = reqwest::Method::POST;",
+            &[
+                "let path = \"/api/jobs\";",
+                "crate::sor_client::api_response_at_signed_with(",
+            ],
+        );
+        assert!(
+            !run.contains("reqwest::Method::POST"),
+            "all gate births use the judged filing path"
+        );
+        order(
+            run,
+            "pub async fn run(",
+            "crate::mutating_verb::hold_stamp(hold.as_deref(), hold_bound, false)",
+            &["reservation::submit(&http, &intent, &Value::Object(patch))"],
+        );
         assert!(
             run.find("sha = done.new_head.clone()")
                 .expect("the rebase moves the sha")

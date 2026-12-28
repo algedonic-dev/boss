@@ -186,6 +186,52 @@ fn listed(rel: &str) -> bool {
         || BY_DESIGN_DIRS.iter().any(|d| rel.starts_with(d))
 }
 
+/// The two ways a sender can name both headers and send neither one well.
+/// The reader fills its variable with curl's whole argument, `@<file>`, so
+/// one more `@` names a file that is not there: curl warns, sends no token
+/// and goes on. And every service parses `x-boss-user` as JSON, so a bare id
+/// is a 400. infra/postgres/database-integrity.sh did both, passed the scans
+/// below, and never read the record it was built to read (backlog 8eb77136,
+/// 2026-12-27).
+fn spoils_a_header(line: &str) -> bool {
+    static SPOILT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@\$\{?[A-Za-z_]*_HDR\b|x-boss-user:\s*[A-Za-z0-9]").unwrap());
+    SPOILT.is_match(line)
+}
+
+#[test]
+fn no_shell_sender_spoils_the_header_it_names() {
+    for bad in [
+        r#"${MT_HDR:+-H "@$MT_HDR"}"#,
+        r#"-H "@${RULES_MT_HDR}""#,
+        "-H 'x-boss-user: automation:maintenance-timer'",
+    ] {
+        assert!(spoils_a_header(bad), "{bad}");
+    }
+    for good in [
+        r#"${MT_HDR:+-H "$MT_HDR"}"#,
+        r#"-H "x-boss-user: $BOSS_USER""#,
+        r#"-H 'x-boss-user: {"id":"automation:classes-seed"}'"#,
+        r#"-H "@$AUTH""#,
+    ] {
+        assert!(!spoils_a_header(good), "{good}");
+    }
+    let mut files = Vec::new();
+    walk(&repo_root().join("infra"), &mut files);
+    let spoilt: Vec<String> = files
+        .iter()
+        .filter_map(|f| Some((f, std::fs::read_to_string(f).ok()?)))
+        .filter(|(f, text)| is_shell(f, text))
+        .flat_map(|(f, text)| {
+            live(&text)
+                .filter(|l| spoils_a_header(l))
+                .map(|l| format!("{}: {}", f.display(), l.trim()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(spoilt.is_empty(), "{}", spoilt.join("\n"));
+}
+
 #[test]
 fn every_shell_identity_sender_presents_the_machine_token() {
     let all = senders(&repo_root());

@@ -503,6 +503,21 @@ async fn postgres_judges_a_station_audience_against_the_stations_table() {
         "design-review's line reaches the root: {:?}",
         line.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
+    // A station that admits with a protocol is viable once that protocol
+    // is live, so the ones the line names go first, as the seed orders it.
+    let admits: Vec<WorkflowSpec> =
+        boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .filter(|row| {
+                line.iter()
+                    .any(|s| s.admits_with.as_ref() == Some(&row.kind))
+            })
+            .collect();
+    boss_jobs::registry::PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(&admits, &actor, now)
+        .await
+        .expect("the line's admission protocols publish");
     boss_jobs::station_seed::seed_stations(&stations, &line, &[], &actor, now, false)
         .await
         .expect("the design-review row seeds with its line");

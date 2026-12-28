@@ -132,6 +132,25 @@ pub fn summarize(
     out
 }
 
+/// The queue's first `head` members in its own order, worked or not, for a
+/// read that answers every station at once.
+pub fn first_rows(
+    queue: &StationQueue,
+    steps: &BTreeMap<String, Vec<Step>>,
+    head: usize,
+) -> Vec<SummaryRow> {
+    queue
+        .data
+        .iter()
+        .take(head)
+        .map(|job| {
+            let id = job.id.to_string();
+            let own = steps.get(&id).map(Vec::as_slice).unwrap_or_default();
+            row_of(job, id, own)
+        })
+        .collect()
+}
+
 fn row_of(job: &Job, id: String, steps: &[Step]) -> SummaryRow {
     let opened_at = job
         .opened_at

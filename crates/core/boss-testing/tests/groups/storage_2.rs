@@ -1,5 +1,7 @@
 // Membership is the module declaration itself; the gate reads these same paths.
 // Partitions use measured/declared LPT costs; only the FULL gate proves runtime.
+#[path = "../a_node_that_logs_memory_errors_is_read.rs"]
+mod a_node_that_logs_memory_errors_is_read;
 #[path = "../a_tight_claim_proposes_one_decisive_replica_move.rs"]
 mod a_tight_claim_proposes_one_decisive_replica_move;
 #[path = "../dev_work_volume_expansion.rs"]

@@ -21,6 +21,17 @@
 //! with no protocol row, and a pending step its protocol does not
 //! describe (`POST /api/jobs/{id}/steps` makes one). One packet of either
 //! shape answered 503 for the whole estate.
+//!
+//! A STATION FRAME'S STEPS ARE JUDGED TOO (backlog 71bfc9f7), each by the
+//! protocol its frame pinned. They are in no packet's protocol, so this
+//! sweep counted them as ungoverned, and a move lost on one stayed lost.
+//!
+//! AND SO IS THE RETURN ITSELF (backlog c0b63303). A frame's terminal can be
+//! completed and its return refused, or never asked for by a writer that
+//! stopped in between. No step is waiting then, so every pass called the
+//! packet clean and it never came back. Each pass now asks for that return
+//! again. One still refused is listed when the packet names what it waits
+//! for, and otherwise fails the pass.
 
 use super::*;
 use boss_core::actor::ActorId;
@@ -57,6 +68,21 @@ struct Waiting {
     moves_to: StepStatus,
 }
 
+/// The innermost open frame of a packet, its terminal completed and its
+/// return not made.
+#[derive(Serialize)]
+struct Unreturned {
+    job_id: String,
+    frame_id: String,
+    station: String,
+    step_id: String,
+    /// What the return contract still asks of the packet, as the terminal
+    /// records it ([`crate::station_returns::HELD_FOR_RETURN`]). Null when
+    /// the packet names no wait: the return was lost, or was refused for
+    /// another reason.
+    waits_for: serde_json::Value,
+}
+
 /// What one packet showed a pass. Filled as the pass goes and reported
 /// whether or not it then failed (backlog 86c5e295): a marker this pass
 /// completed stays completed when the next thing on its packet errors,
@@ -64,6 +90,7 @@ struct Waiting {
 #[derive(Default)]
 struct Found {
     owed: Vec<Waiting>,
+    unreturned: Option<Unreturned>,
     markers: Vec<ReadyMarker>,
     ungoverned: usize,
     unclosed: bool,
@@ -82,12 +109,15 @@ struct Report {
     /// clock handler certifies on it.
     satisfied_pending: usize,
     /// Pending steps no predicate governs — the packet's kind has no
-    /// protocol row, or its protocol does not describe the step. The
-    /// engine never moves one, so none is owed anything.
+    /// protocol row, or neither its protocol nor an open station frame's
+    /// describes the step. The engine never moves one, so none is owed
+    /// anything.
     ungoverned_pending: usize,
     /// Open packets with every step finished, owed their close.
     unclosed: Vec<String>,
     data: Vec<Waiting>,
+    /// Frames whose return is still owed when the pass ends.
+    unreturned: Vec<Unreturned>,
     ready_markers: Vec<ReadyMarker>,
     errors: Vec<String>,
 }
@@ -170,6 +200,7 @@ async fn run<R: JobsRepository + 'static, B: EventBus + 'static>(
         ungoverned_pending: 0,
         unclosed: Vec::new(),
         data: Vec::new(),
+        unreturned: Vec::new(),
         ready_markers: Vec::new(),
         errors: Vec::new(),
     };
@@ -242,6 +273,7 @@ async fn run<R: JobsRepository + 'static, B: EventBus + 'static>(
                 Err(e) => report.errors.push(format!("job {id}: {e}")),
             }
             report.data.extend(found.owed);
+            report.unreturned.extend(found.unreturned);
             report.ready_markers.extend(found.markers);
             report.ungoverned_pending += found.ungoverned;
             if found.unclosed {
@@ -321,19 +353,53 @@ async fn inspect<R: JobsRepository + 'static, B: EventBus + 'static>(
         };
         steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
     }
-    let spec = if steps.iter().any(|step| step.status == StepStatus::Pending) {
+    // A packet with an open frame has an open step: its hand-off.
+    let spec = if steps
+        .iter()
+        .any(|step| !matches!(step.status, StepStatus::Completed | StepStatus::Skipped))
+    {
         pinned(state, &job).await?
     } else {
         None
     };
-    read(&job, spec.as_ref(), &steps, found);
-    if !repair || (found.owed.is_empty() && !found.unclosed) {
+    read(state, &job, spec.as_ref(), steps, found).await?;
+    if !repair || (found.owed.is_empty() && found.unreturned.is_none() && !found.unclosed) {
         return Ok(());
+    }
+    if found.unreturned.is_some() {
+        // What a re-send of the terminal runs: the return, then the
+        // readiness and the close it may lead to.
+        let refused = super::steps::settle_finished(state, &job, actor)
+            .await
+            .err();
+        job = match state.jobs.get_job(id).await.map_err(|e| e.to_string())? {
+            Some(job) if job.status == JobStatus::Open => job,
+            _ => {
+                found.unreturned = None;
+                found.owed.clear();
+                found.unclosed = false;
+                return Ok(());
+            }
+        };
+        steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
+        read(state, &job, spec.as_ref(), steps, found).await?;
+        if let Some(owed) = &found.unreturned
+            && owed.waits_for.is_null()
+        {
+            return Err(format!(
+                "station frame {} at {} has not returned through its completed step {}: {}",
+                owed.frame_id,
+                owed.station,
+                owed.step_id,
+                refused.as_deref().unwrap_or("nothing said why")
+            ));
+        }
     }
     if !std::mem::take(&mut found.owed).is_empty() {
         super::steps::reevaluate_reported(state, &job, actor).await?;
+        super::steps::reevaluate_open_frames(state, &job, actor).await?;
         steps = state.jobs.list_steps(id).await.map_err(|e| e.to_string())?;
-        read(&job, spec.as_ref(), &steps, found);
+        read(state, &job, spec.as_ref(), steps, found).await?;
         if !found.owed.is_empty() {
             return Err(format!(
                 "{} owed moves remain unmade after bounded reevaluation",
@@ -459,37 +525,124 @@ async fn complete_marker<R: JobsRepository + 'static, B: EventBus + 'static>(
     }
 }
 
+/// PURE: the return `frame` owes: a completed terminal of its own pinned
+/// protocol, the frame still open.
+fn unreturned(
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+) -> Option<Unreturned> {
+    let admitted = &frame.admitted;
+    let done = admitted
+        .step_ids
+        .iter()
+        .zip(&spec.steps)
+        .filter(|(_, expected)| expected.terminal.is_some())
+        .filter_map(|(id, _)| steps.iter().find(|step| step.id == *id))
+        .find(|step| step.status == StepStatus::Completed)?;
+    let wait = done
+        .metadata
+        .get(crate::station_returns::HELD_FOR_RETURN)
+        .filter(|wait| wait["frame"] == frame.id.to_string());
+    Some(Unreturned {
+        job_id: job.id.to_string(),
+        frame_id: frame.id.to_string(),
+        station: admitted.station.clone(),
+        step_id: done.id.to_string(),
+        waits_for: wait.cloned().unwrap_or(serde_json::Value::Null),
+    })
+}
+
 /// What the packet's steps show as they stand: the moves the engine would
 /// make, the pending steps it would never move, and whether the packet is
 /// finished and not closed. Replaces what an earlier reading of the same
 /// packet found.
-fn read(job: &Job, spec: Option<&WorkflowSpec>, steps: &[Step], found: &mut Found) {
-    found.unclosed = compute_job_status(steps) == JobStatus::Closed;
-    let pending = || {
-        steps
-            .iter()
-            .filter(|step| step.status == StepStatus::Pending)
-    };
-    let Some(spec) = spec else {
-        found.owed = Vec::new();
-        found.ungoverned = pending().count();
-        return;
-    };
-    found.ungoverned = pending()
+///
+/// The frames are read only for a waiting or completed step past the
+/// packet's own protocol, as the engine reads them, and the steps are read again after
+/// them: a frame admitted in between would otherwise name steps this pass
+/// never saw, and fail the pass for the whole estate.
+async fn read<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    job: &Job,
+    spec: Option<&WorkflowSpec>,
+    mut steps: Vec<Step>,
+    found: &mut Found,
+) -> Result<(), String> {
+    let own = spec.map_or(0, |spec| spec.steps.len());
+    let mut frames = Vec::new();
+    if steps.iter().any(|step| {
+        (step.status == StepStatus::Pending
+            || (spec.is_some() && step.status == StepStatus::Completed))
+            && usize::try_from(step.sort_order).is_ok_and(|at| at >= own)
+    }) {
+        frames = state
+            .jobs
+            .station_frames(&job.id)
+            .await
+            .map_err(|e| format!("reading the station frames failed: {e}"))?;
+        frames.retain(|frame| frame.returned.is_none());
+        if !frames.is_empty() {
+            steps = state
+                .jobs
+                .list_steps(&job.id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    found.unclosed = compute_job_status(&steps) == JobStatus::Closed;
+    found.ungoverned = steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Pending)
         .filter(|step| {
-            crate::registry::read_step(spec, steps, &job.subject, &job.metadata, &step.id)
-                == crate::registry::ProtocolReading::Unpaired
+            !frames
+                .iter()
+                .any(|frame| frame.admitted.step_ids.contains(&step.id))
+        })
+        .filter(|step| {
+            spec.is_none_or(|spec| {
+                crate::registry::read_step(spec, &steps, &job.subject, &job.metadata, &step.id)
+                    == crate::registry::ProtocolReading::Unpaired
+            })
         })
         .count();
-    found.owed = crate::registry::moves_owed(spec, steps, &job.subject, &job.metadata)
-        .into_iter()
-        .map(|owed| Waiting {
-            job_id: job.id.to_string(),
-            step_id: steps[owed.step].id.to_string(),
-            workflow_kind: job.kind.clone(),
-            workflow_version: job.workflow_version,
-            ready_when: owed.ready_when,
-            moves_to: owed.to,
-        })
-        .collect();
+    let waiting = |spec: &WorkflowSpec, owed: crate::registry::OwedMove| Waiting {
+        job_id: job.id.to_string(),
+        step_id: steps[owed.step].id.to_string(),
+        workflow_kind: spec.kind.clone(),
+        workflow_version: spec.version,
+        ready_when: owed.ready_when,
+        moves_to: owed.to,
+    };
+    found.owed = Vec::new();
+    found.unreturned = None;
+    if let Some(spec) = spec {
+        let owed = crate::registry::moves_owed(spec, &steps, &job.subject, &job.metadata);
+        found
+            .owed
+            .extend(owed.into_iter().map(|owed| waiting(spec, owed)));
+    }
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let registry = state
+        .kind_registry
+        .as_ref()
+        .ok_or("workflow registry is unavailable")?;
+    for frame in &frames {
+        let spec = crate::step_protocol::of_frame(registry.as_ref(), frame)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Only the innermost open frame can return.
+        if frames.last().is_some_and(|top| top.id == frame.id) {
+            found.unreturned = unreturned(job, frame, &spec, &steps);
+        }
+        let owed = crate::registry::frame_moves_owed(job, frame, &spec, &steps)
+            .map_err(|e| format!("station frame {}: {e}", frame.id))?;
+        found
+            .owed
+            .extend(owed.into_iter().map(|owed| waiting(&spec, owed)));
+    }
+    Ok(())
 }

@@ -18,13 +18,34 @@ import uuid
 LIMIT = 256 * 1024
 IDENTITY_KEYS = {'run', 'nonce', 'pod_uid', 'workspace_uid'}
 CONTRACT = Path('/usr/share/boss-agent/private-collector-contract.json')
+CALL_SECONDS = 15
+# This runs as soon as its container does, and the broker writes the run's
+# collection plan only after it has seen that Pod Running, so the first ask can
+# come before the plan (68e53553). Seconds: the wait, one whole authorize and
+# one whole collect fit the contract's deadline.
+PLAN_NOT_WRITTEN = 'plan-not-written'
+PLAN_WAIT = 60
+PLAN_PAUSE = 3
 
 
 def collect(identity, transport, private_read):
     result = {'schema': 1, **identity, 'status': 'incomplete', 'code': 'collection-unconfirmed'}
+
+    def says(answer, status):
+        return isinstance(answer, dict) and type(answer.get('schema')) is int and answer == {'schema': 1, **identity, 'status': status}
+
     try:
+        until = time.monotonic() + PLAN_WAIT
         authorized = transport('authorize', b'')
-        if not isinstance(authorized, dict) or type(authorized.get('schema')) is not int or authorized != {'schema': 1, **identity, 'status': 'authorized'}:
+        # Asked again only on the broker's exact word that nothing was spent.
+        # A refusal, any other answer and a lost one may have been acted on:
+        # each ends this collection, and so does anything after the login.
+        while says(authorized, PLAN_NOT_WRITTEN):
+            if time.monotonic() + PLAN_PAUSE > until:
+                return {**result, 'code': 'collection-plan-not-written'}
+            time.sleep(PLAN_PAUSE)
+            authorized = transport('authorize', b'')
+        if not says(authorized, 'authorized'):
             return result
         private = private_read()
         if not isinstance(private, bytes) or not 0 < len(private) <= LIMIT:
@@ -124,7 +145,7 @@ class FixedTransport:
         self.deadline = time.monotonic() + contract['deadline_seconds']
 
     def __call__(self, phase, body):
-        timeout = min(15, self.deadline - time.monotonic())
+        timeout = min(CALL_SECONDS, self.deadline - time.monotonic())
         if timeout <= 0 or phase not in ('authorize', 'collect') or len(body) > LIMIT:
             raise ValueError('collection-bound')
         # Direct stdlib connection ignores proxy environment. No redirects/retries.

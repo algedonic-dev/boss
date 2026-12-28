@@ -785,6 +785,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "libc",
  "percent-encoding",
  "proc-macro2",
  "regex",

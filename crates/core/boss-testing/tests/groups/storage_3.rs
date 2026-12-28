@@ -18,6 +18,8 @@ mod move_volume_replica_to_disk_sh;
 mod node_disk_usage_sh;
 #[path = "../read_longhorn_node_tags_sh.rs"]
 mod read_longhorn_node_tags_sh;
+#[path = "../rebuild_a_damaged_index_sh.rs"]
+mod rebuild_a_damaged_index_sh;
 #[path = "../rebuild_a_failed_replica_sh.rs"]
 mod rebuild_a_failed_replica_sh;
 #[path = "../remove_longhorn_orphan_sh.rs"]

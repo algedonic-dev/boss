@@ -15,6 +15,9 @@ use std::sync::{
 };
 use tokio::sync::{Mutex, Notify};
 
+/// The one move of a waiting request (design ba7d80d1).
+mod host_move_tests;
+
 const FIXTURE_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 // These launch fixtures do not vary the disk-observation clock.
 async fn prepare_on(
@@ -74,6 +77,9 @@ struct Input {
     /// A width-trial arm for the ordinary verb: (trial uuid, arm).
     #[serde(default)]
     trial_arm: Option<(String, String)>,
+    /// The `--measurement-only` reason for the ordinary verb.
+    #[serde(default)]
+    measurement: Option<String>,
     /// The verb's clock, when a test needs another than the fixture's.
     #[serde(default)]
     at: Option<String>,
@@ -136,6 +142,8 @@ fn isolated_native_worker() {
                 now,
                 None,
                 None,
+                None,
+                false,
             )
             .await
             .unwrap();
@@ -143,7 +151,12 @@ fn isolated_native_worker() {
         }
         if matches!(
             input.operation.as_str(),
-            "ordinary" | "ordinary-submit" | "ordinary-wait"
+            "ordinary"
+                | "ordinary-submit"
+                | "ordinary-wait"
+                | "ordinary-ask"
+                | "park-first"
+                | "park-second"
         ) {
             let trial = input
                 .trial_arm
@@ -153,6 +166,19 @@ fn isolated_native_worker() {
                 Some(at) => model::instant(at).unwrap(),
                 None => now,
             };
+            let park = if input.operation.starts_with("park-") {
+                ParkIntent {
+                    summary: Some(input.operation.clone()),
+                    excludes: Some("Fixture scope".into()),
+                    test: Some("Fixture checks".into()),
+                    verified: Some("Fixture evidence".into()),
+                    no_item: Some("Isolated gate admission fixture".into()),
+                    proof_event: Some("The fixture records a result".into()),
+                    ..ParkIntent::default()
+                }
+            } else {
+                ParkIntent::default()
+            };
             crate::gate::run(
                 "fixture",
                 None,
@@ -161,7 +187,7 @@ fn isolated_native_worker() {
                 input.operation == "ordinary-wait",
                 input.operation == "ordinary-submit",
                 false,
-                ParkIntent::default(),
+                park,
                 None,
                 None,
                 false,
@@ -170,6 +196,8 @@ fn isolated_native_worker() {
                 at,
                 trial,
                 None,
+                input.measurement.as_deref(),
+                input.operation == "ordinary-ask",
             )
             .await
             .unwrap();
@@ -290,6 +318,25 @@ struct Native {
     // cadence door would hand back, observations and all (backlog
     // 443023a4). `None` answers null: the rule never fired.
     last_firing: Mutex<Option<Value>>,
+    // The one instant every acceptance receipt is read back at, so two
+    // requests tie (review 2504a449 F1); the wall clock never gives a tie.
+    one_instant: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    // A pass that dies between two of its writes to the jobs API: `writes`
+    // is every write since it was cleared, but for the line's own
+    // annotations; once `cut_after` of them have landed the API is dark.
+    writes: Mutex<Vec<String>>,
+    cut_after: AtomicUsize,
+    dark: std::sync::atomic::AtomicBool,
+    // 1: the next gate-run filed is refused, as is every one after it.
+    // 2: each is filed with a measurement marker its launcher never wrote.
+    filing_refused: AtomicU8,
+    // 1: the next negative claim waits at the acceptance barrier.
+    negative_barrier: AtomicU8,
+    // One GET answered by the test: (path, reads of it answered truly
+    // first, status, body).
+    read_fault: Mutex<Option<(String, usize, u16, String)>>,
+    // Hosts the gates row, as read, no longer allocates.
+    gates_without: Mutex<Vec<&'static str>>,
 }
 #[derive(Clone)]
 struct Execution {
@@ -718,6 +765,86 @@ async fn claim_reply_fault(
         .lock()
         .await
         .push(format!("{} {}", request.method(), request.uri()));
+    if native.dark.load(Ordering::SeqCst) {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "Dark");
+    }
+    if request.method() == Method::GET {
+        let path = request.uri().path().to_owned();
+        let mut fault = native.read_fault.lock().await;
+        if let Some((at, before, code, body)) = fault.take() {
+            if at == path && before == 0 {
+                return Response::builder()
+                    .status(code)
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+            }
+            *fault = Some((at.clone(), before - usize::from(at == path), code, body));
+        }
+        drop(fault);
+        let gone = native.gates_without.lock().await.clone();
+        if path == crate::gate::gates_versions_path() && !gone.is_empty() {
+            let response = next.run(request).await;
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024);
+            let row = serde_json::from_slice(&body.await.unwrap()).unwrap();
+            return Json(gates_less(row, &gone)).into_response();
+        }
+    }
+    if request.method() == Method::POST
+        && request.uri().path() == "/api/jobs"
+        && native.filing_refused.load(Ordering::SeqCst) == 1
+    {
+        return status(StatusCode::FORBIDDEN, "FilingRefused");
+    }
+    let request = if request.method() == Method::POST
+        && request.uri().path() == "/api/jobs"
+        && native.filing_refused.load(Ordering::SeqCst) == 2
+    {
+        let (mut parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["metadata"][boss_jobs::stranded::MEASUREMENT_ONLY] =
+            json!({"version": 1, "reason": "written by somebody else"});
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        axum::extract::Request::from_parts(parts, axum::body::Body::from(body.to_string()))
+    } else {
+        request
+    };
+    let annotation =
+        request.method() == Method::PATCH && request.uri().path().matches('/').count() == 4;
+    if request.method() != Method::GET && !annotation {
+        let write = format!("{} {}", request.method(), request.uri().path());
+        let response = jobs_api_faults(&native, request, next).await;
+        if response.status().is_success() {
+            let mut writes = native.writes.lock().await;
+            writes.push(write);
+            if writes.len() == native.cut_after.load(Ordering::SeqCst) {
+                native.dark.store(true, Ordering::SeqCst);
+            }
+        }
+        return response;
+    }
+    jobs_api_faults(&native, request, next).await
+}
+/// The gates lineage `versions` with no allocation for the hosts `gone`.
+fn gates_less(mut versions: Value, gone: &[&str]) -> Value {
+    let rows = if versions.is_array() {
+        &mut versions
+    } else {
+        &mut versions["data"]
+    };
+    for row in rows.as_array_mut().unwrap() {
+        let hosts = row["allocation"].as_object_mut().unwrap();
+        for node in gone {
+            hosts.remove(&format!("host:{node}")).unwrap();
+        }
+    }
+    versions
+}
+async fn jobs_api_faults(
+    native: &Arc<Native>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     if request.method() == Method::PATCH
         && native.owner_note_refused.lock().await.as_deref() == Some(request.uri().path())
     {
@@ -743,6 +870,35 @@ async fn claim_reply_fault(
         && native.binding_list_fault.load(Ordering::SeqCst) == 1
     {
         return Json(json!({"total":1,"data":[]})).into_response();
+    }
+    // The retained binding of a run read back naming another gate.
+    if request.method() == Method::GET
+        && request.uri().path().contains("/metadata/conditional/")
+        && native.binding_list_fault.load(Ordering::SeqCst) == 2
+    {
+        let (parts, body) = next.run(request).await.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        let bound = format!("/command/patch/{}/gate_run", source_claim::GATE_REQUEST);
+        let Some(gate) = receipt.pointer(&bound).and_then(Value::as_str) else {
+            return (parts.status, Json(receipt)).into_response();
+        };
+        // Everywhere it is named, so the receipt still agrees with itself.
+        let text = receipt
+            .to_string()
+            .replace(gate, &Uuid::new_v4().to_string());
+        let receipt: Value = serde_json::from_str(&text).unwrap();
+        return (parts.status, Json(receipt)).into_response();
+    }
+    if request.method() == Method::GET
+        && request.uri().path().contains("/metadata/conditional/")
+        && let Some(instant) = *native.one_instant.lock().await
+    {
+        let (parts, body) = next.run(request).await.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let mut receipt: Value = serde_json::from_slice(&bytes).unwrap();
+        receipt["applied_at"] = json!(instant);
+        return (parts.status, Json(receipt)).into_response();
     }
     if native.priority_fault.load(Ordering::SeqCst) == 1
         && request.method() == Method::GET
@@ -816,6 +972,11 @@ async fn claim_reply_fault(
             barrier.wait().await;
         }
     }
+    if command.pointer("/patch/gate_orphan_claim").is_some()
+        && native.negative_barrier.swap(0, Ordering::SeqCst) == 1
+    {
+        acceptance_barrier(native).await;
+    }
     let submitting = command.pointer("/patch/gate_submission").is_some();
     let sending = command
         .pointer("/patch/gate_launch_attempt/state")
@@ -843,7 +1004,7 @@ async fn claim_reply_fault(
         && response.status().is_success()
         && native.submission_barrier.swap(0, Ordering::SeqCst) == 1
     {
-        acceptance_barrier(&native).await;
+        acceptance_barrier(native).await;
     }
     if fault == 1 && response.status().is_success() {
         return status(StatusCode::SERVICE_UNAVAILABLE, "CommittedReplyUnavailable");
@@ -863,6 +1024,34 @@ async fn claim_reply_fault(
 /// resolves it to that agent's canonical id before any write is judged.
 const FIXTURE_ALIAS: &str = "builder@example.invalid";
 
+/// The recorded `prove-gate-volume` run that makes `node` a host a
+/// request may be bound to (`node_binding::proof_of`).
+async fn prove_gate_volume(repo: &boss_jobs::InMemoryJobs, node: &str) {
+    let mut proof = boss_core::job::Job::new(
+        "ops-request",
+        boss_core::job::Subject::new("custom", "forge"),
+        format!("prove-gate-volume {node} on forge"),
+        "agent-test",
+        boss_core::job::Priority::Standard,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
+    );
+    proof.status = boss_core::job::JobStatus::Closed;
+    proof.metadata = json!({"verb": "prove-gate-volume", "args": [node], "host": "forge"});
+    repo.create_job(&proof).await.unwrap();
+    let mut execute = boss_core::job::Step::new(proof.id, "task", "Run prove-gate-volume", 3);
+    execute.spec_slug = Some("execute".into());
+    execute.status = boss_core::job::StepStatus::Completed;
+    execute.metadata = json!({
+        "disposition": "answered", "exit_code": "0", "output": "ran\n",
+        "effect": format!(
+            "prove-gate-volume: PROVEN {node} device 66311 marker /gate-runs/.gate-volume \
+             — Job gate-volume-proof completed on {node}, and its log reads the marker \
+             back: proven 2026-11-11T20:11:50Z node={node}"
+        ),
+    });
+    repo.add_step(&execute).await.unwrap();
+}
+
 impl Fixture {
     async fn new() -> Self {
         Self::configured(None, false).await
@@ -871,12 +1060,29 @@ impl Fixture {
     /// registered under [`FIXTURE_ALIAS`] — the live shape in which a
     /// gate signed as an alias meets a receipt naming the canonical id.
     async fn aliased() -> Self {
-        Self::configured_with(None, false, true).await
+        Self::configured_with(None, false, true, &["w-1"]).await
     }
     async fn configured(schema: Option<Value>, for_cli: bool) -> Self {
-        Self::configured_with(schema, for_cli, false).await
+        Self::configured_with(schema, for_cli, false, &["w-1"]).await
     }
-    async fn configured_with(schema: Option<Value>, for_cli: bool, login: bool) -> Self {
+    /// `hosts`: the nodes whose gate volume is proven on the record.
+    async fn configured_with(
+        schema: Option<Value>,
+        for_cli: bool,
+        login: bool,
+        hosts: &[&str],
+    ) -> Self {
+        Self::configured_moving(schema, for_cli, login, hosts, None).await
+    }
+    /// `bound`: the minutes the gates row declares a request may wait
+    /// before it moves; none is the shipped row.
+    async fn configured_moving(
+        schema: Option<Value>,
+        for_cli: bool,
+        login: bool,
+        hosts: &[&str],
+        bound: Option<u32>,
+    ) -> Self {
         use boss_jobs::registry::InMemoryWorkflows;
         // Hold both declared service ports on a unique loopback address.
         // This exercises live door address derivation without a shared
@@ -964,27 +1170,9 @@ impl Fixture {
         // 4c56af06 and 690b7fa7 prove it live: the launcher offers only a
         // proven host (review 44e711b4 A4), so a fixture without the
         // record would render every request unbound.
-        let mut proof = boss_core::job::Job::new(
-            "ops-request",
-            boss_core::job::Subject::new("custom", "forge"),
-            "prove-gate-volume w-1 on forge",
-            "agent-test",
-            boss_core::job::Priority::Standard,
-            chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
-        );
-        proof.status = boss_core::job::JobStatus::Closed;
-        proof.metadata = json!({"verb": "prove-gate-volume", "args": ["w-1"], "host": "forge"});
-        repo.create_job(&proof).await.unwrap();
-        let mut execute = boss_core::job::Step::new(proof.id, "task", "Run prove-gate-volume", 3);
-        execute.spec_slug = Some("execute".into());
-        execute.status = boss_core::job::StepStatus::Completed;
-        execute.metadata = json!({
-            "disposition": "answered", "exit_code": "0", "output": "ran\n",
-            "effect": "prove-gate-volume: PROVEN w-1 device 66311 marker /gate-runs/.gate-volume \
-                       — Job gate-volume-proof completed on w-1, and its log reads the marker \
-                       back: proven 2026-11-11T20:11:50Z node=w-1",
-        });
-        repo.add_step(&execute).await.unwrap();
+        for node in hosts {
+            prove_gate_volume(&repo, node).await;
+        }
         let repo = Arc::new(repo.with_workflows(registry.clone()));
         let bus = boss_testing::RecordingEventBus::new();
         let mut state = boss_jobs::http::JobsApiState::minimal(
@@ -1012,13 +1200,16 @@ impl Fixture {
         // The gate capacity is the `gates` station's bays (item
         // 0a78f8f8), so the fixture serves the bundle's own row — the
         // number a reservation and a resident pass hold to.
-        let gates = boss_jobs::seed_loader::load_stations(
+        let mut gates = boss_jobs::seed_loader::load_stations(
             boss_jobs::station_seed::platform_stations_path(),
         )
         .unwrap()
         .into_iter()
         .find(|row| row.name == boss_jobs::stations::GATES_STATION)
         .unwrap();
+        // Not the shipped row's: a test that names no bound is one where
+        // no request moves.
+        gates.gate_move_after_minutes = bound;
         let stations = boss_jobs::InMemoryStations::new();
         stations.seed(gates).unwrap();
         state.stations = Some(Arc::new(stations));
@@ -1120,6 +1311,7 @@ impl Fixture {
                 checkout: None,
                 manifest: None,
                 trial_arm: None,
+                measurement: None,
                 at: None,
             },
             repo,
@@ -1127,6 +1319,31 @@ impl Fixture {
             _files: files,
             servers: vec![kube_server, jobs_server, files_server],
         }
+    }
+    /// A forge whose branch `fixture` stands at the head returned.
+    fn forge_clone(&self) -> (PathBuf, String) {
+        let checkout = self._files.path().join("moved-request-clone");
+        std::fs::create_dir(&checkout).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=Fixture"])
+                .args(["-c", "user.email=fixture@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--initial-branch=fixture"]);
+        git(&["commit", "--allow-empty", "-m", "Fixture"]);
+        git(&["remote", "add", "origin", checkout.to_str().unwrap()]);
+        let head = git(&["rev-parse", "HEAD"]);
+        (checkout, head)
     }
     fn ordinary_input(&self, operation: &str) -> Input {
         let checkout = self._files.path().join("ordinary-checkout");
@@ -1594,6 +1811,36 @@ async fn an_alias_caller_claims_confirms_and_sends_through_create_on() {
         "the attempt names the canonical actor the receipt names, never the alias"
     );
     assert!(model::read(&metadata).unwrap().unwrap().consumed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_packet_census_reports_an_oversized_projection_before_upload() {
+    let fixture = Fixture::new().await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let cap = crate::attach::largest_file();
+    fixture.native.jobs.lock().await.insert(
+        "gate-wide".into(),
+        json!({
+            "metadata": {"name": "gate-wide", "namespace": "fixture", "uid": "wide",
+                "labels": {"app": "gate-runner"}},
+            "spec": {},
+            "status": {"conditions": [{"message": "x".repeat(cap as usize)}]}
+        }),
+    );
+    let error = native_census_on(&doors, "fixture", "app=gate-runner", &fixture.input.packet)
+        .await
+        .err()
+        .expect("the required decision evidence cannot fit");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!(
+            "projected native packet census exceeds the {cap}-byte artifact bound"
+        )),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3514,6 +3761,117 @@ async fn ordinary_cli_commits_resident_default_and_explicit_staged_submissions_w
             "fault {owner}"
         );
         assert_eq!(receipt.job_id.to_string(), packet);
+    }
+}
+
+/// Backlog 68c9d3b7, through the actual verb: a gate launched as a
+/// measurement is one to the yard's own reader once it is green, the same
+/// gate without the flag is a change waiting for its car, and a measurement
+/// that also asks for a car is refused before any packet is filed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_declared_a_measurement_is_never_a_change_waiting_for_its_car() {
+    let green = [json!({"verdict": "green"})];
+    for (measured, stuck) in [(true, false), (false, true)] {
+        let fixture = Fixture::configured(None, true).await;
+        let mut input = fixture.ordinary_input("ordinary");
+        input.measurement = measured.then(|| "Time the web phase".to_string());
+        assert!(
+            fixture
+                .finish(fixture.spawn_input("measured", &input), "measured")
+                .await
+        );
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        let rows = api(
+            &qualification_doors(&client, &input),
+            reqwest::Method::GET,
+            "/api/jobs?kind=gate-run&status=open&full=true&limit=50",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let submitted: Vec<_> = rows["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.pointer("/metadata/gate_submission").is_some())
+            .collect();
+        assert_eq!(submitted.len(), 1);
+        let found =
+            boss_jobs::stranded::unparked_green(&submitted[0]["metadata"], green.iter(), |_| false);
+        assert_eq!(found.is_some(), stuck, "measured={measured}: {found:?}");
+    }
+
+    let fixture = Fixture::configured(None, true).await;
+    let mut input = fixture.ordinary_input("park-first");
+    input.measurement = Some("Time the web phase".into());
+    let before = fixture.native.jobs_requests.lock().await.len();
+    let ok = fixture
+        .finish(fixture.spawn_input("both", &input), "both")
+        .await;
+    let said = std::fs::read_to_string(fixture._files.path().join("both.stderr")).unwrap();
+    assert!(
+        !ok && said.contains("--measurement-only with --park-*"),
+        "{said}"
+    );
+    let heard = fixture.native.jobs_requests.lock().await[before..].to_vec();
+    assert!(heard.is_empty(), "nothing reached the jobs API: {heard:?}");
+}
+
+/// Review c12eba33 F4, through the actual verb: a marker on the packet that
+/// the launcher never wrote is not submitted as theirs, so an ordinary
+/// green still waits for its car.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_gate_is_no_measurement_by_another_hands_marker() {
+    let fixture = Fixture::configured(None, true).await;
+    fixture.native.filing_refused.store(2, Ordering::SeqCst);
+    let input = fixture.ordinary_input("ordinary");
+    let ok = fixture
+        .finish(fixture.spawn_input("marked", &input), "marked")
+        .await;
+    let said = std::fs::read_to_string(fixture._files.path().join("marked.stderr")).unwrap();
+    assert!(ok, "{said}");
+    let row = submitted_gate_runs(&input).await.remove(0);
+    let source = &row["metadata"]["gate_submission"]["source"];
+    assert!(source.get("measurement_only").is_none(), "{source}");
+    let green = [json!({"verdict": "green"})];
+    assert!(
+        boss_jobs::stranded::unparked_green(&row["metadata"], green.iter(), |_| false).is_some()
+    );
+}
+
+/// Review c12eba33 F3, through the actual verb: a change and a measurement
+/// at one head never share a gate-run, whichever was asked for first, nor
+/// do two measurements made for different reasons. The same measurement
+/// asked for again is told how to follow the run it already has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_and_a_measurement_never_share_a_gate_run_through_the_verb() {
+    let web = Some("Time the web phase");
+    for (first, second, told) in [
+        (web, None, "REFUSED - open gate-run"),
+        (None, web, "REFUSED - open gate-run"),
+        (web, Some("Another reason"), "REFUSED - open gate-run"),
+        (web, web, "Reattach with boss gate"),
+    ] {
+        let fixture = Fixture::configured(None, true).await;
+        let mut input = fixture.ordinary_input("ordinary");
+        input.measurement = first.map(str::to_string);
+        let first_ok = fixture
+            .finish(fixture.spawn_input("first", &input), "first")
+            .await;
+        assert!(first_ok, "{first:?}");
+        input.measurement = second.map(str::to_string);
+        let ok = fixture
+            .finish(fixture.spawn_input("second", &input), "second")
+            .await;
+        let said = std::fs::read_to_string(fixture._files.path().join("second.stderr")).unwrap();
+        assert!(
+            !ok && said.contains(told),
+            "{first:?} then {second:?}: {said}"
+        );
+        assert_eq!(submitted_gate_runs(&input).await.len(), 1);
     }
 }
 
@@ -6467,6 +6825,49 @@ async fn submitted_gate_runs(input: &Input) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn competing_gate_filings_keep_the_winners_park_intent() {
+    let fixture = Fixture::configured(None, true).await;
+    let first = fixture.ordinary_input("park-first");
+    let mut second = first.clone();
+    second.operation = "park-second".into();
+    let (left, right) = tokio::join!(
+        fixture.finish(fixture.spawn_input("park-first", &first), "park-first"),
+        fixture.finish(fixture.spawn_input("park-second", &second), "park-second"),
+    );
+    let (winner, loser) = match (left, right) {
+        (true, false) => ("park-first", "park-second"),
+        (false, true) => ("park-second", "park-first"),
+        outcomes => panic!("expected one accepted gate and one refusal, got {outcomes:?}"),
+    };
+    let diagnostic =
+        std::fs::read_to_string(fixture._files.path().join(format!("{loser}.stderr"))).unwrap();
+    assert!(diagnostic.contains("--park-*"), "{diagnostic}");
+    let submitted = submitted_gate_runs(&first).await;
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0]["metadata"][crate::gate::PARK_SUMMARY], winner);
+    let (open, _) = fixture
+        .repo
+        .list_jobs(
+            &boss_jobs::port::JobFilter {
+                kind: Some("gate-run".into()),
+                status: Some(boss_core::job::JobStatus::Open),
+                ..Default::default()
+            },
+            20,
+            0,
+        )
+        .await
+        .unwrap();
+    let head = &submitted[0]["metadata"]["sha"];
+    assert_eq!(
+        open.iter()
+            .filter(|job| job.metadata["branch"] == "fixture" && &job.metadata["sha"] == head)
+            .count(),
+        1
+    );
+}
+
 /// ONE ARM OF THE WIDTH TRIAL, through the actual verb and the resident
 /// launch (backlog 4d3550a8, design f9cad6eb D5 as amended 2026-11-27):
 /// `boss gate --trial <experiment> --arm B` inside the window files one
@@ -6909,4 +7310,988 @@ async fn an_ordinary_gate_is_not_reused_as_an_arms_packet_but_the_same_arm_is() 
         1,
         "and files no second packet"
     );
+}
+
+/// A live gate Job bound to `node`, as `node_binding::bind` binds one.
+fn gate_job_on(name: &str, packet: &str, node: &str) -> Value {
+    let mut job = stored_gate_job(name, packet);
+    job["spec"] = json!({"template":{"spec":{"affinity":{"nodeAffinity":{
+        "requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[
+            {"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In",
+                "values":[node]}]}]}}}}}});
+    job
+}
+
+/// THE LINE IS COUNTED WHEN A REQUEST IS BOUND TO ITS NODE (backlog
+/// 7fe00359), through the real doors: the open gate-runs off the jobs
+/// API, each waiting request's node off its retained bytes, the bays off
+/// the native census. Every bay is busy throughout, so the choice before
+/// this read zero free on both hosts and bound every request to w-1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_request_is_bound_to_the_host_whose_line_is_shorter() {
+    let fixture = Fixture::configured_with(None, false, false, &["w-1", "w-4"]).await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    let original = fixture
+        .repo
+        .get_job(&boss_core::job::JobId::from_uuid(
+            Uuid::parse_str(&fixture.input.packet).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut packets = Vec::new();
+    for _ in 0..3 {
+        let mut row = original.clone();
+        row.id = boss_core::job::JobId::from_uuid(Uuid::new_v4());
+        fixture.repo.create_job(&row).await.unwrap();
+        packets.push(row.id.to_string());
+    }
+    for (name, node) in [("a", "w-1"), ("b", "w-1"), ("c", "w-1"), ("d", "w-4")] {
+        fixture
+            .native
+            .jobs
+            .lock()
+            .await
+            .insert(name.into(), gate_job_on(name, name, node));
+    }
+    let bound = async |packet: &str| {
+        renew_on(&doors, packet, now).await.unwrap();
+        let (intent, bytes) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            FIXTURE_HEAD,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .expect("no read of the line may refuse a gate");
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        (
+            crate::gate::node_binding::bound_node(&request).unwrap(),
+            intent,
+        )
+    };
+
+    // Nobody waits: the tie is w-1's, and the request joins its line.
+    let first = &fixture.input.packet;
+    let (node, intent) = bound(first).await;
+    assert_eq!(node, "w-1");
+    submission::submit_on(
+        &doors,
+        &intent,
+        &json!({"branch":"fixture","sha":FIXTURE_HEAD,"worktree":"fixture-original-checkout"}),
+    )
+    .await
+    .unwrap();
+
+    // One waits on w-1 and none on w-4.
+    assert_eq!(bound(&packets[0]).await.0, "w-4");
+
+    // The first request's Job runs in one of w-1's three bays, and its
+    // packet does not say so yet: one load, not two.
+    let ended = {
+        let mut jobs = fixture.native.jobs.lock().await;
+        let ended = jobs.remove("c").unwrap();
+        jobs.insert("first".into(), gate_job_on("first", first, "w-1"));
+        ended
+    };
+    assert_eq!(bound(&packets[1]).await.0, "w-1");
+
+    // It waits again and the line cannot be read: the choice is the one
+    // made on bays alone, and the gate is not refused.
+    {
+        let mut jobs = fixture.native.jobs.lock().await;
+        jobs.remove("first");
+        jobs.insert("c".into(), ended);
+    }
+    fixture.repo.fail_jobs_list("gate-run", 0);
+    assert_eq!(bound(&packets[2]).await.0, "w-1");
+}
+
+/// A CLAIM WHOSE GATE JOB IS GONE FREES ITS BAY AT SUBMISSION TOO (backlog
+/// 8b3ee014), through the real doors. On 2026-12-24 w-4's one bay was
+/// claimed for a gate-run of 12-18 whose Job had aged out, and the
+/// submission judged that claim at the epoch, where nothing is ever past
+/// its grace: w-4 read full, all 65 requests measured that day were bound
+/// to w-1, and only one bound to w-4 could have retaken the bay. Judged by
+/// the clock it was handed, the submission reads the bay free, and the
+/// send retakes it. A claim inside its grace still holds the bay: its gate
+/// Job may be on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_whose_gate_job_is_gone_does_not_hold_its_host_at_submission() {
+    let fixture = Fixture::configured_with(None, false, false, &["w-1", "w-4"]).await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = qualification_doors(&client, &fixture.input);
+    // The clock `prepare_on` hands `choose_on` in this file.
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    let packet = &fixture.input.packet;
+    renew_on(&doors, packet, now).await.unwrap();
+
+    // w-1's three bays run three gates; w-4's one bay is claimed for a
+    // gate-run with no gate Job.
+    let claim = |index: usize, packet: &str, age_secs: i64| {
+        let mut claim = bay::claim_document(index, packet, "fixture", "fixture.invalid/gate");
+        claim["metadata"]["uid"] = json!(format!("uid-{packet}"));
+        claim["metadata"]["creationTimestamp"] =
+            json!((now - chrono::Duration::seconds(age_secs)).to_rfc3339());
+        claim
+    };
+    for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let mut jobs = fixture.native.jobs.lock().await;
+        jobs.insert(name.into(), gate_job_on(name, name, "w-1"));
+        let mut bays = fixture.native.bays.lock().await;
+        bays.insert(bay::bay_name(index), claim(index, name, 1_200));
+    }
+    let bound_beside_a_claim_aged = async |age_secs: i64| {
+        fixture
+            .native
+            .bays
+            .lock()
+            .await
+            .insert(bay::bay_name(3), claim(3, "gone", age_secs));
+        let (_, bytes) = prepare_on(
+            &doors,
+            packet,
+            "fixture",
+            FIXTURE_HEAD,
+            "full",
+            &fixture_manifest(packet, ""),
+        )
+        .await
+        .unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        (
+            crate::gate::node_binding::bound_node(&request).unwrap(),
+            request,
+        )
+    };
+
+    // Young: held. Neither host has a bay free, and the tie is w-1's.
+    let young = bound_beside_a_claim_aged(bay::PENDING_GRACE_SECS - 1).await;
+    assert_eq!(young.0, "w-1", "a claim inside its grace holds its bay");
+
+    // Past its grace: free, and w-4 is the one host with a bay.
+    let (node, request) = bound_beside_a_claim_aged(bay::PENDING_GRACE_SECS).await;
+    assert_eq!(node, "w-4", "a claim whose gate Job is gone holds no bay");
+
+    // The send retakes that bay, so the stale claim ends here.
+    let (held, record) = bay::reserve_on(&doors, "fixture", packet, &request, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (held.name, &record["node"]),
+        (bay::bay_name(3), &json!("w-4"))
+    );
+    let bays = fixture.native.bays.lock().await;
+    assert_eq!(
+        bays[&bay::bay_name(3)]["metadata"]["labels"]["boss.dev/packet"],
+        json!(packet)
+    );
+}
+
+/// One bay, and a request accepted before another, moved to a second host
+/// by a successor submitted after both (design ba7d80d1). `withdrawn`:
+/// whether the original's guarded claim names that successor. Answers the
+/// pass's report with the original, the successor and the other request.
+/// `early`: how long before the original's own acceptance both records
+/// put its place. `tied`: the ids of the original and the other request,
+/// when all three are to be accepted at one instant.
+async fn a_pass_over_a_moved_request(
+    withdrawn: bool,
+    early: chrono::Duration,
+    tied: Option<[Uuid; 2]>,
+) -> (Fixture, supervisor::Report, [String; 3]) {
+    use boss_jobs::gate_move;
+    let fixture = Fixture::new().await;
+    let (checkout, head) = fixture.forge_clone();
+    let own = Uuid::parse_str(&fixture.input.packet).unwrap();
+    let [first, other] = tied.unwrap_or_else(|| [own, Uuid::new_v4()]);
+    let template = fixture
+        .repo
+        .get_job(&boss_core::job::JobId::from_uuid(own))
+        .await
+        .unwrap()
+        .unwrap();
+    let source = json!({"branch":"fixture","sha":head,"worktree":"fixture-original-checkout"});
+    let packets = [first, gate_move::successor_of(first), other];
+    for id in packets.iter().filter(|id| **id != own) {
+        let mut row = template.clone();
+        row.id = boss_core::job::JobId::from_uuid(*id);
+        row.metadata = source.clone();
+        fixture.repo.create_job(&row).await.unwrap();
+    }
+    let [original, successor, other] = packets.map(|id| id.to_string());
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let builder = qualification_doors(&client, &fixture.input);
+    let mut input = fixture.input.clone();
+    input.operation = "supervise".into();
+    let resident = qualification_doors(&client, &input);
+    let now = model::instant("2026-10-16T13:00:00Z").unwrap();
+    let submit = async |doors: &Doors<'_>, packet: &str, extra: Value| {
+        renew_on(doors, packet, now).await.unwrap();
+        let mut patch = source.clone();
+        for (key, value) in extra.as_object().unwrap() {
+            patch[key] = value.clone();
+        }
+        api(
+            doors,
+            reqwest::Method::PATCH,
+            &format!("/api/jobs/{packet}/metadata"),
+            Some(json!({"sha":head})),
+        )
+        .await
+        .unwrap();
+        let manifest = fixture_manifest(packet, "");
+        let (intent, _) = prepare_on(doors, packet, "fixture", &head, "full", &manifest)
+            .await
+            .unwrap();
+        submission::submit_on(doors, &intent, &patch).await.unwrap()
+    };
+    // Both under one source run, so the queue pass judges the successor on
+    // its original's claim (review df01ef90 A1). A move whose two records
+    // disagree has none: acceptance would refuse it before the line could.
+    let run = if withdrawn && early.is_zero() {
+        Some(fixture.source_claim("").await.0)
+    } else {
+        None
+    };
+    let accepted = submit(&builder, &original, json!({"agent_run": run})).await;
+    let between = submit(&builder, &other, json!({})).await;
+    let mut moved = gate_move::HostMove::of(&accepted.job, &accepted, "w-1", "w-4").unwrap();
+    moved.accepted_at -= early;
+    let mut receipt = withdrawal_receipt("moved to w-4", None);
+    receipt[gate_move::MOVED_TO] = json!(moved);
+    if withdrawn {
+        settlement::claim_on(&resident, &original, "fixture", &receipt, now)
+            .await
+            .unwrap();
+    }
+    let late = submit(
+        &resident,
+        &successor,
+        json!({gate_move::KEY: moved, "agent_run": run}),
+    )
+    .await;
+    if withdrawn {
+        // The move's last write, which lets its successor go.
+        let id = boss_core::job::JobId::from_uuid(first);
+        let mut verdict = boss_core::job::Step::new(id, "gate-verdict", "Record the receipt", 1);
+        verdict.spec_slug = Some("record-verdict".into());
+        verdict.status = boss_core::job::StepStatus::Completed;
+        verdict.metadata = json!({"receipt": receipt.to_string()});
+        fixture.repo.add_step(&verdict).await.unwrap();
+    }
+    assert!(accepted.applied_at < between.applied_at && between.applied_at < late.applied_at);
+    assert_eq!(late.actor, gate_move::SUPERVISOR);
+    assert_eq!(identity::CONDUCTOR, gate_move::SUPERVISOR);
+    if tied.is_some() {
+        *fixture.native.one_instant.lock().await = Some(accepted.applied_at);
+    }
+    let report = supervisor::pass_on(&resident, &checkout, "fixture", 1, now)
+        .await
+        .unwrap();
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 1);
+    (fixture, report, [original, successor, other])
+}
+
+/// A MOVED REQUEST KEEPS ITS PLACE AND RUNS ONCE (design ba7d80d1, backlog
+/// 7fe00359). The successor was accepted last and takes the one bay from
+/// the request accepted between; the original, read still open though the
+/// move's last write is made, launches nothing and counts ahead of nobody,
+/// and its packet says where it went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_request_launches_once_at_the_place_it_was_accepted() {
+    let (fixture, report, [original, successor, other]) =
+        a_pass_over_a_moved_request(true, chrono::Duration::zero(), None).await;
+    assert_eq!(
+        report.launched,
+        std::slice::from_ref(&successor),
+        "{report:?}"
+    );
+    assert_eq!(report.waiting.len(), 1, "{report:?}");
+    assert_eq!(report.waiting[0]["packet"], json!(other));
+    assert_eq!(report.waiting[0]["position"], json!(1), "{report:?}");
+    let kept = fixture.metadata().await;
+    let why = kept[crate::gate::QUEUE_RETAINED]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        why.contains("moved from w-1 to w-4") && why.contains(&successor),
+        "{kept}"
+    );
+    assert!(kept.get(attempt::KEY).is_none(), "{original} was sent");
+}
+
+/// ONE BRANCH NEVER RUNS TWICE. While the original's record does not say
+/// it was withdrawn for this successor, the original launches and the
+/// successor does not, whatever place it claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_waits_until_its_original_is_withdrawn_for_it() {
+    let (_fixture, report, [original, successor, _]) =
+        a_pass_over_a_moved_request(false, chrono::Duration::zero(), None).await;
+    assert_eq!(
+        report.launched,
+        std::slice::from_ref(&original),
+        "{report:?}"
+    );
+    assert!(
+        report.retained.iter().any(|kept| {
+            kept["packet"] == json!(successor)
+                && kept["reason"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("does not record its withdrawal"))
+        }),
+        "{report:?}"
+    );
+}
+
+/// The place inherited is the one the original's own receipt gives, even
+/// when both records agree on an older one: the next request goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inherited_place_is_held_to_the_originals_own_receipt() {
+    let (_fixture, report, [_, successor, other]) =
+        a_pass_over_a_moved_request(true, chrono::Duration::hours(1), None).await;
+    assert_eq!(report.launched, [other], "{report:?}");
+    assert!(
+        report.retained.iter().any(|kept| {
+            kept["packet"] == json!(successor)
+                && kept["reason"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("inherits a place at"))
+        }),
+        "{report:?}"
+    );
+}
+
+/// THE TIE IS THE ORIGINAL'S (review 2504a449 F1). Two requests accepted
+/// at one instant and one bay: the moved one launches first only if its
+/// original's id sorts first, wherever its successor's id sorts, and the
+/// successor is what is launched and reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_request_keeps_its_side_of_a_tie() {
+    for (own, peer, ahead) in [(1, 2, true), (u128::MAX - 1, u128::MAX - 2, false)] {
+        let ids = [own, peer].map(Uuid::from_u128);
+        let (_fixture, report, [_, successor, other]) =
+            a_pass_over_a_moved_request(true, chrono::Duration::zero(), Some(ids)).await;
+        assert_eq!(successor > other, ahead, "its own id sorts the other way");
+        let [first, second] = if ahead {
+            [successor, other]
+        } else {
+            [other, successor]
+        };
+        assert_eq!(report.launched, [first], "{report:?}");
+        assert_eq!(report.waiting.len(), 1, "{report:?}");
+        assert_eq!(report.waiting[0]["packet"], json!(second), "{report:?}");
+        assert_eq!(report.waiting[0]["position"], json!(1), "{report:?}");
+    }
+}
+
+/// A gate request under a source run, accepted from its builder, and the
+/// successor packet design ba7d80d1 derives for it, prepared but not yet
+/// submitted (backlog 7fe00359).
+struct MovedUnderARun {
+    fixture: Fixture,
+    run: String,
+    parent: String,
+    client: crate::machine_http::MachineClient,
+    /// The original's accepted source, less what a submission makes itself.
+    source: Value,
+    moved: boss_jobs::gate_move::HostMove,
+    intent: LaunchIntent,
+}
+
+impl MovedUnderARun {
+    async fn new() -> Self {
+        use boss_core::job::{JobId, StepId};
+        use boss_jobs::gate_move;
+        let fixture = Fixture::new().await;
+        let (run, parent) = fixture.source_claim("").await;
+        let first = JobId::from_uuid(Uuid::parse_str(&fixture.input.packet).unwrap());
+        let mut next = fixture.repo.get_job(&first).await.unwrap().unwrap();
+        next.id = JobId::from_uuid(gate_move::successor_of(*first.inner().as_uuid()));
+        fixture.repo.create_job(&next).await.unwrap();
+        for mut step in fixture.repo.list_steps(&first).await.unwrap() {
+            step.id = StepId::new();
+            step.job_id = next.id;
+            fixture.repo.add_step(&step).await.unwrap();
+        }
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        let builder = qualification_doors(&client, &fixture.input);
+        let mut intents = Vec::new();
+        for packet in [first.to_string(), next.id.to_string()] {
+            renew_on(&builder, &packet, chrono::Utc::now())
+                .await
+                .unwrap();
+            let manifest = fixture_manifest(&packet, "");
+            let (intent, _) = prepare_on(
+                &builder,
+                &packet,
+                "fixture",
+                FIXTURE_HEAD,
+                "full",
+                &manifest,
+            )
+            .await
+            .unwrap();
+            intents.push(intent);
+        }
+        let accepted = submission::submit_on(
+            &builder,
+            &intents[0],
+            &json!({"agent_run":run,"hold":"waits for its review"}),
+        )
+        .await
+        .unwrap();
+        let mut source = accepted.job.metadata[model::SUBMISSION]["source"].clone();
+        for made in [
+            "gate_source_claim",
+            "gate_source_reads",
+            "gate_queue_policy",
+        ] {
+            source.as_object_mut().unwrap().remove(made);
+        }
+        let moved = gate_move::HostMove::of(&accepted.job, &accepted, "w-1", "w-4").unwrap();
+        Self {
+            run,
+            parent,
+            client,
+            source,
+            moved,
+            intent: intents.remove(1),
+            fixture,
+        }
+    }
+
+    fn resident(&self) -> Doors<'_> {
+        let mut input = self.fixture.input.clone();
+        input.operation = "supervise".into();
+        qualification_doors(&self.client, &input)
+    }
+
+    /// The original's guarded negative claim, in favour of `moved`.
+    async fn withdraw(&self) {
+        let mut receipt = withdrawal_receipt("moved to w-4", None);
+        receipt[boss_jobs::gate_move::MOVED_TO] = json!(self.moved);
+        let original = self.moved.from.to_string();
+        settlement::claim_on(
+            &self.resident(),
+            &original,
+            "fixture",
+            &receipt,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The successor's submission by the resident: the original's source
+    /// and the move, with `change` over both.
+    async fn submit(&self, change: Value) -> Result<Receipt> {
+        self.submit_as(&self.resident(), change).await
+    }
+    async fn submit_as(&self, doors: &Doors<'_>, change: Value) -> Result<Receipt> {
+        let mut patch = self.source.clone();
+        patch[boss_jobs::gate_move::KEY] = json!(self.moved);
+        for (key, value) in change.as_object().unwrap() {
+            patch[key] = value.clone();
+        }
+        submission::submit_on(doors, &self.intent, &patch).await
+    }
+
+    async fn close(&self, id: &str) {
+        let id = boss_core::job::JobId::from_uuid(Uuid::parse_str(id).unwrap());
+        let mut row = self.fixture.repo.get_job(&id).await.unwrap().unwrap();
+        row.status = boss_core::job::JobStatus::Closed;
+        self.fixture.repo.update_job(&row).await.unwrap();
+    }
+
+    async fn successor(&self) -> Value {
+        read_on(&self.resident(), &self.moved.to.to_string())
+            .await
+            .unwrap()
+    }
+}
+
+/// A MOVED REQUEST CARRIES ITS ORIGINAL'S SOURCE CLAIM (backlog 7fe00359).
+/// The run made one claim and bound one gate, the original. The successor
+/// holds that same claim, the binding still names the original and is
+/// written once, and the successor launches, before its original's close
+/// and after it. The original never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_request_launches_under_its_originals_source_claim() {
+    for closed in [false, true] {
+        let moved = MovedUnderARun::new().await;
+        let binding = moved.fixture.native.binding_commands.lock().await.clone();
+        moved.withdraw().await;
+        moved.submit(json!({})).await.unwrap();
+        let of = |row: &Value| row[model::SUBMISSION]["source"]["gate_source_claim"].clone();
+        let claim = of(&moved.fixture.metadata().await);
+        assert_eq!(claim["run"], json!(moved.run));
+        assert_eq!(of(&moved.successor().await["metadata"]), claim);
+        assert_eq!(
+            *moved.fixture.native.binding_commands.lock().await,
+            binding,
+            "a move writes no second binding"
+        );
+        let run = read_on(&moved.resident(), &moved.run).await.unwrap();
+        assert_eq!(
+            run["metadata"][source_claim::GATE_REQUEST]["gate_run"],
+            json!(moved.moved.from)
+        );
+        if closed {
+            moved.close(&moved.moved.from.to_string()).await;
+        }
+        let now = chrono::Utc::now();
+        let from = moved.moved.from.to_string();
+        assert!(
+            submission::launch_on(&moved.resident(), &from, now)
+                .await
+                .is_err()
+        );
+        let to = moved.moved.to.to_string();
+        submission::launch_on(&moved.resident(), &to, now)
+            .await
+            .unwrap();
+        assert_eq!(moved.fixture.native.accepted.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// THE CLAIM GOES ONLY THROUGH THE RECORDED MOVE. Each case is one fact
+/// short of it: the second request of the run is refused at acceptance,
+/// writes no submission, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_claim_is_carried_only_by_the_recorded_move_of_the_same_request() {
+    use boss_jobs::gate_move::{HostMove, KEY};
+    for (case, why) in [
+        ("not withdrawn", "does not record its withdrawal"),
+        (
+            "its builder",
+            "only automation:train-conductor moves a request",
+        ),
+        // Judged as any request is, on who holds the run: this fixture
+        // serves no registry that could name the conductor its holder.
+        ("no move named", "/api/agents"),
+        ("another host", "does not record its withdrawal"),
+        ("another acceptance", "was accepted at"),
+        ("a dropped hold", "`hold`"),
+        ("another worktree", "`worktree`"),
+        ("a park intent", "`park_summary`"),
+        ("another head", "another head, mode or namespace"),
+        ("another mode", "another head, mode or namespace"),
+        ("a run bound elsewhere", "is bound to gate"),
+        ("a closed run", "is not the exact open agent-run"),
+        (
+            "a closed parent",
+            "original source parent is no longer open",
+        ),
+    ] {
+        let mut moved = MovedUnderARun::new().await;
+        if case != "not withdrawn" && case != "another acceptance" {
+            moved.withdraw().await;
+        }
+        let mut change = json!({});
+        match case {
+            "no move named" => change[KEY] = Value::Null,
+            "another host" => {
+                let to_node = "w-9".to_string();
+                change[KEY] = json!(HostMove {
+                    to_node,
+                    ..moved.moved.clone()
+                });
+            }
+            "another acceptance" => {
+                moved.moved.accepted_at -= chrono::Duration::hours(1);
+                moved.withdraw().await;
+            }
+            "a dropped hold" => change["hold"] = Value::Null,
+            "another worktree" => change["worktree"] = json!("elsewhere"),
+            "a park intent" => change["park_summary"] = json!("not asked for"),
+            "another head" => moved.intent.head = "2".repeat(40),
+            "another mode" => moved.intent.mode = "--auto".into(),
+            "a run bound elsewhere" => moved
+                .fixture
+                .native
+                .binding_list_fault
+                .store(2, Ordering::SeqCst),
+            "a closed run" => moved.close(&moved.run).await,
+            "a closed parent" => moved.close(&moved.parent).await,
+            _ => {}
+        }
+        let refused = if case == "its builder" {
+            let builder = qualification_doors(&moved.client, &moved.fixture.input);
+            moved.submit_as(&builder, change).await
+        } else {
+            moved.submit(change).await
+        };
+        let error = format!("{:#}", refused.expect_err(case));
+        assert!(error.contains(why), "{case}: {error}");
+        let row = moved.successor().await;
+        assert!(row["metadata"].get(model::SUBMISSION).is_none(), "{case}");
+        assert_eq!(
+            moved.fixture.native.accepted.load(Ordering::SeqCst),
+            0,
+            "{case}"
+        );
+    }
+}
+
+/// THE SEND JUDGES IT AGAIN, as it judges every claim: a run that ended or
+/// a parent that closed after the move, and a successor that no longer
+/// names its original's run or claim, launch nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_requests_claim_is_judged_again_at_the_send() {
+    for (case, why) in [
+        ("a closed run", "is not the exact open agent-run"),
+        (
+            "a closed parent",
+            "original source parent is no longer open",
+        ),
+        ("no run", "`agent_run`"),
+        ("another claim", "source claim is not its original's"),
+    ] {
+        let moved = MovedUnderARun::new().await;
+        moved.withdraw().await;
+        // With no run named there is no claim to judge at acceptance.
+        let change = match case {
+            "no run" => json!({"agent_run": null}),
+            _ => json!({}),
+        };
+        moved.submit(change).await.unwrap();
+        match case {
+            "a closed run" => moved.close(&moved.run).await,
+            "a closed parent" => moved.close(&moved.parent).await,
+            _ => {}
+        }
+        let to = moved.moved.to.to_string();
+        let error = if case == "another claim" {
+            let (mut accepted, _) = submission::original_on(&moved.resident(), &to)
+                .await
+                .unwrap();
+            accepted.source["gate_source_claim"]["holder"] = json!("agent-other");
+            source_claim::verify_on(&moved.resident(), &accepted, &mut vec![])
+                .await
+                .unwrap_err()
+        } else {
+            submission::launch_on(&moved.resident(), &to, chrono::Utc::now())
+                .await
+                .unwrap_err()
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains(why), "{case}: {error}");
+        assert_eq!(
+            moved.fixture.native.accepted.load(Ordering::SeqCst),
+            0,
+            "{case}"
+        );
+    }
+}
+
+/// A REQUEST MOVES ONCE. A successor of a successor is refused, though its
+/// own original records the withdrawal in its favour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_is_not_carried_through_a_second_move() {
+    use boss_jobs::gate_move;
+    let mut moved = MovedUnderARun::new().await;
+    moved.withdraw().await;
+    let receipt = moved.submit(json!({})).await.unwrap();
+    moved.moved = gate_move::HostMove {
+        from: moved.moved.to,
+        to: gate_move::successor_of(moved.moved.to),
+        from_node: "w-4".into(),
+        to_node: "w-1".into(),
+        accepted_at: receipt.applied_at,
+        ..moved.moved
+    };
+    moved.withdraw().await;
+    let to = moved.moved.from.to_string();
+    let (mut again, _) = submission::original_on(&moved.resident(), &to)
+        .await
+        .unwrap();
+    again.intent.packet = moved.moved.to.to_string();
+    again.source[gate_move::KEY] = json!(moved.moved);
+    let error = source_claim::verify_on(&moved.resident(), &again, &mut vec![])
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("moves once"), "{error:#}");
+}
+
+fn runner_manifest(fixture: &Fixture) -> PathBuf {
+    let path = fixture._files.path().join("conductor-gate-runner.yaml");
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../infra/gate-runner/gate-runner.yaml"),
+    )
+    .unwrap()
+    .replace("namespace: boss-dev", "namespace: fixture");
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+fn conductor<'a>(client: &'a crate::machine_http::MachineClient, input: &Input) -> Doors<'a> {
+    let mut input = input.clone();
+    input.operation = "supervise".into();
+    qualification_doors(client, &input)
+}
+
+/// `boss gate --ask` through the actual verb, by a process whose cluster
+/// credentials name nothing: every native read it made would fail. The
+/// conductor renders the Job from its own manifest, never the filer's tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_is_asked_for_without_a_cluster_and_the_conductor_renders_it() {
+    let fixture = Fixture::configured(None, true).await;
+    let mut input = fixture.ordinary_input("ordinary-ask");
+    input.kubeconfig = "/nonexistent/kubeconfig".into();
+    let theirs = std::fs::read_to_string(input.manifest.as_ref().unwrap()).unwrap();
+    std::fs::write(
+        input.manifest.as_ref().unwrap(),
+        theirs.replace("image: ", "image: unreviewed.invalid/"),
+    )
+    .unwrap();
+    let mut filer = fixture.spawn_input("ask", &input);
+    fixture.started(&mut filer, "ask").await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let doors = conductor(&client, &fixture.input);
+    let manifest = runner_manifest(&fixture);
+    let now = model::instant("2026-10-15T13:00:00Z").unwrap();
+    let took = tokio::time::timeout(WORKER_BACKSTOP, async {
+        loop {
+            let answer = asked::pass(&doors, "fixture", &manifest, now).await;
+            assert_eq!(answer["refused"], json!([]), "{answer}");
+            if let Some(packet) = answer["submitted"][0].as_str() {
+                return packet.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    });
+    let packet = took.await.expect("the filer asks");
+    assert!(
+        fixture.finish(filer, "ask").await,
+        "the filer sees its gate submitted and ends"
+    );
+    let (submission, _) = submission::original_on(&doors, &packet).await.unwrap();
+    assert_eq!(submission.submitted_by, identity::CONDUCTOR);
+    assert_eq!(submission.source[asked::KEY]["requested_by"], "agent-test");
+    assert_eq!(
+        submission.source["gate_queue_selection"], "resident-default",
+        "what the filer selected"
+    );
+    let bytes = request_bytes(&doors, &submission.intent).await.unwrap();
+    let job = String::from_utf8(bytes).unwrap();
+    assert!(!job.contains("unreviewed.invalid"), "{job}");
+    let job: Value = serde_json::from_str(&job).unwrap();
+    let executor = gate_executor(&job).unwrap();
+    let environment = job.pointer(&executor).unwrap()["env"].as_array().unwrap();
+    let branch = environment
+        .iter()
+        .find(|entry| entry["name"] == "GATE_BRANCH")
+        .unwrap();
+    assert_eq!(branch["value"], submission.source["branch"]);
+    assert_eq!(fixture.native.accepted.load(Ordering::SeqCst), 0);
+    let again = asked::pass(&doors, "fixture", &manifest, now).await;
+    assert_eq!(again["submitted"], json!([]), "one request, one submission");
+}
+
+/// The claim behind an asked gate is its requester's, bound to this one
+/// gate, and stands at the send although the conductor submitted it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_asked_gate_rests_on_its_requesters_own_run() {
+    let fixture = Fixture::new().await;
+    let (run, parent) = fixture.source_claim("").await;
+    let client =
+        crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let packet = fixture.input.packet.clone();
+    let fields = json!({"agent_run": run, "hold": "waits for its review"});
+    let mut stranger = qualification_doors(&client, &fixture.input);
+    stranger.caller = Some(identity::Caller {
+        id: "agent-other".into(),
+        source: identity::Source::Env,
+    });
+    let error = asked::ask_on(&stranger, &packet, FIXTURE_HEAD, "full", &fields)
+        .await
+        .unwrap_err();
+    // Judged on who holds the run: this fixture serves no registry that
+    // could name another actor its holder.
+    assert!(format!("{error:#}").contains("/api/agents"), "{error:#}");
+    assert!(fixture.metadata().await.get(asked::KEY).is_none());
+
+    let doors = qualification_doors(&client, &fixture.input);
+    asked::ask_on(&doors, &packet, FIXTURE_HEAD, "full", &fields)
+        .await
+        .unwrap();
+    let conductor = conductor(&client, &fixture.input);
+    let now = chrono::Utc::now();
+    let manifest = runner_manifest(&fixture);
+    let answer = asked::pass(&conductor, "fixture", &manifest, now).await;
+    assert_eq!(answer["submitted"], json!([packet]), "{answer}");
+    let (submission, _) = submission::original_on(&conductor, &packet).await.unwrap();
+    assert_eq!(submission.source["gate_source_claim"]["run"], json!(run));
+    assert_eq!(
+        submission.source["gate_source_claim"]["packet"],
+        json!(parent)
+    );
+    source_claim::verify_on(&conductor, &submission, &mut Vec::new())
+        .await
+        .expect("the requester's claim stands at the send");
+    let mut other = submission.clone();
+    other.source[asked::KEY]["requested_by"] = json!("different-worker");
+    source_claim::verify_on(&conductor, &other, &mut Vec::new())
+        .await
+        .expect_err("another actor's name carries no claim to this run");
+}
+
+/// WHAT THE CONDUCTOR WILL NOT SUBMIT. It holds the cluster key, so a row
+/// only somebody wrote is not a request: the receipt must show the named
+/// actor asked for exactly what stands on the packet. The reason is kept
+/// there, and written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_conductor_submits_only_what_a_receipt_shows_was_asked_for() {
+    for (case, reason) in [
+        ("a request nobody made", "no receipt of agent-test"),
+        ("another actor named", "no receipt of agent-other"),
+        ("another mode", "not the one its receipt retains"),
+        ("the hold taken off", "`hold` changed"),
+        ("the head moved", "another branch or head"),
+        ("a run it did not name", "`agent_run` changed"),
+    ] {
+        let fixture = Fixture::new().await;
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        let packet = fixture.input.packet.clone();
+        let doors = qualification_doors(&client, &fixture.input);
+        let mut change = if case == "a request nobody made" {
+            json!({(asked::KEY): {"contract_version": 1, "command": Uuid::new_v4(),
+                "requested_by": "agent-test", "branch": "fixture", "head": FIXTURE_HEAD,
+                "mode": "full", "facts": {}}})
+        } else {
+            let hold = json!({"hold": "waits for its review"});
+            asked::ask_on(&doors, &packet, FIXTURE_HEAD, "full", &hold)
+                .await
+                .unwrap();
+            json!({(asked::KEY): fixture.metadata().await[asked::KEY]})
+        };
+        match case {
+            "another actor named" => change[asked::KEY]["requested_by"] = json!("agent-other"),
+            "another mode" => change[asked::KEY]["mode"] = json!("-p boss-core"),
+            "the hold taken off" => change = json!({"hold": null}),
+            "the head moved" => change = json!({"sha": "f".repeat(40)}),
+            "a run it did not name" => change = json!({"agent_run": Uuid::new_v4()}),
+            _ => {}
+        }
+        let path = format!("/api/jobs/{packet}/metadata");
+        api(&doors, reqwest::Method::PATCH, &path, Some(change))
+            .await
+            .unwrap();
+        let conductor = conductor(&client, &fixture.input);
+        let manifest = runner_manifest(&fixture);
+        let now = chrono::Utc::now();
+        let answer = asked::pass(&conductor, "fixture", &manifest, now).await;
+        assert_eq!(answer["submitted"], json!([]), "{case}: {answer}");
+        let kept = fixture.metadata().await;
+        let why = kept[asked::REFUSED]["reason"].as_str().unwrap_or_default();
+        assert!(why.contains(reason), "{case}: {why}");
+        assert!(kept.get(model::SUBMISSION).is_none(), "{case}");
+        let later = now + chrono::Duration::minutes(5);
+        asked::pass(&conductor, "fixture", &manifest, later).await;
+        assert_eq!(
+            fixture.metadata().await[asked::REFUSED],
+            kept[asked::REFUSED],
+            "{case}: the same reason is written once"
+        );
+        let waited = asked::answered_on(
+            &doors,
+            &packet,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(waited.is_none(), "{case}: the request stands");
+    }
+}
+
+/// WHAT A REQUEST WRITTEN BY HAND CANNOT ADD. `ask_on` runs in the asker's
+/// own process, so its checks bind only an honest asker: the same command
+/// sent straight to the jobs API gets a receipt too, and here it is genuine
+/// in every case. The conductor still refuses what no operator may ask for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_written_by_hand_adds_nothing_an_operator_may_not_ask() {
+    let quoted = "fixture\"\n            - name: ADDED\n              value: \"1";
+    for (case, branch, facts, extra, reason) in [
+        (
+            "the conductor's own relaunch",
+            "fixture",
+            json!({}),
+            json!({(boss_jobs::lost_gate::RELAUNCH_OF): Uuid::new_v4()}),
+            "machine provenance relaunch_of",
+        ),
+        (
+            "a relaunch among its facts",
+            "fixture",
+            json!({(boss_jobs::lost_gate::RELAUNCH_OF): Uuid::new_v4()}),
+            json!({}),
+            "invalid operator submission fact: relaunch_of",
+        ),
+        (
+            "a queue policy of its own",
+            "fixture",
+            json!({"gate_queue_policy": {}}),
+            json!({}),
+            "invalid operator submission fact: gate_queue_policy",
+        ),
+        (
+            "a branch that writes manifest text",
+            quoted,
+            json!({}),
+            json!({"branch": quoted}),
+            "invalid Git branch",
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        let client =
+            crate::machine_http::MachineClient::unstamped(reqwest::Client::builder().no_proxy())
+                .unwrap();
+        let packet = fixture.input.packet.clone();
+        let doors = qualification_doors(&client, &fixture.input);
+        let id = Uuid::new_v4();
+        let mut patch = extra.as_object().unwrap().clone();
+        patch.insert(
+            asked::KEY.into(),
+            json!({"contract_version": 1, "command": id, "requested_by": "agent-test",
+                "branch": branch, "head": FIXTURE_HEAD, "mode": "full", "facts": facts}),
+        );
+        let command = Command {
+            contract_version: 2,
+            idempotency_key: id,
+            expected: submission::expectations(&fixture.metadata().await, patch.keys().cloned()),
+            patch,
+            immutable_keys: vec![],
+            expected_step: None,
+            guarded_keys: vec![],
+        };
+        let receipt = apply_on(&doors, &packet, &command).await.unwrap();
+        assert_eq!(receipt.actor, "agent-test", "{case}: a genuine receipt");
+
+        let conductor = conductor(&client, &fixture.input);
+        let manifest = runner_manifest(&fixture);
+        let answer = asked::pass(&conductor, "fixture", &manifest, chrono::Utc::now()).await;
+        assert_eq!(answer["submitted"], json!([]), "{case}: {answer}");
+        let kept = fixture.metadata().await;
+        let why = kept[asked::REFUSED]["reason"].as_str().unwrap_or_default();
+        assert!(why.contains(reason), "{case}: {why}");
+        assert!(kept.get(model::SUBMISSION).is_none(), "{case}");
+    }
 }

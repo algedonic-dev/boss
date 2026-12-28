@@ -53,6 +53,7 @@ const NOT_READ: &[(&str, &str)] = &[
         "peer_message_",
         "a note boss factory writes and nothing reads back",
     ),
+    ("pg_", "how Postgres names its own schemas"),
     ("policy_floor_", "a fact a converge writes on its run"),
     ("postgres_", "a fact a converge writes on its run"),
     (

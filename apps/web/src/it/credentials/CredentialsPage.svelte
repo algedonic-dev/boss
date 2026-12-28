@@ -90,7 +90,7 @@
   {/if}
 {/snippet}
 
-<div class="cr-root">
+<div class="theme-exec cr-root">
   <PageHeader
     eyebrow="IT · Registry · what the estate holds access with"
     title="Credentials"
@@ -247,7 +247,6 @@
 </div>
 
 <style>
-  .cr-root { padding: 0 32px 32px; }
   .cr-quiet { color: var(--static); font-size: 13px; }
   .cr-summary { color: var(--static); font-size: 13px; margin: 4px 0 12px; }
   .cr-fail {
@@ -288,7 +287,6 @@
   .cr-results { display: flex; flex-direction: column; gap: 2px; font-size: 13px; margin-top: 4px; }
   .cr-filed { color: var(--static); }
   @media (max-width: 640px) {
-    .cr-root { padding: 0 16px 24px; }
     .cr-facts { grid-template-columns: 1fr; }
     .cr-facts dt { margin-top: 6px; }
   }

@@ -145,6 +145,15 @@ standalone_pvc_preserve() {
             '{outcomes:[{state:"recording_debt",reason:"writeback helper failed; no recording claimed",observations:$observations[0]}],transport_records:[]}' > "$writeback"
         echo 'standalone-pvc: write-back recording debt remains; staged claim preservation is independent' >&2
     fi
+    if declare -F run_summary_note >/dev/null; then
+        local debt
+        while IFS= read -r debt; do
+            run_summary_note "$debt"
+        done < <(jq -r '.outcomes[] |
+            select(.state == "recording_debt" and .observation.affected_claims_complete == false) |
+            .observation as $claim | $claim.rendered_roster_refusals[]? |
+            "standalone PVC write-back deferred for \($claim.namespace)/\($claim.claim) with unreadable rendered instance \(.instance)"' "$writeback")
+    fi
     if declare -F run_summary_json_file >/dev/null; then
         local all="$APPLY_DIR/standalone-pvc-all.json"
         if jq -s 'add' "$APPLY_DIR"/standalone-pvc-*.receipt.json > "$all"; then
@@ -514,12 +523,59 @@ outgoing_follow() {
     # Kept two weeks: long enough for the next reader of a dropped roll.
     find "$dir" -maxdepth 1 -name '*.log' -mtime +14 -delete 2>/dev/null || true
     _OUTGOING_LOG="$dir/$ns-$(date -u +%Y%m%dT%H%M%SZ)-$_OUTGOING_POD.log"
+    outgoing_pulls_read "$k" "$ns"
     # shellcheck disable=SC2086 # $k is a command line (docker run … kubectl)
     timeout "${BOSS_OUTGOING_FOLLOW_S:-600}" $k logs -n "$ns" "pod/$_OUTGOING_POD" -c boss \
         -f --timestamps --since-time="$_OUTGOING_SINCE" </dev/null >"$_OUTGOING_LOG" 2>&1 &
     _OUTGOING_PID=$!
     # Let the stream attach before the patch starts the termination.
     sleep "${BOSS_OUTGOING_CONNECT_S:-2}"
+}
+
+# outgoing_pulls_read K NAMESPACE
+#   HOW MANY STATION PULLS EXPIRED, over days (backlog 312c9917). Each pull
+#   leaves one line in the pod's log, `station pull closed: <ending>
+#   request_id=…`, and the log goes with the pod, about hourly. So the whole
+#   log is read once here, before the patch, and only those lines and the
+#   time of its first line are kept: that time is where the count starts,
+#   because a log kubelet has turned over begins later than its pod did.
+#   Bounded by BOSS_OUTGOING_READ_S. Never fails the roll.
+outgoing_pulls_read() {
+    local k="$1" ns="$2"
+    _OUTGOING_PULLS="" _OUTGOING_PULLS_RC=0
+    # shellcheck disable=SC2086 # $k is a command line (docker run … kubectl)
+    _OUTGOING_PULLS=$(
+        set -o pipefail
+        timeout "${BOSS_OUTGOING_READ_S:-60}" $k logs -n "$ns" "pod/$_OUTGOING_POD" -c boss \
+            --timestamps </dev/null 2>/dev/null \
+            | awk 'NR == 1 { print "from " $1 } /station pull closed: / { print }'
+    ) || _OUTGOING_PULLS_RC=$?
+}
+
+# outgoing_pulls_count FOLLOW_RC
+#   The pulls of outgoing_pulls_read and of the follow, which overlap for a
+#   moment and so are counted by request id, as one JSON object: `from`,
+#   `total`, and `by_ending`. The count covers the pod to its end only if
+#   BOTH were whole: the read, and a follow that kubectl ended with 0 after
+#   the launcher's SIGTERM. Either one unread or cut says so and gives no
+#   count: no evidence is not a count of zero, and part is not the whole.
+outgoing_pulls_count() {
+    { printf '%s\n' "${_OUTGOING_PULLS:-}"; cat -- "$_OUTGOING_LOG" 2>/dev/null || true; } \
+        | jq -Rnc --argjson rc "${_OUTGOING_PULLS_RC:-1}" --argjson follow "${1:-1}" '
+        [inputs | gsub("\u001b\\[[0-9;]*m"; "")] as $l
+        | ($l[0] // "") as $head
+        | if $rc != 0 or ($head | startswith("from ") | not)
+          then {read: false, why: "the log read before the roll ended \($rc)"}
+          elif $follow != 0
+          then {read: false, why: "the follow of the roll ended \($follow)"}
+          elif any($l[]; test("launcher SIGTERM")) | not
+          then {read: false, why: "the follow of the roll ended before the pod was told to stop"}
+          else [$l[] | capture("station pull closed: (?<end>[a-z-]+) request_id=(?<id>[0-9a-f-]+)")]
+            | unique_by(.id)
+            | {read: true, from: $head[5:], total: length,
+               by_ending: (group_by(.end) | map({key: .[0].end, value: length}) | from_entries)}
+          end' 2>/dev/null \
+        || printf '%s' '{"read":false,"why":"the pull lines could not be counted"}'
 }
 
 # outgoing_last_words NAMESPACE
@@ -531,7 +587,7 @@ outgoing_follow() {
 #   to 20, each up to 500 characters, colour codes stripped). The
 #   journal gets the same lines. Never fails the roll.
 outgoing_last_words() {
-    local ns="$1" rc=0 said
+    local ns="$1" rc=0 said pulls
     if [ -z "${_OUTGOING_POD:-}" ]; then
         echo "cluster-deploy-runner: outgoing pod in $ns not followed: ${_OUTGOING_WHY:-unknown}" >&2
         command -v run_summary_json >/dev/null 2>&1 || return 0
@@ -540,8 +596,9 @@ outgoing_last_words() {
         return 0
     fi
     wait "$_OUTGOING_PID" || rc=$?
+    pulls=$(outgoing_pulls_count "$rc")
     said=$(jq -Rn --arg pod "$_OUTGOING_POD" --arg since "$_OUTGOING_SINCE" \
-        --arg capture "$_OUTGOING_LOG" --argjson rc "$rc" '
+        --arg capture "$_OUTGOING_LOG" --argjson rc "$rc" --argjson pulls "$pulls" '
         [inputs | gsub("\u001b\\[[0-9;]*m"; "")] as $l
         | [$l[] | select(test("gate evidence"))] as $g
         | {followed: true, pod: $pod, since: $since, follow_rc: $rc,
@@ -551,6 +608,7 @@ outgoing_last_words() {
            last_at: (($l[-1] // "") | split(" ")[0]),
            gate_evidence_lines: ($g | length),
            gate_evidence: [$g[:20][] | .[0:500]],
+           station_pulls: $pulls,
            capture: $capture}' <"$_OUTGOING_LOG" 2>/dev/null) || said=""
     if [ -z "$said" ]; then
         echo "cluster-deploy-runner: outgoing pod $_OUTGOING_POD in $ns: its capture at $_OUTGOING_LOG could not be read back (follow rc $rc)" >&2
@@ -1317,6 +1375,22 @@ replay_kept_alerts() {
     return 0
 }
 
+# record_alert_spool — how many alerts this converge's spool holds, kept
+#   and refused, on its packet as `alert_spool` (alert-lib.sh
+#   alert_spool_counts says what each number means; backlog 9ca42fe5).
+#   Called from the exit trap, so every run that ends says it, after the
+#   replay and after any alert the run itself kept. In a subshell for the
+#   same reason as tenant_check_alert: the door's own refusals exit. A
+#   count that did not happen is said as `unread`, never left out and
+#   never 0, and it cannot change how the converge ends.
+record_alert_spool() {
+    local counts uncounted=""
+    counts=$(. "$(dirname "${BASH_SOURCE[0]}")/alert-lib.sh" && alert_spool_counts) || uncounted=1
+    [ -z "$uncounted" ] && [ -n "$counts" ] || counts='{"unread":"the alert library did not answer, so nothing was counted; this run'"'"'s journal says why"}'
+    run_summary_json alert_spool "$counts"
+    return 0
+}
+
 # tenant_check_alert TITLE DETAIL — the refusal as a PACKET for the
 #   platform owner, through the door the watchdog files with
 #   (alert-lib.sh: filed when the API answers, KEPT in the spool and
@@ -1556,6 +1630,9 @@ site_reach() {
     printf '%s\n' "$addr"
 }
 
+# EVERY READ HERE NAMES ITSELF with `x-boss-own-check`, so the gateway
+# does not count it as a visit (boss-gateway visits.rs, item e3a18892).
+#
 # site_read ADDR SITE NS — one GET of `/` at ADDR with `Host: SITE`,
 #   bounded to ten seconds, the body to a file. Prints ONE JSON object:
 #     {host, namespace, http_status, bytes, hash, observed_at}   an answer
@@ -1566,7 +1643,7 @@ site_read() {
     body=$(mktemp -t site-body.XXXXXX)
     observed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     code=$(curl -q -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -H "Host: $site" "http://$addr/" 2>"$body.err") || rc=$?
+        -H "x-boss-own-check: converge" -H "Host: $site" "http://$addr/" 2>"$body.err") || rc=$?
     if [ "$rc" -ne 0 ]; then
         why=$(tr '\n' ' ' <"$body.err" | sed 's/[[:space:]]*$//')
         jq -nc --arg h "$site" --arg n "$ns" --arg u "${why:-curl exited $rc}" --arg t "$observed_at" \
@@ -1613,7 +1690,7 @@ site_page() {
         return 0
     }
     code=$(curl -q -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -H "Host: $site" "http://$addr$path" 2>"$body.err") || rc=$?
+        -H "x-boss-own-check: converge" -H "Host: $site" "http://$addr$path" 2>"$body.err") || rc=$?
     if [ "$rc" -ne 0 ]; then
         why=$(tr '\n' ' ' <"$body.err" | sed 's/[[:space:]]*$//')
         out=$(jq -nc --arg u "${why:-curl exited $rc}" '{unreachable: $u}')

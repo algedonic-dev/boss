@@ -3,6 +3,14 @@
 // Membership is the module declaration itself; infra/gate-runner/test-targets.py
 // reads these same paths (backlog 0ce148fc: one program per file relinked
 // 285 programs on every boss-jobs source edit).
+#[path = "../a_damaged_index_is_rebuilt_once.rs"]
+mod a_damaged_index_is_rebuilt_once;
+#[path = "../a_privilege_changes_words_are_the_doors_answer.rs"]
+mod a_privilege_changes_words_are_the_doors_answer;
+#[path = "../a_run_posts_its_lines_and_a_browser_streams_them.rs"]
+mod a_run_posts_its_lines_and_a_browser_streams_them;
+#[path = "../a_seat_publication_rides_the_ops_request_its_owner_approves.rs"]
+mod a_seat_publication_rides_the_ops_request_its_owner_approves;
 #[path = "../add_step_divergence_guard.rs"]
 mod add_step_divergence_guard;
 #[path = "../agent_runs_port.rs"]
@@ -29,6 +37,8 @@ mod an_owed_proof_is_paid_only_by_the_credentialed_runner;
 mod an_owed_proof_payment_is_judged_on_the_row_as_it_stands;
 #[path = "../an_owned_wait_lands_on_its_owners_queue.rs"]
 mod an_owned_wait_lands_on_its_owners_queue;
+#[path = "../another_service_accepts_a_completion_first.rs"]
+mod another_service_accepts_a_completion_first;
 #[path = "../assignments_completion.rs"]
 mod assignments_completion;
 #[path = "../assignments_for_me_http.rs"]
@@ -91,6 +101,8 @@ mod policy_roundtrip_smoke;
 mod publish_source_gate_http;
 #[path = "../simulated_at_admission.rs"]
 mod simulated_at_admission;
+#[path = "../staged_change_a_privilege.rs"]
+mod staged_change_a_privilege;
 #[path = "../staged_tunnel_machine_key.rs"]
 mod staged_tunnel_machine_key;
 #[path = "../step_assigned_event.rs"]
@@ -113,6 +125,8 @@ mod the_author_decides_from_the_company_frame;
 mod the_cli_agents_are_registrable_and_priced;
 #[path = "../the_close_and_the_reevaluator_rejudge_a_step_that_moved.rs"]
 mod the_close_and_the_reevaluator_rejudge_a_step_that_moved;
+#[path = "../the_database_checks_itself_for_damage.rs"]
+mod the_database_checks_itself_for_damage;
 #[path = "../the_edit_level_is_read_off_the_tenant_manifest.rs"]
 mod the_edit_level_is_read_off_the_tenant_manifest;
 #[path = "../the_jobs_api_signs_its_calendar_calls.rs"]

@@ -988,3 +988,86 @@ fn the_units_alert_spool_is_the_runners_default() {
         "the runner defaults to it before anything replays"
     );
 }
+
+/// WHAT THE CONVERGE'S ALERT SPOOL HOLDS IS ON ITS PACKET (backlog
+/// 9ca42fe5), whichever way the run ends: an unchanged tick, a run that
+/// failed, a spool that cannot be read, and a tree whose alert library is
+/// gone. Until 2026-12-26 this packet carried neither count. The stub API
+/// answers 204, which files nothing, so what is kept stays kept.
+#[test]
+fn every_converge_says_what_its_alert_spool_holds() {
+    let f = Forge::new("spool-counts");
+    write_file(
+        &f.root.join("oldhome/.boss-last-built"),
+        &format!("{}\n", f.head7()),
+    );
+    let spool = f.root.join("alert-spool");
+    // The alert door asks for JOBS_API by that name, as the unit has it.
+    let api = ("JOBS_API", "http://stub:7900");
+    let named = spool.display().to_string();
+    let holds = |kept: u32, kept_not_critical: u32, refused: u32| {
+        serde_json::json!({
+            "spool": named, "kept": kept,
+            "kept_not_critical": kept_not_critical, "refused": refused,
+        })
+    };
+    let out = f.run(&[api]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(f.summary()["alert_spool"], holds(0, 0, 0), "{}", text(&out));
+
+    create_dir(&spool.join("refused"));
+    write_file(&spool.join("refused/a.json"), "{}");
+    write_file(&spool.join("b.json"), r#"{"priority":"critical"}"#);
+    write_file(&spool.join("c.json"), r#"{"priority":"urgent"}"#);
+    let out = f.run(&[api]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(f.summary()["alert_spool"], holds(2, 1, 1), "{}", text(&out));
+
+    // A run that fails says it too, and fails as it would have.
+    let gone = f.root.join("no-such-repository.git");
+    let out = f.run(&[api, ("BOSS_ROOT_TREE_SOURCE", gone.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(f.summary()["failed_stage"], "fetch", "{}", f.summary());
+    assert_eq!(f.summary()["alert_spool"], holds(2, 1, 1), "{}", text(&out));
+
+    // A spool it cannot read is said, and the converge still ends ok.
+    let file = f.root.join("a-file");
+    write_file(&file, "");
+    let out = f.run(&[api, ("ALERT_SPOOL", file.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", text(&out));
+    let said = f.summary()["alert_spool"].clone();
+    assert!(
+        said["unread"].is_string() && said.get("kept").is_none(),
+        "{said}\n{}",
+        text(&out)
+    );
+}
+
+/// A count that did not happen is said, never left out: the alert library
+/// exits when it is told no jobs API.
+#[test]
+fn a_converge_whose_alert_library_does_not_answer_says_nothing_was_counted() {
+    let dir = scratch_dir("converge-spool-uncounted");
+    let summary = dir.join("summary.json");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg("set -euo pipefail\n. \"$REPO/infra/run-summary.sh\"\n. \"$REPO/infra/forge/cluster-deploy-lib.sh\"\nrecord_alert_spool\necho still-running\n")
+        .env("REPO", repo_root())
+        .env("BOSS_RUN_SUMMARY_FILE", &summary)
+        .env("BOSS_SOR_ENV", dir.join("no-sor.env"))
+        .env("ALERT_SPOOL", dir.join("spool"))
+        .env_remove("JOBS_API")
+        .env_remove("BOSS_JOBS_URL")
+        .output()
+        .expect("bash runs");
+    let t = text(&out);
+    assert!(out.status.success() && t.contains("still-running"), "{t}");
+    let recorded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&summary).expect("a summary")).unwrap();
+    assert!(
+        recorded["alert_spool"]["unread"]
+            .as_str()
+            .is_some_and(|s| s.contains("nothing was counted")),
+        "{recorded}\n{t}"
+    );
+}

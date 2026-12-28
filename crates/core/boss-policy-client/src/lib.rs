@@ -35,6 +35,7 @@ pub mod port;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod predicates;
+pub mod privilege_change;
 pub mod role_guard;
 pub mod role_inventory;
 pub mod role_reader;

@@ -93,6 +93,7 @@
 //! A no-op, not an error, when findings are absent, not yet
 //! persistent, or already raised.
 
+use boss_core::job::Priority;
 use boss_jobs::channels::InputChannel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -105,7 +106,9 @@ use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
 
 use super::alarm_item::{self, Occurrence};
 use super::common::{api_client, get_json, owner_for_filing, rows_or_refuse};
-use super::estate_compare::{DOOR_SCOPE, HOST_SCOPE, KNOWN_SCOPE, UNITS_SCOPE, VOLUMES_SCOPE};
+use super::estate_compare::{
+    DOOR_SCOPE, HOST_SCOPE, KNOWN_SCOPE, MEMORY_SCOPE, UNITS_SCOPE, VOLUMES_SCOPE,
+};
 
 /// Consecutive same-series comparisons a hard finding must survive to
 /// raise. Three: at the tightened 15-minute observer cadence that is
@@ -157,12 +160,16 @@ const SILENCE_MEMORY_DAYS: i64 = 7;
 /// arriving is `unobserved:instance-volumes` — the database volume
 /// filled unobserved once (incident d3c0a67c), and an observer that dies
 /// must not make that the steady state again.
-const WATCHED_SERIES: [(&str, bool); 5] = [
+///
+/// The node-memory series (backlog a954fcb4) is one series for the same
+/// reason: the forge reads every node's kernel log in one pass.
+const WATCHED_SERIES: [(&str, bool); 6] = [
     (KNOWN_SCOPE, false),
     (HOST_SCOPE, true),
     (UNITS_SCOPE, true),
     (DOOR_SCOPE, false),
     (VOLUMES_SCOPE, false),
+    (MEMORY_SCOPE, false),
 ];
 
 pub struct EstateAlarm {
@@ -324,7 +331,7 @@ fn entries<'a>(comparison: &'a Value, field: &str) -> impl Iterator<Item = &'a V
 /// ([`hard_findings`]) and by recovery's evidence test ([`evaluated`]),
 /// so a class cannot be raisable without the recovery knowing where its
 /// evaluation is recorded (backlog c11bfb77).
-pub(super) const HARD_CLASSES: [(&str, &str); 9] = [
+pub(super) const HARD_CLASSES: [(&str, &str); 11] = [
     ("dispatcher_lag", "dispatcher_lag"),
     ("not_ready", "not_ready"),
     ("declared_not_observed", "gone"),
@@ -357,7 +364,16 @@ pub(super) const HARD_CLASSES: [(&str, &str); 9] = [
     // A declared producer's native failed Job is independent of its
     // mounted filesystem figures and of any maintenance packet opener.
     ("scheduled_job_failed", "scheduled_job_failed"),
+    // Memory errors in a node's kernel log over the last hour (backlog
+    // a954fcb4), keyed by node. A corrected one is persistence-judged:
+    // the count must stay above zero for PERSIST_N readings. An
+    // uncorrected one raises on sight — see [`banded_findings`].
+    ("memory_corrected", "memory_corrected"),
+    (MEMORY_UNCORRECTED, MEMORY_UNCORRECTED),
 ];
+
+/// The class whose first reading is already the condition.
+const MEMORY_UNCORRECTED: &str = "memory_uncorrected";
 
 /// The classes a comparator can be BLIND to, as `(the findings field
 /// that lists an unmeasured reading, the HARD findings field it could
@@ -370,11 +386,16 @@ pub(super) const HARD_CLASSES: [(&str, &str); 9] = [
 /// gap, as an empty list. Raised as `blind:<hard field>/<id>`; recovery
 /// reads the hard field's `evaluated` list, so the two names must agree
 /// (pinned by `every_blind_class_blinds_a_hard_class`).
-pub(super) const BLIND_CLASSES: [(&str, &str); 4] = [
+pub(super) const BLIND_CLASSES: [(&str, &str); 6] = [
     ("dispatcher_lag_unmeasured", "dispatcher_lag"),
     ("ops_credentials_unmeasured", "ops_credentials_absent"),
     ("disk_unmeasured", "disk_tight"),
     ("scheduled_job_unmeasured", "scheduled_job_failed"),
+    // One unread kernel log hides both memory classes, and is one alarm.
+    ("memory_unmeasured", "memory_corrected"),
+    // A log too short to show an uncorrected error, on a node whose
+    // corrected ones it does show (review aacabf22 F2).
+    ("memory_uncorrected_unmeasured", MEMORY_UNCORRECTED),
 ];
 
 /// The prefix of a blind class's keys (`blind:<hard field>/<id>`).
@@ -492,18 +513,29 @@ pub(super) fn evaluated(comparison: &Value, key: &str) -> bool {
         || lists_as_evaluated(comparison, key)
 }
 
-/// The hard findings whose persistence the INSTRUMENT already
+/// The hard findings that raise on the first comparison carrying them.
+/// An uncorrected memory error (backlog a954fcb4) is an event, not a
+/// state: data was already lost, and no later reading takes that back.
+/// The other is a finding whose persistence the INSTRUMENT already
 /// integrated over time: a door half is `door_dark` only once it has
 /// been dark for its declared band (`infra/estate/doors.toml`, judged in
-/// `estate_compare::compare_door`). They raise on the first comparison
-/// that carries them — the silence sweep's reasoning ("the staleness
+/// `estate_compare::compare_door`) — the silence sweep's reasoning ("the staleness
 /// window IS the persistence"): counting [`PERSIST_N`] more comparisons
 /// on top would make the declared band a lie by ten minutes.
 fn banded_findings(comparison: &Value) -> Vec<(String, Value)> {
     hard_findings(comparison)
         .into_iter()
-        .filter(|(k, _)| k.starts_with("door_dark:"))
+        .filter(|(k, _)| k.starts_with("door_dark:") || is_uncorrected_memory(k))
         .collect()
+}
+
+fn is_uncorrected_memory(key: &str) -> bool {
+    key.split_once(':')
+        .is_some_and(|(p, _)| p == MEMORY_UNCORRECTED)
+}
+
+fn is_memory_key(key: &str) -> bool {
+    key.starts_with("memory_corrected:") || is_uncorrected_memory(key)
 }
 
 /// The keys that say a condition has NOT recovered: every hard key,
@@ -753,7 +785,7 @@ fn alarm_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -809,7 +841,81 @@ fn blind_body(
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
+        "status": "open",
+        "tags": [],
+        "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
+    })
+}
+
+/// The packet a node's memory errors become (backlog a954fcb4): urgent
+/// for corrected ones, and above urgent, at the number the old word
+/// `emergency` stands for, for uncorrected ones, so it drains first
+/// inside the critical band. The title names the node, the count and the
+/// modules, because which module to replace is the whole question. No
+/// `host`: the series' rows carry none (3908d555).
+fn memory_body(key: &str, entry: &Value, evidence: &str, owner: &str) -> Value {
+    let uncorrected = is_uncorrected_memory(key);
+    let node = entry.get("id").and_then(Value::as_str).unwrap_or("?");
+    let number = |k: &str| {
+        entry
+            .get(k)
+            .and_then(Value::as_u64)
+            .map_or_else(|| "?".to_string(), |n| n.to_string())
+    };
+    let (count, window) = (number("count"), number("window_minutes"));
+    let modules = entry
+        .get("modules")
+        .and_then(Value::as_array)
+        .map(|m| {
+            m.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "module not named".to_string());
+    let (kind, priority, meaning) = if uncorrected {
+        (
+            "uncorrected",
+            Priority::Emergency,
+            "The hardware could not repair what it read, so data in use on this node may be \
+             damaged. Raised on the first reading that carried it."
+                .to_string(),
+        )
+    } else {
+        (
+            "corrected",
+            Priority::Urgent,
+            format!(
+                "The hardware repaired each one, so no data was lost, but the count kept rising \
+                 over {PERSIST_N} readings in a row, which is how a failing module looks."
+            ),
+        )
+    };
+    let metadata = json!({
+        "area": "estate",
+        "estate_finding": key,
+        "scope": MEMORY_SCOPE,
+        "detail": format!(
+            "Raised by estate.alarm (backlog a954fcb4). Node {node} logged {count} {kind} \
+             memory error(s) in the last {window} minutes, by module: {modules}. {meaning} The \
+             reading is infra/estate/observe-memory.sh on the forge, from the node's kernel log. \
+             It marks itself RECOVERED once {PERSIST_N} readings of this node show none \
+             (estate.recover); a node that cannot be read is not a recovery. Latest entry: \
+             {latest}. Evidence: {evidence}. The series rides \
+             /api/estate/comparisons?scope={MEMORY_SCOPE}.",
+            latest = excerpt(entry),
+        ),
+    });
+    json!({
+        "kind": "backlog-item",
+        "title": format!(
+            "ESTATE ALARM: {node} logged {count} {kind} memory errors in {window} minutes ({modules})"
+        ),
+        "subject": {"subject_kind": "custom", "id": "bosspipeline"},
+        "owner_id": owner,
+        "priority": priority,
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -861,7 +967,7 @@ fn door_body(key: &str, entry: &Value, evidence: &str, owner: &str) -> Value {
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -926,7 +1032,7 @@ fn staleness_body(stale: &Value, evidence: &str, owner: &str) -> Value {
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::Telemetry),
@@ -981,9 +1087,14 @@ impl Handler for EstateAlarm {
         // integrated it over time. It goes straight to the dedup below.
         let banded = banded_findings(comparison);
         for (key, entry) in &banded {
+            let body = if is_memory_key(key) {
+                memory_body
+            } else {
+                door_body
+            };
             to_raise
                 .entry(key.clone())
-                .or_insert_with(|| door_body(key, entry, &evidence, &owner));
+                .or_insert_with(|| body(key, entry, &evidence, &owner));
         }
         // A blind reading (a276f7c2) rides the same persistence: one is
         // weather, PERSIST_N in a row is a class nobody can see.
@@ -1050,6 +1161,8 @@ impl Handler for EstateAlarm {
                                 entry.unwrap_or(&Value::Null),
                                 &owner,
                             )
+                        } else if is_memory_key(&key) {
+                            memory_body(&key, entry.unwrap_or(&Value::Null), &evidence, &owner)
                         } else {
                             let latest = entry.map(excerpt).unwrap_or_default();
                             alarm_body(&key, scope, host, &evidence, &latest, &owner)
@@ -1449,7 +1562,7 @@ mod tests {
         assert!(detail.contains(UNSEARCHABLE), "{detail}");
         assert_eq!(body["metadata"]["estate_finding"], BLIND_FORGE);
         assert_eq!(body["metadata"]["host"], "forge");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         // And a row that could not look carries the key as unrecovered,
         // while one that listed the host evaluated is evidence it can see.
         assert!(unrecovered_keys(&c).contains(BLIND_FORGE));
@@ -1630,7 +1743,7 @@ mod tests {
             "",
             "emp-owner",
         );
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["owner_id"], "emp-owner", "the owner is the one handed in");
         assert_eq!(b["metadata"]["estate_finding"], "not_ready:cp-2");
         assert!(b["title"].as_str().unwrap().contains("not_ready:cp-2"));
@@ -1732,7 +1845,7 @@ mod tests {
             !title.contains("consecutive"),
             "the band is the persistence: {title}"
         );
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["owner_id"], "emp-owner");
         assert_eq!(b["metadata"]["estate_finding"], "door_dark:dev-ssh/lan");
         assert_eq!(b["metadata"]["scope"], "door");
@@ -1919,7 +2032,7 @@ mod tests {
             "cadence_s": 300, "age_s": 2400,
         });
         let b = staleness_body(&stale, "evt", "emp-owner");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"]["estate_finding"], "unobserved:boss-gcp");
         assert_eq!(b["metadata"]["host"], "boss-gcp");
         let title = b["title"].as_str().unwrap();
@@ -2386,7 +2499,7 @@ mod per_host_series_tests {
                 .map(|(_, body)| body)
                 .collect();
             assert_eq!(posts.len(), 1, "{posts:?}");
-            assert_eq!(posts[0]["priority"], "urgent");
+            assert_eq!(posts[0]["priority"], "critical");
             assert!(posts[0].to_string().contains("failed-uid"));
             assert!(
                 raised(&stub).contains(&key.to_string()),
@@ -2452,6 +2565,124 @@ mod per_host_series_tests {
             packet["metadata"].get("host").is_none(),
             "one series for the scope, so no host: {packet}"
         );
+    }
+
+    // ----- the nodes' memory errors (backlog a954fcb4) -----
+
+    /// One node-memory comparison as `estate.compare` records it: w-3
+    /// with these counts, or unread when there are none.
+    fn memory_row(at: DateTime<Utc>, counts: Option<(u64, Option<u64>)>) -> Value {
+        use crate::handlers::estate_compare::compare_memory;
+        let node = match counts {
+            Some((ce, ue)) => json!({"id": "w-3", "corrected": ce, "uncorrected": ue,
+                "modules": [{"module": "CPU_SrcID#0_MC#1_Chan#0_DIMM#1",
+                             "corrected": ce, "uncorrected": ue}]}),
+            None => json!({"id": "w-3", "corrected": null, "uncorrected": null,
+                "unread": "talosctl -n 10.20.0.17 dmesg failed: connection refused"}),
+        };
+        let mut c = compare_memory(&json!({
+            "scope": MEMORY_SCOPE, "window_minutes": 60, "nodes": [node]}));
+        c["scope"] = json!(MEMORY_SCOPE);
+        c["observed_at"] = json!(at.to_rfc3339());
+        json!({
+            "event_id": format!("mem-{}", at.timestamp()), "timestamp": at.to_rfc3339(),
+            "kind": "jobs.estate.compared", "payload": c,
+        })
+    }
+
+    /// The packets filed when the newest of `series` (newest first) fires.
+    async fn filed_for(series: &[Option<(u64, Option<u64>)>]) -> Vec<Value> {
+        let now = Utc::now();
+        let rows: Vec<Value> = series
+            .iter()
+            .zip(0..)
+            .map(|(c, i)| memory_row(now - chrono::Duration::minutes(15 * i), *c))
+            .collect();
+        let trigger = rows[0]["payload"].clone();
+        let stub = serve(vec![
+            (
+                "/api/estate/comparisons?scope=node-memory",
+                json!({"total": rows.len(), "data": rows}),
+            ),
+            ("/api/estate/comparisons", empty_listing()),
+            ("/api/estate/observations", empty_listing()),
+            ("/api/jobs", empty_listing()),
+        ])
+        .await;
+        handler(stub.base.clone())
+            .invoke(&[], &firing_at(trigger, now))
+            .await
+            .expect("the pass answered");
+        stub.sent()
+            .into_iter()
+            .filter(|(path, _)| path == "POST /api/jobs")
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_rising_corrected_count_files_one_urgent_alarm_naming_node_module_and_count() {
+        assert!(
+            filed_for(&[Some((7, Some(0))), Some((0, Some(0))), Some((4, Some(0)))])
+                .await
+                .is_empty(),
+            "two readings with a clean one between are not a condition"
+        );
+        let filed = filed_for(&[Some((7, Some(0))), Some((5, Some(0))), Some((4, Some(0)))]).await;
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        let p = &filed[0];
+        assert_eq!(p["metadata"]["estate_finding"], "memory_corrected:w-3");
+        assert_eq!(p["priority"], 800, "{p}");
+        assert_eq!(p["metadata"]["scope"], MEMORY_SCOPE);
+        assert!(p["metadata"].get("host").is_none(), "{p}");
+        let title = p["title"].as_str().unwrap_or_default();
+        for named in ["w-3", "7 corrected", "CPU_SrcID#0_MC#1_Chan#0_DIMM#1: 7"] {
+            assert!(title.contains(named), "`{named}` is not in: {title}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_uncorrected_error_files_above_urgent_on_the_first_reading() {
+        let filed = filed_for(&[Some((0, Some(1)))]).await;
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        let p = &filed[0];
+        assert_eq!(p["metadata"]["estate_finding"], "memory_uncorrected:w-3");
+        assert_eq!(p["priority"], 900, "{p}");
+        let title = p["title"].as_str().unwrap_or_default();
+        assert!(title.contains("w-3 logged 1 uncorrected"), "{title}");
+    }
+
+    #[tokio::test]
+    async fn a_node_unread_three_times_files_one_blind_alarm_in_the_readers_words() {
+        let filed = filed_for(&[None, None, None]).await;
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        assert_eq!(
+            filed[0]["metadata"]["estate_finding"],
+            "blind:memory_corrected/w-3"
+        );
+        assert!(filed[0].to_string().contains("connection refused"));
+    }
+
+    /// A log full of corrected errors that no longer reaches back far
+    /// enough is two conditions: the errors, and that nobody can say
+    /// whether there was an uncorrected one.
+    #[tokio::test]
+    async fn a_short_log_of_corrected_errors_also_says_it_cannot_see_uncorrected_ones() {
+        let filed = filed_for(&[Some((9, None)), Some((9, None)), Some((9, None))]).await;
+        let mut found: Vec<&str> = filed
+            .iter()
+            .filter_map(|p| p["metadata"]["estate_finding"].as_str())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            ["blind:memory_uncorrected/w-3", "memory_corrected:w-3"]
+        );
+    }
+
+    #[test]
+    fn the_memory_series_is_watched_for_silence_as_one_series() {
+        assert!(WATCHED_SERIES.contains(&(MEMORY_SCOPE, false)));
     }
 
     #[test]

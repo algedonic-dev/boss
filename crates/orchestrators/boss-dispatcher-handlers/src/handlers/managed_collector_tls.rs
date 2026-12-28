@@ -201,6 +201,18 @@ fn validate(issuer: &dyn Issuer, slot: &Slot, now: DateTime<Utc>) -> Result<(), 
         .validate(&slot.certificate(), now)
         .map_err(|_| Refused)
 }
+/// The only keys the lifecycle's Secret may hold. `read` refuses a Secret
+/// holding any other, so the observer's compare-and-swap writes no other
+/// either: one list, because the swap's own copy of it would have been a
+/// second (review 0ca84c28 A5, 68e53553).
+const SECRET_KEYS: [&str; 6] = [
+    "tls.next",
+    "tls.current",
+    "tls.previous",
+    "tls.promoted-at",
+    "tls.effect",
+    "tls.retired",
+];
 async fn read(store: &dyn BoundStore) -> Result<SecretData, Refused> {
     let original_uid = store.original_uid().await?;
     let observed = store
@@ -213,17 +225,10 @@ async fn read(store: &dyn BoundStore) -> Result<SecretData, Refused> {
             .map_err(|_| Refused)?
             .is_nil()
         || observed.version.is_empty()
-        || observed.data.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "tls.next"
-                    | "tls.current"
-                    | "tls.previous"
-                    | "tls.promoted-at"
-                    | "tls.effect"
-                    | "tls.retired"
-            )
-        })
+        || observed
+            .data
+            .keys()
+            .any(|key| !SECRET_KEYS.contains(&key.as_str()))
     {
         return Err(Refused);
     }
@@ -444,4 +449,4 @@ mod issuer;
 
 #[cfg(test)]
 #[path = "managed_collector_tls/tests.rs"]
-mod tests;
+pub(crate) mod tests;

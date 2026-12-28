@@ -235,9 +235,10 @@ fn the_gates_station_declares_test_a_change_and_the_protocol_names_it_owner() {
             want("green", &["receipt", "verdict", "sha"]),
             want("red", &["receipt", "verdict", "failed-checks"]),
             want("refused", &["reason"]),
+            want("turned-away", &["reason"]),
             want("lost", &["reason"]),
         ],
-        "the four outcomes 4d416279 names, each with its fields"
+        "the four outcomes 4d416279 names and the intake's own, each with its fields"
     );
 }
 

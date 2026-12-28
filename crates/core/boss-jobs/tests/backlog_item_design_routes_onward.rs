@@ -40,6 +40,8 @@ use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use super::backlog_item_build_waits_for_its_cars_proof::park_proven_car_for_item;
+
 struct AdminRoster;
 
 #[async_trait]
@@ -68,6 +70,10 @@ fn admin_header() -> String {
 }
 
 fn app() -> axum::Router {
+    app_with_jobs().0
+}
+
+fn app_with_jobs() -> (axum::Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     for spec in seedable_platform_workflows() {
         kinds.seed(spec).expect("seed platform kind");
@@ -96,14 +102,14 @@ fn app() -> axum::Router {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         roster: Some(Arc::new(AdminRoster)),
         ..JobsApiState::minimal(
-            jobs,
+            jobs.clone(),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    router(state)
+    (router(state), jobs)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -331,7 +337,7 @@ async fn routing_to_design_leaves_build_pending_not_skipped() {
 /// steps.build.done`, so a bare answered review terminated the packet.
 #[tokio::test]
 async fn an_approved_review_makes_build_ready_and_does_not_close() {
-    let app = app();
+    let (app, jobs) = app_with_jobs();
     let job_id = open_item(&app).await;
 
     let job = read(&app, &job_id).await;
@@ -360,6 +366,7 @@ async fn an_approved_review_makes_build_ready_and_does_not_close() {
     );
 
     // …and the build, once done, still closes the item.
+    park_proven_car_for_item(&jobs, &job_id).await;
     complete(&app, &job_id, &after, "build", serde_json::json!({})).await;
     let done = read(&app, &job_id).await;
     let closed_status = step_of(&done, "closed")["status"].clone();
@@ -441,7 +448,7 @@ async fn a_declined_review_closes_without_action_and_does_not_race_closed() {
 #[tokio::test]
 async fn every_disposition_still_reaches_a_terminal() {
     for disposition in ["verify", "design", "build", "duplicate", "stale", "decline"] {
-        let app = app();
+        let (app, jobs) = app_with_jobs();
         let job_id = open_item(&app).await;
 
         let mut closed = false;
@@ -491,6 +498,9 @@ async fn every_disposition_still_reaches_a_terminal() {
                             fill(f.name, f.field_type, &mut metadata);
                         }
                     }
+                }
+                if step["spec_slug"] == "build" {
+                    park_proven_car_for_item(&jobs, &job_id).await;
                 }
                 let (status, body) = complete_with(&app, &job_id, step, &metadata).await;
                 assert!(

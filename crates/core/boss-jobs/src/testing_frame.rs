@@ -33,12 +33,14 @@
 //! that is the gate-run's own word, and a refused change can carry
 //! `failed` there.
 
+use boss_core::job::{Step, StepStatus};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::car::{GATE_RUN, already_done, is_open, same_head};
 use crate::failure_facts::{EQUIPMENT_FAULT, PRODUCT_DEFECT};
 use crate::fulfils::{self, Fulfils};
+use crate::registry::WorkflowSpec;
 use crate::{flake, gate_answers, gate_reservation};
 
 /// The frame's first step after its intake, the one a launch stamps and an
@@ -49,7 +51,9 @@ pub const TEST: &str = "test";
 /// before the frame returns.
 pub const JUDGED: &str = "judged";
 
-/// The outcome a change its intake returned leaves by.
+/// The outcome a change its intake returned leaves by, and the one it left
+/// by in a frame pinned to a version without the first.
+const TURNED_AWAY: &str = "turned-away";
 const REFUSED: &str = "refused";
 
 /// The step key carrying the head the launch gated, as on a car's `gate`.
@@ -118,14 +122,19 @@ pub fn waits_on_intake(packet: &Value) -> Option<String> {
         .iter()
         .filter(|step| is_test_step(step))
         .max_by_key(|step| order(step))?;
+    // This frame's own outcome of that name: a later frame, of another
+    // station, can hold a `refused` too.
+    let outcome = |name: &str| {
+        own.iter()
+            .filter(|step| text(step, "/spec_slug") == Some(name))
+            .filter(|step| order(step) > order(test))
+            .min_by_key(|step| order(step))
+    };
     let why = match text(test, "/status") {
         Some("pending") => "its admission duties are not finished",
         Some("skipped")
-            if own
-                .iter()
-                .filter(|step| text(step, "/spec_slug") == Some(REFUSED))
-                .filter(|step| order(step) > order(test))
-                .min_by_key(|step| order(step))
+            if outcome(TURNED_AWAY)
+                .or_else(|| outcome(REFUSED))
                 .is_some_and(|step| !already_done(step)) =>
         {
             "its admission duties returned it, and its frame has not closed"
@@ -184,6 +193,31 @@ pub fn launch(
         }),
         expect: Map::from_iter([as_read(GATE_RUN), as_read(GATED_HEAD)]),
     }))
+}
+
+/// PURE: does `patch` put a gate's stamp on a `test` step that nothing has
+/// opened yet? Clearing a stamp is not one, nor is sending back what the
+/// step already carries. The step door asks, for any writer, what
+/// [`launch`] refuses the launchers (backlog 71bfc9f7); whether the step is
+/// a Testing frame's is [`gate_answers_it`]'s, read off the protocol.
+pub fn stamps_unopened(step: &Step, patch: &Map<String, Value>) -> bool {
+    step.status == StepStatus::Pending
+        && step.spec_slug.as_deref() == Some(TEST)
+        && [GATE_RUN, GATED_HEAD].iter().any(|key| {
+            patch
+                .get(*key)
+                .is_some_and(|sent| !sent.is_null() && step.metadata.get(*key) != Some(sent))
+        })
+}
+
+/// PURE: does the protocol a frame is pinned to have a gate-run answer its
+/// `test` step? The step's own `fulfilled_by` says so too, and no writer may
+/// change it, but the protocol is what a door judges by (review c4b5d472 A1).
+pub fn gate_answers_it(frame: &WorkflowSpec) -> bool {
+    frame
+        .steps
+        .iter()
+        .any(|s| s.title == TEST && text(&s.metadata_defaults, "/fulfilled_by") == Some("gate-run"))
 }
 
 /// What the loss of `gate_run` left of the Testing frame it was launched
@@ -478,6 +512,34 @@ mod tests {
         assert_eq!(shaped, ["test-a-change"]);
     }
 
+    /// The marker counts on the `test` step alone, and only when it names
+    /// the gate (review 98ef341b F2).
+    #[test]
+    fn a_gate_answers_the_test_step_that_names_it() {
+        let shipped = crate::seed_loader::load_workflows(crate::registry::platform_bundle_path())
+            .expect("the platform bundle parses")
+            .into_iter()
+            .find(|spec| spec.kind == "test-a-change")
+            .expect("the shipped protocol");
+        assert!(gate_answers_it(&shipped));
+        let with = |on_test: Value, elsewhere: Value| {
+            let mut spec = shipped.clone();
+            for step in &mut spec.steps {
+                step.metadata_defaults = if step.title == TEST {
+                    on_test.clone()
+                } else {
+                    elsewhere.clone()
+                };
+            }
+            gate_answers_it(&spec)
+        };
+        let gate = json!({"fulfilled_by": "gate-run"});
+        assert!(with(gate.clone(), json!({})));
+        assert!(!with(json!({}), json!({})), "no step names it");
+        assert!(!with(json!({}), gate), "every other step names it");
+        assert!(!with(json!({"fulfilled_by": "ops-request"}), json!({})));
+    }
+
     /// The launch stamps the open visit's step, judged on the holder it
     /// read, and its edge is read back off that stamp.
     #[test]
@@ -629,6 +691,24 @@ mod tests {
         let car = json!({"id": "car", "status": "open", "metadata": {},
             "steps": [step("g", "gate", 3, "pending", json!({}))]});
         assert_eq!(waits_on_intake(&car), None, "a car's own gate");
+
+        // From the version with an outcome of its own for it, `refused` is
+        // skipped as soon as the intake returns the change, and
+        // `turned-away` is what the frame closes on.
+        let away = |status: &str| {
+            let mut car = at("skipped", "skipped");
+            let steps = car["steps"].as_array_mut().unwrap();
+            steps.push(
+                json!({"id": "t", "spec_slug": TURNED_AWAY, "sort_order": 20,
+                                "status": status, "metadata": {}}),
+            );
+            car
+        };
+        for open in ["pending", "ready"] {
+            let why = refusal(&away(open));
+            assert!(why.contains("has not closed"), "{open}: {why}");
+        }
+        assert_eq!(waits_on_intake(&away("completed")), None);
     }
 
     /// Every gate-run in flight when this lands carries an edge to a

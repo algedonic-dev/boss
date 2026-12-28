@@ -538,7 +538,9 @@ mod door_tests {
     }
 
     async fn seeded() -> (Arc<InMemoryPools>, crate::steps::Wire) {
-        let pools = Arc::new(InMemoryPools::default());
+        // The door judges a pool write against the stations: here, none.
+        let stations = boss_jobs::InMemoryStations::new();
+        let pools = Arc::new(InMemoryPools::default().with_stations(&stations));
         let spec: PoolSpec = serde_json::from_value(serde_json::json!({
             "name":"robots:door","version":1,"status":"active","unit":"slot","kind":"flow",
             "capacity":{"state":"configured","amount":"4"}

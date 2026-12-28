@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "authentication": {
+    "type": "oidc_federation",
+    "federation_rule_id": "fdrl_014TfBCG6mKTUkFtDCSxx9b1",
+    "service_account_id": "svac_01Kmmdo7gmPG6BZzCZmHmhj7",
+    "identity_token": {
+      "source": "file",
+      "path": "/var/run/secrets/anthropic.com/token"
+    }
+  },
+  "organization_id": "d8fdae89-116d-446b-869a-353200158f55",
+  "workspace_id": "wrkspc_01AGtQDGH8fvyPXJPkTbFj2i",
+  "base_url": "https://api.anthropic.com"
+}

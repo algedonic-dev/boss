@@ -11,10 +11,10 @@
 //! one row and every address beneath it follows (handoff §3 rule 9, §10).
 //! No code names an address; the rows do.
 //!
-//! THE RULES THE TREE KEEPS, judged by [`validate_station_tree`] at the
-//! one door a platform station row is published through (the platform
-//! seed, `boss-platform-workflow-seed`) and pinned on the bundle by
-//! tests/station_tree.rs:
+//! THE RULES THE TREE KEEPS, judged by [`validate_station_tree`] where the
+//! platform seed (`boss-platform-workflow-seed`) and the station publish
+//! doors write a row, each refused for what it adds ([`added_failures`]),
+//! and pinned on the bundle by tests/station_tree.rs:
 //!
 //! - **one parent, one root** — a row has one `parent` field, so one
 //!   parent is the shape; exactly one tree row names none;
@@ -162,6 +162,22 @@ fn address(chain: &[&StationSpec]) -> String {
     chain.iter().rev().map(|s| format!("/{}", s.name)).collect()
 }
 
+/// The ways `after` fails that `before` did not: what one write adds, and
+/// so what that write answers for. A failure already standing is not its
+/// to answer for; refusing on it would make every row unpublishable until
+/// it is fixed, the row that fixes it included.
+pub fn added_failures(
+    before: &[StationSpec],
+    after: &[StationSpec],
+    pools: &[PoolSpec],
+) -> Vec<String> {
+    let standing = validate_station_tree(before, pools);
+    validate_station_tree(after, pools)
+        .into_iter()
+        .filter(|failure| !standing.contains(failure))
+        .collect()
+}
+
 /// Every way `stations` fails to make one tree, one refusal each, naming
 /// the station (and the pool) it is about. Empty when the tree holds.
 /// `pools` are the declared pools an allocation may name; only active
@@ -239,6 +255,20 @@ pub fn validate_station_tree(stations: &[StationSpec], pools: &[PoolSpec]) -> Ve
         .map(|p| (p.name.as_str(), p))
         .collect();
     for row in &rows {
+        // A provider keeps its own credit; the row only observes it, so no
+        // station holds a share or borrows one (decision ba92070d Q1).
+        for pool in row.allocation.keys().chain(row.borrow_limit.keys()) {
+            if active_pools
+                .get(pool.as_str())
+                .is_some_and(|p| p.provider_grant.is_some())
+            {
+                out.push(format!(
+                    "station `{}` reserves pool `{pool}`, a provider's credit: its balance is \
+                     observed and never held",
+                    row.name
+                ));
+            }
+        }
         for pool in row.allocation.keys() {
             if !active_pools.contains_key(pool.as_str()) {
                 out.push(format!(
@@ -437,6 +467,8 @@ pub fn subtree(
     automations: &[crate::agents::AutomationActor],
     under: &str,
 ) -> Result<Vec<TreeNode>, String> {
+    #[cfg(test)]
+    SUBTREE_READS.with(|reads| reads.set(reads.get() + 1));
     let rows = tree_rows(stations);
     let ids = by_id(&rows);
     let top = rows
@@ -487,6 +519,11 @@ pub fn subtree(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SUBTREE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // -- a protocol names its owner (T6, backlog baac0b65) -----------------------
@@ -829,71 +866,202 @@ pub fn resolve_claim_station<'a>(
     job: &boss_core::job::Job,
     step: &boss_core::job::Step,
 ) -> Option<ClaimStationResolution<'a>> {
-    let all = tree_rows(stations);
-    let ids = by_id(&all);
-    let places = all
-        .iter()
-        .copied()
-        .filter(|s| !crate::station_projection::in_derived_namespace(&s.name));
-    let declared = step.metadata.get(AT_KEY).or_else(|| {
+    ClaimPlacing::over(stations).resolve(protocol, job, step)
+}
+
+/// Claim placement over one set of station rows. An explicit address is
+/// answered directly. The first unaddressed step that needs the tree
+/// builds it for the rest of the pull (backlog e404c09d).
+pub(crate) struct ClaimPlacing<'a> {
+    stations: &'a [StationSpec],
+    places: std::cell::OnceCell<ClaimPlaces>,
+}
+
+impl<'a> ClaimPlacing<'a> {
+    pub(crate) fn over(stations: &'a [StationSpec]) -> Self {
+        Self {
+            stations,
+            places: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        protocol: Option<&crate::registry::WorkflowSpec>,
+        job: &boss_core::job::Job,
+        step: &boss_core::job::Step,
+    ) -> Option<ClaimStationResolution<'a>> {
+        match declared_at(protocol, step) {
+            Some(at) => resolve_declared_station(at, self.stations.iter().filter(|s| claim_row(s))),
+            None => {
+                let protocol = protocol?;
+                self.places
+                    .get_or_init(|| ClaimPlaces::of(self.stations))
+                    .resolve_unaddressed(self.stations, protocol, job, step)
+            }
+        }
+    }
+}
+
+fn declared_at<'a>(
+    protocol: Option<&'a crate::registry::WorkflowSpec>,
+    step: &'a boss_core::job::Step,
+) -> Option<&'a serde_json::Value> {
+    step.metadata.get(AT_KEY).or_else(|| {
         let slug = step.spec_slug.as_deref()?;
         let spec = protocol?.steps.iter().find(|s| s.title == slug)?;
         spec.metadata_defaults.get(AT_KEY)
-    });
-    if let Some(at) = declared {
-        let id = at.as_str()?;
-        return places
-            .into_iter()
-            .find(|s| s.id.as_deref() == Some(id))
-            .map(|station| ClaimStationResolution {
-                station,
-                method: "declared-at",
-                reason: None,
-            });
-    }
-    let protocol = protocol?;
-    let this = std::slice::from_ref(step);
-    let deepest = places
-        .filter_map(|row| {
-            let depth = chain(row, &ids).ok()?.len();
-            let bound = row.bind_self(None)?;
-            let holds = bound.predicate.matches(job, this) || {
+    })
+}
+
+fn claim_row(station: &StationSpec) -> bool {
+    stands_in_the_tree(station) && !crate::station_projection::in_derived_namespace(&station.name)
+}
+
+/// A declared address decides alone, including when it is malformed
+/// or names no row a claim can stand at.
+fn resolve_declared_station<'a>(
+    at: &serde_json::Value,
+    mut stations: impl Iterator<Item = &'a StationSpec>,
+) -> Option<ClaimStationResolution<'a>> {
+    let id = at.as_str()?;
+    stations
+        .find(|station| station.id.as_deref() == Some(id))
+        .map(|station| ClaimStationResolution {
+            station,
+            method: "declared-at",
+            reason: None,
+        })
+}
+
+/// The tree as [`resolve_claim_station`] reads it, worked out once for one
+/// set of station rows. Where a step stands is a pure function of those
+/// rows, so a read that places many packets works this out once rather than
+/// drawing every station's subtree again for each step: over the floor's
+/// 48 stations and 1900 packets that took 13 s (backlog 527fd56d).
+///
+/// It holds positions in the rows it was made from, so every
+/// [`ClaimPlaces::resolve`] is handed those same rows.
+pub struct ClaimPlaces {
+    /// The rows a declared `at` may name, in row order.
+    named: Vec<usize>,
+    /// The rows a queue can hold a step at, the deepest first and a tie by
+    /// name: the first that holds the step is where it stands.
+    holding: Vec<ClaimPlace>,
+    /// The one root, where exactly one row names no parent.
+    root: Option<usize>,
+}
+
+struct ClaimPlace {
+    row: usize,
+    predicate: crate::station_queue::StationPredicate,
+    /// The id and name of every station in its subtree.
+    inside: BTreeSet<String>,
+}
+
+impl ClaimPlaces {
+    pub fn of(stations: &[StationSpec]) -> Self {
+        let ids = by_id(&tree_rows(stations));
+        let places: Vec<(usize, &StationSpec)> = stations
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| claim_row(s))
+            .collect();
+        let mut holding: Vec<(usize, &str, ClaimPlace)> = places
+            .iter()
+            .filter_map(|&(at, row)| {
+                let depth = chain(row, &ids).ok()?.len();
                 // Membership only: names and ids, never a node's machines,
                 // so it hands no automation rows (backlog 096a4354).
-                let inside: BTreeSet<String> = subtree(stations, &[], row.id.as_deref()?)
+                let inside = subtree(stations, &[], row.id.as_deref()?)
                     .ok()?
                     .into_iter()
                     .flat_map(|n| n.station.id.into_iter().chain([n.station.name]))
                     .collect();
-                crate::station_queue::addressed_here(&inside, protocol, this)
-            };
-            holds.then_some((depth, row))
-        })
-        .min_by(|(da, a), (db, b)| db.cmp(da).then_with(|| a.name.cmp(&b.name)))
-        .map(|(_, row)| row);
-    if let Some(station) = deepest {
-        return Some(ClaimStationResolution {
-            station,
-            method: "deepest-queue",
-            reason: None,
+                let predicate = row.predicate.bind_self(None)?;
+                let place = ClaimPlace {
+                    row: at,
+                    predicate,
+                    inside,
+                };
+                Some((depth, row.name.as_str(), place))
+            })
+            .collect();
+        holding.sort_by(|(da, a, _), (db, b, _)| db.cmp(da).then_with(|| a.cmp(b)));
+        let mut roots = places.iter().filter(|(_, row)| row.parent.is_none());
+        let root = match (roots.next(), roots.next()) {
+            (Some((at, _)), None) => Some(*at),
+            _ => None,
+        };
+        Self {
+            named: places.iter().map(|(at, _)| *at).collect(),
+            holding: holding.into_iter().map(|(_, _, place)| place).collect(),
+            root,
+        }
+    }
+
+    /// [`resolve_claim_station`] over the rows this was made from.
+    pub fn resolve<'a>(
+        &self,
+        stations: &'a [StationSpec],
+        protocol: Option<&crate::registry::WorkflowSpec>,
+        job: &boss_core::job::Job,
+        step: &boss_core::job::Step,
+    ) -> Option<ClaimStationResolution<'a>> {
+        match declared_at(protocol, step) {
+            Some(at) => {
+                resolve_declared_station(at, self.named.iter().filter_map(|&row| stations.get(row)))
+            }
+            None => self.resolve_unaddressed(stations, protocol?, job, step),
+        }
+    }
+
+    fn resolve_unaddressed<'a>(
+        &self,
+        stations: &'a [StationSpec],
+        protocol: &crate::registry::WorkflowSpec,
+        job: &boss_core::job::Job,
+        step: &boss_core::job::Step,
+    ) -> Option<ClaimStationResolution<'a>> {
+        let this = std::slice::from_ref(step);
+        let deepest = self.holding.iter().find(|place| {
+            place.predicate.matches(job, this)
+                || crate::station_queue::addressed_here(&place.inside, protocol, this)
         });
+        if let Some(place) = deepest {
+            return Some(ClaimStationResolution {
+                station: stations.get(place.row)?,
+                method: "deepest-queue",
+                reason: None,
+            });
+        }
+        // A broken explicit owner is not an unaddressed legacy packet.
+        if protocol.metadata.get(OWNER_KEY).is_some() {
+            return None;
+        }
+        Some(ClaimStationResolution {
+            station: stations.get(self.root?)?,
+            method: "root-fallback",
+            reason: Some("unaddressed legacy packet"),
+        })
     }
-    // A broken explicit owner is not an unaddressed legacy packet.
-    if protocol.metadata.get(OWNER_KEY).is_some() {
-        return None;
+
+    /// The id of each station a ready or active step of `steps` stands at.
+    pub(crate) fn claimed(
+        &self,
+        stations: &[StationSpec],
+        protocol: &crate::registry::WorkflowSpec,
+        job: &boss_core::job::Job,
+        steps: &[boss_core::job::Step],
+    ) -> Vec<String> {
+        use boss_core::job::StepStatus;
+        steps
+            .iter()
+            .filter(|step| matches!(step.status, StepStatus::Ready | StepStatus::Active))
+            .filter_map(|step| self.resolve(stations, Some(protocol), job, step))
+            .filter_map(|resolved| resolved.station.id.clone())
+            .collect()
     }
-    let mut roots = all.iter().copied().filter(|row| {
-        row.parent.is_none() && !crate::station_projection::in_derived_namespace(&row.name)
-    });
-    let root = roots.next()?;
-    if roots.next().is_some() {
-        return None;
-    }
-    Some(ClaimStationResolution {
-        station: root,
-        method: "root-fallback",
-        reason: Some("unaddressed legacy packet"),
-    })
 }
 
 #[cfg(test)]
@@ -951,6 +1119,8 @@ mod tests {
             models: Vec::new(),
             draws: Vec::new(),
             subscription_weekly_usage: None,
+            provider_grant: None,
+            api_credit_balance: None,
             capacity_from: None,
             station: None,
             keeper: None,
@@ -995,6 +1165,37 @@ mod tests {
         );
         assert!(
             refused.iter().any(|r| r.contains("is the root")),
+            "{refused:?}"
+        );
+    }
+
+    /// A provider's credit is observed here, never held (decision ba92070d
+    /// Q1), so no station reserves a share of it or limits a borrowing.
+    #[test]
+    fn no_station_reserves_a_providers_credit() {
+        let mut credit = pool("credits:example:agent", Some(200));
+        credit.provider_grant = Some(crate::pools::ProviderGrant {
+            account: "account:example:agent".into(),
+            basis: "example plan".into(),
+            granted_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            expires_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::TimeDelta::days(30),
+            evidence: "the provider's billing page".into(),
+        });
+        let mut declared = pools();
+        declared.push(credit);
+        let mut rows = company();
+        assert_eq!(
+            validate_station_tree(&rows, &declared),
+            Vec::<String>::new()
+        );
+        rows[1] = holding(rows[1].clone(), "credits:example:agent", 50);
+        rows[1]
+            .borrow_limit
+            .insert("credits:example:agent".into(), Quantity::from(0));
+        let refused = validate_station_tree(&rows, &declared);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(
+            refused.iter().all(|r| r.contains("credits:example:agent")),
             "{refused:?}"
         );
     }
@@ -1422,6 +1623,44 @@ mod tests {
             stands_at(&tree, Some(&wf), note).as_deref(),
             Some("engineering")
         );
+    }
+
+    #[test]
+    fn explicit_claim_addresses_need_no_subtree_reads() {
+        let mut tree = claim_tree();
+        let wf = door_protocol();
+        let (job, steps) = door_packet();
+        // An inactive row with the same id must not mask the active row.
+        let mut retired = row("retired-review", REVIEW, Some(ENGINEERING));
+        retired.status = WorkflowStatus::Retired;
+        tree.insert(0, retired);
+        let bulk = ClaimPlaces::of(&tree);
+        let before = SUBTREE_READS.get();
+        for (metadata, expected) in [
+            (serde_json::json!({}), Some("review")),
+            (
+                serde_json::json!({ AT_KEY: ENGINEERING }),
+                Some("engineering"),
+            ),
+            (serde_json::json!({ AT_KEY: "id-q" }), None),
+            (serde_json::json!({ AT_KEY: "missing" }), None),
+            (serde_json::json!({ AT_KEY: 7 }), None),
+            (serde_json::json!({ AT_KEY: null }), None),
+        ] {
+            let mut step = steps[1].clone();
+            step.metadata = metadata;
+            let resolved = resolve_claim_station(&tree, Some(&wf), &job, &step);
+            let indexed = bulk.resolve(&tree, Some(&wf), &job, &step);
+            for answer in [resolved, indexed] {
+                assert_eq!(
+                    answer.map(|answer| (answer.station.name.as_str(), answer.method)),
+                    expected.map(|name| (name, "declared-at")),
+                    "{:?}",
+                    step.metadata
+                );
+            }
+        }
+        assert_eq!(SUBTREE_READS.get() - before, 0);
     }
 
     /// The answer is never a generated `q.`/`a.` name — not the rows the

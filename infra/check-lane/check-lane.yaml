@@ -1,4 +1,5 @@
-# check-lane — one builder's `cargo test -p <crates>` as a gate-shaped
+# check-lane — one builder's `cargo test -p <crates>`, or its pre-flight
+# (`infra/gate.sh --lint`, item 7bfa8db1), as a gate-shaped
 # Kubernetes Job on the host a BOSS row names (item 0ce148fc, design
 # 71deb9bf decision 1, David 2026-12-11 17:37Z: "Yes, let's use w-4").
 #
@@ -13,7 +14,9 @@
 #
 #   CHECK_NAME_HINT  the branch as DNS-label characters (gate.rs's name_hint)
 #   CHECK_BRANCH     the pushed branch, ref characters only
-#   CHECK_CRATES     the -p crates, identifier characters, space separated
+#   CHECK_KIND       which check, `tests` or `pre-flight`, for both stages
+#   CHECK_CRATES     the -p crates, identifier characters, space separated;
+#                    empty for a pre-flight
 #   CHECK_RUN        the agent-run the receipt is recorded on, a full packet
 #                    id, or empty when the check was launched for none
 #   CHECK_NODE       the host of the `checks` station's one host:<node>
@@ -24,12 +27,18 @@
 #                    containers, so the pod never runs wider than its
 #                    reservation, and the gate bays keep first claim on the
 #                    host's other cores
-#   CHECK_JOBS       CHECK_CPU in whole cores, at least 1
+#   CHECK_JOBS       CHECK_CPU in whole cores, at least 1, and at most 2
+#                    for a pre-flight (check.rs, PRE_FLIGHT_JOBS)
 #   CHECK_IMAGE      the gate container's image, read from
 #   CHECK_DB_IMAGE   infra/gate-runner/gate-runner.yaml (and its sidecar's)
 #                    at render time: the same image, by construction
 #   CHECK_FETCH_SCRIPT  fetch.sh, inlined as a block scalar
 #   CHECK_SCRIPT     run.sh, the same
+#
+# A pre-flight's `check` container is also given BOSS_EDIT_LEVEL_ANSWER, the
+# instance's edit level as the conductor read it, as a gate's is: a lint
+# judges the branch under it and no token here could ask (check.rs,
+# hand_edit_level).
 #
 # No capacity, host or core count is typed here (rule 33fbff95): the
 # host and the cores are the `checks` row's, read off the record.
@@ -103,7 +112,9 @@ spec:
         onPodConditions:
           - type: DisruptionTarget
             status: "True"
-  # 2h: a cold targeted compile and its tests. A Job still without a seat
+  # 2h: a cold targeted compile and its tests, or a pre-flight, estimated at
+  # 43 min median and 65 min at most on w-1 off 265 builders' own (run
+  # 31908d27). A Job still without a seat
   # when this runs out fails, and `boss check` reports it with no receipt.
   activeDeadlineSeconds: 7200
   # The receipt lives in the pod log; a day to read it, as a gate's.
@@ -149,6 +160,7 @@ spec:
               $CHECK_FETCH_SCRIPT
           env:
             - {name: CHECK_BRANCH, value: "$CHECK_BRANCH"}
+            - {name: CHECK_KIND, value: "$CHECK_KIND"}
             - {name: HOME, value: /tmp}
           securityContext:
             allowPrivilegeEscalation: false
@@ -213,6 +225,7 @@ spec:
               $CHECK_SCRIPT
           env:
             - {name: CHECK_BRANCH, value: "$CHECK_BRANCH"}
+            - {name: CHECK_KIND, value: "$CHECK_KIND"}
             - {name: CHECK_CRATES, value: "$CHECK_CRATES"}
             - {name: CARGO_BUILD_JOBS, value: "$CHECK_JOBS"}
             # Two threads per test binary, as the gate runs them

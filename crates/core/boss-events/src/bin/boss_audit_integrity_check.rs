@@ -13,6 +13,10 @@
 //! - `0` — the log holds. Warnings may still have been logged.
 //! - `2` — evidence of tampering: a chain break, a `created_at`
 //!   regression, or a dangling foreign ref.
+//! - `3` — the log holds, and the kept count of its rows
+//!   (`boss_events::log_counts`) differs from it or could not be
+//!   compared: `/api/events/stats` is wrong until
+//!   `boss-rebuild-all --only log-counts` has run.
 //! - other — operational error (DB unreachable, bad config)
 //!
 //! `systemctl is-failed` flips on exit code 2, so the timer's
@@ -195,6 +199,30 @@ async fn main() -> Result<()> {
         }
     }
 
+    // The kept count of the log's rows against the log (backlog
+    // aad6c5db). Said here, and judged where the log is found to hold.
+    let kept_count_holds = match boss_events::log_counts::differences(&pool).await {
+        Ok(wrong) if wrong.is_empty() => {
+            info!("the kept count of audit_log rows is the log's own");
+            true
+        }
+        Ok(wrong) => {
+            for d in wrong.iter().take(20) {
+                error!(hour = %d.hour, kind = %d.kind, kept = d.kept, logged = d.logged, "kept count differs from audit_log");
+            }
+            error!(
+                differences = wrong.len(),
+                "the kept count of audit_log rows is wrong, so /api/events/stats is: \
+                 run boss-rebuild-all --only log-counts"
+            );
+            false
+        }
+        Err(e) => {
+            error!(error = %e, "the kept count of audit_log rows could not be compared with the log");
+            false
+        }
+    };
+
     let observation = structured_observation(&report, drift, Utc::now());
     if let Some(path) = &cli.summary_file {
         let bytes = serde_json::to_vec(&serde_json::json!({"audit_integrity": observation}))?;
@@ -241,7 +269,7 @@ async fn main() -> Result<()> {
             "gap_reading": report.gap_reading().as_str(),
             "chain_intact": report.chain_intact(),
             "audit_integrity": observation,
-            "exit_code": if report.has_errors() { 2 } else { 0 },
+            "exit_code": exit_code(&report, kept_count_holds),
             "regression_count": report.regressions.len(),
             "chain_break_count": report.chain_breaks.len(),
             "gaps": report.gaps.iter().map(|g| serde_json::json!({
@@ -291,7 +319,7 @@ async fn main() -> Result<()> {
 
     if report.is_clean() {
         info!(total_rows = report.total_rows, "audit_log integrity clean");
-        return Ok(());
+        std::process::exit(exit_code(&report, kept_count_holds));
     }
 
     // Gaps are logged before the verdict because they are the one
@@ -305,7 +333,7 @@ async fn main() -> Result<()> {
             missing_ids = report.missing_ids(),
             "audit_log integrity holds — id gaps only, and the chain verified across them"
         );
-        return Ok(());
+        std::process::exit(exit_code(&report, kept_count_holds));
     }
 
     warn!(
@@ -343,7 +371,18 @@ async fn main() -> Result<()> {
             "dangling foreign ref"
         );
     }
-    std::process::exit(2);
+    std::process::exit(exit_code(&report, kept_count_holds));
+}
+
+/// Tampering outranks a wrong count: the count can be made again.
+fn exit_code(report: &IntegrityReport, kept_count_holds: bool) -> i32 {
+    if report.has_errors() {
+        2
+    } else if kept_count_holds {
+        0
+    } else {
+        3
+    }
 }
 
 fn structured_observation(
@@ -377,7 +416,7 @@ fn structured_observation(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, structured_observation};
+    use super::{Cli, exit_code, structured_observation};
     use boss_events::IntegrityReport;
     use chrono::{TimeZone, Utc};
     use clap::Parser;
@@ -460,6 +499,16 @@ mod tests {
             report.has_errors(),
             "the existing failure exit remains earned"
         );
+        // It outranks a wrong kept count, which alone is its own exit.
+        assert_eq!(
+            (exit_code(&report, true), exit_code(&report, false)),
+            (2, 2)
+        );
+        let holds = IntegrityReport {
+            chain_breaks: vec![],
+            ..report.clone()
+        };
+        assert_eq!((exit_code(&holds, true), exit_code(&holds, false)), (0, 3));
         assert_eq!(observed["chain"]["state"], "broken");
         assert_eq!(observed["chain"]["chain_break_count"], 1);
         assert_eq!(observed["chain"]["total_rows"], 3);

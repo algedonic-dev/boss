@@ -30,7 +30,7 @@ const bytesToB64url = (buf: ArrayBuffer): string =>
     .replace(/=+$/, '');
 
 import { assertionFailure, enrolmentFailure } from '../me/passkeyHints';
-import { putStep, type StepWriteResult } from './stepWrite';
+import { completionRefusal, putStep, type StepWriteResult } from './stepWrite';
 
 export type PresenceRefusal = Readonly<{
   required?: string;
@@ -377,6 +377,12 @@ export async function performPresenceCeremony(
  * said it. A step whose STAMPS do not carry it (a role unsigned, a
  * signature past its age) is refused without that key and returned as
  * the server said it: no ticket would help, the roles sign again.
+ *
+ * Between the two, the step's completion contract is asked (design
+ * a62c9eac D5, backlog 4aac7fa7). The server judges presence first, so a
+ * step the contract refuses used to take a passkey and then refuse it.
+ * What the contract refuses now is returned in its words, and no passkey
+ * is asked for.
  */
 export async function completeWithPresence(
   jobId: string,
@@ -388,6 +394,10 @@ export async function completeWithPresence(
   const body = { status: 'completed' };
   const first = await putStep(jobId, stepId, body);
   if (first.kind === 'ok' || !first.presenceRequired) return first;
+  const refused = await completionRefusal(jobId, stepId);
+  if (refused !== null) {
+    return { kind: 'failed', error: `${refused.replace(/\.$/, '')}. Nothing was completed, and your passkey was not asked for.` };
+  }
   let ticket: string;
   try {
     ticket = await performPresenceCeremony(jobId, stepId, shown, onScreen, signal);

@@ -33,13 +33,21 @@ use super::*;
 /// THE PREDICATE IS CHEAP AND EXACT for this region: a lost or
 /// never-judged gate-run whose BRANCH has a newer gate-run still open
 /// is under repair. Nothing is inferred — the newer run is the repair,
-/// and it is in the same list the region already reads.
+/// and it is in the same list the region already reads. A measurement is
+/// no repair: its verdict is a reading, not the change's.
 fn under_repair(gate_runs: &[Job], branch: &str, packet_id: &str) -> bool {
     gate_runs.iter().any(|r| {
         r.status == boss_core::job::JobStatus::Open
             && r.id.to_string() != packet_id
             && r.metadata.get("branch").and_then(Value::as_str) == Some(branch)
+            && !crate::stranded::is_measurement(&r.metadata)
     })
+}
+
+/// A failed gate that was no measurement.
+fn is_red(run: &Job) -> bool {
+    run.metadata.get("outcome").and_then(Value::as_str) == Some("failed")
+        && !crate::stranded::is_measurement(&run.metadata)
 }
 
 pub(crate) fn recorded_review_wait(
@@ -211,7 +219,7 @@ pub(super) fn garage(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
     let reds = inputs
         .gate_runs
         .iter()
-        .filter(|r| r.metadata.get("outcome").and_then(Value::as_str) == Some("failed"))
+        .filter(|r| is_red(r))
         .filter_map(closed_at);
     let (cur, prev) = count_split(w, reds);
     let trend = rate_trend("reds", w, cur, prev);
@@ -370,11 +378,20 @@ pub(super) fn garage(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
         "nothing held, stranded or red".to_string()
     };
     let settled = settle(findings, clear_why, inputs.now);
+    // A red whose item closed is not counted, and is named beside the
+    // count so the reader sees why the two differ (backlog 730c3985).
+    let settled_by_item = match s.settled_reds.len() {
+        0 => String::new(),
+        n => format!("; {} settled by its item's close", plural(n, "red", "reds")),
+    };
     let kpi = vec![measure_said(
         "reds awaiting rework",
         count_value(red),
         "cars",
-        format!("{} awaiting rework", plural(red, "red", "reds")),
+        format!(
+            "{} awaiting rework{settled_by_item}",
+            plural(red, "red", "reds")
+        ),
     )];
     let mut reading = region(
         "garage",
@@ -393,6 +410,31 @@ pub(super) fn garage(inputs: &RegionInputs<'_>, w: &Windows) -> Region {
 mod tests {
     use super::*;
     use crate::regions::fixtures::*;
+
+    /// An open measurement repairs nothing, and a red one is no car's red
+    /// (review a364d8bb F1). The same runs undeclared are both.
+    #[test]
+    fn a_measurement_is_neither_a_repair_nor_a_red() {
+        let gate = |status: JobStatus, measured: bool| {
+            let mut source = json!({"branch": "fix/a"});
+            if measured {
+                source["measurement_only"] =
+                    crate::stranded::measurement_declaration("Time it").unwrap();
+            }
+            let metadata = crate::stranded::tests::resident_green(source);
+            let mut run = job("gate-run", "gate", status, metadata);
+            if status == JobStatus::Closed {
+                run.metadata["outcome"] = json!("failed");
+            }
+            run
+        };
+        for (measured, counts) in [(false, true), (true, false)] {
+            let open = [gate(JobStatus::Open, measured)];
+            assert_eq!(under_repair(&open, "fix/a", "the-red"), counts);
+            let red = gate(JobStatus::Closed, measured);
+            assert_eq!(is_red(&red), counts);
+        }
+    }
 
     #[test]
     fn an_active_exact_head_review_uses_its_pinned_protocol_bound() {
@@ -660,6 +702,34 @@ mod tests {
         let clear = empty_status();
         let out = regions(&inputs(&clear, &[], &[], &[], &[], Some(&[]), Some(&[])));
         assert_eq!(by_name(&out, "garage").state, RegionState::Clear);
+    }
+
+    /// Backlog 730c3985: a red settled by its item's close is not rework,
+    /// so it neither counts nor troubles the garage — and the count's own
+    /// sentence names it, so a reader of orient's line sees why the reds
+    /// on record and the reds awaiting rework differ.
+    #[test]
+    fn a_red_settled_by_its_item_neither_counts_nor_troubles_but_is_named() {
+        let mut status = empty_status();
+        status.settled_reds.push(crate::yard::SettledRed {
+            branch: "fix/done-another-way".into(),
+            failed_check: Some("test".into()),
+            since: "2026-11-25T06:13:56Z".into(),
+            packet_id: "settled-gate".into(),
+            sha: None,
+            item: "a8f353fd-aae0-4fcf-b0a2-ceb0f58b1400".into(),
+            item_status: "closed".into(),
+            closed_at: Some("2026-12-03T16:59:29Z".into()),
+            outcome: Some("completed".into()),
+        });
+        let out = regions(&inputs(&status, &[], &[], &[], &[], Some(&[]), Some(&[])));
+        let garage = by_name(&out, "garage");
+        assert_eq!(garage.state, RegionState::Clear, "{}", garage.why);
+        assert_eq!(garage.count, Some(0));
+        assert_eq!(
+            garage.kpi[0].text,
+            "0 reds awaiting rework; 1 red settled by its item's close"
+        );
     }
 
     /// A stranded green — a green gate no car claims — troubles the

@@ -32,7 +32,11 @@ echo "tmux $*" >> "$STUB_LOG"
 sessions=$STUB_DIR/sessions
 case "$1" in
   list-sessions)
-    while read -r s; do [ -n "$s" ] && echo "$s: 1 windows"; done < "$sessions"
+    if [ "${2:-}" = -F ] && [ "${3:-}" = '#{session_name}' ]; then
+      cat "$sessions"
+    else
+      while read -r s; do [ -n "$s" ] && echo "$s: 1 windows"; done < "$sessions"
+    fi
     ;;
   has-session)
     t=${3#=}
@@ -48,12 +52,16 @@ case "$1" in
     esac
     ;;
   show-environment)
-    if [ -n "${STUB_BOSS_ACTOR+x}" ]; then
-      echo "BOSS_ACTOR=$STUB_BOSS_ACTOR"
-    else
-      echo "unknown variable: BOSS_ACTOR" >&2
-      exit 1
-    fi
+    case ${3#=} in
+      codex | codex-factory)
+        if [ -n "${STUB_BOSS_ACTOR+x}" ]; then
+          echo "BOSS_ACTOR=$STUB_BOSS_ACTOR"
+          exit 0
+        fi
+        ;;
+    esac
+    echo "unknown variable: BOSS_ACTOR" >&2
+    exit 1
     ;;
   capture-pane)
     [ "${STUB_PANE_FAILS:-}" = 1 ] && { echo "can't find pane" >&2; exit 1; }
@@ -292,6 +300,14 @@ impl Fixture {
         create_dir(&stubs);
         write_exec(&stubs.join("tmux"), TMUX_STUB);
         write_exec(&stubs.join("boss-api"), BOSS_API_STUB);
+        write_exec(
+            &stubs.join("boss"),
+            r#"#!/usr/bin/env bash
+[ "$*" = "factory seats" ] || exit 9
+echo '# Factory seat revision fixture'
+cat "$STUB_PUBLISHED_SEATS"
+"#,
+        );
         let mut list = sessions.join("\n");
         list.push('\n');
         std::fs::write(root.join("sessions"), list).expect("sessions");
@@ -321,6 +337,10 @@ impl Fixture {
             .env("BOSS_DOOR_FRESHNESS", "off")
             .env("AGENT_PANE_SETTLE", "0")
             .env("STUB_LOG", self.root.join("stub.log"))
+            .env(
+                "STUB_PUBLISHED_SEATS",
+                repo_root().join("infra/dev/seats.tsv"),
+            )
             .env("STUB_DIR", &self.root);
         for (k, v) in env {
             cmd.env(k, v);
@@ -786,6 +806,10 @@ fn no_factory_starts_the_loop_through_option_six() {
     assert!(
         acts[0].contains(&format!("-e BOSS_ACTOR={actor} ")),
         "option six signs as its exact declared actor, not the server's default: {acts:?}"
+    );
+    assert!(
+        acts[0].contains("BOSS_FACTORY_LAUNCH=codex-factory|# Factory seat revision fixture"),
+        "option six binds the published revision: {acts:?}"
     );
     f.never_killed();
 }

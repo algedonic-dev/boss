@@ -23,6 +23,7 @@
     filterByProtocol,
     protocolCounts,
     waitingOf,
+    waitsForAgent,
     type MyDayQueues,
     type AssignmentRow,
   } from './assignments';
@@ -99,6 +100,8 @@
     notMineToDo: filterByProtocol(queues?.notMineToDo ?? [], protocol),
     inFlightElsewhere: filterByProtocol(queues?.inFlightElsewhere ?? [], protocol),
   });
+  const agentWaits = $derived(shown.notMineToDo.filter(waitsForAgent));
+  const automationWaits = $derived(shown.notMineToDo.filter(row => !waitsForAgent(row)));
   const totalShown = $derived(
     shown.verdicts.length +
       shown.mine.length +
@@ -278,9 +281,9 @@
 </script>
 
 {#if session.value.kind === 'loading'}
-  <div class="theme-exec" style="padding: 32px">Loading session…</div>
+  <div class="theme-exec">Loading session…</div>
 {:else if session.value.kind === 'unauthenticated'}
-  <div class="theme-exec" style="padding: 32px">
+  <div class="theme-exec">
     <!-- True copy for a reachable state: the way in is the login
          page, linked. The old line said "reload the page to log in"
          — a reload only re-ran the session probe and landed back
@@ -290,7 +293,7 @@
     </p>
   </div>
 {:else if session.value.kind === 'unrecognized'}
-  <div class="theme-exec" style="padding: 32px">
+  <div class="theme-exec">
     <p class="empty">
       Signed in as <strong>{session.value.username}</strong>, but no
       matching employee in the roster.
@@ -300,7 +303,7 @@
   <!-- The viewer's people row could not be READ — not "no such
        employee". A signed-in operator used to land on the line above
        whenever /api/people blinked (backlog b4f68a65). -->
-  <div class="theme-exec" style="padding: 32px">
+  <div class="theme-exec">
     <p class="load-failed" role="alert">
       Signed in as <strong>{session.value.username}</strong>, but couldn't load
       your employee record — {session.value.error}.
@@ -314,7 +317,7 @@
        moment the ceremony succeeded (packet 2ef7726b). What the role
        can actually do — rollback, merge approval, auth admin — is its
        own surface, not this one. -->
-  <div class="theme-exec" style="padding: 0 32px 32px">
+  <div class="theme-exec">
     <PageHeader
       eyebrow="Emergency session"
       title="Break-glass operator"
@@ -335,7 +338,7 @@
   <GuestHome greeting={`Good ${timeOfDay()}`} />
 {:else}
   {@const user = session.value.user}
-  <div class="theme-exec" style="padding: 0 32px 32px">
+  <div class="theme-exec">
     <PageHeader
       eyebrow={`Good ${timeOfDay()}`}
       title={user.name}
@@ -522,29 +525,20 @@
           {/if}
         </Section>
 
-        <!-- Role-matched, unclaimed, and NOT a person's job. The
-             protocol says an agent (or a child job, or an external
-             event) completes these, so a row here is the automation
-             having not run — not work anybody should quietly pick up.
-             Rendered as its own section rather than mixed into "Up for
-             grabs" because the reader's question is different: not
-             "what should I do next" but "what is stuck". Kept out of
-             the queue above entirely, since a human claiming an
-             agent-completion step is how a protocol silently becomes
-             manual. -->
-        {#if !sharedLoading && sharedError === null && shown.notMineToDo.length > 0}
-          <Section title="Waiting on automation" wide>
-            <div class="myday-automation-note">
-              The protocol says these complete without a person — an agent
-              takes them, or automation does. They are on your role's queue
-              because nothing has picked them up.
-            </div>
-            <div class="myday-jobs-list">
-              {#each shown.notMineToDo as row (row.step.id)}
-                <PacketCard card={assignmentPacket(row)} />
-              {/each}
-            </div>
-          </Section>
+        {#snippet waitingQueue(title: string, rows: readonly AssignmentRow[])}
+          {#if rows.length > 0}
+            <Section {title} wide>
+              <div class="myday-jobs-list">
+                {#each rows as row (row.step.id)}
+                  <PacketCard card={assignmentPacket(row)} />
+                {/each}
+              </div>
+            </Section>
+          {/if}
+        {/snippet}
+        {#if !sharedLoading && sharedError === null}
+          {@render waitingQueue('Waiting on an agent', agentWaits)}
+          {@render waitingQueue('Waiting on automation', automationWaits)}
         {/if}
       {/if}
 

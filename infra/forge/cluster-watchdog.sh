@@ -12,7 +12,8 @@
 #      the image repo), BOSS_OPS_DIR (the admin kubeconfig's directory,
 #      ops-credentials.sh), BOSS_FORGE_LAST_BUILT (the converge's stamp
 #      file), WATCHDOG_STATE (dark-count file), WATCHDOG_BLIND_STATE
-#      (set while it cannot read the cluster), WATCHDOG_DARK_LIMIT
+#      (set while it cannot read the cluster), WATCHDOG_HANDS_STATE (the
+#      hands alerts already raised this dark episode), WATCHDOG_DARK_LIMIT
 #      (checks), BOSS_RUN_SUMMARY_FILE (what the run leaves its packet).
 set -uo pipefail
 . "$(dirname "$0")/cluster-watchdog-lib.sh"
@@ -25,7 +26,34 @@ forge_need REGISTRY
 run_summary_reset
 STATE="${WATCHDOG_STATE:-$HOME/.boss-watchdog-dark}"
 BLIND="${WATCHDOG_BLIND_STATE:-$HOME/.boss-watchdog-blind}"
+HANDS="${WATCHDOG_HANDS_STATE:-$HOME/.boss-watchdog-hands}"
 LIMIT="${WATCHDOG_DARK_LIMIT:-3}"
+
+# hands_alert KIND TITLE DETAIL — ask for hands ONCE per dark episode
+# (backlog 0fa069da). Until 2026-12-24 each of the three hands alerts
+# below was raised on every tick past LIMIT, its body one "dark for N
+# checks" higher than the last; with the API dark each went to its own
+# spool file and the next `ok` replayed every one, so the outage of
+# 2026-12-19..23 filed 1133 urgent backlog items. Now the first tick
+# that asks raises it and writes KIND into $HANDS; later ticks of the
+# same episode say so in the journal (every tick, still loud there and
+# still a failed run) and raise nothing; the `ok` branch removes $HANDS,
+# which re-arms all three. The same shape as $BLIND's one alert above.
+# Kept on local disk, not read from the API, because the episode is
+# exactly when the API cannot answer. A marker it cannot write is said,
+# and the next tick raises again: a duplicate, never a silence.
+hands_alert() {
+    local kind="$1" since
+    since=$(awk -v k="$kind" '$1 == k { print $2; exit }' "$HANDS" 2>/dev/null)
+    if [ -n "$since" ]; then
+        echo "watchdog: hands alert '$kind' already raised this dark episode (at $since) — not raised again until the API answers" >&2
+        return 0
+    fi
+    alert "$2" "$3"
+    if ! printf '%s %s\n' "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$HANDS" 2>/dev/null; then
+        echo "watchdog: could not record hands alert '$kind' in $HANDS — the next dark tick raises it again" >&2
+    fi
+}
 # The admin kubeconfig David places and the converge checks — never a
 # second copy (backlog fb444bbb). Read through sudo docker --mount only;
 # see ops-credentials.sh for why there is no existence test here.
@@ -43,7 +71,12 @@ if [ -n "$live_commit" ]; then live=up; else live=down; fi
 # failed run), and files ONE urgent alert when it goes blind rather than
 # one every five minutes.
 read_err=$(mktemp) || exit 1
-trap 'rm -f "$read_err"' EXIT
+# On every way out, dark or not: what the alert spool holds, on this
+# run's packet as `alert_spool` (alert-lib.sh alert_spool_counts; backlog
+# 9ca42fe5). In the trap so it comes after the replay and after any alert
+# this tick kept, when nothing it does can hold up a rollback; a trap
+# that does not exit leaves the run's status as it was.
+trap 'run_summary_json alert_spool "$(alert_spool_counts)"; rm -f "$read_err"' EXIT
 blind=""
 # The kubectl image first: present (a bounded pull, so a stalled
 # registry is a named blind reason rather than a systemd kill) and
@@ -162,6 +195,17 @@ decision=$(watchdog_decision "$live" "$image" "$stamp" "$dark" "$LIMIT" "$blind"
 case "$decision" in
     ok)
         echo "cluster ok: api answers on $live_commit, deployment serves $image, last converged $stamp"
+        # The API answers: the dark episode is over, so a later one asks
+        # for hands again (hands_alert, backlog 0fa069da).
+        if [ -e "$HANDS" ]; then
+            echo "watchdog: the dark episode is over — hands alerts re-armed (raised this episode: $(awk '{ printf "%s%s", sep, $1; sep = ", " }' "$HANDS" 2>/dev/null))"
+            if ! rm -f "$HANDS"; then
+                # Left standing it would silence the next episode's hands
+                # alerts, so it is said on the packet as well as here.
+                run_summary_field hands_marker "UNREMOVABLE: $HANDS — the next dark episode raises no hands alert until it goes"
+                echo "watchdog: could not remove $HANDS — the next dark episode raises no hands alert until it goes" >&2
+            fi
+        fi
         alert_replay || true
         # An alert the API refused ALERT_REFUSALS_MAX times is moved
         # aside rather than holding every later one (alert-lib.sh
@@ -197,18 +241,18 @@ case "$decision" in
             alert "cluster restored by the watchdog: rolled to the last converged build $stamp" "The API was dark for $dark checks while the deployment served $image; the watchdog rolled deploy/boss to $REGISTRY:$stamp by name and it went Ready. The head $image needs a fix on main before the converge rolls it again."
         else
             echo "cluster STILL DARK after rolling to $stamp — hands needed" >&2
-            alert "cluster DARK: hands needed — the rollback to $stamp did not restore it" "The API was dark for $dark checks; the deployment served $image; rolling to $REGISTRY:$stamp did not go Ready. Read the forge journal for cluster-deploy-runner and cluster-watchdog."
+            hands_alert rollback-did-not-restore "cluster DARK: hands needed — the rollback to $stamp did not restore it" "The API was dark for $dark checks; the deployment served $image; rolling to $REGISTRY:$stamp did not go Ready. Read the forge journal for cluster-deploy-runner and cluster-watchdog."
             exit 1
         fi
         ;;
     hands)
         if [ -n "$blind" ]; then
             echo "cluster DARK past $LIMIT checks and this watchdog cannot read the cluster through $KC — it cannot tell what is served or roll anything; hands needed: $blind" >&2
-            alert "cluster DARK: hands needed — the watchdog cannot read the cluster to roll it" "The API has been dark for $dark checks and the forge watchdog cannot read deploy/boss through $KC, so it cannot tell what the cluster serves or roll it to the last converged build ($stamp); no rollback was attempted. Docker/kubectl said: $blind. Read the forge journal for cluster-watchdog; rollback-to $stamp by hand needs the same credential to read. If the kubectl image is what is missing and the forge registry cannot serve it, on the forge: $(ops_image_fallback)"
+            hands_alert blind-cannot-roll "cluster DARK: hands needed — the watchdog cannot read the cluster to roll it" "The API has been dark for $dark checks and the forge watchdog cannot read deploy/boss through $KC, so it cannot tell what the cluster serves or roll it to the last converged build ($stamp); no rollback was attempted. Docker/kubectl said: $blind. Read the forge journal for cluster-watchdog; rollback-to $stamp by hand needs the same credential to read. If the kubectl image is what is missing and the forge registry cannot serve it, on the forge: $(ops_image_fallback)"
             exit 1
         fi
         echo "cluster DARK past $LIMIT checks on the last converged build itself ($image, stamp $stamp) — nothing this loop can roll to; hands needed" >&2
-        alert "cluster DARK: hands needed — the last converged build itself is dark" "The API has been dark for $dark checks while the deployment serves $image, which is the last converged build ($stamp); nothing safe to roll to. Read the forge journal for cluster-deploy-runner and cluster-watchdog."
+        hands_alert last-converged-build-dark "cluster DARK: hands needed — the last converged build itself is dark" "The API has been dark for $dark checks while the deployment serves $image, which is the last converged build ($stamp); nothing safe to roll to. Read the forge journal for cluster-deploy-runner and cluster-watchdog."
         exit 1
         ;;
 esac

@@ -85,7 +85,7 @@ pub fn alarm_body(d: &Drift, owner: &str) -> Json {
         ),
         "subject": {"subject_kind": "custom", "id": d.name},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(json!({
@@ -234,7 +234,7 @@ mod tests {
     fn the_alarm_names_the_rule_the_fields_and_the_bump_that_fixes_it() {
         let body = alarm_body(&drift("broker-mints"), "emp-owner");
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         let m = &body["metadata"];
         assert_eq!(m[DRIFT_KEY], "broker-mints");

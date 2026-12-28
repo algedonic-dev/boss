@@ -170,7 +170,8 @@ export function pageHeader(lens: StationLens | null | undefined): PageHeader {
  *  WORKING and OUT — designs decided and folding, and designs settled
  *  inside the `design-decided` station's window. Until then a design
  *  left the page the moment its review completed. */
-export const KNOWN_PANELS = ['queue', 'decided'] as const;
+const DEFAULT_PANELS = ['queue', 'decided'] as const;
+export const KNOWN_PANELS = [...DEFAULT_PANELS, 'recorded'] as const;
 export type PanelKey = (typeof KNOWN_PANELS)[number];
 
 /** Which panels to render, in the row's declared order.
@@ -180,9 +181,9 @@ export type PanelKey = (typeof KNOWN_PANELS)[number];
  *  a page that blanks itself over an unknown panel key fails at
  *  exactly the moment someone is publishing a new one.
  *
- *  No lens (or a lens declaring no panels) falls back to everything
- *  this surface ships — the behaviour before the column existed. An
- *  install that has not migrated keeps its whole page.
+ *  No lens (or a lens declaring no panels) keeps the original queue
+ *  and decided panels. The recorded panel needs its own registry row,
+ *  so it starts when the design-review lens declares it.
  *
  *  A row declaring ONLY keys this build does not know falls back the
  *  same way, rather than rendering an empty page. That case stopped
@@ -197,10 +198,10 @@ export type PanelKey = (typeof KNOWN_PANELS)[number];
  *  same state from the renderer's side: no honourable instruction. */
 export function panelsFor(lens: StationLens | null | undefined): readonly PanelKey[] {
   const declared = lens?.panels;
-  if (!declared || declared.length === 0) return KNOWN_PANELS;
+  if (!declared || declared.length === 0) return DEFAULT_PANELS;
   const known = new Set<string>(KNOWN_PANELS);
   const kept = declared.filter((p): p is PanelKey => known.has(p));
-  return kept.length > 0 ? kept : KNOWN_PANELS;
+  return kept.length > 0 ? kept : DEFAULT_PANELS;
 }
 
 /** The queue's packets, in the order the station handed them over.
@@ -245,6 +246,7 @@ export const REVIEW_STEP_KIND = 'review-design';
 /** The station holding designs whose review completed — the `decided`
  *  panel's one read (infra/platform/stations/design-decided.toml). */
 export const DECIDED_STATION = 'design-decided';
+export const RECORDED_STATION = 'design-recorded';
 
 /** The station this page is the lens of — the `queue` panel's read. */
 export const REVIEW_STATION = 'design-review';
@@ -335,11 +337,14 @@ export type DecidedRow = Readonly<{
  *  envelope THROWS (backlog 67825067): it used to be no rows, which the
  *  panel painted as "Nothing decided is waiting to be folded." and
  *  Settled (0). The panel's catch paints the throw as its failure line. */
-export function decidedRows(body: unknown): Readonly<{
+export function decidedRows(
+  body: unknown,
+  station: typeof DECIDED_STATION | typeof RECORDED_STATION = DECIDED_STATION,
+): Readonly<{
   working: readonly DecidedRow[];
   settled: readonly DecidedRow[];
 }> {
-  const env = readEnvelope(stationQueuePath(DECIDED_STATION), body);
+  const env = readEnvelope(stationQueuePath(station), body);
   const data = env.data as unknown as readonly QueuePacket[];
   const steps = record(env.body.steps) as Readonly<Record<string, readonly LensStep[]>>;
   const rows = data.map((p) => {

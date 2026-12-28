@@ -64,6 +64,16 @@ fn place_line(place: &Value) -> Option<String> {
     Some(line)
 }
 
+/// PURE: the move that withdrew the settled gate-run `row`, when the
+/// verdict its caller waits for is the successor's to give (backlog
+/// 7fe00359). `None` for every other verdict, and for a move that ended
+/// with no successor submitted.
+fn moved_on(packet: &str, row: &Value) -> Result<Option<boss_jobs::gate_move::HostMove>> {
+    let moved = boss_jobs::gate_move::departed_as(Uuid::parse_str(packet)?, &row["metadata"])
+        .map_err(anyhow::Error::msg)?;
+    Ok(moved.filter(|moved| !boss_jobs::gate_move::ended_unsent(moved, row)))
+}
+
 async fn read_pass(doors: &Doors<'_>, packet: &str) -> Result<(Value, Option<Receipt>)> {
     let row = read_on(doors, packet).await?;
     let receipt = if row.pointer("/metadata/gate_submission").is_some() {
@@ -74,6 +84,12 @@ async fn read_pass(doors: &Doors<'_>, packet: &str) -> Result<(Value, Option<Rec
     Ok((row, receipt))
 }
 
+fn receiptless_ownership(row: &Value, packet: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    super::super::unsubmitted_filing_line(row, packet, now).unwrap_or_else(|| {
+        format!("{packet} has no recorded durable submission. Ownership is unknown.")
+    })
+}
+
 async fn observe_on(
     doors: &Doors<'_>,
     packet: &str,
@@ -81,29 +97,26 @@ async fn observe_on(
     tolerance: Duration,
     say: &(dyn Fn(&str) + Sync),
 ) -> Result<()> {
-    let mut contact = super::super::contact::Contact::new(packet, tolerance);
+    let mut packet = packet.to_owned();
+    let mut contact = super::super::contact::Contact::new(&packet, tolerance);
     loop {
         let began = Instant::now();
-        let Some((row, receipt)) = contact.judge(began, read_pass(doors, packet).await)? else {
+        let Some((row, receipt)) = contact.judge(began, read_pass(doors, &packet).await)? else {
             tokio::time::sleep(poll).await;
             continue;
         };
-        match receipt {
-            Some(receipt) => {
-                let md = row.get("metadata").context("gate lost metadata")?;
+        if let Some(verdict) = own_verdict(&packet, &row)? {
+            if let Some(moved) = moved_on(&packet, &row)? {
                 say(&format!(
-                    "resident owns {packet}; accepted {} by {}; {}",
-                    receipt.applied_at,
-                    receipt.actor,
-                    standing(md, boss_clock_client::wall_now())
+                    "{packet} moved from {} to {} and keeps its place in line; now waiting on \
+                     gate-run {}",
+                    moved.from_node, moved.to_node, moved.to
                 ));
+                packet = moved.to.to_string();
+                contact = super::super::contact::Contact::new(&packet, tolerance);
+                continue;
             }
-            None => say(&format!(
-                "{packet} has legacy ownership; this observer cannot renew or adopt it"
-            )),
-        }
-        if let Some(verdict) = own_verdict(packet, &row)? {
-            println!("{}", verdict_line(&verdict, packet, &row));
+            println!("{}", verdict_line(&verdict, &packet, &row));
             if verdict != "green" {
                 bail!(
                     "gate verdict: {verdict}; {}",
@@ -111,6 +124,19 @@ async fn observe_on(
                 );
             }
             return Ok(());
+        }
+        let now = boss_clock_client::wall_now();
+        match receipt {
+            Some(receipt) => {
+                let md = row.get("metadata").context("gate lost metadata")?;
+                say(&format!(
+                    "resident owns {packet}; accepted {} by {}; {}",
+                    receipt.applied_at,
+                    receipt.actor,
+                    standing(md, now)
+                ));
+            }
+            None => say(&receiptless_ownership(&row, &packet, now)),
         }
         tokio::time::sleep(poll).await;
     }
@@ -234,6 +260,44 @@ mod tests {
         }
     }
 
+    /// THE WAIT GOES ON AT THE SUCCESSOR (backlog 7fe00359): the original's
+    /// withdrawal is not the answer its caller waits for. One whose move
+    /// ended with no successor submitted is.
+    #[tokio::test]
+    async fn a_wait_follows_a_moved_request_to_its_successor() {
+        use boss_jobs::gate_move;
+        let from = Uuid::parse_str(PACKET).unwrap();
+        let to = gate_move::successor_of(from).to_string();
+        let moved = json!({"contract_version": 1, "from": from, "from_node": "w-1",
+            "to": to, "to_node": "w-4", "accepted_at": "2026-12-28T00:00:00Z"});
+        let withdrawn = |unsent: Option<&str>| {
+            let mut receipt = json!({"verdict": "withdrawn", gate_move::MOVED_TO: moved});
+            if let Some(why) = unsent {
+                receipt[gate_move::NOT_SUBMITTED] = json!(why);
+            }
+            let claim = json!({"verdict_receipt": {gate_move::MOVED_TO: moved}});
+            let key = "gate_orphan_claim";
+            let body = json!({"id": PACKET, "metadata": {"branch": "fix/x", key: claim,
+                    boss_jobs::metadata_immutability::KEY: {key: claim}},
+                "steps": [{"spec_slug": "record-verdict", "status": "completed",
+                    "metadata": {"verdict": "withdrawn", "receipt": receipt.to_string()}}]});
+            (200, body.to_string())
+        };
+        let next = |verdict: Option<&str>| {
+            let (status, body) = row(verdict);
+            (status, body.replace(PACKET, &to))
+        };
+        let answers = vec![withdrawn(None), next(None), next(Some("green"))];
+        let (base, calls) = stub(answers).await;
+        watch(&base, Duration::from_secs(180)).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "each packet read in turn");
+
+        let (base, calls) = stub(vec![withdrawn(Some("its run ended"))]).await;
+        let error = watch(&base, Duration::from_secs(180)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("withdrawn"), "{error:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "ended at once");
+    }
+
     fn submitted(extra: Value) -> Value {
         let mut md = json!({
             "gate_submission": {"contract_version": 1},
@@ -243,6 +307,29 @@ mod tests {
         let fields = md.as_object_mut().unwrap();
         fields.extend(extra.as_object().unwrap().clone());
         md
+    }
+
+    #[test]
+    fn a_stale_filing_reports_an_expired_owner_and_the_supported_doors() {
+        let row = json!({"status": "open", "opened_at": "2000-01-01T00:00:00Z",
+            "metadata": {boss_jobs::gate_admission::FILING_PENDING: true}});
+        let said = receiptless_ownership(&row, PACKET, at("2000-01-01T00:05:01Z"));
+        assert!(said.contains("expired"), "{said}");
+        assert!(said.contains("settle"), "{said}");
+        assert!(
+            said.contains(&format!("boss gate --withdraw {PACKET} --reason")),
+            "{said}"
+        );
+        assert!(!said.contains("submission is pending"), "{said}");
+    }
+
+    #[test]
+    fn a_filing_marker_distinguishes_pending_submission_from_unknown_ownership() {
+        let now = at("2000-01-01T00:05:00Z");
+        let filed = json!({"status": "open", "opened_at": "2000-01-01T00:00:00Z",
+            "metadata": {boss_jobs::gate_admission::FILING_PENDING: true}});
+        assert!(receiptless_ownership(&filed, PACKET, now).contains("submission is pending"));
+        assert!(receiptless_ownership(&json!({}), PACKET, now).contains("Ownership is unknown"));
     }
 
     /// A waiter names its place, the running count against the bound and

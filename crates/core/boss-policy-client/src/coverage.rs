@@ -38,6 +38,11 @@
 //! a tenant granting Read on `estate` only at `territory` read HELD
 //! while the door refused every caller.
 //!
+//! ONE PAIR IS ALSO HELD THROUGH ANOTHER. `GET /api/pools` asks
+//! `pool-active` only of a caller `pool` refused, and serves less for it
+//! (backlog 32258e45), so whoever holds `pool` opens that door and
+//! `pool-active` is granted to no person ([`held_through`]).
+//!
 //! WHAT REFUSES ON IT. The coverage core, its read and the backstop only
 //! report. The guards call [`orphaned_by`], released one per train after
 //! DR readiness (62dac114, design b08725c2): the policy-write guard
@@ -159,11 +164,19 @@ impl Control {
             ),
             Self::Policy {
                 action, resource, ..
-            } => format!(
-                "a real person granted {} on {resource} at the widest scope any active rule \
-                 grants it",
-                action.as_str()
-            ),
+            } => match held_through(*action, resource) {
+                Some(wider) => format!(
+                    "a real person granted {} on {}, which opens the door {resource} opens and \
+                     shows more; {resource} itself is for a named reader",
+                    wider.action().as_str(),
+                    wider.resource_name()
+                ),
+                None => format!(
+                    "a real person granted {} on {resource} at the widest scope any active rule \
+                     grants it",
+                    action.as_str()
+                ),
+            },
             Self::Authority { role } => format!(
                 "a real person with role {role}, or granted sign-off on step-signoff:{role}, or \
                  update on step-assign — who may claim a step whose authority_role is {role}"
@@ -361,6 +374,14 @@ fn holds_pair(
         .all(|r| scope.contains(&r.scope))
 }
 
+/// The wider pair whose holder opens every door this one opens, for the
+/// one control asked only of a caller the wider pair refused.
+fn held_through(action: Action, resource: &str) -> Option<Pair> {
+    let narrow = crate::controls::READ_POOL_ACTIVE;
+    (action == narrow.action() && resource == narrow.resource_name())
+        .then_some(crate::controls::READ_POOL)
+}
+
 fn holds(
     control: &Control,
     person: &Person,
@@ -376,7 +397,13 @@ fn holds(
             action,
             resource,
             all_only,
-        } => holds_pair(person, *action, resource, *all_only, rules, overrides),
+        } => {
+            holds_pair(person, *action, resource, *all_only, rules, overrides)
+                || held_through(*action, resource).is_some_and(|wider| {
+                    let (action, resource) = (wider.action(), wider.resource_name());
+                    holds_pair(person, action, resource, wider.all_only(), rules, overrides)
+                })
+        }
         Control::Authority { role: wanted } => {
             role == Some(wanted.as_str())
                 || held_scope(
@@ -921,6 +948,52 @@ mod tests {
         // A pair whose door admits any scope keeps decision 2.
         let people = vec![rule("site-lead", "employee", Action::Read, Scope::Team)];
         assert!(coverage(&[declared(READ_EMPLOYEE)], &people, &[], &roster, &keys).is_empty());
+    }
+
+    /// The narrow pools read is granted to no person (backlog 32258e45),
+    /// and its door opens to whoever holds `pool`. So a real holder of
+    /// `pool` holds it, and with nobody holding either it is still an
+    /// orphan, whose words name the grant a person would use.
+    #[test]
+    fn the_narrow_pools_read_is_held_through_pool() {
+        use crate::controls::{READ_POOL, READ_POOL_ACTIVE};
+        let roster = vec![person("emp-a", PLATFORM_ADMIN_ROLE)];
+        let keys = vec![key("emp-a", AccessTier::User)];
+        let both = [declared(READ_POOL), declared(READ_POOL_ACTIVE)];
+        let rules = vec![rule(PLATFORM_ADMIN_ROLE, "pool", Action::Read, Scope::All)];
+        for held in report(&both, &rules, &[], &roster, &keys) {
+            assert_eq!(held.holders, vec!["emp-a"], "{}", held.control);
+        }
+
+        let denied = UserOverride {
+            id: "ov-1".into(),
+            user_id: "emp-a".into(),
+            resource: Resource::pool(),
+            action: Action::Read,
+            scope: Scope::None,
+            reason: "denied".into(),
+            expires_at: None,
+        };
+        let orphans = coverage(&both, &rules, std::slice::from_ref(&denied), &roster, &keys);
+        assert_eq!(
+            ids(&orphans),
+            vec!["policy:read:pool", "policy:read:pool-active"]
+        );
+        assert!(
+            orphans[1].wants.contains("read on pool,"),
+            "{}",
+            orphans[1].wants
+        );
+
+        // Never the other way round: the narrow grant holds itself alone.
+        let narrow = UserOverride {
+            id: "ov-2".into(),
+            resource: Resource::pool_active(),
+            scope: Scope::All,
+            ..denied.clone()
+        };
+        let orphans = coverage(&both, &rules, &[denied, narrow], &roster, &keys);
+        assert_eq!(ids(&orphans), vec!["policy:read:pool"]);
     }
 
     /// Every scope-all const reaches coverage as scope-all.

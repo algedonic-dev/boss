@@ -19,6 +19,83 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 #[test]
+fn a_worker_cursor_publication_failure_keeps_the_cursor_and_records_the_pass() {
+    use std::os::unix::fs::symlink;
+
+    let root = boss_testing::scratch_dir("boss-dsr-worker-cursor");
+    let _guard = Scratch(root.clone());
+    let _yard = Yard::new(&root);
+    let store = root.join("work/tools/dev-control");
+    boss_testing::create_dir(&store);
+    symlink(
+        store.join("generations").join("a".repeat(40)),
+        store.join("enabled"),
+    )
+    .unwrap();
+    boss_testing::write_exec(
+        &store.join("dev-build"),
+        "#!/bin/bash\n[ \"$1\" = owned-runs ] || exit 75\necho '{\"runs\":[],\"next\":\"next-active\",\"retired_next\":\"next-retired\"}'\n",
+    );
+    let cursor_dir = root.join("work/telemetry/terminal-workers");
+    boss_testing::create_dir(&cursor_dir);
+    let cursor = cursor_dir.join("cursor");
+    let previous = r#"{"active":"previous-active","retired":"previous-retired"}"#;
+    let bin = stub_curl(&root);
+    // Fail only the cursor's write or its atomic replacement. The pass
+    // can still write its maintenance receipt through the regular stub.
+    boss_testing::write_exec(
+        &bin.join("mktemp"),
+        concat!(
+            "#!/bin/bash\n",
+            "if [ \"${STUB_CURSOR_FAILURE:-}\" = write ] && ",
+            "[ \"${1:-}\" = \"$WORK_MOUNT/telemetry/terminal-workers/cursor.XXXXXX\" ]; then\n",
+            "    printf '%s\\n' \"$WORK_MOUNT/telemetry/terminal-workers/missing/cursor.tmp\"\n",
+            "    exit 0\n",
+            "fi\n",
+            "exec /usr/bin/mktemp \"$@\"\n",
+        ),
+    );
+    boss_testing::write_exec(
+        &bin.join("mv"),
+        concat!(
+            "#!/bin/bash\n",
+            "if [ \"${STUB_CURSOR_FAILURE:-}\" = rename ] && ",
+            "[ \"${!#}\" = \"$WORK_MOUNT/telemetry/terminal-workers/cursor\" ]; then\n",
+            "    echo 'injected cursor rename failure' >&2\n",
+            "    exit 1\n",
+            "fi\n",
+            "exec /usr/bin/mv \"$@\"\n",
+        ),
+    );
+    for failure in ["write", "rename"] {
+        boss_testing::write_file(&cursor, previous);
+        boss_testing::write_file(&root.join("curl-log.txt"), "");
+        let out = run(&root, &[("STUB_CURSOR_FAILURE", failure)]);
+        let text = say(&out);
+        assert_eq!(out.status.code(), Some(1), "{failure}: {text}");
+        assert_eq!(std::fs::read_to_string(&cursor).unwrap(), previous);
+        let calls = curl_log(&root);
+        assert!(
+            calls.lines().any(|line| {
+                is_run_step_merge(line)
+                    && line.contains("worker-cursor")
+                    && line.contains("\"result\":\"incomplete\"")
+            }),
+            "{failure}: the cursor problem must reach the maintenance packet\n{calls}\n{text}"
+        );
+    }
+
+    let out = run(&root, &[]);
+    assert!(out.status.success(), "{}", say(&out));
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+    assert_eq!(
+        published,
+        serde_json::json!({"active": "next-active", "retired": "next-retired"})
+    );
+}
+
+#[test]
 fn a_terminal_run_retires_its_worker_and_publishes_the_exact_receipt() {
     use std::os::unix::fs::symlink;
     let root = boss_testing::scratch_dir("boss-dsr-terminal-worker");
@@ -37,11 +114,30 @@ fn a_terminal_run_retires_its_worker_and_publishes_the_exact_receipt() {
         &store.join("dev-build"),
         &format!(
             r#"#!/bin/bash
+set -o pipefail
 printf '%s\n' "$*" >> '{}'
 case "$1" in
-owned-runs) [ "${{STUB_WORKER_EMPTY_INVENTORY:-0}}" != 1 ] || exit 0; echo '{{"runs":[{{"run":"11111111-1111-4111-8111-111111111111"}},{{"run":"22222222-2222-4222-8222-222222222222"}}],"next":""}}' ;;
+owned-runs)
+  [ "${{STUB_WORKER_EMPTY_INVENTORY:-0}}" != 1 ] || exit 0
+  case "${{STUB_WORKER_OWNER_STATE:-}}" in
+    busy) fields=',"busy":true,"error":"[Errno 11] Resource temporarily unavailable"' ;;
+    legacy-error) fields=',"error":"[Errno 11] Resource temporarily unavailable"' ;;
+    malformed) fields=',"busy":true' ;;
+    *) fields= ;;
+  esac
+  printf '{{"runs":[{{"run":"11111111-1111-4111-8111-111111111111"%s}},{{"run":"22222222-2222-4222-8222-222222222222"}}],"next":""}}\n' "$fields" ;;
 stop-run) [ "${{STUB_WORKER_EMPTY_STOP:-0}}" != 1 ] || exit 0; echo '{{"run":"11111111-1111-4111-8111-111111111111","session":"dev-build-1234567890abcdef","retirement":{{"native":"unaltered-receipt","job_delete_acknowledged":true,"job_deletion_complete":false}}}}' ;;
 *) exit 75 ;;
+esac | case "$1" in
+owned-runs)
+  if [ "${{STUB_LEGACY_CONTROLLER:-0}}" = 1 ]; then cat; else jq -c '. + {{retirement_request_route:true}}'; fi ;;
+stop-run)
+  if [ "${{STUB_LEGACY_CONTROLLER:-0}}" = 1 ]; then
+    [ "$#" -eq 2 ] || exit 75
+  fi
+  if [ "${{3:-}}" = --requested-via ]; then via="$4"; else via=""; fi
+  jq -c --arg via "${{STUB_RETIREMENT_VIA-$via}}" --arg preexisting "${{STUB_RETIREMENT_PREEXISTING:-0}}" \
+    '. + {{retirement_preexisting:($preexisting == "1")}} + if $via == "" then {{}} else {{retirement_requested_via:$via}} end' ;;
 esac
 "#,
             calls.display()
@@ -65,6 +161,7 @@ case "$url" in
   printf '%s\n' PATCH >> '{patches}'
   case "$body" in @*) cat "${{body#@}}" ;; *) printf '%s' "$body" ;; esac > '{saved}'; echo '{{}}' ;;
 */11111111-1111-4111-8111-111111111111)
+  printf '%s\n' GET >> '{reads}'
   [ "${{STUB_WORKER_EMPTY_READ:-0}}" != 1 ] || exit 0
   [ "${{STUB_WORKER_READ_REFUSED:-0}}" != 1 ] || exit 22
   [ "${{STUB_WORKER_MALFORMED:-0}}" != 1 ] || {{ echo '{{broken'; exit 0; }}
@@ -74,6 +171,7 @@ case "$url" in
 esac
 "#,
             saved = root.join("retirement.json").display(),
+            reads = root.join("worker-reads").display(),
             patches = root.join("patches").display(),
             fallback = bin.join("fallback-curl").display()
         ),
@@ -100,6 +198,18 @@ esac
     assert_eq!(
         saved["worker_retirement"]["retirement"]["native"],
         "unaltered-receipt"
+    );
+    assert_eq!(
+        saved["worker_retirement"]["retirement_requested_via"],
+        "reclaim"
+    );
+    assert_eq!(
+        saved["worker_terminal_cleanup"]["actor"],
+        "automation:dev-scratch-reclaim"
+    );
+    assert_eq!(
+        saved["worker_terminal_cleanup"]["publisher"],
+        "automation:dev-scratch-reclaim"
     );
     let again = |extra: &[(&str, &str)]| {
         let mut command = command_with(&root, &[], extra);
@@ -129,6 +239,32 @@ esac
         "published receipt is not written twice"
     );
     let calls_before = std::fs::read_to_string(root.join("worker-calls")).unwrap();
+    let reads_before = std::fs::read(root.join("worker-reads")).unwrap();
+    for (owner_state, busy) in [
+        ("busy", true),
+        ("legacy-error", false),
+        ("malformed", false),
+    ] {
+        let out = again(&[("STUB_WORKER_OWNER_STATE", owner_state)]);
+        let text = say(&out);
+        assert_eq!(out.status.success(), busy, "{owner_state}\n{text}");
+        assert_eq!(text.contains("controller run lock busy"), busy, "{text}");
+        assert_eq!(
+            text.contains("controller ownership unread"),
+            !busy,
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(root.join("worker-reads")).unwrap(),
+            reads_before
+        );
+        let after = std::fs::read_to_string(root.join("worker-calls")).unwrap();
+        assert_eq!(
+            after.matches("stop-run").count(),
+            calls_before.matches("stop-run").count(),
+            "an unread or busy inventory row cannot stop a worker"
+        );
+    }
     for extra in [
         vec![("STUB_WORKER_READ_REFUSED", "1")],
         vec![("STUB_WORKER_STATUS", "open")],
@@ -161,6 +297,26 @@ esac
         recovered["worker_retirement"], saved["worker_retirement"],
         "retry publishes the original whole receipt"
     );
+    for extra in [
+        vec![("STUB_RETIREMENT_VIA", "cli")],
+        vec![("STUB_LEGACY_CONTROLLER", "1")],
+        vec![("STUB_RETIREMENT_PREEXISTING", "1")],
+    ] {
+        boss_testing::write_file(&root.join("retirement.json"), "{}");
+        let out = again(&extra);
+        assert!(out.status.success(), "{}", say(&out));
+        let replayed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("retirement.json")).unwrap()).unwrap();
+        assert!(replayed["worker_terminal_cleanup"].get("actor").is_none());
+        assert_eq!(
+            replayed["worker_terminal_cleanup"]["publisher"],
+            "automation:dev-scratch-reclaim"
+        );
+        assert_eq!(
+            replayed["worker_retirement"]["retirement"]["native"],
+            "unaltered-receipt"
+        );
+    }
     boss_testing::write_file(
         &root.join("retirement.json"),
         "{\"worker_retirement\":{\"session\":\"another-worker\"}}",
@@ -271,7 +427,8 @@ fn a_worker_whose_run_was_dispatched_from_a_gone_dev_pod_is_retired_while_the_ru
     let gone = &saved["worker_host_gone"];
     assert_eq!(gone["host"], "boss-dev-858b849c4c-c59ln");
     assert_eq!(gone["this_pod"], "boss-dev-84df94fb6d-szdc5");
-    assert_eq!(gone["actor"], "automation:dev-scratch-reclaim");
+    assert_eq!(gone["publisher"], "automation:dev-scratch-reclaim");
+    assert!(gone.get("actor").is_none());
     assert_eq!(gone["run_status"], "open");
     assert!(
         saved.get("worker_terminal_cleanup").is_none(),
@@ -880,6 +1037,9 @@ fn a_stale_sibling_target_is_reclaimed_and_the_fresh_ones_and_the_primary_are_ke
     boss_testing::create_dir(&root.join("work").join("wt"));
     boss_testing::create_dir(&root.join("work").join("repo"));
     let primary = target_dir(&root, "target", 72);
+    // The fixture's configured checkout is work/repo. That checkout's
+    // wt-cargo seed can go idle while its linked worktrees are building.
+    let seed = target_dir(&root, "target-repo", 73);
     let stale = target_dir(&root, "target-landed-yesterday", 30);
     let fresh = target_dir(&root, "target-live-builder", 1);
     // Not a target at all — old, but not ours to touch.
@@ -902,6 +1062,10 @@ fn a_stale_sibling_target_is_reclaimed_and_the_fresh_ones_and_the_primary_are_ke
     assert!(
         primary.exists(),
         "the primary CARGO_TARGET_DIR is never reclaimed by age\n{text}"
+    );
+    assert!(
+        seed.exists(),
+        "age reclaim must keep the shared seed\n{text}"
     );
     assert!(
         notes.join("a.txt").exists(),
@@ -1191,6 +1355,25 @@ impl Yard {
             .expect("run git")
             .success()
     }
+}
+
+#[test]
+fn worktree_reclaim_keeps_the_shared_target_when_its_basename_matches() {
+    let root = boss_testing::scratch_dir("boss-dsr-seed-collision");
+    let _guard = Scratch(root.clone());
+    let yard = Yard::new(&root);
+    let gone = yard.worktree("repo", Some("feat/landed"), 30);
+    yard.land("feat/landed");
+    // Recent target contents keep the age pass from deciding this case.
+    let seed = target_dir(&root, "target-repo", 1);
+
+    let out = run(&root, &[]);
+    let text = say(&out);
+    assert!(!gone.exists(), "the landed worktree is reclaimable\n{text}");
+    assert!(
+        seed.exists(),
+        "the shared checkout's seed is kept after the worktree is removed\n{text}"
+    );
 }
 
 #[test]
@@ -4588,6 +4771,7 @@ fn under_the_floor_idle_sibling_targets_go_oldest_first_until_it_is_met() {
     let bin = stub_curl(&root);
     stub_df(&bin);
     let primary = target_dir(&root, "target", 0);
+    let seed = sized_target(&root, "target-repo", 7, 3);
     let oldest = sized_target(&root, "target-idle-5h", 5, 3);
     let older = sized_target(&root, "target-idle-3h", 3, 3);
     let newer = sized_target(&root, "target-idle-1h", 1, 3);
@@ -4607,6 +4791,10 @@ fn under_the_floor_idle_sibling_targets_go_oldest_first_until_it_is_met() {
         ],
     );
     let text = say(&out);
+    assert!(
+        seed.exists(),
+        "floor reclaim must keep the shared seed\n{text}"
+    );
     assert!(
         !oldest.exists(),
         "the least recently used idle target goes first\n{text}"
@@ -4649,6 +4837,26 @@ fn under_the_floor_idle_sibling_targets_go_oldest_first_until_it_is_met() {
 }
 
 #[test]
+fn protected_seed_is_retained_with_a_trailing_slash_on_the_scratch_mount() {
+    let root = boss_testing::scratch_dir("boss-dsr-seed-mount");
+    let _guard = Scratch(root.clone());
+    boss_testing::create_dir(&root.join("work").join("wt"));
+    boss_testing::create_dir(&root.join("work").join("repo"));
+    let seed = target_dir(&root, "target-repo", 73);
+    let sibling = target_dir(&root, "target-idle", 73);
+
+    let mount = format!("{}/", root.display());
+    let out = run(&root, &[("SCRATCH_MOUNT", &mount)]);
+    let text = say(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        seed.exists(),
+        "the shared seed survives the age pass\n{text}"
+    );
+    assert!(!sibling.exists(), "ordinary stale targets still go\n{text}");
+}
+
+#[test]
 fn a_floor_share_that_is_not_a_percentage_is_refused() {
     let root = boss_testing::scratch_dir("boss-dsr-badpct");
     let _guard = Scratch(root.clone());
@@ -4661,6 +4869,48 @@ fn a_floor_share_that_is_not_a_percentage_is_refused() {
             say(&out)
         );
     }
+}
+
+#[test]
+fn protected_seed_is_named_on_the_unmet_scratch_floor_with_no_primary() {
+    let root = boss_testing::scratch_dir("boss-dsr-floor-no-primary");
+    let _guard = Scratch(root.clone());
+    boss_testing::create_dir(&root.join("work").join("wt"));
+    boss_testing::create_dir(&root.join("work").join("repo"));
+    let seed = sized_target(&root, "target-repo", 7, 6);
+    let seed_mib = du_kb(&seed) / 1024;
+    let cap = du_kb(&root) + 5 * 1024;
+    let out = run(
+        &root,
+        &[
+            ("BOSS_SCRATCH_FLOOR_PCT", "50"),
+            ("STUB_DF_SCRATCH", root.to_str().expect("utf-8 path")),
+            ("STUB_DF_CAP_KB", &cap.to_string()),
+            ("STUB_DF_SIZE_GB", "20"),
+        ],
+    );
+    let text = say(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "5GB still falls under a 10GB floor\n{text}"
+    );
+    assert!(seed.exists(), "the pass keeps the shared seed\n{text}");
+    let log = curl_log(&root);
+    let put = log
+        .lines()
+        .find(|line| is_run_step_merge(line))
+        .unwrap_or_else(|| panic!("an unmet floor records itself\n{log}\n{text}"));
+    let output = recorded_output(put);
+    let floor_line = output
+        .lines()
+        .find(|line| line.starts_with("RED dev-scratch-reclaim/scratch-floor-unmet problem: "))
+        .unwrap_or_else(|| panic!("the packet names the unmet scratch floor\n{output}"));
+    assert!(
+        floor_line.contains(&format!("shared seed {} ({seed_mib}MiB)", seed.display()))
+            && floor_line.contains("primary target absent"),
+        "{floor_line}"
+    );
 }
 
 /// UNSET, THE SCRATCH FLOOR IS THE RULE infra/build-floor.env DEFINES
@@ -6934,7 +7184,7 @@ fn a_tree_another_uid_owns_is_removed_as_its_owner() {
     boss_testing::create_dir(&root.join("work").join("wt"));
     boss_testing::create_dir(&root.join("work").join("repo"));
     stub_owner_only_tree(&root);
-    let tree = target_dir(&root, "target-repo", 30);
+    let tree = target_dir(&root, "target-owner-retry", 30);
     let uid = owner_uid(&tree);
     let setpriv_log = root.join("setpriv-log.txt");
 
@@ -6994,7 +7244,7 @@ fn a_tree_nothing_can_remove_is_said_once_and_named_on_the_packet() {
     boss_testing::create_dir(&root.join("work").join("wt"));
     boss_testing::create_dir(&root.join("work").join("repo"));
     stub_owner_only_tree(&root);
-    let tree = target_dir(&root, "target-repo", 30);
+    let tree = target_dir(&root, "target-owner-refused", 30);
     let uid = owner_uid(&tree);
     let setpriv_log = root.join("setpriv-log.txt");
 

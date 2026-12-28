@@ -39,6 +39,9 @@ pub(super) async fn capacity<R: JobsRepository + 'static, B: EventBus + 'static>
     .await
     {
         Ok(Ok(reading)) => Json(reading).into_response(),
+        Ok(Err(error @ JobsError::InvalidCapacityStation(_))) => {
+            (StatusCode::BAD_REQUEST, error.to_string()).into_response()
+        }
         Ok(Err(error)) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,

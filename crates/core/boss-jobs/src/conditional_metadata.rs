@@ -144,6 +144,8 @@ impl Command {
             metadata: Value::Object(metadata),
             ..job.clone()
         };
+        crate::block::preserve_deferral(&job.metadata, &next.metadata)
+            .map_err(crate::port::JobsError::ImmutableMetadata)?;
         crate::metadata_immutability::apply_guarded(&job.metadata, &mut next.metadata, self)
             .map_err(crate::port::JobsError::ImmutableMetadata)?;
         crate::metadata_immutability::bind(&job.metadata, &mut next.metadata, &self.immutable_keys)

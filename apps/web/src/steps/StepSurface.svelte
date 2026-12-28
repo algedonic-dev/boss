@@ -16,6 +16,7 @@
   import DecisionContext from './DecisionContext.svelte';
   import StepProcedure from './StepProcedure.svelte';
   import StepCorrections from './StepCorrections.svelte';
+  import HeldCarRelease from './HeldCarRelease.svelte';
   import ApprovalSurface from './ApprovalSurface.svelte';
   import RepairSurface from './RepairSurface.svelte';
   import InspectionSurface from './InspectionSurface.svelte';
@@ -47,6 +48,7 @@
     id: string;
     kind: string;
     title: string;
+    spec_slug?: string;
     status: StepStatus;
     assignee_id: string | null;
     sort_order: number;
@@ -68,8 +70,12 @@
     step: StepData;
     jobId: string;
     onUpdate: () => void;
+    /// Is this step its packet's car review? The host reads it off the
+    /// packet with `carReviewStepId` (heldCar.ts): slug first, then title,
+    /// as the server does (backlog d13c6642, review b10a6b8c F2).
+    carReview: boolean;
   };
-  let { step, jobId, onUpdate }: Props = $props();
+  let { step, jobId, onUpdate, carReview }: Props = $props();
 
   // Held here, above every surface: this instance outlives a rail switch,
   // which reuses or destroys the surface under it (refusals.svelte.ts).
@@ -226,6 +232,7 @@
      handed what corrects it, whichever surface draws the step — a
      plugin that never reads `corrections` still sits under the marker. -->
 <StepCorrections {step} />
+<HeldCarRelease {step} {jobId} {carReview} {onUpdate} />
 {#if pluginAvailable === true}
   <!-- Plugin-backed steps can also take the whole viewport. Reading
        tasks (a design review is a document plus decisions) compete
@@ -274,7 +281,7 @@
          A's still in flight rewrote what B's boxes were measured against.
          The key is the id, so a re-read of the same step keeps its edits. -->
     {#key step.id}
-      <GenericSurface {step} {jobId} {onUpdate} {refusals}>{@render theCase()}</GenericSurface>
+      <GenericSurface {step} {jobId} {onUpdate} {refusals} {carReview}>{@render theCase()}</GenericSurface>
     {/key}
   {/if}
 {/if}

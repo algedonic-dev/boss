@@ -16,7 +16,6 @@
 // Nothing is deleted; every panel is one click deeper.
 
 import type { Remote } from '../../data/remote';
-import { priorityText } from '../../jobs/priority';
 import { fetchMapReading } from './map-reading';
 import { parseRecordedWaits, type RecordedWait } from './waits';
 import { ROUTE_CATALOG } from '../../shell/nav-catalog';
@@ -168,9 +167,24 @@ export type Region = Readonly<{
    *  count of its own. Empty for a region with no places, and on an
    *  older server. */
   places: ReadonlyArray<Place>;
+  /** On an alarmed station only; absent where the packets were not all
+   *  read, and on an older server. */
+  plan?: AlarmPlan;
 }>;
 
 export type Place = Readonly<{ name: string; count: number }>;
+
+/** What the open packets promise about an alarmed station (design
+ *  1ef7c771; `boss_jobs::regions::AlarmPlan`). `plans` 0 is an answer
+ *  about the kinds the server reads: none of them carries a plan. */
+export type AlarmPlan = Readonly<{
+  plans: number;
+  packet: string | null;
+  owner: string | null;
+  /** The ETA as the packet spells it; `eta_ok` says it reads as a time. */
+  eta_utc: string | null;
+  eta_ok: boolean;
+}>;
 
 /** A third's STUCK reading (design cf820810), exactly as the server
  *  gives it: stuck and waiting side by side and never summed; a
@@ -227,75 +241,7 @@ export type MachineSummary = Readonly<{
   failed_or_unknown: ReadonlyArray<MachineAt>;
 }>;
 
-/** One packet that outranks regular order — `boss_jobs::outranks::Outrank`
- *  (backlog 74569e94, design ea906603 car 1): open, real, of a priority
- *  that drains before `standard`, with where it stands. */
-export type Outrank = Readonly<{
-  id: string;
-  kind: string;
-  title: string;
-  priority: string;
-  opened_at: string;
-  /** Whole minutes from `opened_at` to the server's `now` — one age for
-   *  every reader, not each clock its own. */
-  age_minutes: number | null;
-  /** Its first ready-or-active step, or null when none is workable. */
-  at: Readonly<{
-    slug: string | null;
-    title: string;
-    status: string;
-    assignee_id: string | null;
-    /** Whether anyone is on a claimed step (backlog 8e9d3723) —
-     *  `boss_jobs::outranks::StepRun`; null for a ready step, a human's
-     *  claim, or a server that does not send it. */
-    run: StepRun | null;
-    /** Whether anything can dispatch a ready step (backlog e2519eca) —
-     *  `boss_jobs::outranks::Dispatch`; null for an active step, one
-     *  that carries an agent block, one a person holds, or a server
-     *  that does not send it. */
-    dispatch: Dispatch | null;
-  }> | null;
-  /** The stations it stands at; null when they could not be read —
-   *  never "stands nowhere". */
-  stations: ReadonlyArray<string> | null;
-}>;
-
-/** One upcoming event of the IT department — the `next_up` field,
- *  `boss_jobs::next_up::NextEvent` (design ea906603 Q3, car 3). Timed
- *  rows come soonest first, capped at six; rows with no time (`basis`
- *  says why) and unread sources (`unread` says why) follow. */
-export type NextEvent = Readonly<{
-  /** kebab-case: train-board, train-window, in-transit, gates, scheduled, rotation-due. */
-  kind: string;
-  title: string;
-  /** UTC; the surface converts it to the viewer's zone. */
-  at: string | null;
-  /** The time is an estimate (a median, a cooldown on a tick) — drawn "~". */
-  estimate: boolean;
-  /** What the time rests on, or why there is none — the row's small print. */
-  basis: string;
-  /** The read the row came from. */
-  source: string;
-  /** The source could not be read, and why. */
-  unread: string | null;
-  /** `unread` is a REFUSAL by policy scope, not a failed read — the
-   *  server's flag (backlog 1805bac0), absent on the wire when false. */
-  withheld: boolean;
-}>;
-
-/** A board field as the payload carried it: its rows (possibly none —
- *  an answer), or unread with the reason. A field the payload does not
- *  carry at all is an older server's silence, and is unread too. */
-export type Answer<T> =
-  | Readonly<{ kind: 'rows'; rows: ReadonlyArray<T> }>
-  | Readonly<{ kind: 'unread'; why: string }>;
-
 export type Regions = Readonly<{
-  /** WHAT OUTRANKS REGULAR ORDER (design ea906603 Q1) — the top board's
-   *  first row. */
-  outranks: Answer<Outrank>;
-  /** NEXT UP (design ea906603 Q3) — the top board's departures. */
-  next_up: Answer<NextEvent>;
   window_hours: number;
   regions: ReadonlyArray<Region>;
   now: string;
@@ -312,7 +258,12 @@ export type Regions = Readonly<{
    *  strip rather than inventing idle machines. The HUD's machine cell
    *  counts these too, under the region `plant`. */
   plant: ReadonlyArray<Machine>;
+  /** Open plans naming a station the map does not have (a7f94c8e). Sent
+   *  only when there are some. */
+  plans_unplaced?: ReadonlyArray<UnplacedPlan>;
 }>;
+
+export type UnplacedPlan = Readonly<{ packet: string; alarm_region: string }>;
 
 function asObject(raw: unknown, where: string): Record<string, unknown> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
@@ -403,7 +354,16 @@ function parseRegion(raw: unknown): Region {
     kpi: Array.isArray(o.kpi) ? o.kpi.map(parseMeasure) : [],
     machines: Array.isArray(o.machines) ? o.machines.map(parseMachine) : [],
     places: Array.isArray(o.places) ? o.places.map(parsePlace) : [],
+    ...(o.plan === undefined || o.plan === null ? {} : { plan: parsePlan(o.plan) }),
   };
+}
+
+function parsePlan(raw: unknown): AlarmPlan {
+  const o = asObject(raw, 'plan');
+  const plans = numberOrNull(o.plans);
+  if (plans === null) throw new Error('plan: expected a count of plans');
+  const text = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  return { plans, packet: text(o.packet), owner: text(o.owner), eta_utc: text(o.eta_utc), eta_ok: o.eta_ok === true };
 }
 
 function parsePlace(raw: unknown): Place {
@@ -469,145 +429,25 @@ function parseMachineSummary(raw: unknown): MachineSummary | null {
   };
 }
 
-/** The open run on a claimed step, as the server judged it. */
-export type StepRun =
-  | Readonly<{ state: 'building'; run: string }>
-  /** Briefed, inside the start bound its protocol declares (backlog 57326714). */
-  | Readonly<{ state: 'starting'; run: string; age_minutes: number | null; expect_minutes: number | null }>
-  | Readonly<{ state: 'never-started'; run: string; age_minutes: number | null }>
-  | Readonly<{ state: 'no-run' }>
-  | Readonly<{ state: 'unread' }>;
-
-const stringOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-
-/** A state this client does not know reads as unread — never as a
- *  claim that someone is, or is not, on the step. */
-function parseStepRun(raw: unknown): StepRun | null {
-  if (raw === null || raw === undefined) return null;
-  const r = asObject(raw, 'outrank run');
-  switch (r.state) {
-    case 'building':
-      return { state: 'building', run: String(r.run ?? '') };
-    case 'starting':
-      return {
-        state: 'starting',
-        run: String(r.run ?? ''),
-        age_minutes: numberOrNull(r.age_minutes),
-        expect_minutes: numberOrNull(r.expect_minutes),
-      };
-    case 'never-started':
-      return { state: 'never-started', run: String(r.run ?? ''), age_minutes: numberOrNull(r.age_minutes) };
-    case 'no-run':
-      return { state: 'no-run' };
-    default:
-      return { state: 'unread' };
-  }
-}
-
-/** A ready step nothing can dispatch, as the server judged it: no agent
- *  block, and no person holds it — with the row the packet runs. */
-export type Dispatch =
-  | Readonly<{ state: 'undispatchable'; kind: string; version: number | null }>
-  | Readonly<{ state: 'unread' }>;
-
-/** A state this client does not know reads as unread — never as a
- *  claim that the step can, or cannot, be dispatched. */
-function parseDispatch(raw: unknown): Dispatch | null {
-  if (raw === null || raw === undefined) return null;
-  const d = asObject(raw, 'outrank dispatch');
-  return d.state === 'undispatchable'
-    ? { state: 'undispatchable', kind: String(d.kind ?? ''), version: numberOrNull(d.version) }
-    : { state: 'unread' };
-}
-
-function parseOutrank(raw: unknown): Outrank {
-  const o = asObject(raw, 'outrank');
-  if (typeof o.id !== 'string' || typeof o.title !== 'string') {
-    throw new Error('an outranking packet came without its id and title');
-  }
-  const at = o.at === null || o.at === undefined ? null : asObject(o.at, 'outrank at');
-  return {
-    id: o.id,
-    kind: String(o.kind ?? ''),
-    title: o.title,
-    priority: priorityText(o.priority) ?? '',
-    opened_at: String(o.opened_at ?? ''),
-    age_minutes: numberOrNull(o.age_minutes),
-    at:
-      at === null
-        ? null
-        : {
-            slug: stringOrNull(at.slug),
-            title: String(at.title ?? ''),
-            status: String(at.status ?? ''),
-            assignee_id: stringOrNull(at.assignee_id),
-            run: parseStepRun(at.run),
-            dispatch: parseDispatch(at.dispatch),
-          },
-    stations: Array.isArray(o.stations) ? o.stations.map(String) : null,
-  };
-}
-
-function parseNextEvent(raw: unknown): NextEvent {
-  const o = asObject(raw, 'next event');
-  if (typeof o.kind !== 'string' || typeof o.title !== 'string') {
-    throw new Error('an upcoming event came without its kind and title');
-  }
-  return {
-    kind: o.kind,
-    title: o.title,
-    at: stringOrNull(o.at),
-    estimate: o.estimate === true,
-    basis: String(o.basis ?? ''),
-    source: String(o.source ?? ''),
-    unread: stringOrNull(o.unread),
-    withheld: o.withheld === true,
-  };
-}
-
-/** One board field, parsed ON ITS OWN (design ea906603, with 8c7c2f4b's
- *  intent): a field that is absent, null or malformed makes that one
- *  row unread with the reason, and never fails the regions read — the
- *  map and the other rows stand. */
-function answer<T>(
-  o: Record<string, unknown>,
-  key: string,
-  what: string,
-  nullWhy: string,
-  parse: (raw: unknown) => T,
-): Answer<T> {
-  if (!(key in o)) {
-    return { kind: 'unread', why: `this server does not send ${what} (it predates design ea906603)` };
-  }
-  const v = o[key];
-  if (v === null) return { kind: 'unread', why: nullWhy };
-  if (!Array.isArray(v)) return { kind: 'unread', why: `${key}: expected a list` };
-  try {
-    return { kind: 'rows', rows: v.map(parse) };
-  } catch (e) {
-    return { kind: 'unread', why: `${key}: ${e instanceof Error ? e.message : String(e)}` };
-  }
-}
-
 /** The whole map, or a throw — a payload without `regions` is a wrong
  *  server, not an empty map. */
 export function parseRegions(raw: unknown): Regions {
   const o = asObject(raw, 'yard regions');
   if (!Array.isArray(o.regions)) throw new Error('yard regions: expected a regions list');
   return {
-    // Null means different things on the two fields, each as its server
-    // defines it: car 1 sends null when its narrowed read failed; car 3
-    // leaves None only on a payload its handler did not fill.
-    outranks: answer(o, 'outranks', 'what outranks regular order',
-      'the server could not read what outranks regular order', parseOutrank),
-    next_up: answer(o, 'next_up', 'what is next up', 'the server did not fill what is next up', parseNextEvent),
     window_hours: numberOrNull(o.window_hours) ?? 0,
     regions: o.regions.map(parseRegion),
     now: String(o.now ?? ''),
     thirds: Array.isArray(o.thirds) ? o.thirds.map(parseThird) : [],
     machines: parseMachineSummary(o.machines),
     plant: Array.isArray(o.plant) ? o.plant.map(parseMachine) : [],
+    ...(Array.isArray(o.plans_unplaced) ? { plans_unplaced: o.plans_unplaced.map(parseUnplaced) } : {}),
   };
+}
+
+function parseUnplaced(raw: unknown): UnplacedPlan {
+  const o = asObject(raw, 'unplaced plan');
+  return { packet: String(o.packet ?? ''), alarm_region: String(o.alarm_region ?? '') };
 }
 
 export async function fetchRegions(): Promise<Remote<Regions>> {

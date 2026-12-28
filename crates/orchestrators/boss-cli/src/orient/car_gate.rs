@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::md_str;
+use crate::gate::measurement;
 
 /// The newest gate-run of each branch read, or why it could not be read.
 /// `Ok(None)` is a read that answered no gate-run.
@@ -42,13 +43,15 @@ pub(super) fn at_gate(c: &Value) -> Option<&Value> {
         .filter(|s| matches!(text(s, "status"), "ready" | "active"))
 }
 
-/// The newest gate-run on `branch`, with its steps' metadata: the verdict
-/// is on one of them.
+/// The newest gate-runs on `branch`, with their steps' metadata: a verdict
+/// is on one of them. More than one, so a measurement does not hide the
+/// car's own gate behind it.
 fn newest_query(branch: &str) -> String {
     let doc = json!({ "branch": branch }).to_string();
     format!(
-        "/api/jobs?kind=gate-run&full=true&metadata={}&order=newest&limit=1",
-        percent_encoding::utf8_percent_encode(&doc, crate::job::QUERY_VALUE)
+        "/api/jobs?kind=gate-run&full=true&metadata={}&order=newest&limit={}",
+        percent_encoding::utf8_percent_encode(&doc, crate::job::QUERY_VALUE),
+        measurement::NEWEST
     )
 }
 
@@ -84,17 +87,24 @@ where
     out
 }
 
-/// The one row of [`newest_query`]'s answer. Re-read off the row: a
-/// server that ignored `metadata=` answers another branch's gate-run.
+/// The newest row of [`newest_query`]'s answer that is no measurement.
+/// Re-read off the row: a server that ignored `metadata=` answers another
+/// branch's gate-run. A page of measurements alone is unread, not none.
 fn newest(rows: Vec<Value>, branch: &str) -> Result<Option<Value>, String> {
-    match rows.into_iter().next() {
-        None => Ok(None),
+    match measurement::newest_word(&rows) {
+        None if rows.len() < measurement::NEWEST => Ok(None),
+        None => Err(format!(
+            "its newest {} gate-runs are all measurements",
+            rows.len()
+        )),
         Some(run)
-            if text(&run, "kind") == "gate-run"
-                && md_str(&run, "branch") == branch
-                && !text(&run, "id").is_empty() =>
+            if text(run, "kind") == "gate-run"
+                && md_str(run, "branch") == branch
+                && !text(run, "id").is_empty() =>
         {
-            Ok(Some(run))
+            boss_jobs::stranded::delivery(&run["metadata"])
+                .map(|()| Some(run.clone()))
+                .map_err(|why| format!("gate-run {}: {why}", id8(text(run, "id"))))
         }
         Some(_) => Err("the read answered a row that is not this branch's gate-run".to_string()),
     }
@@ -241,6 +251,44 @@ mod tests {
             "GATE FAILED (car fix/skip-guest-surface-open-writes, gate-run d9802187)"
         );
         assert!(!state.contains(car::GATE), "{state}");
+    }
+
+    /// A measurement launched since is no word on the car (review a364d8bb
+    /// F1): the gate behind it is named, and with none behind it the car
+    /// is not gated. A page of measurements alone cannot say which.
+    #[tokio::test]
+    async fn a_measurement_is_never_the_cars_gate() {
+        let measured = |verdict: &str| {
+            let mut run = gate_run(RELAUNCH, "closed", Some(verdict));
+            run["metadata"] = crate::gate::measurement::accepted(BRANCH, &"a".repeat(40));
+            run
+        };
+        for reading in ["green", "failed", "lost"] {
+            let red = gate_run(RUN, "closed", Some("failed"));
+            assert_eq!(
+                said(
+                    at_its_gate("ready", handed_back("failed")),
+                    page(&[measured(reading), red])
+                )
+                .await,
+                "GATE FAILED (car fix/skip-guest-surface-open-writes, gate-run d9802187)",
+                "{reading}"
+            );
+            let alone = said(at_its_gate("ready", json!({})), page(&[measured(reading)])).await;
+            assert!(alone.contains("not gated"), "{reading}: {alone}");
+            let full = vec![measured(reading); crate::gate::measurement::NEWEST];
+            let full = said(at_its_gate("ready", json!({})), page(&full)).await;
+            assert!(full.contains("gate UNREAD"), "{reading}: {full}");
+        }
+        // Nor is a green whose record says two purposes the car's green
+        // (review ef4e3a03 F1): it is named, never printed as one.
+        for md in crate::gate::measurement::unclear(BRANCH, &"a".repeat(40)) {
+            let mut run = gate_run(RELAUNCH, "closed", Some("green"));
+            run["metadata"] = md;
+            let state = said(at_its_gate("ready", json!({})), page(&[run])).await;
+            assert!(state.contains("gate UNREAD"), "{state}");
+            assert!(state.contains(&RELAUNCH[..8]), "{state}");
+        }
     }
 
     #[tokio::test]

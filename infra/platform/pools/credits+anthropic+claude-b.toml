@@ -1,0 +1,25 @@
+# credits:anthropic:claude-b — the API credit Anthropic grants Claude B's plan each billing
+# cycle (backlog fb2592ae; decision ba92070d Q1; David 2026-12-26, flag 3e4be801). A record
+# only: no step draws it and no station reserves it. Its renewal is a new version of this row.
+[[pool]]
+name = "credits:anthropic:claude-b"
+version = 1
+status = "active"
+unit = "USD"
+kind = "stock"
+shape = "stock"
+capacity = { state = "configured", amount = 200 }
+capacity_from = 'The promotional credit on the Billing page of the Claude Console for this account, as David read it on 2026-12-25 (200 USD).'
+
+[pool.provider_grant]
+account = "account:anthropic:claude-b"
+basis = "the monthly API credit of the account's Claude plan, one billing cycle"
+granted_at = "2026-12-18T00:00:00Z"
+expires_at = "2027-01-18T00:00:00Z"
+evidence = 'The Claude Console, Billing, promotional credit, read by David: reset on December 18 and shows 200 USD (2026-12-25), ends on Jan 18 (2026-12-26, flag 3e4be801 on fb2592ae). The Console was read for the days only, so both instants are the start of the day in UTC.'
+
+[pool.api_credit_balance]
+remaining = "199.98"
+expires_at = "2027-01-18T00:00:00Z"
+read_at = "2026-12-25T17:20:00Z"
+source = "provider-console"

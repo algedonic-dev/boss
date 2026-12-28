@@ -16,12 +16,14 @@
 //! trust area's values are not parsed here: they are
 //! [`crate::trust_areas::compiled`], the one parser of that list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use boss_core::job::Job;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub(crate) const REQUIRED_ADMISSION_TAG_KINDS: &str = "required_admission_tag_kinds";
 
 const KINDS_PATH: &str = "infra/platform/admission-tag-kinds.toml";
 const AREAS_PATH: &str = "infra/platform/admission-areas.toml";
@@ -143,12 +145,46 @@ pub(crate) enum Finding {
     Unread { why: String },
 }
 
+/// The required set comes from the pinned admission protocol. Both lists
+/// name registry kinds only, in registry order, and contain no packet text.
+#[derive(Serialize)]
+pub(crate) struct Requirements {
+    outcome: RequirementOutcome,
+    blocking: Vec<String>,
+    advisory: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RequirementOutcome {
+    Present,
+    Missing,
+    NotApplicable,
+}
+
+/// Check the declaration at publication with the same rules as admission.
+pub(crate) fn validate_requirements(required: &Value) -> Result<(), String> {
+    Registry::read()?.required_kind_names(required).map(|_| ())
+}
+
 impl Finding {
-    pub(crate) fn of(job: &Job) -> Self {
-        let registry = match Registry::read() {
-            Ok(registry) => registry,
-            Err(why) => return Self::Unread { why },
+    pub(crate) fn measure(
+        job: &Job,
+        required: Option<&Value>,
+    ) -> Result<(Self, Option<Requirements>), String> {
+        let registry = match (Registry::read(), required) {
+            (Ok(registry), _) => registry,
+            (Err(why), None) => return Ok((Self::Unread { why }, None)),
+            (Err(why), Some(_)) => return Err(why),
         };
+        let finding = Self::of(job, &registry);
+        let requirements = required
+            .map(|required| registry.requirements(required, &finding))
+            .transpose()?;
+        Ok((finding, requirements))
+    }
+
+    fn of(job: &Job, registry: &Registry) -> Self {
         let Some(values) = registry.values(job) else {
             return Self::NotDeclaredForKind {
                 kind: job.kind.clone(),
@@ -183,6 +219,58 @@ impl Registry {
             .map(TagKind::read)
             .collect::<Result<_, _>>()?;
         Ok(Self { data })
+    }
+
+    fn required_kind_names<'a>(&self, required: &'a Value) -> Result<HashSet<&'a str>, String> {
+        let entries = required
+            .as_array()
+            .filter(|entries| !entries.is_empty() && entries.len() <= self.data.len())
+            .ok_or("required_admission_tag_kinds must name a nonempty set of registered kinds")?;
+        let mut names = HashSet::new();
+        for entry in entries {
+            let name = entry
+                .as_str()
+                .filter(|name| self.data.iter().any(|tag| tag.kind == *name))
+                .ok_or("required_admission_tag_kinds contains an unregistered kind")?;
+            if !names.insert(name) {
+                return Err("required_admission_tag_kinds repeats a kind".into());
+            }
+        }
+        Ok(names)
+    }
+
+    fn requirements(&self, required: &Value, finding: &Finding) -> Result<Requirements, String> {
+        let names = self.required_kind_names(required)?;
+        match finding {
+            Finding::Judged {
+                absent,
+                unregistered,
+                ..
+            } => {
+                let (blocking, advisory): (Vec<_>, Vec<_>) = self
+                    .data
+                    .iter()
+                    .filter(|tag| absent.contains(&tag.kind) || unregistered.contains(&tag.kind))
+                    .map(|tag| tag.kind.clone())
+                    .partition(|name| names.contains(name.as_str()));
+                let outcome = if blocking.is_empty() {
+                    RequirementOutcome::Present
+                } else {
+                    RequirementOutcome::Missing
+                };
+                Ok(Requirements {
+                    outcome,
+                    blocking,
+                    advisory,
+                })
+            }
+            Finding::NotDeclaredForKind { .. } => Ok(Requirements {
+                outcome: RequirementOutcome::NotApplicable,
+                blocking: Vec::new(),
+                advisory: Vec::new(),
+            }),
+            Finding::Unread { why } => Err(why.clone()),
+        }
     }
 
     pub(crate) fn values(&self, job: &Job) -> Option<Values> {

@@ -34,6 +34,14 @@
 # THE GATE-RUN IS NAMED AS ONE (backlog 65d7de09, v2): `evidence_id = id`
 # writes it as `gate_run.id`, not `gate_run.car`, exactly as the red
 # rule does.
+#
+# A MOVED REQUEST IS NOT AN ENDING (backlog 7fe00359, v4). A gate request
+# moved to another host (design ba7d80d1) closes `withdrawn` while its
+# successor waits under the same run, and ending the run here would end
+# the one claim the successor may launch under. `unless_moved` leaves that
+# run open, with a note naming the successor, whose verdict lands it. A
+# move that ended with no successor submitted says so on the original's
+# own verdict (`successor_not_submitted`), and is an ending like any other.
 [[rule]]
 name = "agent-run-is-refused-on-gate-withdrawn"
 why = """
@@ -46,10 +54,10 @@ b747a2b2): a withdrawn gate landed nothing on its run, which waited on a
 verdict that could never come until the four-hour silence clock wrote
 `died`, refusing its re-gate and holding its item's build meanwhile.
 """
-version = 3
+version = 4
 station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"gate-run\" AND outcome = \"withdrawn\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", evidence_id = "\"id\"", done_metadata = '"{\"result\": \"refused\", \"category\": \"gate-withdrawn\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"' }
+args = { link = "\"agent_run\"", steps = "\"building,verdict\"", evidence_key = "\"gate_run\"", evidence_id = "\"id\"", done_metadata = '"{\"result\": \"refused\", \"category\": \"gate-withdrawn\"}"', metadata_envelope = '"gate_submission"', metadata_pointer = '"/source"', metadata_version = '"1"', metadata_equal = '"branch,sha,agent_run,worktree"', unless_moved = "\"true\"" }

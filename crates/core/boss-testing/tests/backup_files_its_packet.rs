@@ -276,6 +276,21 @@ enum Fail {
     /// pg_dump dies mid-stream: a truncated dump that is still a valid
     /// gzip. Only the trailer check catches it.
     DumpTruncated,
+    /// pg_dump writes every line, its own trailer among them, and then
+    /// exits non-zero (backlog 902135d3): only its status says so.
+    DumpFailsAfterTrailer,
+    /// pg_dump exits 0 and its trailer is not there: a whole gzip and a
+    /// clean status, so only the trailer check catches it.
+    DumpNoTrailer,
+    /// The older verified dump is a whole gzip with no trailer.
+    KeptNoTrailer,
+    /// Tonight's dump passes `gzip -t`, and the next read of it gives
+    /// every byte and then errors, as on 2026-12-27 (backlog 902135d3).
+    SecondReadNew,
+    /// The same, on the older verified dump the run must keep.
+    SecondReadKept,
+    /// Tonight's dump fails `gzip -t` itself.
+    FirstReadNew,
     /// The GCS upload fails — the dump is good, the offsite copy is not.
     Upload,
     /// The packet will not close (the SoR is dark). The backup already
@@ -332,6 +347,12 @@ impl Fail {
             Fail::Nothing => "",
             Fail::Open => "open",
             Fail::DumpTruncated => "dump",
+            Fail::DumpFailsAfterTrailer => "dump-after-trailer",
+            Fail::DumpNoTrailer => "dump-no-trailer",
+            Fail::KeptNoTrailer => "kept-no-trailer",
+            Fail::SecondReadNew => "second-read-new",
+            Fail::SecondReadKept => "second-read-kept",
+            Fail::FirstReadNew => "first-read-new",
             Fail::Upload => "upload",
             Fail::Close => "close",
             Fail::NoStore => "no-store",
@@ -669,7 +690,11 @@ fn run_manifest_with_markers(
             let plain = dir.join("tmp/verified-dump.sql");
             scratch::write_file(
                 &plain,
-                "-- PostgreSQL database dump\n-- PostgreSQL database dump complete\n",
+                if fail == Fail::KeptNoTrailer {
+                    "-- PostgreSQL database dump\n"
+                } else {
+                    "-- PostgreSQL database dump\n-- PostgreSQL database dump complete\n"
+                },
             );
             let out = std::fs::File::create(&path).unwrap();
             assert!(
@@ -785,6 +810,29 @@ fn run_manifest_with_markers(
          fi\n\
          exec tar \"$@\"\n",
     );
+    // gzip is the real one, and its `-t` and `-dc` of a file are recorded,
+    // so a test can count the whole reads (each is most of 30 GiB in the
+    // pod). In the read modes one read of the one file named errors: a
+    // `-dc` gives every byte first and then says what gzip said on
+    // 2026-12-27, with the exit status gzip uses.
+    scratch::write_exec(
+        &bin.join("gzip"),
+        "#!/usr/bin/env bash\n\
+         PATH=$BOSS_TEST_REAL_PATH\n\
+         export PATH\n\
+         read=''\n\
+         case \"${2:-}\" in\n\
+           */.boss-*.partial.*) read=new ;;\n\
+           */boss-*.sql.gz) read=kept ;;\n\
+         esac\n\
+         if [ -n \"$read\" ]; then echo \"read:$read $1\" >> \"$BOSS_TEST_SEQ\"; fi\n\
+         case \"$BOSS_TEST_FAIL $read ${1:-}\" in\n\
+           'second-read-new new -dc'|'second-read-kept kept -dc')\n\
+             gzip -dc \"$2\"; echo 'gzip: crc error' >&2; exit 1 ;;\n\
+           'first-read-new new -t') echo 'gzip: crc error' >&2; exit 1 ;;\n\
+         esac\n\
+         exec gzip \"$@\"\n",
+    );
     // The retired boss-gcp leg (backlog 4bf7bdd1) installed openssh-client
     // with apk and shipped over ssh. Both stay as RECORDING shims, so a
     // ship that came back would be seen in the sequence rather than fail
@@ -793,10 +841,10 @@ fn run_manifest_with_markers(
         &bin.join("apk"),
         "#!/usr/bin/env bash\necho \"exec:apk $*\" >> \"$BOSS_TEST_SEQ\"\nexit 0\n",
     );
-    // pg_dump writes a real dump; the `dump` failure mode stops
-    // mid-stream and exits non-zero, which `set -e` does NOT catch on
-    // the left of a pipe — the exact hole the manifest's `gzip -t` +
-    // trailer check plugs.
+    // pg_dump writes a real dump, longer than a pipe holds (64 KiB), so
+    // a reader that left the verifying pipe early would show as a failed
+    // read of a good dump. The `dump` failure mode stops mid-stream and
+    // exits non-zero, which `set -e` does NOT catch on the left of a pipe.
     scratch::write_exec(
         &bin.join("pg_dump"),
         "#!/usr/bin/env bash\n\
@@ -805,7 +853,10 @@ fn run_manifest_with_markers(
          echo '-- PostgreSQL database dump'\n\
          echo 'CREATE TABLE audit_log ();'\n\
          if [ \"$BOSS_TEST_FAIL\" = \"dump\" ]; then exit 1; fi\n\
+         seq -f '-- row %.0f' 1 40000\n\
+         if [ \"$BOSS_TEST_FAIL\" = dump-no-trailer ]; then exit 0; fi\n\
          echo '-- PostgreSQL database dump complete'\n\
+         if [ \"$BOSS_TEST_FAIL\" = dump-after-trailer ]; then echo 'pg_dump: error: deliberately failed' >&2; exit 3; fi\n\
          exit 0\n",
     );
     scratch::write_exec(
@@ -1609,6 +1660,116 @@ fn a_truncated_dump_never_closes_the_packet_green() {
     );
 }
 
+/// EVERY VERIFYING READ COUNTS (backlog 902135d3). On 2026-12-27 a dump
+/// passed `gzip -t`, the next whole read of it printed `gzip: crc error`,
+/// and it was published and uploaded as verified: that read stood on the
+/// left of a pipe. Whatever fails, the leg names the file and the status,
+/// nothing is published, and the older verified dump stays. When it is
+/// the older one that fails, nothing is pruned and no new dump starts.
+fn assert_the_dump_leg_refuses(fail: Fail, new_dump_starts: bool, says: &str) {
+    let older = "boss-20261225-091010.sql.gz";
+    let good = "boss-20261226-091010.sql.gz";
+    let tag = fail.tag();
+    let r = run_pod_seeded(&format!("checks-{tag}"), fail, &[(older, 48), (good, 24)]);
+    assert_eq!(
+        r.ran.last(),
+        Some(&("dump".to_string(), 1)),
+        "{tag}: the dump leg must fail the Job:\n{}",
+        r.log
+    );
+    let file = if new_dump_starts { ".partial." } else { good };
+    assert!(
+        r.log
+            .lines()
+            .any(|l| l.starts_with("REFUSED: ") && l.contains(file) && l.contains(says)),
+        "{tag}: one REFUSED line must name {file} and say {says:?}:\n{}",
+        r.log
+    );
+    assert!(!r.log.contains("verified complete"), "{tag}:\n{}", r.log);
+    assert_eq!(
+        r.position("exec:pg_dump").is_some(),
+        new_dump_starts,
+        "{tag}: whether a new dump started"
+    );
+    assert_eq!(r.position("exec:upload"), None, "{tag}: it was uploaded");
+    assert!(r.closes().is_empty(), "{tag}: {:?}", r.closes());
+    assert!(r.protected_unchanged, "{tag}: the older dump or its marker");
+    let kept = if new_dump_starts {
+        vec![good]
+    } else {
+        vec![older, good]
+    };
+    assert_eq!(dumps_of(&r), kept, "{tag}: what the volume keeps");
+    assert!(
+        r.partials().is_empty(),
+        "{tag}: an unfinished dump was left: {:?}",
+        r.partials()
+    );
+}
+
+#[test]
+fn a_new_dump_whose_second_read_errors_is_not_verified() {
+    assert_the_dump_leg_refuses(Fail::SecondReadNew, true, "gzip -dc exited 1");
+}
+
+#[test]
+fn a_protected_dump_whose_second_read_errors_stops_the_run_before_the_prune() {
+    assert_the_dump_leg_refuses(Fail::SecondReadKept, false, "gzip -dc exited 1");
+}
+
+#[test]
+fn a_dump_whose_first_read_errors_is_refused_by_name() {
+    assert_the_dump_leg_refuses(Fail::FirstReadNew, true, "gzip -t exited 1");
+}
+
+#[test]
+fn a_whole_gzip_without_the_trailer_is_refused_new_and_protected() {
+    assert_the_dump_leg_refuses(Fail::DumpNoTrailer, true, "trailer");
+    assert_the_dump_leg_refuses(Fail::KeptNoTrailer, false, "trailer");
+}
+
+/// The trailer is pg_dump's last line and not its last act: a failure
+/// after it leaves a dump that reads whole, and only the status tells.
+#[test]
+fn a_pg_dump_that_exits_non_zero_after_its_trailer_is_refused() {
+    assert_the_dump_leg_refuses(Fail::DumpFailsAfterTrailer, true, "pg_dump exited 3");
+}
+
+#[test]
+fn a_pg_dump_that_dies_mid_stream_is_refused_by_its_status() {
+    assert_the_dump_leg_refuses(Fail::DumpTruncated, true, "pg_dump exited 1");
+}
+
+/// Counting the reads must not add one: a whole read of a dump is most
+/// of 30 GiB, so each dump is read twice, as before, and no more.
+#[test]
+fn a_good_night_reads_each_dump_twice_and_no_more() {
+    let r = run_pod_seeded(
+        "two-reads",
+        Fail::Nothing,
+        &[("boss-20261226-091010.sql.gz", 24)],
+    );
+    assert!(r.succeeded(), "{}", r.log);
+    assert!(r.log.contains("verified complete"), "{}", r.log);
+    let reads: Vec<&str> = r
+        .seq
+        .iter()
+        .filter(|l| l.starts_with("read:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            "read:kept -t",
+            "read:kept -dc",
+            "read:new -t",
+            "read:new -dc"
+        ],
+        "{}",
+        r.log
+    );
+}
+
 /// The offsite leg failing: the dump is good, the run is not, and the
 /// packet must not say ok.
 #[test]
@@ -1697,7 +1858,7 @@ fn the_manifest_orders_the_legs_and_closes_last() {
 fn the_artefact_verification_survives() {
     let dump = container_script(&manifest(), "dump");
     assert!(
-        dump.contains("gzip -t \"$OUT\""),
+        dump.contains("gzip -t \"$1\"") && dump.contains("\nverify_dump \"$OUT\"\n"),
         "the dump must still prove the gzip stream is whole — `set -e` does not fire for the \
          LEFT side of a pipe, so a pg_dump that died mid-stream left a truncated .gz and a Job \
          that reported success"

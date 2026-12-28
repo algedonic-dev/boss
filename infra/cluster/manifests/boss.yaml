@@ -1111,6 +1111,11 @@ spec:
             - {name: BOSS_BROKER_STAGE_SERVICE_ACCOUNT, valueFrom: {fieldRef: {fieldPath: spec.serviceAccountName}}}
             - {name: BOSS_BROKER_STAGE_KEY_SET, value: "https://kubernetes.default.svc/openid/v1/jwks"}
             - {name: BOSS_BROKER_STAGE_TOKEN_FILE, value: /etc/boss/broker-stage/token}
+            # Completions another service accepts first (design a62c9eac D3):
+            # <contract>=<service><path>. The jobs API puts a step whose
+            # protocol names the contract to that address before it completes
+            # the step; an instance whose protocols name none asks nothing.
+            - {name: BOSS_COMPLETION_CHECKS, value: "ledger-accepts-v1=ledger/api/ledger/financial-facts/would-post"}
             # Bind all interfaces so the Service can reach the gateway;
             # the default 127.0.0.1 is right for systemd+Caddy, wrong here.
             - {name: BOSS_LISTEN, value: "0.0.0.0:4443"}

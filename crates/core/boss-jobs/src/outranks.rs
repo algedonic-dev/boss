@@ -179,8 +179,8 @@ pub enum StepRun {
     /// No open run names it, and the run its `agent_run` edge names
     /// recorded a review of THIS packet whose verdict read the head the
     /// step stands at now (backlog 06a6a11a): the reviewer's work is
-    /// done and nothing is owed to it. A `release` waits on boarding, a
-    /// `changes` on its repair. Measured 2026-11-09 and again 2026-11-17:
+    /// done and nothing is owed to it. A `release` can wait on a hold or
+    /// boarding, and `changes` waits on repair. Measured 2026-11-09 and again 2026-11-17:
     /// a held car's reviewer recorded its verdict, reported and closed
     /// as its protocol asks, the review step stays ACTIVE for the
     /// conductor to complete at boarding, and the board printed the car
@@ -193,6 +193,9 @@ pub enum StepRun {
         verdict: String,
         /// The head the verdict read, which is the step's head now.
         head: String,
+        /// The review step's current hold when the verdict was RELEASE.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<String>,
     },
     /// The runs, or which holders are agents, were not read for this
     /// caller, or the run the step's `agent_run` edge names failed its
@@ -528,6 +531,13 @@ fn delivered(packet: &str, step: &Step, runs: &Runs<'_>) -> Option<StepRun> {
         run: run.id.to_string(),
         verdict: verdict.to_string(),
         head: head.to_string(),
+        // The review remains delivered when a later hold stops the car
+        // at this head. Report the current hold beside the old verdict.
+        hold: if verdict == crate::car_release::RELEASE {
+            crate::stranded::marked(&step.metadata, "hold")
+        } else {
+            None
+        },
     })
 }
 
@@ -1050,6 +1060,15 @@ mod tests {
                     "release": { "sha": H1, "review": r_release.id.to_string(), "verdict": "release" } }),
         );
 
+        let mut reheld = car("held after release");
+        let r_reheld = reviewer(&reheld.0, review(&reheld.0, "release", H1));
+        edge(
+            &mut reheld,
+            &r_reheld,
+            json!({ "hold": "boarding refused",
+                    "release": { "sha": H1, "review": r_reheld.id.to_string(), "verdict": "release" } }),
+        );
+
         // The conductor re-held it at H2: the verdict at H1 is no verdict.
         let mut moved = car("moved past its verdict");
         let r_moved = reviewer(&moved.0, review(&moved.0, "changes", H1));
@@ -1087,6 +1106,7 @@ mod tests {
         let packets = vec![
             changes.clone(),
             released.clone(),
+            reheld,
             moved.clone(),
             silent.clone(),
             foreign.clone(),
@@ -1098,6 +1118,7 @@ mod tests {
             runs: vec![
                 r_changes.clone(),
                 r_release.clone(),
+                r_reheld.clone(),
                 r_moved,
                 r_silent,
                 r_foreign,
@@ -1130,6 +1151,7 @@ mod tests {
                 run: r.id.to_string(),
                 verdict: verdict.into(),
                 head: H1.into(),
+                hold: None,
             })
         };
         assert_eq!(
@@ -1139,6 +1161,16 @@ mod tests {
         assert_eq!(
             run_of("released at the head"),
             delivered(&r_release, "release")
+        );
+        assert_eq!(
+            serde_json::to_value(run_of("held after release")).expect("serializable run reading"),
+            json!({
+                "state": "delivered",
+                "run": r_reheld.id.to_string(),
+                "verdict": "release",
+                "head": H1,
+                "hold": "boarding refused",
+            })
         );
         assert_eq!(
             run_of("closed within reach"),

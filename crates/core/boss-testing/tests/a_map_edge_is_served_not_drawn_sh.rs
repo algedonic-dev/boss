@@ -10,8 +10,9 @@
 //! two carried no packet, and ten real routes were drawn nowhere — among
 //! them the train's own line from the dock through the gates to the
 //! track, which David named. Car R3 deleted the two web copies and draws
-//! only what `GET /api/yard/routes` serves; the lint keeps a hand-drawn
-//! edge from coming back, and this file keeps the lint honest.
+//! only what `GET /api/yard/routes` served. The successor station tree
+//! draws the station rows' edges instead (9458ceef). The lint keeps a
+//! hand-drawn edge from coming back, and this file keeps the lint honest.
 //!
 //! WHY THIS TEST AND NOT ONLY THE LINT'S `--self-test`: the self-test owns
 //! "the SCANNER still matches" (mawk answers a regex interval by matching
@@ -55,23 +56,21 @@ impl Tree {
         self
     }
 
-    /// The map as car R3 left it: sections laid out from the served
-    /// routes, keys built from data, prose that names routes.
+    /// The current tree gets its edges from the served station rows.
     fn served_map(&self) -> &Tree {
         self.file(
-            "apps/web/src/it/yard/transit.ts",
+            "apps/web/src/it/tree/tree-layout.ts",
             "\
-// The train runs from the dock back to the gates, then over to the
-// track: from: 'gates', to: 'track' is the protocol's answer, not ours.
-export const sectionKey = (from: string | null, to: string | null): string => `${from ?? ''}→${to ?? ''}`;
-export const sectionsOf = (routes: Routes) => routes.routes.map((r) => ({ key: sectionKey(r.from, r.to), from: r.from, to: r.to }));
+// A station row may declare from: 'gates', to: 'track'.
+export const treeEdges = (tree: StationTree) =>
+  tree.nodes.flatMap((n) => n.edges.map((to) => ({ from: n.name, to })));
 ",
         )
         .file(
-            "apps/web/src/it/yard/TransitMap.svelte",
+            "apps/web/src/it/tree/TreeFloor.svelte",
             "\
-<!-- once PATHS drew { from: 'dock', to: 'track' } by hand -->
-{#each sections as s (s.key)}<path data-section={s.key} />{/each}
+<!-- The renderer has no literal { from: 'dock', to: 'track' } edge. -->
+{#each lines as e (e.key)}<path d={e.d} />{/each}
 ",
         )
     }
@@ -145,8 +144,8 @@ fn a_map_that_draws_what_it_is_served_is_clean() {
         "export const BORDERS = [\n  { from: 'receiving', to: 'marshalling' },\n];\n",
     );
     tree.file(
-        "apps/web/src/it/yard/transit.test.ts",
-        "expect(find('dock→').kind).toBe('exit');\nconst r = { from: 'gates', to: 'track' };\n",
+        "apps/web/src/it/tree/tree-layout.test.ts",
+        "const edge = { from: 'gates', to: 'track' };\n",
     );
     let out = tree.run();
     assert!(
@@ -157,7 +156,7 @@ fn a_map_that_draws_what_it_is_served_is_clean() {
     );
     let msg = text(&out);
     assert!(
-        msg.contains("every edge on the map is one the server serves"),
+        msg.contains("station tree source names no station-pair literal"),
         "a clean tree must be certified in words:\n{msg}"
     );
     assert!(
@@ -168,14 +167,13 @@ fn a_map_that_draws_what_it_is_served_is_clean() {
 
 /// A hand-drawn edge is refused by file, line and the code — each shape
 /// the deleted copies were written in, the exit and entry forms, and an
-/// arrow key — and the verdict names the door: the routes read and the
-/// three sources it derives from.
+/// arrow key — and the verdict names the station tree read.
 #[test]
 fn a_hand_drawn_edge_is_refused_by_file_line_and_code() {
     let tree = Tree::new("drawn");
     tree.served_map();
     tree.file(
-        "apps/web/src/it/yard/world.ts",
+        "apps/web/src/it/tree/station-tree.ts",
         "\
 export const LINE = ['receiving', 'marshalling'];
 export const BORDERS = [
@@ -185,8 +183,8 @@ export const BORDERS = [
 ",
     );
     tree.file(
-        "apps/web/src/it/yard/ramps.ts",
-        "export const EXITS = [{ from: 'dock', to: null }];\nexport const HELD = 'dock→track';\n",
+        "apps/web/src/it/tree/TreeFloor.svelte",
+        "<script>\nconst exits = [{ from: 'dock', to: null }];\nconst held = 'dock→track';\n</script>\n",
     );
     let out = tree.run();
     assert_eq!(
@@ -197,15 +195,15 @@ export const BORDERS = [
     );
     let msg = text(&out);
     for expect in [
-        "apps/web/src/it/yard/world.ts:3",
+        "apps/web/src/it/tree/station-tree.ts:3",
         "from: 'arrivals', to: 'publish'",
-        "apps/web/src/it/yard/world.ts:4",
-        "apps/web/src/it/yard/ramps.ts:1",
-        "apps/web/src/it/yard/ramps.ts:2",
+        "apps/web/src/it/tree/station-tree.ts:4",
+        "apps/web/src/it/tree/TreeFloor.svelte:2",
+        "apps/web/src/it/tree/TreeFloor.svelte:3",
         "'dock→track'",
         // the door
-        "GET /api/yard/routes",
-        "infra/platform/yard/handoffs.toml",
+        "GET /api/stations?under=",
+        "Declare the edge on its source station row",
     ] {
         assert!(
             msg.contains(expect),
@@ -214,9 +212,41 @@ export const BORDERS = [
         );
     }
     assert!(
-        !msg.contains("world.ts:1") && !msg.contains("transit.ts"),
+        !msg.contains("station-tree.ts:1") && !msg.contains("tree-layout.ts"),
         "a list of stations is a layout, not an edge, and the served map is clean:\n{msg}"
     );
+}
+
+#[test]
+fn the_serving_tree_cannot_add_a_station_edge_by_hand() {
+    let tree = Tree::new("current-tree");
+    tree.file(
+        "apps/web/src/it/yard/alarms.ts",
+        "export const alarms = [];\n",
+    );
+    tree.file(
+        "apps/web/src/it/tree/tree-layout.ts",
+        "export const extra = { key: 'dock→track', from: 'dock', to: 'track', d: '' };\n",
+    );
+    let out = tree.run();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("apps/web/src/it/tree/tree-layout.ts:1 names a station pair"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn the_old_yard_sources_do_not_stand_in_for_a_missing_tree() {
+    let tree = Tree::new("missing-tree");
+    tree.file(
+        "apps/web/src/it/yard/alarms.ts",
+        "export const alarms = [];\n",
+    );
+    let out = tree.run();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("scanned 0"), "{}", text(&out));
 }
 
 /// A tree the lint cannot read is refused (exit 3), never certified.
@@ -239,7 +269,7 @@ fn a_lint_that_cannot_read_the_tree_refuses() {
         "the refusal must use the in-tree marker:\n{msg}"
     );
     assert!(
-        !msg.contains("every edge on the map is one the server serves"),
+        !msg.contains("station tree source names no station-pair literal"),
         "a lint that read nothing must not certify the tree:\n{msg}"
     );
 }

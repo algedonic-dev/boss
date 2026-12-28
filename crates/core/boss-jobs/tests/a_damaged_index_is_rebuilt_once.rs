@@ -1,0 +1,554 @@
+//! The repair of ONE damaged index under a signed plan (backlog 8eb77136,
+//! design 61132475, car 2): `infra/postgres/index-rebuild.py` against a real
+//! Postgres, in a database of each test's own.
+//!
+//! DAMAGE HERE IS A ROW THE INDEX LACKS, made as a page lost on disk makes
+//! it: the row is written while the index takes no entries. Two of the four
+//! damaged indexes of 2026-12-27 were this kind, and the structure check
+//! calls such an index sound.
+
+use boss_testing::{TestDb, feed_stdin, repo_root, scratch_dir, write_file};
+use serde_json::json;
+use sqlx::Executor;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BACKUP: &str = "11111111-0000-4000-8000-000000000001";
+
+struct Bench {
+    db: TestDb,
+    /// The schema files this build carries: none, unless a test adds one.
+    schema: PathBuf,
+    started: i64,
+    free: String,
+    backup: &'static str,
+    old: &'static str,
+}
+
+/// What one run answered: its exit, stdout and stderr.
+struct Said {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl From<Output> for Said {
+    fn from(o: Output) -> Self {
+        Said {
+            code: o.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+}
+
+impl Bench {
+    async fn new(case: &str) -> Self {
+        let db = TestDb::new().await;
+        db.pool
+            .execute(
+                "CREATE TABLE schema_migrations(id text PRIMARY KEY);
+                 CREATE TABLE t(n int4 NOT NULL, long text);
+                 CREATE UNIQUE INDEX t_n ON t(n);
+                 INSERT INTO t SELECT n FROM generate_series(1, 1000) n;",
+            )
+            .await
+            .unwrap();
+        let started =
+            sqlx::query_scalar("SELECT extract(epoch FROM pg_postmaster_start_time())::bigint")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let schema = scratch_dir(&format!("a-damaged-index-{case}")).join("schema");
+        std::fs::create_dir_all(&schema).unwrap();
+        Bench {
+            db,
+            schema,
+            started,
+            free: "100000000000".into(),
+            backup: BACKUP,
+            old: "60",
+        }
+    }
+
+    fn start(&self, args: &[&str]) -> Child {
+        let mut child = Command::new("python3")
+            .arg("-B")
+            .arg(repo_root().join("infra/postgres/index-rebuild.py"))
+            .args(args)
+            .args(["--free-bytes", &self.free, "--seconds", "400"])
+            .args(["--server-start", &self.started.to_string()])
+            .args(["--old-seconds", self.old, "--schema"])
+            .arg(&self.schema)
+            .env("DATABASE_URL", self.db.url())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python3 runs");
+        let packets = json!({"data": [
+            {"id": "of-a-failed-night", "metadata": {
+                "outcome": "aborted", "closed_at": "2026-12-28T11:00:00.5+00:00"}},
+            {"id": self.backup, "metadata": {
+                "outcome": "completed", "closed_at": "2026-12-27T19:56:54.569360642+00:00"}},
+        ]});
+        feed_stdin(&mut child, packets.to_string().as_bytes());
+        child
+    }
+
+    fn ask(&self, args: &[&str]) -> Said {
+        self.start(args).wait_with_output().unwrap().into()
+    }
+
+    /// The plan, and the hash it names itself by.
+    fn plan(&self, index: &str) -> (String, String) {
+        let said = self.ask(&["--plan", index]);
+        assert_eq!(said.code, 0, "{}{}", said.out, said.err);
+        let hash = said
+            .err
+            .lines()
+            .find_map(|l| l.strip_prefix("plan-sha256: "));
+        (said.out, hash.expect("the plan names its hash").to_string())
+    }
+
+    /// A plan that is refused, for the reason `words` gives.
+    fn refused(&self, index: &str, words: &str) {
+        let said = self.ask(&["--plan", index]);
+        assert_eq!(said.code, 78, "{index}: {}{}", said.out, said.err);
+        assert!(said.err.contains(words), "{index}: {}", said.err);
+        assert_eq!(said.out, "", "a refusal renders no plan");
+        assert!(!said.err.contains("plan-sha256"), "{}", said.err);
+    }
+
+    /// Each statement in a session of its own: one that has read a table's
+    /// list of indexes keeps it.
+    fn sql(&self, statements: &[&str]) -> String {
+        let mut last = String::new();
+        for sql in statements {
+            let out = Command::new("psql")
+                .args(["-XqAt", "-v", "ON_ERROR_STOP=1", &self.db.url(), "-c", sql])
+                .output()
+                .unwrap();
+            let said = Said::from(out);
+            assert_eq!(said.code, 0, "{sql}: {}", said.err);
+            last = said.out.trim().to_string();
+        }
+        last
+    }
+
+    /// Run `write` while `index` takes no entries.
+    fn lose(&self, index: &str, write: &str) {
+        let live = |on: &str| {
+            format!("UPDATE pg_index SET indislive = {on} WHERE indexrelid = '{index}'::regclass")
+        };
+        self.sql(&[&live("false"), write, &live("true")]);
+    }
+
+    fn oid(&self, name: &str) -> String {
+        self.sql(&[&format!("SELECT '{name}'::regclass::oid")])
+    }
+
+    /// Wait until the rebuild's own session waits for a lock.
+    fn until_it_waits(&self) {
+        let ends = Instant::now() + Duration::from_secs(60);
+        while self.sql(&["SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                           AND application_name LIKE 'index-rebuild-%' AND datname = current_database()"])
+            != "1"
+        {
+            assert!(Instant::now() < ends, "the rebuild never waited");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn its_sessions(&self) -> String {
+        self.sql(&[
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                     AND application_name LIKE 'index-rebuild-%'",
+        ])
+    }
+}
+
+fn read_back(said: &Said) -> bool {
+    said.out
+        .lines()
+        .any(|l| l.starts_with("read-back passed: "))
+}
+
+/// The whole road: the row the index lacks is found, planned, and in the index
+/// afterwards, once. The index has a name SQL reserves, so a name that reached
+/// the statement unquoted would fail here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_that_lacks_a_row_is_planned_rebuilt_once_and_read_back() {
+    let bench = Bench::new("road").await;
+    bench.sql(&["CREATE INDEX \"order\" ON t(n)"]);
+    bench.lose("\"order\"", "INSERT INTO t VALUES (5000)");
+    let was = bench.oid("\"order\"");
+    // What a query through it would miss, and the structure check does not see.
+    let through = "SET enable_seqscan = off; SET enable_bitmapscan = off;
+                   SELECT count(*) FROM t WHERE n = 5000 AND n < 6000";
+    bench.sql(&[
+        "SELECT bt_index_check('\"order\"'::regclass, false)",
+        "DROP INDEX t_n",
+    ]);
+    assert_eq!(bench.sql(&[through]), "0", "the row is lost to its index");
+
+    let (plan, hash) = bench.plan("public.order");
+    for line in [
+        "plan: rebuild-a-damaged-index".to_string(),
+        format!("index: public.\"order\" (not unique; object {was}, file {was})"),
+        "definition: CREATE INDEX \"order\" ON public.t USING btree (n)".to_string(),
+        format!("newest finished backup: 2026-12-27T19:56:54Z (packet {BACKUP})"),
+        "the index is under 1 MB, its table under 1 MB".to_string(),
+    ] {
+        assert!(
+            plan.lines().any(|l| l == line),
+            "{line:?} is not in\n{plan}"
+        );
+    }
+    assert!(
+        plan.contains("lacks matching index tuple within index \"order\""),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("REINDEX INDEX CONCURRENTLY public.\"order\", ONCE"),
+        "{plan}"
+    );
+    assert_eq!(bench.plan("public.order"), (plan.clone(), hash.clone()));
+    assert_eq!(bench.oid("\"order\""), was, "a plan changes nothing");
+
+    let said = bench.ask(&["public.order", &hash]);
+    assert_eq!(said.code, 0, "{}{}", said.out, said.err);
+    assert!(
+        said.out.starts_with(&plan),
+        "the signed plan is on the record first"
+    );
+    assert!(
+        said.out.ends_with("\nread-back passed: public.order\n"),
+        "{}",
+        said.out
+    );
+    let is = bench.oid("\"order\"");
+    assert_ne!(is, was, "it is a new index");
+    assert_eq!(bench.sql(&[through]), "1", "and the row is in it");
+
+    // One signature, one rebuild.
+    let again = bench.ask(&["public.order", &hash]);
+    assert_eq!(again.code, 78, "{}{}", again.out, again.err);
+    assert!(again.err.contains("passes the check") && !read_back(&again));
+    assert_eq!(bench.oid("\"order\""), is);
+}
+
+/// Every index the button may not touch, and none of them touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_may_not_be_rebuilt_is_refused() {
+    let mut bench = Bench::new("refusals").await;
+    bench.refused(
+        "public.t_n",
+        "passes the check, and every row of public.t is in it",
+    );
+    let toast = bench.sql(&[
+        "SELECT i.relname FROM pg_class t JOIN pg_index x ON x.indrelid = t.reltoastrelid
+                              JOIN pg_class i ON i.oid = x.indexrelid WHERE t.oid = 't'::regclass",
+    ]);
+    for system in [
+        "pg_catalog.pg_class_oid_index",
+        &format!("pg_toast.{toast}"),
+    ] {
+        bench.refused(system, "belongs to Postgres itself");
+    }
+    bench.refused(
+        "public.nothing",
+        "this database has no index public.nothing",
+    );
+    // A table is not an index, whatever it is called.
+    bench.refused("public.t", "this database has no index public.t");
+    for odd in [
+        "t_n",
+        "public.t_n; DROP TABLE t",
+        "public.t_n'",
+        "public.\"t_n\"",
+        "PUBLIC.t_n",
+    ] {
+        bench.refused(odd, "the index must be given as schema.name");
+    }
+
+    bench.sql(&[
+        "CREATE INDEX by_brin ON t USING brin (n); CREATE UNLOGGED TABLE u(n int4); CREATE INDEX u_n ON u(n);
+         CREATE TABLE split(n int4) PARTITION BY RANGE (n); CREATE INDEX split_n ON split(n);
+         CREATE INDEX t_n_ccnew ON t(n);",
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 't_n_ccnew'::regclass",
+    ]);
+    for other in ["by_brin", "u_n", "split_n"] {
+        bench.refused(
+            &format!("public.{other}"),
+            "is not an ordinary B-tree index",
+        );
+    }
+    bench.refused("public.t_n_ccnew", "it is to be removed, not rebuilt");
+
+    // From here on the index is damaged, so only the refusal under test stands
+    // between it and a plan.
+    bench.lose("t_n", "INSERT INTO t VALUES (5000)");
+    let was = bench.oid("t_n");
+    let (_, hash) = bench.plan("public.t_n");
+
+    bench.free = "5000000000".into();
+    bench.refused("public.t_n", "not enough free disk");
+    bench.free = "100000000000".into();
+    // The disk of some other server.
+    bench.started -= 3600;
+    let other = bench.ask(&["--plan", "public.t_n"]);
+    assert_eq!((other.code, other.out.as_str()), (1, ""), "{}", other.err);
+    assert!(
+        other
+            .err
+            .contains("CANNOT ANSWER: the disk that was measured"),
+        "{}",
+        other.err
+    );
+    bench.started += 3600;
+
+    // Anything signed that changed since.
+    bench.backup = "22222222-0000-4000-8000-000000000002";
+    let moved = bench.ask(&["public.t_n", &hash]);
+    assert_eq!(moved.code, 78, "{}{}", moved.out, moved.err);
+    assert!(
+        moved
+            .err
+            .contains("something it names changed. Nothing was rebuilt"),
+        "{}",
+        moved.err
+    );
+    bench.backup = BACKUP;
+    let forged = bench.ask(&["public.t_n", &"0".repeat(64)]);
+    assert_eq!(forged.code, 78, "{}{}", forged.out, forged.err);
+
+    // A rebuild would copy a damaged table: here, rows older than the oldest
+    // its catalog row allows.
+    bench
+        .sql(&["UPDATE pg_class SET relfrozenxid = pg_current_xact_id()::xid WHERE relname = 't'"]);
+    bench.refused(
+        "public.t_n",
+        "the table underneath is damaged, and a rebuild would copy that",
+    );
+    let said = bench.ask(&["public.t_n", &hash]);
+    assert_eq!(
+        said.code, 78,
+        "a signature does not outlive it: {}{}",
+        said.out, said.err
+    );
+    assert_eq!(bench.oid("t_n"), was, "none of it touched the index");
+}
+
+/// The keys `migrate.sh` locks, read out of it (CLAUDE.md §9a).
+fn migration_keys() -> Vec<String> {
+    let text = std::fs::read_to_string(repo_root().join("infra/postgres/migrate.sh")).unwrap();
+    text.split("MIG_LOCK_KEY=")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_does_not_start_beside_what_it_would_wait_for_or_hold_up() {
+    let mut bench = Bench::new("busy").await;
+    bench.lose("t_n", "INSERT INTO t VALUES (5000)");
+    let (_, hash) = bench.plan("public.t_n");
+    let was = bench.oid("t_n");
+
+    let file = bench.schema.join("001-owed.sql");
+    write_file(&file, "SELECT 1;\n");
+    bench.refused("public.t_n", "schema file 001-owed.sql is not applied yet");
+    std::fs::remove_file(&file).unwrap();
+
+    let keys = migration_keys();
+    assert_eq!(
+        keys.len(),
+        2,
+        "the boot's lock and the post-start one: {keys:?}"
+    );
+    for key in keys {
+        let mut migration = bench.db.pool.begin().await.unwrap();
+        migration
+            .execute(format!("SELECT pg_advisory_xact_lock({key})").as_str())
+            .await
+            .unwrap();
+        bench.refused("public.t_n", "a schema change is running");
+        migration.rollback().await.unwrap();
+    }
+
+    // The signed plan is still good, and the rebuild asks the same.
+    let mut reader = bench.db.pool.begin().await.unwrap();
+    reader
+        .execute("SET application_name = 'nightly'; SELECT count(*) FROM t")
+        .await
+        .unwrap();
+    let (_, same) = bench.plan("public.t_n");
+    assert_eq!(same, hash, "a transaction seconds old does not count");
+    bench.old = "0";
+    let said = bench.ask(&["public.t_n", &hash]);
+    assert_eq!(said.code, 78, "{}{}", said.out, said.err);
+    assert!(
+        said.err.contains("nightly has a transaction open since"),
+        "{}",
+        said.err
+    );
+    reader.rollback().await.unwrap();
+    assert_eq!(bench.oid("t_n"), was);
+}
+
+/// A damaged unique index can have let a second row in under one key. Such an
+/// index cannot be made again: the old one stays, and what is left is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_two_rows_of_one_key_keeps_its_old_index() {
+    let bench = Bench::new("twice").await;
+    bench.lose("t_n", "INSERT INTO t VALUES (7)");
+    let was = bench.oid("t_n");
+    let (plan, hash) = bench.plan("public.t_n");
+    assert!(
+        plan.contains("the rebuild fails and the damaged index stays"),
+        "{plan}"
+    );
+
+    let said = bench.ask(&["public.t_n", &hash]);
+    assert_eq!(said.code, 1, "{}{}", said.out, said.err);
+    assert!(!read_back(&said));
+    for words in [
+        "FAILED, not proven: the table holds two rows with the same key",
+        "the old index is still in place; unfinished copy left behind, to be removed: public.t_n_ccnew",
+    ] {
+        assert!(said.err.contains(words), "{words}: {}", said.err);
+    }
+    assert_eq!(bench.oid("t_n"), was);
+    let usable = "SELECT indisvalid AND indisready FROM pg_index WHERE indexrelid = ";
+    assert_eq!(bench.sql(&[&format!("{usable}'t_n'::regclass")]), "t");
+    assert_eq!(bench.sql(&[&format!("{usable}'t_n_ccnew'::regclass")]), "f");
+    // The old index still keeps out what it knows of.
+    let twice = Command::new("psql")
+        .args(["-Xq", &bench.db.url(), "-c", "INSERT INTO t VALUES (8)"])
+        .output()
+        .unwrap();
+    assert!(!twice.status.success());
+}
+
+/// While it waits, writers go on. The moment a schema change waits for its
+/// lock, and every writer behind that, the rebuild ends itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_gives_way_to_whoever_waits_for_it() {
+    let bench = Bench::new("yields").await;
+    bench.lose("t_n", "INSERT INTO t VALUES (5000)");
+    let was = bench.oid("t_n");
+    let (_, hash) = bench.plan("public.t_n");
+    // A writer whose transaction is still open is what it waits for.
+    let mut writer = bench.db.pool.begin().await.unwrap();
+    writer.execute("INSERT INTO t VALUES (6000)").await.unwrap();
+    let mut child = bench.start(&["public.t_n", &hash]);
+    bench.until_it_waits();
+    bench.sql(&[
+        "SET lock_timeout = '2s'; INSERT INTO t VALUES (6001); UPDATE t SET long = 'x' WHERE n = 3",
+    ]);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a wait blocks nobody, so it goes on"
+    );
+
+    let mut change = Command::new("psql")
+        .args([
+            "-Xq",
+            "-v",
+            "ON_ERROR_STOP=1",
+            &bench.db.url(),
+            "-c",
+            "ALTER TABLE t ADD COLUMN more int4",
+        ])
+        .env("PGAPPNAME", "a-boot-migration")
+        .spawn()
+        .unwrap();
+    let said = Said::from(child.wait_with_output().unwrap());
+    assert_eq!(
+        bench.its_sessions(),
+        "0",
+        "it is over while the change still waits"
+    );
+    writer.commit().await.unwrap();
+    assert!(
+        change.wait().unwrap().success(),
+        "the schema change went through"
+    );
+    assert_eq!(said.code, 1, "{}{}", said.out, said.err);
+    assert!(!read_back(&said));
+    for words in [
+        "it gave way to a-boot-migration (session ",
+        "the old index is still in place; unfinished copy left behind, to be removed: public.t_n_ccnew",
+    ] {
+        assert!(said.err.contains(words), "{words}: {}", said.err);
+    }
+    assert_eq!(bench.oid("t_n"), was);
+}
+
+/// Its time runs out: the enclosing `timeout` asks it to stop, and it stops
+/// the server's half too and says what stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_time_it_stops_the_server_too_and_says_what_stands() {
+    let bench = Bench::new("late").await;
+    bench.lose("t_n", "INSERT INTO t VALUES (5000)");
+    let was = bench.oid("t_n");
+    let (_, hash) = bench.plan("public.t_n");
+    let mut writer = bench.db.pool.begin().await.unwrap();
+    writer.execute("INSERT INTO t VALUES (6000)").await.unwrap();
+    let child = bench.start(&["public.t_n", &hash]);
+    bench.until_it_waits();
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let said = Said::from(child.wait_with_output().unwrap());
+    assert_eq!(bench.its_sessions(), "0");
+    writer.rollback().await.unwrap();
+    assert_eq!(said.code, 1, "{}{}", said.out, said.err);
+    assert!(
+        said.err.contains(
+            "time limit expired. the old index is still in place; unfinished copy left behind"
+        ),
+        "{}",
+        said.err
+    );
+    assert!(!said.err.contains("Nothing was changed") && !read_back(&said));
+    assert_eq!(bench.oid("t_n"), was);
+}
+
+/// An index a failed build left not valid is damage by the check's own word,
+/// and one whose session vanished is not called healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_index_is_rebuilt_and_an_outbox_row_shows_its_state() {
+    let bench = Bench::new("outbox").await;
+    bench.sql(&["UPDATE pg_index SET indisvalid = false WHERE indexrelid = 't_n'::regclass"]);
+    let (plan, hash) = bench.plan("public.t_n");
+    assert!(
+        plan.contains("index:public.t_n unusable: Postgres marks this index not valid"),
+        "{plan}"
+    );
+    let said = bench.ask(&["public.t_n", &hash]);
+    assert_eq!(said.code, 0, "{}{}", said.out, said.err);
+    assert!(read_back(&said));
+
+    bench.lose(
+        "event_outbox_pkey",
+        "INSERT INTO event_outbox(id, event_id, timestamp, source, kind)
+         VALUES (41, gen_random_uuid(), now(), 'a-test', 'a.test')",
+    );
+    let (plan, _) = bench.plan("public.event_outbox_pkey");
+    assert!(plan.contains("(primary key; object "), "{plan}");
+    assert!(
+        plan.contains("outbox row (0,1): event 41, delivered: never. It may be delivered again, before or after"),
+        "{plan}"
+    );
+}

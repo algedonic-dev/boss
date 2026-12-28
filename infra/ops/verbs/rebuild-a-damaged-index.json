@@ -1,0 +1,28 @@
+{
+  "about": "MUTATING — rebuild ONE damaged index of the live database, ONCE, with REINDEX INDEX CONCURRENTLY, in 30 minutes at most (infra/forge/rebuild-a-damaged-index.sh <schema.index> <plan_sha256>; backlog 8eb77136, design 61132475: David answered Q1 with yes on 2026-12-25, a button that needs his passkey each time). AUTHORISED PER RUN BY DAVID'S PASSKEY in design 17835005's shape: the read-only plan-a-damaged-index-rebuild is its plan_verb, the runner puts that plan on the approve step, a passkey on the approvers list signs those bytes, the approval lasts ten minutes and is used once, and the script renders the plan again and does nothing unless it hashes to the signed one. So everything the plan refuses is refused here too, and an index already rebuilt passes the check, which refuses a second run. THE BOUND is the script's: the live instance alone, one index the catalog holds under that name, one statement whose name the catalog quoted. IT BLOCKS NO WRITER: reads and writes go on, and if any session has to wait for the rebuild, such as a schema change on the same table, the rebuild cancels itself. It waits for transactions already open, 10 minutes for each at most. A REBUILD THAT STOPS OR FAILS leaves the damaged index in use as it was, and the report names any unfinished copy to remove; a unique index whose table holds two rows with one key fails that way. THE EFFECT IS READ BACK: the index is a new object, marked valid, and passes the same check with its rows, or the run exits 1 saying it is NOT proven and what stands. It repairs no table and removes nothing. While it runs, the forge's other commands, deploys included, wait. Timeout 1800: the program's 1620, 60 to report, and the reads before it.",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-damaged-index-rebuild",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/forge/rebuild-a-damaged-index.sh",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "index",
+      "pattern": "^[a-z_][a-z0-9_]{0,62}\\.[a-z_][a-z0-9_]{0,62}$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 1800,
+  "effect": "^rebuild-a-damaged-index: [a-z0-9_]+\\.[a-z0-9_]+ was rebuilt once and read back: it passes the check, with every row of its table in it$"
+}

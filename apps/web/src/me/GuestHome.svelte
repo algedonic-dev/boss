@@ -66,7 +66,7 @@
   }
 </script>
 
-<div class="theme-exec" style="padding: 0 32px 32px">
+<div class="theme-exec">
   <PageHeader
     eyebrow={greeting}
     title="Welcome to Algedonic Ales"

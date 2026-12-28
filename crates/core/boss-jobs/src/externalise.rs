@@ -398,7 +398,7 @@ pub fn prepare_job_externalisation(
 /// so moving one would spend a stored file to save nothing.
 pub const MIN_MOVED_BYTES: usize = 1024;
 
-/// Keys the door never moves, whoever asks. Each has ONE writer, and the
+/// Keys the door reserves wherever their writer has authority. Each has ONE writer, and the
 /// metadata merge door refuses it or judges it for everyone else; moving
 /// one here would be a way around that judgement. The `_` family
 /// (bindings, stamps) is refused by prefix in [`held`], and the keys a
@@ -411,12 +411,19 @@ const RESERVED: &[&str] = &[
     crate::flags::FLAGS_KEY,
     crate::execution_inputs::RUN_RECORD_KEY,
     crate::priority::PRIORITY_CHANGES_KEY,
+    crate::duplicate_fold::FOLDED_KEY,
     crate::resources::RUN_PROFILE_KEY,
     crate::gate_handoff::KEY,
     crate::job_outcome::OUTCOME_KEY,
     crate::car::OWED_PROOF,
     crate::car::PROOF_OWED,
+    crate::car::OPERATOR_STOP,
+    crate::car::OPERATOR_STOP_LIFTED,
     crate::field_writer::HOST_KEY,
+    // A run's review: the merge door marks it on the car's review step
+    // (backlog d13c6642, review b10a6b8c F1), and the release door reads
+    // it in place.
+    crate::car_release::REVIEW_KEY,
 ];
 
 /// What the door reads off the packet's pinned workflow: the metadata it
@@ -487,10 +494,12 @@ impl DoorRefusal {
     }
 }
 
-/// Why `key` may never be moved off a packet under `protocol`, whatever
-/// its value.
-fn held(protocol: &PinnedProtocol, key: &str) -> Option<DoorRefusal> {
-    if RESERVED.contains(&key) || key.starts_with('_') {
+/// Why `key` must stay inline on this kind and protocol, whatever its value.
+fn held(protocol: &PinnedProtocol, kind: &str, key: &str) -> Option<DoorRefusal> {
+    // Job ingress reserves the top-level stop marker on cars only.
+    let reserved = RESERVED.contains(&key)
+        && (!crate::car::CAR_OPERATOR_STOP_KEYS.contains(&key) || kind == crate::regions::CAR_KIND);
+    if reserved || crate::agent_runs::source_keys(kind).contains(&key) || key.starts_with('_') {
         Some(DoorRefusal::Reserved(key.into()))
     } else if crate::scratch::is_scratch(key) {
         Some(DoorRefusal::Scratch(key.into()))
@@ -546,7 +555,7 @@ pub fn prepare_for_door(
 ) -> Result<Option<PreparedExternalisation>, DoorRefusal> {
     let protocol = protocol.ok_or(DoorRefusal::NoProtocol)?;
     for (key, reference) in prepared {
-        if let Some(refusal) = held(protocol, key) {
+        if let Some(refusal) = held(protocol, &current.kind, key) {
             return Err(refusal);
         }
         if let Some(value) = current.metadata.get(key).filter(|v| *v != reference) {
@@ -626,7 +635,7 @@ pub fn survey(
         if bytes.len() < MIN_MOVED_BYTES || EvidenceRef::from_value(value).is_some() {
             continue;
         }
-        if let Some(why) = held(protocol, key) {
+        if let Some(why) = held(protocol, &current.kind, key) {
             out.held.push(Held {
                 key: key.clone(),
                 why: why.to_string(),
@@ -765,9 +774,20 @@ mod tests {
             .split_once("async fn patch_job_metadata_inner")
             .unwrap();
         let (door, _) = door.split_once("\nstruct JudgedMove").unwrap();
-        let here = include_str!("externalise.rs");
+        let (here, _) = include_str!("externalise.rs")
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .unwrap();
         let (_, list) = here.split_once("const RESERVED").unwrap();
         let (list, _) = list.split_once("];").unwrap();
+        // The scoped loop and held share one definition. Recognize just
+        // that lookup, so a different dynamic lookup still fails the scan.
+        let scoped_lookup = concat!(
+            "for &key in crate::agent_runs::source_keys(&existing.kind) {\n",
+            "        if let Some(sent) = patch.get(key)"
+        );
+        assert!(door.contains(scoped_lookup));
+        assert!(here.contains("crate::agent_runs::source_keys(kind).contains(&key)"));
+        let door = door.replacen(scoped_lookup, "", 1);
         let mut judged = std::collections::BTreeSet::new();
         for call in ["patch.contains_key(", "patch.get(", "patch.remove("] {
             for site in door.split(call).skip(1) {
@@ -789,6 +809,57 @@ mod tests {
             list.contains("crate::field_writer::HOST_KEY"),
             "the host is judged through refuse_host_move, by no such call"
         );
+    }
+
+    #[test]
+    fn only_cars_reserve_operator_stop_in_the_survey() {
+        let (mut job, stamp) = job_with_evidence();
+        let protocol = PinnedProtocol {
+            schema: Value::Null,
+            steps: String::new(),
+        };
+        let key = crate::car::OPERATOR_STOP;
+        job.metadata[key] = json!("fixture".repeat(MIN_MOVED_BYTES));
+
+        let ordinary = survey(Some(&protocol), &job, &stamp).unwrap();
+        assert!(ordinary.movable.iter().any(|entry| entry.key == key));
+
+        job.kind = crate::regions::CAR_KIND.into();
+        let car = survey(Some(&protocol), &job, &stamp).unwrap();
+        assert!(car.held.iter().any(|entry| entry.key == key));
+        assert!(!car.movable.iter().any(|entry| entry.key == key));
+    }
+
+    #[test]
+    fn the_door_and_survey_keep_an_agent_runs_source_inline() {
+        let (mut job, stamp) = job_with_evidence();
+        job.metadata["padding"] = json!("a".repeat(crate::packet_budget::WARN_AT));
+        let protocol = PinnedProtocol {
+            schema: json!({}),
+            steps: String::new(),
+        };
+        for key in ["packet", "step"] {
+            job.metadata[key] = json!("historical inline value".repeat(100));
+            let prepared = BTreeMap::from([(key.into(), reference_to(&job.metadata[key]))]);
+
+            job.kind = crate::agent_budget::RUN_KIND.into();
+            assert!(matches!(
+                prepare_for_door(Some(&protocol), &job, &prepared, &stamp),
+                Err(DoorRefusal::Reserved(held)) if held == key
+            ));
+            let preview = survey(Some(&protocol), &job, &stamp).unwrap();
+            assert!(preview.held.iter().any(|held| held.key == key));
+            assert!(preview.movable.iter().all(|movable| movable.key != key));
+
+            job.kind = "fixture".into();
+            assert!(
+                prepare_for_door(Some(&protocol), &job, &prepared, &stamp)
+                    .unwrap()
+                    .is_some()
+            );
+            let preview = survey(Some(&protocol), &job, &stamp).unwrap();
+            assert!(preview.movable.iter().any(|movable| movable.key == key));
+        }
     }
 
     #[test]

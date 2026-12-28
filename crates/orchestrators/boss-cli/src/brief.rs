@@ -2790,14 +2790,19 @@ where
 /// a held car's review and a builder briefed by hand onto a car sent back
 /// with changes built the repair blind. It reads through the dispatch's
 /// own [`crate::dispatch::read_item_cars`], so the two verbs cannot judge
-/// the same car two ways. A brief refuses nothing: `Ok(Some)` is the
-/// repair owed; `Ok(None)` is no open car, or one read in full and owed
-/// no repair — quiet, since the dispatch is where that car is refused.
-/// `Err` is the line the caller SAYS when a read failed — the cars list,
-/// the car, its reviewer, or the item's open partial cars (review
-/// 2170bf0a B1) — so nothing was judged and the brief names
-/// no repair it could not rule out (review 097cb662 B1: this comment said
-/// so of all three reads while only the first was said).
+/// the same car two ways. A brief refuses nothing. `Ok(Some)` is the
+/// repair owed. `Ok(None)` is no open car, or one read in full with
+/// nothing to say of it: no changes stand against it, or it is a partial
+/// car whose repair is in. It is quiet, since the dispatch is where a car
+/// is refused. `Err` is the line the caller SAYS, for one of three
+/// reasons:
+/// - A read failed: the cars list, the car, its reviewer, or the item's
+///   open partial cars (reviews 097cb662 B1, 2170bf0a B1). Nothing was
+///   judged, so the brief names no repair it could not rule out.
+/// - The repair is already in (item 3221560c). The line names the review
+///   run already open on the car, or the review it owes when none is
+///   (item 7ce824e2).
+/// - A repair is owed, and a newer review with no verdict is still open.
 pub(crate) async fn repair_for<F, Fut, G>(
     job: &Value,
     fetch: F,
@@ -2818,6 +2823,13 @@ where
             (Some((car, RepairRead::Unread(why))), _) => {
                 Err(crate::dispatch::unread_repair_line(&car, &why))
             }
+            (Some((_, RepairRead::RepairIn(why))), _) => {
+                Err(format!("{why}\nThis brief carries no REPAIR section."))
+            }
+            (Some((_, RepairRead::ReviewPending { repair, review })), _) => Err(format!(
+                "{} This brief carries no REPAIR section.",
+                crate::dispatch::pending_repair_line(&repair.car, &review),
+            )),
             // The open partial cars could not be read in full (review
             // 2170bf0a B1): said, as the dispatch refuses it unforced.
             (_, Some(why)) => Err(crate::dispatch::unread_partials_line(id, &why)),
@@ -5922,6 +5934,80 @@ tenant_repo = \"acme/no-ref\"
             Ok(None),
             "a released car is owed no repair, so the brief names none — and says nothing"
         );
+    }
+
+    /// A REPAIR THAT IS IN IS SAID (item 3221560c). The held car's changes
+    /// were answered at a head no review has read, and the brief said
+    /// nothing, so it read as if a build were owed. The dispatch refused
+    /// the same packet with the sentence the builder needed.
+    #[tokio::test]
+    async fn a_hand_run_brief_says_when_the_repair_is_already_in() {
+        let repaired = "2".repeat(40);
+        let store = held_car_store("changes", None);
+        let fetch = |path: String| {
+            let car = path == format!("/api/jobs/{REPAIR_CAR}");
+            let read = store(path);
+            let repaired = repaired.clone();
+            async move {
+                let mut row = read.await?;
+                if let (true, Some(row)) = (car, row.as_mut()) {
+                    row["steps"][0]["metadata"]["hold_sha"] = json!(repaired);
+                }
+                Ok(row)
+            }
+        };
+        let said = repair_for(&repair_packet(), fetch, |_| Ok("2".repeat(40)))
+            .await
+            .expect_err("a repair that is in is said, never taken for nothing owed");
+        for want in [
+            "the repair is in and owes a review of that head, not another build",
+            &format!("boss dispatch {REPAIR_CAR} --step review"),
+            "no REPAIR section",
+        ] {
+            assert!(said.contains(want), "{want:?} in {said}");
+        }
+    }
+
+    /// …and when that head's review is already running, the brief names the
+    /// run and starts no other (item 7ce824e2), whether the car's head is
+    /// read off its hold or, on a car with none, at the forge.
+    #[tokio::test]
+    async fn a_hand_run_brief_names_the_review_already_running_on_the_repair() {
+        const RUNNING: &str = "5e571078-dcf0-4f61-84fd-235f8828bcd8";
+        for held in [true, false] {
+            let store = held_car_store("changes", None);
+            let fetch = |path: String| {
+                let car = path == format!("/api/jobs/{REPAIR_CAR}");
+                let runs = path == crate::dispatch::review_runs_query(REPAIR_CAR);
+                let read = store(path);
+                async move {
+                    let mut row = read.await?.expect("the store holds every path read");
+                    if car {
+                        let review = &mut row["steps"][0]["metadata"];
+                        review["agent_run"] = json!(RUNNING);
+                        review["hold_sha"] = json!("2".repeat(40));
+                        if !held {
+                            *review = json!({ "agent_run": RUNNING });
+                        }
+                    } else if runs {
+                        row["total"] = json!(2);
+                        row["data"].as_array_mut().unwrap().push(json!({
+                            "id": RUNNING, "kind": "agent-run", "status": "open",
+                            "opened_at": "2026-10-21T02:25:23.187018Z",
+                            "metadata": { "packet": REPAIR_CAR, "step": "review" },
+                        }));
+                    }
+                    Ok(Some(row))
+                }
+            };
+            let said = repair_for(&repair_packet(), fetch, |_| Ok("2".repeat(40)))
+                .await
+                .expect_err("a repair that is in is said");
+            for want in ["the repair is in", RUNNING, "no REPAIR section"] {
+                assert!(said.contains(want), "held {held}: {want:?} in {said}");
+            }
+            assert!(!said.contains("boss dispatch"), "held {held}: {said}");
+        }
     }
 
     /// A FAILED READ IS NOT "NOT OWED" (backlog f2b4385a, review 097cb662

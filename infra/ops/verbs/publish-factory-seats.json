@@ -1,0 +1,33 @@
+{
+  "about": "MUTATING — publishes ONE saved factory seat draft as the next revision of the factory seat registry (infra/ops/publish-factory-seats.sh <revision> <draft_sha256> <plan_sha256>; design 1bd241ef Q1, backlog 37e71bb1). It writes the revision row and its fact jobs.factory_seat.published, and nothing else: no host, cluster object, credential or running seat changes. AUTHORISED PER RUN BY DAVID'S PASSKEY, as design 1bd241ef Q1 decided: the first revision, and any that changes which executor a seat runs, needs David's separate recorded approval, and this request is it. It declares requires_approval with the read-only plan-a-factory-seat-publication (this script's --plan) as its plan_verb, so the runner renders the plan onto the request's approve step, runs this only after a passkey on the approvers list signs those bytes, and hands the script sha256 of the SIGNED plan; the script renders it again and publishes nothing unless it hashes to that (exit 78). THE REQUEST IS THE JUDGE'S TWO WORDS, IN ITS ORDER (crates/core/boss-jobs/src/factory_seats/approval.rs, pinned by boss-jobs' tests/a_seat_publication_rides_the_ops_request_its_owner_approves.rs): the revision number as decimal text and the SHA-256 of the draft. A draft never changes and revision N publishes only over N-1, so they fix the document and what it replaces. THE ONE ACT is POST /api/factory-seats/drafts/<revision>/<draft_sha256>/publish with {approval: OPS_REQUEST_ID}, by the runner's account, whose name approves nothing: the jobs API judges this request's passkey stamp from the record in the publishing transaction. THE EFFECT IS READ BACK by posting the same request again: the door finds that exact draft, then answers HTTP 409 with the newest published revision, and only a newest at or past this one prints the effect line. A lost first answer (none, or a 5xx) is settled by the same read, and if the second POST is the one that published, a third reads it back. A refusal writes nothing, is posted once and exits 1 with the door's words. Timeout 120: at most four calls of 25 s each.",
+  "hosts": [
+    "forge"
+  ],
+  "requires_approval": true,
+  "plan_verb": "plan-a-factory-seat-publication",
+  "approvers": [
+    "emp-david"
+  ],
+  "argv": [
+    "infra/ops/publish-factory-seats.sh",
+    "{1}",
+    "{2}",
+    "{3}"
+  ],
+  "params": [
+    {
+      "name": "revision",
+      "pattern": "^[1-9][0-9]{0,14}$"
+    },
+    {
+      "name": "draft_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    {
+      "name": "plan_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 120,
+  "effect": "^publish-factory-seats: revision [1-9][0-9]{0,14} is published from draft [0-9a-f]{64} — read back on ops-request [0-9a-f-]{36}; this run's POST answered (HTTP [0-9]{3}|nothing, transport exit [0-9]+)(, then HTTP 200)?$"
+}

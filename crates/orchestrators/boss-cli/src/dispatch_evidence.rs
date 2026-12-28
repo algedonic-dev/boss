@@ -425,7 +425,7 @@ mod tests {
                 summary: summary.into(),
                 spend_usd: None,
                 tokens: None,
-                meter: None,
+                meter: crate::dispatch::ReportMeter::Unavailable(None),
             },
             None,
             evidence,

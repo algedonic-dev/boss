@@ -339,6 +339,22 @@ where
     .map_err(|e| e.to_string())
 }
 
+/// An exact bounded history read that includes step changes must also
+/// wait for those step facts to reach the same audit snapshot.
+pub async fn packet_or_step_undrained<'e, E>(executor: E, packet: &str) -> Result<bool, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 {UNDRAINED_ROWS}
+         AND (o.payload->>'id' = $1 OR o.payload->>'job_id' = $1))"
+    ))
+    .bind(packet)
+    .fetch_one(executor)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// The ONE query for [`Undrained`] (CLAUDE.md §9a): the events door
 /// serves it on the pool, and design b046f510's rebuild runs it on its
 /// own locked transaction — hence generic over the executor.

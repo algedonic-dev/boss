@@ -286,6 +286,7 @@ impl Conductor {
                 &self.http,
                 &self.cfg.jobs,
                 Path::new(&self.cfg.clone),
+                Path::new(&self.cfg.gate_manifest),
                 &self.cfg.gate_namespace,
                 max,
                 now,

@@ -55,6 +55,25 @@ pub struct Prepared {
     pub transcript_pattern: String,
 }
 
+/// What a launcher registers on its run, under `cluster_launch_intent`,
+/// before it asks for anything native. The launcher writes it and the launch
+/// admission compares a requested command with it (launch_group/inputs.rs),
+/// so both read one definition (review 0a90b3ca A2, 68e53553). The launcher
+/// adds the keys no admission compares, such as its own directory.
+pub fn launch_intent(
+    prepared: &Prepared,
+    bindings: &crate::launch_installation::Bindings,
+    declared_model: &str,
+    prompt_sha256: &str,
+) -> Value {
+    json!({"schema":1,"backend":"cluster","status":"starting",
+        "harness":bindings.harness,"generation":bindings.generation,
+        "actor":prepared.actor,"launched_by":prepared.observer,
+        "declared_model":declared_model,"observed_model":null,
+        "snapshot":prepared.snapshot,"prompt_sha256":prompt_sha256,
+        "bound_seconds":prepared.bound.as_secs(),"grace_seconds":prepared.grace.as_secs()})
+}
+
 /// Native bytes and transport exit remain independent of parsed JSON.
 #[derive(Debug, Clone)]
 pub struct Native {
@@ -328,7 +347,7 @@ async fn retire<T: Transport, J: Journal>(
     Ok((stopped, observations))
 }
 
-fn workspace_identity(observed: &Value, intent: &Value) -> Result<(), String> {
+pub(crate) fn workspace_identity(observed: &Value, intent: &Value) -> Result<(), String> {
     if observed["kind"] != "PersistentVolumeClaim"
         || observed["apiVersion"] != "v1"
         || observed["metadata"]["name"] != intent["metadata"]["name"]
@@ -395,7 +414,11 @@ fn object(n: &Native) -> Result<Value, String> {
 /// through the same two list reads, so all three take the type from here
 /// (68e53553; the run and recovery refused every real list until then).
 fn typed_items(native: &Native) -> Result<Value, String> {
-    let mut list = object(native)?;
+    object(native).map(typed_by_list)
+}
+/// The same rule over a list already read, for the broker's own reader of a
+/// Job's Pods (observer/evidence.rs `pods_of`).
+pub(crate) fn typed_by_list(mut list: Value) -> Value {
     let version = list["apiVersion"].clone();
     let kind = list["kind"]
         .as_str()
@@ -409,7 +432,7 @@ fn typed_items(native: &Native) -> Result<Value, String> {
             }
         }
     }
-    Ok(list)
+    list
 }
 fn job_observation(raw: Value) -> Result<Value, String> {
     if raw["kind"] != "JobList" {

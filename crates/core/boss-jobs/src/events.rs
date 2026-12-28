@@ -189,6 +189,10 @@ pub const STATION_ROUTING_DRAFT_SAVED: &str = "jobs.station.routing_draft_saved"
 /// Payload `document` is the whole revision. No seat reads a draft, and
 /// the recorded revisions in `factory_seat_revisions` do not include it.
 pub const FACTORY_SEAT_DRAFT_SAVED: &str = "jobs.factory_seat.draft_saved";
+/// A factory seat revision and its named draft digest were published together.
+/// Payload includes the exact document and the draft event ID, and names the
+/// approval packet and its approvers where one was judged (1bd241ef Q1).
+pub const FACTORY_SEAT_PUBLISHED: &str = "jobs.factory_seat.published";
 /// A validated parent routing publication was held for its protected destinations.
 /// Payload names the exact draft event and the authoritative destination markers.
 pub const STATION_ROUTING_PUBLICATION_HELD: &str = "jobs.station.routing_publication_held";

@@ -1010,11 +1010,14 @@ fn flow_of(spec: &BorderSpec, r: &RegionInputs<'_>, w: &Windows, stuck: &BTreeSe
         ("gates", "garage") => {
             // A red TRAIN gate strikes the train and the cars aboard it,
             // which the track -> garage rail counts; it sends no car of
-            // its own here (the garage lane makes the same exclusion).
+            // its own here, and nor does a red measurement (the garage lane
+            // makes the same exclusions).
             let stamps: Vec<Instant> = r
                 .gate_runs
                 .iter()
-                .filter(|g| !is_train_gate(&g.metadata))
+                .filter(|g| {
+                    !is_train_gate(&g.metadata) && !crate::stranded::is_measurement(&g.metadata)
+                })
                 .filter(|g| g.metadata.get("outcome").and_then(Value::as_str) == Some("failed"))
                 .filter_map(closed_at)
                 .collect();

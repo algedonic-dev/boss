@@ -131,7 +131,7 @@ impl RecordedFactoryLaunches for HttpLaunchRecords {
 #[async_trait]
 impl UnfinishedFactoryLaunches for HttpLaunchRecords {
     /// See the module's THE LIST.
-    async fn unfinished(&self) -> Result<Vec<Uuid>, LaunchRefusal> {
+    async fn unfinished(&self, paged: &(dyn Fn() + Sync)) -> Result<Vec<Uuid>, LaunchRefusal> {
         let mut listed = Vec::new();
         let mut seen = HashSet::new();
         let mut after = None;
@@ -157,6 +157,7 @@ impl UnfinishedFactoryLaunches for HttpLaunchRecords {
                 return Err(endless("cut before its first launch"));
             }
             after = last;
+            paged();
         }
     }
 }
